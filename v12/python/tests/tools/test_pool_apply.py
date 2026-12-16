@@ -17,7 +17,7 @@ from unittest import mock
 
 from tests.tools import test_broker_accounts as broker_fixtures
 from tests.tools import test_connected_creation as connected
-from tools import account_command, bootstrap, instance, pool, pool_apply, stack, stack_command
+from tools import account_command, bootstrap, instance, pool, pool_apply, stack, stack_command, stage_execution
 from tools import worker_image_install
 
 GROUP = "4242"
@@ -83,8 +83,10 @@ class InstalledPoolCase(connected.ConnectedCreationCase):
         return code, said.getvalue()
 
     def add(self, worker_id, *extra, request=None, role="implementation", account="claude-team"):
+        # 05C: every worker names a catalogued model.
+        model = () if "--model" in extra else ("--model", "claude-sonnet-5-5", "--reported-identity", "claude-sonnet-5-5")
         return self.pool("add-worker", worker_id, "--instance", self.selector,
-                         "--request-id", request or "add-" + worker_id, "--role", role, "--account", account, *extra)
+                         "--request-id", request or "add-" + worker_id, "--role", role, "--account", account, *model, *extra)
 
     def first(self, *extra):
         return self.add("impl-1", "--images", str(self.images), "--network", self.config["network"],
@@ -153,6 +155,8 @@ class AddWorker(InstalledPoolCase):
         self.assertEqual(code, 0, said)
         self.assertIn("pool check: 2 workers", said)
         self.assertIn("ready to schedule", said)
+        # 05C (SCH-3b): each worker's catalog identity.
+        self.assertEqual(said.count("  anthropic/sonnet/claude-sonnet-5-5"), 2, said)
 
     def test_a_third_worker_is_applied_at_once(self):
         self.pair()
@@ -243,7 +247,47 @@ class AddWorkerRefusals(InstalledPoolCase):
 
     def test_a_codex_worker_needs_a_selected_model(self):
         self.registered("codex-team")
-        self.assert_refused(self.first("--account", "codex-team"), "--model and --reported-identity")
+        self.assert_refused(self.first("--account", "codex-team", "--model", ""), "--model MODEL and --reported-identity IDENTITY")
+
+    def test_every_worker_names_its_model_and_the_refusal_names_the_operands(self):
+        """05C: --model is required for any provider; the fix is a runnable line."""
+        self.registered()
+        self.assert_refused(self.first("--model", ""), "--model MODEL and --reported-identity IDENTITY",
+                            " pool add-worker impl-1 --instance " + self.selector + " --request-id <new-uuid> --role implementation "
+                            "--account claude-team --model <model> --reported-identity <identity>")
+
+    def test_a_model_the_catalog_does_not_know_is_refused_naming_the_catalog_fix(self):
+        """05C (SCH-3c): an unknown model has no vendor, family or tier."""
+        from baton_v12.job_manager import model_catalog
+        self.registered()
+        overlay = Path(self.state, "config", "model-catalog.json")
+        self.assert_refused(self.first("--model", "mystery-1", "--reported-identity", "mystery-1"),
+                            "model 'mystery-1' is not in the model catalog",
+                            "add an entry for 'mystery-1' to this instance's model catalog overlay " + str(overlay),
+                            "then rerun this command")
+        self.assertEqual(self.inputs().get("workers") or [], [])
+        self.assertNotIn(str(Path(self.state, "distro")), model_catalog.overlay_path(self.state))
+
+    def test_the_named_overlay_fix_admits_the_model_on_an_installed_instance(self):
+        """05C review R2: the fix the refusal names works, and distro/ is untouched."""
+        from baton_v12.job_manager import model_catalog
+        self.registered()
+        code, said = self.first("--model", "mystery-1", "--reported-identity", "mystery-1")
+        self.assertEqual(code, 2, said)
+        overlay = Path(model_catalog.overlay_path(self.state))
+        overlay.parent.mkdir(parents=True, exist_ok=True)
+        overlay.write_text(json.dumps({"schema": model_catalog.SCHEMA, "models": [
+            {"pattern": "mystery-*", "vendor": "anthropic", "family": "mystery", "tier": 2, "fitted_for": []}]}))
+        code, said = self.first("--model", "mystery-1", "--reported-identity", "mystery-1")
+        self.assertEqual(code, 0, said)
+        self.assertEqual([one["worker_id"] for one in self.configuration()["workers"]], ["impl-1"])
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertIn("anthropic/mystery/mystery-1", said)
+        # A malformed overlay is refused when read, naming the file.
+        overlay.write_text(json.dumps({"models": "no"}))
+        code, said = self.add("impl-2", "--model", "mystery-2", "--reported-identity", "mystery-2")
+        self.assertEqual(code, 2, said)
+        self.assertIn(str(overlay), said)
 
     def test_another_role_names_compose_worker(self):
         self.registered()
@@ -473,3 +517,185 @@ class ExampleInputsAndFrozenRepeat(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ANewRuntimeOrCatalogReMintsThePoolGeneration(InstalledPoolCase):
+    """05C review R1: a worker's identity is frozen in its pool generation, so
+    a pool activated by an older runtime (no identity) or before a catalog
+    overlay edit is a different pool document. The configured generation is
+    re-derived (`pool.rederive`, run by `instance upgrade-runtime`, and `pool
+    refresh`), start activates it, and start's refusal names the fix."""
+
+    def setUp(self):
+        super().setUp()
+        self.pair()
+
+    def job_store(self):
+        from baton_v12.job_manager import JobStore
+        from tests.job_manager import fixtures
+        store = JobStore.open(instance.layout(self.state)["job_store"], authority_uuid=self.configuration()["authority_uuid"],
+                              incarnation="pool-case", clock=lambda: fixtures.NOW)
+        self.addCleanup(store.close)
+        return store
+
+    def activate(self, store, document):
+        from baton_v12.job_manager import scheduler
+        scheduler.activate_pool(store, document, {one["deployment"]["participant"]: one["deployment"]["principal"]
+                                                  for one in self.configuration()["workers"]})
+        return scheduler.active_generation(store)["generation"]
+
+    def starts(self, store):
+        """What start does: the configured generation is the one it activates."""
+        configured = stage_execution.held_configuration(self.configuration())
+        return self.activate(store, stage_execution._pool_generation(store, configured, None))
+
+    def refused_start(self, store):
+        from baton_v12.contracts import ContractRefusal
+        with self.assertRaises(ContractRefusal) as raised:
+            stage_execution._pool_generation(store, stage_execution.held_configuration(self.configuration()), None)
+        return raised.exception.message
+
+    def test_a_generation_activated_without_identity_upgrades_starts_and_serves(self):
+        from baton_v12.job_manager import scheduler
+        store = self.job_store()
+        configured = self.configuration()["pool_generation"]
+        older = stage_execution._pool(stage_execution.held_configuration(self.configuration()), None)
+        for one in older["workers"]:
+            self.assertIn("identity", one)
+            one.pop("identity")
+        self.assertEqual(self.activate(store, older), configured)
+        said = self.refused_start(store)
+        self.assertIn("would answer generation %d" % (configured + 1), said)
+        self.assertIn("baton-v12-stack pool refresh --instance <instance.json>", said)
+        code, checked = self.pool("check", "--instance", self.selector)
+        self.assertIn("start would refuse; fix: ", checked)
+        self.assertIn("pool refresh --instance " + self.selector, checked)
+        # The fix start names, through the installed command.
+        code, out = self.pool("refresh", "--instance", self.selector)
+        self.assertEqual(code, 0, out)
+        self.assertIn("generation %d -> %d" % (configured, configured + 1), out)
+        self.assertEqual(json.loads(Path(self.state, "install-inputs.json").read_text())["pool_generation"], configured + 1)
+        self.assertEqual(self.starts(store), configured + 1)
+        self.assertTrue(scheduler.pool_workers(store, configured + 1))
+        self.assertTrue(all("identity" in one for one in scheduler.active_pool_document(store)["workers"]))
+        # Idempotent: a rerun (or an interrupted upgrade finished) re-derives nothing.
+        code, out = self.pool("refresh", "--instance", self.selector)
+        self.assertEqual(code, 0, out)
+        self.assertIn("unchanged", out)
+        self.assertIsNone(pool.rederive(self.state, stream=io.StringIO()))
+        self.assertEqual(self.starts(store), configured + 1)
+
+    def test_a_catalog_overlay_edit_is_picked_up_the_same_way(self):
+        from baton_v12.job_manager import model_catalog, scheduler
+        store = self.job_store()
+        configured = self.configuration()["pool_generation"]
+        self.assertEqual(self.starts(store), configured)
+        overlay = Path(model_catalog.overlay_path(self.state))
+        overlay.parent.mkdir(parents=True, exist_ok=True)
+        overlay.write_text(json.dumps({"schema": model_catalog.SCHEMA, "models": [
+            {"pattern": "claude-sonnet-*", "vendor": "anthropic", "family": "retuned", "tier": 3, "fitted_for": []}]}))
+        self.assertIn("would answer generation %d" % (configured + 1), self.refused_start(store))
+        code, out = self.pool("refresh", "--instance", self.selector)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.starts(store), configured + 1)
+        identity = next(one for one in scheduler.active_pool_document(store)["workers"]
+                        if one["worker_id"] == "review-1")["identity"]
+        self.assertEqual(identity["family"], "retuned")
+
+
+
+class PoolCheckSaysTheTiers(InstalledPoolCase):
+    """05C (SCH-3c, clarification 9): `pool check` shows each worker's tier
+    and says plainly when no cheap worker exists."""
+
+    def test_an_all_tier_4_pool_says_every_job_runs_at_tier_4(self):
+        self.registered()
+        code, said = self.first("--model", "claude-fable-5[1m]", "--reported-identity", "claude-fable-5")
+        self.assertEqual(code, 0, said)
+        code, said = self.add("review-1", "--model", "claude-fable-5[1m]", "--reported-identity", "claude-fable-5",
+                              role="review")
+        self.assertEqual(code, 0, said)
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertIn("anthropic/fable/claude-fable-5 tier 4", said)
+        self.assertIn("NOTE      no workers below tier 4: every Job runs at tier 4", said)
+
+    def test_a_pool_of_one_tier_says_so(self):
+        self.pair()
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertIn("anthropic/sonnet/claude-sonnet-5-5 tier 2", said)
+        self.assertIn("no workers below tier 2", said)
+
+
+class TheOverlayCannotChangeAVendor(InstalledPoolCase):
+    """05C review round 2 (owner-pinned): vendor decides required reviewer
+    diversity, so no overlay entry, catch-all or `providers` map can move a
+    worker across vendors. Each shape is refused at add-worker, pool check,
+    activation and creation, naming the overlay entry or key to correct."""
+
+    def setUp(self):
+        super().setUp()
+        self.pair()
+
+    job_store = ANewRuntimeOrCatalogReMintsThePoolGeneration.job_store
+    activate = ANewRuntimeOrCatalogReMintsThePoolGeneration.activate
+    starts = ANewRuntimeOrCatalogReMintsThePoolGeneration.starts
+
+    def overlay(self, document):
+        from baton_v12.job_manager import model_catalog
+        place = Path(model_catalog.overlay_path(self.state))
+        place.parent.mkdir(parents=True, exist_ok=True)
+        place.write_text(json.dumps(dict({"schema": model_catalog.SCHEMA, "models": []}, **document)))
+        return str(place)
+
+    def refused_everywhere(self, *said):
+        from baton_v12.contracts import ContractRefusal
+        from tools import creation_ports
+        code, out = self.add("impl-2")
+        self.assertEqual(code, 2, out)
+        for text in said:
+            self.assertIn(text, " ".join(out.split()))
+        code, out = self.pool("check", "--instance", self.selector)
+        self.assertEqual(code, 1, out)
+        self.assertIn("NOT READY", out)
+        for text in said:
+            self.assertIn(text, " ".join(out.split()))
+        with self.assertRaises(ContractRefusal) as raised:
+            stage_execution._pool(stage_execution.held_configuration(self.configuration()), None)
+        for text in said:
+            self.assertIn(text, raised.exception.message)
+        derivation = creation_ports.DeploymentDerivation(self.state)
+        with self.assertRaises(creation_ports.BindingRefusal) as raised:
+            derivation._provider_of(self.configuration()["workers"][0])
+        for text in said:
+            self.assertIn(text, str(raised.exception))
+
+    def test_a_relabelled_entry_is_refused_naming_it(self):
+        place = self.overlay({"models": [
+            {"pattern": "claude-sonnet-*", "vendor": "openai", "family": "sonnet", "tier": 2, "fitted_for": []}]})
+        self.refused_everywhere(place, "vendor is not overridable", "correct that entry's vendor to \"anthropic\"",
+                                "pool refresh")
+
+    def test_a_providers_map_is_refused_naming_the_overlay(self):
+        place = self.overlay({"providers": {"claude": "openai", "codex": "anthropic"}})
+        self.refused_everywhere(place, "sets \"providers\"", "remove \"providers\" from " + place)
+
+    def test_a_catch_all_cannot_change_any_vendor(self):
+        from baton_v12.job_manager import model_catalog
+        store = self.job_store()
+        place = self.overlay({"models": [{"pattern": "*", "vendor": "anthropic", "family": "any", "tier": 1, "fitted_for": []}]})
+        catalog = model_catalog.load(overlay=place)
+        # It re-tiers this pool's (anthropic) workers and keeps their vendor ...
+        code, out = self.pool("refresh", "--instance", self.selector)
+        self.assertEqual(code, 0, out)
+        self.starts(store)
+        from baton_v12.job_manager import scheduler
+        self.assertEqual({one["identity"]["vendor"] for one in scheduler.active_pool_document(store)["workers"]}, {"anthropic"})
+        # ... but it cannot make a Codex worker anthropic: that is refused.
+        for model in ("gpt-6-astra", "gpt-6-luna-mini", "something-else"):
+            with self.subTest(model=model):
+                with self.assertRaisesRegex(model_catalog.CatalogRefusal, "vendor is not overridable"):
+                    model_catalog.identity("codex", model, None, "w", catalog)
+                self.assertEqual(model_catalog.release_vendor("codex", model, catalog), "openai")
+        # And an openai catch-all cannot relabel the anthropic workers.
+        place = self.overlay({"models": [{"pattern": "*", "vendor": "openai", "family": "any", "tier": 1, "fitted_for": []}]})
+        self.refused_everywhere(place, "vendor is not overridable")

@@ -263,6 +263,80 @@ def minted_generation(held, proved, *, store=None):
         opened.close()
 
 
+def stale_generation(place):
+    """05C review R1: why start would refuse this configuration's pool
+    generation, or None. A read: what `stage_execution._pool_generation`
+    compares, asked of this build (its model catalog and the instance's
+    overlay included)."""
+    held = read_configuration(place)
+    if not held.get("workers"):
+        return None
+    minted = minted_generation(held, stage_execution.held_configuration(held))
+    if minted == held.get("pool_generation"):
+        return None
+    return ("the configuration names pool generation " + str(held.get("pool_generation")) + " and this build's "
+            "pool for it is generation " + str(minted) + " (the runtime or the model catalog changed), so start "
+            "would refuse")
+
+
+def rederive(destination, *, stream):
+    """05C review R1: re-derive the configured pool generation with THIS
+    build, as `worker_image_upgrade` does for an image upgrade (04X).
+
+    A worker's identity and cost tier are frozen in its pool generation from
+    the model catalog, so a new runtime or an edited catalog overlay changes
+    the pool document; the configuration (deployment.json and the
+    install-inputs.json it was installed from) is rewritten to name the
+    generation the next activation will mint, and nothing else. Idempotent;
+    nothing to do without configured workers or a Job store. The caller holds
+    the configuration publication guard.
+    """
+    from tools import instance
+
+    places = instance.layout(destination)
+    place = places["deployment"]
+    if not os.path.isfile(place) or not os.path.isfile(places["job_store"]):
+        return None
+    held = read_configuration(place)
+    if not held.get("workers"):
+        return None
+    minted = minted_generation(held, stage_execution.held_configuration(held))
+    if minted == held.get("pool_generation"):
+        return None
+    before = held.get("pool_generation")
+    bootstrap._publish(Path(place), dict(held, pool_generation=minted))
+    inputs = places["install_inputs"]
+    if os.path.isfile(inputs):
+        document = read_configuration(inputs)
+        if "pool_generation" in document and document["pool_generation"] != minted:
+            instance.publish(inputs, dict(document, pool_generation=minted))
+    print("pool      generation %s -> %d: re-derived for this runtime and model catalog; the next start "
+          "activates it" % (before, minted), file=stream)
+    return minted
+
+
+def refresh(selector, *, stream):
+    """`pool refresh --instance I`: `rederive` under the publication guard."""
+    from tools import instance
+    from tools.fresh_attempt_ports import BindingRefusal, DeploymentBinding
+
+    document = instance.read(instance.selector_path(selector))
+    destination = document["destination"]
+    from baton_v12.contracts import ContractRefusal
+    from baton_v12.job_manager.model_catalog import CatalogRefusal
+    try:
+        with DeploymentBinding(Path(destination))._publishing():
+            minted = rederive(destination, stream=stream)
+    except (BindingRefusal, CatalogRefusal) as refusal:
+        raise PoolRefusal(str(refusal) + "; nothing was changed") from refusal
+    except ContractRefusal as refusal:
+        raise PoolRefusal(refusal.message + "; nothing was changed") from refusal
+    if minted is None:
+        print("unchanged the configured pool generation is the one this runtime and model catalog activate",
+              file=stream)
+    return 0
+
+
 def _would(pool, active):
     """The scheduler's own three-way answer, over one owned pool document."""
     from baton_v12.contracts import digest
@@ -1334,7 +1408,7 @@ def main(argv=None, *, stream=None, runner=None):
     adding.add_argument("--verification", default=None, metavar="CMD",
                         help="the default verification command; the first worker writes the instance's task "
                              "document from it")
-    adding.add_argument("--model", default=None, help="the selected model (required for a Codex worker)")
+    adding.add_argument("--model", default=None, help="the selected model (required; the model catalog gives its vendor, family and cost tier)")
     adding.add_argument("--reported-identity", default=None,
                         help="the exact identity the provider reports for --model")
     adding.add_argument("--participant", default=None, help="default: worker.W")
@@ -1365,6 +1439,11 @@ def main(argv=None, *, stream=None, runner=None):
     checked = checking.add_mutually_exclusive_group(required=True)
     checked.add_argument("--inputs", help="the install-inputs document `bootstrap --inputs` would consume")
     checked.add_argument("--instance", metavar="I", help="the instance's instance.json: its installed pool")
+    refreshing = verbs.add_parser(
+        "refresh", help="re-derive the configured pool generation after a runtime upgrade or a model catalog "
+                        "overlay edit (<instance>/config/model-catalog.json), so start activates it (05C)",
+        usage="%(prog)s --instance I")
+    refreshing.add_argument("--instance", required=True, metavar="I", help="the instance's instance.json")
     from tools import worker_image_upgrade, pool_policy, worker_image_install
     pool_policy.arguments(verbs)
     worker_image_upgrade.arguments(verbs)
@@ -1473,6 +1552,8 @@ def main(argv=None, *, stream=None, runner=None):
         if taken.verb == "policy-identity":
             print(worker_image_upgrade.file_identity(read_configuration(taken.deployment)), file=stream)
             return 0
+        if taken.verb == "refresh":
+            return refresh(taken.instance, stream=stream)
         if taken.verb == "check":
             from tools import pool_apply
             if taken.instance:

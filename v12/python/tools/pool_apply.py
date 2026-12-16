@@ -278,12 +278,15 @@ def composition(instance, worker_id, args, document, settings, runner):
             + _line("account", "add", args.account, "--instance", instance.selector, "--request-id", "<new-uuid>")
             + " and rerun. Nothing was changed.")
     provider = args.account.split("-", 1)[0]
-    if provider == "codex" and not (args.model and args.reported_identity):
-        raise PoolRefusal("a Codex worker is composed for one selected model: name --model and --reported-identity "
-                          "(the exact identity the provider reports for it). Nothing was changed.")
-    if bool(args.model) != bool(args.reported_identity):
-        raise PoolRefusal("--model and --reported-identity select a model together; name both or neither. "
-                          "Nothing was changed.")
+    # 05C (SCH-3b/SCH-3c): every worker names its model, which the model
+    # catalog must know; its identity and tier come from the catalog.
+    if not (args.model and args.reported_identity):
+        raise PoolRefusal("a worker is composed for one selected model: name --model MODEL and --reported-identity "
+                          "IDENTITY (the exact identity the provider reports for it), e.g. " + _line(
+                              "pool", "add-worker", worker_id, "--instance", instance.selector, "--request-id", "<new-uuid>",
+                              "--role", role, "--account", args.account, "--model", "<model>", "--reported-identity", "<identity>")
+                          + ". Nothing was changed.")
+    _catalogued(args.model, instance, provider)
     explicit = [args.image_reference, args.image_digest, args.cli_build]
     images = args.images or settings.get("images")
     if any(explicit):
@@ -384,7 +387,21 @@ def _missing_roles(workers):
 
 def _add_line(instance, role):
     return _line("pool", "add-worker", "<worker-id>", "--instance", instance.selector, "--request-id", "<new-uuid>",
-                 "--role", role, "--account", "<account>")
+                 "--role", role, "--account", "<account>", "--model", "<model>", "--reported-identity", "<identity>")
+
+
+def _catalogued(model, instance, provider):
+    """05C: refuse a model the instance's model catalog (the release's plus its
+    overlay) does not know, naming the overlay entry to add, or whose entry
+    names another vendor than the release's for its provider (round 2)."""
+    from baton_v12.job_manager import model_catalog
+    try:
+        if model_catalog.resolve(provider, model, model_catalog.for_instance(instance.destination)) is None:
+            raise PoolRefusal("model " + repr(model) + " is not in the model catalog, so its vendor, family and cost tier "
+                              "are unknown: " + model_catalog.unknown_model_fix(model, instance.destination)
+                              + ". Nothing was changed.")
+    except model_catalog.CatalogRefusal as refusal:
+        raise PoolRefusal(str(refusal) + ". Nothing was changed.")
 
 
 def add_worker(selector, worker_id, args, *, stream, runner=None):
@@ -420,6 +437,9 @@ def add_worker(selector, worker_id, args, *, stream, runner=None):
             for place in writes:
                 Path(place).unlink(missing_ok=True)
             raise
+    selected = ((worker.get("deployment") or {}).get("provider_contract") or {}).get("selection") or {}
+    if args.worker and selected.get("requested_model"):
+        _catalogued(selected["requested_model"], instance, selected.get("provider"))
     amended = dict(document, workers=list(bootstrap.workers_of(document)) + [worker],
                    pool_generation=int(document.get("pool_generation") or 1) + 1)
     code = None
@@ -464,6 +484,61 @@ def remove_worker(selector, worker_id, *, stream, runner=None):
     return 0
 
 
+def _identity_text(worker, notes, instance, catalog, faults):
+    """05C (SCH-3b): `  vendor/family/model` from the instance's model catalog,
+    or a note that the worker's model is unknown (ranked as the same as any
+    author, never picked by tier)."""
+    from baton_v12.job_manager import model_catalog
+    selection = ((worker.get("deployment") or {}).get("provider_contract") or {}).get("selection") or {}
+    model = selection.get("requested_model")
+    try:
+        entry = model_catalog.resolve(selection.get("provider"), model, catalog) if model else None
+    except model_catalog.CatalogRefusal as refusal:
+        faults.append("worker " + worker["worker_id"] + ": " + str(refusal))
+        return "  identity refused"
+    if entry is None:
+        notes.append("worker " + worker["worker_id"] + "'s model " + (repr(model) if model else "is not selected and")
+                     + (" is not in the model catalog" if model else " has no catalog identity")
+                     + ": it ranks as the same as any author in review choice and has no cost tier, so the tier choice never picks it; fix: "
+                     + (model_catalog.unknown_model_fix(model, instance.destination, then="run " + _line(
+                         "pool", "refresh", "--instance", instance.selector) + " and restart the stack")
+                        if model else "recompose it with --model <model>"))
+        return "  identity unknown"
+    return "  " + entry["vendor"] + "/" + entry["family"] + "/" + model_catalog.model_name(model) + " tier " + str(entry["tier"])
+
+
+def _tier_note(workers, catalog):
+    """05C (SCH-3c, clarification 9): say plainly when the pool has no cheap
+    workers, so every Job runs above tier 1."""
+    from baton_v12.job_manager import model_catalog
+    tiers = {}
+    for worker in workers:
+        selection = ((worker.get("deployment") or {}).get("provider_contract") or {}).get("selection") or {}
+        tier = model_catalog.tier_of(selection.get("requested_model"), catalog) if selection.get("requested_model") else None
+        if tier is not None:
+            tiers.setdefault(worker.get("role"), []).append(tier)
+    known = [tier for one in tiers.values() for tier in one]
+    if known and min(known) == max(known) and min(known) > 1:
+        return ("no workers below tier %d: every Job runs at tier %d until cheaper workers are added" % (min(known), min(known)))
+    implementation = tiers.get("implementation") or []
+    if implementation and min(implementation) > 1:
+        return ("no implementation workers below tier %d: every Job starts at tier %d until cheaper workers are added"
+                % (min(implementation), min(implementation)))
+    return None
+
+
+def _stale_generation(instance):
+    """05C review R1: the configured pool generation start would refuse, or None."""
+    from tools import pool
+    place = instance.places["deployment"]
+    if not os.path.isfile(place) or not os.path.isfile(instance.places["job_store"]):
+        return None
+    try:
+        return pool.stale_generation(place)
+    except Exception as failure:                             # noqa: BLE001
+        return "the configured pool generation cannot be checked (" + str(failure) + ")"
+
+
 def check_instance(selector, *, stream):
     """Read-only: `pool check`'s pool-change faults of the installed document, then readiness to schedule."""
     from tools import account_command
@@ -500,9 +575,24 @@ def check_instance(selector, *, stream):
                           "registered with this instance; fix: " + _line(
                               "account", "add", str(name), "--instance", instance.selector, "--request-id",
                               "<new-uuid>"))
+    from baton_v12.job_manager import model_catalog
+    try:
+        catalog = model_catalog.for_instance(instance.destination)
+    except model_catalog.CatalogRefusal as refusal:
+        faults.append(str(refusal))
+        catalog = model_catalog.load()
+    stale = _stale_generation(instance)
+    if stale:
+        faults.append(stale + "; fix: " + _line("pool", "refresh", "--instance", instance.selector))
+    notes = []
     for worker in workers:
-        print("worker    %-24s %-14s %s" % (worker["worker_id"], worker.get("role"), worker.get("participant")),
-              file=stream)
+        print("worker    %-24s %-14s %s%s" % (worker["worker_id"], worker.get("role"), worker.get("participant"),
+                                             _identity_text(worker, notes, instance, catalog, faults)), file=stream)
+    tiered = _tier_note(workers, catalog)
+    if tiered:
+        notes.append(tiered)
+    for note in notes:
+        print("NOTE      " + note, file=stream)
     for fault in faults:
         print("NOT READY " + fault, file=stream)
     print("pool check: %d workers; no certification collision and no pinned worker removed or recomposed; %s"

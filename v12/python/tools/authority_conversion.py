@@ -51,6 +51,16 @@ def _selected(place, settled_status=None, retry=None):
             folded = [one for one in (preservation.fold_wal(place, retry=retry) or preservation.folded_into(place)
                                       for place in (paths["store"], document["job_store"])) if one]
         _files(paths["store"])
+        # 05E: POSIX locks are per process, and a plain open+close of a file here
+        # releases every lock THIS process holds on it. In WAL mode this connection
+        # keeps its write lock in `-shm` (no step opens `-shm`, so it holds) and a
+        # SHARED lock on the MAIN file; the steps' plain checksum reads of the main
+        # file drop that shared lock, and another process's close could then take
+        # EXCLUSIVE, see itself as last, checkpoint and delete the WAL. That is
+        # bounded: this runs under the stopped-instance admission lock with the
+        # holder check made first (no other process has the store open), and
+        # long-lived processes never read store bytes directly (guarded by
+        # test_job_store_conversion.NoLongLivedPathReadsAStoreFileDirectly).
         # Serialize against API writers as well as the stack. No schema/open
         # migration is run, and no transaction is committed to the original.
         connection = sqlite3.connect(Path(paths["store"]).as_uri() + "?mode=rw", uri=True, timeout=0)

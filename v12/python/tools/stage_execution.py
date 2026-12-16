@@ -5574,6 +5574,11 @@ class StageDeployment:
         # repeated finding and the owner's commands; nothing is re-dispatched.
         # The hold and the round exclude each other under the Job store's
         # lock, so a verdict has exactly one outcome.
+        # 05C (SCH-3c): the round is recorded for escalation -- whether its
+        # findings repeat the previous round's -- before its outcome.
+        from baton_v12.job_manager import cost_tier
+        cost_tier.note_verdict(self.jobs, self.control, job_id=stage["job_id"],
+                               verdict_id=answered["verdict_id"])
         holding = correction_hold.hold_exhausted(
             self.jobs, self.control, job_id=stage["job_id"],
             answered=answered, configured=configured)
@@ -8263,6 +8268,27 @@ def provider_separation(workers):
     return "same-provider/same-model-fresh-context"
 
 
+def worker_identity(worker, catalog=None):
+    """05C (SCH-3b): vendor, family and model from the catalog for the worker's
+    selected model; account is its credential-source reference(s)."""
+    from baton_v12.job_manager import model_catalog
+    deployment = worker["deployment"]
+    selection = deployment["provider_contract"]["selection"]
+    references = sorted({str(slot.get("reference")) for slot in (deployment.get("credential_profile") or {}).values()
+                         if type(slot) is dict and slot.get("reference")})
+    return model_catalog.identity(selection.get("provider"), selection.get("requested_model"),
+                                  ",".join(references) or None, worker["worker_id"], catalog)
+
+
+def worker_cost_tier(worker, catalog=None):
+    """05C (SCH-3c): the catalog tier of the worker's selected model, or None."""
+    from baton_v12.job_manager import model_catalog
+    contract = worker["deployment"].get("provider_contract")
+    if not contract:
+        return None
+    return model_catalog.tier_of(contract["selection"].get("requested_model"), catalog)
+
+
 def _pool(given, resolved):
     """The immutable pool document this configuration IS.
 
@@ -8278,10 +8304,30 @@ def _pool(given, resolved):
     is the implementation lane, and a worker is eligible for exactly the one
     kind this deployment configured it for.
     """
+    from baton_v12.job_manager import model_catalog
+    # 05C review R2: the release catalog plus this instance's overlay; a
+    # catalog fault is a refusal naming the file to correct (round 2).
+    try:
+        return _pool_with(given, resolved, model_catalog.for_instance(model_catalog.destination_of(given)))
+    except model_catalog.CatalogRefusal as refusal:
+        raise ContractRefusal("refused", "precondition", str(refusal) + " (instance catalog overlay: "
+                              + model_catalog.overlay_path(model_catalog.destination_of(given) or "<instance>")
+                              + ")") from None
+
+
+def _pool_with(given, resolved, catalog):
     workers = []
     for one in given["workers"]:
         deployment = one["deployment"]
-        workers.append({**({"provider": deployment["provider_contract"]["selection"]["provider"]} if deployment.get("provider_contract") else {}), "worker_id": one["worker_id"],
+        workers.append({**({"provider": deployment["provider_contract"]["selection"]["provider"]} if deployment.get("provider_contract") else {}),
+                        # 05C (SCH-3b): the worker's identity, resolved from
+                        # the model catalog at activation and frozen in this
+                        # generation; nothing persisted earlier is rewritten.
+                        **({"identity": worker_identity(one, catalog)} if deployment.get("provider_contract") else {}),
+                        # 05C (SCH-3c): and its cost tier; a model the
+                        # catalog does not know has none.
+                        **({"cost_tier": tier} if (tier := worker_cost_tier(one, catalog)) is not None else {}),
+                        "worker_id": one["worker_id"],
                         # W385695: AND A PUBLICATION WORKER IS IN THE
                         # PUBLICATION LANE, explicitly. It fell through to
                         # `implementation` here, which is the one mapping
@@ -8762,7 +8808,10 @@ def _pool_generation(job_store, given, resolved):
                 f"{would} and the configuration names "
                 f"{given['pool_generation']}; a deployment resuming against a "
                 f"pool that has moved on refuses before it activates one "
-                f"rather than after", category="refused",
+                f"rather than after. If this pool changed because the runtime "
+                f"or the model catalog changed (05C), re-derive the configured "
+                f"generation and start again: `baton-v12-stack pool refresh "
+                f"--instance <instance.json>`", category="refused",
                 code="operation-collision")
     return pool
 

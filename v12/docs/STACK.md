@@ -20,7 +20,7 @@ and `attempt logs|diagnostics`. The second step (S6b) put every Job verb on
 the first operand: `job list|status|label|unlabel|labels|tag|untag|tags|discussion`,
 `job thread open|post`, `job prerequisite add|remove`, `job prerequisites|dependents`,
 `job record bind|read|cite|verify`, `job decisions|approve|reject|integrated|satisfied-elsewhere|close`,
-`job create --schedule|submit|schedule`, and the Run verbs that act on the Job's
+`job create [--schedule]|revise|submit|schedule`, and the Run verbs that act on the Job's
 current Run: `job mark-done|cancel|cancel-status|take-manual-control|record-integration|decline-integration`.
 A Run UUID is never accepted where J goes; the refusal names the Job that owns
 it. The `work`, `record` and `disposition` families are gone. An old spelling
@@ -110,8 +110,44 @@ baton-v12-stack job create --help
 `run start-phase --help` shows both ordinary owner Start (selected by
 `--request-id`, with `--body`, `--candidate`, `--evidence`, `--provider` and
 `--verification`) and the research-container form. `job create --help`
-shows ordinary creation and `--mode manual`; help with either selector gives
+shows the parked form, ordinary creation and `--mode manual`; help with either selector gives
 the same complete forms. No store, instance or running service is needed for help.
+
+### Quick capture: parked `job create` and `job revise` (Job 015)
+
+`job create` without `--schedule` records a **parked** Job: a title, an
+objective, optional labels and its project, and no Run. It needs no worker and
+no running manager; a parked Job can be captured on an instance whose pool has
+no worker yet. `job schedule J` later starts its first Run, and that is where a
+stage no configured worker serves is refused, naming `pool add-worker`
+(owner ruling for the 015 cutover; `job create --schedule` checks the same).
+
+```sh
+"$INSTANCE/distro/baton-v12-stack" job create --instance "$INSTANCE/instance.json" --title 'Quick idea' \
+    --objective 'What the Job must achieve' --label idea --request-id "$(uuidgen)"
+"$INSTANCE/distro/baton-v12-stack" job create --instance "$INSTANCE/instance.json" --from ideas.txt
+"$INSTANCE/distro/baton-v12-stack" job revise J --instance "$INSTANCE/instance.json" \
+    --objective 'The sharper text' --request-id "$(uuidgen)"
+"$INSTANCE/distro/baton-v12-stack" job status J --instance "$INSTANCE/instance.json"
+```
+
+`--instance` may be omitted when the installed command's own instance is meant. `--project` names the
+project (UUID or name) and may be omitted when the instance has one. `--from
+FILE` records many Jobs: JSON (a list, or `{"jobs": [...]}`, each with `title`,
+`objective`, `request_id` and optional `labels`, `project`) or plain text, one
+Job per block separated by a line holding only `---`, each block starting with
+`title:`, `request-id:` and optional `project:`/`label:`/`labels:` header lines,
+then a blank line and the objective. The file is checked whole first; each Job
+is then recorded under its own request id and reports created, replayed or
+refused, and rerunning the file replays the recorded ones.
+
+`job revise J` records a new title, objective or both as the next objective
+revision; every earlier revision stays readable in `job status J`
+(`objective_history`), and `job schedule J` binds the current revision. Revision
+is for parked Jobs only: once a Job has a nominated Run, `job revise` refuses and
+names the exits (an owner ruling on the Run with `run thread ruling R`, or a
+successor Job with `job create` and `job close J`); a closed or archived Job keeps
+its text. The same `--request-id` with the same text replays.
 
 The other command families are `pool`, `catalog`, `scheduler`, `instance`,
 `admin` and `attempt`; each noun's `--help` lists its verbs. `attempt
@@ -1716,8 +1752,49 @@ stopped, add the worker in one command (04S S4):
 
 ```sh
 "$INSTANCE/distro/baton-v12-stack" pool add-worker claude-implementer-2 --instance "$INSTANCE/instance.json" \
-  --request-id <new-uuid> --role implementation --account <account>
+  --request-id <new-uuid> --role implementation --account <account> --model <model> --reported-identity <identity>
 ```
+
+Every worker names its model (05C). The model must be in the model catalog
+(`v12/python/src/baton_v12/job_manager/model-catalog.json`, bundled with the
+release), which gives its vendor, family and cost tier; an unknown model is
+refused, naming the entry to add to the instance overlay below. `pool check` lists each worker's
+`vendor/family/model`.
+
+The release catalog is part of the installed runtime and is never edited in
+place (an edited `distro/` makes every command refuse). To add or re-tier a
+model for one instance, write `$INSTANCE/config/model-catalog.json` with the
+same schema:
+
+```json
+{"schema": "baton.v12.model-catalog/1",
+ "models": [{"pattern": "gpt-7-nova*", "vendor": "openai", "family": "nova", "tier": 2, "fitted_for": []}]}
+```
+
+This entry is for a Codex worker: an entry's `vendor` must be the one the
+release catalog gives the worker's provider (`codex` is `openai`, `claude` is
+`anthropic`). Vendor decides required reviewer diversity, so the overlay can
+never change it: it may not carry `providers`, and an entry naming another
+vendor for a worker it matches (a relabelled or catch-all pattern) is refused
+at add-worker, `pool check`, activation and creation, naming the entry. Its
+entries override or extend the release catalog by pattern (tier, family,
+model, `fitted_for`, new models); it is checked on every read. A new worker with that model can then be added. For workers
+already configured, apply the edit with
+`"$INSTANCE/distro/baton-v12-stack" pool refresh --instance "$INSTANCE/instance.json"`
+and restart the stack: a worker's identity and cost tier are frozen in its
+pool generation, so the configured generation must be re-derived (`pool check`
+reports a stale one). `instance upgrade-runtime` re-derives it itself.
+
+**Cost tiers (05C, DESIGN SCH-3c).** A Run starts at tier 1 (cheap and fast)
+unless the owner names one: `job create … --tier N` or `job revise J --tier N`
+while the Job is parked, or `job replace-run J … --tier N` for a retry. A
+design phase may propose one (`tier`, `tier_reason` in its assignment). After
+two rounds whose findings repeat, or one unchanged candidate, the next
+implementation attempt moves to the next higher tier in the pool; a reviewer
+is always of at least the reviewed attempt's tier, and an instance with no
+such reviewer shows the Run as DECISION naming `pool add-worker`. `--fit KIND`
+records a Job's task kind (shown, not yet used). The index's TIER column shows
+a Run's current tier with `↑` when it escalated.
 
 It composes the worker with this build's defaults (the image fields from the
 `pool install-images` record named by `--images DIR` on the first worker, the
@@ -1728,8 +1805,9 @@ repeat. The first worker of an instance also names `--images`, `--network`,
 `--workspace-group` and `--verification`; later workers inherit them. Each
 worker is applied on its own: no role is required of a pool (owner
 2026-12-15), and `pool check --instance` reports a role no worker serves; a
-Job owing that stage is refused at creation, naming it (implementation choice,
-04S, pending owner confirmation). A
+Run owing that stage is refused when it is scheduled (`job schedule`, `job
+create --schedule`), naming it; a parked `job create` needs no worker (owner
+ruling, 015 cutover). A
 serving instance refuses, naming `instance stop`; the same
 `--request-id` replays. `--worker DOC` adds a document composed by hand with
 `pool compose-worker` (name `--credential-sources
@@ -1751,8 +1829,8 @@ share one name and one digest.
 **Remove.** `pool remove-worker <worker-id> --instance "$INSTANCE/instance.json"
 --request-id <new-uuid>` drops the worker from `install-inputs.json` and applies
 it the same way; a role left without a worker is reported by `pool check
---instance`, and a Job owing that stage is refused at creation, naming it
-(implementation choice, 04S, pending owner confirmation). To stop new Runs reaching it first, `pool close-worker
+--instance`, and a Run owing that stage is refused when it is scheduled, naming
+it (owner ruling, 015 cutover). To stop new Runs reaching it first, `pool close-worker
 <worker-id> --instance … --request-id … --reason …`. W02X: only LIVE Runs
 pin a worker. A Run that is done, closed or declined (as its Run store records
 it) keeps its binding and history, still naming the removed worker as its

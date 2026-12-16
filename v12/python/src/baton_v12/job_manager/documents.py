@@ -841,7 +841,7 @@ CONTRACTS = {
                       "attempt_id", "episodes", "corrections", "allocation",
                       "allocations", "gates", "receipts", "deferral",
                       "runtime", "exchange", "artifacts"),
-                     ("capacity_wait", "admission_impossible", "owner_start_required", "integration_hold", "settlement", "owner_start_history", "owner_starts", "owner_start_pending", "inbox_delivery", "attempt_diagnostics", "diagnostic_degradation", "selected_at", "settled_at", "result", "execution_job_id", "execution_cancellation", "review_verdict", "removal", "verifier_diagnostics", "attempt_cause_history")),
+                     ("capacity_wait", "admission_impossible", "worker_identity", "attempt_tier", "owner_start_required", "integration_hold", "settlement", "owner_start_history", "owner_starts", "owner_start_pending", "inbox_delivery", "attempt_diagnostics", "diagnostic_degradation", "selected_at", "settled_at", "result", "execution_job_id", "execution_cancellation", "review_verdict", "removal", "verifier_diagnostics", "attempt_cause_history")),
     # W102482 (00A) added the OPTIONAL `attempt_cause_history` member: each
     # NON-CURRENT attempt the episode history names, with its own attached
     # `runtime_id` and the retained per-attempt `diagnostics` and `removal`
@@ -871,7 +871,7 @@ CONTRACTS = {
                     "policy_digest", "test_scope", "terminal_policy",
                     "execution_limits", "stages"), ("cancellation",
                                                     "control", "created_at", "mode", "lifecycle", "budget", "closed_at",
-                                                    "integration", "integration_declined", "display_name", "project_binding", "archived", "archive_receipt", "control_mode", "manual_takeover", "owner_closure", "successful_done", "work_dependencies", "verification_profile", "superseded", "host", "review_rounds", "correction_hold", "superseded_attempts")),
+                                                    "integration", "integration_declined", "display_name", "project_binding", "archived", "archive_receipt", "control_mode", "manual_takeover", "owner_closure", "successful_done", "work_dependencies", "verification_profile", "superseded", "host", "review_rounds", "correction_hold", "superseded_attempts", "cost_tier", "fit")),
     # W385263 / M386422 added the OPTIONAL `integration` member: the owner's
     # integration receipt (`job_integration.record`), present only once it is
     # recorded. Optional and additive, so a reader that ignores it is unchanged.

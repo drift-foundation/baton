@@ -76,6 +76,9 @@ analysis = Analysis(
     binaries=[],
     datas=[(SCHEMA, os.path.join("baton_v12", "contracts", "schema")),
            (INSTRUCTIONS, os.path.join("baton_v12", "provider_policy")),
+           # 05C (SCH-3b/SCH-3c): the model catalog, read beside its module.
+           (os.path.join(HERE, "src", "baton_v12", "job_manager", "model-catalog.json"),
+            os.path.join("baton_v12", "job_manager")),
            (GUIDE, "docs"),
            # Beside the bundle's own resources, which is where
            # `build_stamp.stamped()` reads it when frozen.

@@ -131,20 +131,22 @@ class DeploymentDerivation:
                 if not found:
                     raise BindingRefusal(f"no configured implementation worker named {producer!r}")
             if not found:
-                # Implementation choice (04S), pending owner confirmation: no
-                # role is required of a pool (owner 2026-12-15), so a Job owing
-                # a stage no worker serves is refused HERE, before any effect,
-                # rather than admitted as a Run that waits. The 015 cutover
-                # moves this check to `job schedule` / nomination.
+                # No role is required of a pool (owner 2026-12-15, 04S), so a
+                # Run owing a stage no worker serves is refused HERE, before any
+                # effect, rather than admitted as a Run that waits. Owner ruling
+                # (015 cutover): this is the SCHEDULING check -- `job schedule`
+                # and `job create --schedule` bind here; a parked `job create`
+                # records no Run and needs no worker or role.
                 from tools import command_errors
                 raise BindingRefusal(
                     f"this instance configures no {kind!r} worker, and a Job "
                     f"with a {kind} stage that no worker can serve would "
                     f"never run. Add one with `" + command_errors.installed_line(
                         ["pool", "add-worker", "<worker-id>", "--instance", "<instance.json>", "--request-id",
-                         "<new-uuid>"] + (["--role", kind, "--account", "<account>"]
+                         "<new-uuid>"] + (["--role", kind, "--account", "<account>", "--model", "<model>", "--reported-identity", "<identity>"]
                                           if kind in ("implementation", "review") else ["--worker", "<document>"]))
-                    + "` before creating a Job that owes that stage; nothing was created")
+                    + "` before scheduling a Run that owes that stage; nothing was created or scheduled (a parked "
+                    "`job create` without --schedule needs no worker)")
             if kind in choices:
                 names = choices[kind]
                 if type(names) is not list or not names or any(type(name) is not str for name in names) or len(set(names)) != len(names):
@@ -327,11 +329,24 @@ class DeploymentDerivation:
     def add_reviewer_words():
         """05B: the one fix command both refusals below quote (tests parse it)."""
         return ["pool", "add-worker", "<worker-id>", "--instance", "<instance.json>", "--request-id",
-                "<new-uuid>", "--role", "review", "--account", "<account>"]
+                "<new-uuid>", "--role", "review", "--account", "<account>", "--model", "<model>",
+                "--reported-identity", "<identity>"]
 
-    @staticmethod
-    def _provider_of(worker):
-        return ((worker["deployment"].get("provider_contract") or {}).get("selection") or {}).get("provider")
+    def _provider_of(self, worker):
+        """05C (SCH-3b): the worker's VENDOR, the level required diversity
+        compares. Vendor is not overridable (05C review round 2): it is the
+        release catalog's for the worker, exactly what activation froze in
+        the pool generation, so creation and the scheduler never disagree.
+        An instance overlay entry relabelling the vendor is refused here too."""
+        from baton_v12.job_manager import model_catalog
+        destination = self._root if self._root.is_dir() else self._root.parent
+        selection = (worker["deployment"].get("provider_contract") or {}).get("selection") or {}
+        try:
+            catalog = model_catalog.for_instance(str(destination))
+            model_catalog.resolve(selection.get("provider"), selection.get("requested_model"), catalog)
+        except model_catalog.CatalogRefusal as refusal:
+            raise BindingRefusal(str(refusal)) from None
+        return model_catalog.release_vendor(selection.get("provider"), selection.get("requested_model"), catalog)
 
     def _admissible_review(self, lanes, diversity, producer):
         """05B (owner 2026-12-16): refuse, before any effect, a selection whose
@@ -366,13 +381,13 @@ class DeploymentDerivation:
             if not diverse:
                 runs = ", ".join(sorted({str(self._provider_of(r)) for r in independent}))
                 pinned = ("" if producer is not None or len(lanes.get("implementation", [])) < 2 else
-                          ", pin an implementation worker whose provider differs with --implementation-worker")
+                          ", pin an implementation worker whose vendor differs with --implementation-worker")
                 raise BindingRefusal(
                     f"--provider-diversity required cannot be met: {one['role']} worker {one['worker_id']!r} runs "
-                    f"{provider if provider is not None else 'an unrecorded provider'} and every eligible review "
-                    f"profile ({profiles}) runs {runs}, so this Job's review could never be admitted. Fix: change or "
-                    f"drop --review-profile to include a reviewer of another provider, add a reviewer of another "
-                    f"provider with `" + command_errors.installed_line(self.add_reviewer_words())
+                    f"{'vendor ' + provider if provider is not None else 'an unrecorded vendor'} and every eligible review "
+                    f"profile ({profiles}) runs vendor {runs}, so this Job's review could never be admitted. Fix: change or "
+                    f"drop --review-profile to include a reviewer of another vendor, add a reviewer of another "
+                    f"vendor with `" + command_errors.installed_line(self.add_reviewer_words())
                     + "`" + pinned + ", or use --provider-diversity preferred; nothing was created")
 
     def _profile_choices(self, kind, found, choices, diversity):

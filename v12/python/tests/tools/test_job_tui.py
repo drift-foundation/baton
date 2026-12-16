@@ -3701,6 +3701,31 @@ class ColumnHeader(unittest.TestCase):
         for line in shown:
             self.assertEqual(header.index(' | '), line.index(' | '), (header, line))
 
+    def test_the_tier_column_shows_the_current_tier_and_its_escalation_marker(self):
+        """05C (SCH-3c): TIER after P/A/R; `↑` when the Run escalated; blank
+        for an untiered Run, and no column when no Run is tiered."""
+        jobs = [dict(one) for one in self.doc['jobs']]
+        jobs[0]['cost_tier'] = {'start': 1, 'start_reason': 'start', 'current': 3, 'escalated': True, 'history': []}
+        self.fed.next = dict(self.doc, jobs=jobs)
+        read(self.session)
+        painted, shown = self.shown_rows(200)
+        header = painted.lines[3]
+        line = next(one for one in shown if '3↑' in one)
+        self.assertEqual(header.index('TIER'), line.index('3↑'), (header, line))
+        self.assertLess(header.index('P/A/R'), header.index('TIER'))
+        self.assertLess(header.index('TIER'), header.index(' M ') + 1)
+        untiered = [one for one in shown if '3↑' not in one and not one.endswith(job_tui.ABSENT)]
+        for one in untiered:
+            self.assertEqual(one[header.index('TIER'):header.index('TIER') + 4], '    ', (header, one))
+        # No tiered Run: no TIER column.
+        self.fed.next = self.doc
+        read(self.session)
+        self.assertNotIn('TIER', self.shown_rows(200)[0].lines[3])
+        self.assertEqual(job_tui._title('tier', 2), 'T')
+        self.assertEqual(job_tui._title('project', 3), 'PRJ')
+        self.assertEqual(job_tui._title('team', 2), 'TM')
+        self.assertIn('TIER:', job_tui.HELP)
+
     def test_the_header_and_rule_stay_pinned_while_the_rows_scroll(self):
         self.fed.next = dict(self.doc, jobs=[queued_job('scroll-%02d-0000-4000-8000-000000000000' % one) for one in range(30)])
         read(self.session)

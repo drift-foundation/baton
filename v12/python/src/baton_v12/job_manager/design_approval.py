@@ -86,8 +86,18 @@ def _generation(custody, attempt):
 
 def proposal(store, custody, job_id, assignment):
     """Display the complete operands before an owner approves them."""
-    assignment = boundaries.document(assignment, 'implementation assignment', required=('statement', 'scope', 'verification'))
+    assignment = boundaries.document(assignment, 'implementation assignment', required=('statement', 'scope', 'verification'),
+                                     optional=('tier', 'tier_reason'))
     main_thread._text(assignment['statement'])
+    # 05C (SCH-3c, clarification 8): a design may propose the code phase's
+    # starting cost tier with a one-line reason; recorded at approval, and an
+    # owner --tier always overrides it.
+    if 'tier' in assignment or 'tier_reason' in assignment:
+        from . import cost_tier
+        cost_tier.check_tier(assignment.get('tier'), 'a design-proposed tier')
+        reason = assignment.get('tier_reason')
+        if type(reason) is not str or not reason.strip() or '\n' in reason or len(reason) > 200:
+            refuse('a design-proposed tier carries tier_reason, one nonblank line of at most 200 characters')
     templates._scope(assignment['scope'], job_id)
     creation._verification(assignment['verification'])
     state = continuation(store, job_id)

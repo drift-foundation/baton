@@ -38,6 +38,10 @@ STEPS = dict(
     status='baton-v12-stack job status {job} --instance {instance}',
     register=('baton-v12-stack catalog register-project --instance INSTANCE --project NEW_UUID --name NAME'
               ' --team TEAM_UUID --source SOURCE --request-id NEW_UUID'),
+    # 05C (SCH-3c): a parked Job's tier and kind; a scheduled Job's retry at a tier.
+    revise_tier='baton-v12-stack job revise {job} --instance {instance} --tier 2 --fit KIND --request-id NEW_UUID',
+    replace_tier=('baton-v12-stack job replace-run {job} --instance {instance} --expect-run {run} --reason REASON'
+                  ' --tier 2 --request-id NEW_UUID'),
 )
 
 
@@ -55,6 +59,12 @@ def _parser(prog, *, revise):
     parser.add_argument('--objective', help='what the Job must achieve'
                         + ('; omitted keeps the current objective' if revise else ''))
     command_errors.request_id(parser)
+    # 05C (SCH-3c): the owner's starting cost tier and the Job's reserved task kind.
+    parser.add_argument('--tier', type=int, help='the starting cost tier (1 cheap and fast .. the model catalog\'s '
+                        'highest); omitted, a design phase\'s proposal or 1. An owner tier always wins'
+                        + ('; omitted keeps the current one' if revise else ''))
+    parser.add_argument('--fit', help='the Job\'s task kind, a short slug (reserved: shown, not yet used to pick '
+                        'workers)' + ('; omitted keeps the current one' if revise else ''))
     if not revise:
         parser.add_argument('--label', dest='labels', action='append', default=[], help='an ordinary label (repeatable)')
         parser.add_argument('--project', help='project UUID or name; omitted selects the only registered project')
@@ -220,6 +230,10 @@ def create_main(argv, *, prog='baton-v12-stack job create', stream=None):
         if args.title is not None or args.objective is not None or args.request_id is not None or args.labels or args.project is not None:
             raise command_errors.CommandRefusal('--from FILE carries each Job\'s title, objective, request id, labels and '
                                                 'project; drop --title/--objective/--request-id/--label/--project')
+        if args.tier is not None or args.fit is not None:
+            raise command_errors.CommandRefusal('--tier and --fit name one Job; record the file\'s Jobs, then set each '
+                                                'with `' + STEPS['revise_tier'].format(job='J', instance=args.instance)
+                                                + '`')
         entries = read_file(args.source_file)
     else:
         missing = [flag for flag, value in (('--title', args.title), ('--objective', args.objective),
@@ -228,13 +242,15 @@ def create_main(argv, *, prog='baton-v12-stack job create', stream=None):
             raise command_errors.CommandRefusal(prog + ' requires ' + ', '.join(missing) + ' (or --from FILE)')
         entries = [_entry(dict(title=args.title, objective=args.objective, request_id=args.request_id,
                                labels=args.labels, project=args.project), 'job create')]
+    _check_tier_fit(args)
     selector_path, owner, opened = _open(args.instance)
     results, refused = [], 0
     with opened as authority:
         for entry in entries:
             try:
                 state, receipt = capture_one(authority, owner, entry)
-                results.append(dict(state=state, request_id=entry['request_id'], receipt=receipt))
+                tiered = _record_tier_fit(selector_path, receipt['work_id'], args, 'job create')
+                results.append(dict(state=state, request_id=entry['request_id'], receipt=dict(receipt, **tiered)))
             except Refusal as exc:
                 if args.source_file is None:
                     raise
@@ -246,7 +262,7 @@ def create_main(argv, *, prog='baton-v12-stack job create', stream=None):
         if result['state'] == 'refused':
             print('refused ' + result['request_id'] + ' (' + result['title'] + '): ' + result['reason'], file=stream)
         else:
-            print(_line(result['state'], result['receipt'], selector_path), file=stream)
+            print(_line(result['state'], result['receipt'], selector_path) + _tier_fit_text(result['receipt']), file=stream)
     if args.json:
         print(json.dumps(results if args.source_file is not None else results[0]['receipt'], sort_keys=True), file=stream)
     if refused:
@@ -261,18 +277,92 @@ def revise_main(argv, *, prog='baton-v12-stack job revise', stream=None):
     args = _parser(prog, revise=True).parse_args(argv)
     if args.request_id is None:
         raise command_errors.CommandRefusal(prog + ' requires --request-id: ' + REQUEST_ID_HELP)
-    if args.title is None and args.objective is None:
-        raise command_errors.CommandRefusal(prog + ' requires --title, --objective or both')
+    if args.title is None and args.objective is None and args.tier is None and args.fit is None:
+        raise command_errors.CommandRefusal(prog + ' requires --title, --objective, --tier or --fit')
     _request_id(args.request_id, prog)
+    _check_tier_fit(args)
     selector_path, owner, opened = _open(args.instance)
     with opened as authority:
-        receipt = authority.revise_work(owner, work=args.work, operation_id=args.request_id,
-                                        display_name=args.title, objective=args.objective)
+        if args.title is None and args.objective is None:
+            receipt = _parked(authority, args.work, selector_path)
+        else:
+            receipt = authority.revise_work(owner, work=args.work, operation_id=args.request_id,
+                                            display_name=args.title, objective=args.objective)
+    receipt = dict(receipt, **_record_tier_fit(selector_path, receipt['work_id'], args, 'job revise'))
     if args.json:
         print(json.dumps(receipt, sort_keys=True), file=stream)
+    elif args.title is None and args.objective is None:
+        print('revised Job ' + str(receipt.get('display_id')) + ' (' + receipt['work_id'] + ')'
+              + _tier_fit_text(receipt) + '; `'
+              + STEPS['status'].format(job=receipt.get('display_id') or receipt['work_id'], instance=selector_path)
+              + '` shows it', file=stream)
     else:
         print('revised Job ' + str(receipt.get('display_id')) + ' (' + receipt['work_id'] + ') to revision '
               + str(receipt['revision']) + ': ' + receipt['display_name'] + '; `'
               + STEPS['status'].format(job=receipt.get('display_id') or receipt['work_id'], instance=selector_path)
-              + '` shows every revision', file=stream)
+              + '` shows every revision' + _tier_fit_text(receipt), file=stream)
     return 0
+
+
+# -- 05C (SCH-3c): the owner's starting tier and the reserved task kind --------
+
+def _check_tier_fit(args):
+    """Refused before anything is recorded."""
+    from baton_v12.contracts import ContractRefusal
+    from baton_v12.job_manager import cost_tier
+    try:
+        if args.tier is not None:
+            cost_tier.check_tier(args.tier)
+        if args.fit is not None:
+            cost_tier.check_fit(args.fit)
+    except ContractRefusal as refusal:
+        raise command_errors.CommandRefusal(refusal.message + '; nothing was recorded') from refusal
+
+
+def _parked(authority, work, selector_path):
+    """A tier/fit-only revision: the Job must be captured, open and parked."""
+    from baton_v12.authority import Refusal
+    work_id = authority.resolve_work(work)
+    shown = authority.work_display_id(work_id) or work_id
+    captured = authority.work_capture(work_id)
+    selected = authority.work_selection(work_id)
+    if captured is None or selected is not None:
+        run = authority.job_runs(work_id)['selected_job_id'] if selected is not None else None
+        raise Refusal('Job ' + shown + ' is not a parked Job, and its tier and kind are revised only while parked; '
+                      'retry a scheduled Job at another tier with `'
+                      + STEPS['replace_tier'].format(job=shown, instance=selector_path, run=run or 'RUN') + '`')
+    return dict(work_id=work_id, display_id=authority.work_display_id(work_id))
+
+
+def _record_tier_fit(selector_path, work_id, args, origin):
+    """Journal --tier/--fit in the Job store, keyed by the Job; {} when neither."""
+    if args.tier is None and args.fit is None:
+        return {}
+    from baton_v12.job_manager import JobStore, cost_tier
+    from tools import instance
+    from tools.job_manager import _utc_clock
+    selector = instance.read(selector_path)
+    recorded = {}
+    with JobStore.open(selector['job_store'], authority_uuid=selector['authority_uuid'],
+                       incarnation='owner-job-tier', clock=_utc_clock()) as store:
+        if args.tier is not None:
+            recorded['tier'] = cost_tier.record_owner_tier(store, work_id=work_id, tier=args.tier,
+                                                           request_id=args.request_id, origin=origin)['tier']
+        if args.fit is not None:
+            recorded['fit'] = cost_tier.record_fit(store, work_id=work_id, fit=args.fit,
+                                                   request_id=args.request_id, origin=origin)['fit']
+    return recorded
+
+
+def _tier_fit_text(receipt):
+    said = (('; starting cost tier ' + str(receipt['tier'])) if 'tier' in receipt else '') \
+        + (('; task kind ' + str(receipt['fit'])) if 'fit' in receipt else '')
+    return said
+
+
+def main(argv, *, verb, prog=None, stream=None):
+    """The installed entry: `job create` without --schedule (`verb` create)
+    and `job revise J` (`verb` revise)."""
+    if verb == 'create':
+        return create_main(argv, prog=prog or 'baton-v12-stack job create', stream=stream)
+    return revise_main(argv, prog=prog or 'baton-v12-stack job revise', stream=stream)

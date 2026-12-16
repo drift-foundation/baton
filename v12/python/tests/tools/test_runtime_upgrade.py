@@ -124,6 +124,18 @@ class TheRuntimeIsReplacedAndEverythingElseIsKept(Fixture):
         self.assertFalse((Path(self.destination) / runtime_upgrade.INTENT).exists())
         self.assertIn("retired runtime kept at", said_out)
 
+    def test_the_pool_generation_is_re_derived_by_the_runtime_installed(self):
+        """05C review R1: a new runtime may mint a new pool document (worker
+        identity and cost tier frozen from its model catalog), so the upgrade
+        re-derives the configured generation (`pool.rederive`) before it
+        completes; start then activates it."""
+        from tools import pool
+        with mock.patch.object(pool, "rederive", return_value=None) as rederive:
+            code, said_out = self.upgrade()
+        self.assertEqual(code, 0, said_out)
+        rederive.assert_called_once()
+        self.assertEqual(rederive.call_args.args, (self.places["destination"],))
+
     def test_a_repeat_is_an_ordinary_unchanged_answer(self):
         self.upgrade()
         code, said_out = self.upgrade()

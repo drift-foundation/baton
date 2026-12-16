@@ -378,7 +378,7 @@ class RefusalCommandsParse(unittest.TestCase):
         self.assertIn(argv[0], stack_command.COMMANDS, command)
         if argv[0] == 'job':
             row = max((row for row in cli_renames.RENAMES if tuple(argv[:len(row.new)]) == row.new), key=lambda row: len(row.new))
-            parser = job_command.owning_parser(row)
+            parser = job_command.owning_parser(row, argv[len(row.new):])
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 try:
                     parser.parse_args(argv[len(row.new):])
@@ -608,7 +608,7 @@ class JobFinish(JobArchiveCase):
         return self.stack("job", verb, self.display(1), "--instance", self.selector, *argv)
 
     def finish(self, *argv):
-        code, out, err = self.cmd("finish", *argv)
+        code, out, err = self.cmd("finish", "--json", *argv)
         self.assertEqual(code, 0, err)
         return json.loads(out)
 
@@ -649,6 +649,7 @@ class JobFinish(JobArchiveCase):
         commit = self.land("A batch of host fixes (" + self.display(0) + ", " + self.display(1) + ")")
         answer = self.finish()
         self.assertEqual((answer["outcome"], answer["commit"], answer["evidence_from"]), ("satisfied-elsewhere", commit, "commit subject"))
+        self.assertEqual(answer["matched_subject"], "A batch of host fixes (" + self.display(0) + ", " + self.display(1) + ")")
         self.assert_archived()
 
     def test_an_unprovable_host_fix_refuses_naming_the_one_missing_operand(self):
@@ -801,6 +802,73 @@ class JobFinish(JobArchiveCase):
         self.assert_archived()
         self.assertEqual(self.finish(*named.split()[3:])["result"], "already finished and archived")
 
+    def test_the_commit_trailer_counts_only_this_jobs_id_in_the_final_parentheses(self):
+        from tools import job_finish
+        subject = "Closed Jobs archive in one step (050, 055, 05B, 059, 05A, 05D; SCH-3b, SCH-3c)"
+        for one in ("050", "05D", "055", "SCH-3b", "SCH-3c"):
+            self.assertTrue(job_finish.subject_names(subject, one), one)
+        for one in ("SCH-3", "05", "0AB", "Closed", "archive"):
+            self.assertFalse(job_finish.subject_names(subject, one), one)
+        self.assertTrue(job_finish.subject_names("Fix (057 ,058)", "058"))
+        self.assertTrue(job_finish.subject_names("Fix (057; 058)  ", "057"))
+        # A Job id outside the final parentheses is not a trailer entry.
+        self.assertFalse(job_finish.subject_names("Fix 050 properly (051)", "050"))
+        self.assertFalse(job_finish.subject_names("Fix (050) then more", "050"))
+        self.assertFalse(job_finish.subject_names("Fix (050) (051)", "050"))
+        self.assertFalse(job_finish.subject_names("No trailer at all", "050"))
+
+    def test_the_default_output_is_one_human_line_per_job_and_json_is_opt_in(self):
+        self.grant()
+        self.host_run()
+        subject = "Host fixes (" + self.display(0) + "; " + self.display(1) + ", SCH-3b)"
+        commit = self.land(subject)
+        code, out, err = self.cmd("finish")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, self.display(1) + ": finished: satisfied-elsewhere at " + commit[:8] + " (commit subject match: "
+                         + subject + "), archived\n")
+        code, out, err = self.cmd("finish")
+        self.assertEqual((code, out), (0, self.display(1) + ": already finished and archived\n"))
+        for verb, line in (("restore", ": restored"), ("restore", ": already visible (not archived)"), ("archive", ": archived"),
+                           ("archive", ": already archived")):
+            code, out, err = self.cmd(verb)
+            self.assertEqual((code, out), (0, self.display(1) + line + "\n"), err)
+        code, out, err = self.cmd("archive", "--json")
+        self.assertEqual(json.loads(out)["result"], "already archived")
+
+    def test_a_remembered_repository_that_is_gone_is_said_so(self):
+        import shutil
+        from tools import instance, job_finish
+        self.grant()
+        self.host_run()
+        gone = Path(self.root, "gone-main")
+        self.git(self.source, "clone", "-q", str(self.source), str(gone))
+        job_finish.remember_repository(instance.read(self.selector), str(gone))
+        shutil.rmtree(gone)
+        commit = self.land("Host fix (" + self.display(1) + ")")
+        code, out, err = self.cmd("finish")
+        self.assertEqual(code, 0, err)
+        self.assertIn("skipped remembered repository " + str(gone) + " (path is gone)", out)
+
+    def test_a_cancelled_run_without_a_candidate_finishes_elsewhere_with_a_commit_and_a_live_run_refuses(self):
+        from unittest import mock
+        from tools import instance
+        self.grant()
+        self.start()
+        commit = self.land("The fix landed by hand")
+        code, out, err = self.cmd("finish", "--commit", commit)
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("job cancel " + self.display(1), err)
+        self.assertEqual(self.closure()["status"], "open")
+        # `job cancel` needs no --instance: it defaults to the command's own.
+        with mock.patch.object(instance, "own_selector", return_value=self.selector):
+            code, out, err = self.stack("job", "cancel", self.display(1), "--reason", "fix landed elsewhere")
+        self.assertEqual(code, 0, err)
+        answer = self.finish("--commit", commit)
+        self.assertEqual((answer["outcome"], answer["commit"], answer["archived"]), ("satisfied-elsewhere", commit, True))
+        self.assertEqual((self.closure()["status"], self.closure()["outcome"]), ("closed", "satisfied-elsewhere"))
+        self.assert_archived()
+        self.assertEqual(self.finish()["result"], "already finished and archived")
+
     def test_decisions_takes_only_j_and_agrees_with_status(self):
         self.start()
         code, out, err = self.cmd("decisions")
@@ -818,7 +886,7 @@ class JobFinish(JobArchiveCase):
         self.satisfied_elsewhere()
         for verb, result in (("archive", "archived"), ("archive", "already archived"), ("restore", "restored"),
                              ("restore", "already visible (not archived)")):
-            code, out, err = self.cmd(verb)
+            code, out, err = self.cmd(verb, "--json")
             self.assertEqual(code, 0, err)
             self.assertEqual(json.loads(out)["result"], result)
         code, out, err = self.stack("manager", "archive-work", "--instance", self.selector, "--job", self.display(1), "--request-id", str(uuid4()))

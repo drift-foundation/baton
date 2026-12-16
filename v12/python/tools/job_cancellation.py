@@ -112,14 +112,14 @@ def execute(command, selector_path, *, job_id, reason=None, clock=None):
 def main(argv, *, clock=None, stream=None):
     parser = command_errors.ArgumentParser(prog="manager cancellation")
     parser.add_argument("command", choices=COMMANDS)
-    parser.add_argument("--instance", required=True,
-                        help="installed instance.json selector")
+    parser.add_argument("--instance", default=None,
+                        help="installed instance.json selector (default: this command's own instance)")
     parser.add_argument("--job", required=True, help="the Job to cancel")
     parser.add_argument("--reason", default=None,
                         help="the operator's own reason; required by "
                              "cancel-job and refused by cancel-status")
     args = parser.parse_args(argv)
-    args.instance = instance.selector_path(args.instance)
+    args.instance = instance.selector_path(args.instance if args.instance is not None else instance.own_selector())
     if args.command == "cancel-job" and args.reason is None:
         parser.error("cancel-job needs --reason")
     if args.command == "cancel-status" and args.reason is not None:

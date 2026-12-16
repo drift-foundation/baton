@@ -460,6 +460,24 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
                 + " is kept for the next attempt.")
         if batch:
             policy.publish(document, batch)
+        # 05C review R1: THE POOL GENERATION IS RE-DERIVED BY THE RUNTIME NOW
+        # INSTALLED (this one): a worker's identity and cost tier are frozen
+        # in its pool generation from the model catalog, so a new runtime may
+        # mint a new pool document, and start refuses a configuration naming
+        # the old generation. Idempotent: a rerun re-derives nothing.
+        # A configuration this runtime cannot re-derive does not stop the
+        # upgrade: start would name the same fault, and the fix is said here.
+        from tools import pool as pools
+        from tools.fresh_attempt_ports import DeploymentBinding as _Binding
+        from baton_v12.contracts import ContractRefusal as _Refused
+        from baton_v12.job_manager.model_catalog import CatalogRefusal as _Uncatalogued
+        try:
+            with (nullcontext() if wanted else _Binding(Path(places["destination"]))._publishing(runtime_upgrade=True)):
+                pools.rederive(places["destination"], stream=stream)
+        except (_Refused, _Uncatalogued, pools.PoolRefusal, ValueError, OSError) as refusal:
+            print("pool      generation not re-derived (" + (getattr(refusal, "message", None) or str(refusal))
+                  + "); after correcting it run `" + places["command"] + " pool refresh --instance "
+                  + places["instance"] + "` before starting", file=stream)
         current = instance.read(place)
         if current["runtime"]["digest"] != new:
             instance.publish(place, dict(current, identity=intent["to"]["identity"],

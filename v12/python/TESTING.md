@@ -1551,3 +1551,52 @@ title, pinning while the rows scroll and the detail phase titles. Changed
 expectations in the same module: rows and the selected line moved down by the
 two header lines (`JobUuidColumn`, `RecordedNames`, `TheList` case 02 and
 `LayoutNomination.shown_rows`). No registry change.
+
+## Parked `job create` and `job revise` installed (Job 015 cutover)
+
+`tests.tools.test_job_capture_command.TheInstalledCommand` (`tools-pure`) drives
+the installed router: parked `job create` and `job revise J` (history in `job
+status J`), the help of both forms, create → revise → `job schedule J` binding
+the current revision and the refused revise afterwards, and the role check moved
+to scheduling (a parked create needs no worker). `EveryNamedCommandParses` now
+parses the `create` step under the router too; the release-router helper in
+`tests.tools.test_terminal_job_archive` selects `job create`'s parked form when
+`--schedule` is absent. No registry change.
+
+## Reviewer choice by worker identity (Job 05C-1)
+
+`tests.tools.test_reviewer_identity` (`tools-pure`, registered in
+`tools/parallel_test.py`) covers several things:
+- the model catalog's glob matching, first-match rule and refusals;
+- the identity frozen at pool activation;
+- SCH-3b's rank order, over real job stores;
+- the vendor floor (two Codex subscriptions never satisfy required diversity);
+- the pre-05C provider preference of an older pool generation;
+- the attempt identity status member and its detail line.
+
+Changed expectations:
+- `test_pool_apply`: every worker names a catalogued `--model`, and `pool check` lists each worker's identity;
+- `test_sticky_worker_assignment` and `test_wait_states`: required-diversity causes name the vendor, and the add-worker fix names `--model`.
+- `test_release_onboarding`: its add-worker calls name `--model`/`--reported-identity`.
+
+Review round 1 additions:
+- `test_pool_apply.ANewRuntimeOrCatalogReMintsThePoolGeneration`: a generation activated without identity is re-derived by `pool refresh` (and `pool check` names it), then activated; a catalog overlay edit is picked up the same way.
+- `test_pool_apply`: the unknown-model refusal names the instance overlay `<instance>/config/model-catalog.json`, and writing it admits the model.
+- Review round 2: `test_pool_apply.TheOverlayCannotChangeAVendor`: an overlay relabelling a model's vendor, an overlay `providers` map and an `"*"` catch-all of another vendor are each refused at add-worker, `pool check`, activation (`ContractRefusal`) and creation (`BindingRefusal`), naming the overlay; a same-vendor catch-all only re-tiers. The overlay-fix test's entry now names the worker's provider vendor.
+- `test_runtime_upgrade`: `instance upgrade-runtime` re-derives the configured pool generation.
+
+## Cost tiers and escalation (Job 05C-2)
+
+`tests.job_manager.test_cost_tier` (`job_manager`, registered in `tools/parallel_test.py`) drives SCH-3c over the real
+custody provider and Job store with a real pool activation and real reservations: the starting tier and its
+nearest-higher/lower fallback, the owner tier, untiered pools and pre-05C Runs, the review floor (a DECISION when no
+reviewer meets it, a wait when one is busy), escalation after two repeated-findings rounds (rebinding implementation
+and re-picking a reviewer below the new tier), an unchanged candidate escalating below the top tier and holding (054)
+at it, and the design-proposed tier.
+
+Changed or added expectations:
+- `test_job_capture_command`: `job create`/`job revise --tier --fit` record and validate; revise names the new operands.
+- `test_job_runs_workflow`: `job replace-run --tier` journals the owner tier for the successor.
+- `test_job_tui.ColumnHeader`: the TIER column, its `↑` marker, its absence without a tiered Run, and PRJ/TM titles.
+- `test_pool_apply.PoolCheckSaysTheTiers`: each worker's tier and the "no workers below tier N" note.
+- Review round 1: `test_cost_tier.Escalation` adds an unchanged candidate taking the 054 hold when the higher tier is hard-excluded (the top tier is read over the plan's eligible set), and rounds with empty findings never counting as repeats.

@@ -78,8 +78,8 @@ Run, else the selected Run); `--run R` names another Run of the same Job.
 A MANUAL research container belongs to no Job and closes with
 `run close R --instance I` (the old close-job operands and replay); the
 `manager close-job` refusal names `run close R` for such a Run and <!-- refused-example -->
-`job close J` otherwise, and `run close` refuses a Run that has a Job. `job create` requires `--schedule` in this release
-(creation with zero Runs is not installed yet).
+`job close J` otherwise, and `run close` refuses a Run that has a Job. `job create` without `--schedule`
+records a parked Job with no Run (Job 015); `job revise J` records a new revision of a parked Job's text.
 
 S6c moved every Run verb to `run VERB R`: R is the Run's full UUID, the
 first operand after the verb (`run thread read R`, `run start-phase R`,

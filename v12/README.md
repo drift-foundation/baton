@@ -39,9 +39,12 @@ and `J`/`R` are a Job's display ID and a Run's UUID.
    [INSTALL.md](INSTALL.md#provider-accounts-and-the-broker) and
    [Broker accounts](docs/BROKER-ACCOUNTS.md).
 5. **Workers.** With the instance stopped,
-   `baton-v12-stack pool add-worker claude-acme-impl --instance I --request-id <new-uuid> --role implementation --account claude-acme --images /abs/image-state --network <worker network> --workspace-group <group> --verification 'sh tests/verify.sh'`,
+   `baton-v12-stack pool add-worker claude-acme-impl --instance I --request-id <new-uuid> --role implementation --account claude-acme --model claude-sonnet-5-5 --reported-identity claude-sonnet-5-5 --images /abs/image-state --network <worker network> --workspace-group <group> --verification 'sh tests/verify.sh'`,
    then a reviewer with
-   `baton-v12-stack pool add-worker claude-acme-review --instance I --request-id <new-uuid> --role review --account claude-acme`;
+   `baton-v12-stack pool add-worker claude-acme-review --instance I --request-id <new-uuid> --role review --account claude-acme --model claude-opus-5-5 --reported-identity claude-opus-5-5`;
+   a model the release's model catalog does not know goes in the instance's own overlay
+   `<instance>/config/model-catalog.json` (see [INSTALL.md](INSTALL.md#add-workers); apply it to configured
+   workers with `baton-v12-stack pool refresh --instance I`);
    `baton-v12-stack pool check --instance I` says whether the pool can schedule, and
    `baton-v12-stack pool remove-worker W --instance I --request-id <new-uuid>` removes one.
 6. **Register the project.** `baton-v12-stack catalog register-team --instance I --team T --name 'My team' --request-id first-team`,
@@ -49,6 +52,10 @@ and `J`/`R` are a Job's display ID and a Run's UUID.
    See [INSTALL.md](INSTALL.md#register-the-project-and-create-the-first-run).
 7. **Start and watch.** `baton-v12-stack instance start --instance I`, then
    `baton-v12-stack tui --instance I` (or `baton-v12-stack monitor --instance I`).
+   Capture ideas quickly as parked Jobs, no Run and no worker needed:
+   `baton-v12-stack job create --instance I --title T --objective TEXT --request-id <new-uuid>`
+   (`job revise J` sharpens one, `job schedule J` starts it; `baton-v12-stack job create --help`
+   shows the parked form and `--from FILE` for many).
 8. **First Job.** Create it with `job create --schedule` as shown in
    [INSTALL.md](INSTALL.md#register-the-project-and-create-the-first-run), and follow it
    with `baton-v12-stack job status J --instance I` and the TUI. The TUI's Job headline

@@ -200,9 +200,10 @@ def search_hits(view, query):
 # 04W: the `?` key's answer: what each row marker and cell means, then the keys.
 # 058 (owner ruling 2026-12-16): the bottom bars carry keys only; every legend
 # and state explanation lives here.
-HELP = ("Row: > marks the selected row; Job ID; name; project | team; progress; M manual (blank: automatic, or no Run); "
+HELP = ("Row: > marks the selected row; Job ID; name; project | team; progress; tier; M manual (blank: automatic, or no Run); "
         "status (· its short reason). An ID followed by '— not in the current snapshot' is a selected Job the latest reading no longer has. "
         + job_observation.PROGRESS_LEGEND + ". host/<phase>: a host Run and its open host phase. Blank progress: no phase started yet. "
+        + job_observation.TIER_LEGEND + ". "
         "? marks a contradiction or damaged value. Keys:" + LIST_KEYS)
 
 
@@ -482,10 +483,17 @@ def _list_columns(view, columns, prefix_width):
 
 def _list_layout(view, columns):
     """The index's column widths, shared by its rows and its header:
-    (prefixes, prefix, name, project, team, progress)."""
+    (prefixes, prefix, name, project, team, progress, tier).
+
+    05C: the TIER column sits after the progress column; it is as wide as its
+    widest cell and at least its title, and is paid for exactly as the
+    progress column is, from the name, project and team. A view whose rows
+    carry no tier cell (parked Jobs only) drops it."""
     prefixes = {key: _row_prefix(key, seen.get("work_display")) for key, seen, _ in view.jobs}
     prefix_width = max(3, max(map(len, prefixes.values()), default=0))
-    return (prefixes, prefix_width) + tuple(_list_columns(view, columns, prefix_width))
+    tier = max((len(seen.get("tier") or "") for _, seen, _ in view.jobs), default=0)
+    tier = max(tier, len(COLUMN_TITLES["tier"][0])) if tier else 0
+    return (prefixes, prefix_width) + tuple(_list_columns(view, columns - (tier + 2 if tier else 0), prefix_width)) + (tier,)
 
 
 # 05D (owner, 2026-12-16): the index's column titles, each a short idea of
@@ -493,10 +501,11 @@ def _list_layout(view, columns):
 # column lists its titles longest first; the header shows the first that fits
 # the column's width this frame, else the first letters of the shortest. A
 # column the layout drops (no progress cell on any row) drops its title too.
-# 05C's TIER column joins as one more entry here and in `_list_blocks`.
-COLUMN_TITLES = {"id": ("ID",), "name": ("JOB",), "project": ("PROJECT", "PROJ"),
-                 "team": ("TEAM",), "progress": ("P/A/R", "PAR"), "control": ("M",),
-                 "status": ("STATE",), "phase": ("PHASE",)}
+# 05C: the TIER column; PROJECT and TEAM gain narrow titles (PRJ, TM) so a
+# column cut to 3 or 2 characters keeps a readable title.
+COLUMN_TITLES = {"id": ("ID",), "name": ("JOB",), "project": ("PROJECT", "PROJ", "PRJ"),
+                 "team": ("TEAM", "TM"), "progress": ("P/A/R", "PAR"), "tier": ("TIER", "T"),
+                 "control": ("M",), "status": ("STATE",), "phase": ("PHASE",)}
 RULE = "-"
 
 
@@ -508,12 +517,13 @@ def _title(column, width):
 def _list_header(view, columns):
     """The index's pinned header line and the rule beneath it, aligned with
     `_list_blocks`' rows at this width."""
-    _, prefix_width, name_width, project_width, team_width, progress_width = _list_layout(view, columns)
+    _, prefix_width, name_width, project_width, team_width, progress_width, tier_width = _list_layout(view, columns)
     line = ("  " + _title("id", prefix_width).ljust(prefix_width) + " "
             + _title("name", name_width).ljust(name_width) + "  "
             + _title("project", project_width).rjust(project_width) + " | "
             + _title("team", team_width).rjust(team_width) + "  "
             + (_title("progress", progress_width).ljust(progress_width) + "  " if progress_width else "")
+            + (_title("tier", tier_width).ljust(tier_width) + "  " if tier_width else "")
             + _title("control", 1) + " " + _title("status", columns))
     return [_cut(line, columns), RULE * columns]
 
@@ -522,7 +532,7 @@ def _list_blocks(state, view, columns):
     blocks, selected, highlights = [], None, []
     line_at = 0
     present = {one[0]: one for one in view.jobs}
-    prefixes, prefix_width, name_width, project_width, team_width, progress_width = _list_layout(view, columns)
+    prefixes, prefix_width, name_width, project_width, team_width, progress_width, tier_width = _list_layout(view, columns)
     for index, job_id in enumerate(_entries(view.ids(), state.job_id, state.job_at)):
         mark = "> " if job_id == state.job_id else "  "
         if job_id == state.job_id:
@@ -549,6 +559,7 @@ def _list_blocks(state, view, columns):
         progress = seen.get("progress", "")
         front = (mark + shown_name.ljust(name_width) + "  " + attribution + "  "
                  + progress.ljust(progress_width) + ("  " if progress_width else "")
+                 + ((seen.get("tier") or "").ljust(tier_width) + "  " if tier_width else "")
                  + job_observation.control_indicator(held[2]) + " ")
         # The status stays the row's last field. A row that fits is one line,
         # exactly as laid out; one that does not wraps rather than cut its
@@ -610,6 +621,8 @@ def _phase_block(phase, chosen, columns, *, label=None, label_width=15):
                       + " · operation " + str(phase["operation"]), columns))
     if phase["model_attribution"]:
         block.append(_cut("      " + str(phase["model_attribution"]), columns))
+    if phase.get("worker_identity"):
+        block.append(_cut("      " + str(phase["worker_identity"]), columns))
     return block
 
 

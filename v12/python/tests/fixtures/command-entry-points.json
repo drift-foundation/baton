@@ -42,6 +42,7 @@
   {"module": "pool", "argv": ["pool", "add-worker"]},
   {"module": "pool", "argv": ["pool", "remove-worker"]},
   {"module": "pool", "argv": ["pool", "check"]},
+  {"module": "pool", "argv": ["pool", "refresh"]},
   {"module": "pool", "argv": ["pool", "transition-policy"]},
   {"module": "pool", "argv": ["pool", "policy-identity"]},
   {"module": "pool", "argv": ["pool", "upgrade-image"]},
@@ -129,6 +130,7 @@
   {"module": "dossier_command", "argv": ["admin", "recovery-manifest"]},
   {"module": "dossier_command", "argv": ["admin", "recovery-check"]},
   {"module": "attempt_diagnostics", "argv": ["attempt", "diagnostics"]},
+  {"module": "job_capture_command", "argv": ["job", "revise"]},
   {"module": "job_finish", "argv": ["job", "finish"]},
   {"module": "job_command", "argv": ["run", "close"]}
 ]

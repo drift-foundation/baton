@@ -549,8 +549,8 @@ def held(document):
     # configure only implementers (a model good at coding only) and leave
     # review to workers added later; `pool check --instance` reports the
     # missing role as readiness.
-    # Implementation choice (04S), pending owner confirmation: a Job that owes
-    # a stage no worker serves is refused at creation (`creation_ports`). The
+    # Owner ruling (015 cutover): a Run that owes a stage no worker serves is
+    # refused when it is scheduled (`creation_ports`); a parked Job is not. The
     # Jobs THIS document carries are created here directly, outside that port,
     # so the same rule is held here: it constrains the Jobs, not the pool. A
     # terminal Job owes no stage.
@@ -567,7 +567,8 @@ def held(document):
             + role + " stage no worker can serve. Add one with `"
             + command_errors.installed_line(
                 ["pool", "add-worker", "<worker-id>", "--instance", "<instance.json>", "--request-id",
-                 "<new-uuid>", "--role", role, "--account", "<account>"])
+                 "<new-uuid>", "--role", role, "--account", "<account>", "--model", "<model>",
+                 "--reported-identity", "<identity>"])
             + "` before installing Jobs that owe that stage, or install without them")
     for role in set(by_role) - set(WORKER_ROLES):
         faults.append("this deployment serves " + ", ".join(WORKER_ROLES)

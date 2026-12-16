@@ -41,7 +41,7 @@ from ..contracts.errors import name_value
 from ..worker_manager import boundaries
 from . import (cancellation, delegation, documents, ending, episodes, execution_limits,
                job_control, native_handoffs, scheduler, schema,
-               submission)
+               submission, cost_tier)
 
 __all__ = ["ACT_OUTCOMES", "EXCHANGE_OWED", "gates_of", "materialized",
            "owed_acts",
@@ -669,6 +669,11 @@ def materialized(store, stages=None, *, job_ids=None):
                     if live is not None else None),
                 "allocations": scheduler.allocation_rows(store, stage_id),
                 "allocation": allocation,
+                # 05C (SCH-3b): the configured identity of the allocated worker.
+                "worker_identity": scheduler.worker_identity_of(store, allocation),
+                # 05C (SCH-3c): the allocated attempt's cost tier and why.
+                "attempt_tier": (cost_tier.attempt_record(store, allocation["assignment_id"])
+                                 if allocation and allocation.get("assignment_id") else None),
                 "successful_done": successful_done.receipt_of(store, stage["job_id"]),
                 # Job 054: THE RUN'S HOLD FOR THE OWNER, journal-derived, so
                 # it closes every stage of the Run in the same read view.
@@ -1242,6 +1247,14 @@ def deferral_of(store, stage_id, settled=()):
             for one in sorted(held, key=lambda one: (one["episode"],
                                                        one["act"]))]
 
+def _cost_tier(store, job_id, rows):
+    """05C: `{"cost_tier": ..., "fit": ...}` members of one Run's status."""
+    work_id = next((row["work_id"] for row in rows if row.get("work_id")), None)
+    summary = cost_tier.summary(store, job_id)
+    fit = cost_tier.fit_of(store, work_id)
+    return {**({"cost_tier": summary} if summary else {}), **({"fit": fit} if fit else {})}
+
+
 def _correction_hold(snapshot, job_id):
     """Job 054: `{"correction_hold": ...}` for a held Run, else nothing."""
     from . import correction_hold
@@ -1378,6 +1391,10 @@ def status(store, operations, *, observed_at, job_ids=None):
             # Job 054: ADDITIVE. The Run's current correction hold, with the
             # owner's exact commands; absent when the Run is not held.
             **_correction_hold(snapshot, job["job_id"]),
+            # 05C (SCH-3c): ADDITIVE. The Run's cost tier (start, current,
+            # escalated, history) when it is tiered, and the Job's reserved
+            # task kind when one is recorded.
+            **_cost_tier(store, job["job_id"], snapshot["stages_by_job"][job["job_id"]]),
             # W383215: ADDITIVE, AND DERIVED. The request record and the
             # order records come from the same read view as the stages; the
             # runtime axes are the observations already acquired above.
@@ -1582,6 +1599,13 @@ def _admit_acceptance(store, entry, live):
         entry["observed"] = dict(observed, runtime=runtime)
 
 
+def _worker_identity(configured, runtime):
+    """05C (SCH-3b): the attempt's worker identity as configured, with the
+    provider-reported models when available, otherwise labelled unconfirmed."""
+    reported = (runtime or {}).get("model_identity") if type(runtime) is dict else None
+    return dict(configured, **(reported if type(reported) is dict else {"confirmation": "unconfirmed"}))
+
+
 def _stage_status(entry, held):
     """One stage's reported document, composed from already-read rows.
 
@@ -1632,6 +1656,9 @@ def _stage_status(entry, held):
                          if record["ended_state"]
                          in documents.CORRECTION_ENDINGS]),
         allocation=allocation, allocations=allocations,
+        **({"worker_identity": _worker_identity(entry.get("worker_identity"), runtime)} if entry.get("worker_identity") else {}),
+        **({"attempt_tier": {key: entry["attempt_tier"][key] for key in ("tier", "reason", "rebound")
+                             if key in entry["attempt_tier"]}} if entry.get("attempt_tier") else {}),
         gates=gates_of(stage, held),
         receipts=[documents.receipt(
             stage_id=record["stage_id"], episode=record["episode"],
@@ -1653,7 +1680,7 @@ def _stage_status(entry, held):
         runtime={"runtime_id": runtime.get("runtime_id"),
                  **({"model_attribution": runtime["model_attribution"]} if "model_attribution" in runtime else {}),
                  **({"model_attribution_hold": runtime["model_attribution_hold"]} if "model_attribution_hold" in runtime else {}),
-                 **{key: runtime[key] for key in ("model_attribution_acceptance", "provider_failure") if key in runtime},
+                 **{key: runtime[key] for key in ("model_attribution_acceptance", "provider_failure", "model_identity") if key in runtime},
                  "execution_runtime": runtime.get("execution_runtime"),
                  "cleanup": runtime.get("cleanup"),
                  "assignment": runtime.get("assignment"),

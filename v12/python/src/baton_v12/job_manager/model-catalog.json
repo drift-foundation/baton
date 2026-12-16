@@ -1,0 +1,17 @@
+{
+  "schema": "baton.v12.model-catalog/1",
+  "version": 1,
+  "note": "SCH-3b/SCH-3c: each worker model's vendor, family and cost tier (1 cheap and fast .. 4 premium). Patterns are globs matched in order against a worker's --model with any [..] suffix stripped; the first match wins. Price sets the initial order only; the owner may place any model at any tier. `fitted_for` and `kinds` are reserved for task fit (empty: no effect).",
+  "providers": {"claude": "anthropic", "codex": "openai"},
+  "kinds": [],
+  "models": [
+    {"pattern": "claude-haiku-*", "vendor": "anthropic", "family": "haiku", "tier": 1, "fitted_for": []},
+    {"pattern": "gpt-6*-luna*", "vendor": "openai", "family": "luna", "tier": 1, "fitted_for": []},
+    {"pattern": "claude-sonnet-*", "vendor": "anthropic", "family": "sonnet", "tier": 2, "fitted_for": []},
+    {"pattern": "gpt-6*-sol*", "vendor": "openai", "family": "sol", "tier": 2, "fitted_for": []},
+    {"pattern": "gpt-6*-terra*", "vendor": "openai", "family": "terra", "tier": 2, "fitted_for": []},
+    {"pattern": "claude-opus-*", "vendor": "anthropic", "family": "opus", "tier": 3, "fitted_for": []},
+    {"pattern": "claude-fable-*", "vendor": "anthropic", "family": "fable", "tier": 4, "fitted_for": []},
+    {"pattern": "gpt-6*-astra*", "vendor": "openai", "family": "astra", "tier": 4, "fitted_for": []}
+  ]
+}

@@ -73,9 +73,14 @@ def run(row, rest):
         return _run_verb(row, words, named, rest, said)
     if row.new == ("job", "create"):
         if "--schedule" not in rest:
-            _refuse("`" + said + "` without --schedule (create with zero Runs) is not installed in this release; "
-                    "create the Job and schedule its first Run with `" + said + " --schedule ...` (see `" + said + " --help`)")
+            # 015: a parked Job, no Run; `job schedule J` starts it later.
+            from tools import job_capture_command, job_finish
+            return job_capture_command.create_main(job_finish.with_own_instance(rest), prog=said)
         rest = [word for word in rest if word != "--schedule"]
+    if row.new in (("job", "revise"), ("job", "cancel")):
+        # 05F: --instance is optional here too; it defaults to the command's own instance.
+        from tools import job_finish
+        rest = job_finish.with_own_instance(rest)
     if row.slot is None:
         return cli_renames.resolve(row)(words + rest, **named)
     for flag in ("--work", "--job"):
@@ -386,11 +391,16 @@ def _item_first(parser, item):
     return parser
 
 
-def owning_parser(row):
+def owning_parser(row, operands=None):
     """The parser that serves this new leaf, as its help shows it: the owning
-    parser's operands, minus the item flag and supplied operands, plus J."""
+    parser's operands, minus the item flag and supplied operands, plus J.
+    `operands` (the words after the verb) selects `job create`'s form: without
+    --schedule it is the parked form (015)."""
     # A refusal-only row (an old spelling) shows its dispatched row's help.
     row = next((one for one in cli_renames.RENAMES if one.new == row.new and one.purpose is not None), row)
+    if row.new == ("job", "create") and operands is not None and "--schedule" not in operands:
+        from tools import job_capture_command
+        return job_capture_command._parser(cli_renames.spelled(row.new), revise=False)
     if row.slot == "pin":
         if row.handler.startswith("tools.job_finish:"):
             from tools import job_finish
@@ -440,7 +450,7 @@ def _adapted(parser, row, path):
                                                        "(required when the Job has more than one candidate Run)")
     if row.new == ("job", "create"):
         parser.add_argument("--schedule", action="store_true", required=True,
-                            help="create the Job and schedule its first Run (required in this release)")
+                            help="create the Job and schedule its first Run (omit it for a parked Job; see above)")
     return parser if item is None else _item_first(parser, item)
 
 
@@ -468,6 +478,12 @@ def _help(row):
         print("\nResearch-container Start (without --request-id):")
         _adapted(_captured(lambda: manual_job.main(["start-phase", "--help"])), row, ("start-phase",)).print_help(sys.stdout)
         return 0
+    if row.new == ("job", "create"):
+        # 015: three forms. Without --schedule, a parked Job with no Run.
+        from tools import job_capture_command
+        print("Parked Job (no --schedule; no Run until `" + cli_renames.spelled(["job", "schedule", "J"]) + "`):")
+        job_capture_command._parser(cli_renames.spelled(row.new), revise=False).print_help(sys.stdout)
+        print("\nCreate and schedule its first Run (--schedule):")
     parser.print_help(sys.stdout)
     if row.new == ("job", "create"):
         print()

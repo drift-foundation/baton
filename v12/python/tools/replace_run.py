@@ -192,7 +192,7 @@ def scheduler_active(jobs, binding):
     return jobs.operation_record(scheduler.REPLACEMENT_ACTIVE + ":" + binding["operation_id"]) is not None
 
 
-def replace(selector_path, *, job, expect_run, request_id, reason, clock):
+def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=None):
     selector = instance.read(selector_path)
     instance.verify(selector)
     places = instance.layout(selector["destination"])
@@ -200,6 +200,13 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock):
     boundaries.text(reason, "replacement reason")
     if not reason.strip():
         _refuse("replace-run requires a nonblank --reason")
+    if tier is not None:
+        # 05C (SCH-3c): refused before any effect.
+        from baton_v12.job_manager import cost_tier
+        try:
+            cost_tier.check_tier(tier)
+        except ContractRefusal as refusal:
+            _refuse(refusal.message + "; nothing was replaced")
     with ExitStack() as opened:
         authority = opened.enter_context(Authority.open(places["authority_store"], expected_authority_uuid=selector["authority_uuid"]))
         jobs = opened.enter_context(JobStore.open(selector["job_store"], authority_uuid=selector["authority_uuid"], incarnation="owner-replace-run", clock=clock))
@@ -228,9 +235,17 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock):
             successor = str(uuid4())
             operands = dict(expect_revision=runs["revision"], resolution=_successor_resolution(jobs, expect_run, successor),
                             source=source, retained=retained_input(jobs, control, work_id=work_id, run=expect_run, base=source["revision"]))
+        if tier is not None:
+            # 05C (SCH-3c): THE OWNER'S TIER FOR THE SUCCESSOR, journalled for
+            # the Job before the replacement, so the new Run starts at it (an
+            # owner tier wins over a design's). Its own request identity: a
+            # retry of this request replays it.
+            from baton_v12.job_manager import cost_tier
+            cost_tier.record_owner_tier(jobs, work_id=work_id, tier=tier, request_id=request_id, origin="job replace-run")
         binding = run_replacement.replace_run(jobs, authority, owner, operation_id=request_id, instance_id=selector["destination"],
                                               work_id=work_id, expect_run=expect_run, reason=reason, **operands)
-        return dict(schema=SCHEMA, request_id=request_id, job=display, work_id=work_id, predecessor=expect_run,
+        return dict(**({"tier": tier} if tier is not None else {}),
+                    schema=SCHEMA, request_id=request_id, job=display, work_id=work_id, predecessor=expect_run,
                     run_id=binding["job_id"], revision=binding["selection"]["revision"],
                     original_review_base=binding["original_review_base"], retained=binding["retained"],
                     next_action=_next_action(jobs, control, authority, binding, display))
@@ -244,10 +259,13 @@ def main(argv, *, clock=None, stream=None):
     parser.add_argument("--expect-run", required=True, help="the full UUID of the Job's current Run; a stale Run refuses with no effects")
     command_errors.request_id(parser, required=True)
     parser.add_argument("--reason", required=True, help="why the Run is replaced")
+    parser.add_argument("--tier", type=int, default=None,
+                        help="05C: the successor Run's starting cost tier (1 .. the model catalog's highest); "
+                             "omitted, the Job's owner tier, else a design's, else 1")
     args = parser.parse_args(argv)
     try:
         result = replace(instance.selector_path(args.instance), job=args.job, expect_run=args.expect_run,
-                         request_id=args.request_id, reason=args.reason, clock=clock or _utc_clock())
+                         request_id=args.request_id, reason=args.reason, clock=clock or _utc_clock(), tier=args.tier)
     except Refusal as refusal:
         raise ContractRefusal("refused", "precondition", str(refusal)) from refusal
     print(json.dumps(result, sort_keys=True), file=stream or sys.stdout)

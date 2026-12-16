@@ -14,7 +14,7 @@ step is rerun to continue; and the converted store is the source's rows, rowids,
 receipts and dependency answers, plus reconciled admission lineage.
 """
 import errno
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import io
 import json
@@ -103,6 +103,32 @@ class Fixture(unittest.TestCase):
 
     def host_locks(self):
         return mock.patch.object(conversion, "LOCKS", "/proc/locks")
+
+    @contextmanager
+    def held_by_another_process(self, place, table):
+        """05E: hold `place` open from a CHILD process, as the real host does.
+
+        POSIX fcntl locks belong to a process, and ALL of a process's locks on a
+        file are released when it closes ANY descriptor of that file. An
+        in-process holder therefore loses its lock the moment the code under test
+        reads the same file another way (a checksum), so the holder is a process
+        of its own. Yields the child's pid once its read transaction is open.
+        """
+        code = ("import sqlite3, sys\n"
+                "c = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True, isolation_level=None)\n"
+                "c.execute('BEGIN')\n"
+                "c.execute('SELECT count(*) FROM ' + sys.argv[2]).fetchall()\n"
+                "print('held', flush=True)\n"
+                "sys.stdin.readline()\n")
+        import subprocess
+        child = subprocess.Popen([sys.executable, "-c", code, place, table], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(child.stdout.readline().strip(), "held")
+            yield child.pid
+        finally:
+            child.stdin.close()
+            child.wait(timeout=60)
+            child.stdout.close()
 
     def build_store(self):
         """Historical rows: Jobs with and without observations, a fallback, refusals, other kinds."""
@@ -468,15 +494,10 @@ class AWalLeftByACleanStopIsFolded(Fixture):
     def test_a_store_held_open_is_refused_naming_the_holder_and_nothing_is_lost(self):
         self.strand()
         before = (self.bytes(self.store_path), self.bytes(self.store_path + "-wal"))
-        holder = sqlite3.connect("file:" + self.store_path + "?mode=ro", uri=True)
-        try:
-            holder.execute("SELECT count(*) FROM operations").fetchone()
-            with self.host_locks():
-                said = self.refused("convert")
-        finally:
-            holder.close()
+        with self.held_by_another_process(self.store_path, "operations") as holder, self.host_locks():
+            said = self.refused("convert")
         self.assertIn("nonempty WAL", said)
-        self.assertIn("pid " + str(os.getpid()), said)
+        self.assertIn("pid " + str(holder), said)
         self.assertIn("Nothing was changed", said)
         self.assertEqual((self.bytes(self.store_path), self.bytes(self.store_path + "-wal")), before)
         self.assertFalse(os.path.lexists(self.names["record"]))
@@ -484,6 +505,59 @@ class AWalLeftByACleanStopIsFolded(Fixture):
             code, said = self.run_step(step)
             self.assertEqual(code, 0, said)
         self.assertCarried()
+
+    def test_a_holder_in_this_process_loses_its_lock_to_a_plain_read_of_the_file_so_holders_are_children(self):
+        """05E: why `held_by_another_process` exists. A plain open and close of the
+        main file (the converter's checksum read) releases every lock this process
+        holds on it, so an in-process SQLite holder stops being a holder."""
+        def mine():
+            return [one for one in Path("/proc/locks").read_text().splitlines() if " " + str(os.getpid()) + " " in one]
+        holder = sqlite3.connect("file:" + self.store_path + "?mode=ro", uri=True, isolation_level=None)
+        try:
+            holder.execute("BEGIN")
+            holder.execute("SELECT count(*) FROM operations").fetchall()
+            inode = ":" + str(os.stat(self.store_path).st_ino) + " "
+            self.assertTrue([one for one in mine() if inode in one], mine())
+            conversion._sha256(self.store_path)
+            self.assertFalse([one for one in mine() if inode in one], "a checksum read dropped the in-process holder's lock on the file")
+        finally:
+            holder.close()
+        # The same holder in a child process keeps its lock through the same read.
+        with self.held_by_another_process(self.store_path, "operations") as child, self.host_locks():
+            conversion._sha256(self.store_path)
+            self.assertEqual([one.split(" (")[0] for one in conversion._holders(self.store_path)], ["pid " + str(child)])
+
+    def test_no_conversion_step_opens_the_shm_file_so_no_held_lock_can_be_dropped(self):
+        """05E audit: POSIX locks are per process. A WAL connection keeps its read or
+        write lock in `-shm` and a SHARED lock on the MAIN file (on close SQLite
+        tries EXCLUSIVE on the main file to learn whether it is the last
+        connection, and if so checkpoints and deletes the WAL). A plain open and
+        close of either file in the holder's own process releases that file's
+        lock. The converter reads the main file and `-wal`/`-journal` plainly
+        (checksums), always as a process holding no connection of its own, after
+        the stopped-instance admission lock and the /proc/locks holder check; it
+        never opens `-shm`. This records every plain open of a store file across
+        convert, verify and cutover and finds no `-shm`."""
+        import builtins
+        self.strand()
+        opened, plain, low = [], builtins.open, os.open
+
+        def watch(place):
+            if isinstance(place, (str, bytes, os.PathLike)) and str(os.fsdecode(place)).startswith(self.store_path):
+                opened.append(os.fsdecode(place))
+
+        def opening(place, *arguments, **named):
+            watch(place)
+            return plain(place, *arguments, **named)
+
+        def descriptor(place, *arguments, **named):
+            watch(place)
+            return low(place, *arguments, **named)
+
+        with mock.patch.object(builtins, "open", opening), mock.patch.object(os, "open", descriptor):
+            self.convertsAll()
+        self.assertTrue(opened)
+        self.assertEqual([one for one in opened if one.endswith("-shm")], [])
 
     def assertRefusedUnchanged(self, *expected):
         """Refused before any checkpoint, copy or write; the WAL still holds its rows."""
@@ -1057,6 +1131,59 @@ class TheConverterIsBoundToTheFormatsItWasWrittenFor(unittest.TestCase):
                 conversion._shapes()
 
 
+class NoLongLivedPathReadsAStoreFileDirectly(unittest.TestCase):
+    """05E round 2 guard. A plain open/read/hash of a store file inside a process
+    that holds a SQLite connection to it releases that process's SHARED lock on
+    the main file (POSIX locks are per process), so another process's close can
+    see itself as the last connection, checkpoint and delete the WAL under the
+    holder. Only the stopped-instance converters read store bytes this way
+    (after the admission lock and the holder check). This static (AST) scan
+    covers the library `src/baton_v12` that the manager, status reader, TUI and
+    viewer run on, plus `tools/job_status.py`, `job_viewer.py`, `job_tui.py` and
+    `job_manager.py`: none may open/read/copy a store-like path directly, and
+    none may import the converters. It is a heuristic over expression text
+    (`store`, `sqlite`, `.db`), narrow by design; it does not scan admin tools."""
+
+    ROOT = Path(__file__).resolve().parents[2]
+    MODULES = ("job_status.py", "job_viewer.py", "job_tui.py", "job_manager.py")
+    DIRECT = {"open", "read_bytes", "read_text", "copyfile", "copy2", "file_digest"}
+    STORE = __import__("re").compile(r"store|sqlite|\.db\b", __import__("re").I)
+
+    @classmethod
+    def findings(cls, source):
+        import ast
+        found = []
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                named = [getattr(node, "module", None) or ""] + [one.name for one in node.names]
+                if any(one.endswith(("job_store_conversion", "authority_conversion")) for one in named):
+                    found.append((node.lineno, "imports a converter"))
+            if isinstance(node, ast.Call):
+                function = node.func
+                name = function.attr if isinstance(function, ast.Attribute) else getattr(function, "id", None)
+                if name not in cls.DIRECT:
+                    continue
+                owner = ast.unparse(function.value) if isinstance(function, ast.Attribute) else ""
+                if owner in ("json", "sqlite3") or owner.endswith("Store"):  # Store.open is the owning API
+                    continue
+                text = owner + " " + " ".join(ast.unparse(one) for one in node.args[:2])
+                if cls.STORE.search(text):
+                    found.append((node.lineno, ast.unparse(node)[:80]))
+        return found
+
+    def test_the_scan_sees_a_direct_read_of_a_store_file(self):
+        self.assertTrue(self.findings("open(job_store_path, 'rb').read()"))
+        self.assertTrue(self.findings("Path(self.store).read_bytes()"))
+        self.assertTrue(self.findings("from tools import job_store_conversion"))
+        self.assertFalse(self.findings("open(archive_path, 'rb')"))
+
+    def test_no_long_lived_module_reads_a_store_file_directly(self):
+        files = sorted((self.ROOT / "src" / "baton_v12").rglob("*.py")) + [self.ROOT / "tools" / name for name in self.MODULES]
+        self.assertGreater(len(files), 50)
+        bad = {str(one.relative_to(self.ROOT)): self.findings(one.read_text()) for one in files}
+        self.assertEqual({key: value for key, value in bad.items() if value}, {})
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
 
@@ -1179,18 +1306,39 @@ class AuthorityCutover(Fixture):
                              [("only in the WAL",)])
             self.assertEqual(connection.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchall(), [("10",)])
 
+    def test_the_authority_serialization_lock_survives_the_conversions_own_plain_reads_of_the_store(self):
+        """05E audit: `_selected` holds `BEGIN IMMEDIATE` on the Authority store in this
+        process while the step body checksums the same file with plain reads. In
+        WAL mode the write lock lives in `-shm`, which no step opens, so a writer
+        in another process stays locked out (it would not in rollback-journal
+        mode, where the lock is on the main file; Authority stores are
+        persistently WAL). The plain main-file reads do drop this process's
+        SHARED lock on the main file; see the scan test for why that is bounded."""
+        import subprocess
+        from tools import authority_conversion
+        probe = ("import sqlite3, sys\n"
+                 "c = sqlite3.connect(sys.argv[1], timeout=0, isolation_level=None)\n"
+                 "try:\n c.execute('BEGIN IMMEDIATE'); print('free')\n"
+                 "except sqlite3.OperationalError: print('locked')\n")
+
+        def writer_state():
+            return subprocess.run([sys.executable, "-c", probe, self.authority_path], capture_output=True, text=True,
+                                  check=True).stdout.strip()
+        with authority_conversion._selected(self.places["instance"]) as (document, paths):
+            self.assertEqual(writer_state(), "locked")
+            authority_conversion._files(paths["store"])
+            conversion._sha256(paths["store"])
+            conversion._fsync(paths["store"])
+            self.assertEqual(writer_state(), "locked")
+        self.assertEqual(writer_state(), "free")
+
     def test_authority_held_open_with_a_wal_is_refused_naming_the_holder(self):
         self.strand_authority()
         before = Path(self.authority_path + "-wal").read_bytes()
-        holder = sqlite3.connect("file:" + self.authority_path + "?mode=ro", uri=True)
-        try:
-            holder.execute("SELECT count(*) FROM work").fetchone()
-            with self.host_locks():
-                result, output = self.command("convert")
-        finally:
-            holder.close()
+        with self.held_by_another_process(self.authority_path, "work") as holder, self.host_locks():
+            result, output = self.command("convert")
         self.assertEqual(result, 2)
-        self.assertIn("pid " + str(os.getpid()), output)
+        self.assertIn("pid " + str(holder), output)
         self.assertEqual(Path(self.authority_path + "-wal").read_bytes(), before)
         self.steps()
 

@@ -208,8 +208,8 @@ class ImpossibleAdmission(scheduling.PoolCase, tui.Case):
         self.assertIsNone(stage["capacity_wait"])
         impossible = stage["admission_impossible"]
         self.assertEqual((impossible["state"], impossible["filter"]), ("DECISION", "provider-diversity"))
-        self.assertIn("implementer runs claude", impossible["cause"])
-        self.assertIn("(review-claude) runs claude", impossible["cause"])
+        self.assertIn("implementer runs vendor anthropic", impossible["cause"])
+        self.assertIn("(review-claude) runs vendor anthropic", impossible["cause"])
         view = tui.seen(doc, "04D")
         self.assertEqual(view["headline"], "DECISION")
         self.assertIn("Cannot be admitted as frozen: provider diversity is required", view["headline_reason"])
@@ -220,13 +220,13 @@ class ImpossibleAdmission(scheduling.PoolCase, tui.Case):
         row = job_observation.shared_job_view(doc, dict(job_word="ACTIVE", acting_run=doc["jobs"][0], observation_state="available"))
         self.assertEqual(row["run_word"], "DECISION")
         commands = [action["command"] for action in row["next_actions"]]
-        self.assertTrue(any(command.startswith("job cancel work:04D --instance <instance>")
-                            and "; job create --instance <instance>" in command and "--review-profile <profile-of-another-provider> --schedule" in command
+        self.assertTrue(any(command.startswith("job cancel work:04D --reason <reason>")
+                            and "; job create --project <project>" in command and "--review-profile <profile-of-another-provider> --schedule" in command
                             for command in commands), commands)
         self.assertIn("--provider-diversity preferred in place of --review-profile", view["headline_reason"])
         self.assertIn("replace-run reuses this Run's frozen selection", view["headline_reason"])
         self.surfaces(doc, "04D", "DECISION", "never admitted: no other-provider worker",
-                      ["Cannot be admitted as frozen", "implementer runs claude", "job cancel work:04D", "job create --instance <instance>", "--review-profile"])
+                      ["Cannot be admitted as frozen", "implementer runs vendor anthropic", "job cancel work:04D", "job create --project <project>", "--review-profile"])
         # The scheduler's own refusal now says the same, not the conflated text.
         with self.assertRaises(ContractRefusal) as caught:
             scheduler.reserve(self.jobs, review)

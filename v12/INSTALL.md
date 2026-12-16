@@ -271,15 +271,33 @@ review worker: Runs cannot complete review"):
 
 ```sh
 "$baton" pool add-worker claude-team-impl --instance "$selector" --request-id "$(uuidgen)" \
-  --role implementation --account claude-team --images "$image_state" \
+  --role implementation --account claude-team --model claude-sonnet-5-5 --reported-identity claude-sonnet-5-5 \
+  --images "$image_state" \
   --network baton-workers --workspace-group baton-workspace --verification 'sh tests/verify.sh'
 "$baton" pool add-worker claude-team-review --instance "$selector" --request-id "$(uuidgen)" \
-  --role review --account claude-team
+  --role review --account claude-team --model claude-opus-5-5 --reported-identity claude-opus-5-5
 "$baton" pool check --instance "$selector"
 ```
 
 A Codex worker also names `--model` and `--reported-identity`. Each refusal
 names its fix; a serving instance refuses with `instance stop`.
+
+The model must be in the release's model catalog, which gives its vendor,
+family and cost tier. For a model it does not know, write the instance's own
+overlay `<instance>/config/model-catalog.json` (never edit `distro/`):
+
+```json
+{"schema": "baton.v12.model-catalog/1",
+ "models": [{"pattern": "gpt-7-nova*", "vendor": "openai", "family": "nova", "tier": 2, "fitted_for": []}]}
+```
+
+This entry is for a Codex worker: `vendor` must be the release's vendor for
+the worker's provider (`codex` is `openai`, `claude` is `anthropic`); the
+overlay cannot change a vendor and may not carry `providers`. Its entries
+override or extend the release catalog by pattern (tier, family, model,
+`fitted_for`, new models). Then rerun
+`pool add-worker`; for workers already configured, run
+`baton-v12-stack pool refresh --instance I` and restart the stack.
 
 ## Register the project and create the first Run
 

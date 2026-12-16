@@ -146,8 +146,12 @@ _JOB = tuple(Rename(old, new, purpose, handler, extra, slot, "--work" if slot el
            (("--comment", "--rationale"), ("--operation", "--request-id"),
             ("+", ("--participant", "<owner-participant>", "--outcome", "<outcome>")))),
     Rename(("manager", "create"), ("job", "create"),
-           "Create a Job and schedule its first Run from a template (--schedule; --mode manual for a MANUAL Run).",
+           "Create a parked Job (no Run; --from FILE for many), or with --schedule create it and schedule its first Run "
+           "from a template (--mode manual for a MANUAL Run).",
            "tools.job_manager:job_main", _words("create"), None, None, (("+", ("--schedule",)),)),
+    # 015 (the CLI cutover): a parked Job's title/objective revision. New verb.
+    Rename((), ("job", "revise"), "Record a new title/objective revision of a parked Job; every revision is kept.",
+           "tools.job_capture_command:main", (("verb", "revise"),), "work", "--work"),
     Rename(("manager", "submit"), ("job", "submit"), "Record one versioned multi-Job submission document.",
            "tools.job_manager:job_main", _words("submit")),
     Rename(("manager", "start-work"), ("job", "schedule"), "Schedule a captured Job's first Run; exact replay keeps that Run.",

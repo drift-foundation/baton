@@ -362,6 +362,8 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
             lines.append("      operation " + one["operation"])
             if isinstance(one.get("model_attribution"), str):
                 lines.append("      " + one["model_attribution"])
+            if isinstance(one.get("worker_identity"), str):
+                lines.append("      " + one["worker_identity"])
 
             if one["reason"]:
                 lines.append("      " + one["reason"])

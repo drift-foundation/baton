@@ -56,6 +56,63 @@ def control_indicator(job):
     return "M" if job.get("mode") == "MANUAL" or job.get("control_mode") == "MANUAL" else " "
 
 
+def worker_identity_text(identity):
+    """05C (SCH-3b): `Worker identity: vendor/family/model · account A · worker W
+    · reported M` (or `· unconfirmed`), or None without an allocated worker."""
+    identity = _mapping(identity)
+    if not identity:
+        return None
+    named = "/".join(str(identity.get(key) or "unknown") for key in ("vendor", "family", "model"))
+    reported = identity.get("reported")
+    return ("Worker identity: " + named + " · account " + str(identity.get("account") or "unknown") + " · worker "
+            + str(identity.get("worker") or "unknown") + " · "
+            + ("reported " + ", ".join(str(one) for one in reported) if identity.get("confirmation") == "reported" and reported
+               else "unconfirmed"))
+
+
+_TIER_REASONS = {"start": "the Run's starting tier", "owner": "the owner's --tier", "design": "the approved design's tier",
+                 "escalation": "escalated", "sticky": "the bound worker's tier",
+                 "review-floor": "at least the reviewed attempt's tier",
+                 "re-picked": "re-picked: the bound reviewer was below the reviewed attempt's tier"}
+
+
+def attempt_tier_text(record):
+    """05C (SCH-3c): `cost tier N (why)` of one attempt, or None (untiered)."""
+    record = _mapping(record)
+    if type(record.get("tier")) is not int:
+        return None
+    return "cost tier " + str(record["tier"]) + " (" + _TIER_REASONS.get(record.get("reason"), str(record.get("reason"))) + ")"
+
+
+def tier_cell(job):
+    """05C: the index's TIER cell: the Run's current tier, `↑` when it rose
+    above its start; blank for an untiered Run (before 05C, or not started),
+    so an index with no tiered Run has no TIER column."""
+    tier = _mapping(job.get("cost_tier"))
+    if type(tier.get("current")) is not int:
+        return ""
+    return str(tier["current"]) + ("↑" if tier.get("escalated") else "")
+
+
+TIER_LEGEND = "TIER: the Run's current cost tier (1 cheap and fast .. 4 premium); ↑ it escalated above its start; blank: untiered"
+
+
+def tier_summary(job):
+    """05C: the Run's tier history and the Job's task kind for the detail summary."""
+    tier = _mapping(job.get("cost_tier"))
+    said = ""
+    if type(tier.get("current")) is int:
+        said += "; cost tier " + str(tier["current"]) + " (started at " + str(tier.get("start")) + ", " \
+            + str(tier.get("start_reason")) + ")"
+        rises = [one for one in _rows(tier.get("history")) if one.get("reason") == "escalation"]
+        if rises:
+            said += "; escalations: " + "; ".join("to " + str(one.get("tier")) + " after " + str(one.get("detail"))
+                                                  for one in rises)
+    if isinstance(job.get("fit"), str):
+        said += "; task kind " + job["fit"]
+    return said
+
+
 def decision_actions(job, phases):
     """Single external-action classifier for all views and future escalation users.
 
@@ -916,6 +973,8 @@ def _stage_line(stage, observed_at, job=None, *, fault_sentence=None):
         "operation": reported_operation(stage),
         "model_attribution": ((stage.get("runtime") or {}).get("model_attribution", "Requested: not selected (account default)")
                               if type(stage.get("runtime")) is dict else None),
+        "worker_identity": " · ".join(one for one in (worker_identity_text(stage.get("worker_identity")),
+                                                      attempt_tier_text(stage.get("attempt_tier"))) if one) or None,
         "corrections": stage.get("corrections", 0),
     }
     # REVIEW claim168071 [P2]: `projection.status` supplies these and the view
@@ -2601,7 +2660,7 @@ def job_view(document, job, *, labels=None, fault_sentence=None):
         wait_reasons.append("Waiting for worker capacity")
     label = ""
     progress = run_progress(job)
-    summary = (progress + (" (? = unknown)" if "?" in progress else "") + "; " if progress else "") + str(count) + " admitted attempt(s) in nonterminal phases"
+    summary = (progress + (" (? = unknown)" if "?" in progress else "") + "; " if progress else "") + str(count) + " admitted attempt(s) in nonterminal phases" + tier_summary(job)
     if job.get("mode") == "MANUAL":
         budget = _mapping(job.get("budget"))
         charged, limit = budget.get("charged_seconds"), budget.get("limit_seconds")
@@ -2624,7 +2683,7 @@ def job_view(document, job, *, labels=None, fault_sentence=None):
             "review_verdict": review_verdict(job), "integration": integration_receipt(job),
             "integration_declined": integration_declined(job),
             "recorded_runtimes": sum(stage.get("runtime") is not None for stage in _rows(_mapping(job).get("stages"))),
-            "progress": progress, "summary": summary}
+            "progress": progress, "tier": tier_cell(job), "summary": summary}
 
 
 def host_label(host):
@@ -2682,7 +2741,7 @@ def _host_phase_view(job, phase):
             + ["Job thread " + one["thread"] + " through post " + str(one["through"]) for one in phase.get("threads", [])],
             "attempt_count": 0, "attempt_id": "none (host)", "episode": "none (host)", "admission": "none (host)", "live_attempt": None,
             "duration": "started " + (phase["started_at"] or "not yet"), "timeout": "no worker limit", "activity": "host",
-            "operation": "host phase", "model_attribution": None, "verifier_details": [], "attempts": [],
+            "operation": "host phase", "model_attribution": None, "worker_identity": None, "verifier_details": [], "attempts": [],
             "duration_note": None, "activity_when": None, "invocation": None, "corrections": 0, "dependencies": [],
             "work_id": _mapping(job.get("host")).get("work_id") or UNKNOWN}
 

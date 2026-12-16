@@ -19,9 +19,8 @@ from .identity import check_text, check_work_id, signature_of
 SCHEMA = 'baton.v12.work-objective-revision/1'
 TABLE = 'work_objective_revision'
 # Every command a refusal here names, with its operands (review 2026-12-15:
-# tests/tools/test_job_capture_command.py parses each one). `create` is the
-# parked `job create` this Job's CLI cutover installs (tools/job_capture_command);
-# every other entry parses under the installed router today.
+# tests/tools/test_job_capture_command.py parses each one under the installed
+# router). `create` is the parked `job create` (tools/job_capture_command).
 STEPS = dict(
     create='baton-v12-stack job create --title TITLE --objective TEXT --request-id NEW_UUID --instance INSTANCE',
     ruling='baton-v12-stack run thread ruling {run} --instance INSTANCE --body TEXT --request-id NEW_UUID',

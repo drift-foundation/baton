@@ -105,6 +105,31 @@ class ParkedCreateAndRevise(test_connected_creation.ConnectedCreationCase):
                     self.create(*argv)
                 self.assertEqual(self.works(), before)
 
+    def test_create_and_revise_record_the_owner_tier_and_the_task_kind(self):
+        """05C (SCH-3c): `--tier` is the owner's starting tier (it wins over a
+        design's), `--fit` the reserved task kind; both are journalled for the
+        Job and revised only while it is parked."""
+        from baton_v12.job_manager import cost_tier
+        created, _ = self.create('--title', 'Tiered', '--objective', 'Start strong', '--tier', '3', '--fit', 'tui-column',
+                                 '--request-id', request_id(), '--json')
+        receipt = json.loads(created)
+        self.assertEqual((receipt['tier'], receipt['fit']), (3, 'tui-column'))
+        store, _ = self.rows()
+        self.assertEqual(cost_tier.owner_tier(store, receipt['work_id'])['tier'], 3)
+        self.assertEqual(cost_tier.fit_of(store, receipt['work_id']), 'tui-column')
+        revised = self.revise(receipt['work_id'], '--tier', '2', '--fit', 'docs', '--request-id', request_id())
+        self.assertEqual((revised['tier'], revised['fit']), (2, 'docs'))
+        store, _ = self.rows()
+        self.assertEqual(cost_tier.owner_tier(store, receipt['work_id'])['tier'], 2)
+        self.assertEqual(cost_tier.fit_of(store, receipt['work_id']), 'docs')
+        text, _ = self.run_command(job_capture_command.revise_main, ['--work', receipt['work_id'], '--tier', '1',
+                                                                     '--request-id', request_id()])
+        self.assertIn('starting cost tier 1', text)
+        for argv, said in ((('--tier', '9'), 'name a tier from 1 to 4'), (('--fit', 'Bad Kind'), '--fit tui-column')):
+            with self.subTest(argv=argv):
+                with self.assertRaisesRegex(command_errors.CommandRefusal, said):
+                    self.create('--title', 'T', '--objective', 'O', '--request-id', request_id(), *argv)
+
     def test_create_refuses_without_request_id_or_an_ambiguous_project(self):
         with self.assertRaisesRegex(command_errors.CommandRefusal, '--request-id'):
             self.create('--title', 'T', '--objective', 'O')
@@ -322,12 +347,115 @@ class ParkedCreateAndRevise(test_connected_creation.ConnectedCreationCase):
 
     def test_revise_refuses_without_text_or_request_id(self):
         work = self.captures[0]['work_id']
-        with self.assertRaisesRegex(command_errors.CommandRefusal, '--title, --objective or both'):
+        with self.assertRaisesRegex(command_errors.CommandRefusal, '--title, --objective, --tier or --fit'):
             self.revise(work, '--request-id', request_id())
         with self.assertRaisesRegex(command_errors.CommandRefusal, 'fresh UUID you generate'):
             self.revise(work, '--title', 'X')
         with self.assertRaisesRegex(Refusal, 'nonblank'):
             self.revise(work, '--objective', '  ', '--request-id', request_id())
+
+
+class TheInstalledCommand(test_connected_creation.ConnectedCreationCase):
+    """The 015 CLI cutover: parked `job create` and `job revise J` through the
+    installed router (`baton-v12-stack job ...`), end to end with `job schedule J`."""
+
+    capture_pair = ParkedCreateAndRevise.capture_pair
+
+    def setUp(self):
+        test_connected_creation.ConnectedCreationCase.setUp(self)
+        self.installed(jobs=[], line_declared_base='a' * 40, canonical_target_id='target-1')
+        self.capture_pair()
+    works = ParkedCreateAndRevise.works
+    runs = ParkedCreateAndRevise.runs
+    capture = ParkedCreateAndRevise.capture
+
+    def stack(self, *argv, expected=0):
+        from tools import stack_command
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = stack_command.cli(list(argv))
+        self.assertEqual(code, expected, (out.getvalue(), err.getvalue()))
+        return out.getvalue(), err.getvalue()
+
+    def installed_create(self, title, objective, *argv):
+        before = self.works()
+        out, _ = self.stack('job', 'create', '--instance', self.selector, '--project', self.creation_project,
+                            '--title', title, '--objective', objective, '--request-id', request_id(), '--json', *argv)
+        receipt = json.loads(out)
+        self.assertEqual(self.works() - before, {receipt['work_id']})
+        return receipt
+
+    def test_parked_create_and_revise_through_the_installed_router(self):
+        runs = self.runs()
+        receipt = self.installed_create('Quick idea', 'First text', '--label', 'idea')
+        work, shown = receipt['work_id'], receipt['display_id']
+        captured, history, row = self.capture(work)
+        self.assertEqual((row['phase'], captured['labels'], captured['objective_revision']), ('parked', ['idea'], 1))
+        self.assertEqual(self.runs(), runs, 'a parked Job has no Run')
+        out, _ = self.stack('job', 'revise', shown, '--instance', self.selector, '--objective', 'Sharper text',
+                            '--request-id', request_id())
+        self.assertTrue(out.startswith('revised Job ' + shown + ' (' + work + ') to revision 2: Quick idea'), out)
+        captured, history, _ = self.capture(work)
+        self.assertEqual((captured['objective'], captured['objective_revision']), ('Sharper text', 2))
+        self.assertEqual([(one['revision'], one['objective']) for one in history], [(1, 'First text'), (2, 'Sharper text')])
+        # `job status J` shows the whole history.
+        out, _ = self.stack('job', 'status', shown, '--instance', self.selector)
+        self.assertEqual([one['objective'] for one in json.loads(out)['objective_history']], ['First text', 'Sharper text'])
+        # A Run identity is never a Job: J only.
+        self.stack('job', 'revise', '--instance', self.selector, '--objective', 'x', '--request-id', request_id(), expected=2)
+
+    def test_the_installed_help_lists_both_forms(self):
+        out, _ = self.stack('job', '--help')
+        self.assertIn('revise', out)
+        self.assertIn('parked Job', out)
+        out, _ = self.stack('job', 'create', '--help')
+        for text in ('Parked Job', '--title', '--objective', '--from', '--schedule', '--mode'):
+            self.assertIn(text, out)
+        out, _ = self.stack('job', 'revise', '--help')
+        for text in ('J', '--title', '--objective', '--request-id'):
+            self.assertIn(text, out)
+        self.assertNotIn('--work', out)
+
+    def test_create_revise_then_schedule_binds_the_revision_and_revise_then_refuses(self):
+        receipt = self.installed_create('Scheduled later', 'Rough text')
+        work, shown = receipt['work_id'], receipt['display_id']
+        self.stack('job', 'revise', shown, '--instance', self.selector, '--title', 'Scheduled now',
+                   '--objective', 'Final text', '--request-id', request_id())
+        out, _ = self.stack('job', 'schedule', shown, '--instance', self.selector, '--task', 'Scheduled now',
+                            '--run-id', self.job, '--request-file', self.request_file, '--source-commit',
+                            self.nomination_commit, '--job-scope', 'v12', '--acceptance', 'Independently reviewed')
+        self.assertEqual(json.loads(out)['job_id'], self.job)
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            selection = authority.work_selection(work)['selection']
+        self.assertEqual((selection['objective_revision'], selection['objective']), (2, 'Final text'))
+        # A scheduled Job is not revised; the refusal names the exits.
+        _, err = self.stack('job', 'revise', shown, '--instance', self.selector, '--objective', 'Too late',
+                            '--request-id', request_id(), expected=1)
+        said = ' '.join(err.split())
+        self.assertIn('a Job is revised only while parked', said)
+        self.assertIn('run thread ruling ' + self.job, said)
+        self.assertIn('job create', said)
+        self.assertIn('job close ' + shown, said)
+        self.assertEqual(self.capture(work)[0]['objective'], 'Final text')
+
+    def test_a_parked_create_needs_no_worker_and_scheduling_checks_the_role(self):
+        from tools.creation_ports import BindingRefusal
+        receipt = self.installed_create('No pool yet', 'Captured before any worker')
+        self.assertEqual(self.capture(receipt['work_id'])[2]['phase'], 'parked')
+        # The role check is scheduling's (owner ruling, 015 cutover).
+        held = {"workers": []}
+        from tools import creation_ports
+        with mock.patch.object(creation_ports.DeploymentDerivation, 'held', return_value=held, create=True):
+            out, err = io.StringIO(), io.StringIO()
+            from tools import stack_command
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = stack_command.cli(['job', 'schedule', receipt['display_id'], '--instance', self.selector,
+                                           '--task', 'No pool yet', '--run-id', self.job, '--request-file',
+                                           self.request_file, '--source-commit', self.nomination_commit,
+                                           '--job-scope', 'v12', '--acceptance', 'Reviewed'])
+        self.assertNotEqual(code, 0)
+        self.assertIn('pool add-worker', err.getvalue() + out.getvalue())
+        self.assertIn('before scheduling a Run that owes that stage', ' '.join((err.getvalue() + out.getvalue()).split()))
 
 
 class EveryNamedCommandParses(unittest.TestCase):
@@ -341,22 +469,13 @@ class EveryNamedCommandParses(unittest.TestCase):
         test_terminal_job_archive.RefusalCommandsParse('test_every_named_command_parses_through_the_release_router').parses(command)
 
     def test_every_installed_step_parses_under_the_installed_router(self):
-        named = [(objective_revision, key) for key in objective_revision.STEPS if key != 'create'] + [(objective_revision, 'close')]
+        named = [(objective_revision, key) for key in objective_revision.STEPS] + [(objective_revision, 'close')]
         named += [(job_capture_command, key) for key in job_capture_command.STEPS]
         for module, key in named:
             command = (objective_revision.step(key, **self.SAMPLE).strip('`') if module is objective_revision
                        else module.STEPS[key].format(**self.SAMPLE))
             with self.subTest(step=key, command=command):
                 self.parses(command)
-
-    def test_the_parked_create_step_parses_under_the_parser_its_cutover_installs(self):
-        # Not yet a router row (the create/schedule cutover follows 035), so
-        # it is parsed by the owning parser that row will dispatch to.
-        import shlex
-        argv = shlex.split(objective_revision.STEPS['create'].replace('INSTANCE', '/missing/i.json').replace('NEW_UUID', request_id()))
-        self.assertEqual(argv[:3], ['baton-v12-stack', 'job', 'create'])
-        parsed = job_capture_command._parser('job create', revise=False).parse_args(argv[3:])
-        self.assertEqual((parsed.title, parsed.objective), ('TITLE', 'TEXT'))
 
     def test_no_refusal_text_names_a_command_outside_steps(self):
         import ast, re

@@ -362,6 +362,8 @@ def attempt_runtime_of(store, attempt_id):
                and account["outcome"] == model_attribution.ACCEPTED_OUTCOME else {}),
             **({"provider_failure": failure["kind"]} if selected is not None and account is not None and account["outcome"] == "held"
                and (failure := model_attribution.provider_failure(store, attempt_id)) is not None else {}),
+            # 05C (SCH-3b): whether the provider reported the model it ran.
+            **({"model_identity": model_attribution.reported_identity(account)} if selected is not None else {}),
             "runtime_id": found["runtime_id"],
             "execution_runtime": found["execution_runtime"],
             "cleanup": found["cleanup"],

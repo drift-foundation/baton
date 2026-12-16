@@ -73,6 +73,8 @@ ROOT = HERE.parents[1]
 PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     # Job 054: per-test disposable stores and no engine.
                     "tests.job_manager.test_correction_hold",
+                    # 05C-2: per-test disposable stores and no engine.
+                    "tests.job_manager.test_cost_tier",
                     # 04E: injected runners; no real Docker, engine, network or serial resource.
                     "tests.tools.test_worker_image_delivery",
                     "tests.tools.test_clean_install_gate",
@@ -527,6 +529,9 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     "tests.tools.test_job_tui",
     "tests.tools.test_run_progress",
     "tests.tools.test_wait_states",
+    # 05C: the model catalog, identity ranking over case-owned job stores and
+    # pure status text; no engine, provider, network or shared resource.
+    "tests.tools.test_reviewer_identity",
     # 00P: the ported v11 row-change cue over deterministic clocks and fed
     # documents; pure screen functions, no terminal, engine, provider,
     # network or shared resource. The tests.tools package assigns this

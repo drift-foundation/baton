@@ -48,6 +48,17 @@ def assessment_of(control, attempt):
     return _accepted(control, _read(control, "provider.attribution", attempt))
 
 
+def reported_identity(account):
+    """05C (SCH-3b): `{"confirmation": "reported", "reported": [...]}` when the
+    provider reported the models that ran and they matched the selection,
+    else `{"confirmation": "unconfirmed"}`. A read of the frozen assessment."""
+    value = (account or {}).get("attribution") if type(account) is dict else None
+    reported = value.get("contributors") if type(value) is dict else None
+    if account is not None and account.get("outcome") == "matched" and type(reported) is list and reported:
+        return {"confirmation": "reported", "reported": sorted(str(one) for one in reported)}
+    return {"confirmation": "unconfirmed"}
+
+
 # Work 02P (owner ruling 2026-12-12). Only these holds say "the provider ran
 # and its result is frozen, but its model use is not confirmed". The owner
 # may accept such a result explicitly; nothing accepts it automatically.

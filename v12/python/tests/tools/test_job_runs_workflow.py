@@ -185,9 +185,13 @@ class TheWorkedJobRunFlow(unittest.TestCase):
         drain = self.answer('scheduler', 'drain', '--instance', sel, '--request-id', 'drain-00H', '--reason', 'Hold dispatch over the replacement')
         request = str(uuid4())
         replace = ('job', 'replace-run', job, '--instance', sel, '--expect-run', held_run, '--request-id', request,
-                   '--reason', 'Fresh Run of the unchanged objective')
+                   '--reason', 'Fresh Run of the unchanged objective', '--tier', '2')
         binding = self.answer(*replace)
         successor = binding['run_id']
+        # 05C (SCH-3c): the owner's tier for the successor is journalled for the Job.
+        from baton_v12.job_manager import cost_tier
+        self.assertEqual(binding['tier'], 2)
+        self.assertEqual(cost_tier.owner_tier(held['jobs'], work)['origin'], 'job replace-run')
         self.assertEqual(binding['predecessor'], held_run)
         evidence = prior_review['evidence']
         self.assertEqual(binding['retained'], dict(head=evidence['head'], tree=evidence['tree'], producing_attempt=self.producer))
@@ -266,7 +270,7 @@ class TheWorkedJobRunFlow(unittest.TestCase):
         # 6. ARCHIVE AND RESTORE: the Job and both its Runs leave the default
         # view together, come back together, and no Run or receipt changes.
         settled = authority.job_runs(work)
-        archive = ('job', 'archive', job, '--instance', sel, '--request-id', 'archive-00H')
+        archive = ('job', 'archive', job, '--instance', sel, '--request-id', 'archive-00H', '--json')
         archived = self.answer(*archive)
         self.assertEqual(archived['receipt']['runs'], sorted([held_run, successor]))
         self.assertEqual(self.answer(*archive)['result'], 'already archived')
@@ -278,7 +282,7 @@ class TheWorkedJobRunFlow(unittest.TestCase):
         self.assertEqual([one for one in self.listed(document, 'archived') if one in ours], [successor])
         held_rows = self.rows(document, archive='archived')  # 04R: the archived Job keeps its name over its superseded predecessor
         self.assertEqual((held_rows[successor]['job_name'], held_rows[successor]['earlier_runs']), (name, [held_run]))
-        restore = ('job', 'restore', job, '--instance', sel, '--request-id', 'restore-00H')
+        restore = ('job', 'restore', job, '--instance', sel, '--request-id', 'restore-00H', '--json')
         restored = self.answer(*restore)
         self.assertFalse(restored['archived'])
         self.assertEqual(ours, ours & {one['job_id'] for one in self.status(sel, 'visible')['jobs']})

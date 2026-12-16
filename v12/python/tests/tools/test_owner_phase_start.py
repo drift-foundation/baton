@@ -4094,7 +4094,7 @@ class PrelaunchDone(design_fixture.DedicatedDesignCase):
         out = io.StringIO()
         with redirect_stdout(out):
             self.assertEqual(stack_command.main(['job', 'archive', self.work, '--instance', self.places['instance'],
-                '--request-id', request]), 0)
+                '--request-id', request, '--json']), 0)
         return json.loads(out.getvalue())
 
     def test_settlement_expiry_episodes_two_and_three_done_replay_and_archive(self):

@@ -81,6 +81,7 @@ pair and appends the verb).
 | `attempt logs --logs $DEST/state/launch/$WORKER_ID/logs --attempt <attempt-id> …` | one attempt's retained raw output; opens no store and reaches no engine |
 | `job record … J` | the canonical dossier (`read`, `bind`, `cite`, `verify`); the retained-instance recovery set is `admin recovery-manifest` / `admin recovery-check` |
 | `job … J` | the owner's own surface: `decisions`, `approve`/`reject`, `integrated`, `close`, `satisfied-elsewhere` |
+| `job create --title T --objective TEXT --request-id <new-UUIDv4>` (or `--from FILE`) | quick capture: a parked Job with no Run and no worker needed; `job revise J` records a new revision of its text, `job schedule J` starts it later ([STACK.md](STACK.md#quick-capture-parked-job-create-and-job-revise-job-015)) |
 
 The authority uuid above is this instance's own, as
 `$DEST/authority-identity.json` records it — never a preflight or fixture

@@ -37,10 +37,18 @@ import uuid
 from tools import cli_renames, command_errors
 
 VERBS = ("finish", "archive", "restore", "decisions")
-_TRAILER = re.compile(r"\(([0-9A-Za-z]{3,8}(?:\s*,\s*[0-9A-Za-z]{3,8})*)\)\s*$")
+_TRAILER = re.compile(r"\(([^()]*)\)\s*$")
 _FULL = re.compile(r"(?<![0-9a-f])([0-9a-f]{40}|[0-9a-f]{64})(?![0-9a-f])")
 _SHORT = re.compile(r"(?<![0-9A-Za-z])([0-9a-f]{7,39})(?![0-9A-Za-z])")
 SEARCHED_COMMITS = 2000
+
+
+def subject_names(subject, job):
+    """True when the subject's FINAL parenthesised list has a token equal to `job`.
+    Parts are separated by ',' or ';'; tokens that are no Job ID (SCH-3b) just
+    never match; a Job ID outside the final parentheses never counts."""
+    trailer = _TRAILER.search(subject)
+    return bool(trailer) and job in [one.strip() for one in re.split(r"[,;]", trailer.group(1))]
 
 
 def _refuse(message):
@@ -52,6 +60,7 @@ def parser_for(verb):
     parser.add_argument("--instance", default=None, help="instance.json selector (default: this command's own instance)")
     if verb != "decisions":
         command_errors.request_id(parser, dest="operation_id")
+        parser.add_argument("--json", action="store_true", help="print the JSON receipt instead of one human line")
     if verb == "finish":
         parser.add_argument("--commit", default=None, metavar="C",
                             help="the main commit that delivered the Job, when it cannot be found from the Job's records; if main "
@@ -99,8 +108,33 @@ def _clock():
     return _utc_clock()
 
 
-def _say(answer, stream=None):
-    print(json.dumps(answer, sort_keys=True), file=stream or sys.stdout)
+def _human(answer):
+    """One line per Job (plus a note per skipped repository)."""
+    job, result = answer["job"], answer["result"]
+    if result.startswith("already"):
+        return job + ": " + result
+    if "outcome" not in answer:
+        return job + ": " + result
+    text = job + ": finished: " + answer["outcome"]
+    if answer.get("commit"):
+        text += " at " + answer["commit"][:8]
+    source = answer.get("evidence_from")
+    if answer["outcome"] == "integrated":
+        source = "accepted candidate"
+    elif source == "commit subject":
+        source = "commit subject match: " + answer["matched_subject"] if answer.get("matched_subject") else "commit subject match"
+    if source:
+        text += " (" + source + ")"
+    return text + (", archived" if answer.get("archived") else "")
+
+
+def _say(answer, stream=None, as_json=True):
+    if as_json:
+        print(json.dumps(answer, sort_keys=True), file=stream or sys.stdout)
+    else:
+        print(_human(answer), file=stream or sys.stdout)
+        for gone in answer.get("skipped_repositories", []):
+            print("note: skipped remembered repository " + gone + " (path is gone)", file=stream or sys.stdout)
     if answer.get("request_id_generated"):
         command_errors.diagnostic("request id " + answer["request_id"] + " was generated; a rerun needs none", file=sys.stderr)
     return 0
@@ -131,10 +165,10 @@ def archive(pin, rest, *, authority, selector, clock=None, restore=False):
     request, generated = _request(args)
     if _archived(selector, pin.work_id, clock) != restore:
         return _say(dict(job=job, work_id=pin.work_id, archived=not restore, request_id=request,
-                         result="already " + ("archived" if not restore else "visible (not archived)")))
+                         result="already " + ("archived" if not restore else "visible (not archived)")), as_json=args.json)
     receipt = _visibility(selector, pin, request, not restore, clock)
     return _say(dict(job=job, work_id=pin.work_id, archived=not restore, request_id=request, request_id_generated=generated,
-                     result=verb + "d", receipt=receipt))
+                     result=verb + "d", receipt=receipt), as_json=args.json)
 
 
 def restore(pin, rest, *, authority, selector, clock=None):
@@ -174,8 +208,7 @@ def branch_of(repository):
 RECORD = "integration-repository.json"
 
 
-def recorded_repository(selector):
-    """The repository a successful `job finish --repository R` recorded for this instance, or None."""
+def _recorded(selector):
     import os
     from tools import instance
     place = os.path.join(instance.layout(selector["destination"])["state"], RECORD)
@@ -184,7 +217,19 @@ def recorded_repository(selector):
             value = json.load(held).get("repository")
     except (OSError, ValueError, AttributeError):
         return None
-    return value if type(value) is str and os.path.isdir(value) else None
+    return value if type(value) is str else None
+
+
+def recorded_repository(selector):
+    """The repository a successful `job finish --repository R` recorded for this instance, or None."""
+    import os
+    value = _recorded(selector)
+    return value if value and os.path.isdir(value) else None
+
+
+class Searched(list):
+    """The repositories looked in; `skipped` names a remembered one whose path is gone."""
+    skipped = ()
 
 
 def remember_repository(selector, repository):
@@ -229,8 +274,11 @@ def repositories(selector, authority, work_id, given=None):
     if given is not None:
         if not os.path.isdir(given) or _git(given, "rev-parse", "--git-dir") is None:
             _refuse("--repository " + given + " is not a Git repository; name the repository where main lives; nothing was done")
-        return [os.path.realpath(given)]
-    found = []
+        return Searched([os.path.realpath(given)])
+    found = Searched()
+    remembered = _recorded(selector)
+    if remembered and not os.path.isdir(remembered):
+        found.skipped = [remembered]
     recorded = recorded_repository(selector)
     held = [recorded] if recorded else []
     deployed = _deployed_target(selector)
@@ -256,10 +304,13 @@ def commits_naming(repository, reference, job):
     found = []
     for line in (log or "").splitlines():
         commit, _, subject = line.partition("\x1f")
-        trailer = _TRAILER.search(subject)
-        if trailer and job in [one.strip() for one in trailer.group(1).split(",")]:
+        if subject_names(subject, job):
             found.append(commit)
     return found
+
+
+def subject_of(repository, commit):
+    return _git(repository, "log", "-n", "1", "--format=%s", commit, "--") or ""
 
 
 def full_commit(repository, value):
@@ -343,6 +394,8 @@ def _terminal(selector, authority, pin, clock):
 
 def _missing_commit(job, why, searched):
     looked = ("searched " + ", ".join(searched)) if searched else "no repository could be resolved from the Job's records"
+    if getattr(searched, "skipped", None):
+        looked += "; skipped remembered repository " + ", ".join(searched.skipped) + " (path is gone)"
     _refuse("Job " + job + " cannot be finished: " + why + " (" + looked + "). Name the repository where main lives: `"
             + cli_renames.spelled(["job", "finish", job, "--repository", "<path>"]) + "` (remembered for this instance), "
             "or the main commit that delivered it: `" + cli_renames.spelled(["job", "finish", job, "--commit", "C", "--repository", "<path>"])
@@ -360,15 +413,17 @@ def finish(pin, rest, *, authority, selector, clock=None):
     work = authority.project_work(pin.work_id)
     hidden = _archived(selector, pin.work_id, clock)
     if hidden and work["status"] == "closed":
-        return _say(dict(answer, request_id_generated=False, result="already finished and archived", archived=True))
+        return _say(dict(answer, request_id_generated=False, result="already finished and archived", archived=True), as_json=args.json)
     # An archived Job whose Runs have no terminal outcome still owes one.
     resumed = _declined_by_finish(selector, pin, clock) if work["status"] == "open" else None
     outcome = None if resumed else _terminal(selector, authority, pin, clock)
     if hidden and outcome is not None:
-        return _say(dict(answer, request_id_generated=False, result="already finished and archived", archived=True))
+        return _say(dict(answer, request_id_generated=False, result="already finished and archived", archived=True), as_json=args.json)
     if outcome is None:
         runs = job_command.runs_of(pin, selector, clock=clock)
         searched = repositories(selector, authority, pin.work_id, args.repository)
+        if searched.skipped:
+            answer["skipped_repositories"] = list(searched.skipped)
         given = None
         if args.commit is not None:
             given = next(((repository, full) for repository in searched
@@ -390,18 +445,33 @@ def finish(pin, rest, *, authority, selector, clock=None):
     answer["archived"] = True
     if "result" not in answer:
         answer["result"] = "finished"
-    return _say(answer)
+    return _say(answer, as_json=args.json)
 
 
 def _finish_candidate(pin, job, runs, args, authority, selector, searched, given, request, clock):
     from baton_v12.contracts import ContractRefusal
+    from tools import job_command
     run = pin.selected_run or (runs["stage"][0] if len(runs["stage"]) == 1 else None)
     if run is None:
         _refuse("Job " + job + " has " + str(len(runs["stage"])) + " Runs and no selected Run, so no candidate is chosen; nothing was done")
     verdict, why, _disposition = run_state(selector, run, clock)
     if verdict is None:
+        if given is not None and job_command.run_state(selector, run, clock=clock) != "live":
+            # A cancelled or never-reviewed Run has no candidate to integrate: the fix landed elsewhere.
+            reference = branch_of(given[0])
+            if not on_branch(given[0], given[1], reference):
+                _missing_commit(job, "commit " + given[1] + " (from --commit) is not on " + reference + " of " + given[0], searched)
+            return dict(_close_elsewhere(pin, job, args, authority, selector, request, clock, given[0], given[1]), run=run,
+                        not_integrated_because="Run " + run + " has no accepted Baton candidate (" + why + ")")
+        if given is not None:
+            _refuse("Job " + job + "'s Run " + run + " is still live, so it cannot be finished as delivered elsewhere yet; stop it first with `"
+                    + cli_renames.spelled(["job", "cancel", job, "--reason", "<text>"]) + "`, wait until `"
+                    + cli_renames.spelled(["job", "cancel-status", job]) + "` reports shutdown complete, then rerun `"
+                    + cli_renames.spelled(["job", "finish", job, "--commit", given[1]]) + "`; nothing was done")
         _refuse("Job " + job + "'s Run " + run + " has no accepted Baton candidate to integrate (" + why + "); finish it once "
-                "status shows READY FOR INTEGRATION, or close it with `" + cli_renames.spelled(
+                "status shows READY FOR INTEGRATION, or, if the fix landed on main another way, cancel the Run (`"
+                + cli_renames.spelled(["job", "cancel", job, "--reason", "<text>"]) + "`) and rerun with `"
+                + cli_renames.spelled(["job", "finish", job, "--commit", "C"]) + "`, or close it with `" + cli_renames.spelled(
                     ["job", "close", job, "--outcome", "<outcome>", "--rationale", "<text>"]) + "`; nothing was done")
     failures, landed = [], None
     for repository in ([given[0]] if given else searched):
@@ -416,8 +486,9 @@ def _finish_candidate(pin, job, runs, args, authority, selector, searched, given
                 failures.append(repository + " " + commit[:12] + ": " + refusal.message)
                 landed = landed or (repository, commit)
                 continue
+            matched = {} if given else dict(matched_subject=subject_of(repository, commit))
             return dict(outcome="integrated", run=run, candidate=verdict["head_object"], commit=commit, repository=repository,
-                        integration=receipt)
+                        integration=receipt, **matched)
     why = "accepted candidate " + verdict["head_object"] + " of Run " + run + " is not proved on main" + (" (" + "; ".join(failures) + ")" if failures else "")
     if given:
         # The owner named the delivering commit, but main holds other bytes
@@ -513,8 +584,9 @@ def _finish_host(pin, job, runs, args, authority, selector, searched, given, req
         code = job_command.close(pin, close, authority=authority, selector=selector, clock=clock)
     if code != 0:
         _refuse("Job " + job + "'s closure was refused (see above); nothing was archived")
+    matched = dict(matched_subject=subject_of(repository, commit)) if source == "commit subject" else {}
     return dict(outcome="satisfied-elsewhere", commit=commit, evidence_from=source, repository=repository,
-                closure=json.loads(out.getvalue()))
+                closure=json.loads(out.getvalue()), **matched)
 
 
 # -- decisions ----------------------------------------------------------------

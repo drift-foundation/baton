@@ -198,8 +198,8 @@ class Admission(serving.ServingCase):
         same = ['--implementation-worker', 'impl-a', '--review-profile', reviewers['review-b'], '--provider-diversity', 'required']
         refused = self.command('Same provider', 'Review on the implementer provider', *same)
         self.assertNotEqual(refused.code, 0)
-        for words in ("--provider-diversity required cannot be met", "implementation worker 'impl-a' runs codex",
-                      "runs codex", "change or drop --review-profile", "pool add-worker", "--role review",
+        for words in ("--provider-diversity required cannot be met", "implementation worker 'impl-a' runs vendor openai",
+                      "runs vendor openai", "change or drop --review-profile", "pool add-worker", "--role review",
                       "--provider-diversity preferred", "nothing was created"):
             self.assertIn(words, refused.err)
         store, _ = self.rows()
