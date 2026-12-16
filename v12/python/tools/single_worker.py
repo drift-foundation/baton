@@ -153,6 +153,9 @@ WORKLOAD_DOCUMENT = "judgment.json"
 # W385695: the pinned request a deterministic publication worker reads. One
 # fixed name, spelled where the task and handoff names are.
 PUBLICATION_DOCUMENT = "publication.json"
+# Job 053: a fresh correction attempt's review findings, at the name the
+# Worker Manager's resolver and the adapter both spell.
+from baton_v12.worker_manager.provider_context import CORRECTION_DOCUMENT  # noqa: E402
 # The launch role of the deterministic publication worker. Spelled once here
 # because this module's own preflight decides with it; it is the same word the
 # Job manager's publication stage kind and lane carry.
@@ -1881,6 +1884,9 @@ class _SingleWorker:
             recovery = self._recovery_document(stage)
             if recovery is not None:
                 self._published_task(roots["inputs"], name="recovery-review.json", content=recovery)
+            correction = self._correction_document(stage)
+            if correction is not None:
+                self._published_task(roots["inputs"], name=CORRECTION_DOCUMENT, content=correction)
             publication = self._publication_document(stage)
             if publication is not None:
                 self._published_task(roots["inputs"],
@@ -1936,6 +1942,9 @@ class _SingleWorker:
         recovery = self._recovery_document(stage)
         if recovery is not None:
             self._proved_task(roots["inputs"], name="recovery-review.json", content=recovery)
+        correction = self._correction_document(stage)
+        if correction is not None:
+            self._proved_task(roots["inputs"], name=CORRECTION_DOCUMENT, content=correction)
         publication = self._publication_document(stage)
         if publication is not None:
             self._proved_task(roots["inputs"], name=PUBLICATION_DOCUMENT,
@@ -1956,6 +1965,16 @@ class _SingleWorker:
 
     def _recovery_document(self, stage):
         compose = getattr(self.stage, "recovery_document_for", None)
+        return compose(stage) if compose is not None else None
+
+    def _correction_document(self, stage):
+        """Job 053: a fresh correction attempt's review findings, or `None`.
+
+        Asked only of a worker that serves no provider context; a restore is
+        told the same findings through its bound feedback file instead."""
+        if self.given.get("provider_context") is not None or stage is None:
+            return None
+        compose = getattr(self.stage, "correction_document_for", None)
         return compose(stage) if compose is not None else None
 
     def _publication_document(self, stage):
@@ -2781,6 +2800,7 @@ class _SingleWorker:
             + tuple(self._review_response_files(stage))
             + (("managed-verification.json",) if self._managed_verification_document(stage) is not None else ())
             + (("recovery-review.json",) if self._recovery_document(stage) is not None else ())
+            + ((CORRECTION_DOCUMENT,) if self._correction_document(stage) is not None else ())
             + ((PUBLICATION_DOCUMENT,)
                if self._publication_document(stage) is not None else ()))
         self.checkpoint("prepared")

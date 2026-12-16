@@ -2617,7 +2617,8 @@ class ClaudeAgent:
                 _delivered_continuation(handoff_room, handoff_context)
             provider = self._provider(
                 task, candidate, scratch, environments["provider"],
-                prompt=(_handoff_prompt(task, handoff_context)
+                prompt=(_handoff_prompt(task, handoff_context,
+                                        self._fresh_feedback())
                         if handoff_context is not None else None),
                 outcomes=("proposal", "request") if handoff_room is not None else ("proposal",))
             # THE PROVIDER OWNED THIS TREE, so it is held to the staged tree's
@@ -4933,7 +4934,7 @@ class ClaudeAgent:
                     "why": "inbox continuation was already dispatched; its ending must be reconciled"}
         contextual = self._context_bound()
         if prompt is None:
-            prompt = _prompt(task, self._context_feedback(contextual))
+            prompt = _prompt(task, self._turn_feedback(contextual))
         if contextual is None and worker_inbox.available():
             prompt += worker_inbox.prompt()
         selected = self._provider_selection()
@@ -5300,6 +5301,77 @@ class ClaudeAgent:
             return raw.decode("utf-8", "strict")
         except UnicodeDecodeError:
             raise TaskRefusal("delivered feedback is not UTF-8") from None
+
+    def _turn_feedback(self, contextual):
+        """The review findings THIS implementation turn is told, or None.
+
+        Job 053. A restore reads its bound feedback file, exactly as before;
+        every other turn reads the fresh-path document. One attempt is never
+        told the findings through both."""
+        if contextual is None:
+            return self._fresh_feedback()
+        if self._fresh_document_present():
+            raise TaskRefusal(
+                "a restored correction is told its findings through the bound "
+                "feedback file, and this attempt was also delivered "
+                f"{CORRECTION_DOCUMENT}; one attempt has no second transport")
+        return self._context_feedback(contextual)
+
+    def _fresh_document_present(self):
+        return os.path.lexists(os.path.join(INPUT_ROOT, CORRECTION_DOCUMENT))
+
+    def _fresh_feedback(self):
+        """Job 053: a FRESH correction attempt's review findings, or None.
+
+        The manager composes `CORRECTION_DOCUMENT` beside the task for an
+        attempt in a correction round, journals it under the attempt before it
+        is delivered, and refuses to prepare the attempt when the findings
+        cannot be proved -- so a correction is never re-sent the bare task.
+        This reads it no-follow and bounded, holds it to this attempt, and
+        holds the findings to their bound digest before the provider runs.
+        An attempt in no correction round is delivered no document."""
+        try:
+            fd = os.open(os.path.join(INPUT_ROOT, CORRECTION_DOCUMENT),
+                         os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        except OSError as failure:
+            raise TaskRefusal(
+                f"the delivered {CORRECTION_DOCUMENT} cannot be opened "
+                f"({type(failure).__name__})") from None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise TaskRefusal(f"the delivered {CORRECTION_DOCUMENT} is "
+                                  f"not a regular file")
+            raw = os.read(fd, 4 * MAX_FEEDBACK_BYTES + 4096)
+        finally:
+            os.close(fd)
+        try:
+            document = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise TaskRefusal(f"the delivered {CORRECTION_DOCUMENT} is not "
+                              f"one correction findings document") from None
+        if type(document) is not dict \
+                or set(document) != set(CORRECTION_MEMBERS) \
+                or document["schema"] != CORRECTION_SCHEMA \
+                or not all(type(document[key]) is str
+                           for key in CORRECTION_MEMBERS):
+            raise TaskRefusal(f"the delivered {CORRECTION_DOCUMENT} is not "
+                              f"one correction findings document")
+        attempt = ((self._seen or {}).get("job_execution") or {}).get(
+            "attempt_id")
+        if document["attempt_id"] != attempt:
+            raise TaskRefusal(
+                f"the delivered {CORRECTION_DOCUMENT} names another attempt "
+                f"than this launch's; an attempt is told its own findings")
+        findings = document["findings"].encode("utf-8")
+        if not findings or len(findings) > MAX_FEEDBACK_BYTES:
+            raise TaskRefusal("delivered correction findings are bounded "
+                              "non-empty bytes")
+        if _task_digest(findings) != document["findings_digest"]:
+            raise TaskRefusal("delivered correction findings differ from "
+                              "their bound digest")
+        return document["findings"]
 
     def _context_home(self):
         slot = os.path.join(CREDENTIAL_ROOT, CREDENTIAL_SLOT)
@@ -7419,7 +7491,7 @@ def _handoff_answer(output, room, document):
             "result_metadata": {HANDOFF_SCHEMA: document}}
 
 
-def _handoff_prompt(task, context):
+def _handoff_prompt(task, context, feedback=None):
     """The implementation prompt with the handoff addendum.
 
     THE PROVIDER IS STILL NOT TOLD ABOUT THE PROTOCOL. It learns one more
@@ -7428,7 +7500,9 @@ def _handoff_prompt(task, context):
     the reply it resumes on. It learns nothing about the Authority, the
     message, the episode or the manager.
     """
-    opening = _prompt(task).replace(worker_response.instruction("proposal"), worker_response.instruction("proposal", "request"))
+    # Job 053: a correction round's findings are part of the opening, here
+    # as on every other fresh turn.
+    opening = _prompt(task, feedback).replace(worker_response.instruction("proposal"), worker_response.instruction("proposal", "request"))
     addendum = (
         f"\nIf, and only if, you cannot finish without a clarification that "
         f"stays within the stated scope, or you discover an in-scope finding "
@@ -8018,6 +8092,13 @@ def _read_task(place=None):
 # BYTES -- the worker twin of `provider_context.MAX_FEEDBACK_BYTES`, spelled
 # here because this file travels into images that carry no manager code.
 MAX_FEEDBACK_BYTES = 32768
+# Job 053: a FRESH correction attempt's review findings, delivered read-only
+# beside the task -- the worker twins of `provider_context.CORRECTION_*`. The
+# restore path keeps its bound feedback file; these are the other path's.
+CORRECTION_DOCUMENT = "correction-feedback.json"
+CORRECTION_SCHEMA = "baton.correction-feedback/1"
+CORRECTION_MEMBERS = ("schema", "attempt_id", "verdict_id", "checkpoint_id",
+                      "findings", "findings_digest")
 
 
 def _prompt(task, feedback=None):

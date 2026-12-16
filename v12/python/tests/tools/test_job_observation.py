@@ -170,6 +170,137 @@ class SharedObservation(unittest.TestCase):
             self.assertNotIn("private-command", rendered)
 
 
+class TheJobRowShowsTheJobsName(unittest.TestCase):
+    """04R (owner ruling 2026-12-15): a Job row shows the Job's (Work's)
+    current captured name first, whichever Run is acting; the Run's own name
+    only for an unbound Run or a Job with no name.
+
+    Found after replace-run: the row read 'Unnamed (<successor Run id>)'.
+    Every case here gives the Run a name DIFFERENT from its Job's, so the
+    precedence is observable.
+    """
+
+    @staticmethod
+    def replaced(successor_name="Run title B", work_name="Job title B", predecessor_name="Run title A", archived=False):
+        doc = document()
+        predecessor = doc["jobs"][0]
+        if predecessor_name is not None:
+            predecessor["display_name"] = predecessor_name
+        predecessor["superseded"] = {"work_id": "work-1", "successor": "job-b"}
+        predecessor["stages"][0].update(state="exceptional", work_id="work-1")
+        successor = document()["jobs"][0]
+        successor.update(job_id="job-b", submission_id="submission-b")
+        successor["stages"][0]["work_id"] = "work-1"
+        if successor_name is not None:
+            successor["display_name"] = successor_name
+        doc["jobs"].append(successor)
+        work = {"authority_uuid": "authority-1", "work_id": "work-1",
+                "run_selection": {"acting_job_id": "job-b", "selected_job_id": "job-b"}}
+        if work_name is not None:
+            work["display_name"] = work_name
+        doc["works"] = [work]
+        if archived:
+            for row in doc["jobs"] + doc["works"]:
+                row["archived"] = True
+        doc["work_read"] = {"schema": "baton.v12.work-read/1", "state": "available", "observed_at": NOW}
+        return doc
+
+    @staticmethod
+    def surfaces(doc, job_id):
+        """Status text, the viewer list and the viewer detail of one Run."""
+        output = io.StringIO()
+        stack._print_job_outcomes({"state": "fresh", "canonical": True, "document": doc}, output)
+        snapshot = job_viewer.read_snapshot(doc, received_at=0)
+        return (output.getvalue(), "\n".join(job_viewer.render_list(snapshot, now=0, wall_now=EPOCH)),
+                "\n".join(job_viewer.render_detail(snapshot, job_id, now=0, wall_now=EPOCH)))
+
+    @staticmethod
+    def tui_rows(doc, archive="visible"):
+        from tools import job_tui
+        view = job_tui.view_of(job_viewer.Snapshot(doc, received_at=0, connected=True), archive=archive)
+        return {key: (seen, job_tui._row_name(seen, record)) for key, seen, record in view.jobs}
+
+    def test_a_replaced_jobs_row_shows_the_jobs_name_not_the_runs(self):
+        doc = self.replaced()
+        before = copy.deepcopy(doc)
+        text, listed, detail = self.surfaces(doc, "job-b")
+        self.assertIn("Job Job title B | ", text)
+        self.assertIn("JOB Job title B | ", listed)
+        self.assertIn("JOB Job title B | ", detail)
+        for rendered in (text, listed, detail):
+            self.assertNotIn("Run title", rendered)
+            self.assertNotIn("Unnamed", rendered)
+            self.assertNotIn("Job title B (job-", rendered)  # one Job: no two-Jobs suffix
+        self.assertIn("Earlier Runs: job-a SUPERSEDED", listed)
+        seen, row = self.tui_rows(doc)["job-b"]
+        self.assertEqual((seen["job_name"], row, seen["earlier_runs"]), ("Job title B", "Job title B", ["job-a"]))
+        self.assertEqual(doc, before)
+
+    def test_an_unnamed_successor_takes_the_jobs_name(self):
+        text, listed, detail = self.surfaces(self.replaced(successor_name=None), "job-b")
+        for rendered in (text, listed, detail):
+            self.assertIn("Job title B | ", rendered)
+            self.assertNotIn("Unnamed", rendered)
+
+    def test_an_archived_jobs_row_with_its_superseded_predecessor_shows_the_jobs_name(self):
+        rows = self.tui_rows(self.replaced(archived=True), archive="archived")
+        self.assertEqual(list(rows), ["job-b"])
+        seen, row = rows["job-b"]
+        self.assertEqual((seen["job_name"], row, seen["earlier_runs"]), ("Job title B", "Job title B", ["job-a"]))
+        listed = "\n".join(job_viewer.render_list(job_viewer.read_snapshot(job_archive_select(self.replaced(archived=True)), received_at=0), now=0, wall_now=EPOCH))
+        self.assertIn("JOB Job title B | ", listed)
+        self.assertNotIn("Run title", listed)
+
+    def test_a_host_runs_row_shows_its_jobs_name(self):
+        from baton_v12.job_manager import project_views
+        doc = document()
+        job = doc["jobs"][0]
+        job.update(host={"run": True, "work_id": "work-1"}, display_name="first statement line")
+        doc["works"] = [{"authority_uuid": "authority-1", "work_id": "work-1", "display_name": "Hosted Job"}]
+        doc["work_read"] = {"schema": "baton.v12.work-read/1", "state": "available", "observed_at": NOW}
+        self.assertEqual(project_views.labels(doc, job)["job_name"], "Hosted Job")
+        text, listed, detail = views(doc)
+        for rendered in (text, listed, detail):
+            self.assertIn("Hosted Job | ", rendered)
+            self.assertNotIn("first statement line", rendered)
+
+    def test_the_runs_name_serves_only_an_unbound_run_or_a_job_with_no_name(self):
+        from baton_v12.job_manager import project_views
+        unbound = document()
+        unbound["jobs"][0]["display_name"] = "Run title A"
+        self.assertEqual(project_views.labels(unbound, unbound["jobs"][0])["job_name"], "Run title A")
+        nameless = self.replaced(work_name=None)
+        successor = nameless["jobs"][1]
+        self.assertEqual(project_views.labels(nameless, successor)["job_name"], "Run title B")
+        blank = self.replaced(work_name="  ")
+        self.assertEqual(project_views.labels(blank, blank["jobs"][1])["job_name"], "Run title B")
+
+    def test_a_job_with_no_name_anywhere_keeps_the_unnamed_fallback(self):
+        text, listed, detail = self.surfaces(self.replaced(successor_name=None, work_name=None, predecessor_name=None), "job-b")
+        self.assertIn("Job Unnamed (job-b) | ", text)
+        self.assertIn("JOB Unnamed (job-b) | ", listed)
+        self.assertIn("JOB Unnamed (job-b) | ", detail)
+
+    def test_two_jobs_sharing_a_name_still_disambiguate_by_run(self):
+        doc = self.replaced()
+        other = document()["jobs"][0]
+        other.update(job_id="job-c", submission_id="submission-c", display_name="Run title C")
+        other["stages"][0]["work_id"] = "work-2"
+        doc["jobs"].append(other)
+        doc["works"].append({"authority_uuid": "authority-1", "work_id": "work-2", "display_name": "Job title B",
+                             "run_selection": {"acting_job_id": "job-c", "selected_job_id": "job-c"}})
+        text, listed, detail = self.surfaces(doc, "job-b")
+        self.assertIn("Job Job title B (job-b) | ", text)
+        self.assertIn("Job Job title B (job-c) | ", text)
+        self.assertIn("JOB Job title B (job-b) | ", detail)
+        self.assertNotIn("Run title", text)
+
+
+def job_archive_select(doc, mode="archived"):
+    from baton_v12.job_manager import job_archive
+    return job_archive.select(doc, mode)
+
+
 class TheWorkerDeclaredEndingReachesBothSurfaces(unittest.TestCase):
     """W385424 -- an ending the worker declared, said in both views.
 

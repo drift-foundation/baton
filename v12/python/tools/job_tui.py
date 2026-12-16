@@ -151,6 +151,7 @@ def view_of(snapshot, project=None, archive="visible"):
                      if isinstance(stage, dict)), None) or (job.get("host") or {}).get("work_id")
         if held in works:
             seen = dict(seen, **job_observation.closed_marks(works[held], job, seen))  # S5: one word once the Job closes and its Run settles
+            seen = dict(seen, work_name=works[held].get("display_name"))  # 04R: the Job's name first, display id or not
         if displays.get(held):
             if works[held].get("status") == "open" and work_views.run_cancelled(job):
                 seen = dict(seen, headline="PARKED", headline_reason=work_views.PARKED_HINT)  # 03W

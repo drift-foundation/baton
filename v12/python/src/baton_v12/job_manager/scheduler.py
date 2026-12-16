@@ -671,6 +671,11 @@ def reserve(store, stage, *, excluded=None):
                                   f"{name_value(stage['stage_id'])}",
                                   now=store._now(),
                                   stage_id=stage["stage_id"])
+        # Job 054: AND NO RESERVATION FOR A RUN HELD FOR THE OWNER.
+        from . import correction_hold
+        correction_hold.require_unheld(store, stage["job_id"],
+                                       f"reserving a worker for stage "
+                                       f"{name_value(stage['stage_id'])}")
         generation, lane, eligible, ranks = _eligible_workers(store, stage, excluded)
         live = list(connection.execute(
             "SELECT worker_id, canonical_principal FROM stage_allocations "

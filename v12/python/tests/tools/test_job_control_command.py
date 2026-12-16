@@ -308,14 +308,29 @@ class TheCorrectionAndTheCommand(InstalledControl):
         stage = self.attempting(self.jobs, self.stage_id)
         answered = {"outcome": "correction", "line_id": "line-1",
                     "checkpoint_id": "checkpoint-1", "verdict_id": "verdict-1"}
+        # Job 054: the spent allowance HOLDS through the hold's own act; its
+        # real-custody cases are tests.job_manager.test_correction_hold.
+        from baton_v12.job_manager import correction_hold
+        recorded = {"job_id": self.RUN_UUID, "work_id": "w", "used": 0,
+                    "allowance": 0, "origin": f"control profile {PROFILE}",
+                    "reason": correction_hold.EXHAUSTED,
+                    "verdict": {"verdict_id": "verdict-1",
+                                "checkpoint_id": "checkpoint-1",
+                                "head": "h", "findings": None}}
         with mock.patch.object(review_driver, "open_correction",
-                               side_effect=AssertionError("opened")):
+                               side_effect=AssertionError("opened")), \
+                mock.patch.object(correction_hold, "record",
+                                  return_value=recorded) as holding:
             held = self.deployment().routed(stage, answered)
         self.assertIsNone(held["correction"])
+        self.assertEqual(held["correction_held"], recorded)
+        self.assertEqual(holding.call_args.kwargs["reason"],
+                         correction_hold.EXHAUSTED)
         declined = held["correction_declined"]
         self.assertEqual(declined["policy"], "job-control")
         self.assertEqual(declined["profile"], PROFILE)
         self.assertEqual((declined["allowance"], declined["used"]), (0, 0))
+        self.assertIn("HOLDS for the owner", declined["why"])
         # A JOB UNDER NO PROFILE still follows the deployment's own policy.
         other = dict(stage, job_id="job-nobody")
         with mock.patch.object(review_driver, "open_correction",

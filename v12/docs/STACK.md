@@ -506,7 +506,8 @@ accepted and quietly dropped: the two are indistinguishable to you until the
 deployment behaves differently from what you asked for. The supported optional
 selections are `integration_target`, `integration_target_reference`,
 `integration_workspace`, `integration_observer`, `integration_instructions`,
-`integration_preparation` and `result_judgment_workers`.
+`integration_preparation`, `result_judgment_workers`, `recovery_verification`
+and `correction_rounds` (see [Correction-round holds](#correction-round-holds)).
 
 **Present means present.** A selection you supply travels verbatim, including
 one the validator will reject — an explicit `null` is refused in the consumer's
@@ -1775,6 +1776,44 @@ Use the installed manager's thread commands with the same `--instance` and `--jo
 
 Repeat `--supersedes` for multiple earlier rulings. The thread read lists their message IDs, text and current status under `rulings`. A standalone ruling has no scheduling effect. A plain targeted answer retains its original scope. Use the same operation key and operands to retry a standalone ruling.
 
+
+## Correction-round holds
+
+Every implementation-review Run has a finite correction-round allowance (Job
+054, owner decision 2026-12-15). A Run admitted under a control profile keeps
+that profile's allowance; every other Run uses the install input
+`correction_rounds` (an integer from 0 to 100, carried verbatim into the
+manager's deployment document beside `correction_policy`), and **5** when the
+input names none. Changing it takes effect on the next verdict of every
+unprofiled Run; nothing per Run is stored, so Runs admitted before this release
+read the default too.
+
+A Run **HOLDS for the owner** instead of re-dispatching the implementer when:
+
+- a `changes-requested` verdict arrives and the Run has used its whole
+  allowance (automatic correction rounds, counted over its replacement
+  lineage); or
+- an implementation attempt that followed a `changes-requested` verdict froze
+  the same commit, or the same tree, as the candidate that verdict rejected.
+  It holds immediately, before any review is dispatched on it.
+
+The hold is a durable record in the Run store. Status and the TUI show the Job
+as DECISION with the reason, the rounds used and the allowance, the last
+verdict and its retained findings locator, and these exits:
+
+```sh
+# continue: exactly one more owner-directed implementation round (and its review)
+baton-v12-stack run start-phase <run-uuid> --instance <instance> --phase implementation --request-id <fresh-uuid> --body <guidance>
+# revise the direction first (a ruling schedules nothing; continue as above)
+baton-v12-stack run thread ruling <run-uuid> --instance <instance> --body <revised-direction> --request-id <fresh-uuid>
+# or end the Run
+baton-v12-stack job cancel <job> --instance <instance> --reason <reason>
+```
+
+An owner Start spends no automatic round, so if its candidate is rejected
+again the Run holds again: each continue admits exactly one round. A verdict
+racing the hold has exactly one outcome — the hold and the correction round
+from one rejected checkpoint refuse each other inside the Run store's lock.
 
 ## Held unable attempts
 

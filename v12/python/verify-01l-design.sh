@@ -60,27 +60,33 @@ def check(name, operation):
 design = (repo / 'v12/docs/DESIGN.md').read_text()
 def inventory():
     section = design.split('### CLI realignment — complete installed command inventory at 58c2f95c', 1)[1].split('## 16.', 1)[0]
-    # Inspect only the current-command column, not incidental mentions in prose.
-    current = '\n'.join(line.split('|')[1] for line in section.splitlines() if line.startswith('|'))
+    # The first column is historical. Only installed spellings in the third
+    # column count, including unchanged commands explicitly listed there.
+    current = '\n'.join(line.split('|')[3] for line in section.splitlines() if line.startswith('|'))
+    documented = re.findall(r'`([^`]+)`', current)
     commands = []
     for entry in json.loads(Path('tests/fixtures/command-entry-points.json').read_text()):
         argv = entry['argv']
-        if argv[0] == 'manager':
-            # The general manager parser's global options precede its verb.
-            verb = argv[7] if len(argv) > 7 and argv[1] == '--store' else argv[1]
-            command = 'manager ' + verb
-            if verb == 'thread':
-                command += ' ' + argv[2]
-        elif argv[0] in ('work', 'record', 'disposition', 'pool', 'catalog', 'logs', 'job-store', 'authority-store'):
-            command = ' '.join(argv[:3] if argv[:2] == ['work', 'prerequisite'] else argv[:2])
+        if argv[:2] == ['manager', '--store']:
+            words = ['manager', argv[7]]
         else:
-            command = argv[0]
-        commands.append(command)
-    missing = sorted(set(command for command in commands if '`' + command + '`' not in current))
+            # Fixture options select forms of a leaf, not additional verbs.
+            words = argv[:next((i for i, word in enumerate(argv) if word.startswith('--')), len(argv))]
+        commands.append(' '.join(words))
+    def documented_leaf(command):
+        for example in documented:
+            # Log leaves follow their required options in the usage example.
+            example = re.sub(r' --(?:logs|attempt) [A-Z]', '', example)
+            if example == command or example.startswith(command + ' '):
+                return True
+        return False
+    missing = sorted(set(command for command in commands if not documented_leaf(command)))
     if missing:
         raise AssertionError('missing installed command leaves: ' + ', '.join(missing))
-    if '`identity`' not in current or '`--version`' not in current or '`--help`' not in current:
+    if any('`' + word + '`' not in current for word in ('identity', '--version', '--help')):
         raise AssertionError('missing metadata command inventory')
+    if '`--request-id O`' not in section or '`run thread answer --request`' not in section:
+        raise AssertionError('missing retry identity spelling or phase-request exception')
 
 def links():
     decision = repo / 'v12/docs/JOB-RUN-DECISIONS.md'

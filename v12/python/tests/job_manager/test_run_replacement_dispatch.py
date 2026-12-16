@@ -177,6 +177,47 @@ class Successor(TestCase):
         self.assertEqual(self.case.authority.job_runs(self.case.work)['acting_job_id'], binding['job_id'])
 
 
+class SuccessorName(TestCase):
+    """04R (owner ruling 2026-12-15): after replace-run the Job's row shows
+    the Job's (Work's) current captured name, whichever Run is acting; it read
+    'Unnamed (<successor Run id>)' because the successor journals no creation
+    receipt and the row took the Run's name. Real stores and owners."""
+    setUp = Successor.setUp
+
+    def document(self):
+        from baton_v12.job_manager import read_status
+        return read_status(self.case.fixture.owned['job_store'], authority_uuid=self.store.authority_uuid,
+                           incarnation='04R-reader', clock=lambda: '2026-09-02T00:00:00.000Z',
+                           authority_store=self.case.fixture.owned['authority_store'])
+
+    def test_a_replaced_jobs_rows_show_the_jobs_captured_name(self):
+        from baton_v12.job_manager import creation, project_views, scheduler
+        binding = self.case.accept(self.case.operands(retained=None))
+        scheduler.resume_replacements(self.store, self.case.authority, self.control)
+        successor = binding['job_id']
+        self.assertEqual(self.case.authority.job_runs(self.case.work)['acting_job_id'], successor)
+        self.assertIsNone(creation.display_name_of(self.store, successor))  # the cause: no receipt of its own
+        document = self.document()
+        work = next(one for one in document['works'] if one['work_id'] == self.case.work)
+        name = work['display_name']
+        self.assertTrue(name.strip())
+        self.assertNotEqual(creation.display_name_of(self.store, self.case.prior), name)  # Run and Job names differ
+        for run_id in (successor, self.case.prior):
+            run = next(one for one in document['jobs'] if one['job_id'] == run_id)
+            self.assertEqual(project_views.labels(document, run)['job_name'], name)
+
+    def test_a_job_with_no_name_keeps_the_unnamed_fallback(self):
+        from baton_v12.job_manager import project_views, scheduler
+        binding = self.case.accept(self.case.operands(retained=None))
+        scheduler.resume_replacements(self.store, self.case.authority, self.control)
+        successor = binding['job_id']
+        document = self.document()
+        unnamed = dict(document, jobs=[dict(one, display_name=None) for one in document['jobs']],
+                       works=[dict(one, display_name=None) for one in document.get('works', [])])
+        run = next(one for one in unnamed['jobs'] if one['job_id'] == successor)
+        self.assertEqual(project_views.labels(unnamed, run)['job_name'], 'Unnamed (' + successor + ')')
+
+
 class RunLines(TestCase):
     def test_successors_have_distinct_lines_and_original_replay_is_unchanged(self):
         from tests.manager import test_review_cycles as fixture

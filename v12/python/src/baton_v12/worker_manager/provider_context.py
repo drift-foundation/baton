@@ -834,6 +834,19 @@ def admit_context_use(control, jobs, authority, *, attempt_id, writer_id, profil
             recorded = json.loads(row["result"])
             if recorded["implementation"]["attempt_id"] != attempt_id or recorded["implementation"]["episode"] != facts["episode"]:
                 _refuse("correction did not open this attempt")
+    # Job 053: A CORRECTION ROUND NEVER OPENS A NEW CONVERSATION. An open turn
+    # is told no review findings (the restore's bound feedback file is the one
+    # transport a context-serving attempt has), so opening one here would
+    # re-send the bare task -- the 04R loop. Refused by name before any use is
+    # admitted or any provider runs. A context that exists but is not yet
+    # finalized keeps the existing refusals above.
+    if predecessor is None and _governing_correction(
+            jobs, job_id=facts["identity"]["job_id"],
+            episode=facts["episode"]) is not None:
+        _refuse("a correction round's context turn would open a new "
+                "conversation that is told no review findings; restore the "
+                "reviewed context, or serve the correction without a "
+                "provider context")
     # W177936: THE VOCABULARY GATE, and its answer commits WITH the admit --
     # a candidate profile's grant is consumed by this exact transition or
     # not at all (review232154 R1/R2 semantics live in `_qualified`).
@@ -1153,6 +1166,17 @@ def correction_feedback_of(control, jobs, attempt_id):
             or verdict["line_id"] != facts["identity"]["line_id"] \
             or verdict["disposition"] != "changes-requested":
         _refuse("correction verdict disagrees with this restore")
+    return _verdict_findings(control, verdict)
+
+
+def _verdict_findings(control, verdict):
+    """The findings text of one proved changes-requested verdict.
+
+    Read from the verdict's own retained accepted custody, held to the frozen
+    result manifest's bytes and digest before one byte is trusted. Job 053:
+    shared by the restore and the fresh correction paths, so both deliver
+    the same bytes from the same proof.
+    """
     retained = verdict["review_result"]
     artifacts = [one for one in retained["artifacts"]
                  if one["output_name"] == "findings"]
@@ -1207,6 +1231,171 @@ def correction_feedback_of(control, jobs, attempt_id):
     if len(report["findings"].encode("utf-8")) > MAX_FEEDBACK_BYTES:
         _refuse("the retained review findings exceed the feedback bound")
     return report["findings"]
+
+
+# -- Job 053: the fresh correction path --------------------------------------
+#
+# A correction attempt that restores no provider context is told the opening
+# verdict's findings too. The 04R Run showed what happens otherwise: the fresh
+# turn was re-sent the bare task, never learned what the review asked for and
+# resubmitted the same candidate 25 times. The bytes are the restore path's
+# (`_verdict_findings`); the transport is the attempt's read-only input root,
+# beside its task, and the authority is the committed delivery record below,
+# under the attempt's own identity, whose `findings_digest` the adapter checks
+# before the provider runs. A restored attempt keeps its bound feedback file
+# and is never composed this document as well.
+
+CORRECTION_DOCUMENT = "correction-feedback.json"
+CORRECTION_SCHEMA = "baton.correction-feedback/1"
+CORRECTION_MEMBERS = ("schema", "attempt_id", "verdict_id", "checkpoint_id",
+                      "findings", "findings_digest")
+CORRECTION_DELIVERY_KIND = "correction-feedback.delivered"
+
+
+def correction_delivery_for(control, jobs, *, job_id, attempt_id, episode):
+    """The bytes a fresh implementation attempt in a correction round is
+    delivered beside its task, journalled under the attempt first; `None`
+    for an attempt in no correction round."""
+    _text(job_id)
+    _text(attempt_id)
+    if type(episode) is not int or type(episode) is bool or episode < 1:
+        _refuse("an episode number is a positive integer")
+    document = _fresh_correction_feedback(control, jobs, job_id=job_id,
+                                          attempt_id=attempt_id,
+                                          episode=episode)
+    if document is None:
+        return None
+    _record_correction_delivery(control, document)
+    return _correction_bytes(document)
+
+
+def _fresh_correction_feedback(control, jobs, *, job_id, attempt_id, episode):
+    """The governing verdict's findings for a fresh implementation attempt,
+    or `None` for an attempt no changes-requested verdict governs.
+
+    THE GOVERNING VERDICT is `_governing_correction`'s: a re-offered,
+    restarted or fresh attempt of the same round, and the owner's continue
+    after a correction hold, still owe the same findings. A verdict whose
+    findings cannot be proved refuses by name; it never falls back to the
+    bare task.
+    """
+    governing = _governing_correction(jobs, job_id=job_id, episode=episode)
+    if governing is None:
+        return None
+    verdict = review_cycles.verdict_of(control, governing["verdict_id"])
+    if verdict["checkpoint_id"] != governing["checkpoint_id"] \
+            or verdict["line_id"] != governing["line_id"] \
+            or verdict["disposition"] != "changes-requested":
+        _refuse("correction verdict disagrees with this correction round")
+    return _correction_document(
+        attempt_id=attempt_id, verdict_id=governing["verdict_id"],
+        checkpoint_id=governing["checkpoint_id"],
+        findings=_verdict_findings(control, verdict))
+
+
+def _governing_correction(jobs, *, job_id, episode):
+    """The changes-requested verdict this episode of the Job's implementation
+    stage answers, as `{verdict_id, checkpoint_id, line_id}` (the REJECTED
+    checkpoint), or `None`. The one resolver of the fresh path and the
+    context guard.
+
+    It is the latest verdict that preceded this episode, from either
+      * a committed correction round (`episodes.CORRECT_KIND`) that opened
+        this stage at or before this episode -- the round's own episode; or
+      * a committed `run.correction-hold` whose bound implementation episode
+        is below this episode -- the owner's continue (`run start-phase
+        --phase implementation`, which journals no correction round) opens
+        the episode after it, and owes the held verdict, never the previous
+        round's;
+    whichever opens the later episode; on the same episode the later journal
+    row (a hold made history by an owner review rerun, then the round or hold
+    that rerun's verdict produced). Job 054b: without the hold the owner's
+    round was handed the previous round's stale findings, or none under a
+    0-round profile -- the 04R symptom on the hold's main exit.
+    """
+    from ..job_manager import correction_hold
+    governing, opened_at = None, 0
+    for row in read_rows(jobs._connection, "operations",
+                         within=(("kind", (episodes.CORRECT_KIND,
+                                           correction_hold.KIND)),),
+                         equal=(("state", "committed"),), order=("rowid",)):
+        recorded = json.loads(row["result"])
+        if recorded.get("job_id") != job_id:
+            continue
+        operands = json.loads(row["signature"])["operands"]
+        if row["kind"] == episodes.CORRECT_KIND:
+            opens = (recorded.get("implementation") or {}).get("episode")
+            if type(opens) is not int or opens > episode:
+                continue
+            if operands.get("job_id") != job_id \
+                    or operands.get("verdict_id") != recorded.get("verdict_id") \
+                    or operands.get("checkpoint_id") != recorded.get("checkpoint_id"):
+                _refuse("correction record and its operands disagree")
+            rejected = operands["checkpoint_id"]
+        else:
+            bound = ((recorded.get("bound") or {}).get("implementation")
+                     or {}).get("episode")
+            if type(bound) is not int or bound >= episode:
+                continue
+            opens, held = bound + 1, recorded.get("verdict") or {}
+            if operands.get("job_id") != job_id \
+                    or operands.get("verdict_id") != held.get("verdict_id") \
+                    or operands.get("line_id") != recorded.get("line_id") \
+                    or operands.get("checkpoint_id") != recorded.get("checkpoint_id"):
+                _refuse("correction hold record and its operands disagree")
+            # An identical-resubmission hold is keyed by the NEW checkpoint;
+            # the verdict it holds rejected the one before it.
+            rejected = held.get("checkpoint_id")
+        if opens >= opened_at:
+            governing, opened_at = {"verdict_id": operands["verdict_id"],
+                                    "checkpoint_id": rejected,
+                                    "line_id": operands["line_id"]}, opens
+    return governing
+
+
+def _correction_document(*, attempt_id, verdict_id, checkpoint_id, findings):
+    """The one fresh-path correction document, findings bound by digest."""
+    if type(findings) is not str or not findings \
+            or len(findings.encode("utf-8")) > MAX_FEEDBACK_BYTES:
+        _refuse("correction findings are bounded non-empty text")
+    return {"schema": CORRECTION_SCHEMA, "attempt_id": attempt_id,
+            "verdict_id": verdict_id, "checkpoint_id": checkpoint_id,
+            "findings": findings,
+            "findings_digest": digest_of_bytes(findings.encode("utf-8"))}
+
+
+def _correction_bytes(document):
+    return (json.dumps(document, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _record_correction_delivery(control, document):
+    """Journal WHAT THIS ATTEMPT WAS TOLD, under its identity, before it runs.
+
+    A restart that recomposes the same document replays; another document
+    under the same attempt collides -- an attempt is told one thing."""
+    if type(document) is not dict or set(document) != set(CORRECTION_MEMBERS) \
+            or document["schema"] != CORRECTION_SCHEMA:
+        _refuse("a correction delivery records one correction findings document")
+    return control.transact(
+        _id("correction-feedback", document["attempt_id"]),
+        CORRECTION_DELIVERY_KIND,
+        manager_signature(CORRECTION_DELIVERY_KIND, document),
+        lambda _connection: dict(document))
+
+
+def correction_delivery_of(control, attempt_id):
+    """The correction document this attempt was delivered, or `None`."""
+    _text(attempt_id)
+    row = control.operation_record(_id("correction-feedback", attempt_id))
+    if row is None:
+        return None
+    if row["state"] != "committed" or row["kind"] != CORRECTION_DELIVERY_KIND:
+        _refuse("correction delivery is not committed")
+    document = json.loads(row["result"])
+    if document.get("attempt_id") != attempt_id \
+            or row["signature"] != manager_signature(CORRECTION_DELIVERY_KIND, document):
+        _refuse("correction delivery journal disagrees")
+    return document
 
 
 def serving_argv(profile, facts, prompt):

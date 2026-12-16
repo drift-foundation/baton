@@ -63,6 +63,8 @@ __all__ = ["CONTINUATIONS", "CONTROL_KIND", "EXPIRY_KIND",
            "evaluate", "closing", "closed_of", "refuse_closed",
            "refuse_uncertain", "require_ordinary_profile",
            "closed_message", "rounds_used_in",
+           "DEFAULT_CORRECTION_ROUNDS", "MAX_CORRECTION_ROUNDS",
+           "configured_rounds", "correction_allowance_in",
            "refuse_round", "expire", "reported", "report"]
 
 CONTROL_KIND = "job.control"
@@ -896,18 +898,61 @@ def refuse_continuation(connection, job_id):
     return {"allowance": allowance, "used": used}
 
 
-def refuse_round(connection, job_id):
+# Job 054 (owner decision 2026-12-15): EVERY implementation-review Run has a
+# finite correction-round allowance. A Run admitted under a control profile
+# keeps that profile's frozen `correction_rounds`; every other Run -- which
+# before this decision had no bound at all, and so ran 25 identical rounds in
+# the 04R incident -- is bounded by the deployment's configured
+# `correction_rounds` (the stage-execution configuration, beside
+# `correction_policy`), and by this default when the deployment names none.
+# Nothing is persisted per Run, so a Run admitted before this decision reads
+# the same answer as a new one.
+DEFAULT_CORRECTION_ROUNDS = 5
+# THE CONFIGURABLE RANGE. Zero is a policy ("every changes-requested verdict
+# goes to the owner"); the ceiling keeps a typo from reopening the unbounded
+# loop this allowance exists to close.
+MAX_CORRECTION_ROUNDS = 100
+
+
+def configured_rounds(value, what="a configured correction-round allowance"):
+    """One configured allowance, typed: an integer from 0 to the ceiling."""
+    if type(value) is not int or not 0 <= value <= MAX_CORRECTION_ROUNDS:
+        _refuse(f"{what} is an integer from 0 to {MAX_CORRECTION_ROUNDS}; "
+                f"this is {name_value(value)}. Set `correction_rounds` in "
+                f"the deployment configuration to such a number, or remove "
+                f"it to use the default of {DEFAULT_CORRECTION_ROUNDS}")
+    return value
+
+
+def correction_allowance_in(connection, job_id, configured=None):
+    """This Run's correction-round allowance and where it came from. A read.
+
+    `configured` is the deployment's own `correction_rounds`, or None.
+    """
     control = control_in(connection, job_id)
-    if control is None:
-        return None
-    allowance = control["resolved"]["correction_rounds"]
+    if control is not None:
+        return {"allowance": control["resolved"]["correction_rounds"],
+                "origin": f"control profile {control['profile']}"}
+    if configured is not None:
+        return {"allowance": configured_rounds(configured),
+                "origin": "deployment correction_rounds"}
+    return {"allowance": DEFAULT_CORRECTION_ROUNDS, "origin": "default"}
+
+
+def refuse_round(connection, job_id, configured=None):
+    allowance = correction_allowance_in(connection, job_id, configured)
     used = rounds_used_in(connection, job_id)
-    if used >= allowance:
-        _refuse(f"Job {name_value(job_id)} is admitted under control "
-                f"profile {name_value(control['profile'])}, which permits "
-                f"{allowance} correction round(s) and {used} were used; the "
-                f"changes-requested verdict stands and no round is opened")
-    return {"allowance": allowance, "used": used}
+    if used >= allowance["allowance"]:
+        _refuse(f"Run {name_value(job_id)}'s {allowance['origin']} "
+                f"permits {allowance['allowance']} correction round(s) and "
+                f"{used} were used; the changes-requested verdict "
+                f"stands, no round is opened and the Run holds for the "
+                f"owner. Continue one owner-directed round with `run "
+                f"start-phase {job_id} --phase implementation --request-id "
+                f"<fresh-uuid> --instance <instance>`, or cancel with `job "
+                f"cancel <job> --reason <reason> --instance <instance>`")
+    return {"allowance": allowance["allowance"], "used": used,
+            "origin": allowance["origin"]}
 
 
 # -- the expiry record -------------------------------------------------------

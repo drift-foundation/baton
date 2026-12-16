@@ -72,11 +72,37 @@ class Fixture(unittest.TestCase):
                           clock=lambda: fixtures.NOW).close()
         self.store_path = self.document["job_store"]
         self.names = conversion.names(self.store_path)
+        self.simulate_lock_table()
         self.build_store()
         self.settled = str(self.root / "settled.json")
         self.settled_document = reader(instance.settings(self.document))
         Path(self.settled).write_text(json.dumps(self.settled_document, sort_keys=True))
         self.give_schema_18()
+
+    def simulate_lock_table(self):
+        """Job 04V: the kernel lock table the holder check reads, simulated.
+
+        The converter reads the table this module-level seam names. Here it is
+        a file this Fixture writes, empty until `lock` adds a line; `host_locks`
+        restores the real /proc/locks for a case that holds the store with a
+        real SQLite connection.
+        """
+        self.locks = self.root / "locks"
+        self.locks.write_text("")
+        self.enterContext(mock.patch.object(conversion, "LOCKS", str(self.locks)))
+
+    def lock(self, place, *, pid=4242, spelling="hex", device=None, inode=None, waiting=False):
+        """Add one /proc/locks line for `place` (or an explicit device/inode)."""
+        held = os.stat(place)
+        major, minor = device or (os.major(held.st_dev), os.minor(held.st_dev))
+        number = "%02x:%02x" % (major, minor) if spelling == "hex" else "%d:%d" % (major, minor)
+        lines = self.locks.read_text().splitlines()
+        lines.append(str(len(lines) + 1) + ": " + ("-> " if waiting else "") + "POSIX  ADVISORY  READ " + str(pid) + " "
+                     + number + ":" + str(held.st_ino if inode is None else inode) + " 128 128")
+        self.locks.write_text("\n".join(lines) + "\n")
+
+    def host_locks(self):
+        return mock.patch.object(conversion, "LOCKS", "/proc/locks")
 
     def build_store(self):
         """Historical rows: Jobs with and without observations, a fallback, refusals, other kinds."""
@@ -445,7 +471,8 @@ class AWalLeftByACleanStopIsFolded(Fixture):
         holder = sqlite3.connect("file:" + self.store_path + "?mode=ro", uri=True)
         try:
             holder.execute("SELECT count(*) FROM operations").fetchone()
-            said = self.refused("convert")
+            with self.host_locks():
+                said = self.refused("convert")
         finally:
             holder.close()
         self.assertIn("nonempty WAL", said)
@@ -457,6 +484,131 @@ class AWalLeftByACleanStopIsFolded(Fixture):
             code, said = self.run_step(step)
             self.assertEqual(code, 0, said)
         self.assertCarried()
+
+    def assertRefusedUnchanged(self, *expected):
+        """Refused before any checkpoint, copy or write; the WAL still holds its rows."""
+        before = {path.name: self.bytes(path) for path in Path(self.places["stores"]).iterdir() if path.is_file()}
+        said = self.refused("convert")
+        for text in expected:
+            self.assertIn(text, said)
+        self.assertIn("Nothing was changed", said)
+        self.assertIn("baton-v12-stack admin run-store --instance " + self.places["instance"] + " convert --settled-status " + self.settled, said)
+        self.assertEqual({path.name: self.bytes(path) for path in Path(self.places["stores"]).iterdir() if path.is_file()}, before)
+        self.assertFalse(os.path.lexists(self.names["record"]))
+        self.assertFalse(os.path.lexists(self.store_path + conversion.WAL_CHECKPOINTS))
+        self.assertEqual(main_file_only(self.store_path, "SELECT 1 FROM operations WHERE operation_id = 'other-wal'"), [])
+        return said
+
+    def convertsAll(self):
+        for step in ("convert", "verify", "cutover"):
+            code, said = self.run_step(step)
+            self.assertEqual(code, 0, said)
+        self.assertCarried()
+
+    def shm(self):
+        # A WAL reader leaves the -shm a lock is taken on; give the strand one.
+        with closing(sqlite3.connect("file:" + self.store_path + "?mode=ro", uri=True)) as reader_:
+            reader_.execute("SELECT 1").fetchone()
+        self.assertTrue(os.path.exists(self.store_path + "-shm"))
+        return self.store_path + "-shm"
+
+    def test_a_lock_on_the_shm_by_another_uid_refuses_naming_the_pid_and_what_to_stop(self):
+        # Any uid counts, root's included: the lock table shows every process.
+        # Pid 1 is root's init on this host; its name is world-readable.
+        self.assertNotEqual(os.geteuid(), 0)
+        self.strand()
+        self.lock(self.shm(), pid=1)
+        self.assertRefusedUnchanged("is open by pid 1 (" + Path("/proc/1/comm").read_text().strip() + ")", "stop it", "manager or publisher")
+        self.locks.write_text("")
+        self.convertsAll()
+
+    def test_a_lock_by_a_pid_whose_name_cannot_be_read_is_named_unknown(self):
+        self.strand()
+        self.lock(self.store_path, pid=2 ** 30)
+        self.assertRefusedUnchanged("is open by pid " + str(2 ** 30) + " (unknown)")
+
+    def test_both_device_spellings_and_waiters_on_the_wal_and_database_refuse(self):
+        self.strand()
+        for place, spelling, waiting in ((self.store_path + "-wal", "hex", False), (self.store_path, "decimal", False), (self.store_path, "hex", True)):
+            with self.subTest(place=place, spelling=spelling, waiting=waiting):
+                self.locks.write_text("")
+                self.lock(place, pid=2 ** 30, spelling=spelling, waiting=waiting)
+                self.assertRefusedUnchanged("pid " + str(2 ** 30))
+
+    def test_a_major_minor_spelled_in_hex_matches_a_device_above_nine(self):
+        # 259:2 (an NVMe partition) is printed 103:02 by the kernel.
+        self.assertIn((259, 2), conversion._device_spellings("103:02"))
+        self.assertIn((259, 2), conversion._device_spellings("259:2"))
+        self.assertIn((0x10, 0x2a), conversion._device_spellings("10:2a"))
+
+    def test_the_same_inode_on_another_device_is_not_a_holder(self):
+        self.strand()
+        held = os.stat(self.store_path)
+        other = (os.major(held.st_dev) + 7, os.minor(held.st_dev) + 3)
+        for place in (self.store_path, self.store_path + "-wal"):
+            self.lock(place, pid=2 ** 30, device=other)
+            self.lock(place, pid=2 ** 30, spelling="decimal", device=other)
+        self.lock(self.store_path, pid=2 ** 30, inode=held.st_ino + 1)
+        self.convertsAll()
+
+    def mountinfo(self, *mounts):
+        """A simulated /proc/self/mountinfo of (mount point, "MAJ:MIN") rows."""
+        place = self.root / "mountinfo"
+        place.write_text("".join(str(20 + index) + " 1 " + device + " / " + point.replace("\\", "\\134").replace(" ", "\\040")
+                                 + " rw,relatime shared:1 - btrfs /dev/sda2 rw\n" for index, (point, device) in enumerate(mounts)))
+        self.enterContext(mock.patch.object(conversion, "MOUNTINFO", str(place)))
+        return place
+
+    def test_a_btrfs_subvolume_lock_is_matched_by_the_mounts_device(self):
+        # On a btrfs subvolume st_dev is the subvolume's anonymous device, while
+        # /proc/locks records the superblock's device, which mountinfo shows.
+        self.strand()
+        held = os.stat(self.store_path)
+        superblock = (os.major(held.st_dev) + 5, os.minor(held.st_dev) + 0x2c)
+        self.mountinfo(("/", "8:1"), (os.path.realpath(self.root), "%d:%d" % superblock))
+        self.lock(self.shm(), pid=1, device=superblock)
+        self.assertNotIn(superblock, conversion._device_spellings("%02x:%02x" % (os.major(held.st_dev), os.minor(held.st_dev))))
+        self.assertRefusedUnchanged("is open by pid 1 (")
+        self.locks.write_text("")
+        self.convertsAll()
+
+    def test_the_mount_is_the_longest_containing_mount_point_with_escapes_read(self):
+        place = self.mountinfo(("/", "8:1"), ("/srv/a b", "0:40"), ("/srv/a b/c", "0:41"), ("/srv/a b/cd", "0:42"),
+                               ("/srv/a b/c", "0:43"), ("/srv/a\\b", "0:44"))
+        self.assertIn("/srv/a\\040b", place.read_text())
+        self.assertEqual(conversion._mount_device("/srv/a b/c/store.sqlite3"), (0, 43))  # the last stacked mount
+        self.assertEqual(conversion._mount_device("/srv/a b/cx/store.sqlite3"), (0, 40))
+        self.assertEqual(conversion._mount_device("/srv/a\\b/store.sqlite3"), (0, 44))
+        self.assertEqual(conversion._mount_device("/elsewhere/store.sqlite3"), (8, 1))
+
+    def test_an_unreadable_mount_table_refuses_by_name_before_any_write(self):
+        self.strand()
+        place = self.mountinfo(("/", "8:1"))
+        os.chmod(place, 0)
+        self.addCleanup(os.chmod, place, 0o600)
+        self.assertRefusedUnchanged(str(place) + " cannot be read", "Inside a container the host's holders are invisible")
+
+    def test_no_locks_proceeds(self):
+        self.strand()
+        self.convertsAll()
+
+    def test_an_unreadable_lock_table_refuses_by_name_before_any_write(self):
+        self.strand()
+        os.chmod(self.locks, 0)
+        self.addCleanup(os.chmod, self.locks, 0o600)
+        self.assertRefusedUnchanged(str(self.locks) + " cannot be read", "root's included")
+
+    def test_a_lock_table_line_it_cannot_read_refuses(self):
+        self.strand()
+        self.locks.write_text("1: POSIX ADVISORY READ 12 not-a-device 0 EOF\n")
+        self.assertRefusedUnchanged("cannot read")
+
+    def test_without_a_wal_the_lock_table_is_not_needed_as_before(self):
+        os.chmod(self.locks, 0)
+        self.addCleanup(os.chmod, self.locks, 0o600)
+        for step in ("convert", "verify", "cutover"):
+            code, said = self.run_step(step)
+            self.assertEqual(code, 0, said)
 
     def test_a_rerun_after_an_interrupted_convert_is_safe_and_keeps_the_fold_evidence(self):
         self.strand()
@@ -1033,7 +1185,8 @@ class AuthorityCutover(Fixture):
         holder = sqlite3.connect("file:" + self.authority_path + "?mode=ro", uri=True)
         try:
             holder.execute("SELECT count(*) FROM work").fetchone()
-            result, output = self.command("convert")
+            with self.host_locks():
+                result, output = self.command("convert")
         finally:
             holder.close()
         self.assertEqual(result, 2)

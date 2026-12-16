@@ -422,7 +422,8 @@ def upgrade(place, distro, *, stream, worker_images=None, wait_seconds=600, comm
                 # Prepare and verify every copy before the first cutover. A
                 # failed conversion leaves original stores/runtime runnable.
                 for converter in converters:
-                    converter.convert(place, settled, stream=stream)
+                    # Job 04V: a refusal inside upgrade names the upgrade as the command to rerun.
+                    converter.convert(place, settled, stream=stream, retry=retry)
                     if converter.__name__ == "tools.job_store_conversion" and any(c.__name__ == "tools.authority_conversion" for c in converters):
                         from tools import authority_conversion, job_status
                         def staged_reader(settings, *, clock=None):

@@ -577,7 +577,7 @@ def _corrected_line(custody, verdict, *, line_id, checkpoint_id,
 
 
 def advance_correction(store, custody, *, job_id, line_id, checkpoint_id,
-                       verdict_id):
+                       verdict_id, configured=None):
     """End one Job's implementation and review episodes and open both successors.
 
     `job_id` names the Job; the two stages and the episodes that advance are
@@ -655,7 +655,14 @@ def advance_correction(store, custody, *, job_id, line_id, checkpoint_id,
         # it. Both refusals are ordinary: the verdict stands as recorded.
         job_control.refuse_closed(connection, job_id,
                                   "opening a correction round", now=now)
-        job_control.refuse_round(connection, job_id)
+        # Job 054: AND THE ALLOWANCE EVERY RUN NOW HAS -- the profile's, the
+        # deployment's configured `correction_rounds`, or the default -- and
+        # NO ROUND FROM A CHECKPOINT THIS RUN IS HELD ON. The hold refuses a
+        # committed round under the same lock, so one verdict has exactly one
+        # outcome.
+        job_control.refuse_round(connection, job_id, configured)
+        from . import correction_hold
+        correction_hold.refuse_held(store, job_id, checkpoint_id)
         opened = {}
         # EVERY GUARD FOR THE WHOLE PAIR, BEFORE THE FIRST ROW MOVES. Review
         # [P0]: this used to guard and mutate one stage at a time, and the

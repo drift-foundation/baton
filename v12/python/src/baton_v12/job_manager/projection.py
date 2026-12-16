@@ -531,6 +531,7 @@ def materialized(store, stages=None, *, job_ids=None):
     from . import same_job_recovery
 
     from . import verification_profiles, creation, project_views, manual, main_thread, owner_phase_start, start_withdrawal, owner_settlement, job_archive, manual_takeover, owner_closure, work_dependencies, successful_done
+    from . import correction_hold
     from . import projection_cache
     from .read_snapshot import load
     # 02T: AN UNCHANGED STORE ANSWERS THE RETAINED SNAPSHOT. The mark is read
@@ -669,6 +670,9 @@ def materialized(store, stages=None, *, job_ids=None):
                 "allocations": scheduler.allocation_rows(store, stage_id),
                 "allocation": allocation,
                 "successful_done": successful_done.receipt_of(store, stage["job_id"]),
+                # Job 054: THE RUN'S HOLD FOR THE OWNER, journal-derived, so
+                # it closes every stage of the Run in the same read view.
+                "correction_hold": correction_hold.current(store, stage["job_id"]),
                 "design_gate": _design_gate(store, stage)}
         # THE JOBS AND THEIR STAGES, GROUPED FROM THE ONE ROW SET the states
         # are derived from. `stages_of` would be a second read at a second
@@ -949,6 +953,9 @@ def gates_of(stage, held):
         gates.append(documents.dependency_gate(stage_id=stage["stage_id"], state=dependency["state"], open=dependency["open"]))
     if entry.get("successful_done"):
         gates.append(documents.dependency_gate(stage_id=stage["stage_id"], state="DONE", open=False))
+    if entry.get("correction_hold"):
+        from .correction_hold import GATE_STATE
+        gates.append(documents.dependency_gate(stage_id=stage["stage_id"], state=GATE_STATE, open=False))
     publication = entry.get("publication_gate")
     if publication is not None:
         gates.append(publication)
@@ -1042,6 +1049,10 @@ def control_closed(evaluation, stage_id):
 
 def _owed(entry):
     if entry.get("successful_done"):
+        return None
+    # Job 054: A RUN HELD FOR THE OWNER OWES NO ADMISSION AND NO CLAIM.
+    # Read-side; `scheduler.reserve` refuses the same hold under its lock.
+    if entry.get("correction_hold"):
         return None
     if entry.get("owner_start_pending") or not entry.get("takeover_allowed", True):
         return None
@@ -1231,6 +1242,18 @@ def deferral_of(store, stage_id, settled=()):
             for one in sorted(held, key=lambda one: (one["episode"],
                                                        one["act"]))]
 
+def _correction_hold(snapshot, job_id):
+    """Job 054: `{"correction_hold": ...}` for a held Run, else nothing."""
+    from . import correction_hold
+    held = next((entry.get("correction_hold") for stage_id, entry in snapshot["owned"].items()
+                 if entry["stage"]["job_id"] == job_id and entry.get("correction_hold")), None)
+    if held is None:
+        return {}
+    return {"correction_hold": dict(held, message=correction_hold.message(held),
+                                    commands=[dict(action=label, command=line)
+                                              for label, line in correction_hold.commands(held)])}
+
+
 def _review_rounds(store, operations, job_id, stages, gathered):
     """04N: one Job's review rounds; corrections are gathered once per build."""
     if not hasattr(operations, "review_rounds"):
@@ -1333,6 +1356,9 @@ def status(store, operations, *, observed_at, job_ids=None):
             execution_limits=_job_limits(snapshot, job["job_id"]),
             stages=stages,
             review_rounds=_review_rounds(store, operations, job["job_id"], stages, gathered),
+            # Job 054: ADDITIVE. The Run's current correction hold, with the
+            # owner's exact commands; absent when the Run is not held.
+            **_correction_hold(snapshot, job["job_id"]),
             # W383215: ADDITIVE, AND DERIVED. The request record and the
             # order records come from the same read view as the stages; the
             # runtime axes are the observations already acquired above.

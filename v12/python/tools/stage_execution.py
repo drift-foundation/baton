@@ -180,7 +180,8 @@ _OPTIONAL_MEMBERS = ("stage_image_upgrades", "job_bindings", "integration_target
                      "integration_preparation",
                      "result_judgment_workers",
                      "analysis_worker", "recovery_verification",
-                     "correction_policy", "private_verifier")
+                     "correction_policy", "correction_rounds",
+                     "private_verifier")
 
 # W385623 / DESIGN REC-8: THE DECLARED RETAINED-FAILURE ANALYSIS WORKER, and
 # it is OPTIONAL for `result_judgment_workers`' reason -- every accepted
@@ -627,6 +628,14 @@ def held_configuration(document, *, checkout=None):
             _refuse(f"a correction policy is one of "
                     f"{', '.join(CORRECTION_POLICIES)}; this is "
                     f"{given['correction_policy']!r}")
+    # Job 054: THE CORRECTION-ROUND ALLOWANCE, owned here for the same
+    # reason: a value `routed` could not read would surface only after a
+    # verdict had been recorded.
+    if "correction_rounds" in given:
+        from baton_v12.job_manager import job_control
+        job_control.configured_rounds(
+            given["correction_rounds"],
+            "the deployment's correction_rounds")
     _digest(given["retention_policy_digest"], "the retention policy digest")
     _document(given["receipt_participants"], "the receipt participants",
               _RECEIPT_MEMBERS)
@@ -1584,6 +1593,24 @@ class StageComposition:
                          if one.get('adoption', {}).get('checkpoint_id') == attachment['checkpoint_id']), None)
         return review_response.files_for(self.deployment.control, attachment["checkpoint_id"], adoption=adoption)
 
+    def correction_document_for(self, stage):
+        """Job 053: the review findings a FRESH correction attempt is told.
+
+        `None` for every role but implementation and for every attempt in no
+        correction round. The composing worker asks only when it serves no
+        provider context: a restored attempt is told the same findings
+        through its bound feedback file, and is never composed this as well.
+        The document is journalled under the attempt before it is delivered,
+        so the attempt is told one thing and a restart replays it.
+        """
+        if self.role != "implementation":
+            return None
+        from baton_v12.worker_manager import provider_context
+        return provider_context.correction_delivery_for(
+            self.deployment.control, self.deployment.jobs,
+            job_id=stage["job_id"], attempt_id=stage["attempt_id"],
+            episode=stage["episode"])
+
     def managed_verification_document_for(self, stage):
         if self.role != "review":
             return None
@@ -2409,6 +2436,13 @@ class StageComposition:
         # still holding, and the ending obligation is still owed.
         self._recorded_yield(stage, answered)
         self._recorded_answer(stage, answered)
+        # Job 054: AN UNCHANGED RESUBMISSION HOLDS before the gate clears,
+        # for the yield's reason above: committed here, no projection ever
+        # queues a review on the candidate that was just rejected.
+        resubmission = getattr(self.deployment, "held_resubmission", None)
+        held = resubmission(stage, answered) if resubmission else None
+        if held is not None:
+            answered = dict(answered, correction_held=held)
         discharge = self._discharged(worker, answered)
         routed = self.deployment.routed(stage, answered)
         if self._fenced_gate(answered) and discharge is None:
@@ -4579,6 +4613,10 @@ class StageDeployment:
         # ABSENT IS `open`, so a deployment that says nothing means what every
         # deployment has always meant.
         self.correction_policy = given.get("correction_policy", "open")
+        # Job 054: THE CONFIGURED CORRECTION-ROUND ALLOWANCE of every Run this
+        # deployment serves that was admitted under no control profile.
+        # ABSENT IS `job_control.DEFAULT_CORRECTION_ROUNDS`.
+        self.correction_rounds = given.get("correction_rounds")
         self.integration_root = os.path.join(given["state_root"],
                                              INTEGRATION_HOME)
         # THE NOMINAL GROUP, NOT ITS INTEGER. W103083 review
@@ -5507,26 +5545,21 @@ class StageDeployment:
         # same shape the deployment policy declines -- and the transactional
         # owner (`advance_correction`) refuses it again under its own lock,
         # so a caller that skips this surface gains nothing.
-        from baton_v12.job_manager import job_control
+        from baton_v12.job_manager import correction_hold, job_control
         held = (job_control.control_of(self.jobs, stage["job_id"])
                 if stage.get("job_id") else None)
+        configured = getattr(self, "correction_rounds", None)
         if held is not None:
             closed = job_control.closed_of(self.jobs, stage["job_id"])
-            used = job_control.rounds_used_in(self.jobs._connection,
-                                              stage["job_id"])
-            allowance = held["resolved"]["correction_rounds"]
-            if closed is not None or used >= allowance:
+            if closed is not None:
                 return dict(answered, correction=None, correction_declined={
                     "policy": "job-control", "job_id": stage["job_id"],
-                    "profile": held["profile"], "allowance": allowance,
-                    "used": used,
-                    "why": (job_control.closed_message(
-                                closed, "a correction round")
-                            if closed is not None else
-                            f"control profile {held['profile']} permits "
-                            f"{allowance} correction round(s) and {used} "
-                            f"were used; the changes-requested verdict "
-                            f"stands and no round is opened")})
+                    "profile": held["profile"],
+                    "allowance": held["resolved"]["correction_rounds"],
+                    "used": job_control.rounds_used_in(self.jobs._connection,
+                                                       stage["job_id"]),
+                    "why": job_control.closed_message(
+                        closed, "a correction round")})
         policy = getattr(self, "correction_policy", "open")
         if policy == DECLINE_CORRECTION:
             return dict(answered, correction=None, correction_declined={
@@ -5535,9 +5568,48 @@ class StageDeployment:
                        "correction round a changes-requested verdict calls "
                        "for belongs to a separately selected Job and is not "
                        "opened here"})
+        # Job 054: EVERY RUN'S ALLOWANCE -- the admitted profile's, this
+        # deployment's `correction_rounds`, or the default. Spent, the Run
+        # HOLDS for the owner with a durable record naming the rounds, the
+        # repeated finding and the owner's commands; nothing is re-dispatched.
+        # The hold and the round exclude each other under the Job store's
+        # lock, so a verdict has exactly one outcome.
+        holding = correction_hold.hold_exhausted(
+            self.jobs, self.control, job_id=stage["job_id"],
+            answered=answered, configured=configured)
+        if holding is not None:
+            return dict(answered, correction=None, correction_held=holding,
+                        correction_declined={
+                            "policy": ("job-control" if held is not None
+                                       else "correction-allowance"),
+                            "job_id": stage["job_id"],
+                            **({"profile": held["profile"]}
+                               if held is not None else {}),
+                            "allowance": holding["allowance"],
+                            "used": holding["used"],
+                            "why": correction_hold.message(holding)})
         opened = review_driver.open_correction(
-            self.jobs, self.control, job_id=stage["job_id"], answered=answered)
+            self.jobs, self.control, job_id=stage["job_id"], answered=answered,
+            configured=configured)
         return dict(answered, correction=opened)
+
+    def held_resubmission(self, stage, answered):
+        """Job 054: hold an implementation ending that resubmitted the
+        candidate a changes-requested verdict just rejected, or do nothing.
+
+        Asked BEFORE the gate is discharged (`_finished`), so the review stage
+        is never admissible on that candidate: the hold closes it in the same
+        projection that would otherwise have queued it.
+        """
+        if stage.get("kind") != "implementation" or not stage.get("job_id") \
+                or answered.get("outcome") is not None \
+                or answered.get("checkpoint_id") is None:
+            return None
+        from baton_v12.job_manager import correction_hold
+        return correction_hold.hold_identical(
+            self.jobs, self.control, job_id=stage["job_id"],
+            checkpoint_id=answered["checkpoint_id"],
+            configured=getattr(self, "correction_rounds", None))
 
     def _continued(self, stage, answered):
         """W385331: what a RESOLVED ANSWER earns, and nothing it does not.

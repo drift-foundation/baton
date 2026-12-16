@@ -153,6 +153,27 @@ def decision_actions(job, phases):
             operands += profile + repeated("stage-word", decision.get("stages"))
             add(phase, "Owner publication decision required" + reason, "run publication-inspect " + job_id + stores + selector
                 + "; run publication-decide " + job_id + stores + selector + choice + operands)
+    held = _mapping(job.get("correction_hold"))
+    if held:
+        # Job 054: A RUN HELD ON ITS CORRECTION-ROUND ALLOWANCE, or on an
+        # unchanged resubmission. The record names the rounds, the repeated
+        # finding by its last verdict and the owner's three exits.
+        verdict = _mapping(held.get("verdict"))
+        findings = _mapping(verdict.get("findings"))
+        candidate = _mapping(held.get("candidate"))
+        why = ("implementation resubmitted the rejected candidate unchanged (head "
+               + _status_text(candidate.get("head")) + ")"
+               if held.get("reason") == "identical-resubmission" else "correction-round allowance exhausted")
+        phase = _status_text(_mapping(_mapping(held.get("bound")).get("implementation")).get("stage_id", "implementation"))
+        def count(value):
+            return str(value) if type(value) is int and type(value) is not bool else "unknown"
+        add(phase, "Correction HOLD: " + why + "; rounds used " + count(held.get("used")) + " of "
+            + count(held.get("allowance")) + " (" + _status_text(held.get("origin")) + "); last verdict "
+            + _status_text(verdict.get("verdict_id")) + " changes-requested on checkpoint "
+            + _status_text(verdict.get("checkpoint_id")) + "; findings " + _status_text(findings.get("locator"))
+            + "; continue one round, revise the direction, or cancel",
+            "run start-phase" + common + " --phase implementation --request-id <fresh-uuid> --body <guidance>"
+            + "; run thread ruling" + common + " --body <revised-direction> --request-id <fresh-uuid>; " + cancel)
     approval = _mapping(job.get("design_approval"))
     if approval and approval.get("launched") is None:
         receipt = _mapping(approval.get("receipt"))

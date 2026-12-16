@@ -71,6 +71,8 @@ ROOT = HERE.parents[1]
 # assumption. `tests/tools/test_parallel_runner.py` owns that check.
 
 PARALLEL_MODULES = ("tests.tools.test_failure_cause",
+                    # Job 054: per-test disposable stores and no engine.
+                    "tests.job_manager.test_correction_hold",
                     # 04E: injected runners; no real Docker, engine, network or serial resource.
                     "tests.tools.test_worker_image_delivery",
                     "tests.tools.test_clean_install_gate",

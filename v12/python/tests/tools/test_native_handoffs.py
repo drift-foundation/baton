@@ -657,6 +657,53 @@ class AClarificationResumesTheSameTaskWithNoHumanAct(HandoffJobCase):
             held.job._connection, "job-a"), 0)
 
 
+class ANativeHandoffCorrectionIsToldTheFindings(HandoffJobCase):
+    """Job 053: the 04R Run's template. A changes-requested review opens a
+    correction round whose fresh turn is composed with the handoff addendum;
+    that prompt carries the review's findings as well as the request option."""
+
+    FINDINGS = "Job rows must prefer the Job's own name over the Run's"
+
+    def setUp(self):
+        super().setUp()
+        # Every native-handoff control profile admits zero correction rounds;
+        # the 04R Job ran the handoff template with no control profile, which
+        # is what opens a round here too.
+        self.submission["jobs"][0].pop("control")
+
+    def test_the_correction_prompt_carries_the_findings_and_the_addendum(self):
+        import claude_agent
+
+        held = self.started()
+        self.assertEqual(
+            self.turn(held.control, "implementation", held.attempt_id,
+                      held.roots,
+                      edits={"harness.py": "print('the first harness')\n"}),
+            0)
+        self.drive(held.job, held.composed, "review", "waiting", ticks=12)
+        reviewer = self.only_attempt(held.composed, "review")
+        report = dict(composed.TheComposedJobTraversesReviewAndAcceptance.REPORT,
+                      verdict="changes-requested", findings=self.FINDINGS)
+        self.assertEqual(
+            self.turn(held.control, "review", reviewer,
+                      self.mounted(held.composed, "review", reviewer),
+                      edits={"review-report.json": json.dumps(report)}), 0)
+        self.drive(held.job, held.composed, "implementation", "waiting",
+                   ticks=12)
+        second = self.only_attempt_of(held.composed, "implementation",
+                                      exclude=held.attempt_id)
+        self.assertEqual(
+            self.turn(held.control, "implementation", second,
+                      self.mounted(held.composed, "implementation", second),
+                      edits={"harness.py": "print('round two')\n"}), 0)
+        marker = "THE REVIEW'S FINDINGS:\n" + self.FINDINGS
+        self.assertNotIn(marker, self.prompts[0])
+        self.assertIn(marker, self.prompts[-1])
+        self.assertIn(claude_agent.worker_response.instruction("proposal", "request"),
+                      self.prompts[-1])
+        self.assertIn("outcome request", self.prompts[-1])
+
+
 class AZeroEditYieldContinuesTheSameWay(HandoffJobCase):
     """The reviewer's own composed probe, retained: a question asked with no
     edits at all yields, is answered and resumes on the retained checkpoint,

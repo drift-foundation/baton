@@ -695,6 +695,15 @@ class RestoredCorrectionBoundary(ServingContextCase):
         self.assertEqual(json.loads(original_state.read_text())["turn"], 1)
         self.assertEqual(json.loads((Path(self.actual_environments[1]["HOME"]) / ".claude/projects/output/session.json").read_text())["turn"], 2)
 
+    def test_a_restored_correction_gets_no_second_transport(self):
+        """Job 053: the restore keeps its bound feedback file and nothing
+        else; the fresh path's input document is never composed for it."""
+        held, first, reviewer, second = self.corrected_ready()
+        inputs = self.mounted(held.composed, "implementation", second)["inputs"]
+        self.assertFalse(os.path.exists(os.path.join(inputs, context.CORRECTION_DOCUMENT)))
+        self.assertIsNone(context.correction_delivery_of(held.control, second))
+        self.assertTrue(self.feedback_file(held, second).exists())
+
     def test_the_feedback_prompt_twins_agree(self):
         import claude_agent
         task = json.loads(self.task_bytes)
@@ -1171,3 +1180,136 @@ class ManagedSessionResume(ServingContextCase):
         self.assert_owed(job, control, attempt)
         bound = context.context_use_of(control, attempt)
         self.assertFalse((self.context_root / bound["context_id"] / "generations/1").exists())
+
+
+class AnOpenTurnInACorrectionRoundRefuses(ServingContextCase):
+    """Job 053b: a context-serving worker whose correction turn would OPEN a
+    new conversation is told no findings (the restore's feedback file is its
+    one transport), so the admission refuses by name before any provider runs."""
+
+    def test_the_admission_refuses_and_no_provider_runs(self):
+        job, control, composed = self.serving()
+        submit(job, self.submission)
+        with mock.patch.object(context, "_governing_correction", create=True,
+                               return_value=({}, {})):
+            reports = [sweep(job, composed, now=fixtures.NOW) for unused in range(6)]
+        self.assertIn("would open a new conversation that is told no review findings",
+                      json.dumps(reports))
+        self.assertFalse(self.calls.exists())
+        self.assertFalse(any(row["action"] == "admit"
+                             for chain in context._history(control).values() for row in chain))
+
+
+class FreshCorrectionFindingsReachEveryAdapter(__import__("unittest").TestCase):
+    """Job 053: the fresh-path correction document, read by each adapter.
+
+    Simulated provider (argv captured before any process); real adapter
+    composition and refusals."""
+
+    FINDINGS = "Job rows must prefer the Job's own name over the Run's"
+    TASK = {"instructions": "fix the row name", "verification": ["sh", "verify.sh"]}
+
+    def setUp(self):
+        import tempfile
+        self.inputs = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.inputs)
+
+    def deliver(self, **changes):
+        document = context._correction_document(
+            attempt_id="attempt-x", verdict_id="verdict-1",
+            checkpoint_id="checkpoint-1", findings=self.FINDINGS)
+        document.update(changes)
+        Path(self.inputs, context.CORRECTION_DOCUMENT).write_text(json.dumps(document))
+
+    def prompt(self, adapter, *, contextual=None, handoff=None):
+        import claude_agent
+        import worker_inbox
+        agent = adapter()
+        agent._seen = {"role": "implementation", "job_execution": {
+            "attempt_id": "attempt-x", "execution_limits": {"boundaries": {
+                "provider_turn": {"seconds": 60, "origin": "default"}}}}}
+        rendered = []
+
+        class Reached(Exception):
+            pass
+        with mock.patch.object(claude_agent, "INPUT_ROOT", self.inputs), \
+                mock.patch.object(agent, "_context_bound", return_value=contextual), \
+                mock.patch.object(agent, "_context_feedback", return_value=None), \
+                mock.patch.object(agent, "_provider_selection", return_value=None), \
+                mock.patch.object(agent, "_bound_activity", side_effect=Reached), \
+                mock.patch.object(worker_inbox, "available", return_value=False), \
+                mock.patch.object(agent, "provider_argv", side_effect=lambda prompt: rendered.append(prompt) or ["x", prompt]):
+            prompt = None
+            if handoff is not None:
+                prompt = claude_agent._handoff_prompt(self.TASK, handoff, agent._fresh_feedback())
+            with self.assertRaises(Reached):
+                agent._provider(self.TASK, None, None, None, prompt=prompt)
+        return rendered[0]
+
+    def adapters(self):
+        import claude_agent
+        import codex_agent
+        return (("claude", claude_agent.ClaudeAgent), ("codex", codex_agent.CodexAgent))
+
+    def test_each_adapter_tells_a_fresh_correction_the_findings(self):
+        import claude_agent
+        self.deliver()
+        for name, adapter in self.adapters():
+            with self.subTest(adapter=name):
+                prompt = self.prompt(adapter)
+                self.assertEqual(prompt, claude_agent._prompt(self.TASK, self.FINDINGS))
+                self.assertIn("THE REVIEW'S FINDINGS:\n" + self.FINDINGS, prompt)
+                handed = self.prompt(adapter, handoff={"recipient": "reviewer"})
+                self.assertIn("THE REVIEW'S FINDINGS:\n" + self.FINDINGS, handed)
+                self.assertIn("outcome request", handed)
+
+    def test_a_codex_correction_prompt_carries_the_findings(self):
+        import claude_agent
+        import codex_agent
+        self.deliver()
+        prompt = self.prompt(codex_agent.CodexAgent)
+        self.assertIn("THE REVIEW'S FINDINGS:\n" + self.FINDINGS, prompt)
+        self.assertEqual(prompt, claude_agent._prompt(self.TASK, self.FINDINGS))
+        handed = self.prompt(codex_agent.CodexAgent, handoff={"recipient": "reviewer"})
+        self.assertIn("THE REVIEW'S FINDINGS:\n" + self.FINDINGS, handed)
+        self.assertIn("outcome request", handed)
+
+    def test_no_document_is_the_ordinary_first_round(self):
+        import claude_agent
+        for name, adapter in self.adapters():
+            with self.subTest(adapter=name):
+                self.assertEqual(self.prompt(adapter), claude_agent._prompt(self.TASK))
+
+    def test_a_mismatched_or_unusable_document_refuses_before_the_provider(self):
+        import claude_agent
+        cases = (("digest", dict(findings_digest="sha256:" + "0" * 64), "differ from their bound digest"),
+                 ("findings", dict(findings="something else entirely"), "differ from their bound digest"),
+                 ("attempt", dict(attempt_id="attempt-y"), "another attempt"),
+                 ("empty", dict(findings="", findings_digest=digest_of_bytes(b"")), "bounded non-empty"),
+                 ("schema", dict(schema="baton.other/1"), "not one correction findings document"))
+        for name, adapter in self.adapters():
+            for case, changes, why in cases:
+                with self.subTest(adapter=name, case=case):
+                    self.deliver(**changes)
+                    with self.assertRaisesRegex(claude_agent.TaskRefusal, why):
+                        self.prompt(adapter)
+
+    def test_a_restored_turn_refuses_a_second_transport(self):
+        import claude_agent
+        self.deliver()
+        with self.assertRaisesRegex(claude_agent.TaskRefusal, "second transport"):
+            self.prompt(claude_agent.ClaudeAgent, contextual={"mode": "restore"})
+
+    def test_a_link_at_the_document_name_refuses(self):
+        import claude_agent
+        target = Path(self.inputs, "elsewhere.json")
+        target.write_text("{}")
+        os.symlink(target, Path(self.inputs, context.CORRECTION_DOCUMENT))
+        with self.assertRaises(claude_agent.TaskRefusal):
+            self.prompt(claude_agent.ClaudeAgent)
+
+    def test_the_document_name_and_schema_are_one_contract(self):
+        import claude_agent
+        self.assertEqual(claude_agent.CORRECTION_DOCUMENT, context.CORRECTION_DOCUMENT)
+        self.assertEqual(claude_agent.CORRECTION_SCHEMA, context.CORRECTION_SCHEMA)
+        self.assertEqual(claude_agent.MAX_FEEDBACK_BYTES, context.MAX_FEEDBACK_BYTES)

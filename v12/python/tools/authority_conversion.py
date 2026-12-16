@@ -1,6 +1,7 @@
 """Installed, stopped-instance Authority 9 -> 10 conversion and retained cutover."""
 import json
 import os
+import shlex
 import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -34,7 +35,7 @@ def _files(path):
 
 
 @contextmanager
-def _selected(place, settled_status=None):
+def _selected(place, settled_status=None, retry=None):
     document = instance.read(place)
     paths = names(instance.layout(document["destination"])["authority_store"])
     with stack.admission(Path(document["state"])):
@@ -46,7 +47,8 @@ def _selected(place, settled_status=None):
             # reads -- under this lock and after the proof above. The settled
             # read is checked first, so a stale one refuses untouched.
             settled = preservation._settled(document, settled_status, paths)
-            folded = [one for one in (preservation.fold_wal(place) or preservation.folded_into(place)
+            retry = retry or shlex.join(["baton-v12-stack", "admin", "authority-store", "--instance", str(place), "convert", "--settled-status", str(settled_status)])
+            folded = [one for one in (preservation.fold_wal(place, retry=retry) or preservation.folded_into(place)
                                       for place in (paths["store"], document["job_store"])) if one]
         _files(paths["store"])
         # Serialize against API writers as well as the stack. No schema/open
@@ -127,8 +129,8 @@ def _verify(source, target, authority_uuid, *, job_store):
         pass
 
 
-def convert(place, settled_status, *, stream):
-    with _selected(place, settled_status) as (document, paths, (status, status_digest), folded):
+def convert(place, settled_status, *, stream, retry=None):
+    with _selected(place, settled_status, retry) as (document, paths, (status, status_digest), folded):
         accepted_status = dict(path=str(settled_status), sha256=status_digest, observed_at=status["observed_at"])
         record = preservation._load(paths["record"])
         if record is not None:

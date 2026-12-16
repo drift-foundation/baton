@@ -225,6 +225,21 @@ class ParkedCreateAndRevise(test_connected_creation.ConnectedCreationCase):
         # The untouched sibling keeps its capture bytes exactly.
         self.assertEqual(self.capture(self.captures[0]['work_id'])[0], self.captures[0])
 
+    def test_a_revised_parked_jobs_row_shows_the_revised_name(self):
+        # 04R: a Job row shows the Job's CURRENT captured name; after `job
+        # revise` changes the title, the parked Job's row says the new one.
+        from tools import job_tui, job_viewer
+        work = self.captures[1]['work_id']
+        self.revise(work, '--title', 'B renamed', '--request-id', request_id())
+        document = reading.read_status(self.owned['job_store'], authority_uuid=self.owned['authority_uuid'],
+                                       incarnation='observer', clock=lambda: '2026-12-15T00:00:00.000Z',
+                                       authority_store=self.owned['authority_store'])
+        found = next(one for one in work_views.backlog(document) if one['work_id'] == work)
+        self.assertEqual(work_views.view(document, found)['job_name'], 'B renamed')
+        view = job_tui.view_of(job_viewer.Snapshot(document, received_at=0, connected=True))
+        rows = [(seen, job_tui._row_name(seen, record)) for _, seen, record in view.jobs if (record.get('work_id') or seen.get('work_id')) == work]
+        self.assertEqual([(seen['job_name'], row) for seen, row in rows], [('B renamed', 'B renamed')])
+
     def test_nomination_binds_the_current_revision_and_revise_then_refuses(self):
         work = self.captures[1]['work_id']
         self.revise(work, '--objective', 'Revised before scheduling', '--request-id', request_id())

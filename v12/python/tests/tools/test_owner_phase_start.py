@@ -1420,7 +1420,7 @@ class OwnerPhaseStart(native.HandoffJobCase):
             self.assertNotEqual(rerun['attempt_id'], review['attempt_id'])
             self.assertEqual(len(self.engine.starts), launches)
 
-    def completed_review(self, disposition):
+    def completed_review(self, disposition, findings=None):
         from baton_v12.job_manager import sweep, review_verdicts
         from baton_v12.worker_manager import attempts
         self.reconnect()
@@ -1431,7 +1431,7 @@ class OwnerPhaseStart(native.HandoffJobCase):
                                   edits={'harness.py': "print('retained checkpoint')\n"}), 0)
         self.drive(self.job, self.ops, 'review', 'waiting')
         review = episodes.live_of(self.job, 'job-a/review')['attempt_id']
-        self.finish_review(review, disposition)
+        self.finish_review(review, disposition, findings)
         for _ in range(4):
             sweep(self.job, self.ops, now=fixtures.NOW)
         generation = attempts.assignment_of(self.control, review)['generation']
@@ -1440,8 +1440,10 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self.ops.close()
         return verdict
 
-    def finish_review(self, attempt, disposition):
+    def finish_review(self, attempt, disposition, findings=None):
         report = dict(native.composed.TheComposedJobTraversesReviewAndAcceptance.REPORT, verdict=disposition)
+        if findings is not None:
+            report['findings'] = findings
         self.assertEqual(self.turn(self.control, 'review', attempt,
                                   self.mounted(self.ops, 'review', attempt),
                                   edits={'review-report.json': json.dumps(report)}), 0)
@@ -1451,6 +1453,160 @@ class OwnerPhaseStart(native.HandoffJobCase):
             from baton_v12.job_manager import sweep
             for _ in range(12):
                 sweep(self.job, self.ops, now=fixtures.NOW)
+
+    def test_correction_hold_owner_continue_and_identical_resubmission(self):
+        """Job 054 over the real composed Run and the installed owner CLI.
+
+        The Job is admitted under native-handoff/1 (zero correction rounds), so
+        its first changes-requested verdict HOLDS rather than re-dispatching.
+        The owner's continue (`run start-phase --phase implementation`) admits
+        exactly one round; an implementation that resubmits the rejected
+        commit unchanged holds before any review; a changed one is reviewed,
+        and its next changes-requested verdict holds again.
+        """
+        from baton_v12.job_manager import correction_hold, sweep
+        from baton_v12.worker_manager import review_cycles
+        from tools import job_observation
+        rejected = self.completed_review('changes-requested')
+        first = correction_hold.current(self.job, 'job-a')
+        self.assertEqual((first['reason'], first['used'], first['allowance']),
+                         (correction_hold.EXHAUSTED, 0, 0))
+        self.assertEqual(first['verdict']['verdict_id'], rejected['verdict_id'])
+        self.assertEqual(job_control.rounds_used_in(self.job._connection, 'job-a'), 0)
+        self.assertEqual(episodes.live_of(self.job, 'job-a/implementation')['episode'], 1)
+        # NOTHING IS RE-DISPATCHED, however long the manager serves.
+        self.reconnect()
+        for _ in range(6):
+            sweep(self.job, self.ops, now=fixtures.NOW)
+        self.assertEqual(episodes.live_of(self.job, 'job-a/implementation')['episode'], 1)
+        self.assertEqual(episodes.live_of(self.job, 'job-a/review')['episode'], 1)
+        from baton_v12.job_manager import status
+        document = status(self.job, self.ops, observed_at=fixtures.NOW)
+        job = document['jobs'][0]
+        self.assertIn('baton-v12-stack run start-phase job-a', job['correction_hold']['message'])
+        # THE STATUS AND TUI READ: a DECISION naming the hold and its commands.
+        viewed = job_observation.job_view(document, job)
+        self.assertEqual(viewed['headline'], 'DECISION')
+        self.assertIn('Correction HOLD: correction-round allowance exhausted; rounds used 0 of 0',
+                      viewed['headline_reason'])
+        pending = [fact for fact in viewed['phases'][0]['facts'] if fact.startswith('Pending action:')]
+        self.assertTrue(any('run start-phase job-a --instance <instance> --phase implementation' in fact
+                            and 'run thread ruling job-a' in fact and 'job cancel ' in fact for fact in pending), pending)
+        self.ops.close()
+        # THE OWNER CONTINUES: one implementation round, which resubmits the
+        # rejected commit unchanged -- and holds before any review.
+        selected = self.select('implementation', 'continue-1', 'Address the review findings.')
+        self.reconnect()
+        self.assertIsNone(correction_hold.current(self.job, 'job-a'))
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        self.assertEqual(self.turn(self.control, 'implementation', selected['attempt_id'],
+                                   self.mounted(self.ops, 'implementation', selected['attempt_id']), edits={}), 0)
+        for _ in range(8):
+            sweep(self.job, self.ops, now=fixtures.NOW)
+        identical = correction_hold.current(self.job, 'job-a')
+        self.assertIsNotNone(identical)
+        self.assertEqual(identical['reason'], correction_hold.IDENTICAL)
+        self.assertTrue(identical['candidate']['same_commit'])
+        self.assertEqual(identical['verdict']['verdict_id'], rejected['verdict_id'])
+        review = episodes.live_of(self.job, 'job-a/review')
+        for _ in range(4):
+            sweep(self.job, self.ops, now=fixtures.NOW)
+        self.assertEqual(episodes.live_of(self.job, 'job-a/review'), review)
+        self.assertNotEqual(self.states(self.job, self.ops).get('review'), 'waiting')
+        self.ops.close()
+        # A CHANGED RESUBMISSION IS REVIEWED; ITS REJECTION HOLDS AGAIN.
+        selected = self.select('implementation', 'continue-2', 'Change the code this time.')
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        self.assertEqual(self.turn(self.control, 'implementation', selected['attempt_id'],
+                                   self.mounted(self.ops, 'implementation', selected['attempt_id']),
+                                   edits={'harness.py': "print('changed after review')\n"}), 0)
+        self.drive(self.job, self.ops, 'review', 'waiting')
+        self.assertIsNone(correction_hold.current(self.job, 'job-a'))
+        review = episodes.live_of(self.job, 'job-a/review')['attempt_id']
+        self.finish_review(review, 'changes-requested')
+        again = correction_hold.current(self.job, 'job-a')
+        self.assertEqual(again['reason'], correction_hold.EXHAUSTED)
+        self.assertNotEqual(again['checkpoint_id'], first['checkpoint_id'])
+        self.assertEqual(job_control.rounds_used_in(self.job._connection, 'job-a'), 0)
+        self.assertEqual(len(correction_hold.holds_of(self.job, 'job-a')), 3)
+        self.assertEqual(review_cycles.verdict_of(self.control, again['verdict']['verdict_id'])['disposition'],
+                         'changes-requested')
+        self.ops.close()
+
+    FINDINGS = "THE REVIEW'S FINDINGS:\n"
+
+    def continued(self, operation, body, edits):
+        """The owner's continue, driven through its fresh implementation turn;
+        returns that turn's prompt."""
+        selected = self.select('implementation', operation, body)
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        self.assertEqual(self.turn(self.control, 'implementation', selected['attempt_id'],
+                                   self.mounted(self.ops, 'implementation', selected['attempt_id']), edits=edits), 0)
+        return self.prompts[-1]
+
+    def test_owner_continue_after_a_hold_is_told_the_held_findings(self):
+        """Job 054b: the owner's continue after a correction hold carries the
+        HELD verdict's findings -- after an exhausted hold and after an
+        identical-resubmission hold, under the 0-round native-handoff/1
+        profile, where no correction round is ever journalled."""
+        from baton_v12.job_manager import correction_hold, sweep
+        self.completed_review('changes-requested', 'F-first: name the Job, not the Run')
+        self.assertEqual(correction_hold.current(self.job, 'job-a')['reason'], correction_hold.EXHAUSTED)
+        # AFTER AN EXHAUSTED HOLD.
+        prompt = self.continued('continue-1', 'Address the review findings.', {})
+        self.assertIn(self.FINDINGS + 'F-first: name the Job, not the Run', prompt)
+        for _ in range(8):
+            sweep(self.job, self.ops, now=fixtures.NOW)
+        self.assertEqual(correction_hold.current(self.job, 'job-a')['reason'], correction_hold.IDENTICAL)
+        self.ops.close()
+        # AFTER AN IDENTICAL-RESUBMISSION HOLD: still the verdict it repeats.
+        prompt = self.continued('continue-2', 'Change the code this time.',
+                                {'harness.py': "print('changed after review')\n"})
+        self.assertIn(self.FINDINGS + 'F-first: name the Job, not the Run', prompt)
+        self.drive(self.job, self.ops, 'review', 'waiting')
+        review = episodes.live_of(self.job, 'job-a/review')['attempt_id']
+        self.finish_review(review, 'changes-requested', 'F-second: keep the phase column')
+        self.assertEqual(correction_hold.current(self.job, 'job-a')['reason'], correction_hold.EXHAUSTED)
+        self.ops.close()
+        # A LATER HOLD GOVERNS: the newest held verdict, never the earlier one.
+        prompt = self.continued('continue-3', 'Keep going.', {'harness.py': "print('third')\n"})
+        self.assertIn(self.FINDINGS + 'F-second: keep the phase column', prompt)
+        self.assertNotIn('F-first', prompt)
+
+    def test_owner_continue_after_a_round_then_a_hold_is_told_the_held_findings(self):
+        """Job 054b: a Run that used its one correction round and then held is
+        continued with the HOLD's verdict, never the round's stale one."""
+        from baton_v12.job_manager import correction_hold, sweep
+        with mock.patch.object(job_control, 'correction_allowance_in',
+                               return_value={'allowance': 1, 'origin': 'fixture allowance'}):
+            self.reconnect()
+            self.drive(self.job, self.ops, 'implementation', 'waiting')
+            producer = self.only_attempt(self.ops, 'implementation')
+            self.assertEqual(self.turn(self.control, 'implementation', producer,
+                                       self.mounted(self.ops, 'implementation', producer),
+                                       edits={'harness.py': "print('first candidate')\n"}), 0)
+            self.drive(self.job, self.ops, 'review', 'waiting')
+            self.finish_review(episodes.live_of(self.job, 'job-a/review')['attempt_id'],
+                               'changes-requested', 'F-round: the first rejection')
+            self.assertIsNone(correction_hold.current(self.job, 'job-a'))
+            self.assertEqual(job_control.rounds_used_in(self.job._connection, 'job-a'), 1)
+            self.drive(self.job, self.ops, 'implementation', 'waiting')
+            producer = episodes.live_of(self.job, 'job-a/implementation')['attempt_id']
+            self.assertEqual(self.turn(self.control, 'implementation', producer,
+                                       self.mounted(self.ops, 'implementation', producer),
+                                       edits={'harness.py': "print('round one')\n"}), 0)
+            self.assertIn(self.FINDINGS + 'F-round: the first rejection', self.prompts[-1])
+            self.drive(self.job, self.ops, 'review', 'waiting')
+            review = episodes.live_of(self.job, 'job-a/review')['attempt_id']
+            self.finish_review(review, 'changes-requested', 'F-held: the second rejection')
+            held = correction_hold.current(self.job, 'job-a')
+            self.assertEqual((held['reason'], held['used'], held['allowance']), (correction_hold.EXHAUSTED, 1, 1))
+            self.ops.close()
+            prompt = self.continued('continue-1', 'Address the held findings.', {'harness.py': "print('owner round')\n"})
+        self.assertIn(self.FINDINGS + 'F-held: the second rejection', prompt)
+        self.assertNotIn('F-round', prompt)
 
     def test_accepted_checkpoint_rerun_rejects_and_negative_rerun_accepts(self):
         from baton_v12.job_manager import job_integration, review_verdicts, sweep

@@ -5821,6 +5821,123 @@ class TheComposedJobTraversesReviewAndAcceptance(ComposedOneJobCase):
         self.assertEqual(len(held), 1, held)
         return held[0]
 
+    # -- Job 053: a fresh correction turn is told what the review found -------
+
+    def recording_provider(self):
+        """Every provider prompt the composed turns send, in order."""
+        import claude_agent
+
+        prompts, original = [], self.provider
+
+        def provider(edits=None, status=0):
+            run = original(edits=edits, status=status)
+
+            def recorded(argv, **options):
+                if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                    prompts.append(argv[-1])
+                return run(argv, **options)
+            return recorded
+        return prompts, mock.patch.object(self, "provider", provider)
+
+    def corrected_turn(self):
+        prompts, patch = self.recording_provider()
+        with patch:
+            held = self.reviewed(verdict="changes-requested")
+            self.drive(held.job, held.composed, "implementation", "waiting",
+                       ticks=12)
+            second = self.only_attempt_of(held.composed, "implementation",
+                                          exclude=held.attempt_id)
+            roots = self.mounted(held.composed, "implementation", second)
+            status = self.turn(held.control, "implementation", second, roots,
+                               edits={"harness.py": "print('round two')\n"})
+        return held, second, roots, status, prompts
+
+    def test_a_fresh_correction_turn_is_told_the_review_findings(self):
+        """Job 053, from the 04R finding: a correction attempt that restores no
+        provider context was re-sent the bare task, so the implementer never
+        learned what the review asked for and resubmitted the same candidate
+        25 times. The fresh turn's prompt carries the opening verdict's
+        findings, in the same words a restored turn is given them."""
+        from baton_v12.contracts import digest_of_bytes
+        from baton_v12.worker_manager import provider_context
+
+        held, second, roots, status, prompts = self.corrected_turn()
+        self.assertEqual(status, 0)
+        findings = self.REPORT["findings"]
+        marker = "THE REVIEW'S FINDINGS:\n" + findings
+        self.assertNotIn(marker, prompts[0])
+        self.assertIn(marker, prompts[-1])
+        self.assertIn(json.loads(self.task_bytes)["instructions"], prompts[-1])
+        # THE SAME BYTES, BOUND UNDER THE ATTEMPT BEFORE IT RAN.
+        delivered = json.loads(open(os.path.join(
+            roots["inputs"], provider_context.CORRECTION_DOCUMENT)).read())
+        self.assertEqual(delivered["findings"], findings)
+        self.assertEqual(delivered["attempt_id"], second)
+        bound = provider_context.correction_delivery_of(held.control, second)
+        self.assertEqual(bound, delivered)
+        self.assertEqual(bound["findings_digest"],
+                         digest_of_bytes(findings.encode("utf-8")))
+        # The first round was not a correction and was delivered nothing.
+        self.assertIsNone(provider_context.correction_delivery_of(
+            held.control, held.attempt_id))
+
+    def test_a_correction_whose_findings_cannot_be_resolved_never_runs(self):
+        """Missing findings refuse by name; never the bare task."""
+        from baton_v12.worker_manager import provider_context
+
+        def unreadable(*args, **kwargs):
+            provider_context._refuse("the accepted review report is unavailable")
+        with mock.patch.object(provider_context, "_verdict_findings",
+                               side_effect=unreadable):
+            prompts, patch = self.recording_provider()
+            with patch:
+                held = self.reviewed(verdict="changes-requested")
+                reports = [self.tick(held) for unused in range(12)]
+        self.assertEqual(len(prompts), 2)  # the first round and its review only
+        self.assertIn("the accepted review report is unavailable",
+                      json.dumps(reports))
+
+    def test_the_fresh_correction_resolution_refuses_a_disagreeing_verdict(self):
+        from baton_v12.worker_manager import provider_context
+
+        held, second, roots, status, prompts = self.corrected_turn()
+        deployment = self.deployment_of(held)
+        stage = {"job_id": "job-a", "episode": 2, "attempt_id": second}
+        self.assertEqual(provider_context._fresh_correction_feedback(
+            held.control, deployment.jobs, **stage)["findings"],
+            self.REPORT["findings"])
+        genuine = provider_context.review_cycles.verdict_of
+
+        def stale(store, verdict_id):
+            answer = dict(genuine(store, verdict_id))
+            answer["checkpoint_id"] = "checkpoint-" + "0" * 64
+            return answer
+        with mock.patch.object(provider_context.review_cycles, "verdict_of",
+                               stale):
+            with self.assertRaisesRegex(Exception, "verdict disagrees"):
+                provider_context._fresh_correction_feedback(
+                    held.control, deployment.jobs, **stage)
+        # The first round is no correction and resolves nothing.
+        self.assertIsNone(provider_context.correction_delivery_for(
+            held.control, deployment.jobs, job_id="job-a", episode=1,
+            attempt_id=held.attempt_id))
+
+    def test_a_different_delivery_under_one_attempt_collides(self):
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.worker_manager import provider_context
+
+        held, second, roots, status, prompts = self.corrected_turn()
+        bound = provider_context.correction_delivery_of(held.control, second)
+        # The same document replays...
+        provider_context._record_correction_delivery(held.control, bound)
+        # ...and another one under the same attempt refuses.
+        with self.assertRaises(ContractRefusal):
+            provider_context._record_correction_delivery(
+                held.control, provider_context._correction_document(
+                    attempt_id=second, verdict_id=bound["verdict_id"],
+                    checkpoint_id=bound["checkpoint_id"],
+                    findings="another report"))
+
     # -- through the accepted integration runtime port -----------------------
 
     def integration_port(self, held):

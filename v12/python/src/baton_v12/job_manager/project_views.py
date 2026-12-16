@@ -137,12 +137,30 @@ def select(document, project=None):
     return selected
 
 
+def _named(works, job):
+    """04R (owner ruling 2026-12-15): a row's name is its Job's (Work's)
+    current captured display_name first, whichever Run is acting; the Run's
+    own display_name only for an unbound Run or a Job with no name. None
+    when neither has one."""
+    from .job_archive import run_work
+    work = works.get(run_work(job)) or {}
+    for name in (work.get("display_name"), job.get("display_name")):
+        if isinstance(name, str) and name.strip():
+            return name
+    return None
+
+
 def labels(document, job):
+    from .job_archive import run_work
     view = job.get("project_binding") or {}
     state = view.get("state")
-    name = job.get("display_name")
-    name = name if isinstance(name, str) and name.strip() else "Unnamed (" + str(job.get("job_id")) + ")"
-    if isinstance(job.get("display_name"), str) and job["display_name"].strip() and sum(one.get("display_name") == job["display_name"] for one in document.get("jobs", [])) > 1:
+    works = {work.get("work_id"): work for work in document.get("works") or [] if isinstance(work, dict)}
+    name = _named(works, job)
+    if name is None:
+        name = "Unnamed (" + str(job.get("job_id")) + ")"
+    # The suffix tells two JOBS with one name apart; one Job's Runs (a
+    # replaced Run and its superseded predecessors) share its name plainly.
+    elif len({run_work(one) or one.get("job_id") for one in document.get("jobs", []) if isinstance(one, dict) and _named(works, one) == name}) > 1:
         name += " (" + str(job.get("job_id"))[:8] + ")"
     project = view.get("project_name") or view.get("project_id") or "Binding unavailable"
     if state == "unassigned":

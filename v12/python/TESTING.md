@@ -986,6 +986,21 @@ including dirty/no-Git source. Frozen conversion requires that exact digest;
 source conversion hashes its current file and ignores stale stamps. Missing or
 malformed identity refuses before touching conversion outputs.
 
+### Store holder check (Job 04V)
+
+The converter's WAL-fold holder check reads the kernel lock table named by
+`tools.job_store_conversion.LOCKS` (`/proc/locks`). The shared `Fixture` in
+`tests.tools.test_job_store_conversion` (also used by
+`tests.tools.test_instance_maintenance.ConversionInUpgrade`) points it at a
+simulated table, empty until `Fixture.lock(place, pid=..., spelling="hex"|"decimal",
+device=..., inode=..., waiting=...)` adds a line. Cases that hold the store
+with a real SQLite connection read the host table through `Fixture.host_locks()`.
+The mount table seam `MOUNTINFO` stays the real `/proc/self/mountinfo` unless a
+case calls `Fixture.mountinfo((point, "MAJ:MIN"), ...)`, which simulates a btrfs
+subvolume whose superblock device differs from the file's `st_dev`.
+The unreadable-table cases rely on `chmod 0` denying a non-root reader; the
+module passes in full as a non-root user. Groups: `tools-pure`.
+
 ### Compact TUI worker header
 
 `sh v12/python/verify-tui-header.sh` selects individual test IDs for the combined
@@ -1430,3 +1445,76 @@ code must not consult the live worker exchange: bind an empty
 worker verification. Tests that observe processes read them through
 `tools.stack._proc` (mediated when `/proc` is denied) and fail on an
 unreadable state rather than count the process gone.
+
+## Correction findings on the fresh path
+
+A correction attempt that restores no provider context is told the opening
+verdict's findings (Job 053, from the 04R Run that resubmitted one candidate 25
+times). Coverage extends existing registered modules:
+`tests.tools.test_stage_execution` (`tools-pure`) drives a composed fresh
+correction through the real Claude adapter and checks its prompt, the journalled
+delivery, a refused resolution and a colliding redelivery;
+`tests.manager.test_claude_context` (`manager-pure`) checks both adapters'
+prompts, each refusal of a mismatched or unusable document, and that a restored
+correction keeps its bound feedback file with no second transport, and that a
+context-serving correction turn that would open a new conversation is refused
+before any provider runs; `tests.tools.test_native_handoffs` (`tools-pure`)
+drives a native-handoff correction and checks its prompt carries the findings.
+The fresh path's authority is the manager's delivery journal. The new
+`provider_context` entries are owned and probed in
+`tests.manager.test_boundary_inventory` (`scans`). No registry change. The adapter
+bytes change, so a deployment needs new worker images.
+
+## Correction-round holds (Job 054)
+
+`tests.job_manager.test_correction_hold` is a new module in the `job_manager`
+group, registered in `PARALLEL_MODULES` (per-test disposable stores, no engine).
+It reuses `tests.job_manager.test_review_driver`'s real-custody `DriverCase`,
+reached as a module attribute. It
+covers the default allowance of 5, the configured allowance, the exhausted and
+identical-resubmission holds, a changed resubmission, one owner round followed
+by a second hold, both orders and a two-handle thread race of hold versus round,
+and Runs without the field. The composed end-to-end case over the installed
+owner CLI is
+`tests.tools.test_owner_phase_start.OwnerPhaseStart.test_correction_hold_owner_continue_and_identical_resubmission`
+(`tools-pure`). Changed expectations: `test_review_driver`'s ten-round
+materialization case now configures `configured=10`; `test_job_control_command`'s
+profile routing case expects the hold; `test_bootstrap` checks that
+`correction_rounds` travels and is validated. Affected groups: `job_manager`,
+`tools-pure` and `tools-packaged` (bootstrap input). No live provider, engine or
+network is used.
+
+The owner's continue after a hold is told the held verdict's findings (Job
+054b): `provider_context`'s one governing-verdict resolver, shared by the fresh
+path and the context guard, takes the later of a committed correction round and
+a hold whose bound implementation episode precedes the attempt.
+`OwnerPhaseStart.test_owner_continue_after_a_hold_is_told_the_held_findings`
+covers the exhausted and identical-resubmission holds and a later hold under the
+0-round profile, and
+`test_owner_continue_after_a_round_then_a_hold_is_told_the_held_findings` a hold
+after a correction round (never the round's stale findings), both in
+`tests.tools.test_owner_phase_start` (`tools-pure`). No registry change.
+
+### Repaired design inventory and absolute selectors (04U)
+
+`sh v12/python/verify-04U.sh` runs `verify-01l-design.sh` and
+`verify-absolute-instance.sh` sequentially, reporting failure if either fails.
+Both use plain `python3 -B`, one worker and exact existing test IDs; no prepared
+interpreter, whole group, frozen build, live provider or engine is selected.
+The design gate selects six documentation/registry IDs (`scans`, `tools-pure`)
+and three structural checks; the absolute-selector gate selects 24 IDs
+(`tools-pure`). No test module or expectation changed.
+
+The installed CLI inventory is checked against the third (installed) column,
+including nested Job/Run leaves, metadata and the documented `--request-id`
+convention. Former spellings alone do not satisfy it. The removed
+`OwnerMarkedDoneArchive.test_owner_marked_done_archives_restores_and_open_job_refuses`
+is covered by three current `ArchiveWork` methods in `test_terminal_job_archive`:
+`test_archivable_job_and_its_runs_leave_the_default_view_by_display_id`,
+`test_restore_brings_the_job_and_its_runs_back`, and
+`test_refused_without_terminal_outcome_naming_how_to_close`.
+
+Set `BATON_01L_DESIGN_SUMMARY` and `BATON_ABSOLUTE_INSTANCE_SUMMARY` to external
+JSON paths to retain each ledger and adjacent before/after source identities;
+retain the combined console log alongside them. One final-candidate 04U run
+supplies both focused gates' evidence; do not rerun them separately.

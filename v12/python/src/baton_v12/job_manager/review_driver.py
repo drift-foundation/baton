@@ -2499,7 +2499,7 @@ def review_verdict_from_result(control, *, attachment_id, recovery_digest=None,
 # -- the correction round ----------------------------------------------------
 
 
-def open_correction(jobs, control, *, job_id, answered):
+def open_correction(jobs, control, *, job_id, answered, configured=None):
     """Advance one Job to its next round from a recorded verdict.
 
     THIS IS THE ONE ACT THAT TOUCHES THE JOB STORE, and it is separate from
@@ -2523,4 +2523,4 @@ def open_correction(jobs, control, *, job_id, answered):
     return episodes.advance_correction(
         jobs, control, job_id=job_id, line_id=answered["line_id"],
         checkpoint_id=answered["checkpoint_id"],
-        verdict_id=answered["verdict_id"])
+        verdict_id=answered["verdict_id"], configured=configured)

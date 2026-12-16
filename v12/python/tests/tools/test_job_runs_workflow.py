@@ -254,6 +254,13 @@ class TheWorkedJobRunFlow(unittest.TestCase):
         rows = self.rows(document)
         self.assertEqual((rows[successor]['headline'], rows[successor]['earlier_runs']), ('DONE', [held_run]))
         self.assertNotIn(held_run, rows)
+        # 04R: the Job's row shows the Job's captured name, whichever Run acts;
+        # never its Runs' names, 'Unnamed (<successor Run id>)' or a two-Jobs suffix.
+        name = self.work_row(document, work)['display_name']
+        runs_named = {one.get('display_name') for one in document['jobs'] if one['job_id'] in (held_run, successor)}
+        self.assertNotIn(name, runs_named)  # the Run and Job names differ here
+        self.assertTrue(line.startswith('JOB ' + job + ' ' + name + ' | '), line)
+        self.assertEqual(rows[successor]['job_name'], name)
 
         # 6. ARCHIVE AND RESTORE: the Job and both its Runs leave the default
         # view together, come back together, and no Run or receipt changes.
@@ -268,6 +275,8 @@ class TheWorkedJobRunFlow(unittest.TestCase):
         document = self.status(sel)
         self.assertNotIn(successor, self.listed(document))
         self.assertEqual([one for one in self.listed(document, 'archived') if one in ours], [successor])
+        held_rows = self.rows(document, archive='archived')  # 04R: the archived Job keeps its name over its superseded predecessor
+        self.assertEqual((held_rows[successor]['job_name'], held_rows[successor]['earlier_runs']), (name, [held_run]))
         restore = ('manager', 'restore-work', '--instance', sel, '--job', job, '--request-id', 'restore-00H')
         restored = self.answer(*restore)
         self.assertFalse(restored['archived'])
@@ -295,9 +304,9 @@ class TheWorkedJobRunFlow(unittest.TestCase):
         from tools import job_viewer
         return job_viewer.render_list(job_viewer.read_snapshot(document, received_at=0), now=0, wall_now=0)
 
-    def rows(self, document):
+    def rows(self, document, archive='visible'):
         from tools import job_tui, job_viewer
-        return {key: seen for key, seen, _ in job_tui.view_of(job_viewer.Snapshot(document, received_at=0, connected=True)).jobs}
+        return {key: seen for key, seen, _ in job_tui.view_of(job_viewer.Snapshot(document, received_at=0, connected=True), archive=archive).jobs}
 
 if __name__ == '__main__':
     unittest.main()

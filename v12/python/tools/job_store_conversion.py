@@ -40,6 +40,8 @@ import errno
 import hashlib
 import json
 import os
+import re
+import shlex
 import sqlite3
 import stat
 from pathlib import Path
@@ -127,58 +129,136 @@ def _files(store):
     return held
 
 
-def _holders(store):
-    """Processes with the store or a sidecar open, as far as /proc lets this user see.
+# The kernel's lock table, read by the holder check. A seam for tests only:
+# the shared test Fixture points it at a simulated table.
+LOCKS = "/proc/locks"
+# This process's mount table: the device a lock on a btrfs subvolume is
+# recorded under. A seam for tests only, like LOCKS.
+MOUNTINFO = "/proc/self/mountinfo"
 
-    Returns the visible holders as "pid N (comm)" and how many processes could
-    not be inspected; a refusal names both rather than guessing.
+
+class HoldersUnknown(Exception):
+    """The store's holders cannot be determined; never read as "no holder"."""
+
+
+def _comm(pid):
+    try:
+        return Path("/proc", pid, "comm").read_text().strip() or "unknown"
+    except (OSError, ValueError):
+        return "unknown"
+
+
+def _device_spellings(field):
+    """Every (major, minor) a /proc/locks MAJ:MIN spelling can mean.
+
+    Linux prints major and minor in hex (`%02x:%02x`, so 259:2 reads `103:02`);
+    a decimal spelling is accepted too. Matching either reading can only add a
+    refusal, never hide a holder.
+    """
+    major, minor = field.split(":")
+    found = set()
+    for base in (16, 10):
+        try:
+            found.add((int(major, base), int(minor, base)))
+        except ValueError:
+            pass
+    if not found:
+        raise ValueError("unreadable device " + repr(field))
+    return found
+
+
+def _unescaped(field):
+    """A mountinfo path: space, tab, newline and backslash are written as octal escapes."""
+    return re.sub(r"\\([0-7]{3})", lambda escape: chr(int(escape.group(1), 8)), field)
+
+
+def _mount_device(place):
+    """The (major, minor) of the superblock under the mount holding `place`.
+
+    /proc/locks records a lock under the superblock's device. On most file
+    systems that is the file's st_dev; on a btrfs subvolume st_dev is the
+    subvolume's anonymous device instead, so the mount table's own major:minor
+    for the longest mount point containing the file (the last such mount when
+    several are stacked there) is matched as well.
+    """
+    real = os.path.realpath(place)
+    try:
+        table = Path(MOUNTINFO).read_text()
+    except (OSError, ValueError) as failure:
+        raise HoldersUnknown(MOUNTINFO + " cannot be read (" + str(failure) + ")") from failure
+    chosen = None
+    for line in table.splitlines():
+        if not line.strip():
+            continue
+        try:
+            fields = line.split(" ")
+            major, minor = (int(one) for one in fields[2].split(":"))
+            point = _unescaped(fields[4])
+        except (IndexError, ValueError) as failure:
+            raise HoldersUnknown(MOUNTINFO + " has a line this converter cannot read (" + repr(line) + ": "
+                                 + str(failure) + ")") from failure
+        if real == point or real.startswith(point.rstrip("/") + "/"):
+            if chosen is None or len(point) >= len(chosen[0]):
+                chosen = (point, (major, minor))
+    if chosen is None:
+        raise HoldersUnknown(MOUNTINFO + " shows no mount holding " + real)
+    return chosen[1]
+
+
+def _holders(store):
+    """OWNER RULING 2026-12-15 (Job 04V): who holds a lock on the store, from /proc/locks.
+
+    The store is held when any process, of any uid and root included, holds or
+    waits for a lock on the database, its `-wal` or its `-shm` (a SQLite WAL
+    connection keeps a lock on `-shm` while it is open), matched by inode and
+    by the file's st_dev or its mount's superblock device (`_mount_device`). No other process's descriptors are read. An unreadable or
+    unparseable table raises HoldersUnknown: an unseen holder is never "none".
+    Returns the holders as "pid N (comm)".
     """
     wanted = set()
+    mounted = _mount_device(store)
     for suffix in ("",) + SUFFIXES:
         try:
-            wanted.add(os.stat(store + suffix)[:2])
-        except OSError:
-            pass
-    found, hidden = [], 0
+            held = os.stat(store + suffix)
+        except FileNotFoundError:
+            continue
+        except OSError as failure:
+            raise HoldersUnknown(store + suffix + " cannot be examined (" + str(failure) + ")") from failure
+        wanted.add((os.major(held.st_dev), os.minor(held.st_dev), held.st_ino))
+        wanted.add(mounted + (held.st_ino,))
     try:
-        pids = [name for name in os.listdir("/proc") if name.isdigit()]
-    except OSError:
-        return found, None
-    for pid in pids:
+        table = Path(LOCKS).read_text()
+    except (OSError, ValueError) as failure:
+        raise HoldersUnknown(LOCKS + " cannot be read (" + str(failure) + ")") from failure
+    found = []
+    for line in table.splitlines():
+        fields = [one for one in line.split() if one != "->"]
+        if not fields:
+            continue
         try:
-            descriptors = os.listdir("/proc/" + pid + "/fd")
-        except PermissionError:
-            hidden += 1
-            continue
-        except OSError:
-            continue
-        for descriptor in descriptors:
-            try:
-                held = os.stat("/proc/" + pid + "/fd/" + descriptor)[:2]
-            except OSError:
-                continue
-            if held in wanted:
-                try:
-                    comm = Path("/proc/" + pid + "/comm").read_text().strip()
-                except OSError:
-                    comm = "?"
-                found.append("pid " + pid + " (" + comm + ")")
-                break
-    return found, hidden
+            pid, (device, _, inode) = fields[4], fields[5].rpartition(":")
+            devices, inode = _device_spellings(device), int(inode)
+        except (IndexError, ValueError) as failure:
+            raise HoldersUnknown(LOCKS + " has a line this converter cannot read (" + repr(line) + ": "
+                                 + str(failure) + ")") from failure
+        if any(major_minor + (inode,) in wanted for major_minor in devices):
+            holder = ("pid " + pid + " (" + _comm(pid) + ")") if pid.isdigit() else ("an open-file-description lock with no pid (" + line.strip() + ")")
+            if holder not in found:
+                found.append(holder)
+    return found
 
 
 def _holding(store):
-    found, hidden = _holders(store)
+    try:
+        found = _holders(store)
+    except HoldersUnknown as unknown:
+        return "of unknown holders: " + str(unknown)
     if found:
         return "open by " + ", ".join(found)
-    if hidden is None:
-        return "its holders cannot be listed (/proc unreadable)"
-    return ("no holder visible to this user" + (
-        " (" + str(hidden) + " processes could not be inspected; run as the "
-        "service identity or root to see them)" if hidden else ""))
+    return "not locked by any process in " + LOCKS
 
 
-def fold_wal(store):
+def fold_wal(store, *, retry="rerun the same convert command"):
     """02L D-ai: fold a stopped store's nonempty WAL into the store file, or refuse.
 
     Called only under the stopped-instance admission lock, after the proof that
@@ -204,12 +284,22 @@ def fold_wal(store):
         raise ConversionRefusal(
             store + "-journal is a nonempty rollback journal beside a WAL; "
             "refused for investigation. Nothing was changed.")
-    found, _hidden = _holders(store)
+    try:
+        found = _holders(store)
+    except HoldersUnknown as unknown:
+        # Job 04V: refused before any checkpoint, copy or write.
+        raise ConversionRefusal(
+            store + " has a nonempty WAL (" + str(os.path.getsize(wal)) + " bytes) "
+            "and who holds it cannot be determined: " + str(unknown) + ". Folding it "
+            "needs proof from the kernel lock table that no process, root's included, "
+            "holds the store. Inside a container the host's holders are invisible; run on "
+            "the host, where " + LOCKS + " and " + MOUNTINFO + " are readable, and rerun: "
+            + retry + ". Nothing was changed.") from unknown
     if found:
         raise ConversionRefusal(
             store + " has a nonempty WAL (" + str(os.path.getsize(wal)) + " bytes) "
-            "and is " + _holding(store) + "; close it (status, TUI, API writer) "
-            "and rerun. Nothing was changed.")
+            "and is open by " + ", ".join(found) + "; stop it (a status reader, TUI, API writer, "
+            "or a manager or publisher still running) and rerun" + ("" if retry.startswith("rerun") else ": " + retry) + ". Nothing was changed.")
     evidence = {"store": store, "wal_bytes_before": os.path.getsize(wal),
                 "wal_sha256_before": _sha256(wal), "main_sha256_before": _sha256(store)}
     mtime = max(os.stat(store).st_mtime_ns, os.stat(wal).st_mtime_ns)
@@ -702,7 +792,7 @@ def _discard(*places):
                 os.unlink(place + suffix)
 
 
-def convert(place, settled_status, *, stream, now=_now):
+def convert(place, settled_status, *, stream, now=_now, retry=None):
     converter_digest = _converter_sha256()
     document = instance.read(place)
     places, authority_uuid = _held(document)
@@ -723,7 +813,8 @@ def convert(place, settled_status, *, stream, now=_now):
                       "there is nothing to convert", file=stream)
                 return 0
         status, status_digest = _settled(document, settled_status, places)
-        folded = fold_wal(places["store"]) or folded_into(places["store"])
+        retry = retry or shlex.join(["baton-v12-stack", "admin", "run-store", "--instance", str(place), "convert", "--settled-status", str(settled_status)])
+        folded = fold_wal(places["store"], retry=retry) or folded_into(places["store"])
         before = _files(places["store"])
         access = _access(places["store"])
         _may_hand_over(access)

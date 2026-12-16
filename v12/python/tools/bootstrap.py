@@ -108,6 +108,10 @@ OPTIONAL = ("stage_image_upgrades", "integration_target", "integration_target_re
             "integration_workspace", "integration_observer",
             "integration_instructions", "integration_preparation",
             "result_judgment_workers", "recovery_verification",
+            # Job 054: THE CORRECTION-ROUND ALLOWANCE of every Run admitted
+            # under no control profile (an integer 0..100; absent is 5).
+            # Validated by `stage_execution.held_configuration`.
+            "correction_rounds",
             # W321608: THE INSTANCE'S OWN SOURCE SELECTION, named once. A
             # reusable instance is installed with no Job, and the first
             # ordinary `manager create` on it binds that Job to the base and

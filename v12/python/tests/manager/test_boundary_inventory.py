@@ -4499,6 +4499,9 @@ DELEGATED = {
                              ("bind_context_invocation", "attempt_id"),
                              ("context_of", "context_id"),
                              ("correction_feedback_of", "attempt_id"),
+                             ("correction_delivery_for", "attempt_id"),
+                             ("correction_delivery_for", "job_id"),
+                             ("correction_delivery_of", "attempt_id"),
                              ("hold_context_use", "attempt_id"),
                              ("prove_context_execution", "attempt_id"),
                              ("qualification_deployment", "authority_uuid"))},
@@ -4610,6 +4613,8 @@ STAGE_C_CONTROL_SITES = (
     "provider_context.py:context_profile_of",
     "provider_context.py:context_use_of",
     "provider_context.py:correction_feedback_of",
+    "provider_context.py:correction_delivery_for",
+    "provider_context.py:correction_delivery_of",
     "provider_context.py:finalize_context_use",
     "provider_context.py:hold_context_use",
     "provider_context.py:prove_context_execution",
@@ -5134,10 +5139,12 @@ STAGE_C_STATED = {
     **{("caller", f"provider_context.py:{site}", name):
        "a store capability proven by use (`jobs.authority_uuid`, `authority.assignment_of`, `jobs.operation_record`) before any transition; the W275774 precedent `test_a_token_control_capability_is_proven_by_use`"
        for site, names in (("admit_context_use", ("authority", "jobs")), ("bind_context_invocation", ("authority", "jobs")),
-                           ("correction_feedback_of", ("jobs",)), ("finalize_context_use", ("authority", "jobs")),
+                           ("correction_feedback_of", ("jobs",)), ("correction_delivery_for", ("jobs",)),
+                           ("finalize_context_use", ("authority", "jobs")),
                            ("revalidate_context_start", ("authority", "jobs")))
        for name in names},
     ("caller", "provider_context.py:authorize_qualification_run", "note"): "inline: non-empty str bounded by 2000, else `_refuse`",
+    ("caller", "provider_context.py:correction_delivery_for", "episode"): "inline: a positive non-bool int, else `_refuse`",
     ("caller", "provider_context.py:certify_production_profile", "evidence.evidence_refs"):
         "a named member of the closed evidence document (`_document` requires it); not consumed by this reader",
     ("caller", "provider_context.py:certify_production_profile", "evidence.run_id"):
@@ -11310,6 +11317,13 @@ class EveryProbeProvesItArrived(BoundaryCase):
               lambda: provider_context.context_of(None, SURROGATE))
         probe("provider_context.py:correction_feedback_of", "attempt_id", text,
               lambda: provider_context.correction_feedback_of(None, None, SURROGATE))
+        # Job 053: the fresh correction delivery owns its identities the same way.
+        probe("provider_context.py:correction_delivery_for", "attempt_id", text,
+              lambda: provider_context.correction_delivery_for(None, None, job_id="job-a", attempt_id=SURROGATE, episode=2))
+        probe("provider_context.py:correction_delivery_for", "job_id", text,
+              lambda: provider_context.correction_delivery_for(None, None, job_id=SURROGATE, attempt_id="attempt-1", episode=2))
+        probe("provider_context.py:correction_delivery_of", "attempt_id", text,
+              lambda: provider_context.correction_delivery_of(None, SURROGATE))
         probe("provider_context.py:hold_context_use", "attempt_id", text,
               lambda: provider_context.hold_context_use(None, attempt_id=SURROGATE, reason=sorted(provider_context.REASONS)[0], evidence_refs=[]))
         probe("provider_context.py:prove_context_execution", "attempt_id", text,

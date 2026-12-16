@@ -1269,6 +1269,23 @@ class WhatItDerives(ValidFixture):
         self.assertEqual([one["role"] for one in held["workers"]],
                          ["implementation", "review", "integration"])
 
+    def test_the_correction_round_allowance_travels_and_is_validated(self):
+        """Job 054: install inputs configure every unprofiled Run's
+        correction-round allowance; the manager's validator owns its range."""
+        from tools import stage_execution
+
+        configured = self.prepared(correction_rounds=3)["configuration"]
+        self.assertEqual(configured["correction_rounds"], 3)
+        held = stage_execution.held_configuration(configured)
+        self.assertEqual(held["correction_rounds"], 3)
+        self.assertNotIn("correction_rounds",
+                         self.prepared()["configuration"])
+        for wrong in (-1, 101, True, "5", None):
+            with self.assertRaises(Exception) as caught:
+                stage_execution.held_configuration(
+                    dict(configured, correction_rounds=wrong))
+            self.assertIn("correction_rounds", str(caught.exception))
+
     def test_one_job_and_one_worker_per_role_is_the_one_job_schema(self):
         configured = self.prepared()["configuration"]
         self.assertEqual(configured["schema"], bootstrap.ONE_JOB_SCHEMA)

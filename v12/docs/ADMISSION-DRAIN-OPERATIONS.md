@@ -146,8 +146,15 @@ admission lock and only after proving no supervisor is live: a SQLite TRUNCATE
 checkpoint that must complete fully and leave the WAL empty. No committed
 frame is lost; the WAL size and digests before and the checkpoint result are
 kept in the conversion record and in `<store>.wal-checkpoints.jsonl`. If a
-process still has the store open, convert refuses and names it (`pid N (comm)`,
-as far as `/proc` shows this user); close it and rerun. A nonempty rollback
+process still has the store open, convert refuses and names it (`pid N (comm)`);
+stop it and rerun. Holders are read from the kernel lock table `/proc/locks`:
+a lock by any process, root's included, on the store, its `-wal` or its `-shm`
+(a SQLite WAL connection keeps one on `-shm` while open), matched by inode and
+by the file's device or its mount's superblock device from
+`/proc/self/mountinfo` (they differ on a btrfs subvolume), is a holder. If
+either table cannot be read, convert refuses before any write and names the
+command to rerun on the host; nothing changes. Inside a container the host's
+holders are invisible, so convert on the host. A nonempty rollback
 `-journal` is still refused for investigation.
 
 The commands hold the stack admission lock and a SQLite writer reservation,

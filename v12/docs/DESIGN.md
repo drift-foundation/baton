@@ -2300,6 +2300,33 @@ attempt on the same candidate; its old hold and any prior review rounds remain
 historical. Independence, current admission gates and original clocks still
 apply. See [operator recovery](STACK.md#held-unable-attempts).
 
+**Correction-round bound — owner decision 2026-12-15 (Job 054).** After the
+04R incident (Run e34175e3: 25 consecutive `changes-requested` rounds, each
+re-dispatching an implementer that resubmitted the identical commit), EVERY
+implementation-review Run has a finite correction-round allowance. A Run
+admitted under a control profile keeps that profile's `correction_rounds`
+(unchanged, immutable). Every other Run is bounded by the deployment's
+configured `correction_rounds` (stage-execution configuration beside
+`correction_policy`, set through install inputs; 0..100), default **5**. The
+count is the existing committed correction operations over the replacement
+lineage; owner-directed Starts and continuations do not count. No per-Run field
+is persisted, so Runs admitted earlier read the default without an upgrade.
+
+When the allowance is spent, a `changes-requested` verdict opens no round: the
+Run HOLDS for the owner (a durable `run.correction-hold` record, a closed
+`correction-hold` gate on every stage, write-side refusal at reservation). An
+implementation attempt after `changes-requested` whose frozen candidate has the
+same commit or tree as the rejected checkpoint holds immediately, before review.
+A hold and a correction round from the same rejected checkpoint exclude each
+other under the Run store's lock: exactly one outcome. Status publishes
+`correction_hold` and the shared decision classifier shows DECISION with the
+rounds used and allowance, the last verdict and its findings reference, and the
+exits `run start-phase R --phase implementation` (exactly one more round; a
+hold is current only while its bound episodes are live), `run thread ruling R`
+(revise direction) and `job cancel J`. This applies to profiled Runs too: their
+spent zero allowance now holds visibly instead of only declining. See
+[operator guide](STACK.md#correction-round-holds).
+
 **Proposal for owner decision — provider failure classification (not selected).**
 Prefer a typed faulted exchange for a positively observed provider deadline kill
 with no usable response, and for a positively identified authentication failure
@@ -2755,19 +2782,20 @@ router takes it.
 | `record recovery-manifest`, `record recovery-check` | Durable recovery set; record root/manifest and Authority | `admin recovery-manifest`, `admin recovery-check`; preserve recorded J/R identities |
 | `logs locators`, `logs read`, `logs follow` | Attempt log/stream; A, stream/locator | `attempt logs --logs L --attempt A locators`, `attempt logs --logs L --attempt A read`, `attempt logs --logs L --attempt A follow` (`--attempt` is a required option, not a positional; L is the worker log root) |
 | `attempt-diagnostics` | Attempt projection; status document, attempt selector | `attempt diagnostics <status-document.json>` (one positional retained status document, nothing else; the attempt is selected inside it); retain document replay mode |
+| `snapshot`, `upgrade` | Instance snapshot and forward upgrade; I and retained recovery evidence | `snapshot`, `upgrade`; existing maintenance contracts preserved |
 | `view` | Retained status document; path and optional `--job` R | `view`; Job list by default, explicit Run detail filter |
-| `monitor`, `tui` | Instance/retained read model; I and filters | Same names; one Job row, runs in detail, no writes |
+| `monitor`, `tui` | Instance/retained read model; I and filters | `monitor`, `tui`; one Job row, runs in detail, no writes |
 | `start`, `stop`, `publish`, `repository`, `upgrade-runtime` | Deployment/runtime; I, build/image selections where applicable | `instance start`, `instance stop`, `instance publish`, `instance repository`, `instance upgrade-runtime`; no Job/Run ID. A runtime's `identity` reports `cli_spelling`; deployed justfiles are rewritten for the runtime installed, and cross-version tooling addresses each runtime in its own spelling (01L S6e) |
 | `job-store convert`, `job-store verify`, `job-store cutover`, `job-store show` | Existing execution store conversion; I, source/output/settled evidence | `admin run-store convert`, `admin run-store verify`, `admin run-store cutover`, `admin run-store show`; physical data identities unchanged |
 | `authority-store convert`, `authority-store verify`, `authority-store cutover`, `authority-store show` | Authority conversion; I and settled evidence | `admin authority-store convert`, `admin authority-store verify`, `admin authority-store cutover`, `admin authority-store show` |
 | `bootstrap` | Installation inputs/destination, optional build | `instance bootstrap`; existing input contracts preserved |
 | `writer-preflight` | Configured writer proof; installed instance/configuration and proof inputs | `admin writer-preflight`; no inferred Job authorization |
-| `pool add-worker`, `pool compose-worker`, `pool upgrade-image` | Pool worker/profile/image; I, worker/profile IDs, image | Same names under `pool`; any historical Work binding remains a Job binding |
+| `pool add-worker`, `pool compose-worker`, `pool upgrade-image` | Pool worker/profile/image; I, worker/profile IDs, image | `pool add-worker`, `pool compose-worker`, `pool upgrade-image`; any historical Work binding remains a Job binding |
 | None: new (04E slice 1's standalone installer script was never shipped) | A release's worker images; O, worker-context and state directories | `pool install-images --request-id O --state DIR`; `--context DIR` defaults to the `worker-context/` unpacked beside the runtime. Builds each provider image once through the one build owner and writes `DIR/worker-images.json`; the same O and context replays, the same O with another context refuses (04T, owner-approved 04S design 2026-12-15) |
-| `pool transition-policy`, `pool policy-identity` | Pool policy generation; I, policy identity/O | Same names; no Job/Run reinterpretation |
-| `catalog list-projects`, `catalog list-teams`, `catalog show-project` | Project/team catalog; Authority, project UUID for show | Same names and IDs |
-| `catalog register-team`, `catalog register-project`, `catalog rename-project` | Team/project registration or rename; UUID and O | Same names and owner authorization |
-| `identity`, `--version`, `--help` (including delegated help) | Build/parser metadata; no item ID | Same names; target vocabulary and ID types in every help surface |
+| `pool transition-policy`, `pool policy-identity` | Pool policy generation; I, policy identity/O | `pool transition-policy`, `pool policy-identity`; no Job/Run reinterpretation |
+| `catalog list-projects`, `catalog list-teams`, `catalog show-project` | Project/team catalog; Authority, project UUID for show | `catalog list-projects`, `catalog list-teams`, `catalog show-project`; same IDs |
+| `catalog register-team`, `catalog register-project`, `catalog rename-project` | Team/project registration or rename; UUID and O | `catalog register-team`, `catalog register-project`, `catalog rename-project`; same owner authorization |
+| `identity`, `--version`, `--help` (including delegated help) | Build/parser metadata; no item ID | `identity`, `--version`, `--help`; target vocabulary and ID types in every help surface |
 | Source recipe `just broker-accounts status` (retired, 04S) | Broker accounts of the instance's broker root; I | `account list --instance I`; read-only |
 | Source recipe `just provider-checks` (timing mode; retired, 04S) | The instance's registered sources; I, optional accounts | `account check --instance I`; read-only: broker contract, custody guard, timing; nonzero names each fix |
 | Hand-written registry entry and `mkdir` of the account (04S) | One account in the instance credential registry; ACCOUNT, I and O | `account add ACCOUNT --instance I --request-id O`; logs in only when the broker root lacks the account or it needs login |

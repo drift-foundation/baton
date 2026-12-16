@@ -559,9 +559,26 @@ SQLite TRUNCATE checkpoint that must be complete (not busy, every frame
 checkpointed, WAL empty afterwards). The WAL size and digests before and the
 checkpoint result are kept in the conversion record and in
 `<store>.wal-checkpoints.jsonl`. If any process still has the store open,
-convert refuses, names it (`pid N (comm)`, as far as `/proc` shows this user)
-and changes nothing; close it and rerun. A nonempty rollback `-journal` is still
-refused for investigation.
+convert refuses, names it (`pid N (comm)`) and changes nothing; close it and
+rerun. A nonempty rollback `-journal` is still refused for investigation.
+
+WHO HOLDS THE STORE (Job 04V). Before folding, convert reads the kernel lock
+table, `/proc/locks`, and no other process's descriptors. The store is held if
+any process, of any uid and ROOT INCLUDED, holds or waits for a lock on the
+database, its `-wal` or its `-shm`, matched by inode and by the file's device
+or the superblock device `/proc/self/mountinfo` shows for the longest mount
+point holding it (on a btrfs subvolume the two differ and the lock table uses
+the latter). A SQLite WAL connection keeps a lock on `-shm` while it is open;
+the kernel prints major and minor in hex, and either spelling is matched. Convert then
+refuses naming each `pid N (comm)` (`unknown` when the name cannot be read)
+and what to stop, and changes nothing. If `/proc/locks` or the mount table
+cannot be read (a sandbox, Landlock) or has a line convert cannot parse, it
+refuses by name before any checkpoint or write and names the command to rerun
+on the host. Inside a container the host's holders are invisible: run
+conversion and `upgrade` on the host. A
+store without a nonempty WAL needs no fold and no holder check. The same
+applies when `upgrade` runs the conversion; its refusal names the `upgrade`
+command to rerun.
 
 Run steps 3 to 6 as the store's owner, the instance's service identity (or as
 root). The converted file is created with the source's permission bits, owner,

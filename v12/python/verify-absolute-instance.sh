@@ -36,7 +36,10 @@ ids = ['tests.tools.test_absolute_instance.AbsoluteInstance.test_settle_attempt_
     'tests.tools.test_owner_phase_start.OwnerPhaseStart.test_no_message_uses_normal_dispatch_and_replay',
     'tests.tools.test_owner_phase_start.OwnerPhaseStart.test_standalone_settlement_missing_report_before_expiry_and_replay',
     'tests.tools.test_owner_phase_start.StartWithdrawal.test_queue_retirement_preserves_old_refusals_and_never_retries',
-    'tests.tools.test_terminal_job_archive.OwnerMarkedDoneArchive.test_owner_marked_done_archives_restores_and_open_job_refuses',
+    # The former OwnerMarkedDoneArchive case is now split across these IDs.
+    'tests.tools.test_terminal_job_archive.ArchiveWork.test_archivable_job_and_its_runs_leave_the_default_view_by_display_id',
+    'tests.tools.test_terminal_job_archive.ArchiveWork.test_restore_brings_the_job_and_its_runs_back',
+    'tests.tools.test_terminal_job_archive.ArchiveWork.test_refused_without_terminal_outcome_naming_how_to_close',
     'tests.tools.test_job_cancellation_command.TheCommandBoundary.test_exact_replay_changed_reason_and_unknown_job']
 
 repo = str(Path.cwd().parents[1])

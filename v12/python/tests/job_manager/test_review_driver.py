@@ -354,7 +354,9 @@ class ACorrectionRoundAdvancesBothStagesOrNeither(DriverCase):
         based = None
         for number in range(1, 11):
             held = self.round(number, "changes-requested", based=based)
-            self.correct(held)
+            # Job 054: every Run's correction rounds are bounded (default 5);
+            # this property is about materialization, so it configures ten.
+            self.correct(held, configured=10)
             based = held["checkpoint_id"]
             self.assertEqual(self.live("implementation")["episode"],
                              number + 1)

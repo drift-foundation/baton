@@ -492,6 +492,58 @@ class ConversionInUpgrade(unittest.TestCase):
         self.assertEqual(self.release(), 0)
         self.assertEqual(self.starts, 1)
 
+    def strand_run_store_wal(self):
+        """Job 04V: a clean stop left committed rows only in the Run store's WAL."""
+        from tests.tools import test_job_store_conversion
+        from tools import job_store_conversion
+        case = self.fixture
+        with closing(sqlite3.connect(case.store_path)) as connection:
+            columns = [row[1] for row in connection.execute("PRAGMA table_info(operations)")]
+        copied = ", ".join("'other-wal'" if name == "operation_id" else '"' + name + '"' for name in columns)
+        stamp = job_store_conversion._instant(case.settled_document['observed_at'])
+        test_job_store_conversion.strand_in_wal(case, case.store_path, "INSERT INTO operations SELECT " + copied + " FROM operations WHERE operation_id = 'other-1'", at=stamp - 30)
+        return {name: Path(case.store_path + name).read_bytes() for name in ('', '-wal')}
+
+    def carried(self):
+        with closing(sqlite3.connect(self.places['job_store'])) as connection:
+            return connection.execute("SELECT kind FROM operations WHERE operation_id = 'other-wal'").fetchall()
+
+    def test_upgrade_folds_a_run_store_wal_when_no_process_holds_it(self):
+        # The shared conversion Fixture's simulated lock table: no lock on the store.
+        self.strand_run_store_wal()
+        self.assertEqual(self.release(), 0)
+        self.assertEqual(self.starts, 1)
+        self.assertEqual(self.carried(), [('sample',)])
+
+    def test_upgrade_refuses_while_a_process_holds_a_lock_on_the_run_store(self):
+        before = self.strand_run_store_wal()
+        self.fixture.lock(self.places['job_store'] + '-wal', pid=1)
+        with self.assertRaises(maintenance.MaintenanceRefusal) as raised:
+            self.release()
+        said = str(raised.exception)
+        for text in ("is open by pid 1 (", "stop it", "Nothing was changed", "fix forward", "upgrade --instance " + self.places['instance']):
+            self.assertIn(text, said)
+        self.assertNotIn("admin run-store", said)
+        self.assertEqual({name: Path(self.places['job_store'] + name).read_bytes() for name in ('', '-wal')}, before)
+        self.assertEqual(self.starts, 0)
+        self.assertFalse(Path(self.places['job_store'] + '.schema-18').exists())
+        self.fixture.locks.write_text('')
+        self.assertEqual(self.release(), 0)
+        self.assertEqual(self.starts, 1)
+        self.assertEqual(self.carried(), [('sample',)])
+
+    def test_upgrade_refuses_when_the_lock_table_cannot_be_read(self):
+        before = self.strand_run_store_wal()
+        os.chmod(self.fixture.locks, 0)
+        self.addCleanup(os.chmod, self.fixture.locks, 0o600)
+        with self.assertRaises(maintenance.MaintenanceRefusal) as raised:
+            self.release()
+        said = str(raised.exception)
+        for text in (str(self.fixture.locks) + " cannot be read", "root's included", "Nothing was changed", "upgrade --instance " + self.places['instance']):
+            self.assertIn(text, said)
+        self.assertEqual({name: Path(self.places['job_store'] + name).read_bytes() for name in ('', '-wal')}, before)
+        self.assertEqual(self.starts, 0)
+
     def test_actual_invalid_source_refuses_before_cutover_and_keeps_old_bytes(self):
         with closing(sqlite3.connect(self.places['job_store'])) as connection:
             connection.execute('CREATE TABLE unexpected(value TEXT)')
