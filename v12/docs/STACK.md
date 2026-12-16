@@ -126,6 +126,21 @@ the new spelling of every verb that moved. Retired
 `archive-job` and `restore-job` are identified as such and point to Job-wide
 `archive-work` and `restore-work`.
 
+A host-fixed Job (one whose only Runs are MANUAL host Runs) closes with one
+owner command, which finishes any open host phase as `superseded`, ends the
+host Run and records the satisfied-elsewhere citation (SATISFIED):
+
+```sh
+baton-v12-stack job close <J> --instance <instance.json> --participant <owner-participant> --request-id <new-uuid> --outcome satisfying --evidence <commit> --rationale <text>
+```
+
+A closed Job then archives with one command, which also ends a host Run the
+Job still has open; only a Run with live worker stages blocks it:
+
+```sh
+baton-v12-stack manager archive-work --instance <instance.json> --job <J> --request-id <new-uuid>
+```
+
 Ask any installed command what it is, with nothing else available at all:
 
 ```sh

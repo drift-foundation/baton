@@ -234,31 +234,96 @@ class OwnerCommentedClosure(unittest.TestCase):
                            '--phase', 'implementation')['run']['job_id']
         return work, run
 
-    def test_job_close_of_a_host_only_job_refuses_an_open_phase_then_closes_both(self):
+    def host_close(self, work, outcome, *extra, operation=None):
+        return self.job('close', work, '--instance', self.c.places['instance'], '--participant', 'baton.slaw',
+                        '--request-id', operation or self.CLOSE_OP, '--outcome', outcome, '--rationale', COMMENT, *extra)
+
+    def test_job_close_of_a_host_only_job_ends_its_open_phase_and_closes_both(self):
+        """057 (owner ruling 2026-12-16): a MANUAL host Run has no worker to stop,
+        so closing its Job ends it; an open host phase finishes superseded."""
         from baton_v12.job_manager import host_phases
         work, run = self.host_only_job()
-        close = ['close', work, '--instance', self.c.places['instance'], '--participant', 'baton.slaw',
-                 '--request-id', self.CLOSE_OP, '--outcome', 'non-satisfying', '--rationale', COMMENT]
-        code, out, err = self.job(*close)
-        self.assertNotEqual(code, 0)
-        self.assertIn('host phase implementation of Run ' + run + ' is still open', err)
-        self.assertIn('run finish-host-phase', err)
-        with Authority.open_readonly(self.c.authority_path, expected_authority_uuid=self.c.config['authority_uuid']) as authority:
-            self.assertEqual(authority.project_work(work)['status'], 'open')
-        self.manager('finish-host-phase', '--job', run, '--phase', 'implementation', '--outcome', 'abandoned',
-                     '--evidence', 'commit ' + 'b' * 40, '--note', 'Finished on the host')
-        code, out, err = self.job(*close)
+        code, out, err = self.host_close(work, 'non-satisfying')
         self.assertEqual(code, 0, err)
         [closed] = json.loads(out)['runs']
         self.assertEqual((closed['run'], closed['run_state'], closed['run_closure']['comment']), (run, 'held', COMMENT))
+        [phase] = host_phases.report(self.c.job, run)['phases']
+        self.assertEqual((phase['finish']['outcome'], phase['finish']['actor'], phase['finish']['evidence']),
+                         ('superseded', 'baton.slaw', ['Job ' + self.display_of(work) + ' close: non-satisfying']))
         self.assertTrue(host_phases._all(self.c.job, host_phases.CLOSE).get(run))
         with Authority.open_readonly(self.c.authority_path, expected_authority_uuid=self.c.config['authority_uuid']) as authority:
             self.assertEqual((authority.project_work(work)['status'], authority.project_work(work)['outcome']),
                              ('closed', 'non-satisfying'))
         # Replay changes nothing and answers the same Run closure.
-        code, again, err = self.job(*close)
+        operations = list(self.c.job._connection.execute('SELECT * FROM operations ORDER BY rowid'))
+        code, again, err = self.host_close(work, 'non-satisfying')
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(again)['runs'][0]['run_closure'], closed['run_closure'])
+        self.assertEqual(list(self.c.job._connection.execute('SELECT * FROM operations ORDER BY rowid')), operations)
+
+    def display_of(self, work):
+        with Authority.open_readonly(self.c.authority_path, expected_authority_uuid=self.c.config['authority_uuid']) as authority:
+            return authority.work_display_id(work) or work
+
+    def test_host_job_closes_satisfying_with_a_commit_in_one_command_then_archives(self):
+        """057: `job close J --outcome satisfying --evidence <commit>` on a host-fixed
+        Job takes no Baton candidate; it ends the host Run, closes the Job with
+        the satisfied-elsewhere citation (SATISFIED), and a plain archive works."""
+        from baton_v12.authority import satisfied_elsewhere
+        from baton_v12.job_manager import host_phases
+        work, run = self.host_only_job()
+        commit = 'd' * 40
+        code, out, err = self.host_close(work, 'satisfying', '--evidence', commit)
+        self.assertEqual(code, 0, err)
+        answer = json.loads(out)
+        self.assertEqual((answer['requested_outcome'], answer['recorded_outcome']), ('satisfying', 'satisfied-elsewhere'))
+        self.assertEqual(answer['note'], 'recorded as satisfied-elsewhere (no Baton candidate)')
+        code, helped, err = self.job('close', '--help')
+        self.assertEqual(code, 0, err)
+        self.assertIn('recorded as satisfied-elsewhere (no Baton candidate)', ' '.join(helped.split()))
+        self.assertEqual(answer['runs'][0]['run_closure']['comment'], COMMENT)
+        [phase] = host_phases.report(self.c.job, run)['phases']
+        self.assertEqual((phase['finish']['outcome'], phase['finish']['evidence']),
+                         ('superseded', ['Job ' + self.display_of(work) + ' close: satisfied-elsewhere', 'main-commit ' + commit]))
+        with Authority.open_readonly(self.c.authority_path, expected_authority_uuid=self.c.config['authority_uuid']) as authority:
+            closed = authority.project_work(work)
+        self.assertEqual((closed['status'], closed['outcome']), ('closed', 'satisfied-elsewhere'))
+        self.assertEqual(satisfied_elsewhere.parse(closed['rationale'], work)[1],
+                         dict(schema=satisfied_elsewhere.SCHEMA, kind='main-commit', reference=commit))
+        code, again, err = self.host_close(work, 'satisfying', '--evidence', commit)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(again)['runs'], answer['runs'])
+        out = io.StringIO()
+        self.assertEqual(job_manager.main(['archive-work', '--instance', self.c.places['instance'], '--job', work, '--request-id', 'archive-057'],
+                                         clock=lambda: fixtures.NOW, stream=out), 0)
+        self.assertTrue(json.loads(out.getvalue())['archived'])
+
+    def test_satisfying_on_a_host_job_without_evidence_names_the_one_command(self):
+        work, run = self.host_only_job()
+        code, out, err = self.host_close(work, 'satisfying')
+        self.assertEqual((code, out), (2, ''), err)
+        for text in ('only Runs are MANUAL host Runs', "--outcome satisfying --evidence '<commit>'", 'nothing was closed'):
+            self.assertIn(text, err)
+        for operands, text in ((['--evidence', 'not-a-commit'], 'full lowercase Git commit hash'),
+                               (['--evidence', 'd' * 40, '--proposal', 'p'], 'does not take --proposal')):
+            code, out, err = self.host_close(work, 'satisfying', *operands)
+            self.assertEqual((code, out), (2, ''), err)
+            self.assertIn(text, err)
+        from baton_v12.job_manager import host_phases
+        self.assertEqual(host_phases.report(self.c.job, run)['open_phases'], ['implementation'])
+        with Authority.open_readonly(self.c.authority_path, expected_authority_uuid=self.c.config['authority_uuid']) as authority:
+            self.assertEqual(authority.project_work(work)['status'], 'open')
+
+    def test_evidence_on_a_job_with_scheduled_runs_still_needs_its_candidate(self):
+        c = self.c
+        self.failed()
+        self.take()
+        code, out, err = self.host_close(c.work, 'satisfying', '--evidence', 'd' * 40)
+        self.assertEqual((code, out), (2, ''), err)
+        for text in ('has scheduled Runs (' + JOB + ')', '--proposal', '--outcome satisfied-elsewhere --evidence'):
+            self.assertIn(text, err)
+        self.assertIsNone(owner_closure.receipt_in(c.job._connection, JOB))
+        self.assertEqual(self.work_status()['status'], 'open')
 
     def test_run_verbs_never_act_on_a_stage_run_behind_an_open_host_run(self):
         import uuid
@@ -271,15 +336,17 @@ class OwnerCommentedClosure(unittest.TestCase):
         for verb in (['cancel', '--reason', 'stop'], ['mark-done', '--request-id', str(uuid.uuid4()), '--reason', 'done']):
             code, out, err = self.job(verb[0], c.work, '--instance', c.places['instance'], *verb[1:])
             self.assertEqual((code, out), (2, ''), err)
-            for text in ('Run ' + host + " is Job", 'host Run', 'run finish-host-phase ' + host,
-                         'job close ' + self.display(), '--run ' + JOB):
+            for text in ('Run ' + host + " is Job", 'host Run', 'Close the Job in one command',
+                         'job close ' + self.display(), "--outcome satisfying --evidence '<commit>'", '--run ' + JOB):
                 self.assertIn(text, err)
         self.assertIsNone(cancellation.requests_of(c.job).get(JOB))
-        # `job close` closes no Run while the host phase is open.
+        # 057: `job close` ends the host Run (its open phase superseded) and closes the held stage Run and the Job.
         code, out, err = self.job_close()
-        self.assertNotEqual(code, 0)
-        self.assertIn('host phase review of Run ' + host + ' is still open', err)
-        self.assertEqual(self.work_status()['status'], 'open')
+        self.assertEqual(code, 0, err)
+        from baton_v12.job_manager import host_phases
+        self.assertEqual(host_phases.report(c.job, host)['phases'][0]['finish']['outcome'], 'superseded')
+        self.assertIsNotNone(owner_closure.receipt_in(c.job._connection, JOB))
+        self.assertEqual(self.work_status()['status'], 'closed')
 
     def test_a_job_closure_it_would_refuse_closes_no_run(self):
         c = self.c

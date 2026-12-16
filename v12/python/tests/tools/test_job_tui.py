@@ -2614,7 +2614,29 @@ class DecisionStatus(Case):
             position = rows[0].index('PROGRESS') - 2
             self.assertEqual([row[position] for row in rows], [' ', 'M'])
         self.assertEqual(job_observation.control_indicator({}), ' ')
-        self.assertIn('M manual', job_tui.LIST_KEYS)
+        # 058: the marker's meaning lives in the `?` help, never in the key bar.
+        self.assertIn('M manual', job_tui.HELP)
+
+    def test_key_bars_hold_only_keys_and_the_help_explains_every_row_marker(self):
+        """058 (owner ruling 2026-12-16): the bottom bar is for shortcuts and
+        commands only, never legends or state information; `?` explains M, the
+        blank marker and every other row marker and cell."""
+        import re
+        for bar in (job_tui.LIST_KEYS, job_tui.DETAIL_KEYS, job_tui.WORKERS_KEYS, job_tui.SCROLL_KEYS, job_tui.ABSENT_KEYS):
+            self.assertNotIn('manual', bar)
+            self.assertNotIn('blank', bar)
+            self.assertNotIn(';', bar)
+            # Every entry is a key (or key span) followed by its action.
+            for entry in [one.strip() for one in re.split(r'\s{2,}|\|', bar) if one.strip()]:
+                self.assertRegex(entry, r'^(\?|:|/|[A-Za-z]|↑↓|Enter|Esc|Backspace|PgUp/PgDn|Home/End|:jobs)( \S+)* ?', entry)
+        for words in ('M manual', 'blank: automatic, or no Run', '> marks the selected', 'phase/attempt/round',
+                      'project | team', 'not in the current snapshot', 'host/<phase>', '? marks a contradiction'):
+            self.assertIn(words, job_tui.HELP)
+        session = self.session(document(running_job('auto'), dict(running_job('manual'), control_mode='MANUAL')))
+        read(session)
+        frame = self.painted(session, columns=220)
+        self.assertNotIn('manual', frame.lines[-1])
+        self.assertEqual(frame.lines[-1].strip(), job_tui.LIST_KEYS.strip())
 
 class AttemptCauses(Case):
     """W102482 (00A): the Job detail shows EVERY attempt's recorded cause.

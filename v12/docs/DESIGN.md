@@ -1283,7 +1283,7 @@ when one Run is held.
 
 **SCH-2m. Owner-paced MANUAL Runs (owner 2026-11-25).** The operator may opt a Run into MANUAL advancement. Each named phase needs its own durable explicit selection before admission. Only ready phases may be selected. Concurrent independent selections are permitted within existing capacity and isolation boundaries. A new selection cannot arise from predecessor completion or manager restart. The Run wall budget counts the union of intervals beginning at selection, including capacity waits. End each interval at the attempt’s verifiable frozen-result time when available, otherwise at settlement. An authenticated owner can finish a held phase by Run and phase name with success or failure. Preserve the worker evidence and record the authenticated identity on the final decision. After final disposition and confirmation that the same attempt’s runtime stopped, return its worker capacity automatically while retaining the evidence and decision. Replay an exact retry and refuse a conflicting decision. On explicit closure show MANUAL · CLOSED with counts of completed, failed and never-selected phases. Intervals with no outstanding selection cost zero. Restart preserves charged time, active selections and attempt identity. Provider, phase and verification limits still apply. Publish mode and open/closed state beside the Run headline. Display each phase's actual progress, dependencies and retained results. An open idle Run remains on the operator's to-do list, including when all planned phases have finished. Permit further scoped assignments and require explicit owner closure. Routine idle waiting does not require an owner decision item. The first MANUAL assignment contract is report-only research over pinned, scoped inputs. Completion retains the findings and attempt evidence. Closing a Run settles no outstanding selection and preserves unselected phases as unrun. See the [owner ruling](../../work/records/2026/11/finding-v12-owner-paced-manual-jobs/FINDING.md).
 
-**SCH-2h. Host phases in MANUAL Runs (owner 2026-12-14).** Work done on the host by the owner or host agents, outside any worker, is a MANUAL Run in Baton so that Baton state alone shows what was done, where its evidence is and what is next after any restart or host loss. A MANUAL Run may carry phases of kind `host` beside `research`. A host phase is free-form: implementation, coding, research, review, integration or any other activity, in any order the owner chooses; no implementation→review→integration progression is imposed. Starting a host phase dispatches no worker and reserves no capacity; it records the authenticated actor, the phase statement and the start time. Notes and findings may be appended to the phase while it is open. Finishing records the authenticated actor, an explicit outcome, one or more evidence locators (paths, commits, digests) and a note; an exact retry replays and a conflicting finish is refused. Host phases are charged to no worker or provider limit. A MANUAL Run may be created for an existing captured Work without any automatic dispatch window. Status, monitor and TUI show each host phase with its state, actor, outcome, evidence locators and latest note. The existing research contract of SCH-2m is unchanged.
+**SCH-2h. Host phases in MANUAL Runs (owner 2026-12-14).** Work done on the host by the owner or host agents, outside any worker, is a MANUAL Run in Baton so that Baton state alone shows what was done, where its evidence is and what is next after any restart or host loss. A MANUAL Run may carry phases of kind `host` beside `research`. A host phase is free-form: implementation, coding, research, review, integration or any other activity, in any order the owner chooses; no implementation→review→integration progression is imposed. Starting a host phase dispatches no worker and reserves no capacity; it records the authenticated actor, the phase statement and the start time. Notes and findings may be appended to the phase while it is open. Finishing records the authenticated actor, an explicit outcome, one or more evidence locators (paths, commits, digests) and a note; an exact retry replays and a conflicting finish is refused. Host phases are charged to no worker or provider limit. A MANUAL Run may be created for an existing captured Work without any automatic dispatch window. Status, monitor and TUI show each host phase with its state, actor, outcome, evidence locators and latest note. The existing research contract of SCH-2m is unchanged. A host Run ends with its Job: closing or archiving the Job finishes any open host phase `superseded` and closes the host Run (OBS-J2a, owner ruling 2026-12-16).
 
 **Ordinary Run manual takeover (owner selection 2026-11-30).** The authenticated
 owner may take manual control of an ordinary Run on the same UUID and Job,
@@ -2488,6 +2488,26 @@ flags remain unchanged historical detail; they MUST NOT silently archive an open
 Job or all of its sibling runs. New Job archive state defaults visible unless
 there is an explicit Job-level archive decision. Conversion may expose the old
 flags in detail without inferring a new owner act.
+
+**OBS-J2a. Host Runs end with their Job (owner ruling 2026-12-16, Job 057).**
+"SATISFIED is done, so archive should just work out of the gate." A Job with a
+terminal outcome (closed satisfying, satisfied-elsewhere, done or any other
+close) archives with one owner archive command. A MANUAL host Run (SCH-2h) has
+no worker to stop, so the owner's archive of such a Job, or the Job's closure,
+ends it: each host phase still open finishes with outcome `superseded`, the Job's
+outcome (and a satisfied-elsewhere Job's typed evidence) as its evidence and the
+act's reason as its note, then the host Run closes; every step is an ordinary
+attributed host record and an exact retry replays. Archive ends host Runs only
+after every other archive condition passes, so a refused archive ends nothing.
+This narrows "Archive never closes": archive still never closes a Job, cancels,
+settles, marks done, deletes or frees resources, and only a Run with worker
+stages that are admitted, running or queued blocks archive, naming `job cancel`.
+Closing a host-fixed Job is one owner command: `job close J --outcome satisfying
+--evidence <commit>` on a Job whose only Runs are host Runs takes no Baton
+candidate; it ends the host Run and closes the Job with the existing
+satisfied-elsewhere citation (kind main-commit unless `--evidence-kind` says
+otherwise), shown SATISFIED. A Job with scheduled Runs still closes satisfying
+only with its reviewed candidate.
 
 ### Worked Job 00H example
 

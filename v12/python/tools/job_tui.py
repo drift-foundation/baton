@@ -62,9 +62,9 @@ LIST, DETAIL, THREAD, WORKERS = "list", "detail", "thread", "workers"
 # opens its page; `:help` (and an unknown word) list what can be opened.
 PAGES = {"jobs": LIST, "workers": WORKERS}
 
-LIST_KEYS = " ? help   : cmd   / search   L labels    ↑↓ select   Enter open   p project   a archive filter   r read now   q quit   M manual; blank automatic/no Run"
+LIST_KEYS = " ? help   : cmd   / search   L labels    ↑↓ select   Enter open   p project   a archive filter   r read now   q quit"
 WORKERS_KEYS = " ↑↓ PgUp/PgDn Home/End | :jobs list | Esc back | r read | q quit"
-DETAIL_KEYS = " i inbox | M manual; blank automatic/no Run | ↑↓ phase Esc back r read q quit"
+DETAIL_KEYS = " i inbox | ↑↓ phase   Esc back   r read   q quit"
 # When the selected phase has more lines than the screen: ↑↓ move through its
 # lines first and reach the neighbouring phase only at its first or last line.
 SCROLL_KEYS = " i inbox | ↑↓ lines (%d above, %d below)   Esc back   r read   q quit"
@@ -197,8 +197,13 @@ def search_hits(view, query):
         occurrences(str(value), query) for value in (seen.get('work_name') or record.get('display_name', ''), record.get('work_id') or seen.get('work_id'), seen.get('work_display') or '', seen.get('work_alias') or (record.get('capture') or {}).get('display_id') or ''))]
 
 
-# 04W: the `?` key's answer: what the progress column means, then the keys.
-HELP = job_observation.PROGRESS_LEGEND + ". host/<phase>: a host Run and its open host phase. Blank: no phase started yet. ? marks a contradiction or damaged value. Keys:" + LIST_KEYS
+# 04W: the `?` key's answer: what each row marker and cell means, then the keys.
+# 058 (owner ruling 2026-12-16): the bottom bars carry keys only; every legend
+# and state explanation lives here.
+HELP = ("Row: > marks the selected row; Job ID; name; project | team; progress; M manual (blank: automatic, or no Run); "
+        "status (· its short reason). An ID followed by '— not in the current snapshot' is a selected Job the latest reading no longer has. "
+        + job_observation.PROGRESS_LEGEND + ". host/<phase>: a host Run and its open host phase. Blank progress: no phase started yet. "
+        "? marks a contradiction or damaged value. Keys:" + LIST_KEYS)
 
 
 def command(state, text):

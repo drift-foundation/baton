@@ -172,11 +172,54 @@ def check(work, display, runs, selection, unknown=()):
         _refuse("Job " + job + " cannot be archived: Run " + run + " is reserved but was never admitted; withdraw it with "
                 + step("withdraw_replacement", job=job, run=run) + ", then rerun " + step("archive", job=job))
     for one in runs:
+        if not run_ended(one) and is_host_run(one):
+            # 057: a MANUAL host Run has no worker to stop; `job cancel` is never its exit.
+            _refuse("Job " + job + " cannot be archived: its MANUAL host Run " + one["job_id"] + " is still open, and archive ends it "
+                    "only as the authenticated owner; rerun " + step("archive", job=job) + " as the instance owner, or end it with "
+                    + step("close", job=job, outcome="OUTCOME") + " if the Job is still open")
         if not run_ended(one):
             states_ = sorted({str(stage.get("state")) for stage in one.get("stages") or []}) or ["not started"]
             _refuse("Job " + job + " cannot be archived: Run " + one["job_id"] + " has not ended (" + ", ".join(states_) + "); stop it with "
                     + step("cancel", job=job, run=one["job_id"]) + ", wait until " + step("cancel_status", job=job, run=one["job_id"])
                     + " reports shutdown complete, then rerun " + step("archive", job=job))
+
+
+def is_host_run(job):
+    """A projected 045 host Run: MANUAL, opened for a Job, with no stages."""
+    return bool((job.get("host") or {}).get("run")) and not job.get("stages")
+
+
+def host_ending(work, display, outcome):
+    """The deterministic (reason, evidence) with which archiving a Job ends
+    its open host Runs: the Job's terminal outcome, and a satisfied-elsewhere
+    Job's typed delivering evidence. Deterministic so an exact retry replays."""
+    job = display or work["work_id"]
+    evidence = ["Job " + job + " " + outcome]
+    if work.get("outcome") == "satisfied-elsewhere" and work.get("rationale"):
+        from ..authority.satisfied_elsewhere import parse
+        try:
+            cited = parse(work["rationale"], work["work_id"])[1]
+            evidence.append(cited["kind"] + " " + cited["reference"])
+        except Exception:
+            pass
+    reason = ("Ended by the owner's archive of Job " + job + " (" + outcome + "): a MANUAL host Run has no worker to stop, "
+              "so the Job's outcome ends it (owner ruling 2026-12-16)")
+    return reason, evidence
+
+
+def end_host_runs(store, authority, work, display, runs, selection, actor):
+    """057: archiving a Job with a terminal outcome ends its open MANUAL host
+    Runs (`host_phases.end_with_job`). Returns the Runs it ended."""
+    from . import host_phases
+    outcome = terminal_outcome(work, runs, selection)
+    if outcome is None or authority is None:
+        return []
+    reason, evidence = host_ending(work, display, outcome)
+    ended = []
+    for run in host_phases.open_host_runs(store, work["work_id"]):
+        host_phases.end_with_job(store, authority, run, reason=reason, evidence=evidence, actor=actor)
+        ended.append(run)
+    return ended
 
 
 def run_set(store, work_id):
@@ -213,13 +256,18 @@ def _identity(store, work_id):
     return runs, phases, pending
 
 
-def change(store, work, *, display, archived, operation_id, actor, operations, selection=None, run_ids=()):
+def change(store, work, *, display, archived, operation_id, actor, operations, selection=None, run_ids=(), authority=None):
     """Archive or restore Job `work` (the Authority's projected Work row).
 
     `run_ids` are the Runs the Authority currently selects for this Job; one
     this store never admitted is unfinished. Compare-and-commit: the Job's
     whole Run set, each Run's phase identity and pending Starts are read
     before the decision and re-derived inside the write transaction.
+
+    057 (owner ruling 2026-12-16): with `authority` (to authenticate the
+    owner), archiving a Job with a terminal outcome ends its open MANUAL host
+    Runs, but only once every other condition passes, so a refused archive
+    ends nothing.
     """
     boundaries.identity(operation_id, "archive operation identity")
     if type(archived) is not bool or not isinstance(actor, dict) or actor.get("authority_uuid") != store.authority_uuid or not actor.get("principal") or not actor.get("participant"):
@@ -231,6 +279,15 @@ def change(store, work, *, display, archived, operation_id, actor, operations, s
     if found:
         return receipt
     from . import projection
+    if archived and authority is not None:
+        before = _identity(store, work_id)
+        document = projection.status(store, operations, observed_at=store._now())
+        runs = [one for one in document["jobs"] if run_work(one) == work_id]
+        unknown = [run for run in run_ids if run not in {one["job_id"] for one in runs}]
+        unknown += sorted(run for run, state in before[0] if state == "reserved" and run not in unknown and run not in {one["job_id"] for one in runs})
+        check(work, display, [one for one in runs if not is_host_run(one)], selection, unknown)
+        if not before[2]:
+            end_host_runs(store, authority, work, display, runs, selection, actor)
     before = _identity(store, work_id)
     document = projection.status(store, operations, observed_at=store._now())
     runs = [one for one in document["jobs"] if run_work(one) == work_id]
@@ -347,7 +404,17 @@ def change_authorized(store, authority, owner, *, work, archived, operation_id, 
         if before[2]:
             _refuse('pending owner Start for Run ' + before[2][0] + '; withdraw it with ' + step('withdraw_start', run=before[2][0]))
         _archive_safety(store, control, work_id, runs, integration_account)
-        check(expected['work'], authority.work_display_id(work_id), runs, expected['selection'], unknown)
+        display = authority.work_display_id(work_id)
+        check(expected['work'], display, [one for one in runs if not is_host_run(one)], expected['selection'], unknown)
+        if any(is_host_run(one) and not run_ended(one) for one in runs) and (
+                _identity(store, work_id) != before or versions != (admission_drain.revision(store), admission_drain.revision(control))):
+            _refuse('Run state changed; inspect ' + step('view', job=work_id) + ' and retry with a new operation id')
+        if end_host_runs(store, authority, expected['work'], display, runs, expected['selection'], actor):
+            # The host records just written are this act's own; compare from here.
+            versions, before = (admission_drain.revision(store), admission_drain.revision(control)), _identity(store, work_id)
+            document = projection.status(store, operations, observed_at=store._now())
+            runs = [one for one in document['jobs'] if run_work(one) == work_id]
+        check(expected['work'], display, runs, expected['selection'], unknown)
     if _identity(store, work_id) != before or versions != (admission_drain.revision(store), admission_drain.revision(control)):
         _refuse('Run state changed; inspect ' + step('view', job=work_id) + ' and retry with a new operation id')
     receipt = archive.record(core, owner, work=work_id, archived=archived, operation_id=operation_id, expected=expected, runs=known)

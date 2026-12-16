@@ -457,4 +457,114 @@ class MultiRunArchive(unittest.TestCase):
         self.assertFalse(job_archive.states(self.store)[self.case.work]['archived'])
 
 
+class HostJobArchive(JobArchiveCase):
+    """057 (owner ruling 2026-12-16): "SATISFIED is done, so archive should just
+    work out of the gate." A Job with a terminal outcome archives with one
+    command; a MANUAL host Run has no worker to stop, so the archive ends it
+    (any open host phase finishes superseded, with the Job's outcome as its
+    evidence), recorded and attributed. Only a Run with live worker stages
+    blocks, naming `job cancel`. Real stores and the installed owner commands."""
+
+    COMMIT = "c" * 40
+
+    def stack(self, *argv):
+        import contextlib
+        from tools import stack_command
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = stack_command.cli(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def host_run(self, index=1, phase="implementation"):
+        code, out, said = self.outcome("open-host-run", "--instance", self.selector, "--work", self.captures[index]["work_id"],
+                                       "--request-id", str(uuid4()), "--statement", "Host fix on main", "--phase", phase)
+        self.assertEqual(code, 0, said)
+        return json.loads(out)["run"]["job_id"]
+
+    def satisfied_elsewhere(self, index=1):
+        with Authority.open(self.owned["authority_store"]) as authority:
+            scope = authority.project_work(self.captures[index]["work_id"])["scope"]
+            if not authority.holds_capability("baton.slaw", "close", scope=scope):
+                authority.grant_capability("baton.slaw", "close", scope=scope)
+        code, out, err = self.stack("job", "satisfied-elsewhere", self.display(index), "--authority-store", self.owned["authority_store"],
+                                    "--authority-uuid", self.owned["authority_uuid"], "--participant", "baton.slaw",
+                                    "--request-id", str(uuid4()), "--rationale", "Fixed on main by the host",
+                                    "--evidence-kind", "main-commit", "--evidence-reference", self.COMMIT)
+        self.assertEqual(code, 0, err)
+
+    def finish(self, run, phase="implementation"):
+        code, out, said = self.outcome("finish-host-phase", "--instance", self.selector, "--job", run, "--phase", phase,
+                                       "--outcome", "success", "--evidence", self.COMMIT, "--note", "Landed on main")
+        self.assertEqual(code, 0, said)
+
+    def host(self, run):
+        from baton_v12.job_manager import host_phases
+        store, _ = self.rows()
+        return host_phases.report(store, run)
+
+    def test_the_stuck_sequence_archives_ends_the_host_run_and_restores(self):
+        # Exactly the field state of 04S/04W/04X/04Z/051: open-host-run,
+        # satisfied-elsewhere, finish-host-phase, then a plain archive.
+        run = self.host_run()
+        self.satisfied_elsewhere()
+        self.finish(run)
+        self.assertIsNone(self.host(run)["closure"])
+        receipt = self.cli("archive-work", self.display(1), "archive-host")
+        self.assertTrue(receipt["archived"])
+        closure = self.host(run)["closure"]
+        self.assertEqual(closure["recorded_by"], "baton.slaw")
+        self.assertIn("archive of Job " + self.display(1) + " (closed: satisfied-elsewhere)", closure["comment"])
+        self.assertEqual([one["finish"]["outcome"] for one in self.host(run)["phases"]], ["success"])  # the owner's own finish is kept
+        doc = self.read()
+        self.assertEqual(self.row(doc, run)["lifecycle"], "closed")
+        self.assertIn(run, self.ids(doc, "archived"))
+        self.assertNotIn(run, self.ids(doc, "visible"))
+        # Exact retry replays; restore brings the Job and its host Run back.
+        self.assertEqual(self.cli("archive-work", self.display(1), "archive-host"), receipt)
+        self.assertFalse(self.cli("restore-work", self.display(1), "restore-host")["archived"])
+        doc = self.read()
+        self.assertIn(run, self.ids(doc, "visible"))
+        self.assertEqual(self.host(run)["closure"], closure)
+
+    def test_archive_finishes_an_open_host_phase_superseded_with_the_outcome_as_evidence(self):
+        run = self.host_run()
+        self.satisfied_elsewhere()
+        self.cli("archive-work", self.display(1), "archive-open-phase")
+        [phase] = self.host(run)["phases"]
+        self.assertEqual((phase["state"], phase["finish"]["outcome"], phase["finish"]["actor"]), ("finished", "superseded", "baton.slaw"))
+        self.assertEqual(phase["finish"]["evidence"], ["Job " + self.display(1) + " closed: satisfied-elsewhere", "main-commit " + self.COMMIT])
+        self.assertIsNotNone(self.host(run)["closure"])
+
+    def test_a_live_worker_run_still_blocks_archive_naming_cancel_and_ends_nothing(self):
+        self.start()
+        run = self.host_run()
+        self.close_work(1, outcome="non-satisfying")
+        said = self.refused("archive-work", self.display(1), "archive-live")
+        self.assertIn("Run " + self.job + " has not ended", said)
+        self.assertIn("baton-v12-stack job cancel " + self.display(1) + " --run " + self.job, said)
+        self.assertNotIn(run, said)
+        host = self.host(run)
+        self.assertIsNone(host["closure"])
+        self.assertEqual(host["open_phases"], ["implementation"])
+        store, _ = self.rows()
+        self.assertIsNone(store.operation_record("archive-live"))
+
+    def test_an_open_host_job_is_refused_naming_its_close_not_cancel(self):
+        run = self.host_run()
+        said = self.refused("archive-work", self.display(1), "archive-open-job")
+        self.assertIn("no terminal outcome", said)
+        self.assertNotIn("job cancel", said)
+        self.assertIsNone(self.host(run)["closure"])
+
+    def test_mark_done_on_a_closed_host_job_names_archive_not_a_refusing_close(self):
+        run = self.host_run()
+        self.satisfied_elsewhere()
+        code, out, err = self.stack("job", "mark-done", self.display(1), "--instance", self.selector, "--request-id", str(uuid4()),
+                                    "--reason", "done")
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("is already closed (satisfied-elsewhere)", err)
+        self.assertIn("manager archive-work", err)
+        self.assertNotIn("job close", err)
+        self.assertIsNone(self.host(run)["closure"])
+
 del JobArchiveCase

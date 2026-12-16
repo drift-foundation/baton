@@ -35,6 +35,9 @@ FINISH = 'host.finish-phase'
 CLOSE = 'host.close-run'
 KINDS = (OPEN, ADD, START, NOTE, FINISH, CLOSE)
 OUTCOMES = ('success', 'failure', 'abandoned')
+# 057 (owner ruling 2026-12-16): a host phase still open when its Job is
+# closed or archived is finished by that act, never by an owner's own finish.
+SUPERSEDED = 'superseded'
 NOTE_KINDS = ('note', 'finding')
 MAX_EVIDENCE = 64
 MAX_LOCATOR_BYTES = 1024
@@ -337,12 +340,12 @@ def _locators(evidence):
     return held
 
 
-def finish(store, authority, job_id, phase, *, outcome, evidence, note, actor):
+def finish(store, authority, job_id, phase, *, outcome, evidence, note, actor, _ending=False):
     """Finish an open host phase: outcome, evidence locators and a note. Exact retry replays."""
     actor = _actor(store, authority, actor)
     boundaries.identity(job_id, 'Run')
     phase = _phase_name(phase)
-    if outcome not in OUTCOMES:
+    if outcome not in OUTCOMES and not (_ending and outcome == SUPERSEDED):
         refuse('rerun run finish-host-phase with --outcome success, failure or abandoned')
     operands = dict(job_id=job_id, phase=phase, outcome=outcome, evidence=_locators(evidence),
                     note=_body(note, 'finish note'), actor=actor)
@@ -389,6 +392,38 @@ def close_run(store, authority, job_id, *, comment, actor):
         return dict(operands, kind=CLOSE, operation_id=operation, recorded_at=store._now(), sequence=_sequence(connection))
     return _replaying(store, operation, CLOSE, job_signature(CLOSE, operands), perform, conflict=lambda: (
         'host Run ' + job_id + ' was already closed with another comment; it stays closed; open a new one with job open-host-run <job> --instance ' + INSTANCE + ' --statement <text> --request-id <uuid>'))
+
+
+def open_phases(store, job_id):
+    """The host phases of one Run started and not finished, in name order."""
+    with store.read_snapshot():
+        started = {one['phase'] for one in _live(store._connection, START, job_id)}
+        finished = {one['phase'] for one in _live(store._connection, FINISH, job_id)}
+    return sorted(started - finished)
+
+
+def open_host_runs(store, work_id):
+    """The host Runs opened for Job `work_id` that are not yet closed."""
+    closed = _all(store, CLOSE)
+    return sorted(run for run, records in _all(store, OPEN).items()
+                  if records and records[0]['work_id'] == work_id and not closed.get(run))
+
+
+def end_with_job(store, authority, job_id, *, reason, evidence, actor):
+    """057 (owner ruling 2026-12-16): a MANUAL host Run has no worker to stop,
+    so closing or archiving its Job ends it. Each host phase still open is
+    finished `superseded` with the Job's outcome as its evidence and `reason`
+    as its note, then the Run closes with `reason` as its comment; every step is
+    one ordinary attributed host record, and an exact retry replays each.
+    Returns the closure record (an already-closed Run keeps its own)."""
+    if host_run_of(store, job_id) is None:
+        refuse('Run ' + job_id + ' is not a host Run; nothing was ended')
+    held = _all(store, CLOSE).get(job_id)
+    if held:
+        return json.loads(json.dumps(held[0]))
+    for phase in open_phases(store, job_id):
+        finish(store, authority, job_id, phase, outcome=SUPERSEDED, evidence=evidence, note=reason, actor=actor, _ending=True)
+    return close_run(store, authority, job_id, comment=reason, actor=actor)
 
 
 def run_status(store, job_id, host):

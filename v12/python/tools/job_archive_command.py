@@ -53,10 +53,13 @@ def main(argv, *, clock=None, stream=None):
             selection = authority.job_runs(work_id)
     except Refusal as refusal:
         raise ContractRefusal("refused", "precondition", str(refusal) + "; list Jobs with `baton-v12-stack status --instance INSTANCE --archive all`") from refusal
+    # 057: the owner's archive of a Job with a terminal outcome ends its open
+    # MANUAL host Runs; the Authority read authenticates that owner for them.
     with JobStore.open(selector["job_store"], authority_uuid=selector["authority_uuid"], incarnation="owner-archive", clock=clock) as store, \
-            ControlStore.open_readonly(selector["control_store"], incarnation="owner-archive", clock=clock) as control:
+            ControlStore.open_readonly(selector["control_store"], incarnation="owner-archive", clock=clock) as control, \
+            Authority.open_readonly(places["authority_store"], expected_authority_uuid=selector["authority_uuid"]) as authority:
         selected = [selection["selected_job_id"]] if selection.get("selected_job_id") else []
         receipt = job_archive.change(store, work, display=display, archived=args.command == "archive-work", operation_id=args.operation,
-                                     actor=actor, operations=_ReadOnly(control), selection=selection, run_ids=selected)
+                                     actor=actor, operations=_ReadOnly(control), selection=selection, run_ids=selected, authority=authority)
     print(json.dumps(receipt, sort_keys=True), file=stream or sys.stdout)
     return 0

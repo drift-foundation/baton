@@ -109,7 +109,7 @@ def run(row, rest):
                         + " --instance <instance.json> ...`")
             runs = runs_of(pin, selector) if selector is not None else dict(stage=[], host=[])
             if selected in runs["host"]:
-                _host_run_refusal(pin, selected, row.new, selector, others=runs["stage"])
+                _host_run_refusal(pin, selected, row.new, selector, others=runs["stage"], authority=authority)
             argv = words + rest + ["--job", selected]
         else:
             edge, _ = cli_renames._take(rest, "--edge")
@@ -260,15 +260,28 @@ def current_run(pin, selector, *, clock=None, verb=("job", "cancel"), explicit=N
     return runs["stage"][0] if runs["stage"] else None
 
 
-def _host_run_refusal(pin, run_, verb, selector, *, others=()):
+def host_close_step(job, place):
+    """057: the ONE owner command that closes a host-fixed Job: it finishes any
+    open host phase (superseded), ends its host Run and closes the Job."""
+    return cli_renames.spelled(["job", "close", job, "--instance", place, "--participant", "<owner-participant>",
+                                "--request-id", "<new-uuid>", "--outcome", "satisfying", "--evidence", "<commit>",
+                                "--rationale", "<text>"])
+
+
+def _host_run_refusal(pin, run_, verb, selector, *, others=(), authority=None):
     """A Run verb on a 045 host Run: it has no stages to cancel, mark or integrate."""
     job = pin.display_id or pin.work_id
-    _refuse("Run " + run_ + " is Job " + job + "'s host Run (MANUAL, no scheduled stages), so `" + cli_renames.spelled(list(verb))
-            + "` has nothing to act on; nothing was done. Finish its open host phase with `baton-v12-stack run finish-host-phase "
-            + run_ + " --instance " + selector["path"] + " --phase <phase> --outcome <success|failure|abandoned> "
-            "--evidence <locator> --note <text>`, then end it with `" + cli_renames.spelled(
-                ["job", "close", job, "--instance", selector["path"], "--participant", "<owner-participant>",
-                 "--request-id", "<new-uuid>", "--outcome", "<outcome>", "--rationale", "<text>"]) + "`"
+    said = ("Run " + run_ + " is Job " + job + "'s host Run (MANUAL, no scheduled stages), so `" + cli_renames.spelled(list(verb))
+            + "` has nothing to act on; nothing was done. ")
+    work = authority.project_work(pin.work_id) if authority is not None else {}
+    if work.get("status") == "closed":
+        # 057: the Job is already closed; archiving it ends the host Run. Never
+        # point at a close that would refuse "already closed".
+        from baton_v12.job_manager.job_archive import STEPS
+        _refuse(said + "Job " + job + " is already closed (" + str(work.get("outcome")) + "); archive it with `"
+                + STEPS["archive"].format(job=job).replace("INSTANCE", selector["path"]) + "`, which ends its open host Run")
+    _refuse(said + "Close the Job in one command, which finishes any open host phase (superseded), ends this host Run and "
+            "closes the Job: `" + host_close_step(job, selector["path"]) + "` (a fix delivered on main), or with another `--outcome`"
             + (_run_choices(pin, verb, others) if others else ""))
 
 
@@ -465,6 +478,12 @@ def _close_options(parser):
     parser.add_argument("--root", default=None)
     parser.add_argument("--expect-assignment", default=None,
                         help="a JSON document holding the exact assignment identity this close ends, when one is live")
+    parser.add_argument("--evidence", default=None, metavar="REF",
+                        help="delivery evidence (default kind: a full main commit hash): closes a host-fixed Job, or a "
+                             "satisfied-elsewhere one, with no Baton candidate; --outcome satisfying --evidence on a host Job "
+                             "is recorded as satisfied-elsewhere (no Baton candidate)")
+    parser.add_argument("--evidence-kind", default="main-commit", choices=("main-commit", "work", "job"),
+                        help="the kind of --evidence (as `job satisfied-elsewhere`)")
 
 
 def run_closure_operation(operation_id, run_id):
@@ -496,16 +515,42 @@ def run_state(selector, run_id, *, clock):
     return "live"
 
 
-def _job_closure_refusal(pin, args, authority):
+def _job_closure_refusal(pin, args, authority, runs=None):
     """The Job closure's own operand checks, made before any Run is closed, so
     a request the Job closure would refuse never leaves an ended Run under an
     open Job. The Job closure re-checks all of them when it runs."""
     from baton_v12.authority.core import INTAKE_OUTCOMES
     from tools import disposition_command
     job = pin.display_id or pin.work_id
-    if args.outcome == "satisfied-elsewhere":
-        return ("a satisfied-elsewhere ending needs typed delivering evidence: use `"
+    runs = runs or dict(stage=[], host=[])
+    place = args.instance
+    if args.evidence is not None:
+        # 057: delivery evidence reuses the satisfied-elsewhere model (typed
+        # owner citation, no review or integration receipt).
+        named = ["--" + name.replace("_", "-") for name in ("proposal", "expect_candidate_digest", "root") if getattr(args, name) is not None]
+        if named:
+            return "--evidence cites delivery outside Baton and does not take " + ", ".join(named)
+        if args.outcome == disposition_command.SATISFYING and runs["stage"]:
+            return ("Job " + job + " has scheduled Runs (" + ", ".join(runs["stage"]) + "), so a satisfying closure accepts its reviewed "
+                    "candidate with --proposal, --expect-candidate-digest and --root; a fix delivered outside Baton closes with "
+                    "--outcome satisfied-elsewhere --evidence <commit>")
+        if args.outcome not in (disposition_command.SATISFYING, "satisfied-elsewhere"):
+            return ("--evidence cites delivery, so it closes with --outcome satisfying (a host-fixed Job) or satisfied-elsewhere, "
+                    "not " + repr(args.outcome))
+        from baton_v12.authority import Refusal
+        from baton_v12.authority.satisfied_elsewhere import compose
+        try:
+            compose(args.rationale if args.rationale.strip() else "-", args.evidence_kind, args.evidence, pin.work_id)
+        except Refusal as refusal:
+            return str(refusal) + " (--evidence-kind " + args.evidence_kind + ")"
+    elif args.outcome == "satisfied-elsewhere":
+        return ("a satisfied-elsewhere ending needs typed delivering evidence: add --evidence <commit> (and --evidence-kind), or use `"
                 + cli_renames.spelled(["job", "satisfied-elsewhere", job, "--help"]) + "`")
+    elif args.outcome == disposition_command.SATISFYING and runs["host"] and not runs["stage"]:
+        if not all(getattr(args, name) is None for name in ("proposal", "expect_candidate_digest", "root")):
+            return "Job " + job + "'s only Runs are MANUAL host Runs, which have no Baton candidate; close it with --evidence <commit> instead"
+        return ("Job " + job + "'s only Runs are MANUAL host Runs, which have no Baton candidate to accept; close it in one command "
+                "with its delivering commit: `" + host_close_step(job, place) + "`")
     if args.outcome not in INTAKE_OUTCOMES:
         return (repr(args.outcome) + " is not a Job closing outcome; use --outcome one of "
                 + ", ".join(sorted(set(INTAKE_OUTCOMES) - {"satisfied-elsewhere"})))
@@ -514,7 +559,7 @@ def _job_closure_refusal(pin, args, authority):
     if disposition_command.ACCEPTANCE_MARKER in args.rationale:
         return "a rationale may not contain " + repr(disposition_command.ACCEPTANCE_MARKER) + "; the Job closure composes that line"
     named = [name for name in ("proposal", "expect_candidate_digest", "root") if getattr(args, name) is not None]
-    if args.outcome == disposition_command.SATISFYING and len(named) != 3:
+    if args.evidence is None and args.outcome == disposition_command.SATISFYING and len(named) != 3:
         return "a satisfying closure names the candidate it accepts: --proposal, --expect-candidate-digest and --root are required"
     if args.outcome != disposition_command.SATISFYING and named:
         return ("a " + repr(args.outcome) + " closure does not take " + ", ".join("--" + one.replace("_", "-") for one in named))
@@ -535,10 +580,13 @@ def close(pin, rest, *, authority, selector, clock=None):
     completed keeps its own ending. A Run under owner control (explicit
     take-manual-control, a MANUAL or open host Run) is closed first through the
     owning API, with the rationale as its comment and an identity derived from
-    --request-id and the Run; an open host phase refuses there, naming
-    finish-host-phase. A live Run is never guessed about: the command refuses
-    and names the exits. The outcome is recorded exactly as given; no closure
-    here turns a cancellation or a satisfied-elsewhere into DONE.
+    --request-id and the Run. A host Run has no worker to stop, so this close
+    ends it (057, owner ruling 2026-12-16): an open host phase finishes
+    `superseded` with the Job's outcome as its evidence. A live Run is never
+    guessed about: the command refuses and names the exits. The outcome is
+    recorded exactly as given, except that --evidence (a host-fixed Job's
+    commit) records the satisfied-elsewhere citation; no closure here turns a
+    cancellation or a satisfied-elsewhere into DONE.
     """
     from tools.job_manager import _utc_clock
     clock = clock or _utc_clock()
@@ -548,10 +596,12 @@ def close(pin, rest, *, authority, selector, clock=None):
     _close_options(parser)
     args = parser.parse_args(rest)
     job = pin.display_id or pin.work_id
-    said = _job_closure_refusal(pin, args, authority)
+    runs = runs_of(pin, selector, clock=clock)
+    said = _job_closure_refusal(pin, args, authority, runs)
     if said is not None:
         _refuse(said + "; nothing was closed")
-    runs = runs_of(pin, selector, clock=clock)
+    # 057: --evidence records the satisfied-elsewhere citation (a host fix has no Baton candidate).
+    recorded = "satisfied-elsewhere" if args.evidence is not None else args.outcome
     states = [(run_, run_state(selector, run_, clock=clock)) for run_ in runs["stage"] + runs["host"]]
     live = [run_ for run_, state in states if state == "live"]
     if live:
@@ -584,6 +634,20 @@ def close(pin, rest, *, authority, selector, clock=None):
             continue
         if state != "held":
             continue
+        if run_ in runs["host"]:
+            # 057 (owner ruling 2026-12-16): a MANUAL host Run has no worker to
+            # stop, so closing its Job ends it: any open host phase finishes
+            # superseded with the Job's outcome as evidence, then the Run closes
+            # with the rationale as its comment. Attributed to the owner; replays.
+            from baton_v12.job_manager import JobStore as WritableJobs, host_phases as hosts
+            from tools.manual_job import _owner_actor
+            evidence = ["Job " + job + " close: " + recorded] + ([args.evidence_kind + " " + args.evidence] if args.evidence else [])
+            item_selector.recheck(authority, pin)
+            with WritableJobs.open(selector["job_store"], authority_uuid=selector["authority_uuid"], incarnation="job-close",
+                                   clock=clock) as jobs:
+                entry["run_closure"] = hosts.end_with_job(jobs, authority, run_, reason=args.rationale, evidence=evidence,
+                                                          actor=_owner_actor(selector, selector["path"]))
+            continue
         argv = ["close-job", "--instance", selector["path"], "--job", run_]
         if not container:
             argv += ["--comment", args.rationale, "--request-id", run_closure_operation(args.operation_id, run_)]
@@ -602,6 +666,12 @@ def close(pin, rest, *, authority, selector, clock=None):
     argv = ["close", "--authority-store", selector["authority_store"], "--authority-uuid", selector["authority_uuid"],
             "--participant", args.participant, "--work", pin.work_id, "--request-id", args.operation_id,
             "--outcome", args.outcome, "--rationale", args.rationale]
+    if args.evidence is not None:
+        argv = ["satisfied-elsewhere", *argv[1:argv.index("--outcome")], "--rationale", args.rationale,
+                "--evidence-kind", args.evidence_kind, "--evidence-reference", args.evidence]
+        answer["requested_outcome"], answer["recorded_outcome"] = args.outcome, recorded
+        if args.outcome != recorded:
+            answer["note"] = "recorded as satisfied-elsewhere (no Baton candidate)"
     for name in ("proposal", "expect_candidate_digest", "root", "expect_assignment"):
         if getattr(args, name) is not None:
             argv += ["--" + name.replace("_", "-"), getattr(args, name)]
