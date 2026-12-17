@@ -41,17 +41,28 @@ def _status_text(value):
 
 COMMAND_FACT = "Run exactly as shown: "
 FIX_FACT_PREFIX = "Fix (alternative "
+# 05L-D round 4: a command the owner must complete first is a TEMPLATE, and its
+# label says so and names the words to replace. It is still one verbatim line.
+TEMPLATE_FACT = "Template, not runnable as shown; first replace "
+
+
+def template_label(fill):
+    """The label of a template command line: it names each placeholder word the owner replaces."""
+    return TEMPLATE_FACT + " and ".join(str(word) for word in fill) + ": "
 
 
 def is_command_fact(fact):
     """A fact ending in one verbatim command: renderers never wrap or cut it."""
-    return type(fact) is str and (fact.startswith(COMMAND_FACT) or fact.startswith(FIX_FACT_PREFIX))
+    return type(fact) is str and (fact.startswith(COMMAND_FACT) or fact.startswith(FIX_FACT_PREFIX) or fact.startswith(TEMPLATE_FACT))
 
 
 def split_command_fact(fact):
     """(label, command) of a command fact."""
     if fact.startswith(COMMAND_FACT):
         return COMMAND_FACT.rstrip(), fact[len(COMMAND_FACT):]
+    if fact.startswith(TEMPLATE_FACT):
+        label, _, command = fact.partition(": ")
+        return label + ":", command
     label, _, command = fact.partition("): ")
     return label + "):", command
 
@@ -1180,6 +1191,8 @@ def _stage_line(stage, observed_at, job=None, *, fault_sentence=None):
         if history["head"] != history["provider"]:
             held["facts"].append("Worker commit for remaining edits " + history["head"])
     held["facts"].extend(deferral_lines(stage))
+    # 05L-D rounds 2 and 3 (item 8): each exit of an integration start's reason, from data: its command verbatim on its own line.
+    held["facts"].extend(refresh_facts(stage))
     if waits_now(stage, state):
         # MERGE POINT (05U, 05J): WAITING is rendered from A LIST OF CAUSES,
         # each with its own fix (`wait_causes`). Another remedy adds its cause
@@ -1983,6 +1996,58 @@ def outstanding_refusals(stage):
             continue
         sentences.append(_status_text(act) + " refused: " + text)
     return sentences
+
+
+# The deferral axis's name for "the runtime could not be asked about" (`job_manager.manager.REFRESH_ACT`).
+REFRESH_ACT = "refresh"
+
+
+def refresh_exits(stage):
+    """05L-D round 3: THE EXITS OF AN INTEGRATION START'S OUTSTANDING REASON, FROM DATA: `[{label, command, text}]`.
+
+    The reason is the reconciler's own refusal (a legacy start, a foreign
+    holder of the start's name, an engine that did not answer). Its commands
+    are published as the row's `exits`: each an argv the refusal itself
+    carried and the manager journalled whole. NOTHING IS READ OUT OF THE
+    REASON'S PROSE: a backtick, a quote or an engine's own words inside a
+    message can never become a command here, and a reason cut by its store's
+    bound loses no command. `command` is the argv joined by the shell's own
+    quoting rule, through the verbatim command renderer (`_command_text`), or
+    None when the exit names none; `text` and `label` are prose, escaped.
+    """
+    stage = _mapping(stage)
+    attempt, exits = stage.get("attempt_id"), []
+    for row in _rows(stage.get("deferral")):
+        if row.get("outstanding") is not True or row.get("act") != REFRESH_ACT or row.get("attempt_id") != attempt:
+            continue
+        for one in (row.get("exits") if type(row.get("exits")) is list else []):
+            if not isinstance(one, dict):
+                continue
+            argv = one.get("command")
+            command = (_command_text(shlex.join(argv)) if type(argv) is list and argv and all(type(word) is str for word in argv)
+                       else None)
+            shown = dict(label=_status_text(one.get("label")), command=command, text=_status_text(one.get("text")))
+            fill = one.get("fill")
+            if type(fill) is list and fill and all(type(word) is str for word in fill):
+                shown["fill"] = [_status_text(word) for word in fill]
+            if shown not in exits:
+                exits.append(shown)
+    return exits
+
+
+def refresh_commands(stage):
+    """Every command of `refresh_exits` that runs as shown, verbatim, in order (a template is not one)."""
+    return [one["command"] for one in refresh_exits(stage) if one["command"] and not one.get("fill")]
+
+
+def refresh_facts(stage):
+    """What a reader prints for `refresh_exits`: each exit's prose, then its command VERBATIM on its own line."""
+    facts = []
+    for one in refresh_exits(stage):
+        facts.append("Exit (" + one["label"] + "): " + one["text"])
+        if one["command"]:
+            facts.append((template_label(one["fill"]) if one.get("fill") else COMMAND_FACT) + one["command"])
+    return facts
 
 
 _IMPOSSIBLE_SHORT = {"provider-diversity": "no other-provider worker",
@@ -3263,7 +3328,21 @@ def answered_recovery_pending(row, stage):
             and _mapping(stage.get('allocation')).get('allocation_state') == 'reserved')
 
 
-def recovery_actions(row, run, phases):
+def _owner_action(installed, words, **action):
+    """05L round 9 (A6), rule L4: ONE OWNER ACTION WITH ITS COMPLETE INSTALLED COMMAND.
+
+    `installed` is the reader's own renderer (`tools.job_status`): the helper
+    every installed remedy is printed with, completed with the selector of the
+    instance this status was read from. This module imports nothing of the
+    product and knows no instance, so a document projected without a reader's
+    renderer prints NO command and says so, never a template to fill in.
+    """
+    if installed is None:
+        return dict(action, reason=action['reason'] + ' (no command is printed: this status was read without an installed instance, so none can name it)')
+    return dict(action, command=installed(words))
+
+
+def recovery_actions(row, run, phases, *, installed=None, managed_integration=False):
     """Recovery commands from typed current-attempt evidence only.
 
     Inspection of uncertain runtime evidence is deliberately a separate step:
@@ -3281,7 +3360,11 @@ def recovery_actions(row, run, phases):
         ending = _declared_fact(declaration, 'declared_ending')
         runtime = _mapping(stage.get('runtime'))
         phase = shlex.quote(str(stage.get('kind', stage['stage_id'])))
-        target = common + ' --phase ' + phase
+        # 05L-D round 4 (C-d): a managed integration's remaining templates below name
+        # the real selector too, when the reader knows its instance.
+        managed = stage.get('kind') == 'integration' and managed_integration is True
+        target = (common if not managed or installed is None
+                  else ' ' + shlex.quote(str(run['job_id'])) + ' --instance ' + shlex.quote(shlex.split(installed([]))[-1])) + ' --phase ' + phase
         exact = target + ' --attempt ' + shlex.quote(attempt)
         evidence = _mapping(_mapping(row.get('credential_recovery')).get(attempt))
         if (answered_recovery_pending(row, stage) or evidence.get('state') == 'initializing' or runtime.get('execution_runtime') == 'uncertain'
@@ -3299,6 +3382,43 @@ def recovery_actions(row, run, phases):
             actions.append(dict(phase=stage['stage_id'], reason='Failed credential initialization; explicit withdrawal, no automatic retry',
                 command='run credential-recovery-withdraw --control <control-store> --attempt ' + shlex.quote(attempt)
                         + ' --receipt ' + receipt + ' --decision <owner-decision-id>'))
+        elif (stage.get('kind') == 'integration' and managed_integration is not True and 'runtime_id' in runtime
+                and runtime.get('cleanup') == 'pending'
+                and (runtime.get('execution_runtime') == 'uncertain'
+                     or _mapping(stage.get('allocation')).get('allocation_state') == 'recovery-required'
+                     or (runtime.get('execution_runtime') == 'destroyed' and runtime.get('runtime_id') is None))):
+            # 05L-D (owner ruling 2026-12-17): A DIRECT INTEGRATION IS SETTLED FROM
+            # DOCKER'S ANSWER for its start's journalled container name, by the
+            # serving manager on its tick. It is never sent to a removal preview
+            # and no owner confirms an absence. What status offers is the one
+            # complete installed command that does the pending step now: the
+            # reconciler's own command while the runtime is not settled, the integration's
+            # own ending once it is recorded stopped, absent or never started.
+            if runtime.get('execution_runtime') in ('quiescent', 'destroyed'):
+                actions.append(_owner_action(installed, ['attempt', 'end-integration', '--attempt', shlex.quote(attempt)], phase=stage['stage_id'],
+                                             reason=('Integration start started nothing' if runtime.get('runtime_id') is None
+                                                     else 'Integration runtime recorded ' + ('stopped' if runtime.get('execution_runtime') == 'quiescent' else 'absent'))
+                                                    + '; end the attempt to retire and release it'))
+            else:
+                actions.append(_owner_action(installed, ['attempt', 'resolve-start', '--attempt', shlex.quote(attempt)], phase=stage['stage_id'],
+                                             reason="Integration runtime is not settled yet; the serving manager settles it from Docker's answer for its container name on its next tick, and this command does it now"))
+        elif managed and (runtime.get('execution_runtime') == 'uncertain' or _mapping(stage.get('allocation')).get('allocation_state') == 'recovery-required'):
+            # 05L-D round 4 (C-d): WHAT WORKS FOR A MANAGED INTEGRATION depends on whether
+            # its phase attempt names a runtime (`owner_settlement._managed_recovery`,
+            # the same rule). The previewed removal recovers neither case, so it is
+            # never offered. Every command is the installed one, complete for this instance.
+            if runtime.get('runtime_id') is not None:
+                # Round 5 (C-d): the renderer puts `--instance` ahead of `--json`, where status reads it (`command_errors.selecting`).
+                actions.append(_owner_action(installed, ['status', '--json'], phase=stage['stage_id'],
+                                             reason="Managed integration apply is held for recovery and no supported command recovers it; the serving manager's next "
+                                                    'tick asks Docker about its runtime and a running apply goes on, and one that stopped without an '
+                                                    'answer needs human inspection on the host. This command only reads the record'))
+            else:
+                actions.append(_owner_action(installed, ['job', 'cancel', shlex.quote(str(run_work_id(run) or run['job_id'])), '--reason', '<why>'],
+                                             phase=stage['stage_id'], template=['<why>'],
+                                             reason='Managed integration preparation is held for recovery and no supported command recovers it (the '
+                                                    "phase's recorded reason says what the manager found). Cancelling ends this Job; it stops no "
+                                                    'preparation worker that may still exist and releases no held integration capacity'))
         elif (runtime.get('execution_runtime') == 'destroyed' and runtime.get('cleanup') == 'pending'
                 and ending is None and _mapping(stage.get('allocation')).get('allocation_state') == 'recovery-required'):
             actions.append(dict(phase=stage['stage_id'], blocked_dependency='reported pre-existing gap pending owner capture',
@@ -3349,7 +3469,7 @@ def referenced_run(document, summary):
     return next((run for run in _rows(_mapping(document).get('jobs')) if run.get('job_id') == summary.get('job_id')), None)
 
 
-def shared_job_view(document, row, *, now=None):
+def shared_job_view(document, row, *, now=None, installed=None, managed_integration=False):
     """Job index presentation over the shared join; old Run wire facts stay intact.
 
     Commands are owner choices, never effects of observing. A read carries the
@@ -3378,7 +3498,8 @@ def shared_job_view(document, row, *, now=None):
                                         recorded=attempt_cause_lines(stage, attempt) + ([str(_declared_fact(_diagnostic(stage, attempt), 'preparation_failure_message'))]
                                             if _declared_fact(_diagnostic(stage, attempt), 'preparation_failure_recorded') is True else []) + ([_mapping(stage.get('runtime'))['model_attribution']]
                                             if _mapping(stage.get('runtime')).get('provider_failure') and _mapping(stage.get('runtime')).get('model_attribution') else []),
-                                        refusals=outstanding_refusals(stage)))
+                                        refusals=outstanding_refusals(stage),
+                                        **({'commands': refresh_commands(stage), 'exits': refresh_exits(stage)} if refresh_exits(stage) else {})))
         declaration = _mapping(_diagnostic(stage, attempt).get(_DECLARATION_MEMBER))
         ending = _declared_fact(declaration, 'declared_ending')
         provider = _mapping(stage.get('runtime')).get('provider_failure')
@@ -3407,7 +3528,7 @@ def shared_job_view(document, row, *, now=None):
                    dict(choice='success', command=prerequisite + 'job mark-done' + on_job + ' --request-id <uuid> --reason <text>'),
                    dict(choice='failed', command='job cancel' + on_job + ' --reason <text>')]
     else:
-        actions = recovery_actions(row, run, phases)
+        actions = recovery_actions(row, run, phases, installed=installed, managed_integration=managed_integration)
     for stage in stages:
         attempt = stage.get('attempt_id')
         recorded_ending = _mapping(_mapping(row.get('recovery_endings')).get(attempt)) if attempt else {}
@@ -3458,7 +3579,11 @@ def shared_job_view(document, row, *, now=None):
     return result
 
 
-def project_jobs(document, *, now=None):
-    """Annotate Job rows without mutating the original snapshot or Run records."""
-    return dict(document, job_rows=[dict(row, **shared_job_view(document, row, now=now))
+def project_jobs(document, *, now=None, installed=None, managed_integration=False):
+    """Annotate Job rows without mutating the original snapshot or Run records.
+
+    05L round 9: `installed` renders an owner command complete for the instance
+    the reader read (`_owner_action`); `managed_integration` is the deployment's
+    own word on who ends its integration attempts."""
+    return dict(document, job_rows=[dict(row, **shared_job_view(document, row, now=now, installed=installed, managed_integration=managed_integration))
                                     for row in document.get('job_rows', [])])

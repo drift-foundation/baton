@@ -55,6 +55,8 @@ def _words(*words):
 RENAMES = (
     Rename((), ("attempt", "end-integration"), "End a stopped direct integration through the Authority and destroy its credential slot; preserve held target evidence.",
            "tools.integration_ending:main"),
+    Rename((), ("attempt", "resolve-start"), "Settle a direct integration start now, from Docker's answer for its journalled container name; prints what it did.",
+           "tools.integration_ending:resolve_main"),
     Rename(("manager", "serve"), ("scheduler", "serve"), "Run the persistent scheduler control loop.",
            "tools.job_manager:serve_main"),
     Rename(("manager", "prepare-stop"), ("instance", "prepare-stop"), "Prepare lossless execution stop.",

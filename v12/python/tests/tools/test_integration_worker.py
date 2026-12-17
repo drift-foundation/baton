@@ -54,9 +54,10 @@ TOOLCHAIN = "sha256:" + "f" * 64
 ATTEMPT = "integrator-attempt"
 
 
-UNRESOLVED_START = ("; if the start submission is unresolved, keep the manager that submitted the start serving "
-                    "so it returns the start, then repeat the same ending; if that manager has stopped, "
-                    "no supported command resolves this yet (Baton Job 05L)")
+UNRESOLVED_START = ("; an integration start that is not settled yet is settled by the serving manager's next tick, which "
+                    "asks Docker for the start's container by name once the process that submitted it has gone: keep the "
+                    "manager serving, then repeat the same ending. To settle it now, run "
+                    "`baton-v12-stack attempt resolve-start --attempt " + ATTEMPT + "` (add --instance when using another instance)")
 
 class PortCase(unittest.TestCase):
     """One real accepted world, one claimed integrator offer, one port.
@@ -596,6 +597,12 @@ class TheWholeIntegrationRunsThroughThisPort(PortCase):
         self.engine_calls.append(list(argv))
         if argv[1] == "ps":
             return {"status": 0, "stdout": "", "stderr": ""}
+        if argv[1] in ("run", "create"):
+            # 05L-D: what Docker keeps about the container it created: its name and labels.
+            self.container_name = argv[argv.index("--name") + 1]
+            self.container_labels = dict(argv[index + 1].split("=", 1) for index, word in enumerate(argv[:-1]) if word == "--label")
+        if argv[1] == "inspect" and argv[-1].startswith("baton-") and argv[-1] != getattr(self, "container_name", None):
+            return {"status": 1, "stdout": "", "stderr": "Error response from daemon: No such container: " + argv[-1]}
         if argv[1] == "inspect":
             delivery = self.delivery()
             mounts = [{"Source": delivery.assignment_root,
@@ -605,8 +612,9 @@ class TheWholeIntegrationRunsThroughThisPort(PortCase):
                       {"Source": self.target_place,
                        "Destination": oci_delivery.TARGET_TARGET, "RW": True}]
             return {"status": 0,
-                    "stdout": json.dumps({"Id": "runtime-" + ATTEMPT,
-                                          "State": {"Running": self.running},
+                    "stdout": json.dumps({"Id": "runtime-" + ATTEMPT, "Name": "/" + str(getattr(self, "container_name", None)),
+                                          "Config": {"Labels": getattr(self, "container_labels", {})},
+                                          "State": {"Running": self.running, "Status": "running" if self.running else "exited"},
                                           "Mounts": mounts}),
                     "stderr": ""}
         return {"status": 0, "stdout": "runtime-" + ATTEMPT, "stderr": ""}
@@ -1097,50 +1105,50 @@ class TheWholeIntegrationRunsThroughThisPort(PortCase):
         self.assertEqual(
             len([one for one in self.engine_calls if one[1] == "run"]), 1)
 
-    def test_an_uncertain_reconciliation_revokes_this_executions_marker(self):
-        """W110774 review 2026-09-08T02:07:47Z [P1]: the marker survived the
-        exact event meant to revoke it, because the member this tested is not
-        one a public reconciliation document carries."""
-        from baton_v12.worker_manager import documents
-
+    def test_an_unanswered_reconciliation_revokes_this_executions_marker(self):
+        """W110774 review 2026-09-08T02:07:47Z [P1], under 05L-D: the marker does
+        not survive a reconciliation that established nothing. Docker not
+        answering, or answering with a container that is not this attempt's,
+        refuses with the exact command (round 3: as data, the refusal's first
+        exit, never inside its sentence), records nothing on the runtime axis
+        (never `uncertain`) and takes this execution's permission to continue."""
         held, answer = self.started()
         self.assertTrue(held.may_continue(answer["assignment"]))
-        shapes = [documents.runtime_uncertain(attempt_id=ATTEMPT,
-                                              decision="uncertain",
-                                              why="nothing could be named"),
-                  {"decision": "attached", "runtime_id": "runtime-" + ATTEMPT,
-                   "observed": "uncertain", "why": "inconclusive"}]
-        for shape in shapes:
-            with self.subTest(decision=shape["decision"]):
+        answered = self.engine_run
+
+        def down(argv, **options):
+            if argv[1] == "inspect":
+                return {"status": 1, "stdout": "", "stderr": "Cannot connect to the Docker daemon"}
+            return answered(argv, **options)
+
+        def foreign(argv, **options):
+            said = answered(argv, **options)
+            if argv[1] == "inspect":
+                import json
+                body = json.loads(said["stdout"])
+                body["Config"]["Labels"] = {"baton.v12.runtime_attempt_id": "another-attempt"}
+                said = dict(said, stdout=json.dumps(body))
+            return said
+        for engine, expected in ((down, "the engine did not answer for this integration start's container"), (foreign, "is not this attempt's")):
+            with self.subTest(expected=expected):
                 held._live[ATTEMPT] = {
                     "assignment": dict(answer["assignment"]),
                     "delivery_root": self.launch_root,
                     "bundle_digest": "sha256:" + "3" * 64}
-                with mock.patch.object(integration_worker,
-                                       "reconcile_runtime",
-                                       return_value=shape):
+                held.engine_run = engine
+                with self.assertRaises(ContractRefusal) as caught:
                     held.refresh(ATTEMPT)
+                self.assertIn(expected, str(caught.exception))
+                self.assertNotIn("`", str(caught.exception))
+                first = caught.exception.exits[0]
+                self.assertEqual((first["label"], first["command"][:2]), ("inspect", ["docker", "inspect"]))
+                self.assertTrue(first["command"][2].startswith("baton-"), first)
                 self.assertFalse(held.may_continue(answer["assignment"]))
-
-    def test_a_failed_observation_construction_revokes_the_marker(self):
-        """W110774 review 2026-09-08T02:29:59Z [P1]: the adapter was composed
-        BEFORE the invalidation boundary, so a failure adopting the delivery,
-        nominating the target or composing the plan left continuation
-        permission standing. The nominated directory is moved aside and put
-        back by this case; nothing outside its own disposable root changes.
-        """
-        held, answer = self.started()
-        self.assertTrue(held.may_continue(answer["assignment"]))
-        moved = self.target_place + "-moved"
-        os.rename(self.target_place, moved)
-        try:
-            with self.assertRaises(ContractRefusal):
-                held.refresh(ATTEMPT)
-        finally:
-            os.rename(moved, self.target_place)
-        self.assertFalse(held.may_continue(answer["assignment"]))
-        # AND OBSERVATION STILL WORKS once the configuration is sound again:
-        # losing permission is not losing the ability to look.
+                self.assertEqual(attempt_runtime_of(self.world.manager, ATTEMPT)["execution_runtime"], "running")
+        # AND OBSERVATION STILL WORKS once the engine answers again: losing
+        # permission is not losing the ability to look.
+        held.engine_run = answered
+        self.assertEqual(held.refresh(ATTEMPT)["outcome"], "attached")
         self.assertEqual(
             held.observed(ATTEMPT, answer["assignment"])["execution_runtime"],
             "running")
@@ -1508,7 +1516,9 @@ class DirectCredentialEndings(unittest.TestCase):
         self.assertTrue(self.sweep()['kept'])
 
     def test_stop_step_names_the_exact_runtime_and_engine(self):
-        from baton_v12.worker_manager.integration_retirement import stop_step, remediation
+        # 04L: `stop_step` takes no attempt id. 05L-D: the step for a start not
+        # settled yet is its own `_resolve_step`, which names the runnable override.
+        from baton_v12.worker_manager.integration_retirement import stop_step, _resolve_step, remediation
         said = stop_step('rt-1', 'docker')
         self.assertIn('`docker inspect rt-1`', said)
         self.assertIn('`docker stop rt-1`', said)
@@ -1518,10 +1528,47 @@ class DirectCredentialEndings(unittest.TestCase):
         self.assertNotIn('<', stop_step(None))
         self.assertNotIn('<', stop_step('rt-1'))
         self.assertNotIn('job cancel', stop_step('rt-1'))
-        self.assertTrue(said.endswith(UNRESOLVED_START))
-        self.assertTrue(stop_step(None).endswith(UNRESOLVED_START))
+        self.assertEqual(_resolve_step(ATTEMPT), UNRESOLVED_START)
+        self.assertNotIn('<', _resolve_step(ATTEMPT))
+        self.assertNotIn('Baton Job 05L', _resolve_step(ATTEMPT))
         self.assertIn('attempt end-integration --attempt ' + ATTEMPT, remediation(ATTEMPT))
 
+    def test_the_container_name_and_the_submitter_are_journalled_before_the_start(self):
+        """05L-D: the launch record (the start's container name and the process
+        submitting it) is journalled before the start is, and the create is sent
+        under exactly that name."""
+        import os
+        from tools import integration_worker
+        from baton_v12.worker_manager import attempts, oci
+        from baton_v12.worker_manager.integration_retirement import LAUNCH_NAME, launch_record_of
+        manager = self.case.world.manager
+        requested, seen = integration_worker.request_runtime_start, []
+
+        def at_the_start(store, adapter, **operands):
+            start = attempts._start_operation_id(attempts._require_attempt(store, ATTEMPT))
+            seen.append((store.operation_record(start), store.operation_record(start + ':launch-name:1'), start in integration_worker._SUBMITTING))
+            return requested(store, adapter, **operands)
+        with mock.patch.object(integration_worker, 'request_runtime_start', at_the_start):
+            port, started = self.case.started()
+        [(journalled_start, journalled_name, submitting)] = seen
+        self.assertIsNone(journalled_start)
+        self.assertEqual(journalled_name['kind'], LAUNCH_NAME)
+        self.assertTrue(submitting)
+        start = attempts._start_operation_id(attempts._require_attempt(manager, ATTEMPT))
+        record = launch_record_of(manager, start)
+        self.assertEqual((record['name'], record['operation_id'], record['attempt_id'], record['engine']),
+                         (oci._runtime_name(start), start, ATTEMPT, 'docker'))
+        self.assertEqual(record['submitter']['pid'], os.getpid())
+        self.assertEqual(set(record['submitter']), {'pid', 'started', 'boot', 'pid_namespace'})
+        [launch] = [vector for vector in self.case.engine_calls if vector[1] in ('run', 'create')]
+        self.assertEqual(launch[launch.index('--name') + 1], record['name'])
+        # The submission returned: it is settled, by name, and this process is no longer inside it.
+        self.assertNotIn(start, integration_worker._SUBMITTING)
+        self.assertTrue(attempts.start_submission_returned(manager, attempts._require_attempt(manager, ATTEMPT)))
+        self.assertIn(['docker', 'inspect', '--type', 'container', '--format', '{{json .}}', record['name']], self.case.engine_calls)
+        # No record says anything about a daemon or an endpoint, and nothing asked for one.
+        self.assertEqual(set(record), {'attempt_id', 'operation_id', 'name', 'engine', 'submitter'})
+        self.assertEqual([vector for vector in self.case.engine_calls if vector[1] in ('info', 'context')], [])
 
     def test_restart_and_teardown_refusals_name_the_owner_ending(self):
         from types import SimpleNamespace

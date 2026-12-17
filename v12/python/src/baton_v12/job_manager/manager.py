@@ -959,10 +959,21 @@ def _refresh(store, operations):
     belong to a finished attempt; asking the engine about them would refresh
     somebody else's runtime into this stage's row.
 
-    NOTHING IS WRITTEN HERE. The reconciliation the deployment performs writes
-    its own answer under its own identity, exactly as `launch` and `dispatch`
-    do, so a second Job-store receipt would be a second account of a fact its
-    owner already holds.
+    NO RECEIPT IS WRITTEN HERE. The reconciliation the deployment performs
+    writes its own answer under its own identity, exactly as `launch` and
+    `dispatch` do, so a second Job-store receipt would be a second account of
+    a fact its owner already holds.
+
+    A REFUSED INTEGRATION REFRESH KEEPS ITS REASON, on the deferral axis (05L
+    round 7, rule L4). A refusal there is the deployment declining to DECIDE:
+    the engine did not answer for an integration start's journalled container
+    name, say, or something foreign holds that name. The sweep report below is
+    one tick's and nobody keeps it, so until now the stage went on reading
+    as working with no reason anywhere an owner could see. The reason is
+    recorded as this stage's outstanding `refresh` reason, once and updated
+    only when it changes, and cleared by the first refresh the engine actually
+    answers (round 8: a tick that asked nothing clears nothing). Every other
+    stage kind keeps what it had: the refusal is in the sweep report only.
     """
     refreshed = []
     pool = scheduler.active_pool_document(store)
@@ -985,6 +996,14 @@ def _refresh(store, operations):
             refreshed.append(documents.stage_refresh(
                 **members, state=None,
                 detail={"category": refusal.category, "code": refusal.code}))
+            if stage.get("kind") == "integration":
+                # The owner's surface is the stage's own outstanding reason, bounded like every other.
+                # Round 3: ITS COMMANDS ARE NOT IN THAT PROSE. They are the refusal's
+                # own data (`exits`), journalled whole as their own record, which the
+                # reason names by its operation identity.
+                _defer(store, dict(members, act=REFRESH_ACT),
+                       {"category": refusal.category, "code": refusal.code, "message": refusal.message},
+                       operation_id=_refresh_exits(store, members, refusal))
             continue
         except delegation.RefreshUnavailable as unreachable:
             # AN ENGINE THAT COULD NOT BE ASKED IS NOT A RUNTIME THAT IS GONE.
@@ -1014,7 +1033,83 @@ def _refresh(store, operations):
             **members,
             state=("not-asked" if answer is None
                    else answer["execution_runtime"])))
+        if answer is not None:
+            # 05L round 8, rule L4: ONLY AN ACTUAL ANSWER CLEARS THE REASON.
+            # "Not asked" is the deployment having nothing to ask this tick;
+            # it says nothing about the engine that refused.
+            _refresh_answered(store, members)
     return refreshed
+
+
+# 05L round 7: the deferral axis's name for "the runtime could not be asked about".
+# Not an owed act and never a receipt: it only carries the reason to status.
+REFRESH_ACT = projection.REFRESH_ACT
+
+
+# 05L-D round 3 (owner ruling: COMMANDS AS DATA). The commands an integration
+# refresh refusal carries (`exits`: label, argv, prose) are journalled as one
+# record of their own. A deferral's prose is bounded (`_MAX_REASON`); a command
+# is not prose and is never cut, so it is never stored there, and no reader
+# takes a command out of a message.
+REFRESH_EXITS = projection.REFRESH_EXITS
+
+
+def _exits(refusal):
+    """The exits a refusal carries as data, shape-checked; [] when it carries none or they are not well formed."""
+    held = getattr(refusal, "exits", None)
+    if type(held) is not list:
+        return []
+    exits = []
+    for one in held:
+        if type(one) is not dict or type(one.get("label")) is not str or type(one.get("text")) is not str:
+            return []
+        command = one.get("command")
+        if command is not None and (type(command) is not list or not command or any(type(word) is not str for word in command)):
+            return []
+        fill = one.get("fill")
+        if fill is not None and (type(fill) is not list or any(type(word) is not str for word in fill)):
+            return []
+        exits.append(dict({"label": one["label"], "command": None if command is None else list(command), "text": one["text"]},
+                          **({"fill": list(fill)} if fill else {})))
+    return exits
+
+
+def _refresh_exits(store, members, refusal):
+    """Journal a refresh refusal's exits, once per distinct content, and answer the record's operation identity.
+
+    None when the refusal carries none. BEST EFFORT, as `_defer` is and for its
+    reason: a failure here leaves the reason without its commands, never the
+    tick without its sweep. An unchanged repeat writes nothing (IDLE-LEAK):
+    the identity is the content's own digest, and it is read before any write.
+    """
+    from ..contracts import digest
+    exits = _exits(refusal)
+    if not exits:
+        return None
+    record = dict(members, exits=exits)
+    try:
+        operation = REFRESH_EXITS + ":" + digest(record)[7:]
+        if store.operation_record(operation) is None:
+            store.transact(operation, REFRESH_EXITS, job_signature(REFRESH_EXITS, record), lambda _connection: record)
+        return operation
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+def _refresh_answered(store, members):
+    """Clear this stage's outstanding refresh reason, if it holds one.
+
+    READ FIRST, so an ordinary tick writes nothing (IDLE-LEAK): the delete is
+    issued only when a reason is actually recorded.
+    """
+    try:
+        held = store._connection.execute(
+            "SELECT 1 FROM deferrals WHERE stage_id = ? AND episode = ? AND act = ?",
+            (members["stage_id"], members["episode"], REFRESH_ACT)).fetchone()
+    except Exception:                                        # noqa: BLE001
+        return
+    if held is not None:
+        _resolve(store, dict(members, act=REFRESH_ACT))
 
 
 def _live_episodes(store):

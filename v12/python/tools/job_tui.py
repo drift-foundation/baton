@@ -37,7 +37,7 @@ from baton_v12.job_manager import project_views, work_views, job_archive
 __all__ = ["MIN_ROWS", "MIN_COLUMNS", "INTERVAL_SECONDS", "BLINK_SECONDS",
            "DECISION_NEEDED", "ABSENT", "PAGES", "State", "View", "Frame", "Session",
            "view_of", "settle", "step", "frame", "command", "row_attribute", "key_name",
-           "main"]
+           "Command", "COMMANDS", "BINDINGS", "EVERYWHERE", "HELP_PAGE", "complete", "main"]
 
 # Below this the two screens cannot say anything useful; the program says so
 # on one line and redraws when the terminal grows.
@@ -58,10 +58,8 @@ BLINK_SECONDS = 3.0
 ABSENT = " — not in the current snapshot"
 
 LIST, DETAIL, THREAD, WORKERS = "list", "detail", "thread", "workers"
-
-# 03T: the vi-style command pages. `:` opens the command line; a page name
-# opens its page; `:help` (and an unknown word) list what can be opened.
-PAGES = {"jobs": LIST, "workers": WORKERS}
+# 067: the page `:help` opens. (`HELP` below is the `?` key's legend.)
+HELP_PAGE = "help"
 
 LIST_KEYS = " ? help   : cmd   / search   L labels    ↑↓ select   Enter open   p project   a archive filter   r read now   q quit"
 WORKERS_KEYS = " ↑↓ PgUp/PgDn Home/End | :jobs list | Esc back | r read | q quit"
@@ -70,6 +68,43 @@ DETAIL_KEYS = " i inbox | ↑↓ phase   Esc back   r read   q quit"
 # lines first and reach the neighbouring phase only at its first or last line.
 SCROLL_KEYS = " i inbox | ↑↓ lines (%d above, %d below)   Esc back   r read   q quit"
 ABSENT_KEYS = " Esc back   r read now   q quit"
+HELP_KEYS = " ↑↓ PgUp/PgDn Home/End | Esc back | : cmd | q quit"
+
+# 067: the single-key bindings of each screen, as `:help` lists them for the
+# screen it was opened from. The bars above stay short hints (058: keys only);
+# these say every key a screen answers, alternates included, and exactly what
+# it does THERE: a key whose act differs by screen is in each screen's table,
+# never in `EVERYWHERE`.
+EVERYWHERE = ((":", "open the command line (Tab completes, Enter runs, Esc cancels)"),
+              ("?", "explain the rows, markers and cells"),
+              ("r", "read the snapshot now (in a Job's main inbox, its messages too)"),
+              ("P", "show the next project; when the selected Job is not in it, the Job list opens"),
+              ("a", "show the next archive filter (visible, archived, all) on the Job list, from its first Job"),
+              ("q Ctrl-C", "quit; nothing in the instance is affected"))
+_SCROLL = (("↑↓ k j", "scroll one line"), ("PgUp/PgDn", "scroll one page"), ("Home/End g G", "go to the first or last line"))
+_BACK = "Esc h ← Backspace"
+_PROJECT = ("p", "show the next project, as P does")
+BINDINGS = {
+    LIST: (("↑↓ k j", "select the previous or next Job"),
+           ("PgUp/PgDn", "move the selection one page"),
+           ("Home/End g G", "select the first or last Job"),
+           ("Enter l →", "open the selected Job's Details"),
+           ("/", "search Job names and IDs (Enter commits, Esc cancels)"),
+           ("n", "go to the next hit, while a search is committed"),
+           ("p", "go to the previous hit while a search is committed; otherwise show the next project, as P does"),
+           (_BACK, "clear the committed search"),
+           ("L", "edit the label filter (+include -exclude; Enter commits, Esc cancels)")),
+    DETAIL: (("↑↓ k j", "select the previous or next phase; a phase or the Job information taller than the screen scrolls line by line first"),
+             ("PgUp/PgDn", "the same, one page at a time"),
+             ("Home/End g G", "select the first or last phase; in the Job information, go to its first or last line"),
+             ("i", "open the Job's main inbox (a Job with a Run)"),
+             _PROJECT,
+             (_BACK, "return to the Job list")),
+    THREAD: _SCROLL + (_PROJECT, (_BACK, "return to the Job's Details")),
+    WORKERS: _SCROLL + (_PROJECT, (_BACK, "return to the Job list")),
+}
+NO_RUN_NOTE = "A Job without a Run has no phases: in its Details the movement keys scroll the lines."
+SCREEN_NAMES = {LIST: "the Job list", DETAIL: "a Job's Details", THREAD: "a Job's main inbox", WORKERS: "the workers page"}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -90,11 +125,14 @@ class State:
     info: bool = False          # 05N: the Run detail's Job information block holds the movement keys
     info_line: int = 0          # lines of that block scrolled past
     workers_line: int = 0       # lines of the workers page scrolled past
+    help_topic: str = ""        # 067: the command the help page explains; "" lists every command
+    help_line: int = 0          # lines of the help page scrolled past
+    help_from: str = LIST       # the screen `:help` was opened from: Esc returns there, and its keys are listed
     query: str = ""
     labels: str = ""
     editing: str = ""
     draft: str = ""
-    message: str = ""           # one command-line answer (:help, unknown command); any key clears it
+    message: str = ""           # one command-line answer (unknown command, Tab's candidates); any key clears it
     quit: bool = False
 
 
@@ -216,19 +254,266 @@ HELP = ("Row: > marks the selected row; Job ID; name; labels (whole labels in st
         "? marks a contradiction or damaged value. Keys:" + LIST_KEYS)
 
 
+@dataclasses.dataclass(frozen=True)
+class Command:
+    """067: one `:` command. `COMMANDS` is THE ONE REGISTRY: dispatch
+    (`command`), the `:help` page, `:help <cmd>` and Tab completion
+    (`complete`) all read it, and a command without its purpose, usage, help
+    text and examples cannot be constructed -- so none exists without help."""
+
+    name: str
+    purpose: str                # one line, as the `:help` page lists it
+    usage: str                  # the whole command line with its operands
+    help: str                   # what it does, in sentences
+    examples: tuple             # ((command line, what it does), ...)
+    run: object                 # (state, operands) -> state; read-only navigation
+    page: object = None         # the screen it opens, for a plain page command
+    topics: bool = False        # its one optional operand is a command name (Tab completes it)
+
+    def __post_init__(self):
+        def refuse(reason):
+            raise ValueError("command " + repr(self.name) + " " + reason)
+        if not (isinstance(self.name, str) and re.fullmatch(r"[a-z][a-z-]*", self.name)):
+            refuse("needs a lower-case name")
+        for field in ("purpose", "usage", "help"):
+            value = getattr(self, field)
+            if not (isinstance(value, str) and value.strip()):
+                refuse("has no " + field)
+        if "\n" in self.purpose:
+            refuse("needs a one-line purpose")
+        if self.usage.split()[0] != ":" + self.name:
+            refuse("needs a usage starting with :" + self.name)
+        if not self.examples:
+            refuse("has no examples")
+        for example in self.examples:
+            if not (isinstance(example, tuple) and len(example) == 2 and all(isinstance(part, str) and part.strip() for part in example)
+                    and example[0].split()[0] == ":" + self.name):
+                refuse("needs each example as (a :" + self.name + " command line, what it does)")
+        if not callable(self.run):
+            refuse("has no dispatch")
+
+
+EVERY_COMMAND = ":help lists every command"
+
+
+class Answer(str):
+    """067: one command-line answer: `said`, the operator's own text echoed
+    back, what follows it, and the POINTER to the command that helps. It reads
+    as the whole sentence; `lines` lays it out by DISPLAY CELLS and, when it
+    does not fit, shortens the echo -- never the pointer."""
+
+    def __new__(cls, said, echo, after, pointer):
+        self = super().__new__(cls, said + echo + after + pointer)
+        self.said, self.echo, self.after, self.pointer = said, echo, after, pointer
+        return self
+
+    def lines(self, limit, columns):
+        """At most `limit` lines (at least one) of at most `columns` cells."""
+        limit = max(1, limit)
+        # The pointer stays in one piece on any screen as wide as it is.
+        pointer = [self.pointer] if cells(self.pointer) + 2 <= columns else self.pointer.split(" ")
+
+        def laid(echo):
+            return _filled((self.said + echo + self.after).rstrip(" ").split(" ") + pointer, columns)
+        whole = laid(self.echo)
+        if len(whole) <= limit:
+            return whole
+        best, low, high = None, 0, len(self.echo) - 1
+        while low <= high:
+            kept = (low + high) // 2
+            shown = laid(self.echo[:kept] + "…")
+            if len(shown) <= limit:
+                best, low = shown, kept + 1
+            else:
+                high = kept - 1
+        # A screen too small even for the sentence keeps the pointer alone.
+        return best or _filled(pointer, columns)[:limit]
+
+
+def _usage(state, known):
+    return dataclasses.replace(state, message=Answer("usage: " + known.usage + " — ", "", "", ":help " + known.name + " explains it"))
+
+
+def _opens(screen):
+    def run(state, operands, *, known):
+        if operands:
+            return _usage(state, known)
+        return dataclasses.replace(state, screen=screen, workers_line=0, message="")
+    return run
+
+
+def _closest(word, limit=3):
+    """The registered names nearest to `word`: those it abbreviates or
+    extends, then the similar ones; never empty while a command exists."""
+    import difflib
+    names = list(COMMANDS)
+    near = [name for name in names if word and (name.startswith(word) or word.startswith(name))]
+    near += [name for name in difflib.get_close_matches(word, names, n=limit, cutoff=0.5) if name not in near]
+    return (near or difflib.get_close_matches(word, names, n=limit, cutoff=0.0))[:limit]
+
+
+def _help(state, operands, *, known):
+    if len(operands) > 1:
+        return _usage(state, known)
+    topic = operands[0].lstrip(":") if operands else ""
+    if topic and topic not in COMMANDS:
+        return dataclasses.replace(state, message=Answer("no help for :", topic, " — closest: "
+                                   + "  ".join(":" + name for name in _closest(topic)) + " — ", EVERY_COMMAND))
+    # Asked again from the help page itself, Esc still returns to the screen
+    # the first `:help` was opened from, and that screen's keys stay listed.
+    origin = state.help_from if state.screen == HELP_PAGE else state.screen
+    return dataclasses.replace(state, screen=HELP_PAGE, help_topic=topic, help_line=0, help_from=origin, message="")
+
+
+def _registry(*commands):
+    names = [one.name for one in commands]
+    if len(set(names)) != len(names):
+        raise ValueError("a command is registered twice: " + " ".join(sorted(name for name in set(names) if names.count(name) > 1)))
+    return {one.name: one for one in commands}
+
+
+COMMANDS = _registry(
+    Command("help", "list every command, or explain one", ":help [command]",
+            "Without a command, opens the help page: every command with its purpose, then the single-key bindings of the "
+            "screen :help was opened from. With a command name, shows that command's usage, what it does and examples. "
+            "↑↓, PgUp/PgDn and Home/End scroll the page; Esc returns to the screen it was opened from. "
+            "On the command line, Tab completes a command name.",
+            ((":help", "list every command and the keys of the screen you are on"),
+             (":help workers", "explain the :workers command")),
+            _help, topics=True),
+    Command("jobs", "open the Job list", ":jobs",
+            "Opens the Job list from any screen. The selected Job, the search and the label, project and archive filters stay as they were.",
+            ((":jobs", "return to the Job list from the workers page, the help page or a Job's Details"),),
+            _opens(LIST), page=LIST),
+    Command("workers", "open the workers page", ":workers",
+            "Opens the workers page from any screen: every published worker with its role, provider, profile, state, the time "
+            "in that state and the Job it is bound to, read from the same snapshot as the Job list. "
+            "↑↓, PgUp/PgDn and Home/End scroll it; Esc returns to the Job list.",
+            ((":workers", "see which workers are busy, idle, held, locked or paused"),),
+            _opens(WORKERS), page=WORKERS),
+)
+
+# 03T: the page each plain page command opens, read from the registry.
+PAGES = {one.name: one.page for one in COMMANDS.values() if one.page is not None}
+
+
 def command(state, text):
-    """One committed `:` command. A known page opens it; `:help` and an
-    unknown word answer with the available pages; a blank commit does nothing.
+    """One committed `:` command, dispatched through `COMMANDS`. The first
+    word names the command and the rest are its operands; an unknown word
+    answers with where every command is listed; a blank commit does nothing.
     """
-    word = text.strip()
-    if not word:
+    words = text.split()
+    if not words:
         return state
-    if word in PAGES:
-        return dataclasses.replace(state, screen=PAGES[word], workers_line=0, message="")
-    pages = "pages: " + "  ".join(":" + name for name in sorted(PAGES)) + "  :help"
-    if word == "help":
-        return dataclasses.replace(state, message=pages)
-    return dataclasses.replace(state, message="unknown command :" + word + " — " + pages)
+    known = COMMANDS.get(words[0])
+    if known is None:
+        return dataclasses.replace(state, message=Answer("unknown command :", words[0], " — ", EVERY_COMMAND))
+    return known.run(state, words[1:], known=known)
+
+
+def complete(draft):
+    """067: Tab on the command line. Returns (the draft completed as far as
+    the registry decides it, one line to show above it): a single match is
+    completed and its purpose shown; several are completed to their common
+    prefix and named; none says so. The operand of a command that takes a
+    command name (`:help`) completes the same way."""
+    head, gap, rest = draft.lstrip().partition(" ")
+    before, prefix = "", head
+    if gap:
+        known, words = COMMANDS.get(head), rest.split()
+        if known is None:
+            return draft, Answer("unknown command :", head, " — ", EVERY_COMMAND)
+        if not known.topics or len(words) > 1 or (words and rest != rest.rstrip()):
+            return draft, "usage: " + known.usage
+        before, prefix = head + " ", (words[0].lstrip(":") if words else "")
+    matches = [name for name in COMMANDS if name.startswith(prefix)]
+    if not matches:
+        return draft, Answer("no command starts with :", prefix, " — ", EVERY_COMMAND)
+    if len(matches) == 1:
+        known = COMMANDS[matches[0]]
+        return before + known.name + (" " if known.topics and not gap else ""), known.usage + " — " + known.purpose
+    return before + os.path.commonprefix(matches), "  ".join(":" + name for name in matches)
+
+
+def _table(rows, columns):
+    """Two columns: the first as wide as its widest cell, the second wrapped
+    beneath itself; on a screen too narrow for two, the second goes under the
+    first. Nothing is cut."""
+    width = max((len(left) for left, _ in rows), default=0)
+    beside = width + 5 + 20 <= columns
+    lines = []
+    for left, said in rows:
+        lead = "  " + left.ljust(width) + "   " if beside else "    "
+        if not beside:
+            lines.extend(_filled(left.split(" "), columns, "  "))
+        lines.extend(textwrap.wrap(said, width=max(len(lead) + 1, columns), initial_indent=lead,
+                                   subsequent_indent=" " * len(lead), break_on_hyphens=False))
+    return lines
+
+
+def _help_lines(state, columns):
+    """067: the help page's COMPLETE lines, every word from `COMMANDS` and
+    `BINDINGS`. The keys (`step`) and the paint (`frame`) both read this one
+    list. With a topic: that command's usage, what it does and examples.
+    Without: every command with its purpose, then the single-key bindings of
+    the screen `:help` was opened from."""
+    def wrapped(text, indent=""):
+        return textwrap.wrap(text, width=max(len(indent) + 1, columns), initial_indent=indent, subsequent_indent=indent, break_on_hyphens=False)
+    known = COMMANDS.get(state.help_topic)
+    if known is not None:
+        return (wrapped(":" + known.name + " — " + known.purpose) + [""] + wrapped("Usage: " + known.usage) + [""] + wrapped(known.help)
+                + ["", "Examples"] + _table(known.examples, columns) + [""] + wrapped(EVERY_COMMAND + "."))
+    origin = state.help_from if state.help_from in BINDINGS else LIST
+    return (wrapped("Commands — type : and a command; Tab completes, Enter runs, Esc cancels")
+            + _table([(one.usage, one.purpose) for one in COMMANDS.values()], columns)
+            + wrapped(":help <command> explains one command: its usage, what it does and examples.", "  ")
+            + [""] + wrapped("Keys on " + SCREEN_NAMES[origin] + " (where :help was opened)") + _table(BINDINGS[origin], columns)
+            + (wrapped(NO_RUN_NOTE, "  ") if origin == DETAIL else [])
+            + [""] + wrapped("Keys on every screen") + _table(EVERYWHERE, columns))
+
+
+def _help_height(rows, spare):
+    """The help page's body rows: beneath its title, the freshness line (when
+    there is one: `spare` is 0) and a blank, above the key bar. A terminal
+    below MIN_ROWS gives all but the bar to the body."""
+    return rows - 4 + spare if rows >= MIN_ROWS else max(1, rows - 1)
+
+
+def _help_frame(state, saying, rows, columns):
+    """067: the help page. It needs no snapshot, no Job and no usable filter,
+    so it is painted in every state and at every size."""
+    title = "Baton v12 Help | " + (":" + state.help_topic if state.help_topic else "commands and keys")
+    head = [_cut(title, columns)] + saying + [""] if rows >= MIN_ROWS else []
+    details = _help_lines(state, columns)
+    height = _help_height(rows, 0 if saying else 1)
+    top = max(0, min(state.help_line, len(details) - height))
+    state = dataclasses.replace(state, help_line=top)
+    return _composed(head + details[top:top + height], HELP_KEYS, state, rows, columns)
+
+
+def _bottom(state, keys, rows, columns):
+    """The bottom row(s). 03T: the vi-style command line and its answers own
+    them while they are in play; the ordinary key hints return with any key. A
+    long answer (the `?` help) wraps upward over the body rather than cut."""
+    def said(limit):
+        if isinstance(state.message, Answer):
+            return state.message.lines(limit, columns)
+        return textwrap.wrap(state.message, max(1, columns))[:limit]
+    if state.editing == "command":
+        # 067: Tab's answer (the candidates, or the completed command's purpose) sits above the line being typed.
+        line = ":" + state.draft
+        line = line if cells(line) <= columns else fit_cells(line, columns - 1) + "…"
+        return (said(rows - 1) if state.message and rows > 1 else []) + [line]
+    if state.message:
+        return said(max(1, rows - 1)) or [""]
+    return [_cut(keys, columns)]
+
+
+def _composed(lines, keys, state, rows, columns):
+    """A screen with no selected row: its lines, then the bottom row(s)."""
+    bottom = _bottom(state, keys, rows, columns)
+    lines = list(lines)[:max(0, rows - len(bottom))]
+    return Frame(tuple(lines + [""] * (rows - len(bottom) - len(lines)) + bottom), None, state)
 
 
 def _entries(present, selected, at):
@@ -354,6 +639,17 @@ def step(state, key, view, *, page=10, rows=None, columns=None, spare=0):
                     "pgup": state.thread_line - page, "pgdn": state.thread_line + page,
                     "home": 0, "end": limit}[key]
             return dataclasses.replace(state, thread_line=max(0, min(limit, line)))
+        return state
+    if state.screen == HELP_PAGE:
+        if key == "back":
+            # 067: Esc returns to the screen `:help` was opened from.
+            return dataclasses.replace(state, screen=state.help_from if state.help_from in BINDINGS else LIST, help_line=0)
+        if key in ("up", "down", "pgup", "pgdn", "home", "end"):
+            limit = max(0, len(_help_lines(state, columns or 80)) - _help_height(rows or MIN_ROWS, spare))
+            line = {"up": state.help_line - 1, "down": state.help_line + 1,
+                    "pgup": state.help_line - page, "pgdn": state.help_line + page,
+                    "home": 0, "end": limit}[key]
+            return dataclasses.replace(state, help_line=max(0, min(limit, line)))
         return state
     if state.screen == WORKERS:
         if key == "back":
@@ -1002,21 +1298,27 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
     `blink` holds the full Job UUIDs whose headline transition is still
     within `BLINK_SECONDS`; their visible index rows land in `Frame.blinking`.
     """
-    if rows < MIN_ROWS or columns < MIN_COLUMNS:
-        said = _cut("terminal too small: needs %dx%d" % (MIN_COLUMNS, MIN_ROWS), max(1, columns))
-        return Frame(tuple([said] + [""] * max(0, rows - 1))[:max(1, rows)], None, state)
-    if snapshot.document is None and snapshot.failure in (None, "not read yet"):
-        lines = ["Baton v12 Jobs", "Loading first snapshot…"]
-        return Frame(tuple(lines + [""] * (rows - 3) + [_cut(LIST_KEYS, columns)]), None, state)
-    if view is None:
-        view = label_view(view_of(snapshot, state.project, state.archive), state.labels)
-    state = settle(state, view)
+    rows, columns = max(1, rows), max(1, columns)
     said = banner(snapshot, now, wall_now)
     # 05I: a fresh snapshot paints no freshness line at all, not a blank one.
     saying = [_cut(said, columns)] if said else []
+    # 067: the help page, the command line and its answers are painted in EVERY
+    # state -- too small a terminal, the first snapshot still loading, a
+    # selected project gone -- so `:help` is never hidden.
+    if state.screen == HELP_PAGE:
+        return _help_frame(state, saying, rows, columns)
+    if rows < MIN_ROWS or columns < MIN_COLUMNS:
+        small = _cut("terminal too small: needs %dx%d" % (MIN_COLUMNS, MIN_ROWS), columns)
+        if state.editing == "command" or state.message:
+            return _composed([small], "", state, rows, columns)
+        return Frame(tuple([small] + [""] * (rows - 1)), None, state)
+    if snapshot.document is None and snapshot.failure in (None, "not read yet"):
+        return _composed(["Baton v12 Jobs", "Loading first snapshot…"], LIST_KEYS, state, rows, columns)
+    if view is None:
+        view = label_view(view_of(snapshot, state.project, state.archive), state.labels)
+    state = settle(state, view)
     if view.failure:
-        lines = ["Project filter unavailable"] + saying + [_cut(view.failure, columns)]
-        return Frame(tuple(lines + [""] * (rows - 1 - len(lines)) + [_cut(LIST_KEYS, columns)]), None, state)
+        return _composed(["Project filter unavailable"] + saying + [_cut(view.failure, columns)], LIST_KEYS, state, rows, columns)
     if state.screen == THREAD:
         held = view.job(state.job_id)
         head = [_cut("Main inbox | " + str(state.job_id), columns)] + saying + [
@@ -1151,15 +1453,7 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
                 keys = DETAIL_KEYS
                 state = dataclasses.replace(state, stage_line=0)
         state = dataclasses.replace(state, stage_top=top)
-    # 03T: the vi-style command line and its answers own the bottom row(s)
-    # while they are in play; the ordinary key hints return with any key. A
-    # long answer (the `?` help) wraps upward over the body rather than cut.
-    if state.editing == "command":
-        bottom = [_cut(":" + state.draft, columns)]
-    elif state.message:
-        bottom = [_cut(line, columns) for line in textwrap.wrap(state.message, max(1, columns))[:max(1, rows - 1)]] or [""]
-    else:
-        bottom = [_cut(keys, columns)]
+    bottom = _bottom(state, keys, rows, columns)
     lines = (head + body)[:max(0, rows - len(bottom))]
     lines += [""] * (rows - len(bottom) - len(lines))
     lines += bottom
@@ -1351,6 +1645,9 @@ class Session:
                 self.state = dataclasses.replace(self.state, editing='', draft='')
             elif name == 'erase':
                 self.state = dataclasses.replace(self.state, draft=self.state.draft[:-1])
+            elif name == 'complete' and self.state.editing == 'command':
+                draft, said = complete(self.state.draft)
+                self.state = dataclasses.replace(self.state, draft=draft, message=said)
             elif name and name.startswith('text:'):
                 self.state = dataclasses.replace(self.state, draft=self.state.draft + name[5:])
         elif name == 'command':
@@ -1406,7 +1703,7 @@ def source_from(place, *, max_snapshot_bytes=job_viewer.MAX_SNAPSHOT_BYTES):
 
 
 _NAMED = {"?": "help", "i": "inbox", ":": "command", "/": "search", "L": "labels", "P": "project-filter", "a": "archive-filter", "p": "filter", "k": "up", "j": "down", "g": "home", "G": "end", "n": "next", "r": "read",
-          "q": "quit", "\n": "open", "\r": "open", "l": "open", "h": "back",
+          "q": "quit", "\n": "open", "\r": "open", "l": "open", "h": "back", "\t": "complete",
           "\x1b": "back", "\x7f": "back", "\x08": "back", "\x03": "quit"}
 
 

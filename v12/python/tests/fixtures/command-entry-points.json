@@ -130,6 +130,7 @@
   {"module": "account_command", "argv": ["account", "pause"]},
   {"module": "account_command", "argv": ["account", "resume"]},
   {"module": "integration_ending", "argv": ["attempt", "end-integration"]},
+  {"module": "integration_ending", "argv": ["attempt", "resolve-start"]},
   {"module": "job_manager", "argv": ["scheduler", "serve"]},
   {"module": "admission_control", "argv": ["pool", "lock"]},
   {"module": "admission_control", "argv": ["pool", "unlock"]},

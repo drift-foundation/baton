@@ -1892,6 +1892,34 @@ class OneManagedPreparationCompletes(unittest.TestCase):
             self.complete(uncertain=True, restart=restart)
         self.assertEqual(len(deferred), 1)
 
+    def told_what_works(self, held, case, root):
+        """05L-D round 4 (C-d), IN THE GENUINE STATE: the phase attempt names no runtime, so the
+        settlement removal refuses it and is never advertised; `run settle-attempt` and
+        status both name the Job's cancellation, and that cancellation completes."""
+        from baton_v12.job_manager import cancellation, owner_settlement, scheduler, status as projected, sweep
+        from tests.job_manager import fixtures
+        from tools import job_observation, stopped_settlement
+        given = held.composed.deployment.given
+        plan = stopped_settlement._removal_plan(given, held.job, held.control, {}, job_id="job-a", attempt_id=root, phase=None)[0]
+        self.assertIsNone(plan["action"])
+        self.assertIn("an attempt with no runtime has nothing to remove", plan["refusal"])
+        with self.assertRaises(ContractRefusal) as caught:
+            owner_settlement.select(held.job, {"job_id": "job-a", "phase": "integration", "attempt_id": root}, control=held.control, managed_integration=True)
+        self.assertEqual([(one["command"], one["fill"]) for one in caught.exception.exits],
+                         [(["baton-v12-stack", "job", "cancel", case.work, "--reason", "<why>"], ["<why>"])])
+        job = next(one for one in projected(held.job, held.composed, observed_at=fixtures.NOW)["jobs"] if one["job_id"] == "job-a")
+        phases = job_observation.job_view({}, job)["phases"]
+        [action] = job_observation.recovery_actions({}, job, phases, installed=lambda words: " ".join(["baton", *words, "--instance", "/i"]), managed_integration=True)
+        self.assertEqual((action["command"], action["template"]), (f"baton job cancel {case.work} --reason <why> --instance /i", ["<why>"]))
+        # THE ADVERTISED COMMAND'S OWN ACT, on a second look at the same stores: it completes.
+        cancellation.request(held.job, job_id="job-a", reason="the owner cancels")
+        for _ in range(2):
+            sweep(held.job, held.composed, now=fixtures.NOW)
+        job = next(one for one in projected(held.job, held.composed, observed_at=fixtures.NOW)["jobs"] if one["job_id"] == "job-a")
+        self.assertEqual(job["cancellation"]["shutdown"], "complete")
+        # AND WHAT THE REFUSAL SAYS IT DOES NOT DO is true: the capacity is still held.
+        self.assertEqual(scheduler.allocation_of(held.job, root)["allocation_state"], "recovery-required")
+
     def manual_recovery(self, restart=False):
         from baton_v12.worker_manager import attempts, attempt_runtime_of
         from baton_v12.worker_manager.oci import OciAdapter
@@ -1946,6 +1974,7 @@ class OneManagedPreparationCompletes(unittest.TestCase):
                          attempt, failure["start_operation_id"], failure["expect"]["work_ref"]["work_id"]):
                 self.assertIn(text, report)
             self.assertIn("Job ", report)
+            self.told_what_works(held, case, capacity["root"]["root_assignment_id"])
             # Exact evidence is available later; the selected finish remains
             # manual recovery, without automatic attachment or destruction.
             self.assertEqual(len(selectors), 1)

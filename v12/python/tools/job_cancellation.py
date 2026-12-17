@@ -101,12 +101,64 @@ def execute(command, selector_path, *, job_id, reason=None, clock=None):
             jobs, job_id, now=clock(),
             observed_of=lambda entry: cancellation.observed_from(
                 control, entry["attempt"]["attempt_id"]))
-        return {"schema": SCHEMA, "command": command, "binding": binding,
-                "job_id": job_id,
-                "request": (request if request is not None
-                            else cancellation.fence_of(jobs, job_id)),
-                "cancellation": report,
-                "control": job_control.report(jobs, job_id, now=clock())}
+        answer = {"schema": SCHEMA, "command": command, "binding": binding,
+                  "job_id": job_id,
+                  "request": (request if request is not None
+                              else cancellation.fence_of(jobs, job_id)),
+                  "cancellation": report,
+                  "control": job_control.report(jobs, job_id, now=clock())}
+        exits = _owner_exits(jobs, control, report, configuration, selector_path)
+        if exits:
+            answer["waiting"] = exits
+        return answer
+
+
+def _owner_exits(jobs, control, report, configuration, selector_path):
+    """05L-D: what an unsettled direct integration target waits for.
+
+    The serving manager settles a cancelled integration itself: it finds the
+    start's container by its journalled name, removes it by its id, records
+    what Docker then answers, and ends the attempt. So an entry here is either that pending
+    work, with the command that asks now and prints what it did, or the one ending that
+    stays the owner's: a stopped runtime whose target evidence is kept until
+    `attempt end-integration`. Each entry names the exact attempt and a
+    complete command; nothing is performed.
+    """
+    import shlex
+    from baton_v12.worker_manager import attempts
+    if report is None or configuration.get("integration_preparation") is True:
+        return []
+    kinds = {row["stage_id"]: row["kind"] for row in submission.stage_rows(jobs)}
+    exits = []
+    for target in report["targets"]:
+        attempt_id = target["attempt_id"]
+        if attempt_id is None or kinds.get(target["stage_id"]) != "integration":
+            continue
+        try:
+            row = attempts._require_attempt(control, attempt_id)
+        except ContractRefusal:
+            continue
+        if row["execution_runtime"] == "not-started" or row["cleanup"] in ("complete", "retained"):
+            continue
+
+        def command(verb):
+            return command_errors.installed_line(["attempt", verb, "--attempt", shlex.quote(attempt_id),
+                                                  "--instance", shlex.quote(selector_path)])
+        if row["execution_runtime"] in ("quiescent", "destroyed"):
+            exits.append({"stage_id": target["stage_id"], "attempt_id": attempt_id, "state": "ending-pending",
+                          "waiting_for": "the integration runtime has stopped; the serving manager ends a cancelled "
+                                         "integration on its next tick unless its target is held, and the command "
+                                         "ends it now and keeps a held target's evidence",
+                          "command": command("end-integration")})
+        else:
+            exits.append({"stage_id": target["stage_id"], "attempt_id": attempt_id, "state": "start-settlement-pending",
+                          "waiting_for": "the serving manager fences this cancelled integration, finds its container by "
+                                         "its journalled name, removes it by its id and records what Docker then answers, on "
+                                         "its next tick; the command asks now and prints only what it did (`removed` "
+                                         "and `cancellation`: the container removed and the cancellation committed, "
+                                         "or the container attached with the cancellation still pending)",
+                          "command": command("resolve-start")})
+    return exits
 
 
 def main(argv, *, clock=None, stream=None):

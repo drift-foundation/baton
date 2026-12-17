@@ -559,11 +559,60 @@ names never select Jobs, and no name backfill or store write occurs on refresh.
 ### Command mode and the workers page (03T)
 
 `:` opens a vi-style command line on the bottom row (Enter commits, Esc
-cancels, Backspace edits). `:workers` opens the workers page, `:jobs` returns
-to the Job list, and `:help` — like any unknown command — answers with the
-available pages on the same row; the next key restores the ordinary hints.
-The command line works on every screen and changes nothing about Job list
-semantics or selection.
+cancels, Backspace edits). `:workers` opens the workers page and `:jobs`
+returns to the Job list. The command line works on every screen and changes
+nothing about Job list semantics or selection.
+
+Command help (067). `:help` opens the help page: every command with its
+one-line purpose, then the single-key bindings of the screen `:help` was
+opened from and the keys every screen answers. `:help <command>` shows that
+command's usage, what it does and examples. `↑↓`, `PgUp`/`PgDn` and
+`Home`/`End` scroll the page; `Esc` returns to the screen it was opened from,
+with its selection as it was. On the command line `Tab` completes a command
+name (and the command name after `:help`) and shows its purpose, or names the
+candidates, on the row above. No answer is a dead end:
+
+- an unknown command answers `unknown command :x — :help lists every command`;
+- `:help <unknown>` answers `no help for :x — closest: :… — :help lists every
+  command`, naming the nearest commands;
+- an operand a command does not take answers `usage: :jobs — :help jobs
+  explains it`.
+
+These answers stay on the bottom row until the next key. They are laid out by
+display cells; when one does not fit, the echoed word is shortened with `…`,
+never the closest commands or the `:help` pointer. The command line, its
+answers and the help page work in every state: while the first snapshot loads,
+after a failed first read and when the selected project has disappeared.
+
+Below the supported minimum of 60 columns by 8 rows they are still painted, as
+far as the terminal has room (columns x rows):
+
+- an answer that does not fit even with its echo shortened shows the pointer
+  alone. `:help lists every command` is whole at 25 or more columns on any
+  height, and wrapped but whole at 15-24 columns from 3 rows, 11-14 columns
+  from 4 rows and 9-10 columns from 5 rows. On anything smaller it is
+  incomplete: 20x2 shows only `:help lists every` of it. An answer to `Tab` shares
+  the screen with the line being typed, so at 25 or more columns it needs 2
+  rows; on 1 row only the typed line shows;
+- the help page drops its title and freshness line below 8 rows and scrolls
+  its lines above the key bar, so every line is reachable from 2 rows. On 1
+  row (30x1, for example) it shows only its key bar, cut to the width. Below 8
+  columns some of its lines are cut.
+
+Enlarging the terminal shows the whole answer or page again without retyping.
+
+The help page says what each key does on the screen it was opened from:
+`p` goes to the previous hit only on the Job list with a committed search, and
+everywhere else shows the next project, as `P` does.
+
+Every command lives
+in one registry in `tools/job_tui.py` (`COMMANDS`: name, purpose, usage, help
+text, examples and its dispatch), which the dispatcher, both help pages and
+completion read; an entry without its help is refused when the module loads,
+so a command cannot exist without help. The key tables the page lists are
+`BINDINGS` (per screen) and `EVERYWHERE`. The `?` key still answers with the
+row and cell legend. Every command is navigation only: the TUI stays
+read-only, and the bottom bars still carry keys only.
 
 The workers page is read-only and reads the same published status snapshot as
 the list; it opens no store and performs no act. It shows, per published

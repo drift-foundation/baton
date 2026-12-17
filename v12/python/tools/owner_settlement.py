@@ -15,6 +15,19 @@ from tools.fresh_attempt_ports import InstanceOwnership
 from tools.manual_job import _owner_actor
 
 
+def _installed(selector_path):
+    """05L-D round 3: the installed command renderer for THIS selected instance (`--instance` included)."""
+    import shlex
+    return lambda words: command_errors.installed_line(command_errors.selecting(words, shlex.quote(str(selector_path))))
+
+
+def _refusal_answer(error):
+    """A refusal as its request's journalled answer: its commands travel as data (`exits`), beside the prose."""
+    from baton_v12.worker_manager.integration_retirement import _exits_of
+    exits = _exits_of(error)
+    return {'refusal': dict(category=error.category, code=error.code, message=str(error), **({'exits': exits} if exits else {}))}
+
+
 def _perform(selector_path, operands, *, clock, expected_actor=None):
     selected = instance.read(selector_path)
     with stack.admission(Path(selected['state'])), ExitStack() as opened:
@@ -39,14 +52,15 @@ def _perform(selector_path, operands, *, clock, expected_actor=None):
             owner.answer_request(jobs, request, {'receipt': result})
             return result
         try:
-            owner.select(jobs, operands)
+            owner.select(jobs, operands, control=control, managed_integration=configuration.get('integration_preparation') is True,
+                         installed=_installed(selector_path))
             operations = stopped_settlement._composed(configuration, jobs, control)
             opened.callback(operations.close)
-            result = owner.settle(jobs, control, operations, operands, actor, binding)
+            result = owner.settle(jobs, control, operations, operands, actor, binding, installed=_installed(selector_path))
             owner.answer_request(jobs, request, {'receipt': result})
             return result
         except ContractRefusal as error:
-            owner.answer_request(jobs, request, {'refusal': dict(category=error.category, code=error.code, message=str(error))})
+            owner.answer_request(jobs, request, _refusal_answer(error))
             raise
 
 
@@ -72,8 +86,9 @@ def settle(selector_path, *, job_id, phase, attempt_id, operation_id, clock, acc
             answer = owner.request_answer(jobs, request)
             if answer is not None:
                 if 'refusal' in answer:
+                    from baton_v12.worker_manager.integration_retirement import _refusal
                     refusal = answer['refusal']
-                    raise ContractRefusal(refusal['category'], refusal['code'], refusal['message'])
+                    raise _refusal(refusal['category'], refusal['code'], refusal['message'], refusal.get('exits') or [])
                 binding = stopped_settlement._binding(selected, stopped_settlement._document(selected['deployment']))
                 found, receipt = owner.replay(jobs, operands, actor, binding)
                 if not found or receipt != answer['receipt']:
@@ -85,6 +100,35 @@ def settle(selector_path, *, job_id, phase, attempt_id, operation_id, clock, acc
             time.sleep(0.2)
 
 
+def _retry_exit(operands, selector):
+    """05L: the complete command that repeats one settlement request, AS DATA, from its own operands and instance.
+
+    Round 7, rule L4: the Run is the first operand where the installed CLI
+    takes it there (`run settle-attempt R`), and the request id the request was
+    made under is always given, so the repeat is the SAME operation whether
+    the owner chose that id or the command derived it.
+
+    Round 3: THE ORIGINAL REQUEST ID. `attempt resolve-start` keys its
+    operation on the request id and the attempt's generation, which the
+    command itself appends; the id given here is the one the request was MADE
+    under, without that suffix, so following this guidance selects the same
+    operation instead of one keyed on a suffix of a suffix. The command is an
+    argv built with the installed renderer; the prose beside it names none.
+    """
+    from baton_v12.worker_manager.integration_retirement import _exit
+    from tools import integration_ending
+    attempt, operation = str(operands.get('attempt_id')), str(operands.get('operation_id'))
+    if operands.get('ending') == 'resolve-start':
+        words = ['attempt', 'resolve-start', '--attempt', attempt, '--request-id', integration_ending.request_of(operation)]
+    elif operands.get('ending') == 'direct-integration':
+        words = ['attempt', 'end-integration', '--attempt', attempt, '--request-id', operation]
+    else:
+        words = ['run', 'settle-attempt', str(operands.get('job_id')), '--phase', str(operands.get('phase')), '--attempt', attempt,
+                 '--request-id', operation, *(['--accept-unconfirmed-attribution'] if operands.get('accept_attribution') else [])]
+    return _exit('repeat', command_errors.installed_argv([*words, '--instance', str(selector)]),
+                 'repeat this settlement request under the request id it was made with')
+
+
 def answer_requests(jobs, control, *, clock):
     for request in owner.queued(jobs):
         try:
@@ -94,10 +138,12 @@ def answer_requests(jobs, control, *, clock):
                 owner.refuse('settlement request names another serving instance')
             result = _perform(request['instance'], request['operands'], clock=clock, expected_actor=request['actor'])
         except ContractRefusal as error:
-            answer = {'refusal': dict(category=error.category, code=error.code, message=str(error))}
+            answer = _refusal_answer(error)
         except Exception as error:
             answer = {'refusal': dict(category='ambiguous', code='operation',
-                message=f'Settlement interrupted on {type(error).__name__}: {error}; retry the exact operation.')}
+                message=f'Settlement interrupted on {type(error).__name__}: {error}; nothing more is known about it. '
+                        'Repeat it under the same request id',
+                exits=[_retry_exit(request['operands'], request['instance'])])}
         else:
             answer = {'receipt': result}
         owner_phase_start.acknowledge(jobs, request, answer, owner.answer_request, what='settlement')
@@ -114,8 +160,16 @@ def main(argv, *, clock=None, stream=None):
     parser.add_argument('--accept-unconfirmed-attribution', action='store_true')
     args = parser.parse_args(argv)
     args.instance = instance.selector_path(args.instance)
-    result = settle(args.instance, job_id=args.job, phase=args.phase, attempt_id=args.attempt,
-                    operation_id=args.operation, clock=clock or _utc_clock(),
-                    accept_attribution='unconfirmed' if args.accept_unconfirmed_attribution else None)
+    try:
+        result = settle(args.instance, job_id=args.job, phase=args.phase, attempt_id=args.attempt,
+                        operation_id=args.operation, clock=clock or _utc_clock(),
+                        accept_attribution='unconfirmed' if args.accept_unconfirmed_attribution else None)
+    except ContractRefusal as refusal:
+        # 05L round 9 (A6), rule L4: the owners below cannot know the selected
+        # instance; here it is known, and every command printed names it.
+        # Round 3: the commands a refusal carries are DATA and are completed as
+        # data; nothing is read out of, or rewritten inside, its prose.
+        from baton_v12.worker_manager.integration_retirement import _refusal
+        raise _refusal(refusal.category, refusal.code, str(refusal), command_errors.completed_exits(refusal, args.instance)) from None
     print(json.dumps(result, sort_keys=True), file=stream or sys.stdout)
     return 0

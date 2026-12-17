@@ -2885,7 +2885,13 @@ class OciAdapter:
                     f"carries one identity, and a label that disagrees "
                     f"with what is started is what reconciliation would "
                     f"believe afterwards")
-        existing = self.list({"labels": labels})
+        # 05L-D round 2 (C-f): AN INTEGRATION LAUNCH ASKS NO LABEL LISTING FIRST.
+        # Its container is created under the name derived from its start
+        # operation, so Docker's own `run --name` conflict is the duplicate
+        # check, and what holds that name is decided by the reconciler's one
+        # ownership check. A second, label-listed belief here would duplicate
+        # Docker. Every other launch keeps its listing.
+        existing = self.list({"labels": labels}) if self.integration_delivery is None else ()
         if existing:
             self._refused_start(
                 labels,

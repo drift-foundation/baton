@@ -3640,6 +3640,54 @@ class Integration:
         if port is not None:
             return port.retire(stage["attempt_id"], retention_policy_digest=self.deployment.retention_policy_digest, job_id=stage.get("job_id"))
 
+    def _installed(self):
+        """The renderer of an owner command, complete for this deployment's own instance."""
+        from tools import job_status
+        return job_status.installed_for(self.deployment.given)
+
+    def reconcile_start(self, stage):
+        """05L-D: the serving reconciliation of this integration stage's start, by Docker's answer.
+
+        Answers what the manager's refresh records: None when nothing was
+        asked (a managed preparation, no published grant, no journalled start,
+        an attempt already ended, or a submitter still alive), else the
+        attempt's execution axis. The reconciler itself is the port's
+        (`IntegrationRuntimePort.reconcile_start`).
+        """
+        if _prepares(self.deployment.given):
+            return None
+        port = self._direct_retirement_port(stage)
+        if port is None:
+            return None
+        # Round 3: the reconciler's own answer, whole (`execution_runtime` is what the
+        # manager's refresh records; `outcome` and `removal` say what was done).
+        return port.reconcile_start(stage["attempt_id"], installed=self._installed(), job_id=stage.get("job_id"))
+
+    def fence_cancellation(self, stage, reason):
+        """Round 2 (C-b): the Authority fence of this integration attempt's cancellation, taken before it is journalled locally."""
+        if _prepares(self.deployment.given):
+            return None
+        port = self._direct_retirement_port(stage)
+        return None if port is None else port.fence_cancellation(stage["attempt_id"], reason)
+
+    def resolve_start(self, stage):
+        """`attempt resolve-start`: the same reconciler, run now (the owner's word counts only for a legacy start)."""
+        from baton_v12.worker_manager.integration_retirement import remediation
+        if _prepares(self.deployment.given):
+            # Round 4 (C-d): A MANAGED INTEGRATION HAS NO DIRECT INTEGRATION START. It is
+            # told what works for what its phase attempt records
+            # (`owner_settlement._managed_recovery`), as data, by the installed renderer.
+            from baton_v12.job_manager import owner_settlement
+            from baton_v12.worker_manager.integration_retirement import _refusal
+            said, exits = owner_settlement._managed_recovery(stage, self.deployment.control, self._installed())
+            raise _refusal("refused", "precondition", "a managed integration has no direct integration start to settle: " + said, exits)
+        port = self._direct_retirement_port(stage)
+        if port is None:
+            from baton_v12.worker_manager.integration_retirement import _refusal, _remediation_exits
+            raise _refusal("refused", "precondition", "this integration attempt has no published grant, so it submitted no start to settle"
+                           + remediation(stage["attempt_id"]), _remediation_exits(stage["attempt_id"]))
+        return port.resolve_start(stage["attempt_id"], installed=self._installed(), job_id=stage.get("job_id"))
+
     def end_direct(self, stage):
         """Owner-selected ending, reconstructed from the exact retained grant."""
         if _prepares(self.deployment.given):
@@ -3648,14 +3696,16 @@ class Integration:
         if port is None:
             return None
         row = attempt_runtime_of(self.deployment.control, stage["attempt_id"])
-        if row["runtime_id"] is not None and row["cleanup"] not in ("retained", "complete"):
-            port.refresh(stage["attempt_id"])
+        if row["cleanup"] not in ("retained", "complete") and row["execution_runtime"] != "not-started":
+            # 05L-D: Docker is asked first, by the start's journalled name, so the
+            # ending decides on what exists now (a reconciled start may end here).
+            port.refresh(stage["attempt_id"], installed=self._installed(), job_id=stage["job_id"])
             current = attempt_runtime_of(self.deployment.control, stage["attempt_id"])
-            if current["execution_runtime"] not in ("quiescent", "destroyed"):
-                import shlex
-                from baton_v12.worker_manager.integration_retirement import stop_step
-                _refuse("integration cessation is unproved" + stop_step(row["runtime_id"], port.engine),
-                        category="refused", code="precondition")
+            if current["runtime_id"] is not None and current["execution_runtime"] not in ("quiescent", "destroyed"):
+                from baton_v12.worker_manager.integration_retirement import _exit, _refusal, stop_step
+                raise _refusal("refused", "precondition", "integration cessation is unproved" + stop_step(current["runtime_id"], port.engine), [
+                    _exit("inspect", [port.engine, "inspect", current["runtime_id"]], "inspect the exact runtime"),
+                    _exit("stop", [port.engine, "stop", current["runtime_id"]], "stop the exact runtime")])
         return port.end_stopped(stage["attempt_id"], retention_policy_digest=self.deployment.retention_policy_digest, job_id=stage["job_id"])
 
     def managed(self, stage, job):
@@ -6092,6 +6142,12 @@ class StageExecution:
         ORDERED; positive exclusion is the ending path's, and every caller here
         keeps reading `intake.cleanup_of` for it.
         """
+        return self._cancel_attempt(attempt_id, reason, reconcile=True)
+
+    def _cancel_attempt(self, attempt_id, reason, *, reconcile, into=None):
+        """`cancel_attempt`; `reconcile=False` commits an integration's cancellation and leaves the reconciling to its caller.
+
+        `into`, when given, receives the reconciliation's own answer (`reconciled`)."""
         recorded = allocation_of(self.pooled.store, attempt_id)
         if recorded is None:
             _refuse(f"attempt {attempt_id!r} has no recorded allocation, so "
@@ -6110,7 +6166,179 @@ class StageExecution:
             _refuse(f"worker {recorded['worker_id']!r} composes no "
                     f"cancellation capability", category="refused",
                     code="capability")
-        return cancel(attempt_id=attempt_id, reason=reason)
+        stage = self._integration_stage(recorded)
+        if stage is None or self.deployment is None or _prepares(self.deployment.given):
+            return cancel(attempt_id=attempt_id, reason=reason)
+        # 05L-D: CANCEL = FENCE, JOURNAL, REMOVE (FOUND BY NAME, REMOVED BY ID), THEN RECONCILE.
+        #
+        # Round 2 (C-b): THE AUTHORITY FENCE IS TAKEN BEFORE THE CANCELLATION IS
+        # JOURNALLED HERE. The journalled cancellation is what lets the reconciler
+        # remove this start's container with force, so a manager that stops
+        # between the two must leave the fence and no journalled cancellation:
+        # a restart then removes nothing under an assignment that is still live.
+        # The shared owner below journals the cancellation and replays this fence.
+        self.integrator.fence_cancellation(stage, reason)
+        try:
+            answer = cancel(attempt_id=attempt_id, reason=reason)
+        except Exception as failed:                           # noqa: BLE001
+            # THE STOP ORDER IS NOT WHAT REMOVES AN INTEGRATION. Once the
+            # cancellation is committed, a stop that failed (the container is
+            # already gone, say) does not keep the reconciler from removing it
+            # and ending the attempt; the stop's own failure still leaves.
+            if reconcile and self._cancellation_committed(stage):
+                try:
+                    self.integrator.reconcile_start(stage)
+                except ContractRefusal as unsettled:
+                    # Round 3 (K): A REFUSAL IS NEVER A NOTE ON ANOTHER FAILURE. The
+                    # reconciler refused before it removed or wrote anything (a
+                    # retained log whose identity differs, say), and that refusal
+                    # is what this cancellation answers; the stop's own failure
+                    # travels as its cause.
+                    raise unsettled from failed
+            raise
+        # The cancellation is committed above (fence first); the reconciler now
+        # finds this start's container by its journalled name, removes it by its id and records
+        # what Docker then answers, in this same sweep.
+        if reconcile:
+            reconciled = self.integrator.reconcile_start(stage)
+            if into is not None:
+                into["reconciled"] = reconciled
+        return answer
+
+    def _cancellation_committed(self, stage):
+        """Whether this attempt's own cancellation is journalled (fenced first, then committed)."""
+        from baton_v12.worker_manager import attempts, intake
+        row = attempts._require_attempt(self.deployment.control, stage["attempt_id"])
+        return row["assignment_generation"] is not None and intake._committed_cancellation(
+            self.deployment.control, row, stage["attempt_id"], attempts._fixed_assignment(row)) is not None
+
+    def _cancellation_owed(self, stage):
+        """Round 2 (item 5): the reason of this Job's cancellation while this integration attempt's own is not committed.
+
+        None when the Job is not cancelled, when the attempt journalled no
+        start (its fence is the unstarted owner's), when it has ended, or when
+        its cancellation is already committed. The reason is the one the Job's
+        stop orders carry, journalled once by the cancellation owner.
+        """
+        from baton_v12.job_manager import cancellation
+        from baton_v12.worker_manager import attempts
+        control, job_id = self.deployment.control, stage.get("job_id")
+        row = attempts._attempt_row(control, stage["attempt_id"])
+        if (job_id is None or row is None or row["assignment_generation"] is None or row["cleanup"] in ("complete", "retained")
+                or control.operation_record(attempts._start_operation_id(row)) is None or self._cancellation_committed(stage)):
+            return None
+        fence = cancellation.fence_of(self.pooled.store, job_id)
+        return None if fence is None else cancellation.order_reason(self.pooled.store, job_id, fence)
+
+    def _cancel_before_reconciling(self, stage, *, reconcile=True, into=None):
+        """Round 2 (item 5): COMMIT A PENDING CANCELLATION BEFORE ANY RECONCILIATION THAT CAN RECORD `destroyed`.
+
+        The cancellation pass skips an attempt whose runtime is already
+        `destroyed`. So were a reconciliation to find a cancelled Job's
+        attached container absent first, it would record `destroyed` and
+        nobody would end the attempt: cleanup and capacity would stay held.
+        A pending cancellation is therefore committed here (the Authority
+        fence, then the local cancellation) and the same call reconciles in
+        cancel mode, which ends the attempt: cleanup committed, capacity
+        released. Answers whether it did. `reconcile=False` commits only: the
+        caller reconciles itself, to answer what that reconciliation did.
+        """
+        reason = self._cancellation_owed(stage)
+        if reason is None:
+            return False
+        self._cancel_attempt(stage["attempt_id"], reason, reconcile=reconcile, into=into)
+        return True
+
+    def resolve_start(self, stage):
+        """`attempt resolve-start` for one integration stage: the reconciler, now, reporting only what it did.
+
+        A pending cancellation of the Job is committed first, exactly as on
+        the tick, and THIS call then reconciles, so its answer is what this
+        call did (`removed`, `outcome`). `cancellation` in the answer is
+        `committed`, `pending` (the Job is cancelled and this attempt's
+        cancellation is not committed) or `none`.
+        """
+        from baton_v12.job_manager import cancellation
+        stopped = None
+        if not _prepares(self.deployment.given):
+            try:
+                self._cancel_before_reconciling(stage, reconcile=False)
+            except Exception as failed:                       # noqa: BLE001
+                # THE STOP ORDER IS NOT WHAT REMOVES AN INTEGRATION. A stop that
+                # failed after the cancellation was committed leaves the
+                # removal to the reconciler below, whose answer (or refusal)
+                # is this command's; an uncommitted cancellation leaves as it is.
+                if not self._cancellation_committed(stage):
+                    raise
+                stopped = failed
+        try:
+            resolved = self.integrator.resolve_start(stage)
+        except ContractRefusal as unsettled:
+            # Round 4 (K): THE SAME RULE AS THE SWEEP'S. When this command's own
+            # stop order failed and the reconciler then refuses, the refusal is
+            # what the command answers and the stop's failure travels as its
+            # cause; with no failed stop the refusal leaves exactly as raised.
+            if stopped is None:
+                raise
+            raise unsettled from stopped
+        if resolved["cancellation"] != "committed" and stage.get("job_id") is not None \
+                and cancellation.fence_of(self.pooled.store, stage["job_id"]) is not None:
+            resolved = dict(resolved, cancellation="pending")
+        return resolved
+
+    def _integration_stage(self, allocation):
+        """The live integration stage this allocation's attempt belongs to, or None."""
+        if self.integrator is None:
+            return None
+        from baton_v12.job_manager import episodes, submission
+        for stage in submission.stage_rows(self.pooled.store):
+            if stage["stage_id"] == allocation["stage_id"] and stage.get("kind") == "integration":
+                live = episodes.live_of(self.pooled.store, stage["stage_id"])
+                if live is not None and live["attempt_id"] == allocation["assignment_id"]:
+                    return episodes.attempting(stage, live)
+        return None
+
+    def refresh_runtime(self, stage):
+        """The serving loop's one runtime read, per stage kind.
+
+        05L-D (owner ruling 2026-12-17): AN INTEGRATION STAGE IS ASKED ABOUT BY
+        ITS START'S JOURNALLED CONTAINER NAME, through the one reconciler; the
+        label listing every other kind uses is never reached for it. Every
+        other stage is refreshed exactly as before.
+        """
+        if stage.get("kind") == "integration" and self.integrator is not None and self.deployment is not None \
+                and not _prepares(self.deployment.given):
+            try:
+                into = {}
+                if self._cancel_before_reconciling(stage, into=into):
+                    # Round 2 (item 5): the cancellation was committed and reconciled by that same call.
+                    return into.get("reconciled") or {"execution_runtime": attempt_runtime_of(self.deployment.control, stage["attempt_id"])["execution_runtime"]}
+                return self.integrator.reconcile_start(stage)
+            except ContractRefusal as refused:
+                self._name_this_instance(refused)
+                raise
+        return self.pooled.refresh_runtime(stage)
+
+    def _name_this_instance(self, refused):
+        """Round 4: EVERY BATON COMMAND A TICK'S REFUSAL CARRIES NAMES THIS INSTANCE.
+
+        The serving manager journals a refresh refusal's commands for status.
+        An owner below the reconciler (the ending's log retention, say) builds
+        its command with the bare command name and no instance, for the CLI to
+        complete; on the tick no CLI does. So it is completed here, as data,
+        by the deployment's own renderer. The refusal is the same object: its
+        prose, its cause and its engine commands are untouched.
+        """
+        import shlex
+        from baton_v12.worker_manager.integration_retirement import BATON
+        from tools import job_status
+        installed, held = job_status.installed_for(self.deployment.given), getattr(refused, "exits", None)
+        if installed is None or type(held) is not list:
+            return
+        for one in held:
+            argv = one.get("command") if type(one) is dict else None
+            if type(argv) is list and argv and argv[0] == BATON and "--instance" not in argv:
+                one["command"] = shlex.split(installed([shlex.quote(word) for word in argv[1:]]))
 
     def fence_unstarted_attempt(self, stage, *, reason):
         """W383215: fence a claimed, never-started attempt through its owner.
@@ -7617,6 +7845,30 @@ class _PerJobIntegration:
 
     def refresh_runtime(self, stage):
         return self._serving(stage).refresh_runtime(stage)
+
+    # -- 05L-D round 3 (item 5): THE CANCELLATION PATH. With one bound Job the
+    # deployment holds the operations object itself, which has all of these;
+    # with several it holds this, which had none, so a cancellation refused
+    # "composes no cancellation capability" before any fence and the attempt
+    # kept its capacity. A stop names an attempt and no stage: the control
+    # store, the participant and the Authority port are the shared entry's,
+    # and its adapter describes the attempt by what the attempt was delivered.
+    # The stage-scoped ones are served under the stage's own Job, like `claim`.
+
+    def cancel_attempt(self, *, attempt_id, reason):
+        return self.shared.cancel_attempt(attempt_id=attempt_id, reason=reason)
+
+    def fence_unstarted_attempt(self, stage, *, reason):
+        return self._serving(stage).fence_unstarted_attempt(stage, reason=reason)
+
+    def settle_unstarted_attempt(self, stage):
+        return self._serving(stage).settle_unstarted_attempt(stage)
+
+    def settle_prelaunch_custody(self, stage, *, reason):
+        return self._serving(stage).settle_prelaunch_custody(stage, reason=reason)
+
+    def retire_ceased_writer(self, stage):
+        return self._serving(stage).retire_ceased_writer(stage)
 
     def close(self):
         for _job_id, one in sorted(self.held.items()):

@@ -1310,9 +1310,38 @@ def deferral_of(store, stage_id, settled=()):
              "message": one["message"],
              "since": one["first_seen_at"], "observed": one["last_seen_at"],
              "incarnation": one["incarnation"],
-             "why_retained": retained(one)}
+             "why_retained": retained(one),
+             **_deferral_exits(store, stage_id, one)}
             for one in sorted(held, key=lambda one: (one["episode"],
                                                        one["act"]))]
+
+
+# The deferral axis's name for "the runtime could not be asked about", and the
+# kind of the journalled record that holds such a reason's commands as data.
+REFRESH_ACT = "refresh"
+REFRESH_EXITS = "stage.refresh-exits"
+
+
+def _deferral_exits(store, stage_id, one):
+    """05L-D round 3: `{"exits": [...]}` for a refresh reason whose commands were journalled as data, else nothing.
+
+    The reason's row names the journalled record by its operation identity
+    (`manager._refresh_exits`). The record is accepted only as that kind,
+    committed, and naming this same stage, episode and attempt; anything else
+    publishes no command at all. The commands are never read from `message`.
+    """
+    if one["act"] != REFRESH_ACT or one["operation_id"] is None:
+        return {}
+    try:
+        record = store.operation_record(one["operation_id"])
+        if record is None or record["kind"] != REFRESH_EXITS or record["state"] != "committed":
+            return {}
+        held = json.loads(record["result"])
+        if any(held.get(key) != value for key, value in (("stage_id", stage_id), ("episode", one["episode"]), ("attempt_id", one["attempt_id"]))):
+            return {}
+        return {"exits": held["exits"]} if type(held.get("exits")) is list else {}
+    except Exception:                                        # noqa: BLE001
+        return {}
 
 # 05Q (review r2): what one attempt's tier record publishes. A record that
 # names no catalog version was written by rc.9 (version 1); `model` and

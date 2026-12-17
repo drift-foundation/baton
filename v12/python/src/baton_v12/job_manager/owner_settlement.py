@@ -105,7 +105,7 @@ def answer_request(store, request, answer):
                           job_signature(KIND + '.answer', request), lambda _: answer)
 
 
-def select(store, operands):
+def select(store, operands, *, control=None, managed_integration=False, installed=None):
     matches = phase_matches(store, operands['job_id'], operands['phase'])
     if len(matches) != 1:
         refuse('settlement requires one unambiguous declared phase of the selected Job')
@@ -117,21 +117,131 @@ def select(store, operands):
     allocation = scheduler.allocation_of(store, operands['attempt_id'])
     if allocation is None or any(allocation[key] != stage[key] for key in ('stage_id', 'episode')):
         refuse('settlement has no exact allocation')
-    if allocation['allocation_state'] == 'recovery-required':
-        refuse(_recovery_required(operands))
+    # 05L: the two direct-integration owner acts are selected over a
+    # recovery-required allocation (a legacy `uncertain` integration row). They
+    # are only SELECTED here; `settle` admits the ending and the release only
+    # on what the runtime owner records (`_fenced`, `_recorded_ceased`).
+    if allocation['allocation_state'] == 'recovery-required' and operands.get('ending') not in ('resolve-start', 'direct-integration'):
+        _refuse_recovery_required(operands, stage, managed_integration, installed, control)
     return stage, allocation
 
 
-def _recovery_required(operands):
-    # 02U: name the supported owner recovery, derived from the same operands.
-    return (f"settlement cannot discharge a recovery-required allocation (runtime state is "
-            f"UNCERTAIN: check the host); with the manager "
-            f"stopped, run `run settlement-preview {operands['job_id']} --attempt "
-            f"{operands['attempt_id']}`, then `run settlement-remove {operands['job_id']}` with the previewed "
-            f"--digest and a --reason, then retry this settlement")
+def _managed_integration(operations):
+    """Whether this composition runs integration as a managed preparation (an ordinary worker runtime)."""
+    given = getattr(getattr(operations, 'deployment', None), 'given', None)
+    return type(given) is dict and given.get('integration_preparation') is True
 
 
-def settle(store, control, operations, operands, actor, binding):
+def _argv(installed, words):
+    """05L-D round 3: ONE BATON COMMAND AS DATA (an argv of exact words).
+
+    `installed` is the installed command renderer of the caller that knows the
+    selected instance (`command_errors.installed_line` with `--instance`: the
+    owner commands and the serving manager pass it), and the argv is what its
+    line splits back into. A caller that knows no instance passes none: the
+    argv then starts with the bare command name and names no instance, and the
+    command that selected the instance completes it before it is printed.
+    """
+    import shlex
+    from ..worker_manager.integration_retirement import BATON
+    if installed is None:
+        return [BATON, *[str(word) for word in words]]
+    return shlex.split(installed([shlex.quote(str(word)) for word in words]))
+
+
+# Round 4 (C-d). WHAT WORKS FOR A MANAGED INTEGRATION HELD FOR RECOVERY depends on
+# one recorded fact: whether its phase attempt names a runtime.
+#
+#   no runtime id  the preparation runs under its OWN attempt, which holds no
+#                  phase allocation. The previewed settlement removal (02U)
+#                  refuses the phase attempt ("an attempt with no runtime has
+#                  nothing to remove"), and the preparation's own owner holds a
+#                  start that identified no runtime for human inspection
+#                  (`integration_worker.ManagedPreparation._failed_start`). The
+#                  Job's cancellation is the command that works.
+#   a runtime id   the apply runs under the phase attempt. The serving manager
+#                  asks Docker about that runtime on every tick, and a running
+#                  apply goes on. The previewed removal plans it and is then
+#                  refused by the integration worker's own workspace adoption,
+#                  and its capacity root stays open; a cancellation does not
+#                  complete over an apply that died. So neither is advertised.
+#
+# NO SUPPORTED COMMAND RECOVERS EITHER ONE'S CAPACITY, and the refusal says so.
+# The direct-integration commands refuse a managed deployment and are never named.
+MANAGED_APPLY = ("no supported command recovers a managed integration while its apply names a runtime. With the manager serving, "
+                 "its next tick asks Docker about that runtime and a running apply goes on; one that stopped without an answer "
+                 "needs human inspection on the host, and its integration capacity stays held")
+MANAGED_PREPARATION = ("no supported command recovers a managed integration whose phase attempt names no runtime: its preparation "
+                       "runs under another attempt, which the phase's recorded reason in status names, and a preparation whose "
+                       "start identified no runtime needs human inspection and cleanup on the host. The Job can be cancelled: "
+                       "that ends the Job, stops no preparation worker that may still exist and releases no held integration "
+                       "capacity")
+
+
+def _managed_recovery(stage, control, installed=None):
+    """(what is true, the exits that work) for a MANAGED integration phase held for recovery.
+
+    Every command names the instance through `installed`, or is completed by
+    the command that selected it (`completed_exits`). The cancellation's
+    reason is the owner's own, so that exit is a TEMPLATE: `fill` names it.
+    """
+    from ..worker_manager import attempts
+    from ..worker_manager.integration_retirement import _exit
+    runtime = attempts.attempt_runtime_of(control, stage["attempt_id"])
+    if runtime is not None and runtime["runtime_id"] is not None:
+        # Round 5 (C-d): whoever names the instance puts it ahead of `--json`, where status reads it (`command_errors.selecting`).
+        return MANAGED_APPLY, [_exit("status", _argv(installed, ["status", "--json"]), "read what the manager records for this Run now; it changes nothing")]
+    return MANAGED_PREPARATION, [
+        _exit("cancel", _argv(installed, ["job", "cancel", stage["work_id"], "--reason", "<why>"]),
+              "end this Job, with your own reason", fill=["<why>"])]
+
+
+def _refuse_recovery_required(operands, stage=None, managed_integration=False, installed=None, control=None):
+    """Refuse a settlement over a recovery-required allocation, naming the recovery that works for THIS attempt."""
+    from ..worker_manager.integration_retirement import _exit, _refusal
+    if stage is not None and stage['kind'] == 'integration' and not managed_integration:
+        # 05L-D: a DIRECT integration is never sent to the removal preview. Docker's
+        # answer by the journalled name settles it, with no owner confirmation.
+        # Round 3: the command is data (`exits`), never inside this sentence.
+        raise _refusal('refused', 'precondition',
+                       "settlement cannot discharge a recovery-required allocation: this integration attempt's runtime is "
+                       "not settled yet. The serving manager's next tick settles it from Docker's answer for its start's "
+                       "container name; settle it now, then retry this settlement",
+                       [_exit("settle", _argv(installed, ["attempt", "resolve-start", "--attempt", operands['attempt_id']]),
+                              "settle this integration start now, from Docker's answer")])
+    if stage is not None and stage['kind'] == 'integration':
+        # Round 4 (C-d): a MANAGED integration is told what works for what its phase attempt records.
+        said, exits = _managed_recovery(stage, control, installed)
+        raise _refusal('refused', 'precondition', "settlement cannot discharge a recovery-required allocation: " + said, exits)
+    # 02U: every other stage kind keeps the sentence it had.
+    refuse(f"settlement cannot discharge a recovery-required allocation (runtime state is "
+           f"UNCERTAIN: check the host); with the manager "
+           f"stopped, run `run settlement-preview {operands['job_id']} --attempt "
+           f"{operands['attempt_id']}`, then `run settlement-remove {operands['job_id']}` with the previewed "
+           f"--digest and a --reason, then retry this settlement")
+
+
+def _fenced(control, attempt_id):
+    """05L: the runtime owner journalled "nothing started" for this attempt's start."""
+    from ..worker_manager import integration_retirement
+    return integration_retirement._nothing_started(control, attempt_id)
+
+
+def _recorded_ceased(control, stage):
+    """05L: the runtime owner records this integration attempt's EXACT runtime stopped or absent.
+
+    That recorded fact (Docker's answer by the start's journalled name) is what
+    admits the integration ending over a quarantined allocation, and the
+    ending's committed retirement is what releases it. `uncertain` itself, or a
+    start with no id and no recorded "nothing started", is never admitted.
+    """
+    from ..worker_manager import attempts
+    runtime = attempts.attempt_runtime_of(control, stage['attempt_id'])
+    return (stage['kind'] == 'integration' and runtime is not None and runtime['runtime_id'] is not None
+            and runtime['execution_runtime'] in ('quiescent', 'destroyed'))
+
+
+def settle(store, control, operations, operands, actor, binding, *, installed=None):
     from ..worker_manager import attempts, review_cycles, tokens
     operation = identity(operands)
     given = dict(operands=operands, actor=actor, binding=binding)
@@ -140,20 +250,39 @@ def settle(store, control, operations, operands, actor, binding):
     if found:
         _clear_settled_hold(store, result)
         return result
-    stage, allocation = select(store, operands)
-    if operands.get('ending') not in (None, 'direct-integration'):
+    stage, allocation = select(store, operands, control=control, managed_integration=_managed_integration(operations), installed=installed)
+    if operands.get('ending') not in (None, 'direct-integration', 'resolve-start'):
         refuse('unknown owner ending')
     if operands.get('ending') and stage['kind'] != 'integration':
         refuse('direct integration ending requires an integration phase')
+    if operands.get('ending') == 'resolve-start':
+        # 05L-D: the integration start reconciler, run now at the owner's request. It is
+        # the same reconciler the serving manager's tick runs, and nothing more.
+        if getattr(operations, 'integrator', None) is None:
+            from ..worker_manager.integration_retirement import _exit, _refusal
+            raise _refusal('refused', 'precondition', 'this deployment composes no integrator, so it has no integration start to '
+                           'settle, and no supported command settles one here',
+                           [_exit("status", _argv(installed, ["status"]), "list this instance's Runs")])
+        # Round 2 (C-c): through the composition, which commits a pending Job
+        # cancellation first and reports only what this call did.
+        resolved = (getattr(operations, 'resolve_start', None) or operations.integrator.resolve_start)(stage)
+        result = dict(given, operation_id=operation, job_id=stage['job_id'], work_id=stage['work_id'],
+                      stage_id=stage['stage_id'], episode=stage['episode'], attempt_id=stage['attempt_id'],
+                      start_resolution=resolved, recorded_at=store._now())
+        return store.transact(operation, KIND, signature, lambda _: result)
     if operands.get('accept_attribution') is not None:
         return _accept_unconfirmed(store, control, operations, stage, given, operation, signature)
+    if (allocation['allocation_state'] == 'recovery-required' and not _fenced(control, stage['attempt_id'])
+            and not _recorded_ceased(control, stage)):
+        # Selected for the direct ending, and nothing records the runtime settled.
+        _refuse_recovery_required(operands, stage, _managed_integration(operations), installed, control)
     if stage['kind'] == 'integration' and getattr(operations, 'integrator', None) is not None:
         ended = operations.integrator.end_direct(stage)
         if ended is not None:
             runtime = attempts.attempt_runtime_of(control, stage['attempt_id'])
             if runtime['cleanup'] != 'retained' or runtime['execution_runtime'] not in ('destroyed', 'not-started'):
                 refuse('direct integration ending has not committed retirement')
-            allocation = scheduler.release_settled(store, stage['attempt_id'], 'cleanup-retained')
+            allocation = _released_for_ending(store, control, stage['attempt_id'], runtime, operands, installed)
             result = dict(given, operation_id=operation, job_id=stage['job_id'], work_id=stage['work_id'],
                           stage_id=stage['stage_id'], episode=stage['episode'], attempt_id=stage['attempt_id'],
                           integration_ending=ended, allocation=allocation, recorded_at=store._now())
@@ -178,7 +307,7 @@ def settle(store, control, operations, operands, actor, binding):
         refuse('settlement requires committed custody and exact returned token before capacity release')
     current = scheduler.allocation_of(store, stage['attempt_id'])
     if current['allocation_state'] == 'recovery-required':
-        refuse(_recovery_required(operands))
+        _refuse_recovery_required(operands)
     review_cycles.end_retained_review(control, attempt_id=stage['attempt_id'])
     assignment = runtime['assignment']
     expected = attempts.assignment_of(control, stage['attempt_id'])
@@ -195,6 +324,39 @@ def settle(store, control, operations, operands, actor, binding):
                   cleanup=cleanup, authority_ending=authority_ending, allocation=scheduler.allocation_of(store, stage['attempt_id']), recorded_at=store._now())
     return store.transact(operation, KIND, signature, lambda _: result)
 
+
+
+def _released_for_ending(store, control, attempt_id, runtime, operands, installed=None):
+    """The allocation's ONE release for a committed direct-integration ending.
+
+    05L: a scheduler sweep may already have released this capacity as
+    `launch-failed-before-runtime`, from the runtime owner's recorded start
+    failure. Both releases share one operation identity, so submitting
+    `cleanup-retained` over it would collide. That existing release is
+    validated and reused: it must be the released allocation of this attempt,
+    and the runtime owner must record no runtime for it. Any other existing
+    release goes to the scheduler, which replays an exact repeat and refuses a
+    changed one.
+    """
+    current = scheduler.allocation_of(store, attempt_id)
+    if (current is not None and current['allocation_state'] == 'released'
+            and current['release_reason'] == 'launch-failed-before-runtime'):
+        if runtime['runtime_id'] is not None:
+            from ..worker_manager.integration_retirement import _exit, _refusal
+            raise _refusal('refused', 'precondition', 'the allocation was released as launch-failed-before-runtime and the attempt '
+                           'records runtime ' + str(runtime['runtime_id']) + '; the release and the runtime disagree, so nothing '
+                           'is reused. No supported command resolves this; inspect the Run in status',
+                           [_exit("status", _argv(installed, ["status"]), "list this instance's Runs")])
+        return current
+    if current is not None and current['allocation_state'] == 'recovery-required':
+        # 05L: THE RELEASE GATE. `release_settled` refuses a recovery-required
+        # allocation; the exceptions are the integration start recorded as
+        # "nothing started" and the integration attempt whose exact runtime was
+        # recorded absent, each with its retirement just committed.
+        if not (_fenced(control, attempt_id) if runtime['runtime_id'] is None else runtime['execution_runtime'] == 'destroyed'):
+            refuse(_recovery_required(operands, {'kind': 'integration'}))
+        return scheduler.release(store, attempt_id, 'cleanup-retained')
+    return scheduler.release_settled(store, attempt_id, 'cleanup-retained')
 
 
 def _accept_unconfirmed(store, control, operations, stage, given, operation, signature):

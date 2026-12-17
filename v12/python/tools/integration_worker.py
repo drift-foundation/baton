@@ -26,7 +26,7 @@ manager attempt through its own public owners, BEFORE admission asks for a
 runtime -- `integrate_next` requires an attempt whose runtime is `not-started`,
 and preparing it inside `run` would be too late by one call. `run` is the
 accepted port seam and the only one that starts anything. `refresh` observes an
-existing runtime through `reconcile_runtime` and starts nothing, mints no
+existing runtime through `reconcile_start` and starts nothing, mints no
 credential and infers no quiescence. `observed` is read-only status and is not
 a fourth act: it performs none of the three.
 
@@ -47,7 +47,6 @@ from baton_v12.integration import oci_delivery, runtime
 from baton_v12.worker_manager import boundaries, launch as launch_module
 from baton_v12.worker_manager import source_boundary
 from baton_v12.worker_manager.attempts import (activate_assignment,
-                                               reconcile_runtime,
                                                record_attempt,
                                                request_runtime_start)
 from baton_v12.worker_manager.offers import claimed_offers_for
@@ -116,9 +115,79 @@ def _directory(place, what):
     return held
 
 
-def _ending_refuse(message, attempt_id, *, step=None, **options):
-    from baton_v12.worker_manager.integration_retirement import remediation
-    _refuse(message + (remediation(attempt_id) if step is None else step), **options)
+def _ending_refuse(message, attempt_id, *, step=None, exits=None, category="integrity", code="schema"):
+    from baton_v12.worker_manager.integration_retirement import _refusal, _remediation_exits, remediation
+    raise _refusal(category, code, message + (remediation(attempt_id) if step is None else step),
+                   _remediation_exits(attempt_id) if step is None else exits or [])
+
+
+def _refuse_with(message, exits):
+    """05L-D round 3: a reconciler refusal. Its commands are DATA (`exits`); its prose names none."""
+    from baton_v12.worker_manager.integration_retirement import _refusal
+    raise _refusal("refused", "precondition", message, exits)
+
+
+# 05L-D, OWNER RULING 2026-12-17: DOCKER IS THE SOURCE OF TRUTH.
+#
+# Whether an integration container exists is what the configured engine answers
+# when asked by the container's journalled NAME. Baton keeps no second belief
+# about it. The name is derived from the start operation and journalled, with
+# the manager incarnation submitting the start, before any create is sent. Once
+# that submission is over, ONE reconciler (`IntegrationRuntimePort.reconcile_start`)
+# asks `docker inspect NAME` and acts on the answer:
+#
+#   absent           nothing started: recorded, and the attempt is ended
+#   ours, created    removed by its id, then as absent
+#   ours, running    attached (and continued: a complete later result is accepted)
+#   ours, exited     attached as stopped; the ordinary ending follows
+#   foreign labels   an owner item; never touched
+#
+# THE SUBMITTER IS THE MANAGER, and the instance lock admits one live manager
+# per instance. So a start journalled by any other incarnation is a start whose
+# submitter is gone; only this incarnation, while it is inside the submission,
+# is not reconciled yet (it records its own return). A cancellation is fenced
+# at the Authority, then journalled, then removes the container (`rm --force`)
+# and reconciles. Nothing here records `uncertain`, asks which daemon answers,
+# or creates a placeholder.
+#
+# Round 3, THE ID RULE: A NAME FINDS A CONTAINER; ITS ID IS WHAT IS ACTED ON.
+# The one ownership check (`_named_container`) is asked by the journalled name
+# and answers the container's id. Every later operation on that container (its
+# log, its removal, the inspection after the removal) names that id and never
+# the name again, so a container that takes the name afterwards is not the one
+# acted on. A removal reports `removed` only when this command removed the
+# container; Docker's "no such container" for the id is reported as `absent`.
+
+# The starts this process is inside a submission of (`_run`), by operation id.
+_SUBMITTING = set()
+
+
+def _submitter():
+    """This manager incarnation as a launch record names its submitter: pid, start instant, boot and pid namespace."""
+    from tools import stack, stage_execution
+    return dict(stage_execution._issuing_domain() or {}, pid=os.getpid(), started=stack._proc(os.getpid())[1])
+
+
+def submitter_state(record, start):
+    """`unknown` or `gone`: is the incarnation that submitted this start still submitting it?
+
+    Round 2 (owner ruling): the instance lock already guarantees one live
+    manager per instance, and the reconciler runs only under that lock. So a
+    launch record whose submitter is not THIS incarnation (another pid, start
+    instant, boot or pid namespace, or no submitter at all) is GONE: no other
+    process is asked about. `unknown` is this incarnation while it is still
+    inside the submission (`_SUBMITTING`), whose own call records the return;
+    the same incarnation after its submission ended is gone as well.
+    """
+    submitter = record.get("submitter") if type(record) is dict else None
+    return "unknown" if start in _SUBMITTING and submitter == _submitter() else "gone"
+
+
+def _own_labels(labels, expected):
+    """Whether a container's `baton.v12.*` labels are exactly this attempt's (an image may add others)."""
+    from baton_v12.worker_manager import oci
+    held = {key: value for key, value in labels.items() if key.startswith(oci.LABEL_PREFIX)}
+    return held == dict(oci._label_pairs(expected))
 
 
 class IntegrationRuntimePort:
@@ -539,12 +608,37 @@ class IntegrationRuntimePort:
             with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
                 saved = json.load(handle)
             if any(saved.get(key) != value for key, value in identity.items()):
-                _ending_refuse("retained integration runtime log identity differs", attempt_id)
+                # Round 4: THIS REFUSAL'S EXITS LEAD OUT OF IT. Repeating the ending
+                # alone meets the same kept log, so the first exit is what clears
+                # it: the differing log is kept under another name (never
+                # deleted, never overwritten). The second repeats this ending; a
+                # caller on another path names its own repeat (`_keep_log`).
+                from baton_v12.worker_manager.integration_retirement import BATON, _exit, _refusal
+                raise _refusal("integrity", "schema",
+                               "retained integration runtime log identity differs: a log already kept for this runtime names "
+                               "another attempt, runtime or retention policy than this ending's, so it is not overwritten and "
+                               "nothing is removed. No supported command decides between the two; once the kept log is set "
+                               "aside under another name, this ending proceeds",
+                               [_exit("set-aside", ["mv", "--backup=numbered", "--", place, place + ".set-aside"],
+                                      "keep the differing retained log under another name; nothing is deleted"),
+                                _exit("end", [BATON, "attempt", "end-integration", "--attempt", attempt_id],
+                                      "then end this integration attempt as the installed owner")])
             return
         answer = self.engine_run(logs_vector(self.engine, runtime_id=runtime_id), seconds=30)
         if answer["status"] != 0:
-            _ending_refuse("integration runtime log retention failed; container retained", attempt_id, category="refused", code="precondition")
-        body = json.dumps(dict(identity, stdout=answer["stdout"], stderr=answer["stderr"])).encode("utf-8")
+            # 05L: A RUNTIME ALREADY GONE HAS NO LOG TO CAPTURE, and that is recorded
+            # rather than blocking the ending forever. Accepted only from the
+            # engine's own absence sentence for this exact identity; anything
+            # else keeps the container and refuses.
+            from baton_v12.worker_manager.oci import inspect_vector, _absent_prose
+            probe = self.engine_run(inspect_vector(self.engine, runtime_id=runtime_id), seconds=30)
+            if probe["status"] == 0 or not _absent_prose(self.engine, probe["stderr"], runtime_id):
+                _ending_refuse("integration runtime log retention failed; container retained", attempt_id, category="refused", code="precondition")
+            body = json.dumps(dict(identity, stdout=None, stderr=None, log_unavailable=(
+                "the engine reported runtime " + runtime_id + " absent before its log was captured: "
+                + probe["stderr"][:400]))).encode("utf-8")
+        else:
+            body = json.dumps(dict(identity, stdout=answer["stdout"], stderr=answer["stderr"])).encode("utf-8")
         descriptor, temporary = tempfile.mkstemp(prefix=".runtime-log-", dir=self._bundle_home)
         try:
             with os.fdopen(descriptor, "wb") as handle:
@@ -616,12 +710,14 @@ class IntegrationRuntimePort:
         from baton_v12.worker_manager.integration_retirement import require_capabilities
         require_capabilities(self.assignment_port, attempt_id)
         row = attempts._require_attempt(self.manager, attempt_id)
-        from baton_v12.worker_manager.integration_retirement import stop_step
-        step = stop_step(row["runtime_id"], self.engine)
+        from baton_v12.worker_manager.integration_retirement import stop_step, _resolve_step, _step_exits, _nothing_started
+        step = stop_step(row["runtime_id"], self.engine) + _resolve_step(attempt_id)
+        step_exits = _step_exits(attempt_id, row["runtime_id"], self.engine)
         if row["execution_runtime"] not in ("not-started", "quiescent", "destroyed") and not (row["execution_runtime"] == "cancel-requested" and row["runtime_id"] is None):
-            _ending_refuse("integration ending requires positive cessation", attempt_id, step=step, category="refused", code="precondition")
-        if row["runtime_id"] is None and self.manager.operation_record(attempts._start_operation_id(row)) is not None:
-            _ending_refuse("integration start is unresolved", attempt_id, step=step, category="refused", code="precondition")
+            _ending_refuse("integration ending requires positive cessation", attempt_id, step=step, exits=step_exits, category="refused", code="precondition")
+        if (row["runtime_id"] is None and self.manager.operation_record(attempts._start_operation_id(row)) is not None
+                and not _nothing_started(self.manager, attempt_id)):
+            _ending_refuse("integration start is not settled yet", attempt_id, step=step, exits=step_exits, category="refused", code="precondition")
         delivery = runtime.adopt_delivery(self._delivery_home, attempt_id=attempt_id, workspace_group=self.workspace_group)
         assignment = runtime.published_assignment(delivery) if delivery is not None else None
         if assignment is None:
@@ -774,6 +870,10 @@ class IntegrationRuntimePort:
                     category="refused", code="precondition")
         source = source_boundary.compose_source_boundary(
             published["source"], roots, self.capacity)
+        # 05L-D: THE CONTAINER NAME AND THE SUBMITTING PROCESS ARE JOURNALLED
+        # BEFORE THE START IS, so a later reader can ask Docker for the
+        # container by that name once this process is gone.
+        start = self._journal_launch(attempt_id)
         adapter = OciAdapter(
             self.engine, self.engine_run,
             identity=dict(self.identity),
@@ -790,9 +890,34 @@ class IntegrationRuntimePort:
             workspace_group=self.workspace_group, network=self.network,
             integration_delivery=boundary)
         self._live.pop(attempt_id, None)
-        answer = request_runtime_start(self.manager, adapter,
-                                       attempt_id=attempt_id,
-                                       inputs=roots["inputs"])
+
+        def settle(failure):
+            """The submission has returned (or an earlier call journalled it): the reconciler settles it."""
+            _SUBMITTING.discard(start)
+            try:
+                settled = self.reconcile_start(attempt_id, failure=failure)
+            except ContractRefusal as unsettled:
+                if failure is None:
+                    raise
+                # C-e: BOTH CAUSES ARE THIS START'S TYPED FAILURE, journalled before the
+                # start's own failure leaves, so the serving sweep contains it as a
+                # recorded failed start instead of being ended by it. The start stays
+                # unsettled (never `uncertain`): the next tick asks Docker again.
+                from baton_v12.worker_manager import integration_retirement
+                integration_retirement._record_unsettled_start_failure(self.manager, attempt_id, failure, unsettled)
+                failure.add_note("the integration start is not settled yet: " + unsettled.message)
+                raise failure from None
+            if failure is not None:
+                raise failure
+            return settled
+        # While this call is inside the submission, no reconciler settles the start under it.
+        _SUBMITTING.add(start)
+        try:
+            answer = request_runtime_start(self.manager, adapter,
+                                           attempt_id=attempt_id,
+                                           inputs=roots["inputs"], settle=settle)
+        finally:
+            _SUBMITTING.discard(start)
         # THE MARKER IS TAKEN HERE AND NOWHERE ELSE, and only for a start the
         # MANAGER'S OWN AXIS says happened. Review 2026-09-08T02:07:47Z [P1]:
         # a marker minted on the strength of returning from this call would
@@ -854,69 +979,473 @@ class IntegrationRuntimePort:
         return observed["execution_runtime"] not in ("uncertain",
                                                      "not-started")
 
+    # -- 05L-D: Docker is the source of truth (owner ruling 2026-12-17) ----------
+
+    def _journal_launch(self, attempt_id):
+        """Journal this start's container name and its submitting process, before the start itself.
+
+        The name is derived from the start operation's identity, which is the
+        name the adapter creates under, so a duplicate create fails at the
+        engine. Written only while the start is not yet journalled: a retry by
+        a later process appends a newer record, and once the start is
+        journalled the last record is the start's. Answers the start operation.
+        """
+        from baton_v12.worker_manager import attempts, oci
+        from baton_v12.worker_manager.integration_retirement import LAUNCH_NAME, _sequence
+        from baton_v12.worker_manager.store import manager_signature
+        row = attempts._require_attempt(self.manager, attempt_id)
+        start = attempts._start_operation_id(row)
+        if row["assignment_generation"] is not None and self.manager.operation_record(start) is None:
+            number, last = _sequence(self.manager, start + ":launch-name:", LAUNCH_NAME)
+            record = dict(attempt_id=attempt_id, operation_id=start, name=oci._runtime_name(start), engine=self.engine, submitter=_submitter())
+            if last != record:
+                self.manager.transact(start + ":launch-name:" + str(number + 1), LAUNCH_NAME,
+                                      manager_signature(LAUNCH_NAME, record), lambda _connection: record)
+        return start
+
+    def _named_container(self, reference, row, after):
+        """THE ONE OWNERSHIP CHECK: what Docker holds under `reference`, answered ONLY when it is this attempt's.
+
+        None when Docker answers that no such container exists. `reference` is
+        the start's journalled name when a container is looked for, and the id
+        this same check answered when that container is asked about again
+        (round 3, the id rule); an attached id is asked first only for a start
+        launched before names were journalled. A container is this attempt's
+        when it carries the name derived from this attempt's start operation,
+        its `baton.v12.*` labels are exactly the ones this attempt's start is
+        launched with, and its id is the one the attempt recorded, when it
+        recorded one. ANYTHING ELSE IS A FOREIGN HOLDER and is refused here as
+        the owner item: never attached, never removed, nothing recorded. Every
+        inspection the reconciler makes goes through this function, the one
+        after a removal included, so no caller can attach what it did not check.
+
+        The engine not answering, or answering something unreadable, refuses
+        and decides nothing. `after` is (prose, exits): what follows such a
+        refusal. Every command is carried as data, the inspection included.
+        """
+        import subprocess
+        from baton_v12.worker_manager import attempts, oci
+        from baton_v12.worker_manager.integration_retirement import _exit
+        name = oci._runtime_name(attempts._start_operation_id(row))
+        inspect = [_exit("inspect", [self.engine, "inspect", reference], "ask the engine about this integration start's container"), *after[1]]
+        try:
+            answer = self.engine_run(oci.inspect_vector(self.engine, runtime_id=reference), seconds=30)
+        except (OSError, subprocess.TimeoutExpired) as unasked:
+            _refuse_with(f"the engine could not be asked about this integration start's container "
+                         f"({type(unasked).__name__}), so nothing is recorded about this integration start" + after[0], inspect)
+        if answer["status"] != 0:
+            if oci._absent_prose(self.engine, answer["stderr"], reference):
+                return None
+            _refuse_with("the engine did not answer for this integration start's container, so nothing is recorded about "
+                         "this integration start" + after[0] + f" (the engine said: {' '.join(answer['stderr'].split())[:200]})", inspect)
+        try:
+            document = json.loads(answer["stdout"])
+        except ValueError:
+            document = None
+        if type(document) is list and len(document) == 1:
+            document = document[0]
+        config = document.get("Config") if type(document) is dict else None
+        state = document.get("State") if type(document) is dict else None
+        labels = config.get("Labels") if type(config) is dict else None
+        labels = {} if labels is None and type(config) is dict else labels
+        if (type(state) is not dict or type(state.get("Running")) is not bool or type(state.get("Status")) is not str
+                or type(document.get("Id")) is not str or not document["Id"] or type(labels) is not dict
+                or type(document.get("Name")) is not str
+                or any(type(key) is not str or type(value) is not str for key, value in labels.items())):
+            _refuse_with("the engine's answer about this integration start's container is not a readable container "
+                         "document, so nothing is recorded about this integration start" + after[0], inspect)
+        if (document["Name"] != "/" + name or not _own_labels(labels, attempts._runtime_labels(row))
+                or row["runtime_id"] not in (None, document["Id"])):
+            _refuse_with("a container that is not this attempt's (its baton.v12 labels or its id differ) holds this "
+                         "integration start's name, so Baton does not touch it and records nothing. Inspect it; when it "
+                         "is not needed, remove it; the serving manager's next tick then settles the start", [
+                             _exit("inspect", [self.engine, "inspect", reference], "inspect the container that holds this integration start's name"),
+                             _exit("remove", [self.engine, "rm", reference], "remove that container when it is not needed (add --force while it runs)")])
+        return {"id": document["Id"], "running": state["Running"], "status": state["Status"]}
+
+    def _remove(self, container, *, force, after):
+        """`rm` of ONE INSPECTED CONTAINER, BY ITS ID (round 3, the id rule).
+
+        Answers what this command did: `removed` only when this command removed
+        the container; `absent` when Docker answers that no such container
+        exists for that id (it is gone, by whatever cause, and this command did
+        not remove it); None when Docker removed nothing and still holds it.
+        """
+        import subprocess
+        from baton_v12.worker_manager import oci
+        from baton_v12.worker_manager.integration_retirement import _exit
+        argv = [self.engine, "rm", *(["--force"] if force else []), "--volumes", container]
+        try:
+            answer = self.engine_run(argv, seconds=60)
+        except (OSError, subprocess.TimeoutExpired) as unasked:
+            _refuse_with(f"the engine could not be asked to remove this integration start's container "
+                         f"({type(unasked).__name__})" + after[0],
+                         [_exit("remove", [self.engine, "rm", *(["--force"] if force else []), container], "remove this integration start's container"), *after[1]])
+        if oci._absent_prose(self.engine, answer["stderr"], container):
+            return "absent"
+        return "removed" if answer["status"] == 0 else None
+
+    def fence_cancellation(self, attempt_id, reason):
+        """THE AUTHORITY FENCE OF AN INTEGRATION CANCELLATION, taken before the cancellation is journalled here.
+
+        Round 2 (C-b). A committed local cancellation is what lets the
+        reconciler remove this start's container with force. So the fence comes
+        first: were the manager to stop between the two, a restart finds no
+        local cancellation and removes nothing, and repeats this same fence
+        (one operation identity, replayed by the Authority). The reconciler
+        repeats it once more before a forced removal, so a cancellation
+        journalled by an older manager is fenced before anything is removed.
+        Answers None for an attempt with no journalled start: that one is
+        fenced by its ordinary owner and has no container to remove.
+        """
+        from baton_v12.worker_manager import attempts
+        row = attempts._require_attempt(self.manager, boundaries.identity(attempt_id, "an integrator attempt id"))
+        expected = attempts._fixed_assignment(row)
+        if expected is None or self.manager.operation_record(attempts._start_operation_id(row)) is None:
+            return None
+        return self.assignment_port.cancel(dict(expected), attempts._authority_cancel_operation_id(row), reason,
+                                           expected["work_ref"]["work_id"], expected["work_ref"]["authority_uuid"])
+
+    def reconcile_start(self, attempt_id, *, owner=False, failure=None, installed=None, job_id=None):
+        """05L-D: THE ONE RECONCILER OF AN INTEGRATION START.
+
+        Run by the serving manager's tick (so at restart and on every status
+        refresh), by a cancellation, by this port's own `refresh`, by the
+        submitting call when its start returns, and by `attempt resolve-start`
+        (`owner=True`). It decides from two things only: the journal, and what
+        Docker answers when asked for the start's journalled container name.
+
+          not journalled                      nothing to reconcile (None)
+          already ended                       the Authority gate its ending still
+                                              owes is discharged; else nothing (None)
+          this incarnation still submitting   not reconciled yet (None)
+          absent                              nothing started; ended and released
+          ours and created                    removed by its id, then as absent
+          ours and running                    attached running
+          ours and exited                     attached stopped (ordinary ending)
+          foreign holder of our name          refused: an owner item, never touched
+          cancellation committed              fenced, removed by its id with force,
+                                              then as absent: destroyed, ended
+
+        An attached runtime that Docker reports absent is `destroyed`. The
+        engine not answering refuses with the exact command and records
+        nothing; `uncertain` is never written. Every step is decided again
+        from the journal and Docker on the next call, so a restart at any
+        point repeats no effect.
+
+        TWO STARTS ARE NOT SETTLED WITHOUT THE OWNER, AND NO OTHER: one whose
+        name a foreign container holds (the owner removes it), and one
+        journalled before container names were (no launch record, no runtime
+        id), which `attempt resolve-start` settles by the name every launch
+        derives from the start operation. `owner` changes nothing else: the
+        same reconciler runs. `failure` is the submitting call's own failed
+        start, recorded as the start's failure once the start is settled.
+
+        Round 3. THE ID RULE: the name finds the container, and everything
+        done to it afterwards names the id that check answered. The answer's
+        `removal` says what happened to a container this call set out to
+        remove: `removed` (this call removed it), `absent` (Docker answered
+        that it no longer exists: another actor removed it) or None (nothing
+        was to be removed); `removed` is True only for the first. COMMANDS ARE
+        DATA: every refusal here carries its commands as `exits`, and its
+        prose names none.
+        """
+        import shlex
+        from baton_v12.worker_manager import attempts, intake, oci
+        from baton_v12.worker_manager import integration_retirement as retirement
+        from baton_v12.worker_manager.integration_retirement import _exit
+        from tools import command_errors
+        held = boundaries.identity(attempt_id, "an integrator attempt id")
+        row = attempts._require_attempt(self.manager, held)
+        if row["assignment_generation"] is None:
+            return None
+        if row["cleanup"] in ("complete", "retained"):
+            # ITEM 9: THE ENDING IS COMMITTED AND ITS AUTHORITY GATE MAY STILL BE
+            # OWED (a stop between the two). Every tick discharges it, once.
+            retirement.discharge_owed(self.manager, self.assignment_port, held)
+            # Round 4: AN ENDED ATTEMPT IS AN ANSWER, NOT "NOTHING ASKED". The serving
+            # manager clears a stage's refresh reason and its commands only on an
+            # actual answer. An owner command that ended the attempt between two
+            # ticks left the earlier refusal outstanding for good when this
+            # answered nothing; the journal's own account of the ended attempt
+            # is the answer, and Docker is asked nothing.
+            return self._nothing_to_settle(held, row)
+        start = attempts._start_operation_id(row)
+        if self.manager.operation_record(start) is None:
+            return None
+        if job_id is not None:
+            self._jobs_bound[held] = job_id
+        name = oci._runtime_name(start)
+        # THE COMMAND THAT RUNS THIS RECONCILER NOW, as an argv built with the installed renderer.
+        again = _exit("settle", shlex.split((installed or command_errors.installed_line)(["attempt", "resolve-start", "--attempt", shlex.quote(held)])),
+                      "settle this integration start now, from Docker's answer")
+        tick = ("; the serving manager's next tick asks again", [again])
+
+        def refuse(message, exits):
+            _refuse_with(message, exits)
+        def attach(found):
+            attached = attempts._reconciled(self.manager, held, attempts._attaching(
+                found["id"], "running" if found["running"] else "quiescent", None))
+            if attached.get("decision") != "attached":
+                refuse("this integration start's container could not be attached" + tick[0] + f" (the manager said: {attached.get('why')})",
+                       [_exit("inspect", [self.engine, "inspect", found["id"]], "inspect this integration start's container"), again])
+        outcome, removal = "settled", None
+        if row["execution_runtime"] != "destroyed":
+            returned = attempts.start_submission_returned(self.manager, row)
+            record = retirement.launch_record_of(self.manager, start)
+            if record is None and row["runtime_id"] is None and not owner:
+                refuse("this integration start was journalled before Baton journalled container names and names no "
+                       "runtime, so the serving manager does not settle it. Once no manager from before the upgrade is "
+                       "running, check the engine for its container, then settle the start",
+                       [_exit("inspect", [self.engine, "inspect", name], "check whether the engine holds this start's container"), again])
+            if record is None and row["runtime_id"] is None:
+                self._legacy_start(held, row, start)
+            if not returned and record is not None and submitter_state(record, start) == "unknown":
+                # THIS INCARNATION IS STILL INSIDE THE SUBMISSION, which records its own return.
+                if owner:
+                    refuse(f"the process that submitted this integration start (pid {os.getpid()}) is still running "
+                           f"and records the start's return itself; nothing is settled under it. Once it has "
+                           f"returned or stopped, repeat this command", [again])
+                return None
+            # THE JOURNALLED NAME FINDS THE CONTAINER. An attached id is asked
+            # instead only for a start launched before names were journalled.
+            reference = name if record is not None or row["runtime_id"] is None else row["runtime_id"]
+            found = self._named_container(reference, row, tick)
+            cancelled = intake._committed_cancellation(self.manager, row, held, attempts._fixed_assignment(row))
+            if found is not None and (cancelled is not None or (found["status"] == "created" and not found["running"])):
+                # THE ID RULE: from here on this container is named by the id the
+                # ownership check answered, and by nothing else.
+                ours = found["id"]
+                if cancelled is not None:
+                    # CANCEL = FENCED, THEN `rm --force` OF THAT ID, THEN RECONCILE. The
+                    # fence is repeated here (replayed when already taken), so no
+                    # container is removed under an assignment the Authority still
+                    # calls live; and its log is kept first. A REFUSAL OF EITHER
+                    # LEAVES HERE AS THAT REFUSAL: nothing is removed or written.
+                    self.fence_cancellation(held, cancelled["reason"])
+                    self._keep_log(held, ours, tick)
+                    if row["runtime_id"] is None and (found["running"] or found["status"] != "created"):
+                        # A CONTAINER THAT RAN IS THIS ATTEMPT'S RUNTIME: it is attached
+                        # before it is removed, so its absence is recorded `destroyed`
+                        # under its id and never as "nothing started".
+                        attach(found)
+                        row = attempts._require_attempt(self.manager, held)
+                # A container created and never started is removed WITHOUT force:
+                # were it started meanwhile, the removal fails and it is attached.
+                removal = self._remove(ours, force=cancelled is not None, after=tick)
+                found = self._named_container(ours, row, tick)
+                if found is not None and (cancelled is not None or found["status"] == "created"):
+                    refuse(f"this integration start's container is still {found['status']} after its removal was sent" + tick[0],
+                           [_exit("remove", [self.engine, "rm", "--force", ours], "remove this integration start's container"), again])
+                # GONE, AND SAID AS WHAT THIS CALL DID: `removed` only when this
+                # command removed it; else Docker's absence for the id.
+                removal = None if found is not None else removal or "absent"
+            if found is None and row["runtime_id"] is None:
+                retirement._record_nothing_started(
+                    self.manager, held, f"Docker reports no container named {name}; this start started nothing")
+                outcome = "not-started"
+            elif found is None:
+                retirement._record_absent(self.manager, held, row["runtime_id"])
+                outcome = "destroyed"
+            else:
+                # Round 3 (C-a): A FIRST ATTACHMENT SUPERSEDES AN EARLIER START FAILURE.
+                # A failure journalled before any runtime was established (the
+                # adapter faulted and Docker then did not answer) does not
+                # describe a start whose own container Docker now shows: it is
+                # journalled as superseded, and the stage leaves `exceptional`.
+                # Never for the submitting call's own failure (`failure`).
+                #
+                # Round 4 (C-a): DECIDED FROM THE ORIGINAL FAILURE RECORD, ON EVERY
+                # TICK. The record carries the runtime the attempt named when the
+                # failure was journalled. One that names none was journalled before
+                # anything was attached, so the attachment supersedes it, whether
+                # this call attached the container or an earlier one did and the
+                # manager stopped before the supersession was journalled. A failure
+                # journalled with the runtime already attached names it and stands.
+                attach(found)
+                outcome = "attached"
+                earlier = None if failure is not None else attempts.attempt_start_failure_of(self.manager, held)
+                if earlier is not None and earlier["runtime_id"] is None:
+                    attempts._supersede_start_failure(self.manager, held, found["id"])
+            if not returned:
+                attempts._record_start_returned(self.manager, held, start)
+        # WHAT A SETTLED START STILL OWES, each step decided again from the journal.
+        row = attempts._require_attempt(self.manager, held)
+        cancelled = intake._committed_cancellation(self.manager, row, held, attempts._fixed_assignment(row)) is not None
+        nothing = row["execution_runtime"] == "destroyed" and row["runtime_id"] is None
+        if row["execution_runtime"] == "destroyed" and not attempts.start_submission_returned(self.manager, row):
+            # Round 3 (item 9): THE RETURN IS REPAIRED FROM THE JOURNAL, WITH OR
+            # WITHOUT A RUNTIME ID. `destroyed` is recorded only by this
+            # reconciler, after the submission was over and Docker answered. A
+            # manager that stopped between that record and the start's recorded
+            # return left a settled start that no retirement would accept; the
+            # return is recorded here, so the ending below proceeds.
+            attempts._record_start_returned(self.manager, held, start)
+        if ((nothing and not cancelled) or (failure is not None and row["execution_runtime"] != "start-requested")) \
+                and attempts.attempt_start_failure_of(self.manager, held) is None:
+            # THE TYPED CAUSE STATUS SHOWS: the submitting call's own failure, or that its submitter was lost.
+            attempts._record_start_failure(self.manager, held, (
+                attempts._refusal_failure(failure) if isinstance(failure, ContractRefusal)
+                else attempts._fault_failure(failure) if failure is not None
+                else {"kind": "refusal", "category": "refused", "code": "precondition",
+                      "message": f"the integration start started nothing: the process that submitted it ended before "
+                                 f"it recorded the start's return, and Docker reports no container named {name}"}))
+        if row["execution_runtime"] == "destroyed" and (nothing or cancelled):
+            # NOTHING IS LEFT TO DECIDE: the attempt is ended here, which retains
+            # its evidence and gives back its lane and capacity.
+            self._end_reconciled(held)
+            row = attempts._require_attempt(self.manager, held)
+        return {"attempt_id": held, "start_operation_id": start, "name": name, "outcome": outcome,
+                "removed": removal == "removed", "removal": removal,
+                "cancellation": "committed" if cancelled else "none",
+                "runtime_id": row["runtime_id"], "execution_runtime": row["execution_runtime"], "cleanup": row["cleanup"]}
+
+    def _legacy_start(self, held, row, start):
+        """The owner-settled start journalled before names were: its `runtime.start` must read back as this attempt's."""
+        from baton_v12.worker_manager import attempts, oci
+        from baton_v12.worker_manager.integration_retirement import _exit
+        from baton_v12.worker_manager.store import manager_signature
+        operands = {"attempt_id": held, "labels": attempts._runtime_labels(row), "operation_id": start}
+        try:
+            found, document = self.manager.replay(start, manager_signature("runtime.start", operands), kind="runtime.start")
+        except ContractRefusal:
+            found, document = False, None
+        if not found or type(document) is not dict or document.get("operation_id") != start or document.get("attempt_id") != held:
+            [label] = [key + "=" + value for key, value in oci._label_pairs(operands["labels"])
+                       if key == oci.LABEL_PREFIX + "runtime_attempt_id"]
+            _refuse_with(f"attempt {held}'s journalled start cannot be read back as this attempt's, so its container name "
+                         f"is not known and no supported command settles this start; look for its container yourself",
+                         [_exit("find", [self.engine, "ps", "--all", "--no-trunc", "--filter", "label=" + label],
+                                "list the containers that carry this attempt's label")])
+
+    def _keep_log(self, attempt_id, runtime_id, after):
+        """Keep a container's log before a cancellation removes it.
+
+        Round 2 (K): NEVER SWALLOWED. A refusal (a retained log whose identity
+        differs, a log the engine will not give for a container it still holds)
+        leaves the reconciler as that refusal, before anything is removed or
+        written; an engine that could not be asked for the log refuses too.
+        """
+        import subprocess
+        from baton_v12.worker_manager.integration_retirement import BATON
+        try:
+            self._retain_runtime_log(attempt_id, runtime_id, self.retention_policy_digest)
+        except ContractRefusal as refused:
+            # Round 4: STILL THAT REFUSAL (K), AND ITS REPEAT IS THIS PATH'S OWN. The
+            # retention owner names the integration's ending as the command to
+            # repeat; here the reconciler was asked, so its Baton command is
+            # replaced by the reconciler's (`after`), complete for this instance.
+            held = getattr(refused, "exits", None)
+            if type(held) is list:
+                refused.exits = [one for one in held if (one.get("command") or [None])[0] != BATON] + [dict(one) for one in after[1]]
+            raise
+        except (OSError, subprocess.TimeoutExpired) as unasked:
+            _refuse_with(f"this cancelled integration's container log could not be kept ({type(unasked).__name__}), so its "
+                         f"container is not removed and nothing is recorded" + after[0], after[1])
+
+    def _end_reconciled(self, attempt_id):
+        """End an attempt the reconciler settled with nothing left on any engine.
+
+        The same ending `run` already performs for a delivery that never
+        submitted a start. A HELD target is not ended here: its evidence is
+        kept through the owner's own `attempt end-integration`.
+        """
+        from baton_v12.integration.queue import entries_of
+        delivery = runtime.adopt_delivery(self._delivery_home, attempt_id=attempt_id, workspace_group=self.workspace_group)
+        assignment = runtime.published_assignment(delivery) if delivery is not None else None
+        if assignment is None:
+            return None
+        entry = next((one for one in entries_of(self.coordinator, self._target_id) if one["entry_id"] == assignment["entry_id"]), None)
+        if entry is None or entry["state"] == "held":
+            return None
+        return self.end_stopped(attempt_id, retention_policy_digest=self.retention_policy_digest, job_id=self._jobs_bound.get(attempt_id))
+
+    def resolve_start(self, attempt_id, *, installed=None, job_id=None):
+        """`attempt resolve-start`: the same reconciler, run now. It answers only what this call did."""
+        from baton_v12.worker_manager import attempts, intake, oci
+        settled = self.reconcile_start(attempt_id, owner=True, installed=installed, job_id=job_id)
+        if settled is not None:
+            return settled
+        return self._nothing_to_settle(attempt_id, attempts._require_attempt(self.manager, attempt_id))
+
+    def _nothing_to_settle(self, attempt_id, row):
+        """The reconciler's answer for an attempt it has nothing to do for: what the journal records, and no effect."""
+        from baton_v12.worker_manager import attempts, intake, oci
+        start = attempts._start_operation_id(row)
+        cancelled = row["assignment_generation"] is not None and intake._committed_cancellation(
+            self.manager, row, attempt_id, attempts._fixed_assignment(row)) is not None
+        return {"attempt_id": attempt_id, "start_operation_id": start, "name": oci._runtime_name(start), "outcome": "nothing-to-settle",
+                "removed": False, "removal": None, "cancellation": "committed" if cancelled else "none",
+                "runtime_id": row["runtime_id"], "execution_runtime": row["execution_runtime"], "cleanup": row["cleanup"]}
+
     # -- observation, which starts nothing ---------------------------------
 
-    def refresh(self, attempt_id):
-        """Reconcile this attempt's runtime through the accepted owner.
+    def refresh(self, attempt_id, *, installed=None, job_id=None):
+        """Ask Docker what this attempt's runtime is, through the one reconciler.
 
-        NO START, NO CREDENTIAL, NO GUESSED QUIESCENCE. `reconcile_runtime`
-        decides by identity and by the full labels, and this composes the
-        adapter it decides through -- over an ADOPTED mount plan, because a
-        composition would mint a fresh binding for an attempt that already has
-        one and would need a live grant this observation must not require.
+        NO START, NO CREDENTIAL, NO GUESSED QUIESCENCE. 05L-D: an integration's
+        runtime is asked about by its journalled name and by nothing else
+        (`reconcile_start`), so this is that call; what it adds is this
+        execution's own continuation marker: dropped whenever the observation
+        did not complete or left the runtime unaccountable, and DERIVED FROM
+        THE RECONCILED ATTACHMENT when this execution holds none
+        (`_adopt_continuation`).
         """
         held = boundaries.identity(attempt_id, "an integrator attempt id")
         try:
             # A NEVER-STARTED ATTEMPT IS NOT RECONCILED, and this check is
-            # INSIDE the boundary. Review 2026-09-08T02:29:59Z [P1]: it was
-            # added in front of the try, so a witness read that raised left the
-            # marker standing -- the very leak the boundary exists to close.
-            # Reconciliation asked about an attempt no start was ever
-            # requested for answers that it can name no runtime and records
-            # `uncertain`; the axis already says `not-started`, and replacing
-            # an accountable state with an unaccountable one is a write this
-            # observation has no reason to make. No `reconcile_runtime` call
-            # is reached on this path.
+            # INSIDE the boundary (review 2026-09-08T02:29:59Z [P1]): a witness
+            # read that raised must not leave the marker standing.
             if runtime.prior_runtime_witness(
                     self.manager, held)["execution_runtime"] == UNSTARTED:
                 _refuse(f"attempt {name_value(held)} has no requested runtime "
                         f"to reconcile; its accepted axis already says "
-                        f"{name_value(UNSTARTED)} and reconciling would "
-                        f"replace that with an unaccountable one",
+                        f"{name_value(UNSTARTED)}",
                         category="refused", code="precondition")
-            # THE WHOLE OBSERVATION IS INSIDE THE BOUNDARY. Review
-            # 2026-09-08T02:29:59Z [P1]: the adapter was CONSTRUCTED before the
-            # try, so adopting the delivery, nominating the target or composing
-            # the plan could fail -- moving the nominated directory does it --
-            # and the marker survived the failure. Anything that stops this
-            # observation from completing leaves this execution unable to say
-            # the runtime is still accountable, which is the whole condition.
-            adapter = self._observing_adapter(held)
-            answer = reconcile_runtime(self.manager, adapter, attempt_id=held)
-            # AND THE SECOND WITNESS READ IS INSIDE IT TOO, because a
-            # reconciliation whose durable effect cannot then be read
-            # establishes no more than one that never ran.
+            answer = self.reconcile_start(held, installed=installed, job_id=job_id)
             accountable = self._accountable(held)
+            if accountable and held not in self._live:
+                self._adopt_continuation(held)
         except Exception:
             # A RECONCILIATION THAT DID NOT COMPLETE ESTABLISHED NOTHING, so
             # this execution's permission to continue normally goes with it.
             self._live.pop(held, None)
             raise
-        # THE ANSWER IS READ IN ITS OWN VOCABULARY. Review
-        # 2026-09-08T02:07:47Z [P1]: this tested `execution_runtime`, which no
-        # public reconciliation document carries -- so BOTH uncertainty shapes
-        # left the marker standing through the exact event meant to revoke it.
-        # `_reconciled` answers `decision="uncertain"` when nothing could be
-        # established, and an inconclusive attached observation answers
-        # `decision="attached"` with `observed="uncertain"`.
-        if answer.get("decision") == "uncertain" \
-                or answer.get("observed") == "uncertain" \
-                or not accountable:
-            # THE DURABLE WITNESS IS ASKED TOO, because it is the state every
-            # later owner will decide on and it does not depend on this module
-            # reading somebody else's document correctly.
+        if not accountable:
             self._live.pop(held, None)
         return answer
+
+    def _adopt_continuation(self, attempt_id):
+        """Round 2 (C-a): A RECONCILED ATTACHMENT IS A CONTINUATION.
+
+        A restarted manager holds no marker for a start an earlier incarnation
+        submitted, and used to hand even a complete later result to the
+        interrupted hold. Docker now says whose container it is: once the
+        reconciler has found the start's container under its journalled name
+        with this attempt's labels and attached it, this execution continues
+        it as the one that started it would. The marker is derived from
+        durable facts and nothing else: the start's launch record and its
+        recorded return, the attached runtime, and the delivery's own
+        published assignment. It is taken while the container RUNS, or once a
+        stopped one has left a result to read; a container that stopped and
+        left none keeps the interrupted hold it always had, and so does a
+        start journalled before names were, or a cancelled one.
+        """
+        from baton_v12.worker_manager import attempts, intake
+        from baton_v12.worker_manager.integration_retirement import launch_record_of
+        row = attempts._require_attempt(self.manager, attempt_id)
+        if (row["runtime_id"] is None or row["execution_runtime"] not in ("running", "quiescent")
+                or launch_record_of(self.manager, attempts._start_operation_id(row)) is None
+                or not attempts.start_submission_returned(self.manager, row)
+                or intake._committed_cancellation(self.manager, row, attempt_id, attempts._fixed_assignment(row)) is not None):
+            return
+        delivery = runtime.adopt_delivery(self._delivery_home, attempt_id=attempt_id, workspace_group=self.workspace_group)
+        assignment = runtime.published_assignment(delivery) if delivery is not None else None
+        if assignment is None:
+            return
+        if row["execution_runtime"] != "running" and runtime.observed_delivery(delivery, assignment)["state"] != "answered":
+            return
+        self._live[attempt_id] = {"assignment": dict(assignment), "delivery_root": os.path.dirname(delivery.root)}
 
     def observed(self, attempt_id, assignment):
         """Read-only status: what the delivery says and what the runtime is.

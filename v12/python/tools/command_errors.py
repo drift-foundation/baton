@@ -66,6 +66,84 @@ def installed_line(words):
     return " ".join([command, *words])
 
 
+def installed_argv(words):
+    """05L-D round 3: `installed_line` for EXACT words, as the argv it splits back into.
+
+    An owner command is carried as data (an argv), never read out of prose.
+    The words are quoted here, by the one rule, and the line every reader
+    prints is `shlex.join` of this argv, which is that same line."""
+    import shlex
+    return shlex.split(installed_line([shlex.quote(str(word)) for word in words]))
+
+
+def selecting(words, selector):
+    """05L-D round 5 (C-d): the words of one installed command, naming its instance WHERE ITS PARSER READS IT.
+
+    A stack verb (`status`, `monitor`, ...: `stack_command._stack`) reads
+    `--instance` only ahead of the verb's own options, so there it follows the
+    verb: `status --instance PATH --json`, never `status --json --instance
+    PATH`, which the parser rejects. Every other command takes it last."""
+    from tools import stack_command
+    words = list(words)
+    at = 1 if words and getattr(stack_command.COMMANDS.get(words[0]), "selector_first", False) else len(words)
+    return [*words[:at], "--instance", selector, *words[at:]]
+
+
+def completed_exits(error, selector, *, verb=None, request=None):
+    """The exits a refusal carries, each Baton command completed for the SELECTED instance.
+
+    The owners below a command cannot know which instance selector was used,
+    so the Baton commands they carry start with the bare command name and name
+    no instance. Here it is known. Each such argv gets the installed
+    executable and `--instance`, as data; an engine command is left exactly as
+    its owner gave it. A command that repeats THIS request (the same attempt
+    verb) carries the request id the request was made under, so the repeat is
+    the same operation; any other command derives its own."""
+    from baton_v12.worker_manager.integration_retirement import BATON, _exit, _exits_of
+    own = installed_argv([])[0]
+    exits = []
+    for one in _exits_of(error):
+        argv = one["command"]
+        if argv and argv[0] in (BATON, own):
+            words = argv[1:]
+            if request is not None and words[:2] == ["attempt", verb] and "--request-id" not in words:
+                at = words.index("--instance") if "--instance" in words else len(words)
+                words = [*words[:at], "--request-id", request, *words[at:]]
+            if "--instance" not in words:
+                words = selecting(words, str(selector))
+            argv = installed_argv(words)
+        exits.append(_exit(one["label"], argv, one["text"], one.get("fill")))
+    return exits
+
+
+def exit_lines(error):
+    """The lines printed under a refusal for the commands it carries as data (`exits`).
+
+    Per exit: what it does, in prose (one bounded line), then its command on
+    its own line through the verbatim command renderer status uses. A command
+    line is NEVER cut or escaped, whatever its length, because either would
+    change what a paste runs; one that is not a single printable line is
+    withheld and said to be. Round 4: a TEMPLATE (an exit carrying `fill`) is
+    printed under the template label, which names the words to replace and
+    never says the line runs as shown."""
+    import shlex
+    from tools import job_observation
+    lines = []
+    held = getattr(error, "exits", None)
+    for one in held if type(held) is list else []:
+        if type(one) is not dict:
+            continue
+        lines.append(_line(str(one.get("label")) + ": " + str(one.get("text"))))
+        argv = one.get("command")
+        if type(argv) is list and argv and all(type(word) is str for word in argv):
+            shown = job_observation._command_text(shlex.join(argv))
+            fill = one.get("fill")
+            label = job_observation.template_label(fill) if type(fill) is list and fill else job_observation.COMMAND_FACT
+            lines.append(label + shown if shown is not None
+                         else "(this command is withheld: it is not one printable line)")
+    return lines
+
+
 class _RetiredOperand(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         parser.error("renamed: `" + option_string + "` is now `" + REQUEST_ID + "`; use `" + REQUEST_ID + " "
@@ -128,6 +206,9 @@ def run(command, argv):
     except Exception as error:
         if _expected(error):
             diagnostic('refused: ' + str(error))
+            # 05L-D round 3: the commands a refusal carries as data, each whole on its own line.
+            for line in exit_lines(error):
+                print(line, file=sys.stderr)
             # A refusal exits 1, as it always did before Work 018; a command
             # line the parser rejects keeps argparse's status 2.
             return 2 if isinstance(error, CommandRefusal) else 1

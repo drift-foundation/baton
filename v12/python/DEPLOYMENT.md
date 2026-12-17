@@ -2865,10 +2865,121 @@ The owner reconciles the exact runtime, fences its Authority assignment,
 retires the stopped runtime and destroys its credential slot. A live or uncertain
 runtime refuses and names the exact `ENGINE inspect RUNTIME` and
 `ENGINE stop RUNTIME` commands for it; stop it, then repeat the ending. An
-unresolved start submission refuses too: if the start submission is unresolved,
-keep the manager that submitted the start serving so it returns the start, then
-repeat the same ending; if that manager has stopped, no supported command
-resolves this yet (Baton Job 05L). `job cancel` does not resolve it. The target stays blocked, its entry stays held, and its evidence and
+integration start that is not settled yet refuses too: keep the manager
+serving, then repeat the same ending. The target stays blocked, its entry stays held, and its evidence and
 output stay retained. This ending does not approve or repeat the target effect.
 Managed integration has its ordinary settlement path and is refused by the
 `attempt end-integration` verb.
+
+#### An integration start nobody recorded as returned
+
+Docker is the source of truth for whether an integration container exists.
+Baton journals the container name (`baton-runtime.start-...`) and the
+submitting manager before each integration start. When that manager is gone
+without having recorded the start's return (a killed or crashed manager), the
+serving manager settles the start on its next tick by asking Docker for that
+name. One manager serves an instance, so a start journalled by any earlier
+manager is settled this way. You do nothing:
+
+- Docker reports no such container: nothing was started. The attempt is ended
+  and its capacity is released.
+- The container was created and never started: it is removed, then as above.
+- The container is running: it is attached and the Run continues. Nothing is
+  started twice, and when the container finishes with a complete result the
+  result is accepted.
+- The container has exited: it is attached as stopped and ends the ordinary
+  way.
+
+If Docker does not answer, nothing is recorded: the Run's status shows
+`refresh refused: ...` and prints each command of that reason on its own line
+(`Run exactly as shown: ...`), complete, until Docker has answered a refresh.
+A start whose launch failed while Docker also did not answer is recorded as a
+start failure naming both; the manager keeps serving and settles the start on
+a later tick. If a later tick then finds that start's container and attaches
+it, the recorded failure no longer counts against the Run: the Run continues
+and a complete result is accepted. A manager restart at any point of this
+changes nothing about it.
+
+Baton finds the container by its journalled name and from then on acts on it
+only by the container id Docker answered. A container that takes the name
+afterwards is never stopped or removed by Baton.
+
+`job cancel` of such a Run fences the assignment, records the cancellation,
+then removes the container (`docker rm --force` of its id, after keeping its
+log), records it destroyed, ends the attempt and releases its capacity, on the
+serving manager's next ticks. A container that disappeared before the
+cancellation was carried out ends the same way, with `log_unavailable` in the
+retained log record. If the log cannot be kept, the container is not removed:
+status shows the reason until it is resolved. When a log was already kept for
+that container under another identity, the reason prints two commands: the
+first keeps that log under another name (`.set-aside`; nothing is deleted or
+overwritten), the second repeats the settlement. Until the cancelled integration
+is ended, the report's `waiting` member names it as
+`start-settlement-pending` with the `attempt resolve-start` command or as
+`ending-pending` with the `attempt end-integration` command; a held target
+still needs your `attempt end-integration`.
+
+Two cases need you. Each refusal prints its commands under the refusal line,
+one per line behind `Run exactly as shown:`, complete for this instance and
+safe to paste; the sentence itself names no command:
+
+- Something that does not carry the attempt's `baton.v12.*` labels holds the
+  start's container name. Baton does not touch it. Look at it with
+  `docker inspect NAME`; when it is not needed, remove it with
+  `docker rm NAME`. The next tick then settles the start.
+- The start was journalled by a Baton from before container names were
+  journalled and names no runtime. Make sure no manager from before the
+  upgrade is still running, check `docker inspect NAME`, then run:
+
+  ```sh
+  baton-v12-stack attempt resolve-start --instance /absolute/instance.json --attempt ATTEMPT
+  ```
+
+These are the only two cases that need you.
+
+`attempt resolve-start` is the same settlement, run now instead of on the next
+tick. It prints what that call did: `outcome`, `removal` (`removed` when this
+call removed the container, `absent` when Docker answered that it was already
+gone, else `null`; `removed` is true only for the first) and `cancellation`
+(`committed`, `pending` or `none`). Under a
+cancelled Run it commits the cancellation first, so it answers either that the
+container was removed and the cancellation committed, or what still holds it.
+Repeating it with the same `--request-id` asks Docker again once the attempt
+has moved. `run settlement-preview` and `run settlement-remove` do not act on
+a direct integration; they refuse and print whichever of
+`attempt resolve-start` and `attempt end-integration` applies. A
+`run settlement-remove` that was interrupted before an upgrade and is repeated
+after it settles the integration start from Docker's answer instead. It
+prints what that did in `outcome` (`removed`: a cancelled Run's container was
+removed; `absent`: the container was already gone; `attached`: the container
+runs on), exits 0 when the settlement succeeded, and prints the command that
+is still owed, if any, in `next`. A digest you previewed before an upgrade and
+never ran refuses the same way, with the command that applies.
+
+A managed integration (`integration_preparation: true`) that is held for
+recovery has no supported command that recovers its capacity. If its phase
+attempt names no runtime, you can end the Job:
+
+```sh
+baton-v12-stack job cancel JOB --reason "why" --instance /absolute/instance.json
+```
+
+That stops no preparation worker that may still exist and releases no held
+integration capacity; look for the worker on the host under the attempt the
+phase's reason names. If its apply names a runtime, keep the manager serving:
+the next tick asks Docker about it and a running apply goes on.
+`run settlement-remove` and `attempt resolve-start` do not recover a managed
+integration.
+
+A command you must complete first is printed as
+`Template, not runnable as shown; first replace <why>: ...`; every other
+command is behind `Run exactly as shown:`.
+
+When a request is reported interrupted, the command printed under it carries
+the request id you used, so running it repeats the same operation.
+
+Baton asks the engine the configured endpoint reaches and trusts its answer.
+It does not detect an endpoint changed since the launch. If a `docker` client
+outlives a killed manager and creates the container after the start was
+settled as never started, Baton does not see that container; find it with
+`docker ps --all --filter label=baton.v12.runtime_attempt_id=ATTEMPT`.

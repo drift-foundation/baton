@@ -3511,10 +3511,13 @@ class AFreshPortReentersANeverStartedDelivery(unittest.TestCase):
         self.assertEqual(self.starts(), 1)
         self.assertEqual(self.witness(), "running")
 
-    def test_a_runtime_this_execution_did_not_start_is_still_held(self):
-        """The hold this correction must not spend: a started attempt is NOT
-        prepared, because its credential custody belongs to the runtime that
-        holds it, and no second writer is ever run for it."""
+    def test_a_running_runtime_this_execution_did_not_start_is_continued_and_never_prepared(self):
+        """05L-D round 2 (C-a, owner ruling): a fresh execution that finds the
+        start's container running under its journalled name, with this
+        attempt's labels, CONTINUES it; it is no longer handed to the
+        interrupted hold. What this case always protected still holds: a
+        started attempt is NOT prepared, because its credential custody belongs
+        to the runtime that holds it, and no second writer is ever run for it."""
         self.case.started()
         minted = len(self.case.minted)
         self.assertEqual(self.starts(), 1)
@@ -3522,11 +3525,11 @@ class AFreshPortReentersANeverStartedDelivery(unittest.TestCase):
         port = self.recording()
         answer, admit, keep = self.tick(port)
 
-        self.assertEqual(answer["outcome"], "held")
+        self.assertEqual(answer["outcome"], "running")
         port.prepare.assert_not_called()
         self.assertEqual(port.refresh.call_count, 1)
-        admit.assert_called_once()
-        keep.assert_not_called()
+        keep.assert_called_once()
+        admit.assert_not_called()
         self.assertEqual(self.starts(), 1)
         self.assertEqual(len(self.case.minted), minted)
 
@@ -4528,6 +4531,10 @@ class ComposedOneJobCase(ServingCase):
                     else reported(verb, carried)))
             if argv[1] == "rm":
                 gone.add(argv[-1])
+                if argv[-1] == getattr(engine, "name", None):
+                    # 05L-D: removed BY ITS NAME, the container is gone under its id too.
+                    gone.add(engine.runtime_id)
+                    engine.name = engine.runtime_id = None
                 if engine.runtime_id == argv[-1]:
                     engine.runtime_id = None
                 engine.vectors.append(list(argv))
@@ -4597,6 +4604,7 @@ class ComposedOneJobCase(ServingCase):
             if argv[1] == "inspect" and getattr(engine, "stopped", False):
                 body = json.loads(answer["stdout"])
                 body["State"]["Running"] = False
+                body["State"]["Status"] = "exited"
                 answer = Engine.answer(stdout=json.dumps(body))
             return answer
 
@@ -6737,7 +6745,8 @@ class OrdinaryTerminalLifecycle(ComposedOneJobCase):
                 runtime_policy_digest=given["policy_digest"])
         return None
 
-    def integration_turn(self, held, attempt_id, *, behavior="import"):
+    def integration_turn(self, held, attempt_id, *, behavior="import", port=None):
+        """One integration provider turn. `port` names an installed deployment's own port, whose homes the turn then uses."""
         import subprocess
         import sys
         import claude_agent
@@ -6747,7 +6756,7 @@ class OrdinaryTerminalLifecycle(ComposedOneJobCase):
         from unittest.mock import patch
 
         deployment = self.deployment_of(held)
-        delivery = runtime.adopt_delivery(deployment.integration_root, attempt_id=attempt_id,
+        delivery = runtime.adopt_delivery(deployment.integration_root if port is None else port._delivery_home, attempt_id=attempt_id,
                                           workspace_group=deployment.workspace_group)
         script = os.path.join(self.root, "integration-provider.py")
         self.write(script, PROVIDER_SOURCE)
@@ -6759,9 +6768,9 @@ class OrdinaryTerminalLifecycle(ComposedOneJobCase):
 
         from baton_v12.worker_manager import launch
 
-        launched = launch.adopt(os.path.join(self.root, "integration-launch"), attempt_id=attempt_id,
-                               session="integration-session", contract=self.config["launch_contract"],
-                               role=integration_worker.LAUNCH_ROLE)
+        launched = launch.adopt(os.path.join(self.root, "integration-launch") if port is None else port._launch_home, attempt_id=attempt_id,
+                               session="integration-session" if port is None else port.launch_session, contract=self.config["launch_contract"],
+                               role=integration_worker.LAUNCH_ROLE, **({} if port is None else {"job_execution": port._job_execution(attempt_id)}))
         launch_place = launched.place
         scratch = os.path.join(self.root, "integration-scratch")
         os.mkdir(scratch, 0o700)
@@ -6776,7 +6785,7 @@ class OrdinaryTerminalLifecycle(ComposedOneJobCase):
                 agent=claude_agent.ClaudeAgent(run=runner, home=agent_home),
                 launch_place=launch_place, assignment_root=delivery.assignment_root,
                 result_root=delivery.result_root,
-                bundle_root=os.path.join(self.root, "integration-bundles", attempt_id),
+                bundle_root=os.path.join(os.path.join(self.root, "integration-bundles") if port is None else port._bundle_home, attempt_id),
                 target_root=self.source, scratch=scratch)
 
     def test_one_job_completes_correction_integration_and_terminal_handoff(self):
@@ -7251,7 +7260,7 @@ class OrdinaryTerminalLifecycle(ComposedOneJobCase):
         self.assertNotIn('attempt end-integration', said)
         self.assertNotIn('job cancel', said)
         self.assertNotIn('<', said)
-        self.assertIn('no supported command resolves this yet (Baton Job 05L)', said)
+        self.assertNotIn('Baton Job 05L', said)
 
     def test_owner_direct_integration_ending_recovers_after_restart(self):
         from tools import integration_worker
@@ -7447,6 +7456,2411 @@ with JobStore.open(spec["job"], authority_uuid=spec["uuid"], incarnation="readon
         self.assertEqual({path: (pathlib.Path(path).read_bytes(), os.stat(path).st_mode) for path in protected}, before)
         self.assertFalse(os.path.exists(spec["missing_coordinator"]))
         self.readonly_evidence = json.loads(result.stdout)
+
+    # -- 05L-D: Docker is the source of truth (owner ruling 2026-12-17) ---------------------
+
+    class SubmitterDied(BaseException):
+        """05L: the acting process ends here (simulated death)."""
+
+    class EngineFault(Exception):
+        """05L: an adapter fault. The submitter lives and its call returns."""
+
+    CONFLICT = ('Error response from daemon: Conflict. The container name "/%s" is already in use by container "%s". '
+                'You have to remove (or rename) that container to be able to reuse that name.')
+    ABSENT = 'Error response from daemon: No such container: '
+    # A container that is not this attempt's: another attempt's Baton label and a label of its own.
+    FOREIGN = {'id': 'foreign-1', 'labels': {'baton.v12.runtime_attempt_id': 'someone-else', 'com.example': 'x'}, 'pending': False, 'foreign': True}
+    DOWN = 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?'
+
+    def named_engine(self):
+        """05L-D: the simulated engine, answering BY NAME as Docker does. No daemon is involved.
+
+        Layered over this suite's engine double. `self.names` is what the engine
+        holds, by container name:
+
+          * `run`/`create` under a held name fails with Docker's conflict sentence;
+          * `inspect` answers by name or id with `Name`, `Config.Labels` and
+            `State` (`created` for a container marked `pending`), or Docker's
+            absence sentence; `rm` frees the name, refuses a running container
+            without `--force`, and a removed container has no log;
+          * `self.launch = 'before-create'` kills the manager inside its launch
+            call before the engine created anything; `'created'` kills it after
+            the engine created the container and before anything started it;
+            `'fault'` and `'fault-created'` raise an ordinary exception at the
+            same two points instead (the submitter survives and returns);
+            `'squatted'` puts a foreign container under the start's name just
+            before the create, which Docker then refuses as a name conflict;
+          * `self.down = TEXT` makes every command fail with that text, and
+            `self.inspect_down = TEXT` only an `inspect`;
+          * `self.takes_name = HOLDER` lets a foreign container take a name the
+            moment a removal frees it;
+          * `self.start_before_rm` lets a pending container's own client start
+            it just ahead of a removal, which then fails;
+          * `self.dies = (VERB, 'before' | 'after')` kills the acting process at
+            that engine command, once;
+          * `self.before = (VERB, ACT)` runs ACT once, just before the engine
+            answers that command: what another actor did to the engine in
+            between two of Baton's commands;
+          * `self.launch = 'fault-started'` raises the adapter's ordinary
+            exception after the engine STARTED the container.
+
+        Every vector is recorded in `self.sent`.
+        """
+        from .test_single_worker import Engine, launching
+        self.names, self.sent, self.removed = {}, [], set()
+        self.launch = self.down = self.dies = self.launched_attempt = self.inspect_down = self.takes_name = self.before = None
+        self.start_before_rm = False
+        below = Engine.__call__
+
+        def labels_of(argv):
+            return dict(argv[index + 1].split('=', 1) for index, word in enumerate(argv[:-1]) if word == '--label')
+
+        def holder_of(wanted):
+            return next(((name, one) for name, one in self.names.items() if wanted in (name, one['id'])), (None, None))
+
+        def create(engine, argv, pending=False):
+            name = argv[argv.index('--name') + 1]
+            if name in self.names:
+                engine.vectors.append(list(argv))
+                return Engine.answer(status=1, stderr=self.CONFLICT % (name, self.names[name]['id']))
+            answer = below(engine, argv)
+            self.names[name] = {'id': engine.runtime_id, 'labels': labels_of(argv), 'pending': pending}
+            if pending:
+                engine.running = False
+            return answer
+
+        def call(engine, argv, *, seconds=None):
+            argv = list(argv)
+            self.sent.append(argv)
+            verb = argv[1]
+            if self.dies is not None and self.dies[0] == verb:
+                when, self.dies = self.dies[1], None
+                if when == 'before':
+                    raise self.SubmitterDied('died before ' + verb)
+                answered(engine, argv, seconds)
+                raise self.SubmitterDied('died after ' + verb)
+            return answered(engine, argv, seconds)
+
+        def answered(engine, argv, seconds):
+            verb = argv[1]
+            if self.before is not None and self.before[0] == verb:
+                act, self.before = self.before[1], None
+                act()
+            if self.down is not None:
+                engine.vectors.append(argv)
+                return Engine.answer(status=1, stderr=self.down)
+            if launching(argv) and '--entrypoint' not in argv:
+                self.launched_attempt = labels_of(argv)['baton.v12.runtime_attempt_id']
+                if self.launch in ('before-create', 'fault'):
+                    engine.vectors.append(argv)
+                    raise (self.SubmitterDied if self.launch == 'before-create' else self.EngineFault)('inside the launch call, before any create')
+                if self.launch in ('created', 'fault-created'):
+                    create(engine, argv, pending=True)
+                    raise (self.SubmitterDied if self.launch == 'created' else self.EngineFault)('after the create, before any start')
+                if self.launch == 'squatted':
+                    self.names[argv[argv.index('--name') + 1]] = dict(self.FOREIGN)
+                if self.launch == 'fault-started':
+                    create(engine, argv)
+                    raise self.EngineFault('after the engine started the container')
+                return create(engine, argv)
+            if verb == 'inspect' and self.inspect_down is not None:
+                engine.vectors.append(argv)
+                return Engine.answer(status=1, stderr=self.inspect_down)
+            if verb in ('inspect', 'rm', 'logs'):
+                name, holder = holder_of(argv[-1])
+                if holder is None:
+                    engine.vectors.append(argv)
+                    return Engine.answer(status=1, stderr=self.ABSENT + argv[-1])
+                if verb == 'logs':
+                    return below(engine, argv, seconds=seconds)
+                if verb == 'inspect' and holder.get('foreign'):
+                    engine.vectors.append(argv)
+                    return Engine.answer(stdout=json.dumps({'Id': holder['id'], 'Name': '/' + name, 'Config': {'Labels': holder['labels']},
+                                                            'State': {'Status': 'running', 'Running': True}, 'Mounts': []}))
+                if verb == 'inspect':
+                    body = json.loads(below(engine, argv[:-1] + [holder['id']], seconds=seconds)['stdout'])
+                    body.update(Id=holder['id'], Name='/' + name, Config={'Labels': holder['labels']})
+                    body['State']['Status'] = 'created' if holder['pending'] else 'running' if body['State']['Running'] else 'exited'
+                    return Engine.answer(stdout=json.dumps(body))
+                if holder['pending'] and self.start_before_rm:
+                    holder['pending'], engine.running = False, True
+                running = not holder['pending'] and not holder.get('foreign') and engine.running and not getattr(engine, 'stopped', False)
+                if running and '--force' not in argv:
+                    engine.vectors.append(argv)
+                    return Engine.answer(status=1, stderr='Error response from daemon: cannot remove container "/%s": container is '
+                                                         'running: stop the container before removing or force remove' % name)
+                del self.names[name]
+                self.removed.add(holder['id'])
+                if self.takes_name is not None:
+                    self.names[name], self.takes_name = dict(self.takes_name), None
+                return below(engine, argv[:-1] + [holder['id']], seconds=seconds)
+            return below(engine, argv, seconds=seconds)
+
+        Engine.__call__ = call
+        self.addCleanup(setattr, Engine, '__call__', below)
+
+    def verbs(self, *wanted):
+        """Every engine vector sent whose verb is one of `wanted`."""
+        return [one for one in self.sent if one[1] in wanted]
+
+    def unreturned_integration(self, launch=None, *, journalled=True, inspect_down=None):
+        """05L-D: an integration start whose submitting manager is gone before it recorded the return.
+
+        Installed owner, real Authority/stores/port; simulated engine only.
+        By default the engine started the container and the manager died at
+        the returned record; `launch` selects where inside the launch call it
+        died or faulted instead (`named_engine`). The death is a BaseException:
+        nothing of the dying process runs after it, its composition is
+        discarded, and `held.recompose()` composes a fresh one as a restart
+        does. NOTHING IS TICKED AFTER THE DEATH: each case drives its own.
+        `journalled=False` launches the way a manager did before container
+        names were journalled: no launch record is written.
+        """
+        from tools import instance, integration_worker, stopped_settlement
+        from baton_v12.worker_manager import attempts, oci
+
+        places = instance.layout(self.root)
+        pathlib.Path(places['stores']).mkdir(mode=0o700)
+        os.rename(self.authority_path, places['authority_store'])
+        self.authority_path = self.config['authority_store'] = places['authority_store']
+        self.job_path, self.control_path = places['job_store'], places['control_store']
+        pathlib.Path(places['distro']).mkdir()
+        pathlib.Path(places['command']).write_text('simulated installed runtime')
+        instance.publish(places['instance'], instance.emit(self.root, authority_uuid=self.config['authority_uuid'],
+            identity={'fixture': True}, runtime=instance.manifest(places['distro']), now=1))
+        instance.publish(places['install_inputs'], {'owner_participant': 'baton.approver'})
+        instructions = pathlib.Path(self.root) / 'integration-instructions'
+        instructions.write_bytes(self.INSTRUCTIONS)
+        configuration = dict(self.composed_document(line_declared_base=self.base),
+                             integration_instructions=str(instructions), integration_target=self.source)
+        instance.publish(places['deployment'], configuration)
+        held = self.accepted_correction()
+        held.composed.close()
+
+        def composed():
+            held.composed = stage_execution.operations_from(configuration, held.job, held.control,
+                engine_run=self.engine, credential_provider=lambda *_: self.secret, clock=lambda: NOW, checkout=self.checkout)
+            self.addCleanup(held.composed.close)
+            self._composed = held.composed
+
+        self.named_engine()
+        self.launch, self.inspect_down = launch, inspect_down
+        composed()
+
+        def die(store, attempt_id, operation_id):
+            raise self.SubmitterDied(attempt_id)
+
+        from contextlib import ExitStack
+        faulted = launch in ('fault', 'fault-created', 'fault-started', 'squatted')
+        with ExitStack() as launching:
+            if not faulted:
+                launching.enter_context(mock.patch.object(attempts, '_record_start_returned', side_effect=die))
+            if not journalled:
+                # A MANAGER FROM BEFORE NAMES WERE JOURNALLED: it derived the same name and journalled only the start.
+                launching.enter_context(mock.patch.object(integration_worker.IntegrationRuntimePort, '_journal_launch',
+                    lambda port, attempt_id: attempts._start_operation_id(attempts._require_attempt(port.manager, attempt_id))))
+            if faulted:
+                # AN ADAPTER FAULT: the submitter survives it, its call returns and settles the start itself.
+                held.faulted = self.tick(held)
+            else:
+                with self.assertRaises(self.SubmitterDied):
+                    self.tick(held)
+        held.integration_attempt = self.launched_attempt
+        self.launch = None
+        row = attempts._require_attempt(held.control, held.integration_attempt)
+        held.start = attempts._start_operation_id(row)
+        held.runtime_name = oci._runtime_name(held.start)
+        held.runtime_id = (self.names.get(held.runtime_name) or {}).get('id')
+        held.composed.close()
+        self.enterContext(mock.patch.object(stopped_settlement, '_composed', side_effect=lambda config, jobs, control:
+            stage_execution.operations_from(config, jobs, control, engine_run=self.engine,
+                credential_provider=lambda *_: self.secret, clock=lambda: NOW, checkout=self.checkout)))
+        held.places, held.configuration, held.recompose = places, configuration, composed
+        held.launches = len(self.engine.starts)
+        held.launch_vectors = [list(one) for one in self.sent]
+        del self.sent[:]
+        return held
+
+    def restarted(self, held, ticks=1):
+        """A fresh serving composition resumes (`manager.reconcile`), then ticks. Answers the last report."""
+        from baton_v12.job_manager import manager
+        held.recompose()
+        try:
+            report = manager.reconcile(held.job, held.composed, now=NOW)
+            for _ in range(ticks - 1):
+                report = self.tick(held)
+            return report
+        finally:
+            held.composed.close()
+
+    def cancel(self, held, command='cancel-job'):
+        from tools import job_cancellation
+        return job_cancellation.execute(command, held.places['instance'], job_id='job-a', clock=lambda: NOW,
+                                        **({'reason': 'the owner cancels'} if command == 'cancel-job' else {}))
+
+    def owner_resolve_start(self, held, *, request='owner-resolve'):
+        import io
+        from contextlib import redirect_stdout
+        from tools import job_manager, stack_command
+        output = io.StringIO()
+        with redirect_stdout(output), mock.patch.object(job_manager, '_utc_clock', return_value=lambda: NOW):
+            self.assertEqual(stack_command.main(['attempt', 'resolve-start', '--instance', held.places['instance'],
+                '--attempt', held.integration_attempt, '--request-id', request]), 0)
+        return json.loads(output.getvalue())['start_resolution']
+
+    def reconciling_port(self, held):
+        """The integration runtime port of a freshly composed deployment, as its reconciler constructs it."""
+        from baton_v12.job_manager import scheduler
+        stage = held.composed._integration_stage(scheduler.allocation_of(held.job, held.integration_attempt))
+        port = held.composed.integrator._direct_retirement_port(stage)
+        # The Job the serving reconciliation names to it (`reconcile_start(job_id=...)`).
+        port._jobs_bound.setdefault(held.integration_attempt, stage['job_id'])
+        return port
+
+    def returned(self, held):
+        from baton_v12.worker_manager import attempts
+        return attempts.start_submission_returned(held.control, attempts._require_attempt(held.control, held.integration_attempt))
+
+    def runtime_row(self, held):
+        from baton_v12.worker_manager import attempts
+        row = attempts.attempt_runtime_of(held.control, held.integration_attempt)
+        return row['execution_runtime'], row['runtime_id'], row['cleanup']
+
+    def generation(self, held):
+        """The attempt's current generation: how many observations its runtime row has accepted."""
+        from baton_v12.worker_manager import attempts
+        return attempts._require_attempt(held.control, held.integration_attempt)['observation_seq']
+
+    def authority_state(self):
+        """(the Work's live assignment, its outstanding gate), read from the Authority store."""
+        from baton_v12.authority import Authority
+        with Authority.open(self.authority_path, expected_authority_uuid=self.config['authority_uuid']) as authority:
+            return authority.assignment_of(self.work), authority.project_work(self.work)['gate']
+
+    def cancellation_committed(self, held):
+        from baton_v12.worker_manager import attempts, intake
+        row = attempts._require_attempt(held.control, held.integration_attempt)
+        return intake._committed_cancellation(held.control, row, held.integration_attempt, attempts._fixed_assignment(row)) is not None
+
+    def released(self, held):
+        """(allocation state, release reason, whether the attempt still holds its runtime lane)."""
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import lanes
+        allocation = scheduler.allocation_of(held.job, held.integration_attempt)
+        return (allocation['allocation_state'], allocation['release_reason'],
+                lanes.runtime_lane(held.control, held.integration_attempt)['held_by_this_attempt'])
+
+    def never_uncertain(self, held):
+        """No `uncertain` was ever recorded on this attempt's execution axis."""
+        from baton_v12.contracts import digest
+        wanted = digest({'attempt_id': held.integration_attempt, 'axis': 'execution_runtime', 'value': 'uncertain'})
+        self.assertIsNone(held.control._connection.execute(
+            'SELECT 1 FROM observations WHERE runtime_attempt_id = ? AND observation_digest = ?',
+            (held.integration_attempt, wanted)).fetchone())
+
+    def again(self, held, verb='resolve-start', request=None):
+        import shlex
+        return '`baton-v12-stack attempt %s --attempt %s%s --instance %s`' % (
+            verb, held.integration_attempt, '' if request is None else ' --request-id ' + request, shlex.quote(held.places['instance']))
+
+    def exits_of(self, error):
+        """Round 3: THE COMMANDS A REFUSAL CARRIES AS DATA: [(label, the line its argv prints as)]. Nothing is read from its prose."""
+        import shlex
+        self.assertIsInstance(error.exits, list, error)
+        return [(one['label'], None if one['command'] is None else shlex.join(one['command'])) for one in error.exits]
+
+    def names_no_command(self, said):
+        """Round 3: a reconciler refusal's prose names no command; its commands are its exits."""
+        self.assertNotIn('`', said)
+        self.assertNotIn('baton-v12-stack', said)
+        self.assertNotRegex(said, r'docker (inspect|rm|ps) ')
+
+    def seen(self, argv):
+        """WHAT THE USER SEES: one installed command line through the CLI's own parser, owners and error boundary.
+
+        Answers (exit status, the refusal line, every command printed under it
+        that the CLI says runs exactly as shown). `self.templates` is what it
+        prints as templates instead ([(label, line)]) and `self.answer` its
+        standard output. The parser and the owners are real; the engine is
+        the case's own simulated one."""
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from tools import command_errors, job_manager, job_observation, single_worker, stack_command
+        output, errors = io.StringIO(), io.StringIO()
+        with redirect_stdout(output), redirect_stderr(errors), mock.patch.object(job_manager, '_utc_clock', return_value=lambda: NOW), \
+                mock.patch.object(single_worker, 'effective_engine_run', return_value=self.engine):
+            status = command_errors.run(stack_command.main, list(argv))
+        lines, self.answer = errors.getvalue().splitlines(), output.getvalue()
+        self.templates = [job_observation.split_command_fact(one) for one in lines if one.startswith(job_observation.TEMPLATE_FACT)]
+        return (status, lines[0] if lines else '',
+                [one[len(job_observation.COMMAND_FACT):] for one in lines if one.startswith(job_observation.COMMAND_FACT)])
+
+    def follow(self, command, **fill):
+        """RUN ONE PRINTED COMMAND, as the user would paste it, through the real CLI: parser, owners and stores.
+
+        A template's placeholder words are replaced from `fill` first; a command with
+        none is run exactly as printed."""
+        import shlex
+        words = shlex.split(command)
+        self.assertEqual(words[0], 'baton-v12-stack', command)
+        words = [fill.get(word.strip('<>'), word) if word.startswith('<') else word for word in words]
+        for word in words:
+            self.assertNotRegex(word, r'<[^<>]*>', command)
+        return self.seen(words[1:])
+
+    def refresh_reason(self, held):
+        """The sentences status shows for the integration stage's outstanding `refresh` reason, after one more tick.
+
+        Round 3: its commands are data. `self.reason_exits` is what the
+        published row carries as `exits` ([(label, printed line)]) and
+        `self.reason_commands` what the shared view carries as `commands`."""
+        import shlex
+        from baton_v12.job_manager import status as projected
+        from tools import job_observation
+        held.recompose()
+        try:
+            self.tick(held)
+            document = projected(held.job, held.composed, observed_at=NOW)
+        finally:
+            held.composed.close()
+        job = next(one for one in document['jobs'] if one['job_id'] == 'job-a')
+        stage = next(one for one in job['stages'] if one['stage_id'] == 'job-a/integration')
+        shared = job_observation.shared_job_view(document, dict(job_word='ACTIVE', observation_state='available', acting_run=job))
+        [cause] = [one for one in shared['causes'] if one['stage_id'] == 'job-a/integration']
+        self.reason_exits = [(one['label'], None if one['command'] is None else shlex.join(one['command']))
+                             for row in stage['deferral'] or [] if row['act'] == 'refresh' for one in row.get('exits', [])]
+        self.reason_commands = cause.get('commands', [])
+        return ([one['message'] for one in stage['deferral'] or [] if one['act'] == 'refresh'],
+                [one for one in cause['refusals'] if one.startswith('refresh refused: ')])
+
+    def status_action(self, held):
+        """(reason, command) of the one owner action status offers for the integration phase."""
+        from baton_v12.job_manager import status as projected
+        from tools import job_observation, job_status
+        held.recompose()
+        try:
+            document = projected(held.job, held.composed, observed_at=NOW)
+        finally:
+            held.composed.close()
+        job = next(one for one in document['jobs'] if one['job_id'] == 'job-a')
+        phases = job_observation.job_view(document, job)['phases']
+        [action] = [one for one in job_observation.recovery_actions({}, job, phases, installed=job_status.installed_for(held.configuration))
+                    if one.get('phase') == 'job-a/integration']
+        for word in ('<', '>', ';', 'add --instance'):
+            self.assertNotIn(word, action.get('command', ''), action)
+        self.assertTrue(action['command'].endswith(' --instance ' + held.places['instance']), action)
+        return action['reason'], action['command']
+
+    # ACCEPTANCE 1: nothing created.
+
+    def test_an_unreturned_start_that_created_nothing_is_not_started_and_released_on_the_next_tick(self):
+        """The submitter died inside its launch call before the engine created anything.
+        The next tick asks Docker for the journalled name, is told no such container
+        exists, records "nothing started", ends the attempt and gives back its lane and
+        its capacity. No owner acts, and nothing is asked but that one inspection."""
+        from baton_v12.worker_manager import attempts
+        held = self.unreturned_integration('before-create')
+        self.assertEqual((self.runtime_row(held), self.returned(held)), (('start-requested', None, 'pending'), False))
+        self.assertEqual(self.released(held), ('reserved', None, True))
+        # THE NAME WAS JOURNALLED BEFORE THE START, with the process that submitted it.
+        launch = held.control.operation_record(held.start + ':launch-name:1')
+        self.assertEqual((launch['kind'], launch['state']), ('runtime.launch-name', 'committed'))
+        self.restarted(held)
+        self.assertEqual((self.runtime_row(held), self.returned(held)), (('destroyed', None, 'retained'), True))
+        self.assertEqual(self.released(held)[::2], ('released', False))
+        self.assertIn(self.released(held)[1], ('cleanup-retained', 'launch-failed-before-runtime'))
+        record = held.control.operation_record(held.start + ':nothing-started')
+        self.assertEqual((record['kind'], record['state']), ('runtime.not-submitted', 'committed'))
+        failure = attempts.attempt_start_failure_of(held.control, held.integration_attempt)
+        self.assertEqual((failure['runtime_id'], failure['execution_runtime']), (None, 'destroyed'))
+        self.assertIn('Docker reports no container named ' + held.runtime_name, failure['failure']['message'])
+        # ONE QUESTION, BY NAME, and nothing else: no listing, no create, no removal, no daemon or context question.
+        self.assertEqual(self.sent, [['docker', 'inspect', '--type', 'container', '--format', '{{json .}}', held.runtime_name]])
+        self.never_uncertain(held)
+        # LATER TICKS FIND IT ENDED and ask nothing more.
+        before = self.released(held)
+        self.restarted(held, ticks=3)
+        self.assertEqual((len(self.sent), self.released(held), self.runtime_row(held)), (1, before, ('destroyed', None, 'retained')))
+
+    # ACCEPTANCE 2: created and never started.
+
+    def test_a_created_never_started_container_is_removed_by_its_id_and_recorded_not_started(self):
+        """The engine created the container and its client died before starting it. The
+        tick finds it by its journalled name, removes it BY THE ID THAT INSPECTION
+        ANSWERED, without force, asks again by that id, and records "nothing started"
+        exactly as for a start that created nothing."""
+        held = self.unreturned_integration('created')
+        self.assertEqual(list(self.names), [held.runtime_name])
+        self.restarted(held)
+        self.assertEqual(self.names, {})
+        self.assertEqual([one[1:] for one in self.verbs('rm')], [['rm', '--volumes', held.runtime_id]])
+        # THE NAME FINDS, THE ID ACTS: one question by name, and everything after it names the id.
+        self.assertEqual([one[-1] for one in self.verbs('inspect')], [held.runtime_name, held.runtime_id])
+        self.assertEqual((self.runtime_row(held), self.returned(held)), (('destroyed', None, 'retained'), True))
+        self.assertEqual(self.released(held)[::2], ('released', False))
+        self.assertEqual(self.verbs('start', 'run', 'create', 'stop'), [])
+        self.never_uncertain(held)
+
+    def test_a_created_container_its_client_starts_first_is_attached_running(self):
+        """The removal carries no force, so a container its own client starts just ahead of
+        it is not removed: the removal fails, Docker answers running, and it is attached."""
+        held = self.unreturned_integration('created')
+        self.start_before_rm = True
+        self.restarted(held)
+        self.assertEqual(list(self.names), [held.runtime_name])
+        self.assertEqual((self.runtime_row(held), self.returned(held)), (('running', held.runtime_id, 'pending'), True))
+        self.assertEqual(self.released(held), ('reserved', None, True))
+
+    # ACCEPTANCE 3: running (and exited).
+
+    def test_a_running_container_is_attached_and_nothing_is_started_twice(self):
+        """The engine started the container and the manager died before recording the
+        return. The tick finds it by name with this attempt's labels and attaches it;
+        the Run goes on, the one launch stays the only one, and capacity stays held."""
+        held = self.unreturned_integration()
+        self.assertEqual((self.runtime_row(held), self.returned(held)), (('start-requested', None, 'pending'), False))
+        self.restarted(held, ticks=3)
+        self.assertEqual((self.runtime_row(held), self.returned(held)), (('running', held.runtime_id, 'pending'), True))
+        self.assertEqual(self.released(held), ('reserved', None, True))
+        self.assertEqual(len(self.engine.starts), held.launches)
+        self.assertEqual(self.verbs('rm', 'run', 'create', 'start', 'stop'), [])
+        self.assertIsNone(held.control.operation_record(held.start + ':nothing-started'))
+        self.never_uncertain(held)
+
+    def test_an_exited_container_is_attached_stopped_for_the_ordinary_ending(self):
+        """Exited is an ordinary state: the container is attached as stopped, and what
+        ends a stopped integration is what always did (here the owner's ending)."""
+        held = self.unreturned_integration()
+        self.engine.stopped = True
+        self.restarted(held)
+        self.assertEqual((self.runtime_row(held)[:2], self.returned(held)), (('quiescent', held.runtime_id), True))
+        self.assertEqual(self.verbs('rm'), [])
+        self.never_uncertain(held)
+
+    # ACCEPTANCE 4: a live submitter.
+
+    def test_a_start_whose_submitter_is_alive_is_not_reconciled(self):
+        """While the process that submitted the start is still inside the submission, no
+        tick asks Docker anything or records anything about it; once it is gone the next
+        tick settles the start. `attempt resolve-start` refuses inside a live submission too."""
+        from tools import integration_worker
+        held = self.unreturned_integration('before-create')
+        # A SUBMISSION THAT ENDED, however it ended, is no longer marked as in flight.
+        self.assertNotIn(held.start, integration_worker._SUBMITTING)
+        integration_worker._SUBMITTING.add(held.start)
+        self.addCleanup(integration_worker._SUBMITTING.discard, held.start)
+        self.restarted(held, ticks=3)
+        self.assertEqual((self.runtime_row(held), self.returned(held), self.sent), (('start-requested', None, 'pending'), False, []))
+        self.assertEqual(self.refresh_reason(held), ([], []))
+        with self.assertRaises(ContractRefusal) as caught:
+            self.owner_resolve_start(held, request='under-a-live-submitter')
+        said = str(caught.exception)
+        self.assertIn('(pid %d) is still running and records the start\'s return itself' % os.getpid(), said)
+        # THE COMMAND IS DATA, complete, and repeats THIS request under the id it was made with.
+        self.names_no_command(said)
+        self.assertEqual(self.exits_of(caught.exception), [('settle', self.again(held, request='under-a-live-submitter')[1:-1])])
+        self.assertEqual((self.runtime_row(held), self.sent), (('start-requested', None, 'pending'), []))
+        integration_worker._SUBMITTING.discard(held.start)
+        self.restarted(held)
+        self.assertEqual(self.runtime_row(held), ('destroyed', None, 'retained'))
+
+    def test_only_this_incarnation_inside_its_submission_is_not_gone(self):
+        """Round 2: the submitter is the manager and the instance lock admits one. So a
+        launch record naming any other incarnation (another pid, start instant, boot or
+        pid namespace, a live process included, or no submitter at all) is GONE, and
+        `unknown` is only this incarnation while it is still inside the submission."""
+        from tools import integration_worker, stack
+        mine = integration_worker._submitter()
+        self.assertEqual((mine['pid'], mine['started']), (os.getpid(), stack._proc(os.getpid())[1]))
+        state = lambda submitter: integration_worker.submitter_state({'submitter': submitter}, 'runtime.start:x')
+        # THIS INCARNATION, its submission over: gone.
+        self.assertEqual(state(mine), 'gone')
+        integration_worker._SUBMITTING.add('runtime.start:x')
+        self.addCleanup(integration_worker._SUBMITTING.discard, 'runtime.start:x')
+        # THIS INCARNATION INSIDE THE SUBMISSION: the one state that is not gone.
+        self.assertEqual(state(mine), 'unknown')
+        # ANY OTHER INCARNATION IS GONE, whatever the kernel says of its process: this
+        # one's live parent, a later start instant, another boot, another pid namespace.
+        parent = dict(mine, pid=os.getppid(), started=stack._proc(os.getppid())[1])
+        for other in (parent, dict(mine, started=mine['started'] + 1), dict(mine, boot='another-boot'),
+                      dict(mine, pid_namespace='4:1'), dict(mine, started=None), None):
+            self.assertEqual(state(other), 'gone', other)
+        self.assertEqual(integration_worker.submitter_state({}, 'runtime.start:x'), 'gone')
+        # NO OTHER PROCESS IS ASKED ABOUT: the only one read is this incarnation's own.
+        with mock.patch.object(stack, '_proc', wraps=stack._proc) as asked:
+            self.assertEqual(state(parent), 'gone')
+        self.assertEqual({call.args[0] for call in asked.call_args_list}, {os.getpid()})
+
+    def test_a_start_submitted_by_another_incarnation_is_settled_with_no_owner_item(self):
+        """Round 2: there is no "submitter that cannot be checked". A launch record whose
+        submitter is another incarnation, here one in another pid namespace whose process
+        this one could never look up, is a start whose submitter is gone: the next tick
+        asks Docker by name and attaches the container, and status keeps no reason."""
+        from baton_v12.worker_manager.integration_retirement import launch_record_of
+        from tools import integration_worker
+        # THE START WAS JOURNALLED BY A MANAGER IN ANOTHER PID NAMESPACE (a containerised one, say).
+        elsewhere = dict(integration_worker._submitter(), pid_namespace='4:999', pid=1)
+        with mock.patch.object(integration_worker, '_submitter', return_value=elsewhere):
+            held = self.unreturned_integration()
+        self.assertEqual(launch_record_of(held.control, held.start)['submitter'], elsewhere)
+        self.restarted(held)
+        self.assertEqual((self.runtime_row(held), self.returned(held)), (('running', held.runtime_id, 'pending'), True))
+        self.assertEqual(self.refresh_reason(held), ([], []))
+        self.assertEqual(self.verbs('rm', 'run', 'create', 'start'), [])
+        self.never_uncertain(held)
+
+    # ACCEPTANCE 5: cancellation of 1-3.
+
+    def cancelled(self, launch):
+        """Cancel the Job of an unreturned start and let the serving manager carry it out."""
+        held = self.unreturned_integration(launch)
+        [waiting] = self.cancel(held)['waiting']
+        self.assertEqual((waiting['state'], '`' + waiting['command'] + '`'), ('start-settlement-pending', self.again(held)))
+        self.restarted(held, ticks=3)
+        self.assertEqual(self.names, {})
+        # ONLY A CONTAINER THAT RAN WAS EVER THIS ATTEMPT'S RUNTIME: one created and never started names none.
+        self.assertEqual(self.runtime_row(held), ('destroyed', held.runtime_id if launch is None else None, 'retained'))
+        self.assertEqual(self.released(held)[::2], ('released', False))
+        answer = self.cancel(held, 'cancel-status')
+        self.assertEqual(answer['cancellation']['shutdown'], 'complete')
+        self.assertNotIn('waiting', answer)
+        self.never_uncertain(held)
+        return held
+
+    def test_cancelling_a_start_that_created_nothing_ends_it_with_no_removal(self):
+        held = self.cancelled('before-create')
+        self.assertEqual(self.verbs('rm', 'stop'), [])
+
+    def test_cancelling_a_created_never_started_container_removes_it_by_its_id(self):
+        """Removed once, by the id its inspection answered, by the cancellation (committed
+        before any reconciliation, so with force). It never ran, so it names no runtime."""
+        held = self.cancelled('created')
+        [removal] = self.verbs('rm')
+        self.assertEqual((removal[1], removal[-2:]), ('rm', ['--volumes', held.runtime_id]))
+        self.assertEqual(len(self.removed), 1)
+
+    def test_cancelling_a_running_unreturned_container_removes_it_by_its_id_and_keeps_its_log(self):
+        """Absent after the forced removal means destroyed; the log was kept before the
+        removal, so the ending retains it. The log and the removal both name the inspected id."""
+        held = self.cancelled(None)
+        self.assertEqual([one[1:] for one in self.verbs('rm')][:1], [['rm', '--force', '--volumes', held.runtime_id]])
+        self.assertEqual({one[-1] for one in self.verbs('logs', 'rm')}, {held.runtime_id})
+        self.assertLess(self.sent.index(self.verbs('logs')[0]), self.sent.index(self.verbs('rm')[0]))
+        [place] = pathlib.Path(self.root).rglob('runtime-log-*.json')
+        log = json.loads(place.read_text())
+        self.assertEqual((log['runtime_id'], 'log_unavailable' in log), (held.runtime_id, False))
+
+    def test_cancelling_an_attached_running_integration_removes_it_by_its_id(self):
+        """The same cancellation for a start that was already attached: fenced, stopped,
+        then removed by the id its inspection answered; absent means destroyed and released."""
+        held = self.unreturned_integration()
+        self.restarted(held)
+        self.assertEqual(self.runtime_row(held), ('running', held.runtime_id, 'pending'))
+        del self.sent[:]
+        self.cancel(held)
+        self.restarted(held, ticks=3)
+        self.assertEqual((self.names, self.runtime_row(held)), ({}, ('destroyed', held.runtime_id, 'retained')))
+        self.assertEqual([one[1:] for one in self.verbs('rm')][:1], [['rm', '--force', '--volumes', held.runtime_id]])
+        self.assertEqual({one[-1] for one in self.verbs('logs', 'rm')}, {held.runtime_id})
+        self.assertEqual(self.released(held)[::2], ('released', False))
+        self.assertEqual(self.cancel(held, 'cancel-status')['cancellation']['shutdown'], 'complete')
+
+    # ACCEPTANCE 7: a foreign holder of our name.
+
+    def test_a_foreign_container_under_our_name_is_an_owner_item_and_is_never_touched(self):
+        """Something that does not carry this attempt's labels holds the start's name.
+        Baton records nothing and removes nothing, cancelled or not; the reason status
+        keeps names the exact inspect and rm commands; once the owner removed it, the
+        next tick settles the start."""
+        held = self.unreturned_integration('before-create')
+        foreign = {'id': 'foreign-1', 'labels': {'baton.v12.runtime_attempt_id': 'someone-else', 'com.example': 'x'}, 'pending': False, 'foreign': True}
+        self.names[held.runtime_name] = dict(foreign)
+        self.restarted(held, ticks=2)
+        self.assertEqual((self.runtime_row(held), self.returned(held)), (('start-requested', None, 'pending'), False))
+        self.assertEqual(self.released(held), ('reserved', None, True))
+        recorded, shown = self.refresh_reason(held)
+        inspect, remove = 'docker inspect ' + held.runtime_name, 'docker rm ' + held.runtime_name
+        # THE TWO ENGINE COMMANDS ARE DATA on the published reason, and its prose names neither.
+        self.assertEqual((self.reason_exits, self.reason_commands), ([('inspect', inspect), ('remove', remove)], [inspect, remove]))
+        for said in (recorded[0], shown[0]):
+            self.names_no_command(said)
+        self.assertIn('a container that is not this attempt\'s', recorded[0])
+        self.assertIn('Baton does not touch it and records nothing', recorded[0])
+        # THE OWNER COMMAND IS THE SAME RECONCILER: it refuses the same way.
+        with self.assertRaises(ContractRefusal) as caught:
+            self.owner_resolve_start(held, request='foreign')
+        self.assertEqual(self.exits_of(caught.exception), [('inspect', inspect), ('remove', remove)])
+        # A CANCELLATION DOES NOT REMOVE IT EITHER.
+        self.cancel(held)
+        self.restarted(held, ticks=3)
+        self.assertEqual(self.names, {held.runtime_name: foreign})
+        self.assertEqual(self.verbs('rm', 'stop', 'kill'), [])
+        self.assertEqual(self.runtime_row(held)[1:], (None, 'pending'))
+        # THE OWNER REMOVED IT: the next tick settles the start and the reason is gone.
+        del self.names[held.runtime_name]
+        self.restarted(held, ticks=2)
+        self.assertEqual(self.runtime_row(held), ('destroyed', None, 'retained'))
+        self.assertEqual(self.released(held)[::2], ('released', False))
+        self.assertEqual(self.refresh_reason(held), ([], []))
+        self.never_uncertain(held)
+
+    # ACCEPTANCE 8: a legacy start with no journalled name.
+
+    def test_a_legacy_start_without_a_journalled_name_is_an_owner_item_whose_command_parses(self):
+        """A start journalled before container names were names no runtime and has no
+        launch record. The serving manager does not settle it and asks Docker nothing;
+        its reason names one complete installed command, which parses and, run by the
+        owner, settles the start by the name every launch derives from the start."""
+        held = self.unreturned_integration(journalled=False)
+        self.assertIsNone(held.control.operation_record(held.start + ':launch-name:1'))
+        self.restarted(held, ticks=2)
+        self.assertEqual((self.runtime_row(held), self.returned(held), self.sent), (('start-requested', None, 'pending'), False, []))
+        recorded, shown = self.refresh_reason(held)
+        self.assertIn('was journalled before Baton journalled container names', recorded[0])
+        inspect, command = 'docker inspect ' + held.runtime_name, self.again(held)[1:-1]
+        # ITS COMMANDS ARE DATA: the published reason carries them, and neither sentence names one.
+        self.assertEqual((self.reason_exits, self.reason_commands), ([('inspect', inspect), ('settle', command)], [inspect, command]))
+        for said in (recorded[0], shown[0]):
+            self.names_no_command(said)
+        # RUN EXACTLY AS PRINTED, it settles the start.
+        self.assertEqual(self.follow(command)[0], 0)
+        resolved = json.loads(self.answer)['start_resolution']
+        self.assertEqual((resolved['outcome'], resolved['runtime_id'], resolved['execution_runtime']), ('attached', held.runtime_id, 'running'))
+        self.assertEqual((self.runtime_row(held), self.returned(held)), (('running', held.runtime_id, 'pending'), True))
+        # ATTACHED, a legacy start is asked about by its recorded id from then on.
+        del self.sent[:]
+        self.restarted(held)
+        self.assertEqual([one[-1] for one in self.verbs('inspect')], [held.runtime_id])
+        self.assertEqual(self.refresh_reason(held), ([], []))
+
+    def test_a_legacy_start_whose_journal_cannot_be_read_back_has_no_supported_command(self):
+        from baton_v12.worker_manager import attempts
+        held = self.unreturned_integration('before-create', journalled=False)
+        with mock.patch.object(attempts, '_runtime_labels', return_value=dict(attempts._runtime_labels(
+                attempts._require_attempt(held.control, held.integration_attempt)), runtime_attempt_id='another')):
+            with self.assertRaises(ContractRefusal) as caught:
+                self.owner_resolve_start(held, request='unreadable')
+        said = str(caught.exception)
+        self.assertIn('no supported command settles this start', said)
+        self.assertEqual(self.exits_of(caught.exception), [('find', 'docker ps --all --no-trunc --filter label=baton.v12.runtime_attempt_id=another')])
+        self.assertEqual((self.runtime_row(held), self.sent), (('start-requested', None, 'pending'), []))
+
+    # ACCEPTANCE 9: a restart at every step.
+
+    def interrupted(self, held, point):
+        """One reconciling tick whose process dies at `point`, then a restart that finishes it."""
+        from contextlib import ExitStack
+        from baton_v12.worker_manager import attempts, integration_retirement
+        from tools import integration_worker
+        real_nothing, real_absent = integration_retirement._record_nothing_started, integration_retirement._record_absent
+
+        def after(real):
+            def act(*operands, **members):
+                real(*operands, **members)
+                raise self.SubmitterDied(point)
+            return act
+
+        def die(*_operands, **_members):
+            raise self.SubmitterDied(point)
+        with ExitStack() as dying:
+            if type(point) is tuple:
+                self.dies = point
+            elif point == 'after-recorded':
+                dying.enter_context(mock.patch.object(integration_retirement, '_record_nothing_started', after(real_nothing)))
+                dying.enter_context(mock.patch.object(integration_retirement, '_record_absent', after(real_absent)))
+            elif point == 'before-returned':
+                dying.enter_context(mock.patch.object(attempts, '_record_start_returned', die))
+            elif point == 'before-ending':
+                dying.enter_context(mock.patch.object(integration_worker.IntegrationRuntimePort, '_end_reconciled', die))
+            elif point == 'inside-ending':
+                dying.enter_context(mock.patch.object(integration_retirement, '_release_nothing_started', die))
+                dying.enter_context(mock.patch.object(integration_worker.IntegrationRuntimePort, '_retain_runtime_log', die))
+            with self.assertRaises(self.SubmitterDied):
+                self.restarted(held, ticks=3)
+        self.restarted(held, ticks=3)
+
+    def restart_of_a_created_container(self, point):
+        """ACCEPTANCE 9 over acceptance 2: the reconciling process dies at `point`; the
+        restart decides again from the journal and Docker. One container was removed
+        once, the start is recorded not started and returned, the lane and the capacity
+        came back, and nothing was launched again."""
+        held = self.unreturned_integration('created')
+        self.interrupted(held, point)
+        self.assertEqual((self.names, self.runtime_row(held), self.returned(held)), ({}, ('destroyed', None, 'retained'), True))
+        self.assertEqual(self.released(held)[::2], ('released', False))
+        self.assertEqual((len(self.removed), len(self.engine.starts)), (1, held.launches))
+        self.assertEqual(held.control.operation_record(held.start + ':nothing-started')['state'], 'committed')
+        self.never_uncertain(held)
+
+    def test_a_restart_before_the_removal_of_a_created_container_removes_it_once(self):
+        self.restart_of_a_created_container(('rm', 'before'))
+
+    def test_a_restart_after_the_removal_of_a_created_container_does_not_remove_again(self):
+        self.restart_of_a_created_container(('rm', 'after'))
+        self.assertEqual(len(self.verbs('rm')), 1)
+
+    def test_a_restart_after_not_started_is_recorded_finishes_the_ending(self):
+        self.restart_of_a_created_container('after-recorded')
+        self.assertEqual(len(self.verbs('rm')), 1)
+
+    def test_a_restart_before_the_returned_record_of_a_not_started_start_writes_it(self):
+        self.restart_of_a_created_container('before-returned')
+        self.assertEqual(len(self.verbs('rm')), 1)
+
+    def test_a_restart_before_the_ending_of_a_not_started_start_ends_it(self):
+        self.restart_of_a_created_container('before-ending')
+        self.assertEqual(len(self.verbs('rm')), 1)
+
+    def test_a_restart_inside_the_ending_of_a_not_started_start_resumes_it(self):
+        self.restart_of_a_created_container('inside-ending')
+        self.assertEqual(len(self.verbs('rm')), 1)
+
+    def restart_of_a_running_container(self, point):
+        """ACCEPTANCE 9 over acceptance 3: the restart attaches the same container and starts nothing."""
+        held = self.unreturned_integration()
+        self.interrupted(held, point)
+        self.assertEqual((self.runtime_row(held), self.returned(held)), (('running', held.runtime_id, 'pending'), True))
+        self.assertEqual((len(self.engine.starts), self.verbs('rm', 'run', 'create', 'start')), (held.launches, []))
+        self.never_uncertain(held)
+
+    def test_a_restart_right_after_the_inspection_of_a_running_container_attaches_it_once(self):
+        self.restart_of_a_running_container(('inspect', 'after'))
+
+    def test_a_restart_before_the_returned_record_of_a_running_container_attaches_it_once(self):
+        self.restart_of_a_running_container('before-returned')
+
+    def restart_of_a_cancellation(self, point):
+        """ACCEPTANCE 9 over acceptance 5: the cancelling process dies at `point`; the
+        restart finishes the cancellation with one container removed, one ending, one release."""
+        held = self.unreturned_integration()
+        self.restarted(held)
+        self.assertEqual(self.runtime_row(held), ('running', held.runtime_id, 'pending'))
+        del self.sent[:]
+        self.cancel(held)
+        self.interrupted(held, point)
+        self.assertEqual((self.names, self.runtime_row(held)), ({}, ('destroyed', held.runtime_id, 'retained')))
+        self.assertEqual(self.released(held)[::2], ('released', False))
+        self.assertEqual((self.removed, len(self.engine.starts)), ({held.runtime_id}, held.launches))
+        self.assertEqual(self.cancel(held, 'cancel-status')['cancellation']['shutdown'], 'complete')
+        self.never_uncertain(held)
+
+    def test_a_restart_before_the_forced_removal_of_a_cancellation_removes_once(self):
+        self.restart_of_a_cancellation(('rm', 'before'))
+
+    def test_a_restart_after_the_forced_removal_of_a_cancellation_records_the_absence(self):
+        self.restart_of_a_cancellation(('rm', 'after'))
+
+    def test_a_restart_after_a_cancelled_absence_is_recorded_finishes_the_ending(self):
+        self.restart_of_a_cancellation('after-recorded')
+
+    def test_a_restart_before_the_ending_of_a_cancellation_ends_it(self):
+        self.restart_of_a_cancellation('before-ending')
+
+    def test_a_restart_inside_the_ending_of_a_cancellation_resumes_it(self):
+        self.restart_of_a_cancellation('inside-ending')
+
+    # What the reconciler does when Docker cannot answer, and for a start that failed in its own call.
+
+    def test_an_engine_that_does_not_answer_records_nothing_and_keeps_its_reason(self):
+        """The engine not answering is not an answer: nothing is recorded (never
+        `uncertain`), the stage keeps the reason with the exact command, and the first
+        tick the engine answers settles the start and clears the reason."""
+        held = self.unreturned_integration()
+        self.down = 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?'
+        self.restarted(held, ticks=2)
+        self.assertEqual((self.runtime_row(held), self.returned(held)), (('start-requested', None, 'pending'), False))
+        recorded, shown = self.refresh_reason(held)
+        self.assertIn('the engine did not answer for this integration start\'s container, so nothing is recorded', recorded[0])
+        self.assertIn('Cannot connect to the Docker daemon', recorded[0])
+        commands = ['docker inspect ' + held.runtime_name, self.again(held)[1:-1]]
+        self.assertEqual((self.reason_exits, self.reason_commands), (list(zip(('inspect', 'settle'), commands)), commands))
+        self.down = None
+        self.assertEqual(self.refresh_reason(held), ([], []))
+        self.assertEqual(self.runtime_row(held), ('running', held.runtime_id, 'pending'))
+        self.never_uncertain(held)
+
+    def test_a_refresh_reason_is_cleared_only_by_a_refresh_the_engine_answered(self):
+        """A2/A3, kept: a tick that asked the engine nothing (this incarnation is still submitting)
+        clears no outstanding reason; the first answered refresh does."""
+        from tools import integration_worker
+        held = self.unreturned_integration()
+        self.down = 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?'
+        self.restarted(held)
+        recorded, shown = self.refresh_reason(held)
+        self.assertEqual((len(recorded), len(shown)), (1, 1))
+        del self.sent[:]
+        with mock.patch.object(integration_worker, 'submitter_state', return_value='unknown'):
+            self.assertEqual(self.refresh_reason(held), (recorded, shown))
+        self.assertEqual(self.sent, [])
+        self.down = None
+        self.assertEqual(self.refresh_reason(held), ([], []))
+        self.assertEqual(self.runtime_row(held), ('running', held.runtime_id, 'pending'))
+
+    def test_a_start_that_faulted_in_its_own_call_is_settled_by_that_call(self):
+        """The submitter is alive and its call returned with a fault before any create:
+        it records the return, asks Docker by name, is told nothing exists, and records
+        "nothing started" with the fault as the start's failure. Nothing waits for a tick."""
+        from baton_v12.worker_manager import attempts
+        held = self.unreturned_integration('fault')
+        self.assertEqual((self.runtime_row(held), self.returned(held)), (('destroyed', None, 'retained'), True))
+        failure = attempts.attempt_start_failure_of(held.control, held.integration_attempt)
+        self.assertEqual((failure['failure']['kind'], failure['failure']['fault'], failure['runtime_id'], failure['execution_runtime']),
+                         ('fault', 'EngineFault', None, 'destroyed'))
+        self.never_uncertain(held)
+        self.restarted(held, ticks=2)
+        self.assertEqual(self.released(held)[::2], ('released', False))
+        self.assertEqual((self.sent, self.runtime_row(held)), ([], ('destroyed', None, 'retained')))
+
+    def test_a_fault_that_left_a_created_container_removes_it_and_records_nothing_started(self):
+        held = self.unreturned_integration('fault-created')
+        self.assertEqual((self.names, self.runtime_row(held), self.returned(held)), ({}, ('destroyed', None, 'retained'), True))
+        self.assertEqual(len(self.removed), 1)
+        self.never_uncertain(held)
+
+    def test_a_legacy_uncertain_integration_row_is_settled_from_dockers_answer(self):
+        """A row an earlier build recorded `uncertain` leaves it on Docker's answer by
+        name, with no owner confirmation: absent with no runtime id is "nothing started",
+        and an attached runtime Docker reports absent is destroyed."""
+        from baton_v12.worker_manager import attempts
+        held = self.unreturned_integration('before-create')
+        attempts.observe(held.control, attempt_id=held.integration_attempt, axis='execution_runtime', value='uncertain')
+        self.restarted(held)
+        self.assertEqual((self.runtime_row(held), self.returned(held)), (('destroyed', None, 'retained'), True))
+        self.assertEqual(self.released(held)[::2], ('released', False))
+
+    def test_an_attached_container_removed_behind_baton_is_destroyed_and_ends_with_its_log_unavailable(self):
+        """Docker is the truth for an attached runtime too: reported absent by name it is
+        destroyed (a legacy `uncertain` row included), nothing confirms the absence, and
+        the owner's ending records that the log could not be captured."""
+        from baton_v12.worker_manager import attempts
+        held = self.unreturned_integration()
+        self.restarted(held)
+        attempts.observe(held.control, attempt_id=held.integration_attempt, axis='execution_runtime', value='uncertain')
+        # SOMEBODY ELSE REMOVES IT, with the engine's own command.
+        self.assertEqual(self.engine(['docker', 'rm', '--force', held.runtime_name])['status'], 0)
+        del self.sent[:]
+        self.restarted(held)
+        self.assertEqual(self.verbs('rm', 'stop'), [])
+        self.assertEqual(self.runtime_row(held), ('destroyed', held.runtime_id, 'pending'))
+        ended = self.owner_end_integration(held)
+        self.assertEqual((ended['allocation']['allocation_state'], ended['allocation']['release_reason']), ('released', 'cleanup-retained'))
+        self.assertEqual(self.runtime_row(held), ('destroyed', held.runtime_id, 'retained'))
+        [place] = pathlib.Path(self.root).rglob('runtime-log-*.json')
+        log = json.loads(place.read_text())
+        self.assertIsNone(log['stdout'])
+        self.assertIn('absent before its log was captured', log['log_unavailable'])
+
+    def test_a_not_started_attempt_the_scheduler_already_released_is_ended_over_that_release(self):
+        """The reconciler recorded "nothing started" and its ending did not run in that
+        tick. The scheduler releases the capacity as launch-failed-before-runtime on the
+        positive non-submission (A1); status offers the ending; the ending reuses that
+        release and gives the lane back."""
+        from tools import integration_worker
+        held = self.unreturned_integration('before-create')
+        with mock.patch.object(integration_worker.IntegrationRuntimePort, '_end_reconciled', lambda port, attempt_id: None):
+            self.restarted(held, ticks=2)
+            self.assertEqual(self.runtime_row(held), ('destroyed', None, 'pending'))
+            self.assertEqual(self.released(held), ('released', 'launch-failed-before-runtime', True))
+            reason, command = self.status_action(held)
+        self.assertEqual((reason, '`' + command + '`'),
+                         ('Integration start started nothing; end the attempt to retire and release it', self.again(held, 'end-integration')))
+        # RUN EXACTLY AS PRINTED, it ends the attempt; repeated, it answers the same ending.
+        self.assertEqual(self.follow(command)[0], 0)
+        ended = json.loads(self.answer)
+        self.assertEqual(ended['allocation']['release_reason'], 'launch-failed-before-runtime')
+        self.assertEqual((self.runtime_row(held), self.released(held)), (('destroyed', None, 'retained'), ('released', 'launch-failed-before-runtime', False)))
+        self.assertEqual((self.follow(command)[0], json.loads(self.answer)), (0, ended))
+
+    def test_the_settlement_removal_never_takes_a_direct_integration(self):
+        """`run settlement-preview` and `run settlement-remove` are not an integration's
+        commands: both refuse and name the integration's own complete command, whatever
+        the runtime reads, so there is no dead end and no owner absence confirmation."""
+        from tools import single_worker, stopped_settlement
+        from baton_v12.worker_manager import attempts, intake
+        held = self.unreturned_integration()
+
+        def previewed():
+            with mock.patch.object(single_worker, 'effective_engine_run', return_value=self.engine), self.assertRaises(ContractRefusal) as caught:
+                stopped_settlement.preview_removal(held.places['instance'], job_id='job-a', attempt_id=held.integration_attempt, clock=lambda: NOW)
+            return caught.exception
+        refused = previewed()
+        self.assertIn("is recorded 'start-requested' and is not settled by this removal", str(refused))
+        self.assertEqual(self.exits_of(refused), [('settle', self.again(held)[1:-1])])
+        # WHAT THE USER SEES for that command: the refusal, then the one command on its own line, which runs as printed.
+        status, line, commands = self.seen(['run', 'settlement-preview', 'job-a', '--instance', held.places['instance'], '--attempt', held.integration_attempt])
+        self.assertEqual((status, commands), (1, [self.again(held)[1:-1]]))
+        self.assertIn('is not settled by this removal', line)
+        self.assertEqual((self.follow(commands[0])[0], self.runtime_row(held)), (0, ('running', held.runtime_id, 'pending')))
+        self.restarted(held)
+        attempts.observe(held.control, attempt_id=held.integration_attempt, axis='execution_runtime', value='uncertain')
+        self.assertEqual(self.exits_of(previewed()), [('settle', self.again(held)[1:-1])])
+        self.engine.stopped = True
+        self.restarted(held)
+        self.assertEqual(self.runtime_row(held)[0], 'quiescent')
+        refused = previewed()
+        self.assertIn('is retired and released by its own ending, never by this removal', str(refused))
+        self.assertEqual(self.exits_of(refused), [('end', self.again(held, 'end-integration')[1:-1])])
+        self.assertIsNone(intake.abandonment_declared(held.control, attempt_id=held.integration_attempt))
+        self.assertEqual(self.sent.count(['docker', 'info']), 0)
+        # A MANAGED deployment keeps its ordinary removal: its integration is not owner-ended.
+        self.assertFalse(stopped_settlement._direct_integration(dict(held.configuration, integration_preparation=True), {'kind': 'integration'}))
+        # RUN EXACTLY AS PRINTED, the integration's own ending retires it.
+        self.assertEqual((self.follow(self.exits_of(refused)[0][1])[0], self.runtime_row(held)), (0, ('destroyed', held.runtime_id, 'retained')))
+
+    # -- 05L-D ROUND 2 (review 2026-12-17T05-04-20Z) --------------------------------------
+
+    # ITEM 5: a cancellation is committed before any reconciliation that can record `destroyed`.
+
+    def test_a_cancelled_integration_whose_container_disappeared_is_ended_as_cancelled(self):
+        """The Job is cancelled and its attached container disappears before the manager's
+        next tick. The tick commits the attempt's cancellation (Authority fence, then the
+        local cancellation) BEFORE it reconciles, so the absence ends the attempt through
+        the cancellation: cleanup committed, capacity released, nothing left pending."""
+        held = self.unreturned_integration()
+        self.restarted(held)
+        self.assertEqual(self.runtime_row(held), ('running', held.runtime_id, 'pending'))
+        self.cancel(held)
+        self.assertFalse(self.cancellation_committed(held))
+        # IT DISAPPEARS just before the cancellation sweep: somebody removed it with the engine's own command.
+        self.assertEqual(self.engine(['docker', 'rm', '--force', held.runtime_name])['status'], 0)
+        del self.sent[:]
+        self.restarted(held)
+        self.assertTrue(self.cancellation_committed(held))
+        self.assertEqual(self.authority_state(), (None, None))
+        self.assertEqual(self.runtime_row(held), ('destroyed', held.runtime_id, 'retained'))
+        self.assertEqual(self.released(held)[::2], ('released', False))
+        self.assertEqual(self.verbs('rm'), [])
+        answer = self.cancel(held, 'cancel-status')
+        self.assertEqual(answer['cancellation']['shutdown'], 'complete')
+        self.assertNotIn('waiting', answer)
+        self.assertEqual(self.refresh_reason(held), ([], []))
+        self.never_uncertain(held)
+
+    def test_a_cancellation_after_the_absence_was_recorded_is_committed_and_names_the_ending(self):
+        """The other order: the container disappeared with NO cancellation pending, so a tick
+        recorded the attached runtime `destroyed` and held the target for the owner. The
+        Job is cancelled only then. The cancellation pass skips a destroyed runtime, so
+        the next tick's reconciliation commits the cancellation itself (fence, then the
+        journalled cancellation); the held target's evidence is kept, `job cancel` names
+        the one command that ends it, and that command ends it."""
+        from baton_v12.integration import entries_of
+        held = self.unreturned_integration()
+        self.restarted(held)
+        self.assertEqual(self.engine(['docker', 'rm', '--force', held.runtime_name])['status'], 0)
+        self.restarted(held)
+        self.assertEqual(self.runtime_row(held), ('destroyed', held.runtime_id, 'pending'))
+        self.cancel(held)
+        del self.sent[:]
+        self.restarted(held, ticks=2)
+        self.assertEqual((self.cancellation_committed(held), self.authority_state()[0]), (True, None))
+        held.recompose()
+        try:
+            deployment = self.deployment_of(held)
+            [entry] = entries_of(deployment.integration, deployment.given['canonical_target_id'])
+        finally:
+            held.composed.close()
+        self.assertEqual((entry['state'], self.runtime_row(held)), ('held', ('destroyed', held.runtime_id, 'pending')))
+        self.assertEqual(self.verbs('rm', 'stop', 'kill'), [])
+        [waiting] = self.cancel(held, 'cancel-status')['waiting']
+        self.assertEqual((waiting['state'], '`' + waiting['command'] + '`'), ('ending-pending', self.again(held, 'end-integration')))
+        self.owner_end_integration(held)
+        self.assertEqual((self.runtime_row(held), self.authority_state()), (('destroyed', held.runtime_id, 'retained'), (None, None)))
+        self.restarted(held)
+        self.assertEqual(self.released(held)[::2], ('released', False))
+        self.assertEqual(self.cancel(held, 'cancel-status')['cancellation']['shutdown'], 'complete')
+
+    # ITEM 7: one ownership check, on every inspection.
+
+    def test_a_foreign_container_taking_the_name_after_a_removal_is_never_asked_about_or_touched(self):
+        """The reconciler removes this start's created container, and something foreign
+        takes the freed name before the second inspection. Round 3 (the id rule): that
+        inspection asks for the ID that was removed, which Docker answers is absent, so
+        the start is settled "nothing started". The new holder of the name is not this
+        attempt's business: it is never asked about, never attached and never removed."""
+        held = self.unreturned_integration('created')
+        self.takes_name = dict(self.FOREIGN)
+        self.restarted(held, ticks=2)
+        self.assertEqual((self.names, self.removed), ({held.runtime_name: self.FOREIGN}, {held.runtime_id}))
+        self.assertEqual((self.runtime_row(held), self.returned(held)), (('destroyed', None, 'retained'), True))
+        self.assertEqual(self.released(held)[::2], ('released', False))
+        self.assertEqual([one[-1] for one in self.verbs('rm')], [held.runtime_id])
+        self.assertEqual([one[-1] for one in self.verbs('inspect')], [held.runtime_name, held.runtime_id])
+        self.assertEqual(self.refresh_reason(held), ([], []))
+        self.assertEqual(self.names, {held.runtime_name: self.FOREIGN})
+        self.never_uncertain(held)
+
+    def test_a_cancellation_never_touches_a_foreign_container_that_took_the_name(self):
+        """The same after a cancellation's forced removal: the second inspection asks for
+        the removed id, so the cancellation ends, and what then holds the name is untouched."""
+        held = self.unreturned_integration()
+        self.restarted(held)
+        self.cancel(held)
+        self.takes_name = dict(self.FOREIGN)
+        del self.sent[:]
+        self.restarted(held, ticks=2)
+        self.assertEqual((self.names, self.removed), ({held.runtime_name: self.FOREIGN}, {held.runtime_id}))
+        self.assertEqual(self.runtime_row(held), ('destroyed', held.runtime_id, 'retained'))
+        self.assertEqual({one[-1] for one in self.verbs('logs', 'rm')}, {held.runtime_id})
+        self.assertEqual(self.released(held)[::2], ('released', False))
+        self.assertEqual(self.refresh_reason(held), ([], []))
+        self.assertEqual(self.names, {held.runtime_name: self.FOREIGN})
+
+    def test_every_inspection_of_the_reconciler_goes_through_the_one_ownership_check(self):
+        """The check itself: a container is answered only under this start's name, with this
+        attempt's labels, and (once attached) this attempt's runtime id; else it refuses."""
+        from baton_v12.worker_manager import attempts
+        held = self.unreturned_integration()
+        row = attempts._require_attempt(held.control, held.integration_attempt)
+        held.recompose()
+        try:
+            port = self.reconciling_port(held)
+            found = port._named_container(held.runtime_name, row, ('', []))
+            self.assertEqual((found['id'], found['running']), (held.runtime_id, True))
+            # ASKED AGAIN BY THE ID IT ANSWERED (round 3), it is the same check and the same container.
+            self.assertEqual(port._named_container(held.runtime_id, row, ('', [])), found)
+            ours = self.names[held.runtime_name]
+            for wrong in (dict(ours, labels=dict(ours['labels'], **{'baton.v12.runtime_attempt_id': 'another-attempt'}), foreign=True),
+                          dict(ours, labels={key: value for key, value in ours['labels'].items() if key != sorted(ours['labels'])[0]}, foreign=True),
+                          dict(ours, id='another-container', foreign=True)):
+                self.names[held.runtime_name] = wrong
+                attached = dict(row, runtime_id=held.runtime_id) if wrong['id'] != held.runtime_id else row
+                with self.assertRaises(ContractRefusal) as caught:
+                    port._named_container(held.runtime_name, attached, ('', []))
+                self.assertIn('Baton does not touch it and records nothing', str(caught.exception))
+                self.assertEqual(self.exits_of(caught.exception), [('inspect', 'docker inspect ' + held.runtime_name), ('remove', 'docker rm ' + held.runtime_name)])
+            del self.names[held.runtime_name]
+            self.assertIsNone(port._named_container(held.runtime_name, row, ('', [])))
+            self.assertIsNone(port._named_container(held.runtime_id, row, ('', [])))
+        finally:
+            held.composed.close()
+
+    # ITEM 9: cleanup and the gate discharge are one journalled step.
+
+    def test_a_stop_between_cleanup_and_the_gate_discharge_is_discharged_on_the_next_tick(self):
+        """The manager stops after an ending committed its cleanup and before the Authority
+        gate was discharged. The cleanup's own write journalled the discharge as owed, so
+        the next tick pays it, for an attempt that is already retained, and repeats
+        nothing else: no engine command, no second retirement, no second release."""
+        from baton_v12.worker_manager import integration_retirement
+        from baton_v12.worker_manager.authority_port import AuthorityPort
+        held = self.unreturned_integration('before-create')
+
+        def die(*_operands, **_members):
+            raise self.SubmitterDied('after the cleanup, before the gate discharge')
+        with mock.patch.object(integration_retirement, '_discharge', die), self.assertRaises(self.SubmitterDied):
+            self.restarted(held)
+        self.assertEqual(self.runtime_row(held), ('destroyed', None, 'retained'))
+        retirement = 'runtime.integration-retirement:' + held.integration_attempt
+        self.assertEqual(held.control.operation_record(retirement)['state'], 'committed')
+        self.assertIsNone(held.control.operation_record(retirement + ':discharge'))
+        self.assertIsNotNone(self.authority_state()[1])
+        journal = len(held.control.operation_ids('runtime.integration-retirement'))
+        del self.sent[:]
+        self.restarted(held)
+        self.assertEqual(self.authority_state(), (None, None))
+        self.assertEqual(held.control.operation_record(retirement + ':discharge')['state'], 'committed')
+        self.assertEqual((self.sent, len(held.control.operation_ids('runtime.integration-retirement'))), ([], journal))
+        self.assertEqual(self.released(held)[::2], ('released', False))
+        # AND ONCE: a later tick reads the discharge back and asks the Authority nothing.
+        with mock.patch.object(AuthorityPort, 'satisfy_gate', side_effect=AssertionError('discharged twice')):
+            self.restarted(held, ticks=2)
+        self.assertEqual(self.runtime_row(held), ('destroyed', None, 'retained'))
+
+    def test_an_owner_ending_stopped_before_its_gate_discharge_is_discharged_by_the_manager(self):
+        """The same debt left by the owner's own `attempt end-integration` of a held target:
+        the command stops after its cleanup and before the discharge. The manager's next
+        resume discharges the gate; the owner repeats nothing."""
+        from baton_v12.worker_manager import integration_retirement
+        held = self.unreturned_integration()
+        self.engine.stopped = True
+        self.restarted(held, ticks=2)
+        self.assertEqual(self.runtime_row(held), ('quiescent', held.runtime_id, 'pending'))
+
+        def die(*_operands, **_members):
+            raise self.SubmitterDied('after the cleanup, before the gate discharge')
+        with mock.patch.object(integration_retirement, '_discharge', die), self.assertRaises(self.SubmitterDied):
+            self.owner_end_integration(held)
+        self.assertEqual(self.runtime_row(held), ('destroyed', held.runtime_id, 'retained'))
+        self.assertIsNotNone(self.authority_state()[1])
+        del self.sent[:]
+        self.restarted(held)
+        self.assertEqual((self.authority_state(), self.sent), ((None, None), []))
+        discharge = 'runtime.integration-retirement:' + held.integration_attempt + ':discharge'
+        self.assertEqual(held.control.operation_record(discharge)['state'], 'committed')
+
+    def test_the_cleanup_write_journals_the_gate_discharge_as_owed(self):
+        """ONE journalled step: the transaction that commits the cleanup is the one that
+        records the discharge owed, naming that retirement."""
+        from baton_v12.worker_manager import integration_retirement
+        held = self.unreturned_integration('before-create')
+        with mock.patch.object(integration_retirement, '_discharge', lambda *_operands, **_members: None):
+            self.restarted(held)
+        retirement = 'runtime.integration-retirement:' + held.integration_attempt
+        owed = held.control.operation_record(retirement + ':discharge-owed')
+        self.assertEqual((owed['kind'], owed['state']), ('runtime.integration-retirement.discharge-owed', 'committed'))
+        document = json.loads(owed['result'])
+        self.assertEqual((document['gate_discharge'], document['cleanup_operation']['operation_id'], document['operands']['attempt_id']),
+                         ('owed', retirement, held.integration_attempt))
+        self.assertEqual(self.runtime_row(held), ('destroyed', None, 'retained'))
+        self.assertIsNotNone(self.authority_state()[1])
+
+    # K: a cancellation never swallows a refusal.
+
+    def differing_log(self, held):
+        """A log already kept for this runtime under another retention policy. Answers its path."""
+        from baton_v12.contracts import digest
+        held.recompose()
+        try:
+            home = self.reconciling_port(held)._bundle_home
+        finally:
+            held.composed.close()
+        place = pathlib.Path(home) / ('runtime-log-' + digest(held.runtime_id)[7:] + '.json')
+        place.write_text(json.dumps({'attempt_id': held.integration_attempt, 'runtime_id': held.runtime_id,
+                                     'retention_policy_digest': 'sha256:' + 'f' * 64, 'stdout': 'another policy kept this', 'stderr': ''}))
+        return place
+
+    def set_aside(self, command, place, kept):
+        """Run the refusal's first command as printed: the differing log is kept, under another name."""
+        import shlex
+        import subprocess
+        self.assertEqual(shlex.split(command), ['mv', '--backup=numbered', '--', str(place), str(place) + '.set-aside'])
+        subprocess.run(shlex.split(command), check=True, timeout=10)
+        self.assertEqual((place.exists(), pathlib.Path(str(place) + '.set-aside').read_bytes()), (False, kept))
+
+    def test_a_cancellation_never_swallows_a_retained_log_refusal(self):
+        """A retained log that names another identity than this cancelled container's
+        refuses. The refusal leaves the reconciler as a refusal: the container is not
+        removed, nothing is written about the runtime, and status keeps the reason.
+        Round 4: its commands lead out of it: the first keeps the differing log under
+        another name, the second, complete for this instance, then settles."""
+        self.weird_root()
+        held = self.unreturned_integration()
+        self.restarted(held)
+        self.cancel(held)
+        place = self.differing_log(held)
+        kept = place.read_bytes()
+        del self.sent[:]
+        self.restarted(held, ticks=2)
+        self.assertEqual((list(self.names), self.verbs('rm'), self.removed), ([held.runtime_name], [], set()))
+        self.assertEqual(self.runtime_row(held)[1:], (held.runtime_id, 'pending'))
+        self.assertNotEqual(self.runtime_row(held)[0], 'destroyed')
+        self.assertEqual(place.read_bytes(), kept)
+        recorded, _ = self.refresh_reason(held)
+        self.assertIn('retained integration runtime log identity differs', recorded[0])
+        self.names_no_command(recorded[0])
+        [(first, aside), (second, settle)] = self.reason_exits
+        self.assertEqual((first, second, '`' + settle + '`'), ('set-aside', 'settle', self.again(held)))
+        self.assertEqual(self.reason_commands, [aside, settle])
+        self.assertEqual(self.released(held), ('reserved', None, True))
+        # THE OWNER'S OWN COMMAND REFUSES THE SAME WAY, and removes nothing either.
+        with self.assertRaises(ContractRefusal) as caught:
+            self.owner_resolve_start(held, request='log-differs')
+        self.assertIn('retained integration runtime log identity differs', str(caught.exception))
+        self.assertEqual((list(self.names), self.verbs('rm')), ([held.runtime_name], []))
+        # THE TWO PUBLISHED COMMANDS, RUN AS PRINTED, finish the cancellation.
+        self.set_aside(aside, place, kept)
+        self.assertEqual(self.follow(settle)[0], 0)
+        self.assertEqual((self.names, self.runtime_row(held)), ({}, ('destroyed', held.runtime_id, 'retained')))
+        # AN OWNER COMMAND ENDED THE ATTEMPT BETWEEN TICKS: the next tick clears the reason and its commands.
+        self.assertEqual((self.refresh_reason(held), self.reason_exits, self.reason_commands), (([], []), [], []))
+
+    def test_an_ending_refused_by_a_differing_retained_log_prints_the_way_out(self):
+        """Round 4. `attempt end-integration` of a stopped integration meets a log kept under
+        another identity. Both commands it prints are complete: the log is set aside, and
+        the same ending, under this instance and its own request id, then succeeds."""
+        self.weird_root()
+        held = self.unreturned_integration()
+        self.engine.stopped = True
+        self.restarted(held)
+        place = self.differing_log(held)
+        kept = place.read_bytes()
+        status, line, commands = self.seen(['attempt', 'end-integration', '--instance', held.places['instance'],
+                                            '--attempt', held.integration_attempt, '--request-id', 'log-differs'])
+        self.assertEqual((status, len(commands)), (1, 2), line)
+        self.assertIn('retained integration runtime log identity differs', line)
+        self.names_no_command(line)
+        self.assertEqual('`' + commands[1] + '`', self.again(held, 'end-integration', request='log-differs'))
+        # WITHOUT THE FIRST, the second meets the same log; with it, the ending commits.
+        self.assertEqual(self.follow(commands[1])[0], 1)
+        self.set_aside(commands[0], place, kept)
+        self.assertEqual((self.follow(commands[1])[0], self.runtime_row(held)), (0, ('destroyed', held.runtime_id, 'retained')))
+
+    def test_an_owner_resolution_between_ticks_clears_the_reason_and_its_commands(self):
+        """Round 4. A tick refuses (a foreign container holds the start's name) and status keeps
+        that reason with its commands. The owner removes it and runs the printed command,
+        which ends the attempt between two ticks. The next tick clears both."""
+        held = self.unreturned_integration('before-create')
+        self.names[held.runtime_name] = dict(self.FOREIGN)
+        self.restarted(held)
+        recorded, _ = self.refresh_reason(held)
+        self.assertEqual((len(recorded), len(self.reason_exits)), (1, len(self.reason_commands)))
+        self.assertTrue(self.reason_commands)
+        del self.names[held.runtime_name]
+        self.assertEqual(self.owner_resolve_start(held)['outcome'], 'not-started')
+        self.assertEqual(self.runtime_row(held), ('destroyed', None, 'retained'))
+        self.assertEqual((self.refresh_reason(held), self.reason_exits, self.reason_commands), (([], []), [], []))
+
+    def test_a_log_the_engine_could_not_be_asked_for_refuses_the_cancellation_removal(self):
+        from tools import integration_worker
+        held = self.unreturned_integration()
+        self.restarted(held)
+        self.cancel(held)
+        with mock.patch.object(integration_worker.IntegrationRuntimePort, '_retain_runtime_log', side_effect=OSError('no engine')):
+            self.restarted(held)
+            recorded, _ = self.refresh_reason(held)
+        self.assertIn('container log could not be kept (OSError), so its container is not removed and nothing is recorded', recorded[0])
+        self.assertEqual((list(self.names), self.verbs('rm')), ([held.runtime_name], []))
+
+    # D: the upgrade path of an interrupted removal.
+
+    def declared_before_the_upgrade(self, held):
+        """What an older manager previewed and journalled for this integration attempt (a
+        settlement removal: an owner absence confirmation of an `uncertain` row), then
+        stopped before acting on. Answers the digest that removal is repeated with."""
+        from baton_v12.contracts import digest
+        from baton_v12.job_manager import scheduler
+        from baton_v12.job_manager.store import job_signature
+        from tools import stopped_settlement
+        allocation = scheduler.allocation_of(held.job, held.integration_attempt)
+        plan = {'schema': stopped_settlement.REMOVAL_PREVIEW_SCHEMA, 'binding': None, 'job_id': 'job-a', 'phase': 'integration',
+                'stage_id': 'job-a/integration', 'episode': allocation['episode'], 'attempt_id': held.integration_attempt,
+                'worker_id': allocation['worker_id'], 'allocation_state': allocation['allocation_state'], 'runtime_id': held.runtime_id,
+                'recorded': {'execution_runtime': 'uncertain', 'cleanup': 'pending'}, 'observed': 'absent', 'declared': False,
+                'action': 'confirm-absent-then-discharge', 'state': 'UNCERTAIN', 'refusal': None}
+        given = digest(plan)
+        operands = {'job_id': 'job-a', 'attempt_id': held.integration_attempt, 'phase': None, 'digest': given}
+        intent = stopped_settlement._removal_identity(held.integration_attempt, given) + ':intent'
+        kind = stopped_settlement.REMOVAL_KIND + '.intent'
+        held.job.transact(intent, kind, job_signature(kind, operands), lambda _: {'operands': operands, 'plan': plan})
+        return given
+
+    def finished_after_the_upgrade(self, held, given):
+        """That removal repeated after the upgrade, THROUGH THE COMMAND'S OWN ENTRY: (exit status, its printed answer).
+
+        Neither the owner absence confirmation nor the abandonment is reachable for an integration."""
+        import io
+        from baton_v12.worker_manager import attempts, intake
+        from tools import single_worker, stopped_settlement
+        printed = io.StringIO()
+        with mock.patch.object(attempts, 'confirm_owner_absence', side_effect=AssertionError('owner absence confirmation reached for an integration')), \
+                mock.patch.object(intake, 'abandon_attempt', side_effect=AssertionError('abandonment reached for an integration')), \
+                mock.patch.object(single_worker, 'effective_engine_run', return_value=self.engine):
+            status = stopped_settlement.main(['settlement-remove', '--instance', held.places['instance'], '--job', 'job-a',
+                '--attempt', held.integration_attempt, '--digest', given, '--reason', 'finishing the removal declared before the upgrade'],
+                clock=lambda: NOW, stream=printed)
+        return status, json.loads(printed.getvalue())
+
+    def test_an_interrupted_pre_upgrade_removal_of_an_integration_is_routed_to_the_reconciler(self):
+        """An older manager journalled a settlement removal's intent for an integration
+        attempt (an owner absence confirmation of an `uncertain` row) and stopped before
+        finishing it. Repeating that command after the upgrade never reaches the owner
+        absence confirmation, the removal or the abandonment: the attempt is handed to
+        the reconciler, which records what Docker answers for the start's name. Round 3:
+        the command says what that did (here the container was already gone: `absent`,
+        and nothing was removed by it) and exits successfully, because its work succeeded."""
+        import shlex
+        from baton_v12.worker_manager import attempts, intake
+        held = self.unreturned_integration()
+        self.restarted(held)
+        attempts.observe(held.control, attempt_id=held.integration_attempt, axis='execution_runtime', value='uncertain')
+        # SOMEBODY REMOVED THE CONTAINER, as the older manager's preview observed.
+        self.assertEqual(self.engine(['docker', 'rm', '--force', held.runtime_name])['status'], 0)
+        given = self.declared_before_the_upgrade(held)
+        del self.sent[:]
+        status, answer = self.finished_after_the_upgrade(held, given)
+        self.assertEqual(status, 0, answer)
+        self.assertEqual((status, answer['action'], answer['reconciled'], answer['outcome'], answer['removed'], answer['after']),
+                         (0, 'integration-start-reconciled', True, 'absent', False, {'execution_runtime': 'destroyed', 'cleanup': 'pending'}))
+        self.assertEqual(self.runtime_row(held), ('destroyed', held.runtime_id, 'pending'))
+        self.assertIsNone(intake.abandonment_declared(held.control, attempt_id=held.integration_attempt))
+        # DOCKER WAS ASKED BY THE START'S NAME, and nothing else was sent to it.
+        self.assertEqual({one[-1] for one in self.sent}, {held.runtime_name})
+        self.assertEqual({one[1] for one in self.sent}, {'inspect'})
+        self.never_uncertain_after(held, since='the reconciliation')
+        # THE NEXT COMMAND IS THE INTEGRATION'S OWN, as data, complete, and it finishes the attempt.
+        following = shlex.join(answer['next']['command'])
+        self.assertEqual((answer['next']['label'], '`' + following + '`'), ('end', self.again(held, 'end-integration')))
+        self.assertEqual(self.follow(following)[0], 0)
+        self.assertEqual(self.runtime_row(held), ('destroyed', held.runtime_id, 'retained'))
+        self.assertEqual(self.released(held)[::2], ('released', False))
+
+    def test_an_interrupted_pre_upgrade_removal_reports_a_container_it_attached(self):
+        """The same repeated command when the container is still there and running: the
+        reconciler attaches it, the command reports `attached` (nothing removed), exits
+        successfully, and names no next command, because the Run goes on."""
+        from baton_v12.worker_manager import attempts
+        held = self.unreturned_integration()
+        self.restarted(held)
+        attempts.observe(held.control, attempt_id=held.integration_attempt, axis='execution_runtime', value='uncertain')
+        given = self.declared_before_the_upgrade(held)
+        del self.sent[:]
+        status, answer = self.finished_after_the_upgrade(held, given)
+        self.assertEqual(status, 0, answer)
+        self.assertEqual((status, answer['reconciled'], answer['outcome'], answer['removed'], answer['after'], answer['next']),
+                         (0, True, 'attached', False, {'execution_runtime': 'running', 'cleanup': 'pending'}, None))
+        self.assertEqual((list(self.names), self.verbs('rm', 'stop')), ([held.runtime_name], []))
+        self.assertEqual(self.runtime_row(held), ('running', held.runtime_id, 'pending'))
+
+    def test_an_interrupted_pre_upgrade_removal_reports_a_cancelled_container_it_removed(self):
+        """And when the Job was cancelled since: the reconciler commits the cancellation,
+        removes the container by its id and ends the attempt. THAT is reported as
+        `removed`, with a successful exit and nothing left to run."""
+        from baton_v12.worker_manager import attempts
+        held = self.unreturned_integration()
+        self.restarted(held)
+        attempts.observe(held.control, attempt_id=held.integration_attempt, axis='execution_runtime', value='uncertain')
+        given = self.declared_before_the_upgrade(held)
+        # THE UPGRADED MANAGER SERVED A TICK (the row is Docker's answer again), and the owner cancelled the Job.
+        self.restarted(held)
+        self.assertEqual(self.runtime_row(held), ('running', held.runtime_id, 'pending'))
+        self.cancel(held)
+        del self.sent[:]
+        status, answer = self.finished_after_the_upgrade(held, given)
+        self.assertEqual(status, 0, answer)
+        self.assertEqual((status, answer['reconciled'], answer['outcome'], answer['removed'], answer['after'], answer['next']),
+                         (0, True, 'removed', True, {'execution_runtime': 'destroyed', 'cleanup': 'retained'}, None))
+        self.assertEqual((self.names, self.removed), ({}, {held.runtime_id}))
+        self.assertEqual([one[1:] for one in self.verbs('rm')], [['rm', '--force', '--volumes', held.runtime_id]])
+
+    def test_a_pre_upgrade_preview_repeated_without_an_intent_keeps_the_integrations_command(self):
+        """Round 4. An owner holds a digest previewed before the upgrade and never ran the
+        removal, so no intent is journalled. Repeating it is not answered "stale, preview
+        again" (the preview refuses too): the refusal is the integration's own, with the
+        command that settles it, and following it does."""
+        held = self.unreturned_integration()
+        status, line, commands = self.seen(['run', 'settlement-remove', 'job-a', '--instance', held.places['instance'], '--attempt', held.integration_attempt,
+                                            '--digest', 'sha256:' + 'a' * 64, '--reason', 'previewed before the upgrade'])
+        self.assertEqual((status, commands), (1, [self.again(held)[1:-1]]), line)
+        self.assertIn('is not settled by this removal', line)
+        self.assertNotIn('stale', line)
+        self.assertEqual((self.verbs('rm'), self.follow(commands[0])[0], self.runtime_row(held)), ([], 0, ('running', held.runtime_id, 'pending')))
+
+    def never_uncertain_after(self, held, *, since):
+        """The row left `uncertain` and nothing wrote it again."""
+        self.assertNotEqual(self.runtime_row(held)[0], 'uncertain', since)
+
+    # ITEM 8, round 3: COMMANDS ARE DATA. An owner command is never read out of prose.
+    #
+    # TWO SELECTORS. A backtick, both quotes and a space are in the instance's OWN
+    # path: the installation really lives there, so every command below is the real
+    # one. A 2,500-character path cannot be an instance's own (its stores do not
+    # open at that length), and owner commands refuse any selector but the
+    # instance's own; such a selector is a symlink, and the one check that would
+    # refuse it is simulated and labelled (`as_its_own_selector`). The reconciler's
+    # own command names the DEPLOYMENT's instance (`job_status.installed_for`), on
+    # the tick and under an owner command alike, so there the long selector is
+    # handed to that renderer instead.
+
+    def weird_root(self):
+        """Move this case's instance root to a REAL directory whose name holds a backtick, both quotes and a space."""
+        weird = pathlib.Path(self.root) / "in`st 'a\" nce"
+        weird.mkdir()
+        self.root = str(weird)
+        # The deployment document names its state root under the instance root, as an installation's does.
+        self.state_root = os.path.join(self.root, 'state')
+        return self.root
+
+    def long_selector(self, held):
+        """A selector of THIS instance over 2,500 characters long, with a backtick, both quotes and a space: a symlink to its root."""
+        deep = pathlib.Path(self.root) / "lo`ng 'a\" path"
+        for index in range(11):
+            deep = deep / (chr(ord('a') + index) * 240)
+        deep.parent.mkdir(parents=True)
+        deep.symlink_to(self.root, target_is_directory=True)
+        selector = str(deep / pathlib.Path(held.places['instance']).name)
+        self.assertGreater(len(selector), 2500)
+        for mark in ('`', "'", '"', ' '):
+            self.assertIn(mark, selector)
+        self.assertTrue(os.path.samefile(selector, held.places['instance']))
+        return selector
+
+    def as_its_own_selector(self, held):
+        """SIMULATED, AND ONLY THIS: the owner-account check answers a symlinked selector as the instance's own."""
+        from tools import owner_settlement
+        real = owner_settlement._owner_actor
+        return mock.patch.object(owner_settlement, '_owner_actor', lambda selected, _selector: real(selected, held.places['instance']))
+
+    def status_of(self, held):
+        """(the published document, the integration stage, every command line `status` prints, the shared view's cause)."""
+        import io
+        from baton_v12.job_manager import status as projected
+        from tools import job_observation, stack
+        self.restarted(held)
+        held.recompose()
+        try:
+            self.tick(held)
+            document = projected(held.job, held.composed, observed_at=NOW)
+        finally:
+            held.composed.close()
+        job = next(one for one in document['jobs'] if one['job_id'] == 'job-a')
+        stage = next(one for one in job['stages'] if one['stage_id'] == 'job-a/integration')
+        printed = io.StringIO()
+        stack._print_job_outcomes({'state': 'fresh', 'canonical': True, 'document': document}, printed)
+        lines = [one.strip() for one in printed.getvalue().splitlines() if job_observation.is_command_fact(one.strip())]
+        shared = job_observation.shared_job_view(document, dict(job_word='ACTIVE', observation_state='available', acting_run=job))
+        [cause] = [one for one in shared['causes'] if one['stage_id'] == 'job-a/integration']
+        return document, stage, lines, cause
+
+    def owner_item_is_data(self, held, selector):
+        """A legacy start's reason under `selector`: bounded command-free prose, its commands
+        as argv; `status` prints each verbatim; the printed line is that exact argv and parses."""
+        import shlex
+        from tools import job_observation
+        argv = ['baton-v12-stack', 'attempt', 'resolve-start', '--attempt', held.integration_attempt, '--instance', selector]
+        _, stage, lines, cause = self.status_of(held)
+        [row] = [one for one in stage['deferral'] if one['act'] == 'refresh']
+        # THE PUBLISHED REASON: bounded prose that names no command, and the commands as their own field.
+        self.names_no_command(row['message'])
+        self.assertLessEqual(len(row['message']), 2000)
+        self.assertEqual([(one['label'], one['command']) for one in row['exits']],
+                         [('inspect', ['docker', 'inspect', held.runtime_name]), ('settle', argv)])
+        # WHAT `status` PRINTS: each command on its own line, behind the verbatim-command label, uncut.
+        self.assertEqual(lines, [job_observation.COMMAND_FACT + 'docker inspect ' + held.runtime_name, job_observation.COMMAND_FACT + shlex.join(argv)])
+        command = job_observation.split_command_fact(lines[1])[1]
+        # THE PRINTED LINE IS THAT EXACT ARGV.
+        self.assertEqual(shlex.split(command), argv)
+        # THE SHARED VIEW (job show, the TUI) carries the same commands as data; its quoted reason names none.
+        self.assertEqual(cause['commands'], ['docker inspect ' + held.runtime_name, shlex.join(argv)])
+        [quoted] = [one for one in cause['refusals'] if one.startswith('refresh refused: ')]
+        self.names_no_command(quoted)
+        return command
+
+    def test_an_owner_item_command_is_data_for_an_instance_path_with_a_backtick_quotes_and_a_space(self):
+        """The instance itself lives at a path with a backtick, both quotes and a space, and
+        nothing is simulated: the serving manager's own renderer builds the command, the
+        reason carries it as argv, and status prints a line that is that exact argv."""
+        self.weird_root()
+        held = self.unreturned_integration(journalled=False)
+        for mark in ('`', "'", '"', ' '):
+            self.assertIn(mark, held.places['instance'])
+        command = self.owner_item_is_data(held, held.places['instance'])
+        # AND RUN AS PRINTED, by the real owner, it settles the start.
+        self.assertEqual(self.follow(command)[0], 0)
+        self.assertEqual((self.runtime_row(held), self.returned(held)), (('running', held.runtime_id, 'pending'), True))
+
+    def test_an_owner_item_command_is_printed_whole_for_a_2500_character_selector(self):
+        """The same for a selector over 2,500 characters: longer than the reason's own
+        2,000-character bound, so a command kept in prose would be cut. As data it is
+        whole. (The renderer is handed that selector: no instance can live at such a path.)"""
+        import shlex
+        from tools import command_errors, job_status
+        held = self.unreturned_integration(journalled=False)
+        selector = self.long_selector(held)
+        with mock.patch.object(job_status, 'installed_for', return_value=lambda words: command_errors.installed_line([*words, '--instance', shlex.quote(selector)])):
+            command = self.owner_item_is_data(held, selector)
+        self.assertGreater(len(command), 2500)
+        with self.as_its_own_selector(held):
+            self.assertEqual((self.follow(command)[0], self.runtime_row(held)), (0, ('running', held.runtime_id, 'pending')))
+
+    def reconciler_refusal_at_the_cli(self, held, selector):
+        """THE REFUSAL THE USER ACTUALLY SEES from `attempt resolve-start`, whose commands name `selector`:
+        one bounded refusal line, then each command on its own line. The Baton command
+        repeats this request under the id it was made with, shlex-splits into the exact
+        argv and parses; a foreign holder's two engine commands are data too."""
+        import shlex
+        from tools import integration_worker
+        asked = lambda request: ['attempt', 'resolve-start', '--instance', selector, '--attempt', held.integration_attempt, '--request-id', request]
+        integration_worker._SUBMITTING.add(held.start)
+        self.addCleanup(integration_worker._SUBMITTING.discard, held.start)
+        status, line, commands = self.seen(asked('seen-at-the-cli'))
+        argv = ['baton-v12-stack', 'attempt', 'resolve-start', '--attempt', held.integration_attempt, '--request-id', 'seen-at-the-cli', '--instance', selector]
+        self.assertTrue(line.startswith('refused: the process that submitted this integration start'), line)
+        self.assertEqual((status, [shlex.split(one) for one in commands]), (1, [argv]))
+        self.names_no_command(line)
+        # RUN EXACTLY AS PRINTED, it asks the same question again: the submitter still runs, so the same refusal and the same command.
+        self.assertEqual(self.follow(commands[0]), (status, line, commands))
+        # A FOREIGN HOLDER: the two engine commands, as data, exactly as their owner gave them.
+        integration_worker._SUBMITTING.discard(held.start)
+        self.names[held.runtime_name] = dict(self.FOREIGN)
+        status, line, commands = self.seen(asked('foreign-at-the-cli'))
+        self.assertEqual((status, commands), (1, ['docker inspect ' + held.runtime_name, 'docker rm ' + held.runtime_name]))
+        self.names_no_command(line)
+        self.assertEqual((self.names, self.verbs('rm')), ({held.runtime_name: self.FOREIGN}, []))
+
+    def test_a_reconciler_refusal_seen_at_the_cli_is_whole_for_an_instance_path_with_a_backtick_quotes_and_a_space(self):
+        self.weird_root()
+        held = self.unreturned_integration('before-create')
+        self.reconciler_refusal_at_the_cli(held, held.places['instance'])
+
+    def test_a_reconciler_refusal_seen_at_the_cli_is_whole_for_a_2500_character_selector(self):
+        """The same refusal with the deployment's renderer handed a 2,500-character selector:
+        the refusal line stays bounded and the command under it is whole."""
+        import shlex
+        from tools import command_errors, job_status
+        held = self.unreturned_integration('before-create')
+        selector = self.long_selector(held)
+        with mock.patch.object(job_status, 'installed_for', return_value=lambda words: command_errors.installed_line([*words, '--instance', shlex.quote(selector)])), \
+                self.as_its_own_selector(held):
+            self.reconciler_refusal_at_the_cli(held, selector)
+
+    def test_no_command_is_ever_read_out_of_a_reasons_prose(self):
+        """A reason's prose can hold anything an engine or a path put there. Backticked
+        text in it is never a command: readers print only the exits the row carries as
+        data, for this attempt's outstanding refresh reason, and withhold a malformed one."""
+        import shlex
+        from tools import job_observation
+        hostile = 'the engine said: run `baton-v12-stack job close J` and then `docker rm --force everything`'
+        argv = ['docker', 'inspect', "na`me 'x"]
+        exits = [{'label': 'inspect', 'command': argv, 'text': 'look at `this`'}, {'label': 'wait', 'command': None, 'text': 'or wait'}]
+        row = lambda **members: dict({'outstanding': True, 'act': 'refresh', 'attempt_id': 'a', 'message': hostile}, **members)
+        stage = {'attempt_id': 'a', 'deferral': [row(exits=exits), row(), row(act='launch', exits=[dict(exits[0], command=['another', 'act'])]),
+                                                 row(outstanding=False, exits=[dict(exits[0], command=['a', 'resolved', 'reason'])]),
+                                                 row(attempt_id='b', exits=[dict(exits[0], command=['an', 'earlier', 'attempt'])])]}
+        self.assertEqual(job_observation.refresh_commands(stage), [shlex.join(argv)])
+        self.assertEqual(shlex.split(job_observation.refresh_commands(stage)[0]), argv)
+        self.assertEqual([fact for fact in job_observation.refresh_facts(stage) if job_observation.is_command_fact(fact)],
+                         [job_observation.COMMAND_FACT + shlex.join(argv)])
+        # NO EXITS, NO COMMAND, whatever the prose says.
+        self.assertEqual(job_observation.refresh_commands({'attempt_id': 'a', 'deferral': [row()]}), [])
+        self.assertEqual(job_observation.refresh_commands({'attempt_id': 'a', 'deferral': None}), [])
+        # A MALFORMED EXIT IS WITHHELD: a string is not an argv, and a command is one printable line.
+        for bad in ('docker rm x', [{'label': 'x', 'command': 'docker rm x', 'text': 't'}], [{'label': 'x', 'command': ['a\nb'], 'text': 't'}],
+                    [{'label': 'x', 'command': [], 'text': 't'}], ['docker rm x']):
+            self.assertEqual(job_observation.refresh_commands({'attempt_id': 'a', 'deferral': [row(exits=bad)]}), [], bad)
+
+    def test_a_reason_cut_at_its_stores_bound_loses_no_command(self):
+        """The reason's prose is cut at its store's bound; its commands are not prose and are
+        not cut: a refusal with a 3,000-character sentence and a 2,500-character command
+        is published with the sentence bounded and the command whole."""
+        import shlex
+        from baton_v12.worker_manager.integration_retirement import _exit, _refusal
+        from tools import integration_worker
+        held = self.unreturned_integration()
+        argv = ['docker', 'inspect', 'x' * 2500]
+        said = 'the engine said `do this` ' + 'y' * 3000
+        refusal = _refusal('refused', 'precondition', said, [_exit('inspect', argv, 'ask the engine')])
+        with mock.patch.object(integration_worker.IntegrationRuntimePort, 'reconcile_start', side_effect=refusal):
+            recorded, _ = self.refresh_reason(held)
+        self.assertEqual(recorded, [said[:2000]])
+        self.assertEqual((self.reason_exits, self.reason_commands), ([('inspect', shlex.join(argv))], [shlex.join(argv)]))
+
+    # C-a: a re-attached running container is a continuation.
+
+    def test_a_restart_while_running_continues_and_a_complete_result_is_accepted(self):
+        """The manager restarts while the integration container runs. The restart finds the
+        container by its journalled name and attaches it; when the container then
+        completes with a whole result, the result is accepted and the integration
+        finishes. It is not handed to the interrupted hold, at this restart or the next."""
+        from baton_v12.integration import entries_of
+        held = self.unreturned_integration()
+        self.restarted(held, ticks=2)
+        self.assertEqual(self.runtime_row(held), ('running', held.runtime_id, 'pending'))
+        held.recompose()
+        try:
+            self.assertEqual(self.integration_turn(held, held.integration_attempt, port=self.reconciling_port(held)), 0)
+        finally:
+            held.composed.close()
+        self.engine.stopped = True
+        self.restarted(held, ticks=4)
+        held.recompose()
+        try:
+            deployment = self.deployment_of(held)
+            [entry] = entries_of(deployment.integration, deployment.given['canonical_target_id'])
+            states = self.states(held.job, held.composed)
+        finally:
+            held.composed.close()
+        self.assertEqual(entry['state'], 'integrated')
+        self.assertEqual(states['integration'], 'completed')
+        self.assertEqual(len(self.engine.starts), held.launches)
+        self.never_uncertain(held)
+
+    def test_a_stopped_container_that_left_no_result_keeps_the_interrupted_hold(self):
+        """What the continuation does NOT widen: a container found stopped with no result
+        is held for the owner exactly as before."""
+        from baton_v12.integration import entries_of
+        held = self.unreturned_integration()
+        self.engine.stopped = True
+        self.restarted(held, ticks=2)
+        held.recompose()
+        try:
+            deployment = self.deployment_of(held)
+            [entry] = entries_of(deployment.integration, deployment.given['canonical_target_id'])
+        finally:
+            held.composed.close()
+        self.assertEqual((entry['state'], self.runtime_row(held)[:2]), ('held', ('quiescent', held.runtime_id)))
+
+    # C-b: the Authority fence is taken before the cancellation is journalled.
+
+    def removals_under_a_live_assignment(self):
+        """Watch the engine: at every forced removal, what the Authority holds for this Work (None: fenced)."""
+        seen, sent = [], type(self.engine).__call__
+
+        def watched(engine, argv, **options):
+            if list(argv)[1] == 'rm' and '--force' in argv:
+                seen.append(self.authority_state()[0])
+            return sent(engine, argv, **options)
+        self.enterContext(mock.patch.object(type(self.engine), '__call__', watched))
+        return seen
+
+    def test_a_stop_between_the_fence_and_the_journalled_cancellation_removes_nothing_under_a_live_assignment(self):
+        """The fence is first. So a manager that stops between the two leaves the
+        assignment fenced and no journalled cancellation, and the restart removes the
+        container only after the Authority has ended the assignment: at every forced
+        removal the Authority holds no live assignment for this Work."""
+        from baton_v12.worker_manager import documents
+        from baton_v12.worker_manager.authority_port import AuthorityPort
+        held = self.unreturned_integration()
+        self.restarted(held)
+        self.cancel(held)
+        live_at_removal = self.removals_under_a_live_assignment()
+        entered = []
+
+        def second(act, real):
+            def step(*operands, **members):
+                if entered and act not in entered:
+                    raise self.SubmitterDied('between the fence and the journalled cancellation')
+                entered.append(act)
+                return real(*operands, **members)
+            return step
+        # THE PROCESS STOPS ENTERING THE SECOND OF THE TWO ACTS, whichever the build performs first.
+        with mock.patch.object(AuthorityPort, 'cancel', second('fence', AuthorityPort.cancel)), \
+                mock.patch.object(documents, 'cancel_intent', second('intent', documents.cancel_intent)), self.assertRaises(self.SubmitterDied):
+            self.restarted(held)
+        self.assertEqual(entered[0], 'fence')
+        self.assertEqual((self.authority_state()[0], self.cancellation_committed(held), self.verbs('rm')), (None, False, []))
+        self.restarted(held, ticks=2)
+        self.assertEqual(live_at_removal, [None])
+        self.assertEqual((self.names, self.runtime_row(held)), ({}, ('destroyed', held.runtime_id, 'retained')))
+        self.assertEqual(self.released(held)[::2], ('released', False))
+        self.assertEqual(self.cancel(held, 'cancel-status')['cancellation']['shutdown'], 'complete')
+
+    def test_a_cancellation_journalled_before_its_fence_is_fenced_before_anything_is_removed(self):
+        """A cancellation an older manager journalled and never fenced (it stopped in
+        between). The reconciler takes the fence before the forced removal."""
+        from baton_v12.worker_manager import attempts, documents
+        from baton_v12.worker_manager.store import manager_signature
+        held = self.unreturned_integration()
+        self.restarted(held)
+        row = attempts._require_attempt(held.control, held.integration_attempt)
+        expected, authority = attempts._fixed_assignment(row), attempts._authority_cancel_operation_id(row)
+        operands = {'attempt_id': held.integration_attempt, 'expect': expected, 'authority_operation_id': authority, 'reason': 'an older manager cancels'}
+        held.control.transact(attempts._cancel_operation_id(row), 'attempt.cancel', manager_signature('attempt.cancel', operands),
+            lambda _: documents.cancel_intent(attempt_id=held.integration_attempt, assignment=expected, authority_operation_id=authority, reason='an older manager cancels'))
+        self.assertEqual((self.cancellation_committed(held), self.authority_state()[0] is None), (True, False))
+        live_at_removal = self.removals_under_a_live_assignment()
+        self.restarted(held, ticks=2)
+        self.assertEqual((live_at_removal, self.names), ([None], {}))
+        self.assertEqual(self.runtime_row(held), ('destroyed', held.runtime_id, 'retained'))
+
+    # C-c: the immediate command reports only what it did, and never replays a stale success.
+
+    def test_resolve_start_reports_what_it_did_and_never_replays_a_stale_success(self):
+        """`attempt resolve-start` answers what THIS call did. With no cancellation it
+        attaches (`removed` false, `cancellation` none); repeated unchanged it replays;
+        once the Job is cancelled the SAME request id asks again, commits the
+        cancellation first and answers removed and cancelled, never the earlier attach."""
+        held = self.unreturned_integration()
+        first = self.owner_resolve_start(held, request='one-request')
+        self.assertEqual((first['outcome'], first['removed'], first['cancellation'], first['execution_runtime']), ('attached', False, 'none', 'running'))
+        # THE ATTEMPT MOVED (it was attached): the same request id asks again and answers the same truth.
+        again = self.owner_resolve_start(held, request='one-request')
+        self.assertEqual((again['outcome'], again['removed'], again['cancellation']), ('attached', False, 'none'))
+        # UNCHANGED SINCE: now the recorded answer of this generation is replayed, and Docker is asked nothing.
+        del self.sent[:]
+        self.assertEqual((self.owner_resolve_start(held, request='one-request'), self.sent), (again, []))
+        [waiting] = self.cancel(held)['waiting']
+        self.assertEqual((waiting['state'], '`' + waiting['command'] + '`'), ('start-settlement-pending', self.again(held)))
+        self.assertIn('prints only what it did', waiting['waiting_for'])
+        # THE JOB IS CANCELLED SINCE: the same request id is a new question, answered from Docker now.
+        after = self.owner_resolve_start(held, request='one-request')
+        self.assertEqual((after['outcome'], after['removed'], after['removal'], after['cancellation'], after['execution_runtime'], after['cleanup']),
+                         ('destroyed', True, 'removed', 'committed', 'destroyed', 'retained'))
+        self.assertEqual((self.names, self.cancellation_committed(held), self.authority_state()), ({}, True, (None, None)))
+        self.assertEqual([one[1:] for one in self.verbs('rm')], [['rm', '--force', '--volumes', held.runtime_id]])
+        # AND ASKED ONCE MORE, by another request: it reports the ended attempt and that it removed nothing.
+        ended = self.owner_resolve_start(held, request='another-request')
+        self.assertEqual((ended['outcome'], ended['removed'], ended['removal'], ended['cancellation'], ended['cleanup']),
+                         ('nothing-to-settle', False, None, 'committed', 'retained'))
+        # The manager's next tick gives the capacity back, as for any ended attempt.
+        self.restarted(held)
+        self.assertEqual(self.released(held)[::2], ('released', False))
+        self.assertEqual(self.cancel(held, 'cancel-status')['cancellation']['shutdown'], 'complete')
+
+    # C-d: a managed preparation is sent to the recovery that works for it.
+
+    def test_the_recovery_refusal_of_every_other_kind_is_unchanged(self):
+        """A direct integration is named its own settlement; every other stage kind keeps the
+        sentence it had (02U), with no exits, whatever the deployment's integration is."""
+        from baton_v12.job_manager import owner_settlement
+        operands = {'job_id': 'job-a', 'phase': 'job-a/integration', 'attempt_id': 'attempt-1', 'operation_id': 'x'}
+
+        def refused(stage, managed=False):
+            with self.assertRaises(ContractRefusal) as caught:
+                owner_settlement._refuse_recovery_required(operands, stage, managed)
+            return caught.exception
+        self.assertEqual(self.exits_of(refused({'kind': 'integration'})), [('settle', 'baton-v12-stack attempt resolve-start --attempt attempt-1')])
+        other = refused({'kind': 'implementation'}, True)
+        self.assertEqual((getattr(other, 'exits', None), str(other)), (None, str(refused({'kind': 'implementation'}))))
+        self.assertIn('run `run settlement-preview job-a --attempt attempt-1`', str(other))
+
+    def managed_deployment(self):
+        """SIMULATED, AND ONLY THIS: the deployment document the owner commands read selects the managed preparation."""
+        from tools import stopped_settlement
+        document = stopped_settlement._document
+        return mock.patch.object(stopped_settlement, '_document', side_effect=lambda place: dict(document(place), integration_preparation=True))
+
+    def held_for_recovery(self, held, runtime_id):
+        """The scheduler quarantines this attempt's allocation on an uncertain runtime."""
+        failure = {'failure': {'kind': 'fault'}, 'evidence': {'decision': 'unknown'}}
+        observed = {'runtime': {'execution_runtime': 'uncertain', 'runtime_id': runtime_id, 'cleanup': 'pending'}, 'start_failure': failure}
+        self.assertEqual(self.swept(held, observed)[0], 'recovery-required')
+
+    def status_next(self, held):
+        """(reason, command, template words) of the one recovery status publishes for a MANAGED integration phase, for this instance."""
+        from baton_v12.job_manager import status as projected
+        from tools import job_observation, job_status
+        held.recompose()
+        try:
+            document = projected(held.job, held.composed, observed_at=NOW)
+        finally:
+            held.composed.close()
+        job = next(one for one in document['jobs'] if one['job_id'] == 'job-a')
+        phases = job_observation.job_view(document, job)['phases']
+        [action] = [one for one in job_observation.recovery_actions({}, job, phases, installed=job_status.installed_for(held.configuration), managed_integration=True)
+                    if one.get('phase') == 'job-a/integration']
+        return action['reason'], action['command'], action.get('template')
+
+    def status_read(self, command):
+        """Round 5 (C-d): RUN ONE PRINTED STATUS COMMAND exactly as printed, through the real CLI
+        parser and owners (`follow`), and answer the JSON document it wrote. The command is
+        accepted (exit 0, nothing refused) or the case fails. Only the stream the stack's
+        entry point writes to is the case's own: that entry binds the process's at import."""
+        import io
+        from tools import stack
+        written = io.StringIO()
+        with mock.patch.dict(stack.main.__kwdefaults__, {'stream': written}):
+            accepted, said, _ = self.follow(command)
+        self.assertEqual((accepted, said), (0, ''), command)
+        return json.loads(written.getvalue())
+
+    def settle_attempt(self, held, request, selector):
+        return self.seen(['run', 'settle-attempt', 'job-a', '--phase', 'job-a/integration', '--attempt', held.integration_attempt,
+                          '--request-id', request, '--instance', selector])
+
+    def managed_recovery_without_a_runtime(self, held, selector):
+        """THE REFUSAL THE USER SEES when the phase attempt names no runtime: the previewed
+        removal refuses that attempt, so it is not advertised; the one command printed is a
+        template that says which word to fill. Answers that line."""
+        import shlex
+        self.held_for_recovery(held, None)
+        argv = ['baton-v12-stack', 'job', 'cancel', self.work, '--reason', '<why>', '--instance', selector]
+        with self.managed_deployment():
+            status, line, commands = self.settle_attempt(held, 'managed-recovery', selector)
+            self.assertEqual((status, commands), (1, []), line)
+            self.assertIn('no supported command recovers a managed integration whose phase attempt names no runtime', line)
+            self.names_no_command(line)
+            [(label, command)] = self.templates
+            self.assertEqual((label, shlex.split(command)), ('Template, not runnable as shown; first replace <why>:', argv))
+            # WHY THE PREVIEW IS NOT NAMED: asked of this very state, the real command refuses.
+            status, line, _ = self.seen(['run', 'settlement-preview', 'job-a', '--instance', selector, '--attempt', held.integration_attempt])
+            self.assertEqual(status, 1)
+            self.assertIn('an attempt with no runtime has nothing to remove', line)
+        # A DIRECT deployment, asked the same: the integration's own settlement, which runs as shown.
+        status, line, commands = self.settle_attempt(held, 'direct-recovery', selector)
+        self.assertEqual((status, [shlex.split(one) for one in commands], self.templates),
+                         (1, [['baton-v12-stack', 'attempt', 'resolve-start', '--attempt', held.integration_attempt, '--instance', selector]], []))
+        return command
+
+    def test_a_managed_integration_without_a_runtime_is_told_the_command_that_works(self):
+        """The instance lives at a path with a backtick, both quotes and a space. The refusal,
+        the direct command asked of a managed deployment and status all name the same
+        command, for this instance, and filled in it runs through the real CLI."""
+        import shlex
+        self.weird_root()
+        held = self.unreturned_integration('before-create')
+        command = self.managed_recovery_without_a_runtime(held, held.places['instance'])
+        held.recompose()
+        try:
+            integrator = held.composed.integrator
+            with mock.patch.dict(integrator.deployment.given, {'integration_preparation': True}), self.assertRaises(ContractRefusal) as caught:
+                integrator.resolve_start({'job_id': 'job-a', 'work_id': self.work, 'attempt_id': held.integration_attempt})
+        finally:
+            held.composed.close()
+        self.names_no_command(str(caught.exception))
+        self.assertEqual((self.exits_of(caught.exception), caught.exception.exits[0]['fill']), ([('cancel', command)], ['<why>']))
+        reason, shown, template = self.status_next(held)
+        self.assertEqual((shlex.split(shown), template), (shlex.split(command), ['<why>']))
+        self.assertIn('no supported command recovers it', reason)
+        # FILLED IN AND RUN: the Job is cancelled, whatever the preparation's state.
+        self.assertEqual(self.follow(shown, why='the owner cancels')[0], 0)
+        self.assertEqual(self.cancel(held, 'cancel-status')['cancellation']['reason'], 'the owner cancels')
+
+    def test_a_managed_integration_with_a_runtime_is_told_what_is_true_and_never_sent_to_the_removal(self):
+        """A managed apply runs under the phase attempt, so that attempt names a runtime. The
+        settlement refusal, the start-settling refusal and status each name one read-only
+        command, and neither names the removal, which does not recover a managed apply.
+
+        Round 5 (C-d): EVERY PRINTED COMMAND IS RUN, exactly as printed, through the real
+        CLI parser and owners, and is accepted: exit 0 and the JSON status document it
+        asks for. Nothing here compares an argv with an expected one. The control is the
+        order round 4 printed (`status --json --instance PATH`), which the parser rejects."""
+        import shlex
+        from baton_v12.worker_manager import attempts
+        self.weird_root()
+        held = self.unreturned_integration()
+        self.restarted(held)
+        attempts.observe(held.control, attempt_id=held.integration_attempt, axis='execution_runtime', value='uncertain')
+        self.held_for_recovery(held, held.runtime_id)
+        selector = held.places['instance']
+        with self.managed_deployment():
+            status, line, commands = self.settle_attempt(held, 'managed-recovery', selector)
+            self.assertEqual((status, len(commands), self.templates), (1, 1, []), line)
+            self.assertIn('no supported command recovers a managed integration while its apply names a runtime', line)
+            self.names_no_command(line)
+            # THE START-SETTLING COMMAND refuses a managed integration with the same fact and its own printed command.
+            settling = self.seen(['attempt', 'resolve-start', '--attempt', held.integration_attempt, '--request-id', 'managed-start', '--instance', selector])
+            self.assertEqual((settling[0], len(settling[2]), self.templates), (1, 1, []), settling[1])
+            self.assertIn('a managed integration has no direct integration start to settle', settling[1])
+        reason, shown, template = self.status_next(held)
+        self.assertIsNone(template)
+        self.assertNotIn('settlement-', reason + line + settling[1])
+        printed = [commands[0], settling[2][0], shown]
+        for command in printed:
+            with self.subTest(command=command):
+                self.assertIn('job-a', [one['job_id'] for one in self.status_read(command)['jobs']], command)
+                self.assertNotIn('settlement-', command)
+        # THE CONTROL: the same words with the option ahead of the selector are refused by the parser (exit 2).
+        self.assertEqual(self.seen(['status', '--json', '--instance', selector])[0], 2)
+
+    def test_a_command_completed_for_its_instance_runs_whoever_completes_it(self):
+        """Round 5 (C-d). An owner below the CLI carries a Baton command with the bare
+        command name and no instance, and the command (or the serving manager) that knows
+        the instance completes it. Each of the three completions (the refusal's
+        `completed_exits`, the settlement renderer and the status renderer) puts the
+        selector where the stack's parser reads it, so a status read with an option RUNS
+        as printed; a command whose own parser takes the selector anywhere keeps it last."""
+        import shlex
+        from baton_v12.worker_manager.integration_retirement import BATON, _exit, _refusal
+        from tools import command_errors, job_status, owner_settlement
+        self.weird_root()
+        held = self.unreturned_integration()
+        self.restarted(held)
+        selector = held.places['instance']
+        bare = _refusal('refused', 'precondition', 'said', [_exit('status', [BATON, 'status', '--json'], 'read it')])
+        printed = [shlex.join(command_errors.completed_exits(bare, selector)[0]['command']),
+                   owner_settlement._installed(selector)(['status', '--json']),
+                   job_status.installed_for(held.configuration)(['status', '--json'])]
+        for command in printed:
+            with self.subTest(command=command):
+                self.assertIn('job-a', [one['job_id'] for one in self.status_read(command)['jobs']], command)
+        # EVERY OTHER COMMAND IS COMPLETED AS BEFORE: the selector is its last operand.
+        last = _refusal('refused', 'precondition', 'said', [_exit('settle', [BATON, 'attempt', 'resolve-start', '--attempt', held.integration_attempt], 'settle it')])
+        self.assertEqual(command_errors.completed_exits(last, selector)[0]['command'][-2:], ['--instance', selector])
+        self.assertEqual(shlex.split(owner_settlement._installed(selector)(['job', 'cancel', 'W', '--reason', 'why']))[-2:], ['--instance', selector])
+
+    def test_a_template_exit_is_never_labelled_as_runnable(self):
+        """Any command with words to fill is printed under the label that names them, at the
+        CLI and in status alike; `commands` (what runs as shown) leaves it out."""
+        from baton_v12.worker_manager.integration_retirement import _exit, _refusal
+        from tools import command_errors, job_observation
+        digest = '<digest from settlement-preview>'
+        remove = _exit('remove', ['baton-v12-stack', 'run', 'settlement-remove', 'r', '--digest', digest, '--reason', '<why>'], 'remove it as previewed', fill=[digest, '<why>'])
+        plain = _exit('preview', ['baton-v12-stack', 'run', 'settlement-preview', 'r'], 'preview it')
+        refusal = command_errors.completed_exits(_refusal('refused', 'precondition', 'x', [plain, remove]), '/i')
+        error = _refusal('refused', 'precondition', 'x', refusal)
+        label = 'Template, not runnable as shown; first replace <digest from settlement-preview> and <why>:'
+        lines = [one for one in command_errors.exit_lines(error) if job_observation.is_command_fact(one)]
+        self.assertEqual([job_observation.split_command_fact(one)[0] for one in lines], ['Run exactly as shown:', label])
+        stage = {'attempt_id': 'a', 'deferral': [{'act': 'refresh', 'outstanding': True, 'attempt_id': 'a', 'exits': error.exits}]}
+        self.assertEqual([one for one in job_observation.refresh_facts(stage) if job_observation.is_command_fact(one)], lines)
+        self.assertEqual(job_observation.refresh_commands(stage), [job_observation.split_command_fact(lines[0])[1]])
+
+    def test_the_managed_recovery_refusal_is_whole_for_a_2500_character_selector(self):
+        held = self.unreturned_integration('before-create')
+        selector = self.long_selector(held)
+        with self.as_its_own_selector(held):
+            command = self.managed_recovery_without_a_runtime(held, selector)
+        self.assertGreater(len(command), 2500)
+
+    # C-e: an adapter fault whose reconciliation refuses is a recorded start failure inside the sweep.
+
+    def test_an_adapter_fault_whose_reconciliation_refuses_is_recorded_and_stays_in_the_sweep(self):
+        """The adapter faults and Docker then does not answer for the start's name. Both
+        are journalled as the start's one typed failure; the tick does not end, the
+        start stays unsettled (never `uncertain`), and the next tick settles it."""
+        from baton_v12.worker_manager import attempts
+        held = self.unreturned_integration('fault', inspect_down=self.DOWN)
+        [launch] = [one for one in held.faulted['started'] if one['stage_id'] == 'job-a/integration']
+        self.assertEqual(launch['outcome'], 'refused')
+        record = attempts.attempt_start_failure_of(held.control, held.integration_attempt)
+        failure = record['failure']
+        self.assertEqual((failure['kind'], failure['cause']), ('fault', 'both'))
+        self.assertEqual((failure['reconciliation']['category'], failure['reconciliation']['code']), ('refused', 'precondition'))
+        self.assertIn('the engine did not answer for this integration start\'s container', failure['reconciliation']['message'])
+        self.assertEqual((self.runtime_row(held), self.returned(held)), (('start-requested', None, 'pending'), True))
+        self.assertEqual(self.released(held), ('reserved', None, True))
+        self.never_uncertain(held)
+        # DOCKER ANSWERS AGAIN: the next tick settles the start; the recorded failure stands.
+        self.inspect_down = None
+        self.restarted(held, ticks=2)
+        self.assertEqual(self.runtime_row(held), ('destroyed', None, 'retained'))
+        self.assertEqual(self.released(held)[::2], ('released', False))
+        self.assertEqual(attempts.attempt_start_failure_of(held.control, held.integration_attempt)['failure'], failure)
+        self.never_uncertain(held)
+
+    # C-f: Docker's own name conflict is the duplicate check.
+
+    def test_an_integration_launch_asks_no_label_listing_and_a_name_conflict_is_decided_by_ownership(self):
+        """The launch sends no label listing before its create: `docker run --name` is the
+        duplicate check. A foreign container already holding the name makes Docker
+        refuse the create; the one ownership check then names it the owner item, and the
+        refused start is a recorded failure inside the sweep."""
+        from baton_v12.worker_manager import attempts
+        held = self.unreturned_integration('squatted')
+        [create] = [index for index, one in enumerate(held.launch_vectors) if '--name' in one and held.runtime_name in one]
+        self.assertEqual([one for one in held.launch_vectors[:create] if one[1] == 'ps'], [])
+        [launch] = [one for one in held.faulted['started'] if one['stage_id'] == 'job-a/integration']
+        self.assertEqual(launch['outcome'], 'refused')
+        failure = attempts.attempt_start_failure_of(held.control, held.integration_attempt)['failure']
+        self.assertEqual(failure['cause'], 'both')
+        self.assertIn('a container that is not this attempt\'s', failure['reconciliation']['message'])
+        self.assertEqual((self.names, self.verbs('rm', 'stop')), ({held.runtime_name: self.FOREIGN}, []))
+        self.assertEqual(self.runtime_row(held), ('start-requested', None, 'pending'))
+        del self.names[held.runtime_name]
+        self.restarted(held, ticks=2)
+        self.assertEqual(self.runtime_row(held), ('destroyed', None, 'retained'))
+        self.never_uncertain(held)
+
+    def test_an_ordinary_launch_of_an_integration_sends_no_label_listing(self):
+        held = self.unreturned_integration()
+        self.assertEqual([one for one in held.launch_vectors if one[1] == 'ps'], [])
+        self.assertEqual(len([one for one in held.launch_vectors if '--name' in one and held.runtime_name in one]), 1)
+
+    # -- 05L-D ROUND 3 (review 2026-12-17T06-19-23Z) --------------------------------------
+
+    # THE ID RULE: the name finds a container; only its inspected id acts on it.
+
+    def removed_by_another_actor(self, held, then=None):
+        """Another actor removes this start's container with the engine's own command, BY NAME;
+        with `then`, that holder takes the freed name in the same step. Baton's own
+        removals are the ones that carry `--volumes`."""
+        def act():
+            self.assertEqual(self.engine(['docker', 'rm', '--force', held.runtime_name])['status'], 0)
+            if then is not None:
+                self.names[held.runtime_name] = dict(then)
+        return act
+
+    def own_removals(self):
+        return [one[1:] for one in self.verbs('rm') if '--volumes' in one]
+
+    def test_a_foreign_container_that_takes_the_name_between_the_check_and_the_removal_is_untouched(self):
+        """The ownership check answered this start's created container. Before the removal
+        is sent, that container is gone and a foreign one holds its name. The removal
+        names the inspected ID, so Docker answers that no such container exists and the
+        foreign holder is untouched; the start settles as "nothing started"."""
+        held = self.unreturned_integration('created')
+        self.before = ('rm', self.removed_by_another_actor(held, then=self.FOREIGN))
+        self.restarted(held, ticks=2)
+        self.assertEqual(self.names, {held.runtime_name: self.FOREIGN})
+        self.assertEqual(self.own_removals(), [['rm', '--volumes', held.runtime_id]])
+        self.assertEqual((self.runtime_row(held), self.returned(held)), (('destroyed', None, 'retained'), True))
+        self.assertEqual(self.released(held)[::2], ('released', False))
+        self.never_uncertain(held)
+
+    def test_a_foreign_container_that_takes_the_name_during_log_retention_never_gets_the_forced_removal(self):
+        """THE DATA-LOSS CASE. A cancelled, attached integration: the ownership check
+        answered our container, and while its log is being kept that container is gone
+        and a foreign one holds the name. The log, the forced removal and the second
+        inspection all name the inspected ID: the foreign container is never asked
+        about and never removed, and the command reports ours `absent`, not removed."""
+        held = self.unreturned_integration()
+        self.restarted(held)
+        self.cancel(held)
+        self.before = ('logs', self.removed_by_another_actor(held, then=self.FOREIGN))
+        del self.sent[:]
+        resolved = self.owner_resolve_start(held, request='swapped-during-the-log')
+        self.assertEqual(self.names, {held.runtime_name: self.FOREIGN})
+        self.assertEqual({one[-1] for one in self.verbs('logs')}, {held.runtime_id})
+        self.assertEqual(self.own_removals(), [['rm', '--force', '--volumes', held.runtime_id]])
+        self.assertEqual([one[-1] for one in self.verbs('inspect')][-1], held.runtime_id)
+        self.assertEqual((resolved['outcome'], resolved['removed'], resolved['removal'], resolved['cancellation']), ('destroyed', False, 'absent', 'committed'))
+        self.assertEqual(self.runtime_row(held), ('destroyed', held.runtime_id, 'retained'))
+        self.restarted(held)
+        self.assertEqual((self.released(held)[::2], self.names), (('released', False), {held.runtime_name: self.FOREIGN}))
+
+    def test_a_container_another_actor_removed_first_is_reported_absent_never_removed(self):
+        """C-c. Another actor removes this start's container between its inspection and the
+        forced removal. Docker answers "no such container" for the id; the command
+        reports `absent` (gone, by whatever cause) and `removed` false: it never takes
+        the credit for a removal it did not perform."""
+        held = self.unreturned_integration()
+        self.owner_resolve_start(held, request='attach')
+        self.cancel(held)
+        self.before = ('rm', self.removed_by_another_actor(held))
+        del self.sent[:]
+        after = self.owner_resolve_start(held, request='gone-first')
+        self.assertFalse(after['removed'], after)
+        self.assertEqual((after['outcome'], after['removed'], after['removal'], after['cancellation'], after['execution_runtime'], after['cleanup']),
+                         ('destroyed', False, 'absent', 'committed', 'destroyed', 'retained'))
+        self.assertEqual(self.names, {})
+        self.assertEqual(self.own_removals(), [['rm', '--force', '--volumes', held.runtime_id]])
+
+    def test_the_removal_of_an_inspected_id_says_what_this_command_did(self):
+        """`rm` by id answers `removed` only when THIS command removed the container;
+        Docker's "no such container" for the id is `absent`, whatever the exit status
+        (`rm --force` of a missing container exits 0); a container Docker kept is neither."""
+        held = self.unreturned_integration()
+        held.recompose()
+        try:
+            port = self.reconciling_port(held)
+            nothing = ('', [])
+            # RUNNING AND NOT FORCED: Docker keeps it.
+            self.assertIsNone(port._remove(held.runtime_id, force=False, after=nothing))
+            self.assertEqual(list(self.names), [held.runtime_name])
+            self.assertEqual(port._remove(held.runtime_id, force=True, after=nothing), 'removed')
+            self.assertEqual(port._remove(held.runtime_id, force=True, after=nothing), 'absent')
+            gone = {'status': 0, 'stdout': '', 'stderr': self.ABSENT + held.runtime_id}
+            with mock.patch.object(port, 'engine_run', return_value=gone):
+                self.assertEqual(port._remove(held.runtime_id, force=True, after=nothing), 'absent')
+            self.assertEqual({one[-1] for one in self.verbs('rm')}, {held.runtime_id})
+        finally:
+            held.composed.close()
+
+    # ITEM 9: the start's return is repaired from the journal for an attempt WITH a runtime id.
+
+    def test_a_cancelled_unreturned_start_that_crashed_before_its_return_was_recorded_is_retired_on_restart(self):
+        """An unreturned running start is cancelled. The reconciler attaches and removes its
+        container and records the absence (`destroyed`, under its runtime id), and the
+        manager crashes before the start's return is recorded. The restart repairs the
+        return from the journal, so the retirement proceeds: retained, capacity released."""
+        from baton_v12.worker_manager import attempts
+        held = self.unreturned_integration()
+        self.cancel(held)
+
+        def die(*_operands, **_members):
+            raise self.SubmitterDied('after the absence was recorded, before the return was')
+        with mock.patch.object(attempts, '_record_start_returned', die), self.assertRaises(self.SubmitterDied):
+            self.restarted(held)
+        self.assertEqual((self.runtime_row(held), self.returned(held), self.names), (('destroyed', held.runtime_id, 'pending'), False, {}))
+        self.assertEqual(self.released(held), ('reserved', None, True))
+        del self.sent[:]
+        self.restarted(held, ticks=2)
+        self.assertEqual((self.runtime_row(held), self.returned(held)), (('destroyed', held.runtime_id, 'retained'), True))
+        self.assertEqual(self.released(held)[::2], ('released', False))
+        self.assertEqual((self.verbs('rm', 'run', 'create', 'start'), self.removed), ([], {held.runtime_id}))
+        answer = self.cancel(held, 'cancel-status')
+        self.assertEqual(answer['cancellation']['shutdown'], 'complete')
+        self.assertNotIn('waiting', answer)
+        self.assertEqual(self.refresh_reason(held), ([], []))
+        self.never_uncertain(held)
+
+    # K: a stop that fails and a reconciliation that refuses leave as the REFUSAL.
+
+    def test_a_stop_that_fails_and_a_reconciliation_that_refuses_leave_as_the_refusal(self):
+        """The cancellation is committed, its stop order raises an ordinary exception, and
+        the reconciliation then refuses (the engine does not answer). What leaves is the
+        REFUSAL, with the stop's own exception chained as its cause, and nothing is
+        written: the runtime row, the journal and the container are as the stop left them."""
+        from tools import single_worker
+        held = self.unreturned_integration()
+        self.restarted(held)
+        self.cancel(held)
+        stop, left = single_worker._SingleWorker.cancel_attempt, {}
+        written = lambda: (self.runtime_row(held), held.control._connection.execute('SELECT COUNT(*) FROM operations').fetchone()[0],
+                           held.control._connection.execute('SELECT COUNT(*) FROM observations').fetchone()[0])
+
+        def stop_fails(worker, *, attempt_id, reason):
+            stop(worker, attempt_id=attempt_id, reason=reason)
+            left['written'] = written()
+            self.inspect_down = self.DOWN
+            raise self.EngineFault('the stop order failed')
+        held.recompose()
+        try:
+            with mock.patch.object(single_worker._SingleWorker, 'cancel_attempt', stop_fails), self.assertRaises(ContractRefusal) as caught:
+                held.composed.cancel_attempt(attempt_id=held.integration_attempt, reason='the owner cancels')
+        finally:
+            held.composed.close()
+        self.assertTrue(self.cancellation_committed(held))
+        self.assertIsInstance(caught.exception.__cause__, self.EngineFault)
+        self.assertEqual(str(caught.exception.__cause__), 'the stop order failed')
+        self.assertIn('the engine did not answer for this integration start\'s container, so nothing is recorded', str(caught.exception))
+        self.assertEqual([label for label, _ in self.exits_of(caught.exception)], ['inspect', 'settle'])
+        # NOTHING IS WRITTEN after the stop failed, and nothing is removed.
+        self.assertEqual(written(), left['written'])
+        self.assertEqual((list(self.names), self.verbs('rm')), ([held.runtime_name], []))
+        self.assertNotEqual(self.runtime_row(held)[0], 'destroyed')
+        self.never_uncertain(held)
+        # THE ENGINE ANSWERS AGAIN: the next tick finishes the cancellation.
+        self.inspect_down = None
+        self.restarted(held, ticks=2)
+        self.assertEqual((self.names, self.runtime_row(held)), ({}, ('destroyed', held.runtime_id, 'retained')))
+
+    def test_resolve_start_keeps_a_failed_stop_as_the_cause_of_the_refusal_that_follows(self):
+        """Round 4. `attempt resolve-start` commits the cancelled Job's pending cancellation,
+        whose stop order fails, and its own reconciliation then refuses. The refusal is
+        the answer and the stop's exception is its cause, as on the tick; a refusal with
+        no failed stop before it has no cause."""
+        from baton_v12.job_manager import scheduler
+        from tools import single_worker
+        held = self.unreturned_integration()
+        self.restarted(held)
+        self.cancel(held)
+        stop = single_worker._SingleWorker.cancel_attempt
+
+        def stop_fails(worker, *, attempt_id, reason):
+            stop(worker, attempt_id=attempt_id, reason=reason)
+            self.inspect_down = self.DOWN
+            raise self.EngineFault('the stop order failed')
+
+        def refused():
+            held.recompose()
+            try:
+                stage = held.composed._integration_stage(scheduler.allocation_of(held.job, held.integration_attempt))
+                with self.assertRaises(ContractRefusal) as caught:
+                    held.composed.resolve_start(stage)
+                return caught.exception
+            finally:
+                held.composed.close()
+        with mock.patch.object(single_worker._SingleWorker, 'cancel_attempt', stop_fails):
+            refusal = refused()
+        self.assertTrue(self.cancellation_committed(held))
+        self.assertIn('the engine did not answer for this integration start\'s container, so nothing is recorded', str(refusal))
+        self.assertIsInstance(refusal.__cause__, self.EngineFault)
+        self.assertEqual(str(refusal.__cause__), 'the stop order failed')
+        self.assertEqual((list(self.names), self.verbs('rm')), ([held.runtime_name], []))
+        # THE CANCELLATION IS COMMITTED NOW, so the same command orders no stop: its refusal has no cause.
+        self.assertIsNone(refused().__cause__)
+        self.inspect_down = None
+        self.assertEqual(self.owner_resolve_start(held, request='engine-answers')['removal'], 'removed')
+        self.assertEqual((self.names, self.runtime_row(held)), ({}, ('destroyed', held.runtime_id, 'retained')))
+
+    def test_the_installed_resolve_start_command_keeps_a_failed_stop_as_the_cause_of_its_refusal(self):
+        """Round 5 (K), AT THE COMMAND BOUNDARY. The same failed stop, reached through
+        `stack_command.main(['attempt', 'resolve-start', ...])`: the command completes the
+        refusal's commands for the selected instance, and the refusal that leaves it still
+        has the stop's exception as its cause. A refusal with no failed stop before it
+        leaves the command with no cause."""
+        from tools import job_manager, single_worker, stack_command
+        held = self.unreturned_integration()
+        self.restarted(held)
+        self.cancel(held)
+        stop = single_worker._SingleWorker.cancel_attempt
+
+        def stop_fails(worker, *, attempt_id, reason):
+            stop(worker, attempt_id=attempt_id, reason=reason)
+            self.inspect_down = self.DOWN
+            raise self.EngineFault('the stop order failed')
+
+        def refused(request):
+            with mock.patch.object(job_manager, '_utc_clock', return_value=lambda: NOW), self.assertRaises(ContractRefusal) as caught:
+                stack_command.main(['attempt', 'resolve-start', '--instance', held.places['instance'],
+                                    '--attempt', held.integration_attempt, '--request-id', request])
+            return caught.exception
+        with mock.patch.object(single_worker._SingleWorker, 'cancel_attempt', stop_fails):
+            refusal = refused('stop-fails')
+        self.assertTrue(self.cancellation_committed(held))
+        self.assertIn('the engine did not answer for this integration start\'s container, so nothing is recorded', str(refusal))
+        self.assertIsInstance(refusal.__cause__, self.EngineFault)
+        self.assertEqual(str(refusal.__cause__), 'the stop order failed')
+        # THE COMMAND'S OWN REFUSAL, not the one the stage raised: its commands name the selected instance.
+        commands = [exit['command'] for exit in refusal.exits if exit['command'] and exit['command'][0] == 'baton-v12-stack']
+        self.assertTrue(commands)
+        for command in commands:
+            self.assertIn(held.places['instance'], command)
+        self.assertEqual((list(self.names), self.verbs('rm')), ([held.runtime_name], []))
+        # THE CANCELLATION IS COMMITTED NOW, so the same command orders no stop: its refusal has no cause.
+        self.assertIsNone(refused('no-stop').__cause__)
+        self.inspect_down = None
+        self.assertEqual(self.owner_resolve_start(held, request='engine-answers')['removal'], 'removed')
+        self.assertEqual((self.names, self.runtime_row(held)), ({}, ('destroyed', held.runtime_id, 'retained')))
+
+    # C-a: a later successful attachment supersedes an earlier durable start failure.
+
+    def test_an_attachment_supersedes_an_earlier_start_failure_and_a_complete_result_concludes(self):
+        """The adapter faults after the engine started the container, and the submitting
+        call's reconciliation then refuses (the engine does not answer): both are the
+        start's durable failure and the stage is exceptional. A restart finds the
+        container by name and attaches it; that attachment is journalled as superseding
+        the failure, the stage leaves `exceptional`, and when the container completes
+        with a whole result the integration is concluded."""
+        from baton_v12.worker_manager import attempts
+        held = self.unreturned_integration('fault-started', inspect_down=self.DOWN)
+        failure = attempts.attempt_start_failure_of(held.control, held.integration_attempt)
+        self.assertEqual((failure['failure']['kind'], failure['failure']['cause']), ('fault', 'both'))
+        self.assertEqual((self.runtime_row(held), self.returned(held), list(self.names)), (('start-requested', None, 'pending'), True, [held.runtime_name]))
+        row = attempts._require_attempt(held.control, held.integration_attempt)
+        superseded = attempts.start_failure_operation_id(row) + ':superseded-by-attachment'
+        self.assertIsNone(held.control.operation_record(superseded))
+        # DOCKER ANSWERS AGAIN, and a restart attaches the container the faulted launch left running.
+        self.inspect_down = None
+        self.restarted(held, ticks=2)
+        self.assertEqual(self.runtime_row(held), ('running', held.runtime_id, 'pending'))
+        # THE FAILURE NO LONGER ANSWERS FOR THE ATTEMPT; its record stands in the journal, superseded.
+        self.assertIsNone(attempts.attempt_start_failure_of(held.control, held.integration_attempt))
+        self.assertEqual(held.control.operation_record(attempts.start_failure_operation_id(row))['state'], 'committed')
+        record = held.control.operation_record(superseded)
+        self.assertEqual((record['kind'], record['state']), ('runtime.start-failed.superseded', 'committed'))
+        self.assertEqual(json.loads(record['result'])['runtime_id'], held.runtime_id)
+        self.completes_and_concludes(held)
+
+    def completes_and_concludes(self, held):
+        """The attached container's stage is not exceptional; its complete result is concluded; nothing was launched twice."""
+        from baton_v12.integration import entries_of
+        held.recompose()
+        try:
+            self.assertNotEqual(self.states(held.job, held.composed)['integration'], 'exceptional')
+            self.assertEqual(self.integration_turn(held, held.integration_attempt, port=self.reconciling_port(held)), 0)
+        finally:
+            held.composed.close()
+        self.engine.stopped = True
+        self.restarted(held, ticks=4)
+        held.recompose()
+        try:
+            deployment = self.deployment_of(held)
+            [entry] = entries_of(deployment.integration, deployment.given['canonical_target_id'])
+            states = self.states(held.job, held.composed)
+        finally:
+            held.composed.close()
+        self.assertEqual((entry['state'], states['integration']), ('integrated', 'completed'))
+        self.assertEqual((len(self.engine.starts), self.verbs('run', 'create', 'start')), (held.launches, []))
+        self.never_uncertain(held)
+
+    def test_a_crash_between_the_attachment_and_its_supersession_is_repaired_by_the_restart(self):
+        """Round 4. The attachment commits and the manager dies before it journals that the
+        earlier failure is superseded. The attempt then names a runtime and its failure is
+        still effective. The restart decides from the original failure record (it names no
+        runtime, so it was journalled before the attachment) and journals the supersession:
+        the stage leaves `exceptional` and the complete result concludes."""
+        from baton_v12.worker_manager import attempts
+        held = self.unreturned_integration('fault-started', inspect_down=self.DOWN)
+        self.assertIsNone(attempts.attempt_start_failure_of(held.control, held.integration_attempt)['runtime_id'])
+        superseded = attempts.start_failure_operation_id(attempts._require_attempt(held.control, held.integration_attempt)) + ':superseded-by-attachment'
+        self.inspect_down = None
+
+        def die(*_operands, **_members):
+            raise self.SubmitterDied('after the attachment committed, before its supersession was')
+        with mock.patch.object(attempts, '_supersede_start_failure', die), self.assertRaises(self.SubmitterDied):
+            self.restarted(held)
+        self.assertEqual(self.runtime_row(held), ('running', held.runtime_id, 'pending'))
+        self.assertIsNotNone(attempts.attempt_start_failure_of(held.control, held.integration_attempt))
+        self.assertIsNone(held.control.operation_record(superseded))
+        self.restarted(held)
+        self.assertIsNone(attempts.attempt_start_failure_of(held.control, held.integration_attempt))
+        self.assertEqual(json.loads(held.control.operation_record(superseded)['result'])['runtime_id'], held.runtime_id)
+        self.completes_and_concludes(held)
+
+    def test_a_start_failure_journalled_with_its_runtime_attached_is_never_superseded(self):
+        """What the repair does NOT widen: the submitting call attached the container itself
+        and then journalled its own failure, which names that runtime. It stands on every tick."""
+        from baton_v12.worker_manager import attempts
+        held = self.unreturned_integration('fault-started')
+        failure = attempts.attempt_start_failure_of(held.control, held.integration_attempt)
+        self.assertEqual((failure['runtime_id'], self.runtime_row(held)[1]), (held.runtime_id, held.runtime_id))
+        self.restarted(held, ticks=3)
+        self.assertEqual(attempts.attempt_start_failure_of(held.control, held.integration_attempt), failure)
+
+    def test_a_start_failure_is_not_superseded_when_nothing_is_attached(self):
+        """What the supersession does NOT widen: the submitting call's own failure of a
+        start it settled itself (Docker held nothing under the name) stands on every
+        later tick: nothing was attached after it, so nothing supersedes it."""
+        from baton_v12.worker_manager import attempts
+        held = self.unreturned_integration('fault')
+        row = attempts._require_attempt(held.control, held.integration_attempt)
+        self.restarted(held, ticks=2)
+        self.assertIsNotNone(attempts.attempt_start_failure_of(held.control, held.integration_attempt))
+        self.assertIsNone(held.control.operation_record(attempts.start_failure_operation_id(row) + ':superseded-by-attachment'))
+
+    # Folded concern: the interrupted-request guidance names the ORIGINAL request id.
+
+    def test_following_the_interrupted_request_guidance_replays_the_same_operation(self):
+        """`attempt resolve-start --request-id R` is queued to the serving manager, whose
+        settlement is interrupted. The guidance the owner sees is one command, as data,
+        carrying R itself (not R with the generation the command appends). Followed as
+        printed, it selects the SAME operation the interrupted request named."""
+        import shlex
+        from baton_v12.worker_manager import workspaces
+        from tools import owner_settlement
+        held = self.unreturned_integration()
+        perform, operations = owner_settlement._perform, []
+
+        def performed(selector, operands, *, clock, expected_actor=None):
+            operations.append(operands['operation_id'])
+            if len(operations) == 1:
+                # THE OWNER'S COMMAND finds a manager serving, and queues its request to it.
+                raise workspaces.ManagerActive('refused', 'precondition', 'a manager is serving this instance')
+            if len(operations) == 2:
+                raise RuntimeError('the serving manager was interrupted inside the settlement')
+            return perform(selector, operands, clock=clock, expected_actor=expected_actor)
+
+        def served(_seconds):
+            # THE SERVING MANAGER'S TURN, between two of the waiting command's polls.
+            owner_settlement.answer_requests(held.job, held.control, clock=lambda: NOW)
+        asked = ['attempt', 'resolve-start', '--instance', held.places['instance'], '--attempt', held.integration_attempt, '--request-id', 'one-request']
+        with mock.patch.object(owner_settlement, '_perform', performed), mock.patch.object(owner_settlement.time, 'sleep', served):
+            status, line, commands = self.seen(asked)
+            self.assertEqual(status, 1)
+            self.assertIn('Settlement interrupted on RuntimeError', line)
+            self.assertIn('Repeat it under the same request id', line)
+            self.assertEqual(commands, [self.again(held, request='one-request')[1:-1]])
+            self.assertEqual(self.runtime_row(held), ('start-requested', None, 'pending'))
+            # FOLLOWED EXACTLY AS PRINTED.
+            self.assertEqual(self.seen(shlex.split(commands[0])[1:])[0], 0)
+        self.assertEqual(operations, [operations[0]] * 3)
+        self.assertTrue(operations[0].startswith('one-request:at-'))
+        self.assertNotIn(':at-', operations[0][len('one-request:at-'):])
+        self.assertEqual((self.runtime_row(held), self.returned(held)), (('running', held.runtime_id, 'pending'), True))
+
+    # A1, kept: capacity is released only on positive non-submission or committed cleanup.
+
+    def swept(self, held, observed):
+        """(allocation state, release reason) after ONE scheduler pass over a given observation."""
+        from baton_v12.job_manager import scheduler
+        allocation = scheduler.allocation_of(held.job, held.integration_attempt)
+        scheduler.reconcile_allocations(held.job, {allocation['stage_id']: {'attempt': held.integration_attempt, 'observed': observed}})
+        now = scheduler.allocation_of(held.job, held.integration_attempt)
+        return now['allocation_state'], now['release_reason']
+
+    def test_the_scheduler_never_releases_an_unsettled_failed_start_as_launch_failed(self):
+        """A failed start that names no runtime and whose axis is not positively settled
+        keeps its allocation, whatever the observation says about its failure; so does a
+        recovery-required one."""
+        held = self.unreturned_integration('before-create')
+        failure = {'failure': {'kind': 'fault'}, 'evidence': {'decision': 'unknown'}}
+        observed = lambda execution: {'runtime': {'execution_runtime': execution, 'runtime_id': None, 'cleanup': 'pending'}, 'start_failure': failure}
+        for execution in ('cancel-requested', 'start-requested', 'stopping'):
+            self.assertEqual(self.swept(held, observed(execution)), ('reserved', None), execution)
+        self.assertEqual(self.swept(held, observed('uncertain'))[0], 'recovery-required')
+        # Quarantined: no later word on the axis releases it on the failure record.
+        for execution in ('cancel-requested', 'not-started'):
+            self.assertEqual(self.swept(held, observed(execution))[0], 'recovery-required', execution)
+
+    def test_a_failed_start_that_names_a_runtime_is_released_only_by_its_retirement(self):
+        """A failed start can name a live runtime (the reconciler attached the container
+        the failed launch left). The failure RECORD then says nothing about capacity:
+        with an id only the committed retirement releases, under its own reason."""
+        held = self.unreturned_integration('before-create')
+        failure = {'failure': {'kind': 'fault'}, 'evidence': {'decision': 'unknown'}}
+
+        def observed(execution, cleanup='pending'):
+            return {'runtime': {'execution_runtime': execution, 'runtime_id': 'runtime-live', 'cleanup': cleanup}, 'start_failure': failure}
+        for execution in ('running', 'quiescent', 'stopping', 'cancel-requested', 'destroyed'):
+            self.assertEqual(self.swept(held, observed(execution)), ('reserved', None), execution)
+        self.assertEqual(self.swept(held, observed('destroyed', 'retained')), ('released', 'cleanup-retained'))
+
+    def test_a_launch_failure_releases_capacity_only_on_positive_non_submission(self):
+        """Without an id, `launch-failed-before-runtime` needs the runtime owner's POSITIVE
+        word that nothing was started. A preparation ending written after a start was
+        requested is not one; the owner's `destroyed` with no id is."""
+        held = self.unreturned_integration('before-create')
+        failure = {'failure': {'kind': 'fault'}, 'evidence': {'decision': 'unknown'}}
+
+        def prepared(at, now):
+            return {'runtime': {'execution_runtime': now, 'runtime_id': None, 'cleanup': 'pending'},
+                    'preparation_failure': {'failure': {'kind': 'refusal'}, 'execution_runtime': at, 'runtime_id': None}}
+        self.assertEqual(self.swept(held, prepared('start-requested', 'cancel-requested')), ('reserved', None))
+        self.assertEqual(self.swept(held, prepared('start-requested', 'start-requested')), ('reserved', None))
+        both = dict(prepared('not-started', 'cancel-requested'), start_failure=failure)
+        self.assertEqual(self.swept(held, both), ('reserved', None))
+        self.assertEqual(self.swept(held, {'runtime': {'execution_runtime': 'destroyed', 'runtime_id': None, 'cleanup': 'pending'},
+                                           'start_failure': failure}), ('released', 'launch-failed-before-runtime'))
+
+    def test_an_attempt_fenced_before_any_start_is_still_released_as_launch_failed(self):
+        """A preparation that ended at `not-started`, and its later fenced cancellation,
+        never sent anything; both keep the ordinary release."""
+        held = self.unreturned_integration('before-create')
+        observed = {'runtime': {'execution_runtime': 'cancel-requested', 'runtime_id': None, 'cleanup': 'pending'},
+                    'preparation_failure': {'failure': {'kind': 'refusal'}, 'execution_runtime': 'not-started', 'runtime_id': None}}
+        self.assertEqual(self.swept(held, observed), ('released', 'launch-failed-before-runtime'))
 
 
 class UnfinishedWorkIsFencedBeforeAnythingRepeatsIt(ComposedOneJobCase):
@@ -9682,10 +12096,12 @@ class _ConcurrentEngine:
                     status=1,
                     stderr=("Error response from daemon: No such container: "
                             + argv[-1]))
-            activating["running"] = True
+            activating["running"] = activating["ran"] = True
             self._stopped = False
             return self.answer()
-        held = self.records.get(argv[-1])
+        # 05L-D: A CONTAINER ANSWERS TO ITS NAME AS WELL AS ITS ID, as Docker's does.
+        named = next((one for one, row in self.records.items() if row["name"] == argv[-1] and not row["gone"]), argv[-1])
+        held = self.records.get(named)
         if verb == "rm":
             if held is not None:
                 held["gone"] = True
@@ -9710,7 +12126,8 @@ class _ConcurrentEngine:
                     stderr=("Error response from daemon: No such container: "
                             + argv[-1]))
             return self.answer(stdout=json.dumps(
-                {"Id": argv[-1], "State": {"Running": held["running"]},
+                {"Id": named, "Name": "/" + str(held["name"]), "Config": {"Labels": dict(held["labels"])},
+                 "State": {"Running": held["running"], "Status": "running" if held["running"] else "exited" if held["ran"] else "created"},
                  "Mounts": list(held["mounts"])}))
         return self.answer()
 
@@ -9732,6 +12149,7 @@ class _ConcurrentEngine:
         self._stopped = False
         self.records[runtime_id] = {"image": argv[-1], "labels": labels,
                                     "mounts": mounts, "running": running,
+                                    "name": argv[argv.index("--name") + 1] if "--name" in argv else None, "ran": running,
                                     "gone": False}
         return self.answer(stdout=runtime_id + "\n")
 
@@ -12225,6 +14643,53 @@ class TwoBoundJobsTraverseServingAndCorrection(
         from tests.job_manager import fixtures
 
         return sweep(held.job, held.composed, now=fixtures.NOW)
+
+    # -- 05L-D round 3 (item 5): a cancellation over several bound Jobs --------
+
+    def test_cancelling_a_job_of_two_bound_jobs_fences_reconciles_and_releases_its_integration(self):
+        """Two bound Jobs, so the deployment holds its integration operations per Job
+        (`_PerJobIntegration`), and the first Job's integration is running when that
+        Job is cancelled. The sweep's cancellation reaches the shared integration port
+        through that object: the assignment is fenced at the Authority, the
+        cancellation journalled, the container removed by its id and recorded
+        destroyed, the attempt ended, and the one integrator given back to the other
+        Job. (Before round 3 the cancellation refused "composes no cancellation
+        capability" before any fence, and the attempt kept the integrator.)"""
+        from baton_v12.job_manager import cancellation
+        from baton_v12.job_manager.scheduler import allocation_of
+        from baton_v12.worker_manager import attempts, intake, lanes
+
+        held = self.both_accepted()
+        self.drive_job(held.job, held.composed, "job-a", "integration", "integrating")
+        attempt = self.attempted(held.job, "job-a/integration")["attempt_id"]
+        [integrator] = [one["operations"] for one in held.composed.workers if one["worker_id"] == "integration-worker"]
+        self.assertIsInstance(integrator, stage_execution._PerJobIntegration)
+        self.assertEqual(sorted(integrator.held), ["job-a", "job-b"])
+        running = attempts.attempt_runtime_of(held.control, attempt)
+        self.assertEqual(running["execution_runtime"], "running")
+        runtime_id = running["runtime_id"]
+        self.assertIsNone(self.allocated(held.job, "job-b/integration"))
+        cancellation.request(held.job, job_id="job-a", reason="the owner cancels the first Job")
+        del self.engine.vectors[:]
+        for _ in range(3):
+            self.tick(held)
+        # FENCED at the Authority, and the cancellation journalled.
+        row = attempts._require_attempt(held.control, attempt)
+        self.assertIsNotNone(intake._committed_cancellation(held.control, row, attempt, attempts._fixed_assignment(row)))
+        self.assertIsNone(self.deployment_of(held.composed).authority.assignment_of(self.work))
+        # RECONCILED: removed by its inspected id with force, absent, destroyed, ended.
+        self.assertEqual([one[1:] for one in self.engine.vectors if one[1] == "rm" and one[-1] == runtime_id], [["rm", "--force", "--volumes", runtime_id]])
+        self.assertTrue(self.engine.records[runtime_id]["gone"])
+        after = attempts.attempt_runtime_of(held.control, attempt)
+        self.assertEqual((after["execution_runtime"], after["runtime_id"], after["cleanup"]), ("destroyed", runtime_id, "retained"))
+        # CAPACITY RELEASED: the allocation, the lane, and the integrator itself, which the other Job now takes.
+        self.assertEqual(allocation_of(held.job, attempt)["allocation_state"], "released")
+        self.assertFalse(lanes.runtime_lane(held.control, attempt)["held_by_this_attempt"])
+        for _ in range(6):
+            self.tick(held)
+            if self.allocated(held.job, "job-b/integration") is not None:
+                break
+        self.assertEqual(self.allocated(held.job, "job-b/integration"), "integration-worker")
 
     # -- simultaneous independent implementation bindings --------------------
 

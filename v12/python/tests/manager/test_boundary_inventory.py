@@ -11149,6 +11149,12 @@ class EveryProbeProvesItArrived(BoundaryCase):
             worker_manager.request_runtime_start(store, FakeAdapter(self), attempt_id="attempt-1", govern=object())
         probe("attempts.py:request_runtime_start", "govern", "a resource-token reservation", governed, domain="caller")
 
+        def settled():
+            # 05L-D (item 10): an integration launch's own settlement of its start, typed before anything is journalled.
+            activated()
+            worker_manager.request_runtime_start(store, FakeAdapter(self), attempt_id="attempt-1", settle=object())
+        probe("attempts.py:request_runtime_start", "settle", "an integration start's settlement", settled, domain="caller")
+
         def planning(member):
             def run():
                 activated()
@@ -11621,6 +11627,11 @@ class EveryProbeProvesItArrived(BoundaryCase):
             probe("integration_retirement.py:require_capabilities", "port", "integration Authority " + name,
                   retiring(port=port_lacking(name)))
         probe(retire, "retention_policy_digest", "the retention policy", retiring(retention_policy_digest=SURROGATE))
+        # 05L-D (item 10): the reconciler's two readers each own the identity they are handed at their own door.
+        probe("integration_retirement.py:launch_record_of", "start", "an integration start operation",
+              lambda: integration_retirement.launch_record_of(store, SURROGATE))
+        probe("integration_retirement.py:discharge_owed", "attempt_id", "an integration attempt",
+              lambda: integration_retirement.discharge_owed(store, EndingPort(), SURROGATE))
         probe("intake.py:inaccessible_output", "attempt_id", "an assignment identity",
               lambda: intake.inaccessible_output(store, SURROGATE, None))
         probe("intake.py:reclaim_expired_resource", "adapter", "the runtime adapter's expiry stop",
@@ -21767,9 +21778,12 @@ class LanesHaveCompleteReceivingCoverage(BoundaryCase):
                  if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr in ("_occupy_lane", "_release_lane")}
         self.assertEqual(set(calls), {("attempts.py:request_runtime_start", "_occupy_lane"),
                                      ("intake.py:_settle", "_release_lane"),
-                                     ("intake.py:_settle_recordless_cleanup", "_release_lane")})
+                                     ("intake.py:_settle_recordless_cleanup", "_release_lane"),
+                                     # 05L (owner ruling 2026-12-17): a journalled integration start Docker
+                                     # reports as having started nothing gives its lane back in its retirement.
+                                     ("integration_retirement.py:_release_nothing_started", "_release_lane")})
         self.assertEqual(sum(1 for node in functions.values() for call in ast.walk(node)
-                             if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr in ("_occupy_lane", "_release_lane")), 3)
+                             if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr in ("_occupy_lane", "_release_lane")), 4)
         for (site, writer), call in calls.items():
             self.assertEqual(ast.unparse(next(k.value for k in call.keywords if k.arg == "attempt_id")), "attempt_id")
             node = functions[site]

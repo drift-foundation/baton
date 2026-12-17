@@ -6513,8 +6513,8 @@ def retire_stopped_runtime(adapter, operands, operation, *, what):
     except ContractRefusal as refused:
         if what != "integration":
             raise
-        from .integration_retirement import remediation
-        raise ContractRefusal(refused.category, refused.code, str(refused) + remediation(operands["attempt_id"])) from refused
+        from .integration_retirement import _refusal, _remediation_exits, remediation
+        raise _refusal(refused.category, refused.code, str(refused) + remediation(operands["attempt_id"]), _remediation_exits(operands["attempt_id"])) from refused
 
 
 def settle_ended_attempt(store, adapter, *, attempt_id, retire_stopped=False):

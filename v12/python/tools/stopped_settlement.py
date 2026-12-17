@@ -183,7 +183,24 @@ def _removal_plan(configuration, jobs, control, binding, *, job_id, attempt_id, 
         plan["owner"] = "settlement"
     refusal, observation = None, None
     recorded = None if before is None else before["execution_runtime"]
-    if declared is not None:
+    if _direct_integration(configuration, stage) and (declared is not None or allocation["allocation_state"] in scheduler.LIVE_STATES):
+        # 05L-D (owner ruling 2026-12-17): A DIRECT INTEGRATION IS NEVER SETTLED
+        # HERE. Whether its container exists is Docker's answer for the start's
+        # journalled name, which the serving manager's reconciler records and
+        # acts on; no owner confirms an absence, and the ordinary removal ends
+        # on a workspace token a direct integration never had. The refusal
+        # names the integration's own complete command, so there is no dead end.
+        # Round 3: the integration's own command is DATA (`exits`), beside a sentence that names none.
+        if recorded in ("quiescent", "destroyed", "not-started"):
+            refusal = (f"integration attempt {attempt_id!r} is recorded {recorded!r} and is retired and released by its "
+                       f"own ending, never by this removal")
+            plan["exits"] = [_end_integration(attempt_id, selector)]
+        else:
+            refusal = (f"integration attempt {attempt_id!r} is recorded {recorded!r} and is not settled by this removal: "
+                       f"the serving manager settles an integration from Docker's answer for its start's container "
+                       f"name (a running one is stopped by cancelling its Job)")
+            plan["exits"] = [_resolve_start(attempt_id, selector)]
+    elif declared is not None:
         # A DECLARED REMOVAL IS FINISHED OR ANSWERED, never declared twice,
         # whatever the allocation reads since.
         plan["action"] = "finish-declared-removal"
@@ -236,6 +253,33 @@ def _removal_plan(configuration, jobs, control, binding, *, job_id, attempt_id, 
     return plan, stage, observation
 
 
+def _end_integration(attempt_id, selector):
+    """The integration's own ending, as an exit: its command is an argv built with the installed renderer."""
+    from baton_v12.worker_manager.integration_retirement import _exit
+    from tools import command_errors
+    return _exit("end", command_errors.installed_argv(["attempt", "end-integration", "--attempt", attempt_id, "--instance", str(selector)]),
+                 "end this integration attempt, which retires it and releases its capacity")
+
+
+def _resolve_start(attempt_id, selector):
+    """The integration start's own settlement, as an exit."""
+    from baton_v12.worker_manager.integration_retirement import _exit
+    from tools import command_errors
+    return _exit("settle", command_errors.installed_argv(["attempt", "resolve-start", "--attempt", attempt_id, "--instance", str(selector)]),
+                 "settle this integration start now, from Docker's answer")
+
+
+def _refuse_plan(plan):
+    """Refuse with a removal plan's own refusal; the commands it names travel as data."""
+    from baton_v12.worker_manager.integration_retirement import _refusal
+    raise _refusal("refused", "precondition", plan["refusal"], plan.get("exits") or [])
+
+
+def _direct_integration(configuration, stage):
+    """An integration attempt its own owner ends (`attempt end-integration`), as `stage_execution._prepares` decides it."""
+    return stage["kind"] == "integration" and configuration.get("integration_preparation") is not True
+
+
 def removal_commands(job_id, attempt_id, selector="<instance.json>"):
     """The owner's two supported commands for one attempt's removal (02U)."""
     return {"command": ["run", "settlement-preview", job_id, "--instance", selector,
@@ -284,7 +328,7 @@ def preview_removal(selector_path, *, job_id, attempt_id, phase=None, clock=None
         control = opened.enter_context(ControlStore.open_readonly(selector["control_store"], incarnation="settlement-reader", clock=clock))
         plan, _, observation = _removal_plan(configuration, jobs, control, binding, job_id=job_id, attempt_id=attempt_id, phase=phase, selector=selector_path)
     if plan["refusal"] is not None:
-        _refuse(plan["refusal"])
+        _refuse_plan(plan)
     given = digest(plan)
     return {"schema": REMOVAL_PREVIEW_SCHEMA, "plan": plan, "digest": given, "observation": observation,
             "command": ["run", "settlement-remove", job_id, "--instance", str(selector_path),
@@ -354,17 +398,30 @@ def remove(selector_path, *, job_id, attempt_id, digest_given, reason, phase=Non
 
         def selected():
             plan, stage, _ = _removal_plan(configuration, jobs, control, binding, job_id=job_id, attempt_id=attempt_id, phase=phase, selector=selector_path)
+            if intent is not None and _direct_integration(configuration, stage):
+                # 05L-D round 2 (D): AN INTERRUPTED REMOVAL DECLARED BEFORE THE UPGRADE
+                # is not finished by its old plan. The current plan is returned
+                # (it names no removal for an integration) and `remove` routes the
+                # attempt to the reconciler below, before any other code runs.
+                return plan, stage
             if intent is not None:
                 # THE SAME ACT, CUT AFTER ITS INTENT: finish it. Its recorded
                 # plan is the one previewed; the state has moved by this act.
                 recorded = jobs.replay(operation + ":intent", job_signature(REMOVAL_KIND + ".intent", operands), kind=REMOVAL_KIND + ".intent")[1]
                 return recorded["plan"], stage
+            if plan["refusal"] is not None and plan.get("exits"):
+                # Round 4: A DIRECT INTEGRATION'S REFUSAL IS NOT REPLACED BY "STALE". A
+                # digest previewed before the upgrade, repeated with no journalled
+                # removal intent, never matches the current plan; the plan's own
+                # refusal carries the integration's command as data, and sending
+                # the owner to preview again would only refuse with it there.
+                _refuse_plan(plan)
             if digest(plan) != digest_given:
                 now = plan["refusal"] or ("current action " + str(plan["action"]))
                 _refuse(f"stale settlement preview: {digest_given} no longer describes attempt "
                         f"{attempt_id!r} ({now}); run settlement-preview again")
             if plan["refusal"] is not None:
-                _refuse(plan["refusal"])
+                _refuse_plan(plan)
             return plan, stage
 
         # Reject obvious ineligibility before serving composition can configure
@@ -376,6 +433,42 @@ def remove(selector_path, *, job_id, attempt_id, digest_given, reason, phase=Non
         if _binding(instance.read(selector_path), _document(selector["deployment"])) != binding:
             _refuse("removal instance or deployment changed before exclusion was acquired")
         plan, stage = selected()
+        if _direct_integration(configuration, stage):
+            # 05L-D round 2 (D): THE UPGRADE PATH. Reached only by a removal whose
+            # intent an older manager journalled and never finished (a fresh
+            # request for a direct integration is refused above). Whether this
+            # integration's container exists is Docker's answer for its start's
+            # journalled name, so the attempt is handed to the reconciler here,
+            # BEFORE the owner absence confirmation, the removal and the
+            # abandonment below: none of them is reachable for an integration.
+            operations = (compose or _composed)(configuration, jobs, control)
+            opened.callback(getattr(operations, "close", lambda: None))
+            settled = operations.refresh_runtime(stage) or {}
+            after = attempts.attempt_runtime_of(control, attempt_id)
+            ended = after["cleanup"] in ("complete", "retained")
+            # Round 3: WHAT THE RECONCILIATION ACTUALLY DID, from its own answer. A
+            # cancelled integration's container is removed by it, and that is
+            # reported as `removed`; a container found gone is `absent`; one
+            # found and kept is `attached`. Reaching here means the
+            # reconciliation succeeded (a refusal leaves as the refusal), so
+            # the command exits successfully (`reconciled`).
+            outcome = ("removed" if settled.get("removal") == "removed"
+                       else "attached" if settled.get("outcome") == "attached"
+                       else "absent" if settled.get("removal") == "absent" or settled.get("outcome") in ("not-started", "destroyed")
+                       else "nothing-to-settle")
+            return {"schema": REMOVAL_SCHEMA, "selection": {key: plan[key] for key in ("job_id", "phase", "stage_id", "episode", "attempt_id")},
+                    "attempt_id": attempt_id, "digest": digest_given, "action": "integration-start-reconciled",
+                    "reconciled": True, "outcome": outcome,
+                    "before": plan["recorded"], "after": {"execution_runtime": after["execution_runtime"], "cleanup": after["cleanup"]},
+                    "removed": outcome == "removed", "allocation_state": scheduler.allocation_of(jobs, attempt_id)["allocation_state"],
+                    "why": "this removal was declared before integrations were settled from Docker's answer for the start's "
+                           "container name; its recorded plan was not replayed and no owner absence confirmation ran: the "
+                           "integration start was reconciled instead, and `outcome` says what that did to its container",
+                    # What is still owed, as data: nothing for an ended attempt or for an
+                    # attached container that runs on (the Run continues).
+                    "next": None if ended or (outcome == "attached" and after["execution_runtime"] == "running")
+                            else _end_integration(attempt_id, selector_path) if after["execution_runtime"] in ("quiescent", "destroyed", "not-started")
+                            else _resolve_start(attempt_id, selector_path)}
         before = attempts.attempt_runtime_of(control, attempt_id)
         if intent is None:
             record = {"operands": operands, "plan": plan}
@@ -533,7 +626,9 @@ def main(argv, *, clock=None, stream=None):
         answer = remove(args.instance, job_id=args.job, attempt_id=args.attempt, phase=args.phase,
                         digest_given=args.digest, reason=args.reason, clock=clock)
         print(json.dumps(answer, sort_keys=True), file=stream or sys.stdout)
-        return 0 if answer["removed"] else 1
+        # Round 3: an interrupted pre-upgrade removal of an integration is finished by
+        # reconciling its start; that work succeeding is this command succeeding.
+        return 0 if answer["removed"] or answer.get("reconciled") is True else 1
     if args.reason is not None or args.digest is not None:
         parser.error("--reason and --digest belong to settlement-remove")
     if args.command == "settlement-preview" and args.attempt is not None:

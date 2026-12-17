@@ -505,6 +505,29 @@ class TheFinalProofIsAskedImmediatelyBeforeTheEngine(MountCase):
             operands["integration_delivery"] = self.boundary()
         return oci.OciAdapter("docker", engine_run, **operands)
 
+    def during_preparation(self, act):
+        """Perform `act` once, in the last preparation step before the final proof.
+
+        05L-D round 2 (C-f): an integration launch asks the engine no duplicate
+        label listing any more (Docker's own `run --name` conflict is that
+        check), so these cases have no engine call before the run to land
+        their change on. They land it where the run vector is composed, which
+        is the adapter's last preparation step: nothing but the final proof is
+        between it and the run.
+        """
+        from unittest import mock
+        composed, done = oci.run_vector, []
+
+        def composing(*operands, **members):
+            argv = composed(*operands, **members)
+            if not done:
+                done.append(True)
+                act()
+            return argv
+        patched = mock.patch.object(oci, "run_vector", composing)
+        patched.start()
+        self.addCleanup(patched.stop)
+
     def test_a_grant_blocked_during_preparation_makes_zero_engine_runs(self):
         """The cutpoint: everything above can spend time, so the grant is
         re-asked with nothing between it and the run but the call."""
@@ -512,14 +535,12 @@ class TheFinalProofIsAskedImmediatelyBeforeTheEngine(MountCase):
 
         def engine_run(argv, **options):
             calls.append(list(argv))
-            if argv[1] == "ps":
-                self.block()
-                return {"status": 0, "stdout": "", "stderr": ""}
             return {"status": 0, "stdout": "runtime-1", "stderr": ""}
 
         held = self.adapter(engine_run)
-        # The block lands on the duplicate probe, which happens before the
+        # The block lands during preparation, which happens before the
         # final proof: the run itself must never be reached.
+        self.during_preparation(self.block)
         self.refused(held.start,
                      {"labels": LABELS, "operation_id": "start-1"})
         self.assertEqual([one for one in calls if one[1] == "run"], [])
@@ -531,13 +552,11 @@ class TheFinalProofIsAskedImmediatelyBeforeTheEngine(MountCase):
 
         def engine_run(argv, **options):
             calls.append(list(argv))
-            if argv[1] == "ps":
-                os.chmod(os.path.join(self.delivery.root,
-                                      oci_delivery.BINDING_DOCUMENT), 0o666)
-                return {"status": 0, "stdout": "", "stderr": ""}
             return {"status": 0, "stdout": "runtime-1", "stderr": ""}
 
         held = self.adapter(engine_run)
+        self.during_preparation(lambda: os.chmod(os.path.join(
+            self.delivery.root, oci_delivery.BINDING_DOCUMENT), 0o666))
         caught = self.refused(held.start,
                               {"labels": LABELS, "operation_id": "start-1"})
         self.assertIn("mode", caught.message)
@@ -557,23 +576,19 @@ class TheFinalProofIsAskedImmediatelyBeforeTheEngine(MountCase):
         target = oci_delivery.integration_target(TARGET,
                                                  nominate_source(nested))
 
-        moved = []
-
         def engine_run(argv, **options):
             calls.append(list(argv))
-            if argv[1] == "ps":
-                # ONCE. The probe fires on the duplicate lookup, and a second
-                # rename would be moving a symlink onto a directory rather
-                # than reproducing the finding.
-                if not moved:
-                    moved.append(True)
-                    os.rename(parent, parent + "-moved")
-                    os.symlink(parent + "-moved", parent)
-                return {"status": 0, "stdout": "", "stderr": ""}
             return {"status": 0, "stdout": "runtime-1", "stderr": ""}
+
+        def move():
+            # ONCE (`during_preparation`): a second rename would be moving a
+            # symlink onto a directory rather than reproducing the finding.
+            os.rename(parent, parent + "-moved")
+            os.symlink(parent + "-moved", parent)
 
         held = self.adapter(engine_run, integration_delivery=self.boundary(
             target=target))
+        self.during_preparation(move)
         caught = self.refused(held.start,
                               {"labels": LABELS, "operation_id": "start-1"})
         self.assertIn("resolves to", caught.message)
@@ -599,13 +614,14 @@ class TheFinalProofIsAskedImmediatelyBeforeTheEngine(MountCase):
 
         def engine_run(argv, **options):
             calls.append(list(argv))
-            if argv[1] == "ps":
-                os.rename(self.canonical, self.canonical + "-moved")
-                os.makedirs(self.canonical)
-                return {"status": 0, "stdout": "", "stderr": ""}
             return {"status": 0, "stdout": "runtime-1", "stderr": ""}
 
+        def replace():
+            os.rename(self.canonical, self.canonical + "-moved")
+            os.makedirs(self.canonical)
+
         held = self.adapter(engine_run)
+        self.during_preparation(replace)
         self.refused(held.start,
                      {"labels": LABELS, "operation_id": "start-1"})
         self.assertEqual([one for one in calls if one[1] == "run"], [])

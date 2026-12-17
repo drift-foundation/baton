@@ -2298,6 +2298,225 @@ automatic retry, credential refresh, permission repair or live qualification.
 Independent code review and separately selected engine/field qualification remain
 required before retirement of the field workaround.
 
+### Integration start reconciliation: Docker is the source of truth (owner ruling 2026-12-17, Job 05L)
+
+Owner ruling, 2026-12-17: "DOCKER must be the source of truth and I'm vouching
+for it." "if Docker has a problem, let them worry (authors of Docker), we need
+to build on top of it with trust."
+
+Whether an integration container exists is what Docker answers at the
+configured endpoint when asked for the start's journalled container name.
+Baton builds on that answer and does not defend against a Docker defect or a
+reconfigured endpoint. For integration attempts this supersedes the 2026-12-12
+ruling that an `uncertain` runtime leaves that state only by owner
+confirmation, and the 2026-12-16 name-fence rulings (placeholder container,
+daemon-identity gate, pending-activation fence, fence-resolution replay); none
+of those is part of this design. Every other stage kind keeps its existing
+rules unchanged, including `uncertain`, `run settlement-preview` and
+`run settlement-remove`.
+
+- **The name and the submitter are journalled first.** Before an integration
+  start is journalled, Baton journals the container name, derived from the
+  start operation's identity, and the manager incarnation submitting the start
+  (process id, kernel start time, process namespace, boot). The create is sent
+  under that name, so a repeated create fails at the engine instead of making
+  a second container. That name conflict is the only duplicate check: an
+  integration launch asks the engine no label listing first.
+- **One reconciler decides every integration start.** It runs on every
+  serving manager tick, which covers restart and status refresh, in a
+  cancellation, in the submitting call itself when its start returns or
+  faults, and in `attempt resolve-start`. It decides from the journal and from
+  `docker inspect <journalled name>` and from nothing else:
+
+  | Docker's answer for the name | Decision |
+  | --- | --- |
+  | no such container | nothing started: recorded, the attempt is ended, its lane and capacity are released |
+  | this attempt's labels, `created` | removed by its inspected id without force, asked again by that id, then as above; one that started meanwhile is attached instead |
+  | this attempt's labels, running | attached running; the Run continues, nothing is started again, and a complete later result is accepted |
+  | this attempt's labels, exited | attached stopped; the ordinary ending applies |
+  | other `baton.v12.*` labels, or another id than the one attached | owner item; Baton does not touch the container and records nothing |
+
+  **One ownership check.** A container is this attempt's when it holds the
+  start's journalled name, its `baton.v12.*` labels are exactly the attempt's
+  and its id is the one the attempt attached, when it attached one. Every
+  inspection the reconciler makes goes through that one check, so anything
+  else found under the name is the owner item and is never attached. An
+  attached runtime that Docker reports absent is recorded `destroyed`.
+
+  **The name finds, the id acts (owner ruling 2026-12-17, review round 3).**
+  A Docker name is for finding a container; a container id is for acting on
+  one. Once the ownership check has answered this attempt's container, every
+  later operation on it (keeping its log, stopping it, removing it, asking
+  about it again) names the id that inspection answered, never the name. A
+  container that takes the name after the check is therefore never removed,
+  stopped or attached by this attempt's reconciliation: the inspection after
+  a removal asks for the removed id, and Docker's answer for that id settles
+  the start. A removal is reported as what that command did: `removed` only
+  when that command removed the container; Docker's "no such container" for
+  the id is `absent` (gone, by whatever cause) and is never reported as
+  removed.
+- **The submitter is the manager.** The instance lock admits one live manager
+  per instance and the reconciler runs only under it. A launch record whose
+  submitter is not this manager incarnation (another process id, start time,
+  boot or process namespace) is therefore a start whose submitter is gone,
+  and it is reconciled; no other process is asked about. The one start that
+  is not reconciled yet is one this incarnation is still inside the
+  submission of: that call records the return itself.
+- **A re-attached container is a continuation.** A restarted manager that
+  finds the start's container under its journalled name with this attempt's
+  labels continues it as the incarnation that started it would: while it
+  runs, and once it has stopped leaving a result. The permission is derived
+  from the journal (the launch record, the recorded return, the attached
+  runtime) and the delivery's published assignment. A container that stopped
+  and left no result is held for the owner as before.
+- **`uncertain` is never recorded for an integration runtime.** An engine
+  that does not answer, or answers something unreadable, is not an answer:
+  the reconciler refuses with the exact `docker inspect` command and records
+  nothing. The serving manager keeps that refusal as the stage's outstanding
+  `refresh` reason, status shows it for as long as it holds, and only a
+  refresh the engine answered clears it. An integration row an earlier build
+  recorded `uncertain` leaves that state on Docker's answer for the name:
+  present is recorded as observed, absent as `destroyed`. No owner confirms
+  an absence.
+- **Cancellation is committed first, then removal by id, then the same
+  reconciler.** The order is fixed: the Authority fence, then the journalled
+  cancellation of the attempt, then the stop order. Only a journalled
+  cancellation lets the reconciler remove a container with force, and the
+  reconciler repeats the fence before it does, so no container is removed
+  under an assignment the Authority still calls live, whatever a restart
+  finds. A tick or command that finds the Job cancelled commits the attempt's
+  cancellation before it reconciles; a container that disappeared meanwhile
+  therefore ends through the cancellation (cleanup committed, capacity
+  released). An absence recorded before the Job was cancelled already held
+  the target for the owner: the cancellation is still committed on the next
+  tick, the evidence is kept, and `job cancel` names `attempt end-integration`.
+  The reconciler finds the container by its journalled name, keeps its log,
+  removes it with `rm --force` by its inspected id and asks again by that id:
+  absent means `destroyed`, and the attempt is ended in the same pass. A log
+  that cannot be kept (a retained log naming another identity, an engine that
+  could not be asked) refuses: the container is not removed and nothing is
+  recorded. A cancelled start that created nothing ends the same way without
+  a removal. When the stop order raises and the reconciliation then refuses,
+  the refusal is what is raised, with the stop's own exception as its cause,
+  and nothing is written; that holds on the tick and in
+  `attempt resolve-start` alike. A log already kept for the runtime under
+  another identity is never overwritten: its refusal names the command that
+  sets it aside under another name, then the command to repeat. A deployment that binds several Jobs to its one
+  integrator cancels through the same shared integration port, so the fence,
+  the reconciliation and the release are the same as with one bound Job.
+- **Start failure.** An adapter fault whose reconciliation then refuses (the
+  engine does not answer, or a foreign container holds the name) is journalled
+  as the start's one typed failure with cause `both`, naming the fault and the
+  reconciliation refusal. The serving sweep continues, the start stays
+  unsettled and the next tick reconciles it. A later attachment of the
+  start's own container supersedes that failure: the reconciler journals
+  "start failure superseded by attachment", the failure record stays in the
+  journal and no longer answers for the attempt, the stage leaves
+  `exceptional`, and a complete later result is accepted and concluded. The
+  failure record decides this on every tick: one that names no runtime was
+  journalled before the attachment and is superseded, so a manager that stops
+  between the attachment and the supersession repairs it on restart. A
+  failure the submitting call journalled with its container attached names
+  that runtime and is never superseded.
+- **Ending.** An attempt the reconciler recorded as never started, or as
+  destroyed under a cancellation, has nothing left to decide and is ended by
+  the reconciler: evidence retained, lane returned, allocation released, each
+  exactly once. A held integration target is not ended automatically; its
+  evidence is kept for the owner's `attempt end-integration`. A container
+  removed before its log was captured ends with the log recorded unavailable.
+  The write that commits an ending's cleanup also journals that its Authority
+  gate discharge is owed; every tick discharges an owed gate, for an attempt
+  already ended too, exactly once. A manager that stops between the cleanup
+  and the discharge repeats nothing else.
+- **Restart repeats no effect.** Every step is decided again from the journal
+  and Docker's current answer. A reconciler that stops before or after a
+  removal, after a record, before the returned record or inside the ending is
+  resumed by the next tick to the same result: one container removed, one
+  record of each kind, one release. A runtime recorded `destroyed` whose
+  start return is not recorded (the manager stopped between the two) gets
+  the return repaired from the journal on the next tick, with or without a
+  runtime id, so its retirement proceeds.
+- **Owner items.** Exactly two exist, and each refusal names complete commands:
+  - *Foreign labels on the start's name:* `docker inspect NAME` and
+    `docker rm NAME`. Once the owner removed the container the next tick
+    settles the start.
+  - *A start journalled before container names were, naming no runtime:* the
+    serving manager does not settle it. The refusal names
+    `docker inspect NAME` (every launch has derived the same name from the
+    start operation) and `attempt resolve-start --attempt A`, which settles
+    it by that name on the owner's word that no manager from before the
+    upgrade is still running. If the journalled start cannot be read back as
+    this attempt's, the refusal says that no supported command settles it and
+    prints the listing command by the attempt's label.
+  Status prints each command of such a reason on its own line, verbatim and
+  uncut, whatever the length or the characters of the instance path. An
+  attempt that has ended is an answer: when an owner command ends it between
+  two ticks, the next tick clears the reason and its commands.
+- **Owner commands.** `attempt resolve-start` is the same reconciler, run now.
+  The owner's word counts for one thing only: the start journalled before
+  container names were. It commits a pending cancellation of the Job first and
+  answers only what that call did: `outcome`, `removal` (`removed`, `absent`
+  or none; `removed` is true only for the first) and `cancellation`
+  (`committed`, `pending` or `none`). A repeated request id replays its answer
+  only while the attempt has not moved (no new observation, no cancellation of
+  its Job); after that the same request asks Docker again.
+  `run settlement-preview` and `run settlement-remove` do not act on a direct
+  integration: they refuse and name `attempt resolve-start` while the runtime
+  is not settled and `attempt end-integration` once it is recorded stopped,
+  absent or never started. A `run settlement-remove` that an earlier build
+  journalled for a direct integration and did not finish is routed to the
+  reconciler when repeated: no owner absence confirmation is reachable for an
+  integration. It reports what the reconciliation did to the container
+  (`removed`, `absent` or `attached`) and exits successfully when that work
+  succeeded. Guidance printed for an interrupted request names the request id
+  the request was made under, so following it selects the same operation.
+  `job cancel` reports a cancelled integration that is not yet
+  ended with the one of those two commands that applies. A digest previewed
+  by an earlier build and repeated with no journalled removal gets that same
+  refusal and command, never "stale, preview again".
+- **A managed integration held for recovery** (`integration_preparation`) has
+  no supported command that recovers its capacity, and every refusal and
+  status says so instead of naming one that refuses. Its preparation runs
+  under another attempt than the phase's. While the phase attempt names no
+  runtime, the command that works is the Job's cancellation, which ends the
+  Job, stops no preparation worker and releases none of the held capacity.
+  Once the apply names a runtime, the serving manager asks Docker about it on
+  every tick and a running apply goes on; only the read-only `status` is
+  offered. Neither `run settlement-remove` nor `attempt resolve-start`
+  recovers a managed integration.
+- **Capacity.** Capacity is released as `launch-failed-before-runtime` only
+  on positive non-submission without a runtime id: the runtime owner records
+  `not-started` or `destroyed` with no id, or a preparation failure recorded
+  before any start was requested. A failure record alone releases nothing. A
+  start that names a runtime id is released only by its committed retirement,
+  and a recovery-required allocation is never released on a failure record.
+  An ending that finds the allocation already released by the scheduler
+  reuses that release.
+- **Commands are data (owner ruling 2026-12-17, review round 3).** An owner
+  command is never extracted from prose. A refusal or reason on this path
+  carries its commands as a structured list of exits (`label`, `command` as
+  an argv list, `text`); its sentence names no command. Every Baton command
+  is built with the installed command renderer, with `--instance` and exact
+  operands, and is stored and published as its argv, apart from the reason's
+  sentence and outside that sentence's length bound. The installed CLI prints
+  each exit under the refusal line, and status under the reason, as one
+  verbatim line that splits back into that argv and parses in the installed
+  CLI. Text inside a reason (an engine's words, a path, a backtick) can never
+  become a command, and a reason cut at its bound loses no command. A command
+  with words only the owner or an earlier command can supply is a template:
+  its exit lists those words, it is printed under a label that says it is not
+  runnable as shown and names them, and it is never counted among the
+  commands that run as shown.
+- **Known limits, accepted with the trust ruling.** Baton asks whichever
+  engine the configured endpoint reaches; an endpoint changed since the
+  launch is not detected. The submitter is the manager process: an engine
+  client that outlives its manager and creates the container after the start
+  was recorded as never started is not detected, and that container is the
+  owner's to find with
+  `docker ps --all --filter label=baton.v12.runtime_attempt_id=A`. The mount
+  comparison of a running integration is made by the retirement, not by the
+  reconciler.
+
 ### Owner-directed Start phase — owner selection 2026-11-29
 
 The authenticated host CLI MUST support an explicit Start action selecting a

@@ -147,6 +147,10 @@ class Engine:
         # W275774: whether the composed container is RUNNING, which `create` leaves
         # false and `start` makes true.
         self.running = False
+        # 05L-D: the name the container was created under, and whether it was
+        # created and never started (Docker's `created` status).
+        self.name = None
+        self.created = False
 
     def __call__(self, argv, *, seconds=None):
         del seconds
@@ -159,11 +163,14 @@ class Engine:
             if argv[2] != self.runtime_id:
                 return self.answer(status=1, stderr="no such container")
             self.running = True
+            self.created = False
             return self.answer()
         if launching(argv):
             self.runtime_id = "runtime-single-1"
             # CREATED AND INERT unless this vector is the single-act `run`.
             self.running = argv[1] == "run"
+            self.created = argv[1] != "run"
+            self.name = argv[argv.index("--name") + 1] if "--name" in argv else None
             self.image = argv[-1]
             self.labels = {}
             self.mounts = []
@@ -185,8 +192,16 @@ class Engine:
                    "Labels": dict(self.labels)}
             return self.answer(stdout=json.dumps(row) + "\n")
         if argv[1] == "inspect":
-            body = {"Id": self.runtime_id,
-                    "State": {"Running": self.running},
+            # 05L-D: ASKED BY NAME, as an integration start is, a container this
+            # engine never created under that name is Docker's own absence
+            # sentence; and an answer carries what Docker's always does (the
+            # name, the labels, the status word).
+            if argv[-1].startswith("baton-") and argv[-1] != self.name:
+                return self.answer(status=1, stderr="Error response from daemon: No such container: " + argv[-1])
+            body = {"Id": self.runtime_id, "Name": "/" + str(self.name),
+                    "Config": {"Labels": dict(self.labels), "Image": self.image},
+                    "State": {"Running": self.running,
+                              "Status": "running" if self.running else "created" if self.created else "exited"},
                     "Mounts": list(self.mounts)}
             return self.answer(stdout=json.dumps(body))
         return self.answer()

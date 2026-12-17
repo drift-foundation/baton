@@ -1028,6 +1028,14 @@ class NoPublicOperationTakesInternalState(unittest.TestCase):
         # sealed artifact digest `read_digest` retrieves for one checkpoint.
         # Both are facts the caller supplies, not traversal bookkeeping.
         "retained", "content_digest",
+        # 05L-D (owner ruling 2026-12-17, review 2026-12-17T05-04-20Z item 10):
+        # `settle` is the capability an integration launch hands
+        # `request_runtime_start` to settle its own start from Docker's answer
+        # for the journalled container name (an injected capability, the shape
+        # of `stop`); `start` is the start operation identity whose launch
+        # record `launch_record_of` reads (the caller's own journalled
+        # operation, as `operation` is).
+        "settle", "start",
     }
 
     # Names that are BOOKKEEPING whatever they are attached to. This is the

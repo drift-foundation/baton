@@ -30,7 +30,26 @@ def read(settings, *, clock=None):
         clock=lambda: instant,
         authority_store=document["authority_store"], instance_id=str(Path(document["state_root"]).parent) if "state_root" in document else None,
         control_store=settings['BATON_V12_CONTROL_STORE'],
-        observation_factory=lambda jobs, control: stage_execution.observation_from(document, jobs, control)))
+        observation_factory=lambda jobs, control: stage_execution.observation_from(document, jobs, control)),
+        installed=installed_for(document), managed_integration=document.get("integration_preparation") is True)
+
+
+def installed_for(document):
+    """05L round 9 (A6): the renderer of an owner command status prints, complete for THIS instance.
+
+    The helper every installed remedy is printed with (`command_errors.installed_line`,
+    as `pool check` prints its `pool refresh`), given the selector of the
+    instance this deployment document belongs to: the instance root is the one
+    `read` already derives from `state_root`, and its selector is where
+    `instance.layout` puts it. None for a deployment that names no state root:
+    no instance is known, and status then prints no command instead of a blank.
+    """
+    if "state_root" not in document:
+        return None
+    import shlex
+    from tools import command_errors, instance
+    selector = instance.layout(Path(document["state_root"]).parent)["instance"]
+    return lambda words: command_errors.installed_line(command_errors.selecting(words, shlex.quote(selector)))
 
 
 

@@ -1485,6 +1485,43 @@ def _completed_integration(allocation, entry):
     return completion
 
 
+def _nothing_submitted(observed, runtime):
+    """05L round 8, rule L1: POSITIVE NON-SUBMISSION, WITHOUT A RUNTIME ID.
+
+    The only facts a failed launch releases capacity on as
+    `launch-failed-before-runtime`. A failure RECORD is not one of them: a
+    start failure is also written after the engine created something, and a
+    reconciliation can attach a live container to a failed start a moment
+    later. So the runtime owner's own axes decide, and they must say that
+    nothing was ever sent:
+
+      no runtime id            an attempt that names a container, running or
+                               stopped, is released only by its committed
+                               retirement (`cleanup-complete`/`-retained`);
+      `not-started`            no start operation was ever journalled;
+      `destroyed`              with no id, the owner's positive absence: a
+                               proved non-submission, or the integration
+                               reconciler's "nothing started" on Docker's
+                               answer for the start's journalled name;
+      `cancel-requested`       only for an attempt fenced before any start: no
+                               start failure exists and its preparation ending
+                               was written at `not-started`, after which no
+                               start is ever admitted.
+
+    Everything else (a start requested or cancelled and not settled, an
+    uncertain runtime, any attached runtime) keeps its capacity.
+    """
+    if runtime.get("runtime_id") is not None:
+        return False
+    axis = runtime.get("execution_runtime")
+    if axis in ("not-started", "destroyed"):
+        return True
+    preparation = observed.get("preparation_failure")
+    return (axis == "cancel-requested" and observed.get("start_failure") is None
+            and type(preparation) is dict and preparation.get("execution_runtime") == "not-started"
+            and preparation.get("runtime_id") is None)
+
+
 def reconcile_allocations(store, held=None):
     """Settle scheduler capacity only from canonical episode/runtime facts."""
     from .integration_capacity import release_blocker
@@ -1537,8 +1574,13 @@ def reconcile_allocations(store, held=None):
                                 INTEGRATION_COMPLETED))
         elif cleanup == "failed" or runtime.get("execution_runtime") == "uncertain":
             moved.append(require_recovery(store, allocation["assignment_id"]))
+        elif allocation["allocation_state"] == "recovery-required":
+            # 05L round 7, rule L1: a recovery-required allocation was quarantined
+            # on an uncertain runtime. It leaves through its committed cleanup
+            # above or its owner's settlement, never on a failure record.
+            continue
         elif not pending and (observed.get("start_failure") is not None or \
-                observed.get("preparation_failure") is not None):
+                observed.get("preparation_failure") is not None) and _nothing_submitted(observed, runtime):
             moved.append(release(store, allocation["assignment_id"],
                                 "launch-failed-before-runtime"))
     return moved

@@ -1176,12 +1176,18 @@ class TheRealProgram(unittest.TestCase):
         if sign is not None:
             child.send_signal(sign)
         deadline = time.monotonic() + 20
+        self.after = b""                                            # what it drew after the keys were sent
         while child.poll() is None and time.monotonic() < deadline:
             if select.select([master], [], [], 0.05)[0]:
                 try:
-                    os.read(master, 65536)
+                    self.after += os.read(master, 65536)
                 except OSError:
                     pass
+        while child.poll() is not None and select.select([master], [], [], 0)[0]:
+            try:
+                self.after += os.read(master, 65536)
+            except OSError:
+                break
         if child.poll() is None:
             child.kill()
             child.wait()
@@ -1195,6 +1201,16 @@ class TheRealProgram(unittest.TestCase):
         self.assertEqual(self.under_a_terminal(send=b"q"), 0)
         self.assertEqual(self.under_a_terminal(send=b"\x03"), 0)
         self.assertEqual(self.under_a_terminal(sign=signal.SIGTERM), 128 + signal.SIGTERM)
+
+    def test_the_real_terminal_completes_with_tab_and_help_opens_its_page(self):
+        """067: the Tab key and `:help` through the real curses loop, on a
+        pseudo-terminal: `:h`, Tab, Enter paints the help page before `q`."""
+        self.assertEqual(self.under_a_terminal(send=b":h\t\rq", size=(30, 100)), 0)
+        self.assertIn(b"list every command, or explain one", self.after)       # Tab's answer, then the page's row
+        self.assertIn(b"(where :help was opened)", self.after)
+        self.assertIn(job_tui.HELP_KEYS.strip().encode(), self.after)
+        self.assertEqual(self.under_a_terminal(send=b":nope\rq", size=(30, 100)), 0)
+        self.assertIn(b":help lists every command", self.after)
 
     def test_case_11_the_real_program_accepts_exactly_60_by_8_and_refuses_one_less(self):
         """Review 2026-11-26T03-55-01Z [1]: the loop laid out one column short, so
@@ -2721,7 +2737,7 @@ class DecisionStatus(Case):
         commands only, never legends or state information; `?` explains M, the
         blank marker and every other row marker and cell."""
         import re
-        for bar in (job_tui.LIST_KEYS, job_tui.DETAIL_KEYS, job_tui.WORKERS_KEYS, job_tui.SCROLL_KEYS, job_tui.ABSENT_KEYS):
+        for bar in (job_tui.LIST_KEYS, job_tui.DETAIL_KEYS, job_tui.WORKERS_KEYS, job_tui.SCROLL_KEYS, job_tui.ABSENT_KEYS, job_tui.HELP_KEYS):
             self.assertNotIn('manual', bar)
             self.assertNotIn('blank', bar)
             self.assertNotIn(';', bar)
@@ -3168,21 +3184,27 @@ class CommandMode(Case):
         self.assertEqual(session.state.job_id, chosen)
         self.assertIn("queued-job", self.selected_line(session))
 
-    def test_help_lists_the_available_pages(self):
-        session = self.opened()
-        self.typed(session, "help")
-        painted = self.painted(session)
-        self.assertEqual(painted.lines[-1], "pages: :jobs  :workers  :help")
-        self.assertEqual(session.state.screen, job_tui.LIST)
-
     def test_an_unknown_command_is_answered_and_the_next_key_clears_it(self):
+        """067: never a dead end -- the answer names where every command is
+        listed, and that command works from the answer."""
         session = self.opened()
         self.typed(session, "nope")
         painted = self.painted(session)
-        self.assertEqual(painted.lines[-1], "unknown command :nope — pages: :jobs  :workers  :help")
+        self.assertEqual(painted.lines[-1], "unknown command :nope — :help lists every command")
         self.assertEqual(session.state.screen, job_tui.LIST)
         session.key("down")
         self.assertEqual(self.painted(session, 24, 240).lines[-1], job_tui.LIST_KEYS)
+        # Only the first word names the command; the same answer from every screen.
+        for opened in ((), ("open",), ("open", "inbox")):
+            session = self.opened()
+            for key in opened:
+                session.key(key)
+            screen = session.state.screen
+            self.typed(session, "wrkers now")
+            self.assertEqual(session.state.message, "unknown command :wrkers — :help lists every command")
+            self.assertEqual(session.state.screen, screen)
+            self.typed(session, "help")
+            self.assertEqual((session.state.screen, session.state.message), (job_tui.HELP_PAGE, ""))
 
     def test_a_blank_commit_changes_nothing(self):
         session = self.opened()
@@ -3210,6 +3232,590 @@ class CommandMode(Case):
         self.assertFalse(session.state.quit)
         self.assertEqual(self.fed.reads, reads)
         session.key("back")
+
+
+class CommandHelp(Case):
+    """067 (owner 2026-12-17): `:help` lists every command, `:help <cmd>`
+    explains one, and one registry drives dispatch, help and completion."""
+
+    opened, typed = CommandMode.opened, CommandMode.typed
+    ANSWERS = ("unknown command", "usage:", "no help for")
+
+    def body(self, session, rows=24, columns=100):
+        return self.painted(session, rows, columns).lines
+
+    def settled(self, session):
+        """Complete the inbox's own background read, so read counts are exact."""
+        if session._reader is not None:
+            session._reader.join(5)
+            self.assertTrue(session.poll())
+        return session
+
+    def test_registry_drift_no_command_exists_without_help(self):
+        """Dispatch, the help page, `:help <cmd>` and completion read the ONE
+        registry: whatever it holds is dispatched, listed, explained and
+        completed, and an entry lacking any part of its help is refused at
+        construction, so a command cannot exist without help."""
+        self.assertEqual(set(job_tui.COMMANDS), {"help", "jobs", "workers"})
+        self.assertEqual(job_tui.PAGES, {"jobs": job_tui.LIST, "workers": job_tui.WORKERS})
+        listed = self.body(self.typed(self.opened(), "help"), 40, 100)
+        for name, known in job_tui.COMMANDS.items():
+            with self.subTest(command=name):
+                self.assertEqual(known.name, name)
+                for field in (known.purpose, known.usage, known.help):
+                    self.assertTrue(field.strip())
+                self.assertNotIn("\n", known.purpose)
+                self.assertEqual(known.usage.split()[0], ":" + name)
+                self.assertTrue(known.examples)
+                self.assertIn("  " + known.usage.ljust(15) + "   " + known.purpose, listed)
+                for line, said in known.examples:
+                    # Every example is a command line the dispatcher takes as written.
+                    self.assertTrue(line.startswith(":" + name) and said.strip(), line)
+                    answered = job_tui.command(job_tui.State(), line[1:])
+                    self.assertEqual(answered.message, "", line)
+                self.assertEqual(job_tui.complete(name)[0].strip(), name)
+        # The guard: each missing part refuses the entry by name.
+        whole = dict(name="fixture", purpose="a fixture", usage=":fixture", help="It is a fixture.",
+                     examples=((":fixture", "run it"),), run=lambda state, operands, *, known: state)
+        job_tui.Command(**whole)
+        for field, bad in (("purpose", ""), ("purpose", "  "), ("purpose", "two\nlines"), ("usage", ""), ("usage", ":other"),
+                           ("help", ""), ("examples", ()), ("examples", ((":fixture", ""),)), ("examples", ((":other", "x"),)),
+                           ("examples", (":fixture",)), ("run", None), ("name", ""), ("name", "Two Words")):
+            with self.subTest(field=field, bad=bad), self.assertRaisesRegex(ValueError, "^command "):
+                job_tui.Command(**dict(whole, **{field: bad}))
+        with self.assertRaisesRegex(ValueError, "registered twice: fixture"):
+            job_tui._registry(job_tui.Command(**whole), job_tui.Command(**whole))
+        # A newly registered command is dispatched, listed, explained and
+        # completed with no other edit: nothing keeps a second list.
+        from unittest import mock
+        ran = []
+        fixture = job_tui.Command(**dict(whole, name="fixture-verb", usage=":fixture-verb", examples=((":fixture-verb", "run it"),),
+                                         run=lambda state, operands, *, known: ran.append(known.name) or state))
+        with mock.patch.dict(job_tui.COMMANDS, {"fixture-verb": fixture}):
+            session = self.typed(self.opened(), "fixture-verb")
+            self.assertEqual((ran, session.state.message), (["fixture-verb"], ""))
+            self.assertIn("  :fixture-verb     a fixture", self.body(self.typed(session, "help"), 40, 100))
+            self.assertIn("It is a fixture.", self.body(self.typed(session, "help fixture-verb")))
+            self.assertEqual(job_tui.complete("f"), ("fixture-verb", ":fixture-verb — a fixture"))
+            self.assertIn(":fixture-verb", self.typed(session, "help fixture").state.message)
+        self.assertEqual(self.typed(self.opened(), "fixture-verb").state.message,
+                         "unknown command :fixture-verb — :help lists every command")
+
+    def test_every_registered_command_dispatches_from_every_screen(self):
+        for name, known in job_tui.COMMANDS.items():
+            for opened in ((), ("open",), ("open", "inbox"), ("workers",), ("help",)):
+                with self.subTest(command=name, opened=opened):
+                    session = self.opened()
+                    for key in opened:
+                        self.typed(session, key) if key in job_tui.COMMANDS else session.key(key)
+                    self.settled(session)
+                    reads = self.fed.reads
+                    self.typed(session, name)
+                    self.assertEqual(session.state.message, "")
+                    self.assertEqual(session.state.screen, known.page or job_tui.HELP_PAGE)
+                    self.assertEqual((session.state.editing, session.state.draft, session.state.quit), ("", "", False))
+                    # Navigation only: no command asks for a read.
+                    self.assertIsNone(session._reader)
+                    self.assertEqual(self.fed.reads, reads)
+                    self.assertFalse(any(word in line for line in self.body(session) for word in self.ANSWERS))
+
+    def test_help_opens_a_page_of_every_command_and_the_keys_of_the_screen_it_came_from(self):
+        session = self.opened()
+        session.key("down")
+        chosen = session.state.job_id
+        self.typed(session, "help")
+        self.assertEqual(session.state.screen, job_tui.HELP_PAGE)
+        lines = self.body(session, 40, 100)
+        self.assertEqual(lines[0], "Baton v12 Help | commands and keys")
+        self.assertEqual(lines[-1], job_tui.HELP_KEYS)
+        self.assertEqual(lines[2:8], (
+            "Commands — type : and a command; Tab completes, Enter runs, Esc cancels",
+            "  :help [command]   list every command, or explain one",
+            "  :jobs             open the Job list",
+            "  :workers          open the workers page",
+            "  :help <command> explains one command: its usage, what it does and examples.",
+            ""))
+        self.assertEqual(lines[8], "Keys on the Job list (where :help was opened)")
+        wide = self.body(session, 40, 160)                           # no description wraps here
+        for key, said in job_tui.BINDINGS[job_tui.LIST] + job_tui.EVERYWHERE:
+            self.assertTrue(any(line.startswith("  " + key + "  ") and line.endswith(said) for line in wide), key)
+        self.assertIn("  Enter l →           open the selected Job's Details", lines)
+        self.assertIn("Keys on every screen", lines)
+        self.assertNotIn("  i                   open the Job's main inbox (a Job with a Run)", lines)
+        # Esc returns to the list with its selection untouched.
+        session.key("back")
+        self.assertEqual((session.state.screen, session.state.job_id), (job_tui.LIST, chosen))
+        self.assertIn("queued-job", self.selected_line(session))
+        # From a Job's Details: that screen's keys, and Esc returns to it.
+        session.key("open")
+        stage = session.state.stage_id
+        self.typed(session, "help")
+        lines = self.body(session, 40, 100)
+        self.assertIn("Keys on a Job's Details (where :help was opened)", lines)
+        self.assertIn("  i                   open the Job's main inbox (a Job with a Run)", lines)
+        self.assertNotIn("  L                   edit the label filter (+include -exclude)", lines)
+        # Asked again from the help page (or for a command and back): the origin holds.
+        self.typed(session, "help jobs")
+        self.typed(session, "help")
+        self.assertIn("Keys on a Job's Details (where :help was opened)", self.body(session, 40, 100))
+        session.key("back")
+        self.assertEqual((session.state.screen, session.state.job_id, session.state.stage_id), (job_tui.DETAIL, chosen, stage))
+        # From the inbox and the workers page.
+        session.key("inbox")
+        self.settled(session)
+        self.typed(session, "help")
+        self.assertIn("Keys on a Job's main inbox (where :help was opened)", self.body(session, 40, 100))
+        session.key("back")
+        self.assertEqual(self.settled(session).state.screen, job_tui.THREAD)
+        self.typed(session, "workers")
+        self.typed(session, "help")
+        lines = self.body(session, 40, 100)
+        self.assertIn("Keys on the workers page (where :help was opened)", lines)
+        self.assertIn("  Esc h ← Backspace   return to the Job list", lines)
+        session.key("back")
+        self.assertEqual(session.state.screen, job_tui.WORKERS)
+        self.assertEqual(session.state.job_id, chosen)
+
+    def test_the_help_page_scrolls_to_every_line_and_fits_narrow_terminals(self):
+        for rows, columns in ((8, 60), (10, 60), (12, 100), (40, 240)):
+            with self.subTest(rows=rows, columns=columns):
+                session = self.typed(self.opened(), "help")
+                first = self.painted(session, rows, columns)
+                whole = job_tui._help_lines(session.state, columns)
+                height = rows - 3
+                self.assertTrue(all(len(line) <= columns for line in whole))
+                self.assertEqual(first.lines[0], "Baton v12 Help | commands and keys")
+                self.assertEqual(first.lines[-1], job_tui.HELP_KEYS)
+                self.assertEqual(list(first.lines[2:-1]), (whole + [""] * height)[:height])
+                self.assertIsNone(first.selected)
+                limit = max(0, len(whole) - height)
+                seen = list(first.lines[2:-1])
+                for _ in range(limit):
+                    session.key("down")
+                    seen.append(self.painted(session, rows, columns).lines[-2])
+                self.assertEqual(seen[:len(whole)], whole)          # every line was shown, in order
+                self.assertEqual(session.state.help_line, limit)
+                session.key("down")                                  # nowhere further
+                self.assertEqual(session.state.help_line, limit)
+                for key, expected in (("home", 0), ("up", 0), ("end", limit), ("up", max(0, limit - 1)), ("home", 0),
+                                      ("pgdn", min(limit, 10)), ("pgup", 0), ("end", limit)):
+                    session.key(key)                                 # two keys with no paint between them still agree
+                    self.assertEqual(session.state.help_line, expected, key)
+                self.assertEqual(self.painted(session, rows, columns).lines[-2], whole[-1] if limit else "")
+                self.assertEqual(self.painted(session, rows, columns).lines[-1], job_tui.HELP_KEYS)
+                # A reopened page starts at its top.
+                self.typed(session, "help")
+                self.assertEqual(session.state.help_line, 0)
+        # The command line and a stale reading keep their rows on the page.
+        session = self.typed(self.opened(), "help")
+        session.key("command")
+        self.assertEqual(self.body(session)[-1], ":")
+        session.key("back")
+        self.clocks.advance(60)
+        lines = self.body(session)
+        self.assertTrue(lines[1].startswith("!! STALE"), lines[1])
+        self.assertEqual(lines[3], "Commands — type : and a command; Tab completes, Enter runs, Esc cancels")
+
+    def test_help_for_one_command_shows_its_usage_description_and_examples(self):
+        for name, known in job_tui.COMMANDS.items():
+            for spelled in (name, ":" + name):
+                with self.subTest(command=spelled):
+                    session = self.typed(self.opened(), "help " + spelled)
+                    self.assertEqual((session.state.screen, session.state.help_topic), (job_tui.HELP_PAGE, name))
+                    lines = self.body(session, 40, 240)
+                    self.assertEqual(lines[0], "Baton v12 Help | :" + name)
+                    self.assertEqual(lines[2], ":" + name + " — " + known.purpose)
+                    self.assertIn("Usage: " + known.usage, lines)
+                    self.assertIn(known.help, " ".join(" ".join(lines[2:-1]).split()))
+                    self.assertIn("Examples", lines)
+                    for line, said in known.examples:
+                        self.assertTrue(any(shown.startswith("  " + line + " ") and shown.endswith(said) for shown in lines), line)
+                    self.assertIn(":help lists every command.", lines)
+                    self.assertEqual(lines[-1], job_tui.HELP_KEYS)
+                    # Narrow: the description wraps, losing no word.
+                    narrow = " ".join(" ".join(self.body(session, 40, 60)[2:-1]).split())
+                    self.assertIn(known.help, narrow)
+                    session.key("back")
+                    self.assertEqual(session.state.screen, job_tui.LIST)
+        self.assertEqual(self.typed(self.opened(), "help jobs workers").state.message,
+                         "usage: :help [command] — :help help explains it")
+        self.assertEqual(self.typed(self.opened(), "jobs now").state.message, "usage: :jobs — :help jobs explains it")
+
+    def test_help_for_an_unknown_command_names_the_closest_commands_and_help(self):
+        cases = (("wrk", ":workers"), ("worker", ":workers"), ("job", ":jobs"), ("jbos", ":jobs"), ("hlep", ":help"),
+                 ("jobsx", ":jobs"))
+        for typed, closest in cases:
+            with self.subTest(typed=typed):
+                session = self.typed(self.opened(), "help " + typed)
+                self.assertEqual(session.state.screen, job_tui.LIST)
+                self.assertEqual(self.body(session)[-1], "no help for :" + typed + " — closest: " + closest + " — :help lists every command")
+        # Nothing alike still names real commands, never nothing.
+        session = self.typed(self.opened(), "help zzz")
+        said = session.state.message
+        self.assertTrue(said.startswith("no help for :zzz — closest: :") and said.endswith(" — :help lists every command"), said)
+        named = said.split("closest: ")[1].split(" — ")[0].split()
+        self.assertTrue(named and all(name[1:] in job_tui.COMMANDS for name in named), named)
+        # Each named command answers `:help <cmd>`; the next key clears the answer.
+        self.typed(session, "help " + named[0])
+        self.assertEqual((session.state.screen, session.state.help_topic, session.state.message), (job_tui.HELP_PAGE, named[0][1:], ""))
+        # On the help page the answer leaves the page and its origin as they were.
+        before = session.state
+        self.typed(session, "help zzz")
+        self.assertEqual(dataclasses.replace(session.state, message=""), before)
+
+    def test_tab_completes_command_names_on_the_command_line(self):
+        import curses
+        self.assertEqual(job_tui.key_name(9, curses), "complete")
+        session = self.opened()
+        before = session.state
+        self.assertEqual(session.key("complete"), before)            # outside the command line it is no key
+        session.key("command")
+        session.key("complete")                                      # nothing typed: every command is named
+        self.assertEqual(self.body(session)[-2:], (":help  :jobs  :workers", ":"))
+        session.key("text:w")
+        self.assertEqual(self.body(session)[-1], ":w")               # the candidates left with the next key
+        self.assertNotIn(":help  :jobs  :workers", self.body(session))
+        session.key("complete")
+        self.assertEqual(self.body(session)[-2:], (":workers — open the workers page", ":workers"))
+        session.key("open")
+        self.assertEqual((session.state.screen, session.state.message), (job_tui.WORKERS, ""))
+        # `:help` takes a command name, completed the same way.
+        session.key("command")
+        session.key("text:h")
+        session.key("complete")
+        self.assertEqual(session.state.draft, "help ")
+        session.key("complete")
+        self.assertEqual(self.body(session)[-2:], (":help  :jobs  :workers", ":help "))
+        session.key("text:j")
+        session.key("complete")
+        self.assertEqual(self.body(session)[-2:], (":jobs — open the Job list", ":help jobs"))
+        session.key("open")
+        self.assertEqual((session.state.screen, session.state.help_topic), (job_tui.HELP_PAGE, "jobs"))
+        # No match, a finished line and an unknown word are answered, never silent; the draft is kept.
+        for draft, said in (("x", "no command starts with :x — :help lists every command"),
+                            ("help x", "no command starts with :x — :help lists every command"),
+                            ("jobs ", "usage: :jobs"), ("help jobs ", "usage: :help [command]"),
+                            ("nope x", "unknown command :nope — :help lists every command")):
+            self.assertEqual(job_tui.complete(draft), (draft, said))
+        # Several matches complete to their common prefix and are named.
+        from unittest import mock
+        extra = dataclasses.replace(job_tui.COMMANDS["jobs"], name="workflow", usage=":workflow", examples=((":workflow", "x"),))
+        with mock.patch.dict(job_tui.COMMANDS, {"workflow": extra}):
+            self.assertEqual(job_tui.complete("w"), ("work", ":workers  :workflow"))
+            self.assertEqual(job_tui.complete("help w"), ("help work", ":workers  :workflow"))
+        # Tab is not a completion in the search or label editors.
+        session = self.opened()
+        session.key("search")
+        session.key("text:j")
+        held = session.state
+        self.assertEqual(session.key("complete"), held)
+
+    def test_every_key_has_a_help_line_and_every_bar_key_is_listed_for_its_screen(self):
+        import re
+
+        def tokens(*tables):
+            return {token for table in tables for spec, said in table if said.strip() for token in spec.split()}
+        everywhere = tokens(job_tui.EVERYWHERE)
+        self.assertEqual(set(job_tui.BINDINGS), set(job_tui.SCREEN_NAMES))
+        self.assertEqual(set(job_tui.BINDINGS), {job_tui.LIST, job_tui.DETAIL, job_tui.THREAD, job_tui.WORKERS})
+        # Every single-character key the program answers is explained somewhere.
+        explained = everywhere | tokens(*job_tui.BINDINGS.values())
+        for key in job_tui._NAMED:
+            if key.isprintable():
+                self.assertIn(key, explained)
+        # Every key a bottom bar offers is listed for that bar's screen; a `:word` is a registered command.
+        bars = ((job_tui.LIST, job_tui.LIST_KEYS), (job_tui.DETAIL, job_tui.DETAIL_KEYS), (job_tui.DETAIL, job_tui.SCROLL_KEYS),
+                (job_tui.DETAIL, job_tui.ABSENT_KEYS), (job_tui.WORKERS, job_tui.WORKERS_KEYS))
+        for screen, bar in bars:
+            listed = everywhere | tokens(job_tui.BINDINGS[screen])
+            for entry in [one.strip() for one in re.split(r"\s{2,}|\|", bar) if one.strip()]:
+                key = entry.split()[0]
+                with self.subTest(screen=screen, entry=entry):
+                    if key.startswith(":") and len(key) > 1:
+                        self.assertIn(key[1:], job_tui.COMMANDS)
+                    else:
+                        self.assertIn(key, listed)
+        # The help page's own bar offers only what its page answers.
+        for key in ("↑↓", "PgUp/PgDn", "Home/End", "Esc"):
+            self.assertIn(key, job_tui.HELP_KEYS)
+
+    def unready(self):
+        """Every state in which no Job screen can be painted, by name."""
+        loading = self.session(workers_snapshot())
+        failed = self.session(OSError("no such file"))
+        read(failed)
+        vanished = self.opened()
+        vanished.state = dataclasses.replace(vanished.state, project="00000000-0000-0000-0000-00000000dead")
+        return (("loading", loading, "Loading first snapshot…"), ("first read failed", failed, "no snapshot has been read"),
+                ("project gone", vanished, "Project filter unavailable"))
+
+    def test_help_and_the_command_line_work_in_every_state(self):
+        """Review r1 item 2: the first snapshot still loading, a failed first
+        read and a selected project that disappeared hide nothing: the command
+        line, its answers, `:help` and `:help <cmd>` are painted, and Esc
+        returns to what was there."""
+        for index, (name, _, before) in enumerate(self.unready()):
+            for rows, columns in ((24, 100), (8, 60)):
+                with self.subTest(state=name, rows=rows, columns=columns):
+                    session = self.unready()[index][1]
+                    shown = self.text(session, rows, columns)
+                    self.assertIn(before, shown)
+                    session.key("command")
+                    session.key("text:h")
+                    self.assertEqual(self.body(session, rows, columns)[-1], ":h")
+                    session.key("complete")
+                    self.assertEqual(self.body(session, rows, columns)[-2:], (":help [command] — list every command, or explain one", ":help "))
+                    session.key("open")
+                    lines = self.body(session, rows, columns)
+                    self.assertEqual((lines[0], lines[-1]), ("Baton v12 Help | commands and keys", job_tui.HELP_KEYS))
+                    self.assertIn("  :workers          open the workers page", self.body(session, 40, columns))
+                    self.body(session, rows, columns)
+                    session.key("end")                              # the keys and the paint agree here too
+                    self.assertEqual(self.body(session, rows, columns)[-2], job_tui._help_lines(session.state, columns)[-1])
+                    self.typed(session, "help workers")
+                    self.assertEqual(self.body(session, rows, columns)[0], "Baton v12 Help | :workers")
+                    self.assertIn("Usage: :workers", self.body(session, 40, columns))
+                    session.key("back")
+                    self.assertEqual(self.text(session, rows, columns), shown)
+                    self.typed(session, "nope")
+                    self.assertEqual(self.body(session, rows, columns)[-1], "unknown command :nope — :help lists every command")
+                    self.assertIn(before, self.text(session, rows, columns))
+                    session.key("help")                             # the `?` legend as well
+                    self.assertIn("marks the selected row", self.text(session, rows, columns))
+        # A page opened while loading stays through the first reading, and Esc opens the list it found.
+        session = self.typed(self.session(workers_snapshot()), "help")
+        self.assertTrue(self.body(session)[1].startswith("not read yet"))
+        read(session)
+        self.assertEqual(self.body(session)[:2], ("Baton v12 Help | commands and keys", ""))
+        session.key("back")
+        self.assertIn("running-job", self.selected_line(session))
+
+    def test_help_works_on_a_terminal_below_the_minimum_size(self):
+        for rows, columns in ((8, 59), (7, 100), (8, 40), (5, 24), (2, 30), (1, 30)):
+            with self.subTest(rows=rows, columns=columns):
+                session = self.opened()
+                self.assertEqual(self.body(session, rows, columns)[0], job_tui._cut("terminal too small: needs 60x8", columns))
+                session.key("command")
+                session.key("text:help")
+                self.assertEqual(self.body(session, rows, columns)[-1], ":help")
+                session.key("open")
+                whole = job_tui._help_lines(session.state, columns)
+                self.assertTrue(all(job_tui.cells(line) <= columns for line in whole), whole)
+                seen = []
+                for _ in range(len(whole) + 1):
+                    lines = self.body(session, rows, columns)
+                    self.assertEqual(len(lines), rows)
+                    seen.extend(line for line in lines if line not in seen)
+                    session.key("down")
+                if rows > 1:
+                    self.assertEqual([line for line in whole if line not in seen], [])
+                session.key("back")
+                self.assertIn("terminal too small"[:columns], self.body(session, rows, columns)[0])
+
+    def test_the_documented_limits_below_the_minimum_size_are_exact(self):
+        """Review r2: JOB-VIEWER.md states how much room the pointer and the
+        help page need; each stated bound holds, and one row less does not."""
+        def whole(rows, columns, text, key):
+            session = self.opened()
+            session.key("command")
+            session.key("text:" + text)
+            session.key(key)
+            lines = self.body(session, rows, columns)
+            return job_tui.EVERY_COMMAND in " ".join(" ".join(lines[:-1] if key == "complete" else lines).split())
+        for text in ("nope", "help zz", "\u754c" * 20, "x" * 900):
+            for columns, needed in [(60, 1), (25, 1)] + [(one, 3) for one in range(15, 25)] + [(one, 4) for one in range(11, 15)] + [(9, 5), (10, 5)]:
+                with self.subTest(text=text[:8], columns=columns):
+                    tabbed = max(needed, 2)
+                    self.assertTrue(all(whole(rows, columns, text, "open") for rows in range(needed, 8)))
+                    self.assertTrue(all(whole(rows, columns, text, "complete") for rows in range(tabbed, 8)))
+                    self.assertFalse(needed > 1 and whole(needed - 1, columns, text, "open"))
+                    self.assertFalse(whole(tabbed - 1, columns, text, "complete"))
+            self.assertFalse(whole(7, 8, text, "open"))
+        self.assertEqual(self.body(self.typed(self.opened(), "nope"), 2, 20), ("terminal too small:…", ":help lists every"))
+        session = self.typed(self.opened(), "help")
+        self.assertEqual(self.body(session, 1, 30), (job_tui._cut(job_tui.HELP_KEYS, 30),))
+        self.assertEqual(self.body(session, 2, 30)[0], job_tui._help_lines(session.state, 30)[0])
+        pages = [dataclasses.replace(session.state, help_from=screen, help_topic=topic)
+                 for screen in job_tui.BINDINGS for topic in ("", *job_tui.COMMANDS)]
+        for columns, fits in ((8, True), (7, False)):
+            self.assertEqual(all(job_tui.cells(line) <= columns for page in pages for line in job_tui._help_lines(page, columns)), fits)
+        # Enlarged again, the answer and the page are whole.
+        self.assertEqual(self.body(session, 24, 100)[0], "Baton v12 Help | commands and keys")
+
+    def test_the_details_note_holds_for_a_parked_job_with_and_without_a_run(self):
+        """Review r2: PARKED also names an open Job whose Run was cancelled,
+        and that Run's phases stay navigable; only a Job WITHOUT A RUN has
+        none, and that is what the help page says."""
+        from baton_v12.job_manager import work_views
+        run = settled_run("cancelled-run")
+        run["stages"].append(dict(copy.deepcopy(run["stages"][0]), stage_id="cancelled-run/review", kind="review"))
+        for stage in run["stages"]:
+            stage["work_id"] = "work:with-run"
+        doc = document(run)
+        job = dict(authority_uuid="authority", team_uuid=None, status="open", phase="parked", job_id=None, requirements="line\n" * 40)
+        doc["works"] = [dict(job, work_id="work:with-run", display_id="0AA", display_name="with a Run", job_id="cancelled-run"),
+                        dict(job, work_id="work:without", display_id="0BB", display_name="without a Run")]
+        doc["work_read"] = dict(schema=work_views.SCHEMA, state="available", observed_at=NOW)
+        session = self.opened(doc)
+        details = {}
+        for display in ("0AA", "0BB"):
+            session.key("home")
+            while not self.selected_line(session).startswith("> " + display):
+                before = session.state.job_id
+                session.key("down")
+                self.assertNotEqual(session.state.job_id, before, display)
+            self.assertIn("PARKED", self.selected_line(session))
+            session.key("open")
+            self.body(session, 10, 100)
+            stages = []
+            for key in ("home", "end"):
+                session.key(key)
+                stages.append(session.state.stage_id)
+            details[display] = (stages, session.state.stage_line)
+            page = " ".join(" ".join(self.body(self.typed(session, "help"), 60, 100)).split())
+            self.assertIn("select the previous or next phase", page)
+            self.assertIn("A Job without a Run has no phases: in its Details the movement keys scroll the lines.", page)
+            self.assertNotIn("parked Job", page)
+            session.key("back")
+            session.key("back")
+        self.assertEqual(details["0AA"][0], ["cancelled-run/implementation", "cancelled-run/review"])
+        self.assertEqual(details["0BB"][0], [None, None])
+        self.assertGreater(details["0BB"][1], 0)                     # End scrolled its lines
+
+    def test_answers_are_laid_out_by_display_cells_and_never_lose_their_pointer(self):
+        """Review r1 items 3 and 4: wide characters in the echoed word took
+        two cells each and pushed `:help` off the screen. The echo is what is
+        shortened; the closest commands and the pointer stay."""
+        wide, pointer = "\u754c", ":help lists every command"
+
+        def plain(lines):
+            return " ".join(" ".join(lines).split())
+        for rows, columns in ((8, 60), (8, 59), (8, 40), (8, 30), (12, 80), (24, 100)):
+            for echo in ("x", wide * 12, wide * 20, wide * 400, "e\u0301" * 90, "x" * 900, "workers" + wide * 12):
+                for text, fixed in ((echo, ()), ("help " + echo, (" — closest: :",))):
+                    for tabbed in (False, True):
+                        with self.subTest(rows=rows, columns=columns, text=text[:24], length=len(text), tabbed=tabbed):
+                            session = self.opened()
+                            session.key("command")
+                            session.key("text:" + text)
+                            if tabbed:
+                                session.key("complete")
+                            else:
+                                session.key("open")
+                            lines = self.body(session, rows, columns)
+                            self.assertEqual(len(lines), rows)
+                            bottom = session.state.message.lines(rows - 1, columns)
+                            shown = lines[-len(bottom) - 1:-1] if tabbed else lines[-len(bottom):]
+                            self.assertEqual(list(shown), bottom)
+                            # The terminal's own cut by cells takes nothing from the answer.
+                            for line in bottom:
+                                self.assertEqual(job_tui.fit_cells(line, columns), line)
+                            self.assertTrue(any(pointer in line for line in bottom), bottom)
+                            if not tabbed:
+                                for words in fixed:
+                                    self.assertIn(words, plain(bottom))
+                            if len(text) < 30 and columns >= 59:
+                                self.assertNotIn("…", plain(bottom))       # a word that fits is echoed whole
+                                self.assertIn(text.split()[-1], plain(bottom).replace(" ", ""))
+        # The two shapes the review rendered, exactly.
+        session = self.typed(self.opened(), "help workers" + wide * 12)
+        self.assertEqual(self.body(session, 8, 60)[-2:], ("no help for :workers" + wide * 12 + " — closest:", "  :workers — :help lists every command"))
+        session = self.typed(self.opened(), wide * 20)
+        self.assertEqual(self.body(session, 8, 60)[-2:], ("unknown command :" + wide * 20 + " —", "  :help lists every command"))
+        # A screen too small for the sentence gives up the sentence, not the pointer.
+        self.assertEqual(session.state.message.lines(2, 20), [":help lists every", "  command"])
+        self.assertEqual(session.state.message.lines(1, 30), [pointer])
+        # On a terminal below the minimum the answer is painted all the same.
+        self.assertEqual(self.body(session, 5, 40)[-3:], ("unknown command", "  :" + wide * 18, "  " + wide * 2 + " — :help lists every command"))
+        # A command line of wide characters is cut by cells, and says it is.
+        session.key("command")
+        session.key("text:" + wide * 40)
+        self.assertEqual(self.body(session, 8, 60)[-1], ":" + wide * 29 + "…")
+
+    def test_the_key_tables_say_what_each_key_does_on_each_screen(self):
+        """Review r1 concern: `p` is the previous hit on the Job list alone.
+        Every single-character key acts exactly on the screens whose table (or
+        `EVERYWHERE`) lists it, with a search committed and without."""
+        doc = document(*[running_job("job-%d" % index) for index in range(5)])
+        doc["works"] = [dict(authority_uuid="authority", work_id="work:%d" % index, display_id="00%d" % index, display_name="hit %d" % index) for index in range(5)]
+        doc["work_read"], doc["admission_control"] = (workers_snapshot()[part] for part in ("work_read", "admission_control"))
+        for index, job in enumerate(doc["jobs"]):
+            job["stages"][0]["work_id"] = "work:%d" % index
+        opening = {job_tui.LIST: (), job_tui.DETAIL: ("open",), job_tui.THREAD: ("open", "inbox"), job_tui.WORKERS: (":workers",)}
+
+        def at(screen, query):
+            session = self.session(copy.deepcopy(doc))
+            session.thread_source = lambda job: dict(job_id=job, thread_id="main-" + job, requests=[], rulings=[], entries=[
+                dict(message_id="one", author="owner", recorded_at=NOW, kind="main.note", phase=None, body="line\n" * 40)])
+            read(session)
+            session.key("down")
+            session.key("down")
+            session.state = dataclasses.replace(session.state, query=query)
+            for key in opening[screen]:
+                self.typed(session, key[1:]) if key.startswith(":") else session.key(key)
+            self.settled(session)
+            self.assertEqual(session.state.screen, screen)
+            self.body(session, 8, 60)
+            return session
+        hit = at(job_tui.LIST, "hit")
+        self.assertEqual((hit.key("filter").job_id, hit.state.project), ("job-1", None))       # p: the previous hit
+        self.assertEqual((hit.key("next").job_id, hit.state.project), ("job-2", None))
+        self.assertEqual(at(job_tui.LIST, "").key("filter").project, "unassigned")              # p: the next project
+        self.assertEqual(at(job_tui.LIST, "hit").key("project-filter").project, "unassigned")   # P, search or not
+        for screen in (job_tui.DETAIL, job_tui.THREAD, job_tui.WORKERS):
+            for query in ("", "hit"):
+                for key in ("filter", "project-filter"):
+                    self.assertEqual(at(screen, query).key(key).project, "unassigned", (screen, query, key))
+            self.assertIn(("p", "show the next project, as P does"), job_tui.BINDINGS[screen])
+            page = "\n".join(self.body(self.typed(at(screen, "hit"), "help"), 60, 160))
+            self.assertNotIn("hit", page.replace("hit 2", ""), screen)                          # no search wording off the list
+        self.assertIn(("p", "go to the previous hit while a search is committed; otherwise show the next project, as P does"),
+                      job_tui.BINDINGS[job_tui.LIST])
+        self.assertFalse(any("p" in spec.split() for spec, _ in job_tui.EVERYWHERE))
+        # `P` and `a` as every screen's table says them.
+        for screen in opening:
+            moved = at(screen, "")
+            moved.key("project-filter")
+            self.assertEqual(moved.state.screen, screen if "job-2" in moved.view.ids() else job_tui.LIST)
+            self.assertEqual((lambda state: (state.screen, state.archive))(at(screen, "").key("archive-filter")), (job_tui.LIST, "archived"))
+        # Listed keys act; a key no table lists for the screen changes nothing.
+        everywhere = {token for spec, _ in job_tui.EVERYWHERE for token in spec.split()}
+        for screen, table in job_tui.BINDINGS.items():
+            listed = everywhere | {token for spec, _ in table for token in spec.split()}
+            for character, name in job_tui._NAMED.items():
+                if not character.isprintable():
+                    continue
+                acted = False
+                for query in ("", "hit"):
+                    for first in (None, "home", "end"):
+                        session = at(screen, query)
+                        if first:
+                            session.key(first)
+                            self.body(session, 8, 60)
+                        held, reads = session.state, self.fed.reads
+                        session.key(name)
+                        acted = acted or session.state != held or self.settled(session).state != held or self.fed.reads != reads
+                with self.subTest(screen=screen, key=character):
+                    if character in listed:
+                        self.assertTrue(acted)
+                    else:
+                        self.assertFalse(acted)
+
+    def test_help_reads_nothing_and_changes_no_filter_or_selection(self):
+        session = self.opened()
+        session.key("down")
+        reads = self.fed.reads
+        kept = ("project", "archive", "job_id", "job_at", "stage_id", "query", "labels", "quit")
+        before = [getattr(session.state, field) for field in kept]
+        for text in ("help", "help workers", "help nope", "nope", "help help"):
+            self.typed(session, text)
+            for key in ("down", "pgdn", "end", "home", "up"):
+                session.key(key)
+        session.key("back")
+        self.assertEqual(session.state.screen, job_tui.LIST)
+        self.assertEqual([getattr(session.state, field) for field in kept], before)
+        self.assertEqual(self.fed.reads, reads)
+        self.assertIsNone(session._reader)
 
 
 class WorkersPage(Case):

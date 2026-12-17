@@ -119,6 +119,8 @@ def _stack(subcommand):
                 continue
             break
         return stack.main(head + [subcommand] + operands)
+    # Round 5 (C-d): a printed command names its instance where this reads it (`command_errors.selecting`).
+    running.selector_first = True
     return running
 
 

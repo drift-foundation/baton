@@ -705,7 +705,52 @@ def attempt_start_failure_of(store, attempt_id):
     # attach a runtime afterwards -- which is the EXACT case this projection
     # exists for. Requiring them to agree would refuse the one situation it was
     # added to report.
+    #
+    # 05L-D round 3 (C-a): A FAILURE SUPERSEDED BY ATTACHMENT IS NOT THIS START'S
+    # ANSWER ANY MORE. See `_supersede_start_failure`; the failed-start record
+    # itself is kept as it was written.
+    if _start_failure_superseded(store, found):
+        return None
     return record
+
+
+# 05L-D round 3 (C-a). An integration start can be journalled as failed while
+# nothing was established: the adapter faulted and Docker then did not answer
+# for the start's container name (`integration_retirement.
+# _record_unsettled_start_failure`). When a later reconciliation finds the
+# start's own container under that name and attaches it, the start did happen,
+# and that earlier failure no longer describes it. The reconciler journals
+# "start failure superseded by attachment" under the failure's own identity;
+# `attempt_start_failure_of`, the one reader every consumer asks, then answers
+# no failure, so the stage leaves `exceptional` and a complete later result is
+# concluded like any other.
+#
+# Round 4: THE ORIGINAL RECORD SAYS WHETHER IT IS SUPERSEDED. A failure record
+# carries the runtime the attempt named when it was journalled; one that names
+# none, on an attempt whose container is attached now, was journalled before
+# the attachment. The reconciler reads exactly that on every tick, so a manager
+# that stopped after the attachment committed and before the supersession was
+# journalled repairs it on restart.
+START_FAILURE_SUPERSEDED = "runtime.start-failed.superseded"
+
+
+def _superseded_operation_id(attempt):
+    return start_failure_operation_id(attempt) + ":superseded-by-attachment"
+
+
+def _start_failure_superseded(store, attempt):
+    held = store.operation_record(_superseded_operation_id(attempt))
+    return held is not None and held.get("kind") == START_FAILURE_SUPERSEDED and held.get("state") == "committed"
+
+
+def _supersede_start_failure(store, attempt_id, runtime_id):
+    """Journal that this attempt's recorded start failure is superseded by the attachment of `runtime_id`. Replays."""
+    attempt = _require_attempt(store, attempt_id)
+    record = {"attempt_id": attempt_id, "start_operation_id": _start_operation_id(attempt),
+              "start_failure_operation_id": start_failure_operation_id(attempt),
+              "runtime_id": runtime_id, "superseded_by": "attachment"}
+    return store.transact(_superseded_operation_id(attempt), START_FAILURE_SUPERSEDED,
+                          manager_signature(START_FAILURE_SUPERSEDED, record), lambda _connection: record)
 
 
 def attempt_preparation_failure_of(store, attempt_id):
@@ -1839,15 +1884,15 @@ def authorize_input_root(store, *, attempt_id, inputs):
 
 
 def _no_preparation_ending(store, attempt_id):
-    from .integration_retirement import intent_id, remediation
+    from .integration_retirement import _refusal, _remediation_exits, intent_id, remediation
     if store.operation_record(intent_id(attempt_id)) is not None:
-        raise ContractRefusal("refused", "already-terminal", "integration attempt retirement forbids another start" + remediation(attempt_id))
+        raise _refusal("refused", "already-terminal", "integration attempt retirement forbids another start" + remediation(attempt_id), _remediation_exits(attempt_id))
     if attempt_preparation_failure_of(store, attempt_id) is not None:
         raise ContractRefusal("refused", "already-terminal", "attempt preparation already ended; runtime start is forbidden")
 
 
 def request_runtime_start(store, adapter, *, attempt_id, inputs=None,
-                          deadline_policy=None, govern=None):
+                          deadline_policy=None, govern=None, settle=None):
     """Commit a signed start operation, THEN call the adapter with it.
 
     Review [P1] in the frozen host: an axis label is not an effectively-once
@@ -1855,6 +1900,14 @@ def request_runtime_start(store, adapter, *, attempt_id, inputs=None,
     can be asked about; a state column records only that somebody once intended
     to start. The adapter receives the operation identity so both sides settle
     the same act rather than two acts that happen to be adjacent.
+
+    05L-D (owner ruling 2026-12-17): `settle` IS THE CALLER'S OWN SETTLEMENT OF
+    THE START, and only an integration launch passes one. Its container is
+    asked about by its journalled NAME (`tools/integration_worker`), so this
+    function then journals the start, calls the adapter, records that the call
+    returned and hands the adapter's failure (or None) to `settle`. Nothing is
+    listed by labels and no axis is written here for such a start. Every other
+    caller passes none and is unchanged.
     """
     boundaries.capability(getattr(adapter, "start", None),
                           "the runtime adapter's start")
@@ -1869,6 +1922,9 @@ def request_runtime_start(store, adapter, *, attempt_id, inputs=None,
     if govern is not None:
         boundaries.capability(getattr(govern, "reserve", None),
                               "a resource-token reservation")
+    if settle is not None:
+        # 05L-D round 2 (item 10): called only after the start is journalled, so typed here, before anything is.
+        boundaries.capability(settle, "an integration start's settlement")
     attempt = _require_attempt(store, attempt_id)
     if attempt["assignment_generation"] is None:
         raise ContractRefusal(
@@ -2002,7 +2058,17 @@ def request_runtime_start(store, adapter, *, attempt_id, inputs=None,
         # ordering exists to prevent. RECONCILE INSTEAD, which is what the
         # resumed caller does: decide what exists by identity and full labels
         # rather than assume this call's own intent was carried out.
-        return reconcile_runtime(store, adapter, attempt_id=attempt_id)
+        return reconcile_runtime(store, adapter, attempt_id=attempt_id) if settle is None else settle(None)
+    if settle is not None and govern is None:
+        # 05L-D: THE CALLER SETTLES. The call's return is recorded whatever it
+        # answered, exactly as below, and the answer is the settlement's.
+        failed = None
+        try:
+            adapter.start({"labels": labels, "operation_id": operation_id, "input_root": inputs})
+        except Exception as failure:                           # noqa: BLE001
+            failed = failure
+        _record_start_returned(store, attempt_id, operation_id)
+        return settle(failed)
     # AND ONLY THEN THE ADAPTER. A crash between the two boundaries is
     # answerable because the journal row exists; a crash before it leaves
     # nothing to answer for.

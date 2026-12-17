@@ -1651,3 +1651,28 @@ test executes the 04I reporting tail for each ledger/drift combination.
 Set `BATON_04L_SUMMARY` to an external JSON path to retain the accounting ledger,
 environment, elapsed time, and adjacent before/after source identities; retain
 the console log beside them. Run on the final candidate and reuse the evidence.
+
+## TUI command help (Job 067)
+
+`tests.tools.test_job_tui.CommandHelp` (`tools-pure`; no registry change) covers
+the `:` command registry (`job_tui.COMMANDS`): the drift guard (every entry is
+dispatched, listed by `:help`, explained by `:help <cmd>` and completed; an
+entry missing its purpose, usage, help text or examples is refused at
+construction; a fixture entry added to the registry reaches all four with no
+other edit), every registered command dispatching from every screen, the help
+page's content for each origin screen and its scrolling at four sizes,
+`:help <cmd>`, `:help <unknown>` naming the closest commands, Tab completion,
+the key tables against `_NAMED` and the bottom bars, and that help reads
+nothing. `TheRealProgram.test_the_real_terminal_completes_with_tab_and_help_opens_its_page`
+drives Tab and `:help` through the real curses loop on a pseudo-terminal.
+Review round 1 additions: help, the command line and its answers while loading,
+after a failed first read, with the selected project gone and below 60x8;
+answers with wide and combining characters at 60x8, narrower and wider, never
+losing the pointer; and every single-character key acting exactly on the
+screens whose table lists it (`p` with and without a committed search).
+Review round 2 additions: the exact below-minimum limits JOB-VIEWER.md states,
+and the Details note against a PARKED Job with a cancelled Run and one without.
+Changed expectations: `CommandMode`'s unknown-command answer is now
+`unknown command :x — :help lists every command` (the one-line `:help` answer
+is replaced by the page), and the 058 key-bar check also holds `HELP_KEYS`.
+Deterministic snapshots only; no engine, provider or live instance.
