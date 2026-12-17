@@ -116,6 +116,11 @@ def _directory(place, what):
     return held
 
 
+def _ending_refuse(message, attempt_id, *, step=None, **options):
+    from baton_v12.worker_manager.integration_retirement import remediation
+    _refuse(message + (remediation(attempt_id) if step is None else step), **options)
+
+
 class IntegrationRuntimePort:
     """The one runtime port `integrate_next` and `admit_accepted` accept.
 
@@ -422,7 +427,7 @@ class IntegrationRuntimePort:
         """
         from baton_v12.worker_manager.integration_retirement import intent_id
         if self.manager.operation_record(intent_id(attempt_id)) is not None:
-            _refuse("an ended integration attempt cannot mint credentials", category="refused", code="already-terminal")
+            _ending_refuse("an ended integration attempt cannot mint credentials", attempt_id, category="refused", code="already-terminal")
         held = self._credentials.get(attempt_id)
         if held is not None:
             return held
@@ -436,6 +441,12 @@ class IntegrationRuntimePort:
                     f"custody of a runtime this process did not start is not "
                     f"this process's to discard",
                     category="refused", code="precondition")
+        # Job 05U (round 4, U2'): THIS IS A DELIVERY TO AN UNSTARTED RUNTIME, so it is proven like every other.
+        # A provider composed with `for_attempt` (`account_identities.Delivery`) validates the attempt's
+        # journalled account selection against the mapping as it resolves now and answers a provider bound to
+        # it, or raises the ordinary `account_pause.Held`: nothing is discarded, minted, leased or started.
+        bound = getattr(self.credential_provider, "for_attempt", None)
+        credential_provider = self.credential_provider if bound is None else bound(attempt_id)
         if self.credential_home.read_state(attempt_id) is not None \
                 or os.path.lexists(
                     self.credential_home.volatile_root(attempt_id)):
@@ -446,7 +457,7 @@ class IntegrationRuntimePort:
         return self.credential_home.materialize(
             self.credential_resolution, attempt_id=attempt_id,
             workspace_group=self.workspace_group,
-            credential_provider=self.credential_provider)
+            credential_provider=credential_provider)
 
     def retire(self, attempt_id, *, retention_policy_digest, job_id=None):
         """Converge only an already ended direct grant; holds retain custody."""
@@ -458,13 +469,13 @@ class IntegrationRuntimePort:
                                           workspace_group=self.workspace_group)
         assignment = runtime.published_assignment(delivery) if delivery is not None else None
         if assignment is None:
-            _refuse("integration retirement requires its published grant", category="refused", code="precondition")
+            _ending_refuse("integration retirement requires its published grant", attempt_id, category="refused", code="precondition")
         lease = lease_of(self.coordinator, assignment["lease_id"])
         entries = [one for one in entries_of(self.coordinator, self._target_id)
                    if one["entry_id"] == assignment["entry_id"]]
         if lease is None or len(entries) != 1 or any(lease[key] != assignment[key] for key in
                 ("attempt_id", "canonical_target_id", "entry_id", "fence", "integrator_participant")):
-            _refuse("integration retirement has no exact grant", category="refused", code="precondition")
+            _ending_refuse("integration retirement has no exact grant", attempt_id, category="refused", code="precondition")
         entry = entries[0]
         if lease["state"] == "abandoned" and entry["state"] == "held":
             reason = "operator-abandoned"
@@ -475,10 +486,10 @@ class IntegrationRuntimePort:
             from baton_v12.worker_manager.attempts import attempt_runtime_of
             fixed = attempt_runtime_of(self.manager, attempt_id)["assignment"]
             if passed is None or passed.get("assignment") != fixed or passed.get("cause") != "pass" or passed.get("fenced") is not False or passed.get("gate") is not None:
-                _refuse("integration retirement awaits committed handoff", category="refused", code="precondition")
+                _ending_refuse("integration retirement awaits committed handoff", attempt_id, category="refused", code="precondition")
             reason = "integrated"
         else:
-            _refuse("a live or held integration grant is not an ending", category="refused", code="precondition")
+            _ending_refuse("a live or held integration grant is not an ending", attempt_id, category="refused", code="precondition")
         from baton_v12.worker_manager.attempts import attempt_runtime_of
         row = attempt_runtime_of(self.manager, attempt_id)
         if job_id is not None:
@@ -495,7 +506,8 @@ class IntegrationRuntimePort:
     def abandon_held_lease(self, attempt_id, *, retention_policy_digest, job_id=None):
         """Explicit operator ending; the coordinator leaf still releases only the grant."""
         from baton_v12.integration import recovery
-        self.assignment_port.require_ending_capabilities()
+        from baton_v12.worker_manager.integration_retirement import require_capabilities
+        require_capabilities(self.assignment_port, attempt_id)
         delivery = runtime.adopt_delivery(self._delivery_home, attempt_id=attempt_id,
                                           workspace_group=self.workspace_group)
         assignment = runtime.published_assignment(delivery)
@@ -527,11 +539,11 @@ class IntegrationRuntimePort:
             with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
                 saved = json.load(handle)
             if any(saved.get(key) != value for key, value in identity.items()):
-                _refuse("retained integration runtime log identity differs")
+                _ending_refuse("retained integration runtime log identity differs", attempt_id)
             return
         answer = self.engine_run(logs_vector(self.engine, runtime_id=runtime_id), seconds=30)
         if answer["status"] != 0:
-            _refuse("integration runtime log retention failed; container retained", category="refused", code="precondition")
+            _ending_refuse("integration runtime log retention failed; container retained", attempt_id, category="refused", code="precondition")
         body = json.dumps(dict(identity, stdout=answer["stdout"], stderr=answer["stderr"])).encode("utf-8")
         descriptor, temporary = tempfile.mkstemp(prefix=".runtime-log-", dir=self._bundle_home)
         try:
@@ -601,16 +613,19 @@ class IntegrationRuntimePort:
         """
         from baton_v12.integration.queue import entries_of, refuse_entry
         from baton_v12.worker_manager import attempts
-        self.assignment_port.require_ending_capabilities()
+        from baton_v12.worker_manager.integration_retirement import require_capabilities
+        require_capabilities(self.assignment_port, attempt_id)
         row = attempts._require_attempt(self.manager, attempt_id)
+        from baton_v12.worker_manager.integration_retirement import stop_step
+        step = stop_step(row["runtime_id"], self.engine)
         if row["execution_runtime"] not in ("not-started", "quiescent", "destroyed") and not (row["execution_runtime"] == "cancel-requested" and row["runtime_id"] is None):
-            _refuse("integration ending requires positive cessation", category="refused", code="precondition")
+            _ending_refuse("integration ending requires positive cessation", attempt_id, step=step, category="refused", code="precondition")
         if row["runtime_id"] is None and self.manager.operation_record(attempts._start_operation_id(row)) is not None:
-            _refuse("integration start is unresolved", category="refused", code="precondition")
+            _ending_refuse("integration start is unresolved", attempt_id, step=step, category="refused", code="precondition")
         delivery = runtime.adopt_delivery(self._delivery_home, attempt_id=attempt_id, workspace_group=self.workspace_group)
         assignment = runtime.published_assignment(delivery) if delivery is not None else None
         if assignment is None:
-            _refuse("integration ending requires a published grant", category="refused", code="precondition")
+            _ending_refuse("integration ending requires a published grant", attempt_id, category="refused", code="precondition")
         entry = next(one for one in entries_of(self.coordinator, self._target_id) if one["entry_id"] == assignment["entry_id"])
         if entry["state"] == "held":
             return self.abandon_held_lease(attempt_id, retention_policy_digest=retention_policy_digest, job_id=job_id)
@@ -1546,7 +1561,9 @@ class ManagedPreparation:
             input_manifest=held["runtime_configuration"]["input_manifest"],
             contract=held.get("contract"),
             admit=(None if self._runtime is None else
-                   lambda: self._runtime.admit(held)))
+                   lambda: self._runtime.admit(held)),
+            gate=(None if getattr(self._runtime, "gate", None) is None else
+                  lambda: self._runtime.gate(held, stage)))
         self.started.append(answered)
         if self._runtime is not None:
             result = self._runtime.poll(held, stage, job, execution)
@@ -1888,8 +1905,14 @@ class PreparationExecution:
     def prepare(self, *, orchestration_id, root_assignment_id, request, plan,
                 execution_work_id, execution_route, policy_digest,
                 profile_name, accept, identity, input_manifest=None,
-                contract=None, admit=None):
+                contract=None, admit=None, gate=None):
         """Decide, create, offer, claim, admit -- and answer what was fixed.
+
+        05U round 3 (U1): `gate`, when the composer supplies one, is asked
+        FIRST for a child that is still only planned, before its intent, its
+        Work or its offer exist: the child is its own physical attempt, so a
+        paused account admits none even inside the parent's reservation. A
+        child already admitted or ended is never asked here and finishes.
 
         THE ATTEMPT AND THE OFFER COME FROM THE REGISTERED PLAN, not from
         operands beside it. Admission compares the membership against that
@@ -1899,6 +1922,10 @@ class PreparationExecution:
         """
         planned = self.planned(plan)
         runtime_attempt_id = planned["execution_attempt_id"]
+        if gate is not None and any(
+                one["execution_attempt_id"] == runtime_attempt_id and one["state"] == "planned"
+                for one in integration_capacity_of(self._jobs, orchestration_id)["members"]):
+            gate()
         intent = self.decide(
             orchestration_id=orchestration_id,
             root_assignment_id=root_assignment_id, request=request, plan=plan,

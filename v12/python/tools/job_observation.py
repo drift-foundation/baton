@@ -8,7 +8,7 @@ UNKNOWN = "unknown"
 TERMINAL_STATES = ("changes-requested", "completed", "exceptional", "cancelled")
 OPERATOR_ACTION_STATES = ("changes-requested",)
 HELD_STATES = ("blocked", "queued")
-STALE_SECONDS = 15.0
+STALE_SECONDS = 30.0
 
 
 def stale_ages(*ages):
@@ -37,6 +37,32 @@ def _status_text(value):
     # Identifiers remain one line even in a damaged publication.
     return json.dumps(value if type(value) is str and value else "unknown",
                       ensure_ascii=True)[1:-1]
+
+
+COMMAND_FACT = "Run exactly as shown: "
+FIX_FACT_PREFIX = "Fix (alternative "
+
+
+def is_command_fact(fact):
+    """A fact ending in one verbatim command: renderers never wrap or cut it."""
+    return type(fact) is str and (fact.startswith(COMMAND_FACT) or fact.startswith(FIX_FACT_PREFIX))
+
+
+def split_command_fact(fact):
+    """(label, command) of a command fact."""
+    if fact.startswith(COMMAND_FACT):
+        return COMMAND_FACT.rstrip(), fact[len(COMMAND_FACT):]
+    label, _, command = fact.partition("): ")
+    return label + "):", command
+
+
+def _command_text(value):
+    """02Y R2: a printed shell command, VERBATIM -- never escaped, because
+    escaping would change what a paste runs. A value that is not one printable
+    line is withheld instead (None)."""
+    if type(value) is not str or not value or any(ord(char) < 32 or 127 <= ord(char) < 160 for char in value):
+        return None
+    return value
 
 
 def lifecycle_problem(job):
@@ -76,38 +102,107 @@ _TIER_REASONS = {"start": "the Run's starting tier", "owner": "the owner's --tie
                  "re-picked": "re-picked: the bound reviewer was below the reviewed attempt's tier"}
 
 
+# 05Q (owner 2026-12-16): the names of the model catalog v2 tier scale. Tier
+# numbers are open-ended; an unnamed tier is shown by number alone.
+# Tier 0 is reserved: an instance overlay may define it, and it is used only
+# when a Job or the instance's start tier explicitly asks.
+TIER_NAMES = {0: "reserved", 1: "everyday", 2: "strong", 3: "hard"}
+CATALOG_VERSION = 2  # the tier scale the names above belong to
+UNTIERED_TEXT = "untiered: tier selection not applied"
+_BASIS = {"configured": "configured level", "provider-default": "provider default level"}
+
+
+def _scale(value, version):
+    """`2 strong`, or `4 (catalog v1)` for a tier recorded on another scale."""
+    version = version if type(version) is int else 1
+    if version != CATALOG_VERSION:
+        return str(value) + " (catalog v" + str(version) + ")"
+    return str(value) + (" " + TIER_NAMES[value] if value in TIER_NAMES else "")
+
+
 def attempt_tier_text(record):
-    """05C (SCH-3c): `cost tier N (why)` of one attempt, or None (untiered)."""
+    """05C (SCH-3c): `cost tier N (why)` of one attempt, or None (untiered).
+    05Q: with its tier's scale, and the attempt's frozen model@level and
+    whether that level was configured or the provider's default; the
+    provider never confirms a level, so it is said to be requested."""
     record = _mapping(record)
+    if record.get("untiered") is True:
+        # 05Q (review r4): said per attempt, also when the Run's other
+        # phases or attempts recorded tiers.
+        return UNTIERED_TEXT + (" (" + record["basis"] + ")" if isinstance(record.get("basis"), str) else "")
     if type(record.get("tier")) is not int:
         return None
-    return "cost tier " + str(record["tier"]) + " (" + _TIER_REASONS.get(record.get("reason"), str(record.get("reason"))) + ")"
+    why = _TIER_REASONS.get(record.get("reason"), str(record.get("reason")))
+    if record.get("floor_basis") == "start-tier":
+        # 05Q (review r3): said as it happened. The reviewed attempt's tier
+        # was of another catalog version (or it had none), so nothing was
+        # compared: the floor is the instance's start tier.
+        why = (("re-picked: the bound reviewer was below " if record.get("reason") == "re-picked" else "at least ")
+               + "the instance's start tier " + _scale(record.get("floor"), record.get("catalog_version"))
+               + ", the fallback floor: the reviewed attempt's tier is of another catalog version or it has none")
+    elif record.get("reason") in ("review-floor", "re-picked") and type(record.get("floor")) is int:
+        why += " " + _scale(record["floor"], record.get("catalog_version"))
+    said = "cost tier " + _scale(record["tier"], record.get("catalog_version")) + " (" + why + ")"
+    if isinstance(record.get("model"), str):
+        said += (" on " + record["model"] + " (" + _BASIS.get(record.get("level_basis"), "level")
+                 + ", requested; not confirmed by the provider)")
+    return said
 
 
 def tier_cell(job):
     """05C: the index's TIER cell: the Run's current tier, `↑` when it rose
     above its start; blank for an untiered Run (before 05C, or not started),
-    so an index with no tiered Run has no TIER column."""
+    so an index with no tiered Run has no TIER column. 05Q: led by the start
+    tier, then the latest implementation attempt's model@level; `(v1)` marks
+    tiers recorded on an older catalog's scale."""
     tier = _mapping(job.get("cost_tier"))
+    # 05Q (review r3): tier selection was not applied (no worker of the
+    # phase runs a catalogued model) -- said, never a blank cell. Review r4:
+    # also beside the tier of a Run whose other attempts recorded one.
+    skipped = isinstance(tier.get("untiered"), str)
     if type(tier.get("current")) is not int:
-        return ""
-    return str(tier["current"]) + ("↑" if tier.get("escalated") else "")
+        return "untiered" if skipped else ""
+    moved = type(tier.get("start")) is int and tier["start"] != tier["current"]
+    version = tier.get("catalog_version") if type(tier.get("catalog_version")) is int else 1
+    return ((str(tier["start"]) + "→" if moved else "") + str(tier["current"]) + ("↑" if tier.get("escalated") else "")
+            + (" (v" + str(version) + ")" if version != CATALOG_VERSION else "")
+            + (" " + tier["model"] if isinstance(tier.get("model"), str) else "")
+            + (" +untiered" if skipped else ""))
 
 
-TIER_LEGEND = "TIER: the Run's current cost tier (1 cheap and fast .. 4 premium); ↑ it escalated above its start; blank: untiered"
+TIER_LEGEND = ("TIER: the Run's start cost tier (1 everyday, 2 strong, 3 hard; an instance's catalog may add higher "
+               "tiers, or the reserved tier 0, used only when asked), →its current tier when that changed, ↑ it escalated above its start, then the "
+               "model@level of its latest implementation attempt; (v1): tiers recorded on an older catalog's scale "
+               "(rc.9: 1 cheap and fast .. 4 premium); untiered: tier selection not applied, no worker of the phase runs a model "
+               "the catalog knows (the Job detail gives the overlay commands), +untiered when other attempts of the Run "
+               "recorded a tier; blank: not started, or reserved before "
+               "cost tiers")
+
+
+def _rows_text(value):
+    return [str(one) for one in value] if isinstance(value, list) and value else ["none named"]
 
 
 def tier_summary(job):
     """05C: the Run's tier history and the Job's task kind for the detail summary."""
     tier = _mapping(job.get("cost_tier"))
     said = ""
+    if isinstance(tier.get("untiered"), str):
+        said += ("; " + tier["untiered"] + " (" + str(tier.get("reason")) + ": " + ", ".join(_rows_text(tier.get("workers")))
+                 + ")"
+                 + (" to attempt(s) " + ", ".join(_rows_text(tier.get("untiered_attempts"))) + " of phase(s) "
+                    + ", ".join(_rows_text(tier.get("phases"))) if type(tier.get("current")) is int else "")
+                 + "; fix: " + str(tier.get("fix")))
     if type(tier.get("current")) is int:
-        said += "; cost tier " + str(tier["current"]) + " (started at " + str(tier.get("start")) + ", " \
-            + str(tier.get("start_reason")) + ")"
+        version = tier.get("catalog_version")
+        said += ("; cost tier " + _scale(tier["current"], version) + " (started at " + _scale(tier.get("start"), version)
+                 + ", " + str(tier.get("start_reason")) + ")"
+                 + (" on " + tier["model"] + " (" + _BASIS.get(tier.get("level_basis"), "level") + ", not confirmed)"
+                    if isinstance(tier.get("model"), str) else ""))
         rises = [one for one in _rows(tier.get("history")) if one.get("reason") == "escalation"]
         if rises:
-            said += "; escalations: " + "; ".join("to " + str(one.get("tier")) + " after " + str(one.get("detail"))
-                                                  for one in rises)
+            said += "; escalations: " + "; ".join("to " + _scale(one.get("tier"), one.get("catalog_version")) + " after "
+                                                  + str(one.get("detail")) for one in rises)
     if isinstance(job.get("fit"), str):
         said += "; task kind " + job["fit"]
     return said
@@ -128,8 +223,11 @@ def decision_actions(job, phases):
     common = " " + job_id + " --instance <instance>"
     # 01L S6b: Job-level acts name the Job (J); they pin its current Run.
     cancel = "job cancel " + shlex.quote(str(run_work_id(job) or "<job>")) + " --instance <instance> --reason <reason>"
-    def add(phase, reason, command):
+    def add(phase, reason, command, verbatim=False):
         action = dict(phase=phase, reason=reason, command=command)
+        if verbatim:
+            # 02Y R2: one complete, concrete command shown on its own line, never wrapped.
+            action["verbatim"] = True
         if action not in actions:
             actions.append(action)
 
@@ -265,7 +363,18 @@ def decision_actions(job, phases):
         if impossible and type(job.get("cancellation")) is not dict:
             # 05B (owner 2026-12-16): a ready phase no worker can ever take as
             # frozen is an owner decision naming its cause and exits, never QUEUED.
-            add(identity, impossible_reason(impossible), impossible_commands(impossible, job))
+            fixes = impossible_commands(impossible, job)
+            if not impossible.get("alternatives"):
+                # 05B templates keep their placeholder spelling (a separate Job).
+                add(identity, impossible_reason(impossible), "; ".join(fixes))
+            elif not fixes:
+                # 02Y R3: no command can be printed (e.g. no installed instance names
+                # this store); the DECISION and its cause stay, with the explanation only.
+                add(identity, impossible_reason(impossible), "no command is printed; the reason says why")
+            for index, fix in enumerate(fixes if impossible.get("alternatives") else (), 1):
+                # Each alternative is its own action: never two pasteable acts on one line.
+                add(identity, impossible_reason(impossible) + (f" (alternative {index} of {len(fixes)}; run exactly one)"
+                                                               if len(fixes) > 1 else ""), fix, verbatim=True)
         hold = _owner_hold(stage)
         failed_provider = hold and _mapping(stage.get("runtime")).get("provider_failure")
         if failed_provider and phase["live_attempt"] and not _owner_decision(stage, job):
@@ -374,7 +483,9 @@ def _job_headline(job, phases):
             held = job["cancellation"]
             return "FAILED", ("Cancellation also recorded: " + _status_text(held.get("trigger")) + "; shutdown "
                               + _status_text(held.get("shutdown")) + ".")
-        return "FAILED", ""
+        # 05U round 3 (U3): a failure stays FAILED, and says when what it is owed next (its recovery analysis)
+        # is held by a paused account.
+        return "FAILED", next(("WAITING: " + wait_reason(stage) for stage in stages if attempt_wait(stage) and wait_reason(stage)), "")
     if "correcting" in states:
         return "CORRECTING", "Recorded correction ending; awaiting successor attempt."
     dependencies = job.get("work_dependencies")
@@ -399,6 +510,12 @@ def _job_headline(job, phases):
         if job["cancellation"].get("shutdown") == "complete":
             return "CANCELLED", "Cancellation shutdown complete: every target has settled and nothing further is admitted."
         return "CANCELLATION REQUESTED", ""
+    # 05U round 3 (U3): AN ATTEMPT HELD BY A PAUSED ACCOUNT IS WAITING, whatever its phase's own word is (a
+    # judgment or an integration preparation inside an admitted phase): nothing of it runs until the resume.
+    # Another phase that is genuinely in progress keeps IN PROGRESS; the wait is still named on its own phase.
+    held_waits = [stage for stage in stages if attempt_wait(stage) and wait_reason(stage)]
+    if held_waits and not any(phase["execution_position"] == "in progress" and not attempt_wait(stage) for stage, phase in zip(stages, phases)):
+        return "WAITING", wait_reason(held_waits[0])
     if moving:
         return ("IN PROGRESS", "") if any(phase["execution_position"] == "in progress" for phase in phases) else ("ADMITTED", "")
     if host.get("managed") and not job.get("owner_closure") and job.get("lifecycle") != "closed":
@@ -411,6 +528,10 @@ def _job_headline(job, phases):
         receipt = approval.get('receipt')
         if receipt is None or receipt['epoch'] != approval['epoch']:
             return "Awaiting design approval", "Approval epoch " + str(approval['epoch']) + "; reviewed revision " + str((receipt or approval).get('design', {}).get('head', (receipt or approval).get('design', {}).get('head_object', 'unknown')))
+        # 05U round 2: an approved design whose code phase waits on a named cause says so, not just "pending".
+        named = [reason for stage, phase in zip(stages, phases) if waits_now(stage, phase["state"]) for reason in [wait_reason(stage)] if reason]
+        if named:
+            return "WAITING", named[0]
         return "Design approved", "Pending code continuation at epoch " + str(approval['epoch'])
     if manual_open and _mapping(job.get("budget")).get("expired") is True:
         return "BUDGET EXHAUSTED", "The Run wall budget has expired; further phase starts are refused."
@@ -447,8 +568,10 @@ def _job_headline(job, phases):
                 unconfirmed.append(sentence)
     if unconfirmed:
         return "UNKNOWN", "; ".join(unconfirmed)
-    if any(_mapping(stage.get("capacity_wait")).get("state") == "WAITING" and phase["state"] == "queued" for stage, phase in zip(stages, phases)):
-        return "WAITING", "Waiting for worker capacity"
+    waits = [stage for stage, phase in zip(stages, phases) if waits_now(stage, phase["state"])]
+    if waits:
+        # 05U: a named cause (a paused account) is said; busy capacity keeps its wording.
+        return "WAITING", next((reason for reason in map(wait_reason, waits) if reason), "Waiting for worker capacity")
     if manual_open and not host.get("run") and all(state in ("completed", "blocked", "queued") for state in states):
         if _externally_blocked(stages):
             return "BLOCKED", ""
@@ -472,6 +595,11 @@ def _job_headline(job, phases):
             # hold was answered above.
             return READY_FOR_INTEGRATION, ("Accepted candidate " + _status_text(verdict.get("head_object")) + " on "
                                            + _status_text(verdict["checkpoint_id"]) + "; record the target commit once it is integrated.")
+        if verdict is not None and verdict.get("retained_evidence_fault"):
+            # 00G: this Job's retained response evidence is damaged; the
+            # candidate is not importable until it is restored or replaced.
+            return (ALL_PHASES_COMPLETE + " · REVIEW " + verdict["disposition"].upper().replace("-", " "),
+                    "Retained evidence fault on candidate " + _status_text(verdict["checkpoint_id"]) + ": " + _status_text(verdict["retained_evidence_fault"]))
         if verdict is not None:
             return (ALL_PHASES_COMPLETE + " · REVIEW " + verdict["disposition"].upper().replace("-", " "),
                     "Review verdict recorded for this Run's review attempt on its candidate " + _status_text(verdict["checkpoint_id"]) + "; Run closure has not been recorded.")
@@ -902,6 +1030,26 @@ def _failure_evidence(stage):
             or _ordinary_reason(stage, "exceptional") != _NO_FAILURE_CAUSE)
 
 
+def _declared_phase_name(stage, job):
+    """A stage's own declared phase name, or None when it has none.
+
+    W386361's rule, moved from the TUI so every surface words one label: a
+    MANUAL phase is named by its stage identity's suffix (a foreign or
+    unprefixed identity is shown whole), and a suffix that merely respells the
+    role -- or an unusable identity -- names nothing.
+    """
+    kind = stage.get("kind")
+    name = stage.get("stage_id")
+    if not isinstance(name, str):
+        return None
+    job_id = (job or {}).get("job_id")
+    if isinstance(job_id, str) and name.startswith(job_id + "/"):
+        name = name[len(job_id) + 1:]
+    if name and name != "unknown" and name != kind:
+        return name
+    return None
+
+
 def _stage_line(stage, observed_at, job=None, *, fault_sentence=None):
     stage = _display_stage(stage)
     interpreted = _attempts(stage, job)
@@ -997,6 +1145,26 @@ def _stage_line(stage, observed_at, job=None, *, fault_sentence=None):
     held.update(interpreted)
     held["dependencies"] = [_gate_text(gate) for gate in _rows(stage.get("gates"))]
     held["role"] = held["kind"]
+    # Workflow phase naming (verify-001): the row's phase is the TEMPLATE'S
+    # OWN DISPLAY NAME when the Job was admitted under a registered template;
+    # a MANUAL phase keeps the distinct name its stage identity declares
+    # (W386361, "<name> · <role>"); and a stage with neither is the
+    # role-derived label it always was, honestly marked "(role)" rather than
+    # relabelled. The raw kind stays in `role`/`kind`: it is the identity
+    # every command operand (`--phase <kind>`) still takes.
+    phase = stage.get("phase") if type(stage.get("phase")) is dict else None
+    if phase and phase.get("name") and phase.get("origin") == "template":
+        held["phase"] = {"name": _status_text(phase.get("name")),
+                         "origin": "template"}
+        held["phase_label"] = held["phase"]["name"]
+    else:
+        named = _declared_phase_name(stage, job)
+        if named is not None:
+            held["phase"] = {"name": named, "origin": "stage"}
+            held["phase_label"] = named + " · " + held["kind"]
+        else:
+            held["phase"] = {"name": held["kind"], "origin": "role"}
+            held["phase_label"] = held["kind"] + " (role)"
     position = _position(stage, held)
     held["position"] = position + "; admission " + held["admission"]
     held["row_position"] = _row_position(position, stage, held, job)
@@ -1012,15 +1180,47 @@ def _stage_line(stage, observed_at, job=None, *, fault_sentence=None):
         if history["head"] != history["provider"]:
             held["facts"].append("Worker commit for remaining edits " + history["head"])
     held["facts"].extend(deferral_lines(stage))
-    if state == "queued" and _mapping(stage.get("capacity_wait")).get("state") == "WAITING":
-        held["position"] = held["row_position"] = "WAITING; worker capacity"
-        held["facts"].append("WAITING: " + _status_text(stage["capacity_wait"].get("reason")))
+    if waits_now(stage, state):
+        # MERGE POINT (05U, 05J): WAITING is rendered from A LIST OF CAUSES,
+        # each with its own fix (`wait_causes`). Another remedy adds its cause
+        # to `capacity_wait["causes"]` and its label to `WAIT_LABELS`; nothing
+        # here joins or drops one cause's fix for another's.
+        causes = wait_causes(stage)
+        if state == "queued":
+            held["position"] = held["row_position"] = "WAITING; " + WAIT_LABELS.get(causes[0]["kind"], "worker capacity")
+        # Round 3 (U3): a held attempt of a phase that is not queued (its
+        # analysis, judgment or preparation) keeps the phase's own position
+        # and adds the wait's reason and facts.
+        if wait_reason(stage) and (state == "queued" or not held.get("reason")):
+            held["reason"] = wait_reason(stage)
+        held["facts"].extend(wait_facts(stage))
+        if "temp_space" in stage["capacity_wait"]:
+            # 05J: the remedy is the manager's own command, verbatim and on
+            # its own line, or the explicit statement that there is none.
+            held["facts"].extend(temp_space_remedy_lines(stage["capacity_wait"].get("remedies"), "Optional remedy"))
     elif admission_impossible(stage) and not (job and type(job.get("cancellation")) is dict):
         # 05B: not QUEUED and not "admission unknown": nothing can free up.
         held["position"] = held["row_position"] = "DECISION; cannot be admitted as frozen"
         held["reason"] = impossible_reason(stage["admission_impossible"])
         held["facts"].append("DECISION: " + impossible_reason(stage["admission_impossible"]))
-        held["facts"].append("Fix: " + impossible_commands(stage["admission_impossible"], job or {}))
+        fixes = impossible_commands(stage["admission_impossible"], job or {})
+        if not stage["admission_impossible"].get("alternatives"):
+            held["facts"].append("Fix: " + "; ".join(fixes))
+        elif not fixes:
+            held["facts"].append("Fix: no command is printed; the reason says why")
+        else:
+            held["facts"].extend((COMMAND_FACT if len(fixes) == 1 else f"Fix (alternative {index} of {len(fixes)}; run exactly one): ") + fix
+                                 for index, fix in enumerate(fixes, 1))
+    failed = _mapping(stage.get("temp_space_failure"))
+    if failed:
+        # 05J: the manager's own record; terminal for the attempt.
+        held["facts"].append("Temp space: FAILED (capacity, " + _status_text(failed.get("source")) + "): "
+                             + _status_text(failed.get("detail")))
+        held["facts"].extend(temp_space_remedy_lines([failed.get("fix")], "Remedy for the next Run"))
+    held["facts"].extend(temp_space_enforcement_lines(stage.get("temp_space_enforcement"), bool(failed)))
+    if stage.get("temp_space_assessment") == "unavailable" and state == "queued":
+        held["facts"].append("Temp space: assessment unavailable to this reader (it holds no installed "
+                             "temp-space policy); the manager decides at admission")
     held["verifier_details"] = verifier_detail_lines(stage)
     if job and job.get("mode") == "MANUAL":
         if job.get("lifecycle") == "closed" and not stage.get("selected_at"):
@@ -1481,6 +1681,12 @@ def worker_header(document):
     line = "Workers " + str(len(workers)) + "".join(" · " + key + " " + str(value) for key, value in counts.items())
     line += " · bound " + str(sum(bool(worker["outstanding_bindings"]) for worker in workers))
     line += " · draining " + str(sum(bool(worker["closed"]) for worker in workers))
+    locked = sum(bool(worker.get("locked")) for worker in workers)
+    if locked:
+        line += " · LOCKED " + str(locked)
+    paused = sum(bool(worker.get("paused")) for worker in workers)
+    if paused:
+        line += " · PAUSED " + str(paused)
     return line
 
 
@@ -1591,11 +1797,109 @@ def worker_rows(document, observed_at=None):
         rows.append(dict(worker_id=worker.get("worker_id"), role=worker_role(worker),
                          provider=pool.get("provider"), participant=pool.get("participant"),
                          profile=pool.get("profile_name"), state=state,
-                         draining=bool(worker.get("closed")), since=since if seconds is not None else None,
+                         draining=bool(worker.get("closed")), locked=lock_words(worker), paused=pause_words(worker),
+                         since=since if seconds is not None else None,
                          basis=basis if seconds is not None else None, seconds=seconds,
                          work_display=work_display, job_id=job_id, stage_id=stage_id,
                          stage_kind=stage_kind, bound=bound))
     return rows
+
+
+# The detail position of a WAITING phase, by the kind of its first cause.
+WAIT_LABELS = {"capacity": "worker capacity", "account-paused": "account paused", "account-unresolved": "account paused",
+               "account-changed": "account mapping changed"}
+
+
+def _wait_exits(exits):
+    """05U round 8 (P2): a credential hold's exits `[{label, command, text}]`. `text` is prose (escaped, one line);
+    `command` is VERBATIM (`_command_text`), exactly as `fix` is, because escaping would change what a paste runs."""
+    return [dict(label=_status_text(one.get("label")), command=_command_text(one.get("command")), text=_status_text(one.get("text")))
+            for one in (exits if type(exits) is list else []) if isinstance(one, dict)]
+
+
+def wait_causes(stage):
+    """THE LIST OF CAUSES of a WAITING stage: [{kind, reason, detail, fix}], each with its own remedy (a credential
+    hold adds `exits`, 05U round 8).
+
+    The scheduler's observation publishes `causes` when it can name them (05U:
+    one per paused account with its exact `account resume`, one per worker
+    held by an unresolved credential mapping). An observation without the
+    member is ordinary busy capacity: one `capacity` cause that has no fix.
+    [] when the stage is not WAITING."""
+    wait = _mapping(_mapping(stage).get("capacity_wait"))
+    if wait.get("state") != "WAITING":
+        return []
+    found = [dict(kind=_status_text(one.get("kind")), reason=_status_text(one.get("reason")),
+                  detail=_status_text(one.get("detail") or one.get("reason")), fix=_command_text(one.get("fix")),
+                  **({"exits": _wait_exits(one["exits"])} if _wait_exits(one.get("exits")) else {}))
+             for one in (wait.get("causes") if type(wait.get("causes")) is list else []) if isinstance(one, dict)]
+    return found or [dict(kind="capacity", reason=_status_text(wait.get("reason")), detail=_status_text(wait.get("reason")), fix=None)]
+
+
+def attempt_wait(stage):
+    """05U round 3: the held attempt a WAITING names (`{attempt_id, role, worker_id}`), or None.
+
+    The projection marks the wait of an execution that takes no pool
+    reservation (a recovery analysis, a derived-result judgment, an
+    integration preparation) with its `attempt`; such a wait is shown whatever
+    the phase's own state is."""
+    wait = _mapping(_mapping(stage).get("capacity_wait"))
+    return wait["attempt"] if wait.get("state") == "WAITING" and isinstance(wait.get("attempt"), dict) else None
+
+
+def waits_now(stage, state):
+    """A phase WAITS when it is ready and unallocated (queued), or when an attempt of it is held (`attempt_wait`)."""
+    return _mapping(_mapping(stage).get("capacity_wait")).get("state") == "WAITING" and (state == "queued" or attempt_wait(stage) is not None)
+
+
+def wait_reason(stage):
+    """The named causes of a WAITING stage in one line ('account A is paused'), or None for busy capacity."""
+    wait = _mapping(_mapping(stage).get("capacity_wait"))
+    causes = [cause for cause in wait_causes(stage) if cause["kind"] != "capacity"]
+    if not causes:
+        return None
+    # The observation's own bounded reason when it gave one, else each cause's.
+    return _status_text(wait.get("reason")) if wait.get("reason") else "; ".join(cause["reason"] for cause in causes)
+
+
+def wait_facts(stage):
+    """One 'WAITING: <detail>' fact per cause, each followed by ITS fix verbatim as its own command fact (or, for a
+    credential hold, by each of its exits: a prose fact and its command fact)."""
+    facts = []
+    for cause in wait_causes(stage):
+        facts.append("WAITING: " + cause["detail"])
+        if cause.get("exits"):
+            # 05U round 8 (P2): a credential hold prints EVERY exit: what it is in prose, then its command on its
+            # own line, verbatim. A command is never inside the prose above, which is escaped.
+            for one in cause["exits"]:
+                facts.append("Exit (" + one["label"] + "): " + one["text"])
+                if one["command"]:
+                    facts.append(COMMAND_FACT + one["command"])
+        elif cause["fix"]:
+            facts.append(COMMAND_FACT + cause["fix"])
+        elif cause["kind"] == "account-paused":
+            facts.append("Resume: no command is printed here; run `account resume` for the named account on this instance")
+        elif cause["kind"] != "capacity":
+            facts.append("Fix: no supported command is printed for this cause")
+    return facts
+
+
+def pause_words(worker):
+    """05U: ('PAUSED (account A) [reason] · by P at T', verbatim resume command or None) per pause holding this worker."""
+    return [("PAUSED (account " + _status_text(one.get("account")) + ")"
+             + (" " + _status_text(one.get("reason")) if one.get("reason") else "")
+             + " · by " + _status_text(one.get("actor")) + " at " + _status_text(one.get("at")),
+             _command_text(one.get("resume")))
+            for one in _rows(_mapping(worker).get("paused")) if isinstance(one, dict)]
+
+
+def lock_words(worker):
+    """02Y: ('LOCKED (account A) reason · by P at T', verbatim unlock command or None) per lock holding this worker.
+    The description is escaped to one line; the command is never altered (R2)."""
+    return [("LOCKED " + ("(account " + _status_text(one.get("target")) + ") " if one.get("scope") == "account" else "")
+             + _status_text(one.get("reason")) + " · by " + _status_text(one.get("actor")) + " at " + _status_text(one.get("at")),
+             _command_text(one.get("unlock")))
+            for one in _rows(_mapping(worker).get("locked")) if isinstance(one, dict)]
 
 
 def _recorded_runtime_word(stage):
@@ -1688,7 +1992,10 @@ _IMPOSSIBLE_SHORT = {"provider-diversity": "no other-provider worker",
                      "answer-destination": "addressed reviewer not eligible",
                      "bound-worker": "bound worker left the pool",
                      "closed-workers": "eligible workers closed",
-                     "retired-workers": "eligible workers retired"}
+                     "retired-workers": "eligible workers retired",
+                     "locked-worker": "bound worker locked",
+                     "locked-workers": "eligible workers locked",
+                     "temp-space": "worker temp space is short"}
 
 
 def admission_impossible(stage, phase=None):
@@ -1706,12 +2013,85 @@ def impossible_reason(impossible):
             + ("; " + advice if type(advice) is str and advice else ""))
 
 
+def temp_space_enforcement_lines(enforced, failed):
+    """05J round 7: what the manager's enforcement journal says of one
+    attempt, one fact per line: measurements it could not take yet, a stop
+    it ordered and has not seen confirmed, and bytes the emptying of its
+    scratch at settlement could not remove -- which are never shown as
+    reclaimed."""
+    enforced, lines = _mapping(enforced), []
+    if not enforced:
+        return lines
+    polls = enforced.get("unmeasured")
+    if type(polls) is int and polls and not failed:
+        lines.append(f"Temp space: UNRESOLVED; {polls} of 3 consecutive measurements could not be taken. Nothing "
+                     f"is started or published for this attempt until the manager measures it (no command is "
+                     f"needed; the third failure ends the attempt)")
+    stop = _mapping(enforced.get("stop"))
+    if stop.get("intended") and not stop.get("confirmed") and enforced.get("final") is None:
+        lines.append("Temp space: stop of runtime " + _status_text(stop.get("intended")) + " ordered by the manager; "
+                     # Round 9 (A2, rule W): status reads only the journal, so it never asserts a refusal it cannot know.
+                     + ("the engine accepted the order" if stop.get("accepted") else "whether the engine accepted the order is not recorded in the Job store yet (an answer the store could not take is kept by the manager and recorded on its next read)")
+                     + "; not confirmed stopped yet (the serving read asks again)")
+    if enforced.get("remainder"):
+        lines.append(_temp_space_remainder_line("this attempt's scratch", enforced))
+    # Round 8: and EVERY OTHER open remainder -- an earlier attempt of this
+    # stage, or an attempt no stage owns (a judgment, an analysis).
+    for one in enforced.get("remainders") or ():
+        one = _mapping(one)
+        lines.append(_temp_space_remainder_line(
+            ("earlier attempt " if one.get("of") == "earlier" else "attempt ") + _status_text(one.get("attempt_id"))
+            + ("'s scratch" if one.get("of") == "earlier" else "'s scratch (not this stage's attempt)"), one))
+    return lines
+
+
+def temp_space_unattached_lines(document):
+    """05J round 9 (A7): the open remainders a status document carries at
+    its top level (`temp_space_remainders`: no selected stage carries them),
+    one actionable line each, printed before the Job list."""
+    return [_temp_space_remainder_line("attempt " + _status_text(one.get("attempt_id")) + "'s scratch (no selected Job)", one)
+            for one in map(_mapping, _rows(_mapping(document).get("temp_space_remainders")))]
+
+
+def _temp_space_remainder_line(whose, held):
+    """One open remainder, as the one line an operator can act on: what is
+    left, THE DIRECTORY IT IS IN (absolute, as the manager derives it), the
+    reason it is still there NOW, and that it is not reclaimed."""
+    kept, why, scratch = held.get("retained"), held.get("why"), held.get("scratch")
+    place = _status_text(scratch) if type(scratch) is str and scratch else None
+    return ("Temp space: " + ("entries that occupy no bytes remain" if kept == 0 and type(kept) is int
+                              else f"{kept} bytes remain" if type(kept) is int else "an unmeasured amount remains")
+            + f" in {whose}" + (f", {place}," if place else "") + " after settlement: emptying it did not finish"
+            + (" (" + _status_text(why) + ")" if type(why) is str and why else "")
+            + ". NOT reclaimed: its reservation stays held and counted, and the manager empties that directory "
+              "again on its next ticks and after a restart. No Baton command removes what is left; if this "
+              "persists, remove the contents of "
+            + (place if place else "that attempt's scratch directory under the instance's workspace storage")
+            + " by hand, and the manager records it empty on its next tick")
+
+
+def temp_space_remedy_lines(remedies, label):
+    """05J: each manager-generated remedy as its own verbatim command fact,
+    or the one explicit line that none exists."""
+    shown = [one for one in (_command_text(each) for each in (remedies if type(remedies) is list else [])) if one]
+    if not shown:
+        return [label + ": none; no supported command changes this"]
+    return [label + ":"] + [COMMAND_FACT + one for one in shown]
+
+
 def impossible_commands(impossible, job):
-    """The scheduler's fix spellings with this Run's Job and Run substituted."""
+    """The scheduler's fix spellings with this Run's Job and Run substituted, one
+    entry per alternative. A concrete command (02Y) is shown verbatim; a 05B
+    template keeps its placeholders."""
     work = shlex.quote(str(run_work_id(job) or "<job>"))
     run = shlex.quote(str(job.get("job_id", "<run>")))
-    return "; ".join(_status_text(fix).replace("<job>", work).replace("<run>", run)
-                     for fix in (impossible.get("fixes") if type(impossible.get("fixes")) is list else []) if type(fix) is str)
+    fixes = []
+    for fix in (impossible.get("fixes") if type(impossible.get("fixes")) is list else []):
+        shown = _command_text(fix)
+        if shown is None:
+            continue
+        fixes.append(shown if impossible.get("alternatives") else shown.replace("<job>", work).replace("<run>", run))
+    return fixes
 
 
 def deferral_lines(stage):
@@ -1734,6 +2114,14 @@ def deferral_lines(stage):
 def index_reason(observed):
     """A bounded one-line reason; full messages and commands stay in detail."""
     reasons = observed.get("wait_reasons", [])
+    if observed.get("headline") == HOST and reasons and str(observed.get("progress", "")).startswith("host/"):
+        # 05N (owner 2026-12-16): a MANUAL host Run's row drops ONLY the open
+        # phase's name ("implementation (host)"), which its host/<phase>
+        # column already says; the latest host note after it stays. A finished
+        # outcome or a planned-phase summary is not a duplicate and stays.
+        name, mark, rest = reasons[0].partition(" (host)")
+        first = rest[len(" · "):] if mark and not any(one in name for one in ";·") and rest[:3] in ("", " · ") else reasons[0]
+        reasons = ([first] if first else []) + reasons[1:]
     if not reasons or observed.get("closed_settled"):
         return ""
     text = reasons[0]
@@ -2057,6 +2445,12 @@ def _attempts(stage, job):
                    "live": current, "allocation": allocation, "receipts": receipts,
                    "offered": offered, "ending": row.get("ended_state"), "ended_at": row.get("ended_at"),
                    "stop": _stop_word(target, _diagnostic(stage, identity) if current else {})}
+        # 05Q (review r2): an earlier attempt's own tier record (its tier
+        # scale, model@level and level basis), as the projection kept it.
+        tiered = attempt_tier_text(stage.get("attempt_tier") if current else
+                                   _mapping(stage.get("attempt_tiers")).get(identity) if valid else None)
+        if tiered:
+            attempt["tier"] = tiered
         cursor = _mapping(_mapping(stage.get("inbox_delivery")).get("attempts")).get(identity) if valid else None
         if type(cursor) is int and 0 <= cursor < 2**63:
             attempt["inbox_delivery"] = cursor
@@ -2339,6 +2733,8 @@ def attempt_lines(held, *, detail=False):
             allocation = attempt["allocation"]
             lines.append("  worker " + _status_text(allocation.get("worker_id")) + "; participant " + _status_text(allocation.get("participant"))
                          + "; allocation " + _status_text(allocation.get("allocation_state")) + "; release reason " + _status_text(allocation.get("release_reason")))
+            if attempt.get("tier"):
+                lines.append("  " + _status_text(attempt["tier"]))
             lines.append("  " + ("ending " + _status_text(attempt["ending"]) + " at " + _status_text(attempt["ended_at"]) if attempt["ending"] else "no ending recorded"))
             # W102482 (00A): the attempt's own recorded causes, then the
             # unchanged admission that everything else is unknown.
@@ -2383,6 +2779,28 @@ def job_identity_lines(document, job):
     first, *rest = visible_paragraphs(objective)
     return [head, "Full Job ID: " + _status_text(work_id),
             "Objective (revision " + (str(revision) if type(revision) is int else "unknown") + "): " + first, *rest]
+
+
+def progress_line(work, observed_at):
+    """05N: the Job's current progress status for Details, whole (renderers
+    wrap): author, the attesting owner when another participant is the
+    author, age at the snapshot's own observation time, and the text. None
+    when the Job has no status."""
+    held = _mapping(_mapping(work).get("progress"))
+    if not held.get("body"):
+        return None
+    who = _status_text(held.get("author") or "unknown author")
+    if held.get("attested_by"):
+        who += ", attested by " + _status_text(held["attested_by"])
+    age = _elapsed(held.get("recorded_at"), None, observed_at)
+    when = (_duration(age) + " ago") if age is not None else "age unknown"
+    return "Progress (" + who + ", " + when + "): " + visible_line(" ".join(str(held["body"]).split("\n")))
+
+
+def labels_line(labels):
+    """05N (owner addition): the Job's live labels on one line, or None."""
+    held = [str(one) for one in labels or () if isinstance(one, str) and one]
+    return ("Labels: " + ", ".join(held)) if held else None
 
 
 def visible_line(line):
@@ -2586,10 +3004,25 @@ def run_progress(job):
     elif not (type(number) is int and number > 0 and isinstance(attempt, str) and attempt
               and any(one.get("episode") == number and one.get("attempt_id") == attempt for one in history)):
         number = "?"
+    return progress_cell(_progress_phase(stage), number, _rounds(job))
+
+
+PROGRESS_PHASE_WIDTH = 12
+
+
+def _progress_phase(stage):
+    """The progress cell's phase: the template phase name the Job recorded
+    (verify-001; "Design review", "Code implementation"), else the role's
+    short code. The attempt and round counters stay independent of it."""
+    phase = stage.get("phase")
+    if type(phase) is dict and phase.get("origin") == "template" and isinstance(phase.get("name"), str) and phase["name"].strip():
+        name = _status_text(phase["name"])
+        # The index keeps the cell short (owner, 001): at most PROGRESS_PHASE_WIDTH
+        # characters of the name, cut with "…"; the detail shows it whole.
+        return name if len(name) <= PROGRESS_PHASE_WIDTH else name[:PROGRESS_PHASE_WIDTH] + "…"
     kind = stage.get("kind")
     # A damaged field degrades to '?', never raises (a dict kind is unhashable).
-    phase = _PHASE_SHORT.get(kind, "?") if isinstance(kind, str) else "?"
-    return progress_cell(phase, number, _rounds(job))
+    return _PHASE_SHORT.get(kind, "?") if isinstance(kind, str) else "?"
 
 
 def _phase_started(stage):
@@ -2608,7 +3041,7 @@ PROGRESS_LEGEND = ("phase/attempt/round: the active phase, else the last finishe
 
 def progress_cell(phase, attempt, rounds):
     """The one place the progress cell is worded (PROGRESS_LEGEND): a phase's
-    short name, its attempt number and its change-request rounds ("?" where
+    recorded template name or its role's short code, its attempt number and its change-request rounds ("?" where
     damaged). A host Run's cell is host_cell's."""
     return f"{phase}/{attempt}/{rounds}"
 
@@ -2643,12 +3076,25 @@ def job_view(document, job, *, labels=None, fault_sentence=None):
     headline, reason = _job_headline(job, phases)
     actions = decision_actions(job, phases)
     if phases:
-        phases[0]["facts"].extend("Pending action: " + action["phase"] + ": " + action["reason"] + "; " + action["command"] for action in actions)
+        for action in actions:
+            if action.get("verbatim"):
+                # The command is its own fact, so no wrapping splits it (02Y R2).
+                phases[0]["facts"].extend(["Pending action: " + action["phase"] + ": " + action["reason"],
+                                           COMMAND_FACT + action["command"]])
+            else:
+                phases[0]["facts"].append("Pending action: " + action["phase"] + ": " + action["reason"] + "; " + action["command"])
+        # 05U: a later phase waiting on a paused account is named where detail opens, with its resume.
+        for stage, phase in list(zip(_rows(job.get("stages")), phases))[1:]:
+            if waits_now(stage, phase["state"]) and wait_reason(stage) and type(job.get("cancellation")) is not dict:
+                phases[0]["facts"].extend([str(phase["stage_id"]) + ": " + fact if at == 0 else fact
+                                           for at, fact in enumerate(wait_facts(stage))])
     wait_reasons = [action["reason"] for action in actions if action["reason"] == "Owner Start required"]
     if type(job.get("cancellation")) is not dict:
         # 05B: the bounded index reason for a phase that can never be admitted.
         wait_reasons[:0] = ["never admitted: " + _IMPOSSIBLE_SHORT.get(_mapping(stage.get("admission_impossible")).get("filter"), "owner decision needed")
                             for stage in _rows(job.get("stages")) if admission_impossible(stage)]
+        # 05U: and the paused account a ready phase is waiting on.
+        wait_reasons[:0] = [reason for reason in map(wait_reason, _rows(job.get("stages"))) if reason]
     host = _mapping(job.get("host"))
     if headline == HOST:
         wait_reasons = [host_label(host)[1]]
@@ -2732,6 +3178,10 @@ def _host_phase_view(job, phase):
     if finish:
         reason = "finished: " + finish["note"] + "; evidence: " + ", ".join(finish["evidence"])
     return {"stage_id": str(job.get("job_id")) + "/" + phase["phase"], "kind": "host", "role": "host", "state": phase["state"],
+            # A host phase's name is the owner's own declared one; "(host)"
+            # says where it runs, not that the name was derived.
+            "phase": {"name": phase["phase"], "origin": "host"},
+            "phase_label": phase["phase"] + " (host)",
             "position": state, "row_position": state, "execution_position": "host", "reason": reason,
             "facts": ["Host phase: " + phase["statement"], "Declared by " + phase["declared_by"] + " at " + phase["declared_at"]]
             + (["Started by " + phase["started_by"] + " at " + phase["started_at"]] if phase["started_at"] else [])

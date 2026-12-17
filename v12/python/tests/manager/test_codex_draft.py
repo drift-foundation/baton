@@ -126,6 +126,50 @@ class CodexDraft(unittest.TestCase):
                 self.agent.provider_argv("work", service_tier="fast")
         self.run.assert_not_called()
 
+    def test_a_launched_worker_passes_its_reasoning_level_fresh_and_resumed(self):
+        """05Q: the level comes only from the selection, after the model and
+        before a service tier, and a resumed turn keeps it."""
+        import worker_inbox
+        leveled = delivery()
+        leveled["contract"]["selection"].update(reasoning_level="max", service_tier="fast")
+        self.agent._seen = {"schema": "baton.worker-launch/6", "role": "implementation"}
+        tail = ["--model", "selected-model", "-c", 'model_reasoning_effort="max"', "-c", 'service_tier="fast"', "work"]
+        with mock.patch.object(self.agent, "_provider_selection", return_value=leveled):
+            fresh = self.agent.provider_argv("work")
+            self.assertEqual(fresh[-7:], tail)
+            self.assertEqual(self.agent.provider_argv("work", model="selected-model")[-7:], tail)
+            with self.assertRaises(codex_agent.TaskRefusal):
+                self.agent.provider_argv("work", model="selected-model", reasoning_level="low")
+        resumed = worker_inbox.resume_argv(fresh, "codex", "thread-1", "next")
+        self.assertEqual(resumed[:3], ["codex", "exec", "resume"])
+        self.assertEqual(resumed[-8:], tail[:-1] + ["thread-1", "next"])
+        with mock.patch.object(self.agent, "_provider_selection", return_value=delivery()):
+            self.assertNotIn("-c", self.agent.provider_argv("work"))
+        self.agent._seen = None
+        self.assertEqual(self.agent.provider_argv("work", model="explicit", reasoning_level="high")[-4:],
+                         ["explicit", "-c", 'model_reasoning_effort="high"', "work"])
+        for level in ("HIGH", "", 'x"', 3):
+            with self.subTest(level=level), self.assertRaises(codex_agent.TaskRefusal):
+                self.agent.provider_argv("work", model="explicit", reasoning_level=level)
+        self.run.assert_not_called()
+
+    def test_a_claude_worker_passes_its_effort_fresh_and_resumed(self):
+        import worker_inbox
+        agent = claude_agent.ClaudeAgent(run=self.run)
+        selected = {"contract": {"adapter": {"provider": "claude"}, "selection": {
+            "provider": "claude", "requested_model": "claude-opus-5-5", "reasoning_level": "high"}}}
+        with mock.patch.object(agent, "_provider_selection", return_value=selected):
+            fresh = agent.provider_argv("work", model="claude-opus-5-5")
+            self.assertEqual(fresh[-5:], ["--model", "claude-opus-5-5", "--effort", "high", "work"])
+            # The runner's first, model-less argv names no level either.
+            self.assertNotIn("--effort", agent.provider_argv("work"))
+        resumed = worker_inbox.resume_argv(fresh, "claude", "session-1", "next")
+        self.assertEqual(resumed[-7:], ["--model", "claude-opus-5-5", "--effort", "high", "--resume", "session-1", "next"])
+        del selected["contract"]["selection"]["reasoning_level"]
+        with mock.patch.object(agent, "_provider_selection", return_value=selected):
+            self.assertEqual(agent.provider_argv("work", model="claude-opus-5-5")[-3:], ["--model", "claude-opus-5-5", "work"])
+        self.run.assert_not_called()
+
     def test_invalid_explicit_models_refuse(self):
         for model in ("", "-x", "a\nb", "a\0b", 3, "x" * 257):
             with self.subTest(model=model), self.assertRaises(codex_agent.TaskRefusal):

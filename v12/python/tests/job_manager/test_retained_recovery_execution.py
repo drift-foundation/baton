@@ -3126,14 +3126,18 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
         admission = {"task_bytes": self.task_bytes, "request": wanted, "sealed": {}, "pinned": {},
             "objects": os.path.join(self.source, ".git"), "seal_root": self.root}
         # Neither producer validation nor frozen manifest/custody lookup is mocked.
-        for patch in (mock.patch("tools.private_verifier_storage.os.statvfs", return_value=SimpleNamespace(f_flag=os.ST_NODEV | os.ST_NOSUID)),
+        # This patch replaces `os.statvfs` process-wide, so the stub also answers the free
+        # space the 05J verifier temp-space guard may read.
+        for patch in (mock.patch("tools.private_verifier_storage.os.statvfs", return_value=SimpleNamespace(
+                          f_flag=os.ST_NODEV | os.ST_NOSUID, f_bavail=2 ** 40, f_frsize=4096)),
                       mock.patch("tools.private_verifier_storage.source_boundary.check_disk_backed")):
             patch.start()
             self.addCleanup(patch.stop)
         service = private_verifier_storage.compose(control, source_root=str(fixture.root / "source"),
             evidence_root=str(fixture.root / "evidence"), lock_root=str(fixture.root / "locks"),
             admission_for=lambda attempt: copy.deepcopy(admission), admitted=lambda request: True,
-            provisioner=fixture, api=fixture, uid=65532, gid=65532)
+            provisioner=fixture, api=fixture, uid=65532, gid=65532,
+            temp_space=lambda: (20 * 1024 ** 3, None))
         service.engine.clock = lambda: epoch + 1
         fixture.service = service
         fixture.response_adapter()

@@ -1903,6 +1903,31 @@ class WhatItComposesOnTheAuthority(ValidFixture):
         finally:
             authority.dispose()
 
+    def test_the_selected_owner_can_label_and_unlabel_work(self):
+        """05O: a new instance's owner holds manage-work-labels (W29400), so
+        `job label`/`job unlabel` work after creation."""
+        self.assertIn("manage-work-labels", bootstrap.OWNER_GRANTS)
+        answer = self.prepared(owner_participant="baton.slaw")
+        authority = self.opened(answer)
+        try:
+            scope = authority.project_work(self.work)["scope"]
+            self.assertTrue(authority.holds_capability("baton.slaw", "manage-work-labels", scope=scope))
+        finally:
+            authority.dispose()
+
+    def test_with_no_bound_job_the_owner_still_labels_captured_jobs(self):
+        """05O review R1: capture creates Jobs in the deployment scope with no
+        binding, so the owner's label grant does not wait for one."""
+        document = self.document(owner_participant="baton.slaw")
+        document.pop("jobs", None)
+        answer = bootstrap.prepare(document, stream=io.StringIO())
+        authority = self.opened(answer)
+        try:
+            self.assertTrue(authority.holds_capability("baton.slaw", "manage-work-labels", scope="scope:deployment"))
+            self.assertEqual([one["capability"] for one in authority.grants_of("baton.slaw")], ["manage-work-labels"])
+        finally:
+            authority.dispose()
+
     def test_omitting_the_owner_grants_nothing_and_changes_nothing(self):
         # An installation that selects no owner is unchanged, which is what
         # makes this an optional selection rather than a new requirement.

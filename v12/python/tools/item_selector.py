@@ -81,6 +81,27 @@ def job(authority, value):
     return Pin(authority.authority_uuid, work_id, display, runs["revision"], runs["selected_job_id"], runs["acting_job_id"])
 
 
+def unread_selection(authority, value):
+    """The work id of a well-formed J this Authority holds whose Run selection cannot be read, else None.
+
+    Job 05U round 4 (U3): `job status J` is the recovery view, and a Run
+    selection that cannot be read is that view's own UNKNOWN to report with
+    where to look. Every act on J still goes through `job`, which refuses."""
+    from baton_v12.authority import Refusal
+
+    if type(value) is not str or looks_like_run(value) or not (_FULL_JOB.match(value) or _DISPLAY_JOB.match(value)):
+        return None
+    try:
+        work_id = authority.resolve_work(value)
+    except Refusal:
+        return None
+    try:
+        authority.job_runs(work_id)
+    except Refusal:
+        return work_id
+    return None
+
+
 def recheck(authority, pin):
     """Refuse unless the Job's Run selection is still the pinned one."""
     if authority.authority_uuid != pin.authority_uuid:

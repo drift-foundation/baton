@@ -3562,6 +3562,11 @@ def record_verdict(store, *, attachment_id, disposition, profile, port):
                                   "the review fence session acts for another participant")
         return _committed_act(store, VERDICT_KIND, VERDICT_KIND + ":" + attachment_id,
                               "the historical review verdict")
+    if disposition == 'accepted':
+        # Revalidate retained response custody only once the attachment is
+        # proven to name this line's frozen checkpoint, and before any write.
+        from . import review_response
+        review_response.retained_for_checkpoint(store, checkpoint['checkpoint_id'])
     attempt, review_result = _completed_review(store, attachment)
     if attempt["assignment_participant"] != getattr(port, "participant", None):
         raise ContractRefusal("refused", "capability",
@@ -3849,7 +3854,11 @@ def current_verdict(store, checkpoint_id):
             return None
         break
     latest = read_rows(store._connection, 'review_attachments', columns=('attachment_id',), equal=(('checkpoint_id', checkpoint_id),), order=('-rowid',), limit=1).fetchone()
-    return verdict if latest and latest['attachment_id'] == verdict['attachment_id'] else None
+    if not latest or latest['attachment_id'] != verdict['attachment_id']:
+        return None
+    # 00G: no retained-evidence byte read here. Status, TUI and publisher reach
+    # this; record_verdict and integration_checkpoint revalidate the bytes.
+    return verdict
 
 
 def _correcting_verdict(store, checkpoint_id, line_id, what):
@@ -5133,7 +5142,14 @@ def settle_restoration_execution(store, *, attempt_id, generation, profile,
         return store.transact(held, RESTORE_SETTLED_KIND, signature, act)
 
 
-def integration_checkpoint(store, line_id):
+def integration_checkpoint(store, line_id, *, retained=True):
+    """The line's accepted, frozen checkpoint eligible for integration, or None.
+
+    00G: with `retained` (the default, for eligibility and import) the
+    checkpoint producer's retained response evidence is revalidated byte for
+    byte and a missing or changed artifact refuses with its fix. Read-only
+    status surfaces pass retained=False and report review_response.custody_fault.
+    """
     line = line_of(store, line_id)
     from . import implementation_recovery
     if implementation_recovery.current(store, line) is not None:
@@ -5191,6 +5207,9 @@ def integration_checkpoint(store, line_id):
         raise ContractRefusal(
             "integrity", "schema",
             "integration eligibility is not bound to its completed review attempt")
+    if retained:
+        from . import review_response
+        review_response.retained_for_checkpoint(store, owned["checkpoint_id"])
     return {"line_id": line_id, "checkpoint_id": owned["checkpoint_id"],
             "verdict_id": owned["verdict_id"],
             "checkpoint_digest": checkpoint["checkpoint_digest"],

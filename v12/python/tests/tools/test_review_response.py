@@ -231,6 +231,72 @@ class ReviewResponseDelivery(unittest.TestCase):
             worker.stage._prepared[reviewer] = prepared
         self.assertEqual(self.inspect(case, reviewer), first)
         case.finish_review(reviewer, 'accepted')
+        # A fresh store/process reader verifies the accepted result using only
+        # durable checkpoint/manifest custody, even after the response room drifts.
+        from baton_v12.worker_manager import ControlStore, review_cycles, output, manifests
+        from urllib.parse import unquote, urlsplit
+        from tests.job_manager import fixtures
+        checkpoint = first['checkpoint_id']
+        with ControlStore.open_readonly(case.control_path, incarnation='evidence-restart', clock=lambda: fixtures.NOW) as restarted:
+            accepted = review_cycles.current_verdict(restarted, checkpoint)
+            self.assertEqual(accepted['disposition'], 'accepted')
+            for name, raw in self.expected[producer].items():
+                self.assertEqual(review_response.read_digest(restarted, checkpoint, digest_of_bytes(raw)), raw)
+            with self.assertRaisesRegex(ContractRefusal, 'not bound.*fix:'):
+                review_response.read_digest(restarted, checkpoint, digest_of_bytes(b'foreign evidence'))
+            frozen = output.frozen_output_of(restarted, producer)
+            result = manifests.load_manifest(restarted, frozen['manifest_digest'], 'resultManifest')
+            log_digest = digest_of_bytes(self.expected[producer]['attachments/check.log'])
+            artifact = next(item['artifact'] for item in result['evidence'] if item['artifact']['content_digest'] == log_digest)
+            path = Path(unquote(urlsplit(artifact['locator']).path))
+            self.assertEqual(path.name, log_digest[7:])
+            original = path.read_bytes()
+            line_id = review_cycles.checkpoint_of(restarted, checkpoint)['line_id']
+            self.assertEqual(review_cycles.integration_checkpoint(restarted, line_id)['checkpoint_id'], checkpoint)
+            self.assertIsNone(review_response.custody_fault(restarted, checkpoint))
+            # 00G round 1: the eligibility/import path revalidates bytes; the
+            # verdict read (status, TUI, publisher) never reads evidence bytes.
+            path.chmod(0o600)
+            path.write_bytes(b'changed')
+            with self.assertRaisesRegex(ContractRefusal, 'recorded digest or size.*fix:'):
+                review_cycles.integration_checkpoint(restarted, line_id)
+            self.assertEqual(review_cycles.current_verdict(restarted, checkpoint), accepted)
+            path.unlink()
+            with self.assertRaisesRegex(ContractRefusal, 'unreadable.*fix:'):
+                review_cycles.integration_checkpoint(restarted, line_id)
+            self.assertEqual(review_cycles.current_verdict(restarted, checkpoint), accepted)
+            with mock.patch('builtins.open', side_effect=AssertionError('status read opened evidence')), \
+                    mock.patch.object(review_response, '_read', side_effect=AssertionError('status read digested evidence')):
+                self.assertIn('unreadable', review_response.custody_fault(restarted, checkpoint))
+        # With one retained artifact missing, the instance status still renders
+        # and the fault is reported on that Job's review verdict, not importable.
+        from tests.tools.test_owner_phase_start import instance
+        from tools import job_status, job_observation
+        status = job_status.read(instance.settings(instance.read(case.places['instance'])))
+        job = next(one for one in status['jobs'] if one['job_id'] == 'job-a')
+        verdict = next(stage for stage in job['stages'] if stage['kind'] == 'review')['review_verdict']
+        self.assertEqual((verdict['disposition'], verdict['importable']), ('accepted', False))
+        self.assertIn('retained evidence unreadable', verdict['retained_evidence_fault'])
+        self.assertIn('fix:', verdict['retained_evidence_fault'])
+        self.assertIsNone(job_observation.review_verdict(dict(job, stages=[])))
+        for other in status['jobs']:
+            if other['job_id'] != 'job-a':
+                self.assertFalse(any('retained_evidence_fault' in (stage.get('review_verdict') or {}) for stage in other['stages']))
+        with ControlStore.open_readonly(case.control_path, incarnation='evidence-restored', clock=lambda: fixtures.NOW) as restarted:
+            path.write_bytes(original)
+            self.assertEqual(review_cycles.current_verdict(restarted, checkpoint), accepted)
+            self.assertEqual(review_cycles.integration_checkpoint(restarted, line_id)['checkpoint_id'], checkpoint)
+            self.assertIsNone(review_response.custody_fault(restarted, checkpoint))
+            # A manifest cannot rebind this producer's evidence to another
+            # attempt, even if the replacement artifact carries identical bytes.
+            import copy
+            misbound = copy.deepcopy(result)
+            next(item['artifact'] for item in misbound['evidence'] if item['artifact']['content_digest'] == log_digest)['artifact_id'] = 'another-attempt:response-0'
+            real_load = manifests.load_manifest
+            with mock.patch.object(manifests, 'load_manifest', side_effect=lambda store, key, definition: misbound if key == frozen['manifest_digest'] else real_load(store, key, definition)):
+                with self.assertRaisesRegex(ContractRefusal, 'missing or mismatched.*fix:'):
+                    review_cycles.integration_checkpoint(restarted, line_id)
+                self.assertIn('missing or mismatched', review_response.custody_fault(restarted, checkpoint))
 
     def test_owner_continuation_selects_latest_accepted_response(self):
         case = retries.ContinuationDelivery()
@@ -345,3 +411,132 @@ class AdoptedAndYieldedReviews(unittest.TestCase):
         self.assertIsNone(review_cycles.current_verdict(held.control, checkpoint))
         self.assertIsNone(review_cycles.integration_checkpoint(held.control, case.line(held)['line_id']))
         self.assertEqual(case.operations(held.job, handoffs.native_handoffs.CONTINUE_KIND), 1)
+
+
+class SourceEvidenceBoundary(unittest.TestCase):
+    def test_archive_only_field_patch_is_refused_and_fixture_is_accepted(self):
+        import claude_agent
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source, candidate = root / 'source', root / 'candidate'
+        source.mkdir()
+        candidate.mkdir()
+        archive = 'v12/python/evidence/full.log'
+        target = candidate / archive
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b'x' * 205157)
+        with self.assertRaisesRegex(claude_agent.TaskRefusal, 'attachments/.*worker_response.py'):
+            claude_agent._diff(str(source), str(candidate), [archive])
+        fixture = 'v12/python/tests/fixtures/evidence/full.log'
+        target = candidate / fixture
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b'x' * 205157)
+        patch, measured = claude_agent._diff(str(source), str(candidate), [fixture])
+        self.assertEqual(list(patch), [fixture])
+        self.assertEqual("sha256:" + measured[fixture].hex(), digest_of_bytes(target.read_bytes()))
+
+    def test_cumulative_git_proposal_checks_archive_paths_before_publication(self):
+        import claude_agent
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        agent = claude_agent.ClaudeAgent()
+        for kind, relative in [('archive', 'v12/python/evidence/archive.json'),
+                               ('fixture', 'v12/python/tests/fixtures/evidence/archive.json')]:
+            repository = root / kind
+            repository.mkdir()
+            def git(*args):
+                return agent._git(str(repository), '-c', 'user.name=Fixture', '-c',
+                    'user.email=fixture@example.invalid', *args, what='fixture Git').stdout.strip()
+            git('init', '--quiet')
+            git('commit', '--quiet', '--allow-empty', '-m', 'base')
+            base = git('rev-parse', 'HEAD')
+            target = repository / relative
+            target.parent.mkdir(parents=True)
+            target.write_bytes(b'x' * 205157)
+            git('add', '--', relative)
+            git('commit', '--quiet', '-m', 'candidate')
+            head = git('rev-parse', 'HEAD')
+            proposal = root / (kind + '-proposal')
+            if kind == 'archive':
+                with self.assertRaisesRegex(claude_agent.TaskRefusal, '1 MiB'):
+                    agent._publish_line(str(proposal), str(repository), base, head, None, {})
+                self.assertFalse(proposal.exists())
+            else:
+                agent._publish_line(str(proposal), str(repository), base, head, None, {})
+                self.assertIn(relative, (proposal / 'change.patch').read_text())
+                self.assertTrue((proposal / 'objects.bundle').is_file())
+        # Removing an old archive is allowed; existing untouched archives are
+        # not part of either changed-path list.
+        claude_agent._source_evidence_paths(['tests/fixtures/evidence/archive.json'])
+
+    def test_only_batons_evidence_root_is_reserved(self):
+        # Project neutrality: a user package named evidence is source.
+        import claude_agent
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source, candidate = root / 'source', root / 'candidate'
+        source.mkdir()
+        for relative in ('src/evidence/__init__.py', 'evidence/report.py', 'v12/evidence/full.log'):
+            target = candidate / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b'x = 1\n')
+            patch, _ = claude_agent._diff(str(source), str(candidate), [relative])
+            self.assertEqual(list(patch), [relative])
+        claude_agent._source_evidence_paths(['src/evidence/__init__.py', 'pkg/evidence/x.json'])
+        for refused in ('v12/python/evidence/full.log', 'v12/python/evidence/proof/VERIFICATION.md'):
+            with self.subTest(path=refused):
+                with self.assertRaisesRegex(claude_agent.TaskRefusal, 'generated verification evidence'):
+                    claude_agent._source_evidence_paths([refused])
+
+    def test_landlock_sweep_default_goes_to_worker_attachments_and_host_output_is_explicit(self):
+        from tools import landlock_sweep
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        out = root / 'baton-out'
+        out.mkdir()
+        chosen = []
+        self.enterContext(mock.patch.object(landlock_sweep, '_drive', side_effect=lambda options: chosen.append(options.output) or 0))
+        self.enterContext(mock.patch.object(landlock_sweep, '_group', side_effect=lambda options: chosen.append(options.output) or 0))
+        with mock.patch.object(landlock_sweep, 'WORKER_OUT', str(out)):
+            self.assertEqual(landlock_sweep.main(['--root', str(root)]), 0)
+            self.assertEqual(landlock_sweep.main(['--root', str(root), '--group', 'tools-pure']), 0)
+        self.assertEqual(chosen, [str(out / 'attachments' / 'landlock-sweep.json')] * 2)
+        self.assertTrue((out / 'attachments').is_dir())
+        reserved = str(landlock_sweep.REPO / 'v12/python/evidence')
+        self.assertFalse(any(path.startswith(reserved) for path in chosen))
+        # Outside a worker the default is refused; the host names its record.
+        with mock.patch.object(landlock_sweep, 'WORKER_OUT', str(root / 'absent')):
+            import io, shlex
+            for extra in ([], ['--group', 'tools-pure']):
+                stderr = io.StringIO()
+                with self.subTest(extra=extra), self.assertRaises(SystemExit), mock.patch('sys.stderr', stderr):
+                    landlock_sweep.main(['--root', str(root)] + extra)
+                command = shlex.join(['python3', '-B', str(landlock_sweep.REPO / 'v12/python/tools/landlock_sweep.py')]
+                                     + extra + ['--root', str(root), '--output',
+                                     str(landlock_sweep.REPO / 'v12/python/evidence/landlock-sweep.json')])
+                self.assertIn('--output is required outside a worker (a host-committed record is a '
+                              'deliberate host act); run: ' + command + '\n', stderr.getvalue())
+            host = str(landlock_sweep.REPO / 'v12/python/evidence/landlock-sweep.json')
+            self.assertEqual(landlock_sweep.main(['--root', str(root), '--output', host]), 0)
+        self.assertEqual(chosen[-1], host)
+        self.assertEqual(len(chosen), 3)
+
+    def test_response_custody_retains_full_log_ledger_and_provenance_by_digest(self):
+        from baton_v12.worker_manager import sealing
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        room, custody = root / 'response', root / 'custody'
+        room.mkdir()
+        files = {'attachments/full.log': b'x' * 205157,
+                 'attachments/ledger.json': b'{"collected":1,"executed":1,"passed":1}',
+                 'attachments/source.json': b'{"head":"exact-candidate"}'}
+        files['response.json'] = json.dumps(dict(schema=worker_response.SCHEMA, outcome='proposal', body={}, attachments=list(files))).encode()
+        for name, raw in files.items():
+            path = room / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+        claim = worker_response.manifest(files)
+        artifacts = sealing._response_evidence(str(room), str(custody), 'producer', {'proposal': {worker_response.SCHEMA: claim}})
+        self.assertEqual(len(artifacts), len(files))
+        for artifact in artifacts:
+            item = artifact['artifact']
+            self.assertTrue(item['locator'].endswith(item['content_digest'][7:]))
+            raw = review_response._read(item, worker_response.MAX_FILE)
+            self.assertEqual(digest_of_bytes(raw), item['content_digest'])
+            self.assertIn(raw, files.values())
+        self.assertFalse((root / 'proposal').exists())

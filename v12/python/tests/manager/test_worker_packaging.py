@@ -220,6 +220,60 @@ assert baton_worker.fault_detail is fault_detail
 assert fault_detail.exception_detail(ValueError('publication failed token=private')) == ('ValueError', 'publication failed token=[redacted]')
 """)
 
+    def test_05j_the_installed_entry_refuses_each_missing_temp_delivery_before_any_child(self):
+        """The NORMAL launch entry point, run as the installed image runs it
+        (a subprocess: no test-harness default is in that process), with one
+        part of the manager's delivery omitted at a time. Each refuses by
+        name before the provider or any verifier starts."""
+        import json
+        from tests.manager import test_worker_image as worker_fixture
+        for omitted in ("scratch", "document", "verifier-mount"):
+            with self.subTest(omitted=omitted):
+                result, root = self._installed_claude_entry(omitted)
+                self.assertFalse((root / "calls.json").exists(), "no child may start")
+                answers = worker_fixture.answers(result.stdout)
+                shown = json.dumps(answers)
+                # The entry answer carries the closed type (the reason text
+                # of each omission is asserted in-process, in
+                # `test_worker_temp_space.NoDeliveryNoFallback`). The worker
+                # WRITES NO RECORD of it in its scratch: the record of a
+                # temp-space failure is the manager's (round-3 finding 7).
+                self.assertIn("the agent failed: TempSpaceRefusal", shown, (answers, result.stderr[-2000:]))
+                self.assertNotIn('"disposition": "completed"', shown)
+                scratch = (root / "storage").resolve() / "attempt-1" / "scratch"
+                self.assertEqual([one.name for one in scratch.glob("*failed*")] if scratch.is_dir() else [], [])
+
+    def _installed_claude_entry(self, omitted=None):
+        import json
+        from tests.manager import test_worker_image as worker_fixture
+        from tests.manager import test_claude_agent as adapter_fixture
+        installed = self.staged("Dockerfile.claude")
+        inputs, outputs = worker_fixture.staged(self, adapter_fixture.DECLARED)
+        root = pathlib.Path(inputs).parent
+        source = pathlib.Path(inputs, "source")
+        source.mkdir()
+        (source / "harness.py").write_text("print('base')\n")
+        pathlib.Path(inputs, "task.json").write_text(json.dumps(adapter_fixture.TASK))
+        for name in ("credentials", "response", "scratch"):
+            (root / name).mkdir()
+        (root / "credentials/claude").write_text("not-a-credential\n")
+        from baton_v12.worker_manager import temp_space
+        from tests.manager import disk_roots
+        storage = disk_roots.disk_backed_under(self)
+        (root / "storage").symlink_to(storage)
+        scratch = pathlib.Path(storage, "attempt-1", "scratch")
+        scratch.mkdir(parents=True, mode=0o700)
+        temp_space.deliver(storage, str(scratch), "attempt-1", temp_space.MIN_BYTES, None)
+        (root / "launch.json").write_text(json.dumps(worker_fixture.LAUNCH))
+        (root / "launch.json").chmod(0o444)
+        program = (WORKER.parent / "python/tests/fixtures/claude_foreground.py").read_text()
+        request = worker_fixture.frames(worker_fixture.ask("work", worker_fixture.EXECUTION_SESSION)).getvalue()
+        result = subprocess.run([sys.executable, "-B", "-c", program, str(root), *([omitted] if omitted else [])],
+            cwd=installed, input=request, capture_output=True, timeout=60,
+            env={"PATH": "/usr/local/bin:/usr/bin:/bin", "PYTHONPATH": str(installed),
+                 "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "0"})
+        return result, root
+
     def test_installed_claude_entry_joins_requested_background_verification_before_handoff(self):
         import json
         from tests.manager import test_worker_image as worker_fixture
@@ -234,6 +288,14 @@ assert fault_detail.exception_detail(ValueError('publication failed token=privat
         for name in ("credentials", "response", "scratch"):
             (root / name).mkdir()
         (root / "credentials/claude").write_text("not-a-credential\n")
+        # 05J: the manager's own admission and delivery of the disk temp space.
+        from baton_v12.worker_manager import temp_space
+        from tests.manager import disk_roots
+        storage = disk_roots.disk_backed_under(self)
+        (root / "storage").symlink_to(storage)
+        scratch = pathlib.Path(storage, "attempt-1", "scratch")
+        scratch.mkdir(parents=True, mode=0o700)
+        temp_space.deliver(storage, str(scratch), "attempt-1", temp_space.MIN_BYTES, None)
         (root / "launch.json").write_text(json.dumps(worker_fixture.LAUNCH))
         (root / "launch.json").chmod(0o444)
         program = (WORKER.parent / "python/tests/fixtures/claude_foreground.py").read_text()

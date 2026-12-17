@@ -277,6 +277,64 @@ class DesignApproval(DesignApprovalCase):
         self.assertEqual(sum(c['attempt_id'] == held.resumed for c in self.published_commands), 1)
 
 
+    def test_an_approved_design_whose_code_phase_waits_on_a_paused_account_says_waiting(self):
+        """05U round 2 (review item 4): after design approval the Run used to
+        read "Design approved / pending code continuation" while its code phase
+        could not start on a paused account. The headline, the detail and the
+        installed `job status J` name the account and the exact resume."""
+        from baton_v12.authority.catalog import _Owner
+        from baton_v12.job_manager import account_pause, reading, scheduler, worker_lock
+        from tools import job_observation, work_show
+        held = self.reviewed_design()
+        receipt = self.cli('approve-design', self.propose())
+        selector = str(Path(self.root, 'instance.json'))
+        owner = _Owner(held.job.authority_uuid, 'fixture.owner', 'principal:owner', 0, (str(self.root),))
+        workers = scheduler.active_pool_document(held.job)['workers']
+        # Each worker's canonical broker account, as a serving deployment freezes it.
+        account_pause.record_identities(held.job, {one['worker_id']: dict(
+            accounts=['claude-team' if one['lane'] == 'implementation' else 'codex-solo'], unresolved=[]) for one in workers},
+            source='fixture')
+        # Round 4 (U2'): every delivery resolves the worker's mapping again, so the SIMULATION is at the resolver
+        # too, and says what was frozen.
+        from unittest import mock
+        from tools import account_identities
+        lanes = {one['worker_id']: one['lane'] for one in workers}
+        simulated = mock.patch.object(account_identities, 'of_deployment', lambda deployment, *, worker_id, **given: dict(
+            accounts=['claude-team' if lanes.get(worker_id) == 'implementation' else 'codex-solo'], unresolved=[]))
+        simulated.start()
+        self.addCleanup(simulated.stop)
+
+        def view():
+            status = reading.read_status(self.job_path, authority_uuid=self.a.authority_uuid, incarnation='status',
+                                         clock=lambda: fixture.fixtures.NOW, control_store=self.control_path)
+            return job_observation.job_view(status, status['jobs'][0])
+
+        with mock.patch.object(worker_lock, 'selector_of', lambda store: selector):
+            account_pause.pause(held.job, owner, operation_id='pause-team', account='claude-team', reason='weekly limit')
+            resume = worker_lock.line(selector, ['account', 'resume', 'claude-team'], 'pause-team')
+            self.ticks()
+            # Approved, the continuation is open, and NOTHING was launched on the paused account.
+            self.assertEqual(approval.continuation(held.job, self.job_id)['receipt'], receipt)
+            self.assertIsNone(approval.continuation(held.job, self.job_id)['launched'])
+            self.assertEqual(len(self.starts()), self.design_starts)
+            seen = view()
+            self.assertEqual((seen['headline'], seen['headline_reason']), ('WAITING', 'account claude-team is paused'))
+            facts = [fact for phase in seen['phases'] for fact in phase['facts']]
+            self.assertTrue(any(fact.endswith('account claude-team is paused (by fixture.owner at ' + fixture.fixtures.NOW + ': weekly limit)')
+                                for fact in facts), facts)
+            self.assertIn(job_observation.COMMAND_FACT + resume, facts)
+            # The installed `job status J` reads the same observation, Job-scoped.
+            waiting, = work_show._waiting(held.job, self.job_id)
+            self.assertEqual((waiting['state'], waiting['phase'], waiting['reason'], waiting['fixes']),
+                             ('WAITING', 'implementation', 'account claude-team is paused', [resume]))
+            self.assertEqual([(one['kind'], one['fix']) for one in waiting['causes']], [('account-paused', resume)])
+            account_pause.resume(held.job, owner, operation_id='resume-team', account='claude-team')
+            self.assertEqual(work_show._waiting(held.job, self.job_id), [])
+            self.ticks()
+        self.assertEqual(len(self.starts()) - self.design_starts, 1)
+        self.assertIsNotNone(approval.continuation(held.job, self.job_id)['launched'])
+        self.assertNotEqual(view()['headline'], 'WAITING')
+
     def test_precommit_rollback(self):
         self.reviewed_design()
         with mock.patch.object(approval, 'before_commit', side_effect=RuntimeError('precommit cut')):

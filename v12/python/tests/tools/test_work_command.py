@@ -234,8 +234,12 @@ class TheCommandIsBundledAndItsVocabularyIsItsOwn(WorkCommandCase):
                 imported.add(node.module)
         self.assertEqual(
             sorted(one for one in imported if one.startswith("baton_v12")),
+            # 05O: `baton_v12.contracts` only for the refusal the installed
+            # owner binding gives (`manual_job._owner_actor`) under --instance,
+            # and `identity` only to validate the configured owner's name.
             ["baton_v12.authority", "baton_v12.authority.errors",
-             "baton_v12.authority.labels"])
+             "baton_v12.authority.identity", "baton_v12.authority.labels",
+             "baton_v12.contracts"])
         for forbidden in ("worker_manager", "integration", "stage_execution",
                           "docker", "oci"):
             with self.subTest(forbidden=forbidden):
@@ -907,3 +911,420 @@ class JobAndRunSelectors(unittest.TestCase):
 
 if __name__ == "__main__":                                  # pragma: no cover
     unittest.main()
+
+
+class JobLabelOnAnInstalledInstance(unittest.TestCase):
+    """05O: `job label J` / `job unlabel J` on a deployed-shape instance need
+    only the instance (defaulted like `job cancel`), act as its configured
+    owner, and a missing grant names its complete runnable fix. The instance
+    lives under a path with a space, so every printed command is run as
+    printed (shell-split)."""
+
+    BOUND = True
+
+    def setUp(self):
+        from tools import instance
+        self._root = tempfile.TemporaryDirectory(prefix="v12-05o-")
+        self.addCleanup(self._root.cleanup)
+        self.root = os.path.join(self._root.name, "with space", "instance")
+        self.places = instance.layout(self.root)
+        os.makedirs(self.places["distro"])
+        with open(self.places["command"], "w") as one:
+            one.write("deterministic packaged fixture")
+        for key in ("stores", "repository", "logs", "state"):
+            os.makedirs(self.places[key], exist_ok=True)
+        self.sources = []
+        for name in ("project-one", "project-two"):
+            self.sources.append(os.path.join(self._root.name, "with space", name))
+            os.makedirs(self.sources[-1])
+        with open(self.places["deployment"], "w") as one:
+            json.dump({"workers": [{"deployment": {"nominated_source": one_source}} for one_source in self.sources]}, one)
+        selector = instance.emit(self.root, authority_uuid=UUID, identity={"fixture": True},
+                                 runtime=instance.manifest(self.places["distro"]), now=1)
+        instance.publish(self.places["instance"], selector)
+        open(self.places["job_store"], "w").close()
+        self.work = UUID[:8] + "-W1"
+        authority = Authority.create(self.places["authority_store"], authority_uuid=UUID, clock=lambda: NOW)
+        try:
+            if self.BOUND:
+                authority.create_work(self.work, ROUTE, contract=V12, operation_id="create-w1")
+                # AN INSTANCE INSTALLED BEFORE 05O: the owner holds the four older grants only.
+                for capability in ("approve", "integrate", "close", "start-phase"):
+                    authority.grant_capability(SLAW, capability, scope="scope:deployment")
+        finally:
+            authority.dispose()
+        with open(self.places["install_inputs"], "w") as one:
+            json.dump({"owner_participant": SLAW,
+                       "jobs": [{"job_id": "job-a", "work_id": self.work}] if self.BOUND else []}, one)
+
+    def restore(self):
+        """The fix the refusal names: `instance upgrade-runtime` on this runtime."""
+        from tools import runtime_upgrade
+        stream = io.StringIO()
+        self.assertEqual(runtime_upgrade.upgrade(self.places["instance"], self.places["distro"], stream=stream), 0)
+        return stream.getvalue()
+
+    def job(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = stack_command.main(["job", *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def printed(self, command):
+        """Run one printed command exactly as a shell would split it."""
+        import shlex
+        argv = shlex.split(command)
+        self.assertEqual(argv[0], self.places["command"])
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = stack_command.main(argv[1:])
+        self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+        return out.getvalue(), err.getvalue()
+
+    def live(self, work=None):
+        with Authority.open_readonly(self.places["authority_store"], expected_authority_uuid=UUID) as one:
+            return one.labels_of(work or self.work)
+
+    def display(self, work=None):
+        with Authority.open_readonly(self.places["authority_store"], expected_authority_uuid=UUID) as one:
+            return one.work_display_id(work or self.work)
+
+    def capture(self, project_index):
+        """A Job captured through the installed owner, in a project of its own."""
+        import uuid as uuids
+        from tools import instance, project_catalog
+        source = self.sources[project_index]
+        team, project = str(uuids.uuid4()), str(uuids.uuid4())
+        with Authority.open(self.places["authority_store"], expected_authority_uuid=UUID) as authority:
+            owner = project_catalog._authenticate(instance.read(self.places["instance"]), self.places["instance"])
+            authority.register_team(owner, team, "Team " + str(project_index), operation_id=str(uuids.uuid4()))
+            authority.register_project(owner, project, "Project " + str(project_index), team, source,
+                                       operation_id=str(uuids.uuid4()))
+            return authority.capture_work(owner, project_uuid=project, source=source, display_name="captured",
+                                          objective="label me", operation_id=str(uuids.uuid4()))["work_id"]
+
+    def test_label_then_unlabel_with_only_the_instance_acts_as_the_owner(self):
+        self.restore()
+        code, said, err = self.job("label", self.work, "--instance", self.places["instance"],
+                                   "--label", "RC10", "--label", "bundle-a")
+        self.assertEqual(code, 0, said + err)
+        answer = json.loads(said)
+        self.assertEqual((answer["actor"], answer["labels"]), (SLAW, ["bundle-a", "rc10"]))
+        code, said, err = self.job("unlabel", self.work, "--instance", self.places["instance"], "--label", "rc10")
+        self.assertEqual(code, 0, said + err)
+        self.assertEqual(json.loads(said)["labels"], ["bundle-a"])
+        self.assertEqual(self.live(), ["bundle-a"])
+
+    def test_a_removed_label_is_added_again(self):
+        self.restore()
+        for verb in ("label", "unlabel", "label"):
+            code, said, err = self.job(verb, self.work, "--instance", self.places["instance"], "--label", "rc10")
+            self.assertEqual(code, 0, said + err)
+            self.assertTrue(json.loads(said)["acts"][0]["changed"], verb)
+        self.assertEqual(self.live(), ["rc10"])
+        code, said, err = self.job("labels", self.work, "--instance", self.places["instance"])
+        self.assertEqual(code, 0, said + err)
+        self.assertEqual([one["action"] for one in json.loads(said)["events"]], ["added", "removed", "added"])
+
+    def test_the_instance_defaults_to_the_commands_own(self):
+        self.restore()
+        with mock.patch("tools.instance.own_selector", return_value=self.places["instance"]):
+            code, said, err = self.job("label", self.work, "--label", "rc10")
+            self.assertEqual(code, 0, said + err)
+            code, said, err = self.job("unlabel", self.work, "--label", "rc10")
+            self.assertEqual(code, 0, said + err)
+        self.assertEqual(self.live(), [])
+
+    def test_the_request_id_printed_on_stderr_replays_and_a_changed_request_collides(self):
+        import re
+        self.restore()
+        code, first, err = self.job("label", self.work, "--instance", self.places["instance"], "--label", "rc10")
+        self.assertEqual(code, 0, first + err)
+        printed = re.search(r"pass --request-id (\S+) to replay", err).group(1)
+        self.assertEqual(json.loads(first)["operation_id"], printed)
+        # Somebody else's act in between does not change the replayed answer.
+        self.assertEqual(self.job("label", self.work, "--instance", self.places["instance"], "--label", "rc11")[0], 0)
+        code, again, err = self.job("label", self.work, "--instance", self.places["instance"], "--request-id", printed,
+                                    "--label", "rc10")
+        self.assertEqual(code, 0, err)
+        # The same committed answer; a supplied id is displayed as `request_id` (035).
+        replayed = json.loads(again)
+        replayed["operation_id"] = replayed.pop("request_id")
+        self.assertEqual(replayed, json.loads(first))
+        code, _, err = self.job("label", self.work, "--instance", self.places["instance"], "--request-id", printed,
+                                "--label", "rc12")
+        self.assertEqual(code, 2, err)
+        self.assertEqual(self.live(), ["rc10", "rc11"])
+
+    def test_the_explicit_operands_still_work(self):
+        self.restore()
+        code, said, err = self.job("label", self.work, "--authority-store", self.places["authority_store"],
+                                   "--authority-uuid", UUID, "--participant", SLAW, "--request-id", "05o-explicit",
+                                   "--label", "rc10")
+        self.assertEqual(code, 0, said + err)
+        self.assertEqual(self.live(), ["rc10"])
+
+    def test_naming_the_owner_explicitly_still_passes_the_os_owner_check(self):
+        self.restore()
+        with mock.patch("tools.manual_job.os.getuid", return_value=os.getuid() + 1):
+            for participant in ((), ("--participant", SLAW)):
+                with self.subTest(participant=participant):
+                    code, said, err = self.job("label", self.work, "--instance", self.places["instance"],
+                                               *participant, "--label", "rc10")
+                    self.assertEqual(code, 2, said + err)
+                    self.assertIn("owner commands require the installed owner's account", err)
+        self.assertEqual(self.live(), [])
+
+    def test_a_missing_grant_prints_a_quoted_repair_that_works_as_printed(self):
+        import re
+        code, said, err = self.job("label", self.work, "--instance", self.places["instance"], "--label", "rc10")
+        self.assertEqual(code, 2, said + err)
+        self.assertIn("'baton.slaw' does not hold the manage-work-labels capability", err)
+        repair, retry = re.findall(r"`([^`]*)`", err.split("refused: ", 1)[1])
+        import shlex
+        self.assertEqual(repair, shlex.join([self.places["command"], "instance", "upgrade-runtime", "--instance",
+                                             self.places["instance"], "--distro", self.places["distro"]]))
+        self.assertEqual(retry, shlex.join([self.places["command"], "job", "label", self.display(), "--instance",
+                                            self.places["instance"], "--label", "rc10"]))
+        self.assertNotIn("<", err)
+        self.assertEqual(self.live(), [])
+        self.printed(repair)
+        with Authority.open_readonly(self.places["authority_store"], expected_authority_uuid=UUID) as one:
+            self.assertTrue(one.holds_capability(SLAW, "manage-work-labels", scope="scope:deployment"))
+        self.printed(retry)
+        self.assertEqual(self.live(), ["rc10"])
+
+    def refusal(self, *argv):
+        code, said, err = self.job(*argv)
+        self.assertEqual(code, 2, said + err)
+        self.assertNotIn("<", err)
+        self.assertNotIn("Traceback", err)
+        return err
+
+    def labels_line(self, *operands):
+        import shlex
+        return "`" + shlex.join([self.places["command"], "job", "labels", *operands]) + "`"
+
+    def test_another_participant_is_told_the_owner_retry_alone_when_the_owner_holds_it(self):
+        import shlex
+        self.restore()
+        err = self.refusal("label", self.work, "--instance", self.places["instance"], "--participant", CLAUDE,
+                           "--label", "rc10")
+        self.assertIn("this instance grants it to its owner baton.slaw: retry as the owner with `"
+                      + shlex.join([self.places["command"], "job", "label", self.display(), "--instance",
+                                    self.places["instance"], "--label", "rc10"]) + "`", err)
+        self.assertNotIn("upgrade-runtime", err)
+        self.assertEqual(self.live(), [])
+
+    def test_another_participant_is_told_the_upgrade_too_when_the_owner_lacks_it(self):
+        import re
+        import shlex
+        err = self.refusal("label", self.work, "--instance", self.places["instance"], "--participant", CLAUDE,
+                           "--label", "rc10")
+        self.assertIn("this instance grants it to its owner baton.slaw: grant the owner manage-work-labels with `", err)
+        repair, retry = re.findall(r"`([^`]*)`", err.split("refused: ", 1)[1])
+        self.assertEqual(repair, shlex.join([self.places["command"], "instance", "upgrade-runtime", "--instance",
+                                             self.places["instance"], "--distro", self.places["distro"]]))
+        self.printed(repair)
+        self.printed(retry)
+        self.assertEqual(self.live(), ["rc10"])
+
+    def test_an_explicit_store_resolves_its_own_instance_for_the_fix(self):
+        import shlex
+        err = self.refusal("label", self.work, "--authority-store", self.places["authority_store"],
+                           "--authority-uuid", UUID, "--participant", SLAW, "--request-id", "05o-store",
+                           "--label", "rc10")
+        self.assertIn(shlex.join([self.places["command"], "instance", "upgrade-runtime", "--instance",
+                                  self.places["instance"], "--distro", self.places["distro"]]), err)
+
+    def test_a_store_no_checked_selector_identifies_reports_discovery_and_a_complete_read(self):
+        import re
+        import shlex
+        import shutil
+        moved = os.path.join(self._root.name, "loose store", "authority.sqlite3")
+        os.makedirs(os.path.dirname(moved))
+        shutil.copy(self.places["authority_store"], moved)
+        err = self.refusal("label", self.work, "--authority-store", moved, "--authority-uuid", UUID,
+                           "--participant", SLAW, "--request-id", "05o-loose", "--label", "rc10")
+        self.assertIn("neither checked selector identified the Authority store " + moved + " with UUID " + UUID, err)
+        self.assertIn("beside the store: no readable instance at", err)
+        self.assertIn("this command's own instance: none (not an installed command)", err)
+        self.assertIn("No standalone command grants manage-work-labels", err)
+        self.assertEqual(len(re.findall(r"`([^`]*)`", err.split("No standalone", 1)[1])), 1)
+        [read] = re.findall(r"`([^`]*)`", err.split("No standalone", 1)[1])[-1:]
+        self.assertEqual(read, "baton-v12-stack " + shlex.join(["job", "labels", self.display(), "--authority-store",
+                                                                 moved, "--authority-uuid", UUID]))
+        code, said, err = self.job(*shlex.split(read)[2:])
+        self.assertEqual(code, 0, said + err)
+
+    def test_with_no_owner_configured_named_and_defaulted_calls_get_one_diagnostic(self):
+        import shlex
+        with open(self.places["install_inputs"], "w") as one:
+            json.dump({"jobs": []}, one)
+        for participant in (("--participant", SLAW), ()):
+            with self.subTest(participant=participant):
+                err = self.refusal("label", self.work, "--instance", self.places["instance"], *participant,
+                                   "--label", "rc10")
+                self.assertIn("no owner is configured for this instance (" + self.places["install_inputs"], err)
+                self.assertIn("no supported command sets one from here", err)
+                self.assertIn('STACK.md, section "Reconfiguring an instance that is already installed"', err)
+                read = err.split("Read this Job's labels meanwhile with `", 1)[1].split("`", 1)[0]
+                self.assertEqual(shlex.split(read)[:3], [self.places["command"], "job", "labels"])
+                self.assertEqual(shlex.split(read)[4:], ["--instance", self.places["instance"]])
+                self.assertNotIn("bootstrap", err)
+                code, said, _ = self.job(*shlex.split(read)[2:])
+                self.assertEqual(code, 0, said)
+
+
+    def paste(self, err, before):
+        """The one backticked command after `before`, run as printed."""
+        import re
+        import shlex
+        [line] = re.findall(r"`([^`]*)`", err.split(before, 1)[1])
+        argv = shlex.split(line)
+        self.assertIn(argv[0], (self.places["command"], "baton-v12-stack"))
+        out, said_err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(said_err):
+            try:
+                code = stack_command.main(argv[1:])
+            except SystemExit as leaving:                   # argparse help exits 0
+                code = leaving.code
+        self.assertEqual(code, 0, out.getvalue() + said_err.getvalue())
+        return line
+
+    def test_an_unreadable_install_configuration_is_said_as_itself(self):
+        with open(self.places["install_inputs"], "w") as one:
+            one.write("{not json")
+        for participant in (("--participant", SLAW), ()):
+            with self.subTest(participant=participant):
+                err = self.refusal("label", self.work, "--instance", self.places["instance"], *participant,
+                                   "--label", "rc10")
+                self.assertIn("the install configuration could not be read or is malformed: "
+                              + self.places["install_inputs"] + ": JSONDecodeError", err)
+                self.assertNotIn("names no owner_participant", err)
+                self.paste(err, "meanwhile with ")
+
+    def cli(self, *argv):
+        """The installed command boundary itself (`stack_command.cli`)."""
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = stack_command.cli(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_an_invalid_owner_name_is_a_malformed_configuration(self):
+        with open(self.places["install_inputs"], "w") as one:
+            json.dump({"owner_participant": "invalid", "jobs": []}, one)
+        for participant in (("--participant", SLAW), ()):
+            with self.subTest(participant=participant):
+                err = self.refusal("label", self.work, "--instance", self.places["instance"], *participant,
+                                   "--label", "rc10")
+                self.assertIn("the install configuration could not be read or is malformed: "
+                              + self.places["install_inputs"] + ": owner_participant is 'invalid'", err)
+                self.paste(err, "meanwhile with ")
+
+    def test_selector_combinations_are_refused_before_any_default_or_open(self):
+        from baton_v12.authority import Authority as Store
+        cases = ((["--authority-store", self.places["authority_store"]], "was given --authority-store without --authority-uuid"),
+                 (["--authority-uuid", UUID], "was given --authority-uuid without --authority-store"),
+                 (["--instance", self.places["instance"], "--authority-uuid", UUID],
+                  "names the Authority twice, by --instance and by --authority-uuid"))
+        for verb in ("label", "unlabel"):
+            for operands, said in cases:
+                with self.subTest(verb=verb, operands=operands):
+                    with mock.patch("tools.instance.own_selector", side_effect=AssertionError("defaulted")), \
+                            mock.patch.object(Store, "open_readonly", side_effect=AssertionError("opened")), \
+                            mock.patch.object(Store, "open", side_effect=AssertionError("opened")):
+                        code, out, err = self.cli("job", verb, self.work, *operands, "--label", "rc10")
+                    self.assertEqual(code, 2, out + err)
+                    self.assertIn("job " + verb + " " + said, err)
+                    self.assertNotIn("<", err)
+                    self.assertEqual(self.paste(err, "see "), "baton-v12-stack job " + verb + " --help")
+        self.assertEqual(self.live(), [])
+
+    def test_a_store_without_a_participant_routes_by_the_owners_grant_in_this_jobs_scope(self):
+        argv = ("label", self.work, "--authority-store", self.places["authority_store"], "--authority-uuid", UUID,
+                "--label", "rc10")
+        # Owner LACKS it here: the scoped upgrade, then the retry -- both run as printed.
+        err = self.refusal(*argv)
+        self.assertIn("--authority-store selects no acting participant", err)
+        self.assertIn("grant the owner manage-work-labels with `", err)
+        import re
+        import shlex
+        upgrade, retry = re.findall(r"`([^`]*)`", err.split("act as the instance owner: ", 1)[1])
+        self.assertEqual(shlex.split(upgrade)[1:3], ["instance", "upgrade-runtime"])
+        self.printed(upgrade)
+        self.printed(retry)
+        self.assertEqual(self.live(), ["rc10"])
+        # Owner HOLDS it now: the retry alone.
+        err = self.refusal(*argv[:-1], "rc11")
+        self.assertIn("act as the instance owner: retry as the owner with `", err)
+        self.assertNotIn("upgrade-runtime", err)
+        self.paste(err, "retry as the owner with ")
+        self.assertEqual(self.live(), ["rc10", "rc11"])
+        # No owner configured: the read-only diagnostic.
+        with open(self.places["install_inputs"], "w") as one:
+            json.dump({"jobs": []}, one)
+        err = self.refusal(*argv[:-1], "rc12")
+        self.assertIn("no owner is configured for this instance", err)
+        self.paste(err, "meanwhile with ")
+
+    def test_an_unidentified_store_without_a_participant_says_none_acts_and_prints_a_read(self):
+        import shutil
+        moved = os.path.join(self._root.name, "loose store", "authority.sqlite3")
+        os.makedirs(os.path.dirname(moved))
+        shutil.copy(self.places["authority_store"], moved)
+        err = self.refusal("label", self.work, "--authority-store", moved, "--authority-uuid", UUID, "--label", "rc10")
+        self.assertIn("neither checked selector identified this store and UUID", err)
+        self.assertIn("beside the store: no readable instance at", err)
+        self.paste(err, "Read this Job's labels with ")
+
+    def test_an_incomplete_store_selection_names_what_is_missing_and_a_runnable_help(self):
+        for operands, missing in ((["--authority-store", self.places["authority_store"]],
+                                   "missing --authority-uuid (given --authority-store " + self.places["authority_store"]),
+                                  (["--authority-uuid", UUID], "missing --authority-store (given --authority-uuid " + UUID),
+                                  ([], "missing --instance, or --authority-store with --authority-uuid")):
+            with self.subTest(operands=operands):
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as leaving:
+                        work_command.main(["labels", "--work", self.work, *operands])
+                self.assertEqual(leaving.exception.code, 2)
+                self.assertIn(missing, err.getvalue())
+                self.assertNotIn("<", err.getvalue().split("error:", 1)[1])
+                self.assertEqual(self.paste(err.getvalue(), "see "), "baton-v12-stack job labels --help")
+
+
+class JobLabelWithNoBoundJob(JobLabelOnAnInstalledInstance):
+    """05O review R1: an instance that binds NO Job (Jobs are captured, in the
+    deployment scope) -- the owner labels Jobs captured in different projects
+    both before and after a real runtime upgrade grants it."""
+
+    BOUND = False
+
+    def setUp(self):
+        super().setUp()
+        self.work = self.capture(0)
+
+    def test_jobs_captured_in_two_projects_around_an_upgrade_are_labelled_by_the_owner(self):
+        from pathlib import Path
+        from tools import instance, runtime_upgrade
+        before = self.work
+        code, said, err = self.job("label", before, "--instance", self.places["instance"], "--label", "rc10")
+        self.assertEqual(code, 2, said + err)
+        built = Path(self._root.name) / "built" / "distro"
+        (built / "_internal").mkdir(parents=True)
+        (built / "baton-v12-stack").write_text("the new runtime")
+        (built / "_internal" / "lib.so").write_text("its library")
+        quiet = lambda _settings: {"schema": "baton.v12.job-status/9", "canonical": True,  # noqa: E731
+                                   "observed_at": NOW, "jobs": []}
+        stream = io.StringIO()
+        self.assertEqual(runtime_upgrade.upgrade(self.places["instance"], str(built), stream=stream, reader=quiet,
+                                                 identity_of=lambda *_: {"frozen": True, "command": "baton-v12-stack"},
+                                                 now=lambda: NOW), 0, stream.getvalue())
+        self.assertIn("baton.slaw granted manage-work-labels in scope:deployment", stream.getvalue())
+        self.assertEqual(instance.read(self.places["instance"])["runtime"]["digest"], instance.manifest(str(built))["digest"])
+        after = self.capture(1)
+        for work in (before, after):
+            code, said, err = self.job("label", work, "--instance", self.places["instance"], "--label", "rc10")
+            self.assertEqual(code, 0, said + err)
+            self.assertEqual(self.live(work), ["rc10"])

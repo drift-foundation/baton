@@ -2412,6 +2412,8 @@ class TheScratchDeliveryIsOneWritableDiskBind(Configured):
         self._scratch = tempfile.TemporaryDirectory(prefix="v12-scratch-")
         self.addCleanup(self._scratch.cleanup)
         self.place = self._scratch.name
+        # 05J: the delivery makes the verifier's directory before any start.
+        os.mkdir(os.path.join(self.place, ".baton-verifier-tmp"), 0o700)
 
     def vector(self, **overrides):
         options = dict(image_digest=IMAGE, labels=LABELS,

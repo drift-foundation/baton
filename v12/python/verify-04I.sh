@@ -61,6 +61,8 @@ for report in reports:
         print(failure['id'], failure['trace'], file=sys.stderr)
 parallel_test.present_accounting(ledger, sys.stdout)
 after = source_identity.identity(repo, ['v12'], parallel_test.consumed_inputs())
+print('[04I] ledger result:', 'OK' if ledger['ok'] else 'FAILED', flush=True)
+print('[04I] source drift:', 'NONE' if before == after else 'FAILED: source changed during verification', flush=True)
 ok = ledger['ok'] and before == after
 result = dict(ok=ok, ledger=ledger, reports=reports,
     seconds=time.monotonic() - started, worker_count=jobs, interpreter=sys.executable,

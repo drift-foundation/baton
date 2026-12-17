@@ -78,7 +78,9 @@ class Snapshot(fixtures.JobManagerCase):
                 baseline = rendered
             else:
                 self.assertEqual(rendered, baseline)
-        self.assertLess(sum(counts), 100)
+        # int-r47 merge: a constant budget. Measured: base lineage 91, +05U 94, +05J 98, all combined 101
+        # (each feature adds a fixed read; growth is guarded by the next test).
+        self.assertLess(sum(counts), 105)
 
     def test_select_counts_do_not_grow_with_jobs_or_attempts(self):
         self.admit_current(self.populate(1, 1))
@@ -317,7 +319,7 @@ class Snapshot(fixtures.JobManagerCase):
                 authority._core._store._db.set_trace_callback(None)
             counts.append(len(calls))
             self.assertEqual(len(document['works']), size)
-            expected = [dict(authority.project_work(work), capture=authority.work_capture(work), nomination=authority.work_selection(work), prerequisites=authority.prerequisites(work), run_selection={key: authority.job_runs(work)[key] for key in ('selected_job_id', 'acting_job_id')}) for work in authority.works_with_labels()]
+            expected = [dict(authority.project_work(work), capture=authority.work_capture(work), nomination=authority.work_selection(work), prerequisites=authority.prerequisites(work), run_selection={key: authority.job_runs(work)[key] for key in ('selected_job_id', 'acting_job_id')}, progress=(authority.work_progress(work)['progress'] or [None])[-1]) for work in authority.works_with_labels()]  # 05N
             self.assertEqual(document['works'], expected)
         self.assertEqual(counts, [counts[0]] * 3)
         authority.create_work('0000000a-W22', 'impl', contract=V12, operation_id='late')

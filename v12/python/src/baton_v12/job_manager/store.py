@@ -767,8 +767,14 @@ class JobStore:
 
     # -- the atomic boundary -------------------------------------------------
 
-    def transact(self, operation_id, kind, signature, action):
+    def transact(self, operation_id, kind, signature, action, *, on_refusal=None):
         """One atomic scheduler act, journalled by its operation identity.
+
+        `on_refusal(connection, refusal)` (02Y), when given, runs for a
+        non-durable refusal AFTER the act's writes are rolled back but BEFORE
+        the writer lock is released, and its writes commit: an observation of
+        the refusal in decision order. If it fails, nothing is committed and
+        the ORIGINAL refusal is raised.
 
         The collision check is made inside the transaction, because two
         managers can reach it concurrently and a read-then-write check outside
@@ -804,6 +810,22 @@ class JobStore:
                     connection.execute("COMMIT")
                     raise
                 connection.execute("ROLLBACK TO act")
+                if on_refusal is not None:
+                    try:
+                        on_refusal(connection, refusal)
+                        connection.execute("RELEASE act")
+                        connection.execute("COMMIT")
+                    except BaseException:
+                        # SQLite may already have rolled the whole transaction
+                        # back on its own (then the savepoint is gone): undo
+                        # whatever remains, and the ORIGINAL refusal stands.
+                        if connection.in_transaction:
+                            try:
+                                connection.execute("ROLLBACK")
+                            except BaseException:
+                                pass
+                        raise refusal from None
+                    raise
                 connection.execute("ROLLBACK")
                 raise
             except BaseException:

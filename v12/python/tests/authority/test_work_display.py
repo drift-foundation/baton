@@ -328,5 +328,75 @@ class AnEarlierProducersStore(unittest.TestCase):
             self.assertEqual(authority.resolve_work("000"), "01234567-W905")
 
 
+class TheProgressAuthorsWorkerMembershipIsBoundByTheAuthority(unittest.TestCase):
+    """Job 05N review r3: the setter takes no worker set. It finds the
+    deployment configuration by its own store's place, accepts it only as
+    this Authority's own, and refuses every delegated author otherwise."""
+
+    def setUp(self):
+        self._root = tempfile.TemporaryDirectory(prefix="v12-work-progress-")
+        self.addCleanup(self._root.cleanup)
+        os.mkdir(os.path.join(self._root.name, "db"))
+        self.store = os.path.join(self._root.name, "db", "authority.sqlite3")
+        self.deployment = os.path.join(self._root.name, "deployment.json")
+        self.authority = Authority.create(self.store, authority_uuid=AUTHORITY, clock=lambda: NOW)
+        self.addCleanup(self.authority.dispose)
+        self.owner = _Owner(authority_uuid=AUTHORITY, participant="baton.slaw", principal="user:slaw",
+                            uid=os.getuid(), sources=(SOURCE,))
+        self.authority.register_team(self.owner, TEAM, "Team", operation_id=str(uuid.uuid4()))
+        self.authority.register_project(self.owner, PROJECT, "Project", TEAM, SOURCE, operation_id=str(uuid.uuid4()))
+        self.work = self.authority.capture_work(self.owner, project_uuid=PROJECT, source=SOURCE, display_name="A",
+                                                objective="Objective", labels=(), operation_id=str(uuid.uuid4()))["work_id"]
+
+    def configure(self, *participants, **changed):
+        document = dict(authority_uuid=AUTHORITY, authority_store=self.store,
+                        workers=[{"worker_id": one, "deployment": {"participant": one}} for one in participants])
+        with open(self.deployment, "w") as handle:
+            json.dump(dict(document, **changed), handle)
+
+    def post(self, text, author=None, owner=None, **extra):
+        return self.authority.set_work_progress(owner or self.owner, work=self.work, text=text, author=author,
+                                                operation_id=str(uuid.uuid4()), **extra)
+
+    def test_no_deployment_refuses_a_delegated_author_and_not_the_owner(self):
+        self.assertEqual(self.post("Owner")["attested_by"], None)
+        with self.assertRaisesRegex(Refusal, "membership could not be read .there is no deployment configuration"):
+            self.post("Copilot", "baton.prompt")
+        # Nothing was left beside the store for a publisher to find.
+        self.assertEqual(sorted(os.listdir(self._root.name)), ["db"])
+
+    def test_the_bound_deployment_decides_and_no_caller_can_say_otherwise(self):
+        self.configure("baton.impl-a", "baton.poolrev")
+        said = self.post("Copilot", "baton.prompt")
+        self.assertEqual((said["author"], said["attested_by"]), ("baton.prompt", "baton.slaw"))
+        for worker in ("baton.impl-a", "baton.poolrev"):
+            with self.assertRaisesRegex(Refusal, "configured worker"):
+                self.post("Worker", worker)
+            with self.assertRaises(TypeError):
+                self.post("Worker", worker, workers=frozenset())
+        self.authority.add_route_handler("impl", "baton.routed")
+        with self.assertRaisesRegex(Refusal, "handles a route"):
+            self.post("Worker", "baton.routed")
+        self.assertEqual([one["author"] for one in self.authority.work_progress(self.work)["progress"]], ["baton.prompt"])
+
+    def test_a_document_that_is_not_this_authoritys_own_is_no_membership(self):
+        other = os.path.join(self._root.name, "db", "other.sqlite3")
+        open(other, "w").close()
+        for what, changed in (("another uuid", dict(authority_uuid="f" * 32)), ("another store", dict(authority_store=other)),
+                              ("no store named", dict(authority_store=None)), ("no worker list", dict(workers={})),
+                              ("a worker with no participant", dict(workers=[{"deployment": {"participant": 7}}]))):
+            with self.subTest(what):
+                self.configure(**changed)
+                with self.assertRaisesRegex(Refusal, "membership could not be read"):
+                    self.post("Copilot", "baton.prompt")
+        # Another account's file is not the authenticated owner's deployment.
+        self.configure()
+        stranger = _Owner(authority_uuid=AUTHORITY, participant="baton.slaw", principal="user:slaw",
+                          uid=os.getuid() + 1, sources=(SOURCE,))
+        with self.assertRaisesRegex(Refusal, "not a regular file owned by the authenticated owner account"):
+            self.post("Copilot", "baton.prompt", owner=stranger)
+        self.assertEqual(self.post("Copilot", "baton.prompt")["author"], "baton.prompt")
+
+
 if __name__ == "__main__":
     unittest.main()

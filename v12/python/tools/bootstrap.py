@@ -190,7 +190,16 @@ INTEGRATOR_GRANT = "integrate"
 # serve EXECUTION. Who may approve, record an integration and close is a grant,
 # and a grant is made here, in the bound Work's own scope.
 DISPOSITION = ("owner_participant",)
-OWNER_GRANTS = ("approve", "integrate", "close", "start-phase")
+# 05O (owner 2026-12-16): and `manage-work-labels` (W29400), because labels
+# bundle features and target releases and the owner must be able to add and
+# remove them after creation. Captured and project Jobs are created in the
+# deployment scope and authorization matches a scope exactly, so the owner
+# ALSO holds `LABEL_GRANT` there whether or not any Job is bound. EXISTING
+# instances gain that one grant -- and nothing else, so a revoked owner grant
+# stays revoked -- from `instance upgrade-runtime` (which `just deploy`
+# runs), through `_grant_owner_labels` below.
+LABEL_GRANT = "manage-work-labels"
+OWNER_GRANTS = ("approve", "integrate", "close", "start-phase", LABEL_GRANT)
 
 # W385331 (review 2026-11-20T19-39-15Z R4): THE NATIVE HANDOFF ROUTING, as a
 # selection of THIS helper, which is the configuration and grant owner the
@@ -1024,8 +1033,16 @@ def _compose(authority, document, *, stream):
     # an instance with no Work has no scope to grant anything in; the receipt
     # participants and the integrator are configured and granted when a Job
     # brings a Work with it.
+    # 05O: THE OWNER LABELS JOBS IT CAPTURES, and capture creates them in the
+    # deployment scope with no binding, so this grant does not wait for one.
+    owner = document.get("owner_participant")
+    if owner:
+        from baton_v12.authority.principals import DEPLOYMENT_SCOPE
+        authority.grant_capability(owner, LABEL_GRANT, scope=DEPLOYMENT_SCOPE)
+        print("owner %-14s %s in %s" % ("", LABEL_GRANT, DEPLOYMENT_SCOPE), file=stream)
     if not jobs_of(document):
-        print("job   none; no Work, grant or placeholder was created",
+        print("job   none; no Work, " + ("" if owner else "grant ") + "or placeholder was created"
+              + ("; the owner's label grant above is the deployment scope's, not a Work's" if owner else ""),
               file=stream)
     for job in jobs_of(document):
         held_work = _work(authority, job["work_id"])
@@ -1137,6 +1154,51 @@ def _work(authority, work_id):
         return authority.project_work(work_id)
     except Exception:                                        # noqa: BLE001
         return None
+
+
+def _label_scopes(authority):
+    """05O: where the owner needs `LABEL_GRANT`: the deployment scope, which
+    captured and project Jobs are created in, and the own scope of every
+    existing Work (an explicitly scoped Job included), once each."""
+    from baton_v12.authority.principals import DEPLOYMENT_SCOPE
+
+    scopes = [DEPLOYMENT_SCOPE]
+    for work_id in authority.works_with_labels(all_of=[], none_of=[]):
+        work = _work(authority, work_id)
+        if work is not None and work["scope"] not in scopes:
+            scopes.append(work["scope"])
+    return scopes
+
+
+def _grant_owner_labels(places, authority_uuid, *, stream):
+    """05O: grant an EXISTING instance's configured owner `LABEL_GRANT` in
+    every `_label_scopes` scope where it is missing, and nothing else.
+
+    The owner is the instance's own `install-inputs.json` `owner_participant`;
+    nothing is inferred. Only `LABEL_GRANT` is written, so an owner grant the
+    owner revoked is never reinstated, and only where it is missing, so a
+    rerun writes nothing and moves no policy generation. An instance with no
+    store, no inputs or no configured owner is left alone and says so.
+    Answers the scopes granted in.
+    """
+    from baton_v12.authority import Authority
+
+    if not os.path.isfile(places["authority_store"]) or not os.path.isfile(places["install_inputs"]):
+        return []
+    document = json.loads(Path(places["install_inputs"]).read_bytes())
+    owner = document.get("owner_participant") if isinstance(document, dict) else None
+    if not isinstance(owner, str) or not owner:
+        print("owner     none configured; no label grant was added", file=stream)
+        return []
+    granted = []
+    with Authority.open(places["authority_store"], expected_authority_uuid=authority_uuid) as authority:
+        for scope in _label_scopes(authority):
+            if not authority.holds_capability(owner, LABEL_GRANT, scope=scope):
+                authority.grant_capability(owner, LABEL_GRANT, scope=scope)
+                granted.append(scope)
+    if granted:
+        print("owner     %s granted %s in %s" % (owner, LABEL_GRANT, ", ".join(granted)), file=stream)
+    return granted
 
 
 # -- the command --------------------------------------------------------------

@@ -1210,6 +1210,7 @@ class AuthorityCutover(Fixture):
                 connection.execute("DROP TABLE work_run_state")
                 connection.execute("DROP TABLE work_run_history")
                 connection.execute("DROP TABLE work_objective_revision")  # Job 015: schema 11 only
+                connection.execute("DROP TABLE work_progress")  # Job 05N: schema 12 only
                 connection.execute("UPDATE meta SET value='9' WHERE key='schema_version'")
         self.original = Path(self.authority_path).read_bytes()
         import datetime
@@ -1239,7 +1240,7 @@ class AuthorityCutover(Fixture):
             self.assertEqual(result, 0, output)
         self.assertEqual(Path(self.authority_names["retired"]).read_bytes(), self.original)
         # Job 015: the cut-over schema-10 store then takes upgrade-runtime's in-place step.
-        self.assertEqual(Authority.upgrade_store_in_place(self.authority_path, expected_authority_uuid=UUID), (10, 11))
+        self.assertEqual(Authority.upgrade_store_in_place(self.authority_path, expected_authority_uuid=UUID), (10, 12))
         with Authority.open(self.authority_path, expected_authority_uuid=UUID) as authority:
             receipt = authority.create_work("0000000a-W99", "impl", operation_id="original")
             self.assertEqual(receipt["work_id"], "0000000a-W99")

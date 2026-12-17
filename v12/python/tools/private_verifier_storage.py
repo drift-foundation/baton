@@ -254,11 +254,15 @@ class Storage:
         return digest(evidence)
 
 
-def compose(control, *, source_root, evidence_root, lock_root, admission_for, admitted, provisioner, api, uid, gid):
+def compose(control, *, source_root, evidence_root, lock_root, admission_for, admitted, provisioner, api, uid, gid, temp_space=None):
     """Compose the same concrete service for ordinary and retained adapters.
 
     Provisioner and admission capabilities are explicit deployment inputs. This
     function neither installs an instance nor selects a live engine operation.
+    `temp_space` (05J) is the capability answering the pool's (bytes,
+    command) temp-space setting, resolved at each exec, that the engine polls
+    the verifier's /scratch against. `deployment_ports` binds the deployment's
+    own; an engine left without one refuses before executing anything.
     """
     from tools.private_verifier_source import GitSource
     from tools.private_verifier_resources import Resources
@@ -266,7 +270,7 @@ def compose(control, *, source_root, evidence_root, lock_root, admission_for, ad
     source = GitSource(control, root=source_root, admission_for=admission_for, provisioner=provisioner)
     storage = Storage(control, root=evidence_root, source=source, provisioner=provisioner)
     resources = Resources(control, root=lock_root, api=api, admitted=admitted)
-    engine = Engine(control, api=api, storage=storage, resources=resources, uid=uid, gid=gid)
+    engine = Engine(control, api=api, storage=storage, resources=resources, uid=uid, gid=gid, temp_space=temp_space)
     return contract.Service(control, resources=resources, engine=engine, custody=storage)
 
 
@@ -296,4 +300,11 @@ def deployment_ports(document, *, deployment):
     ports = factory(configuration=held["configuration"], deployment=deployment)
     if type(ports) is not dict or set(ports) != {"service", "retained_request_for"} or not isinstance(ports["service"], contract.Service) or not callable(ports["retained_request_for"]):
         contract.refuse("private verifier factory must supply the shared Service and retained request admission", "schema")
+    # 05J: THE DEPLOYMENT'S OWN TEMP-SPACE SETTING, resolved per exec from the
+    # installed instance its Job store belongs to -- never a default size.
+    engine = ports["service"].engine
+    jobs = getattr(deployment, "jobs", None)
+    if hasattr(engine, "temp_space") and jobs is not None:
+        from tools.single_worker import temp_space_source
+        engine.temp_space = lambda: temp_space_source(jobs)
     return ports

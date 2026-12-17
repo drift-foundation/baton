@@ -306,6 +306,10 @@ class ExportedSurface(unittest.TestCase):
                     "resolve_work", "work_display_id",
                     "open_work_thread", "post_work_discussion",
                     "work_discussion", "tag_work", "untag_work", "work_tags",
+                    # 05N: a Job's progress status, the same kind of owner
+                    # annotation (no scheduling effect), and its history read.
+                    "set_work_progress", "work_progress",
+                    "progress_faults",
                     # 01L S7 (02H): the owner's Job archive. `change_job_archive`
                     # is an owner-authenticated visibility change journalled in
                     # the operation journal -- archive metadata with no
@@ -313,6 +317,15 @@ class ExportedSurface(unittest.TestCase):
                     # verbs above -- and `job_archive` is its read, asked by
                     # operators who hold no claim.
                     "job_archive", "change_job_archive",
+                    # Job 05Q (owner ruling 2026-12-16): one request id, one
+                    # complete owner request. `owner_request` is the
+                    # owner-authenticated READ of what an id already means;
+                    # `bind_owner_request` journals a new id's whole argument
+                    # set in the operation journal, in the transaction of the
+                    # owner act it accompanies -- `bind_request`'s rule for
+                    # the owner's commands, with no nomination, scheduling or
+                    # runtime effect of its own.
+                    "owner_request", "bind_owner_request",
                     # W321688 review: what a store FILE says it is, read-only,
                     # without opening it for use. A static probe of a path the
                     # caller names -- a retained or restored file -- so it is
@@ -365,7 +378,10 @@ class Isolation(unittest.TestCase):
         allowed = {"json", "os", "re", "sqlite3", "stat", "uuid", "datetime",
                    "pathlib", "typing", "collections", "contextlib", "hashlib",
                    "secrets", "subprocess", "multiprocessing", "threading",
-                   "time", "itertools", "functools", "dataclasses"}
+                   "time", "itertools", "functools", "dataclasses",
+                   # 05N: the progress setter holds the deployment's
+                   # publication lock (`flock`) through its commit.
+                   "fcntl"}
         for source in authority_sources():
             tree = ast.parse(source.read_text(encoding="utf-8"), str(source))
             for node in ast.walk(tree):
@@ -465,6 +481,8 @@ class Isolation(unittest.TestCase):
             "catalog_team", "catalog_project", "catalog_event", "work_project", "work_capture",
             # Job 015: append-only title/objective revisions of a capture.
             "work_objective_revision",
+            # Job 05N: a Job's append-only progress statuses.
+            "work_progress",
             # W16821 schema 2: the principal separated from the endpoint
             # address, the deployment mapping between them, and the
             # configuration generation every authorization decision names.

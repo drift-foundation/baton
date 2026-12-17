@@ -13,11 +13,18 @@ and says so. No output carries credential contents.
 | `baton-v12-stack account login ACCOUNT --instance I` | The `login` subcommand below, for one account; `--force` re-logs a healthy one. No `--request-id`. |
 | `baton-v12-stack account refresh --instance I --request-id O` | The `refresh` subcommand below, for the instance's registered accounts. |
 | `baton-v12-stack account remove ACCOUNT --instance I --request-id O` | Drops the registry entry; refused while a worker delivers the account; the root is untouched. |
+| `baton-v12-stack account pause ACCOUNT --instance I --request-id O` | Stops this instance admitting new attempts on the account's workers; running attempts finish. The root and other instances are untouched. |
+| `baton-v12-stack account resume ACCOUNT --instance I --request-id O` | Ends this instance's pause; its workers take new attempts again. |
 
 `--request-id O` is a fresh UUID you generate: the same id with the same
 arguments prints the original result and changes nothing, the same id with
 other arguments refuses, and a refused request keeps no receipt (receipts live
-under `<destination>/config/account-requests/`).
+under `<destination>/config/account-requests/`). `account pause` and
+`account resume` follow the same rule, with the instance's Job store journal as
+their receipt. An id is used once across all `account` verbs: `pause` and
+`resume` refuse an id that `add`, `remove` or `refresh` already used, those
+three refuse an id the Job store journal already holds, and each refusal prints
+the same command under a fresh id.
 
 ## Root and accounts
 
@@ -31,7 +38,8 @@ nothing; instances on one root serialize per account through the broker's own
 `<source>.broker-lock`.
 
 Every run first prints the root, its contract (below) and any second copy of an
-account the custody guard finds. A root written by a newer, incompatible
+account the custody guard finds (`pause` and `resume` never open the root and
+print none of it). A root written by a newer, incompatible
 contract is refused (exit 2) and nothing in it is touched; `refresh` and `login`
 also refuse (exit 1) while a second copy exists.
 
@@ -91,6 +99,149 @@ accounts, `account list` runs `status` for every account in the root, and
 
   Stop the stack (`baton-v12-stack instance stop --instance I`) before logging
   in, or accept that deliveries for that account refuse until the login completes.
+
+## Pausing an account for one instance
+
+Job 05U (owner 2026-12-16). When a subscription shared by
+several instances is nearly exhausted, pause it for the instances that can wait:
+
+```sh
+"$S" account pause claude-main --instance "$I" --request-id "$(uuidgen)" --reason "conserve the weekly limit"
+"$S" account resume claude-main --instance "$I" --request-id "$(uuidgen)"
+```
+
+- **What it stops.** This instance admits no new attempt on a worker that
+  delivers the account. Attempts already running finish normally. The workers
+  stay in the pool; nothing is removed, recomposed or re-accounted. Every
+  new attempt is held the same way, also the ones that take no pool
+  reservation of their own: a recovery analysis, a derived-result judge, and
+  the preparation child an integration starts inside its own reservation.
+  None starts while its account is paused, and one already admitted finishes.
+- **An admitted attempt keeps its identity.** An admission records the role,
+  the worker and the broker account it was decided for, and the attempt is
+  delivered only under that same identity. A pooled attempt's identity is
+  the one its reservation was journalled with. Every delivery is checked
+  against it with the registry as it is at that moment, and the credential it
+  hands over is held to the recorded selection in the same registry read,
+  pair by pair: each credential reference of the worker (provider and
+  reference together) is recorded with exactly what it resolved to when the
+  attempt was validated, which is a broker account, or a plain source file
+  (its real path and which file it is, by device and inode; never its
+  contents), or nothing. A reference pointed at another account (also at the
+  account another reference of the same worker uses), switched from a broker
+  account to a plain source file or back, pointed at another plain file, or
+  whose plain file was replaced by another file at the same path delivers
+  nothing and is held the same way, even when it changes at the last moment
+  before the read. So is a reference removed from the registry and a
+  registry that is missing or unreadable (removing the last account deletes
+  the registry file): the attempt waits, and continues when the registry
+  names the reference again. To restore a replaced plain file, put the same
+  file back (a new file with the same contents is another file); editing
+  your own plain file in place keeps it the same file and is accepted as
+  your update. A held attempt is never stuck: its wait always prints a
+  second way out next to the restore, the two complete commands that cancel
+  the held Run (`job cancel J --run R`) and then re-run the Job
+  (`job replace-run`). Each command is printed on its own line after
+  `Run exactly as shown:`, never inside a sentence, so it can be pasted as
+  it stands even when the instance path contains a space or an apostrophe.
+  The cancel names the Run it was printed for: pasting it again after you
+  re-ran the Job does not touch the new Run. A worker that comes back
+  selecting no credential reference at all is a change too: the attempt
+  stays held to what it was admitted with.
+  Use them when the original cannot be put back, for example after rotating
+  a plain file, or when a file that did not exist at validation was created
+  later. A reference that had no source at validation and gets one later is
+  taken up by the attempt only if nothing else about the worker's
+  references changed in the meantime; otherwise the attempt is held as
+  above. Ending or cleaning up an attempt that never started reads no
+  credential at all. A
+  restart does not skip the check: only a runtime that was already started is
+  not asked again. If the mapping changed, the delivery is held, not failed:
+  the Run shows **WAITING** with `worker <W>'s account mapping changed`, the
+  account it was admitted for, the account the worker delivers now, the
+  statement that nothing was delivered, and the command that restores the
+  mapping (or the plain statement that no supported command does and what to
+  restore). No command re-admits an admitted attempt under another account.
+  Restoring the mapping clears the diagnostic by itself and the attempt
+  continues; a recovery analysis held this way continues too, and at its Job
+  deadline goes to the owner as expired with "nothing was delivered".
+- **Repair commands are fresh.** A printed `account add` or
+  `pool remove-worker` repair carries a request id no earlier run has used, so
+  a reference that goes missing a second time is repaired by running the
+  command printed then. A command copied from an earlier diagnostic only
+  replays its old receipt and changes nothing. `account add` and
+  `account remove` record the workers' accounts again, so a worker held for
+  an unresolved mapping continues without a restart.
+- **Which workers.** ACCOUNT is the broker directory, as `account list` shows
+  it. A worker that names the account by another credential reference (an
+  alias in the registry), and a worker composed without a provider contract,
+  are covered: each worker's broker account is resolved from the registry and
+  recorded in the Job store when the stack starts and at every new pause. The
+  analysis worker and the judges, which are configured beside the pool, are
+  resolved and recorded the same way.
+- **What it leaves alone.** The broker root, the account's login, its token
+  refresh, the registry and every other instance. `pause` and `resume` do not
+  open the root and do not run the contract check or the custody guard, so they
+  work when those need attention. They are safe while the stack is serving:
+  the scheduler reads the pause inside its own admission transaction.
+- **What you see.** A Run whose only eligible workers are paused shows
+  **WAITING** with `account <A> is paused`, who paused it and when, and the
+  exact `account resume` command (`job status J` under `waiting`, the viewer
+  and the TUI), also when its design was just approved. It is
+  not a DECISION and not a silent QUEUED. If another eligible worker exists,
+  scheduling uses it under the usual rules (reviewer diversity and tiers
+  included), and the Run may then wait for that worker's capacity instead;
+  that wait still names the paused account and its resume command, because
+  either frees it. A Run whose recovery analysis, judge or integration
+  preparation is held shows WAITING the same way, on the phase it belongs to.
+  `job status J` reads the Job's current Runs from the Run selection whether
+  or not a nomination exists, so a replacement Run's wait is shown too; if
+  the selection cannot be read it says UNKNOWN and names
+  `baton-v12-stack status --instance I`, never "no wait". A paused recovery analysis still counts its queue time: at its
+  deadline it is delivered to the owner as expired.
+  `account list` and `account check` print a `PAUSED` line per paused account
+  with its workers and resume command; a pause is never counted as a fault and
+  does not change their exit status. `pool drain-status` and the TUI workers
+  page show the same.
+- **Durable and attributed.** The pause is recorded in the instance's Job
+  store with the authenticated owner, the time and the optional `--reason`. It
+  survives a restart and stays until `account resume`. A worker added later on
+  a paused account is paused from the start.
+- **Idempotent.** The same `--request-id` with the same arguments prints the
+  original result; with other arguments it refuses and prints the command
+  under a fresh id. Pausing a paused account, or resuming one that is not
+  paused, changes nothing and says so (exit 0).
+- **Refused.** `pause` refuses an account that is not registered with this
+  instance and names `account list`; both verbs refuse an instance that has no
+  Job store yet. A new pause also refuses while any configured worker names a
+  credential reference that does not resolve to a broker account (no registry,
+  an unreadable registry, or a reference the registry does not hold): that
+  worker could deliver the paused account unseen. The refusal names every such
+  worker and reference with its remedy. It names `account add REFERENCE` only
+  where that command would register exactly the missing reference in the
+  registry the worker reads. Where it would not (the account's directory is
+  already registered under another reference, so `account add` answers
+  "already registered"; the worker reads another registry or none; the
+  reference is not an `operator-file` account name), the refusal says that no
+  supported command resolves it and what to do: remove the pool worker and add
+  it again on a registered account, or correct the deployment for an analyst
+  or a judge. If such a mapping appears while a pause is open, the worker is
+  held by every open pause and the Run's WAITING detail lists it as its own
+  cause with the same remedy.
+- **A Job store that cannot be looked at.** `account list` and `account check`
+  print `PAUSED unknown` and a fresh `add`, `remove` or `refresh` refuses when
+  the instance's Job store exists but cannot be read, and also when its path
+  is inaccessible (a permission, a parent that is not a directory, a link to
+  nothing, or something that is not a file). The two are named apart, and an
+  inaccessible path is never treated as "no Job store yet": restore access to
+  the path, then rerun the command the refusal prints.
+- **Registry damage.** Only a new pause reads the registry. `account resume`
+  and a replayed request work when the registry is unreadable.
+
+A pause differs from `pool lock --account`: a lock is for an
+account that cannot serve at all, so a Run that only locked workers could take
+is an owner DECISION; a pause is a choice to wait, so the Run shows WAITING. A
+worker that is both locked and paused is locked.
 
 The default endpoints and client ids were read from the installed CLIs
 (Claude Code 2.1.346, Codex 0.174.0). The owner's live check (03B rollout,
@@ -174,7 +325,8 @@ Rules every release follows:
 
 Subscription refresh tokens rotate on every refresh, so a second copy of an
 account's login is a second refresher, and either side's first refresh logs the
-other out. Every `account` verb runs the
+other out. Every `account` verb except `pause` and `resume` (which never open
+the root) runs the
 guard and names each copy with its path and
 fix. It reads only these **known locations** and never crawls a home directory:
 

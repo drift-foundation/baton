@@ -141,8 +141,25 @@ def settle(store, control, operations, operands, actor, binding):
         _clear_settled_hold(store, result)
         return result
     stage, allocation = select(store, operands)
+    if operands.get('ending') not in (None, 'direct-integration'):
+        refuse('unknown owner ending')
+    if operands.get('ending') and stage['kind'] != 'integration':
+        refuse('direct integration ending requires an integration phase')
     if operands.get('accept_attribution') is not None:
         return _accept_unconfirmed(store, control, operations, stage, given, operation, signature)
+    if stage['kind'] == 'integration' and getattr(operations, 'integrator', None) is not None:
+        ended = operations.integrator.end_direct(stage)
+        if ended is not None:
+            runtime = attempts.attempt_runtime_of(control, stage['attempt_id'])
+            if runtime['cleanup'] != 'retained' or runtime['execution_runtime'] not in ('destroyed', 'not-started'):
+                refuse('direct integration ending has not committed retirement')
+            allocation = scheduler.release_settled(store, stage['attempt_id'], 'cleanup-retained')
+            result = dict(given, operation_id=operation, job_id=stage['job_id'], work_id=stage['work_id'],
+                          stage_id=stage['stage_id'], episode=stage['episode'], attempt_id=stage['attempt_id'],
+                          integration_ending=ended, allocation=allocation, recorded_at=store._now())
+            return store.transact(operation, KIND, signature, lambda _: result)
+    if operands.get('ending'):
+        refuse('this attempt has no direct integration grant; use run settle-attempt for its ordinary settlement')
     finished = _finish_cleanup_hold(store, control, operations, stage)
     if finished is not None:
         result = dict(given, operation_id=operation, job_id=stage['job_id'], work_id=stage['work_id'],

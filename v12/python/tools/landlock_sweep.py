@@ -8,9 +8,14 @@ TMPDIR, only the adapter's declared environment keys) and enforces it before
 exec. A gate that fails inside the boundary is retried once without it so a
 pre-existing container failure is never attributed to isolation.
 
-The driver writes one JSON document per sweep; `evidence/landlock-sweep.json`
-is the recorded acceptance artifact. Logs stay under the scratch root, never in
-the checkout; the document retains a bounded tail per failing gate.
+The driver writes one JSON document per sweep. 00G: inside a worker (where
+`/baton/out` exists) it defaults to `/baton/out/attachments/landlock-sweep.json`,
+which the worker lists in `response.json` so the manager retains it by digest;
+generated evidence never enters the source proposal. Elsewhere `--output` is
+required: a host-committed record (for example
+`v12/python/evidence/landlock-sweep.json`) is a deliberate, explicit host act.
+Logs stay under the scratch root, never in the checkout; the document retains a
+bounded tail per failing gate.
 """
 import argparse
 import json
@@ -24,6 +29,9 @@ import tempfile
 import time
 
 REPO = Path(__file__).resolve().parents[3]
+# The worker response root (baton_v12.worker_response.ROOT); a module constant
+# so tests can model a worker-like layout without a container.
+WORKER_OUT = "/baton/out"
 # The worker images' credential roots, and -- because the boundary now denies
 # credentials ONLY (03Q round 3) -- the invoking user's own provider homes,
 # broker root and other login stores, so a confined host sweep never reads a
@@ -284,7 +292,7 @@ def _drive(options):
         "jobs": options.jobs,
         "timeout_seconds": options.timeout,
         "seconds": round(time.monotonic() - started, 3),
-        "source": _source_identity(),
+        "source": _source_identity(options.output),
         "gates": [results[gate] for gate in gates],
         "excluded": [{"gate": gate, "cause": options.exclude_reason} for gate in excluded],
         "passed": sum(1 for record in results.values() if record["ok"]),
@@ -297,7 +305,7 @@ def _drive(options):
     return 0 if not document["failed"] else 1
 
 
-def _source_identity():
+def _source_identity(output=None):
     """HEAD plus a digest of the uncommitted change set the gates ran on.
 
     A sweep of a candidate applied over a base must name both: HEAD alone
@@ -306,6 +314,11 @@ def _source_identity():
     """
     import hashlib
     evidence = "v12/python/evidence/landlock-sweep.json"
+    if output is not None:
+        try:
+            evidence = str(Path(output).resolve().relative_to(REPO))
+        except ValueError:
+            pass
     try:
         head = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"],
                               capture_output=True, text=True, timeout=30)
@@ -331,13 +344,36 @@ def _source_identity():
             "changed_paths": len(changed)}
 
 
+def _default_output():
+    """Inside a worker: its response attachments; elsewhere none (explicit)."""
+    if not os.path.isdir(WORKER_OUT):
+        return None
+    attachments = Path(WORKER_OUT, "attachments")
+    attachments.mkdir(exist_ok=True)
+    return str(attachments / "landlock-sweep.json")
+
+
+def _host_command(options):
+    """The exact pasteable host command, keeping the caller's --group/--root."""
+    import shlex
+    argv = ["python3", "-B", str(REPO / "v12/python/tools/landlock_sweep.py")]
+    if options.group:
+        argv += ["--group", options.group]
+    if options.root:
+        argv += ["--root", options.root]
+    argv += ["--output", str(REPO / "v12/python/evidence/landlock-sweep.json")]
+    return shlex.join(argv)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gate", help="run exactly one gate and write --report")
     parser.add_argument("--report", help="single-gate JSON report path")
     parser.add_argument("--group", help="run one whole test group confined; write --output")
     parser.add_argument("--root", default=None, help="scratch root for homes and logs")
-    parser.add_argument("--output", default=str(REPO / "v12/python/evidence/landlock-sweep.json"))
+    parser.add_argument("--output", default=None,
+                        help="sweep document path; defaults to the worker's response attachments "
+                             "inside a worker, and is required elsewhere (a host record is explicit)")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--timeout", type=int, default=1800)
     parser.add_argument("--no-isolation", action="store_true")
@@ -349,6 +385,11 @@ def main(argv=None):
         if not options.report:
             parser.error("--gate requires --report")
         return _single(options)
+    if options.output is None:
+        options.output = _default_output()
+        if options.output is None:
+            parser.error("--output is required outside a worker (a host-committed record is a "
+                         "deliberate host act); run: " + _host_command(options))
     options.root = _scratch_root(options.root)
     if options.group:
         return _group(options)

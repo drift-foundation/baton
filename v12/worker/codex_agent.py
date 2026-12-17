@@ -51,22 +51,27 @@ class CodexAgent(ClaudeAgent):
             raise TaskRefusal("Codex requires its selected exact CLI build")
         return selected
 
-    def provider_argv(self, prompt, *, model=None, service_tier=SELECTED):
+    def provider_argv(self, prompt, *, model=None, service_tier=SELECTED, reasoning_level=SELECTED):
         prompt = prompt_operand(prompt)
-        # A worker that has seen its launch takes the tier from the validated
-        # selection and nowhere else. A detached caller (the qualification
-        # launcher) names it explicitly; None there means no tier.
+        # A worker that has seen its launch takes the tier (and 05Q, the
+        # reasoning level) from the validated selection and nowhere else. A
+        # detached caller (the qualification launcher) names them explicitly;
+        # None there means none.
         launched = model is None or getattr(self, "_seen", None) is not None
         if service_tier is not SELECTED and launched:
             raise TaskRefusal("Codex takes its service tier from the selection, not from an operand")
+        if reasoning_level is not SELECTED and launched:
+            raise TaskRefusal("Codex takes its reasoning level from the selection, not from an operand")
         if launched:
             # The shared runner first asks for argv without its model
             # argument. Resolve the same validated selection, never a default.
             chosen = self._provider_selection()["contract"]["selection"]
             model = chosen["requested_model"] if model is None else model
             service_tier = chosen.get("service_tier")
-        elif service_tier is SELECTED:
-            service_tier = None
+            reasoning_level = chosen.get("reasoning_level")
+        else:
+            service_tier = None if service_tier is SELECTED else service_tier
+            reasoning_level = None if reasoning_level is SELECTED else reasoning_level
         if (type(model) is not str or not model or len(model) > 256
                 or model.startswith("-") or any(ord(char) < 32 for char in model)):
             raise TaskRefusal("Codex requires an explicit bounded model selector")
@@ -75,7 +80,11 @@ class CodexAgent(ClaudeAgent):
             extra = provider_policy.service_tier_arguments(self.provider_program, chosen["cli_build"] if launched else CLI_BUILD, service_tier)
         except ValueError as failure:
             raise TaskRefusal("Codex has no realization for the selected service tier") from failure
-        return [self.provider_program, *self.provider_arguments, "--model", model, *extra, prompt]
+        try:
+            level = provider_policy.reasoning_level_arguments(self.provider_program, reasoning_level)
+        except ValueError as failure:
+            raise TaskRefusal("Codex has no realization for the selected reasoning level") from failure
+        return [self.provider_program, *self.provider_arguments, "--model", model, *level, *extra, prompt]
 
     def invoke_provider(self, *, prompt, room, seen=None, outcomes=None):
         # R1 applies before even preparing a home, not just at argv creation.

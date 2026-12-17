@@ -60,8 +60,9 @@ def _parser(prog, *, revise):
                         + ('; omitted keeps the current objective' if revise else ''))
     command_errors.request_id(parser)
     # 05C (SCH-3c): the owner's starting cost tier and the Job's reserved task kind.
-    parser.add_argument('--tier', type=int, help='the starting cost tier (1 cheap and fast .. the model catalog\'s '
-                        'highest); omitted, a design phase\'s proposal or 1. An owner tier always wins'
+    parser.add_argument('--tier', type=int, help='the starting cost tier (1 everyday, 2 strong, 3 hard, or any tier the '
+                        'instance\'s model catalog places, 0 included); omitted, a design phase\'s proposal or the instance\'s start tier (the catalog\'s everyday tier). '
+                        'An owner tier always wins, and is how a Job asks for a lower tier'
                         + ('; omitted keeps the current one' if revise else ''))
     parser.add_argument('--fit', help='the Job\'s task kind, a short slug (reserved: shown, not yet used to pick '
                         'workers)' + ('; omitted keeps the current one' if revise else ''))
@@ -205,15 +206,89 @@ def _open(selector_path):
     return selector_path, owner, Authority.open(places['authority_store'], expected_authority_uuid=selector['authority_uuid'])
 
 
-def capture_one(authority, owner, entry):
-    """('created' | 'replayed', receipt) for one checked entry."""
-    project, source = select_project(authority, owner, entry['project'])
-    work_id = authority.authority_uuid[:8] + '-W' + str(UUID(entry['request_id']).int)
-    existed = authority.work_capture(work_id) is not None
-    receipt = authority.capture_work(owner, project_uuid=project, source=source, display_name=entry['title'],
-                                     objective=entry['objective'], operation_id=entry['request_id'],
-                                     labels=tuple(entry['labels']))
-    return ('replayed' if existed else 'created'), receipt
+def _work_of(authority, request_id):
+    """The Job a `job create` request id names (the Authority's own rule)."""
+    return authority.authority_uuid[:8] + '-W' + str(UUID(request_id).int)
+
+
+# Owner ruling 2026-12-16 (05Q review r6): ONE REQUEST ID, ONE COMPLETE
+# REQUEST (`tools/owner_request.py`). The canonical argument set of each
+# command, every omitted argument spelled None, and how a refusal names each.
+CREATE_FLAGS = dict(project='--project', title='--title', objective='--objective', labels='--label', tier='--tier', fit='--fit')
+REVISE_FLAGS = dict(job='the Job (J)', title='--title', objective='--objective', tier='--tier', fit='--fit')
+
+
+def _earlier_records(jobs, request_id):
+    """What a build before request bindings journalled in the Job store under
+    this request id (`verb`, `work_id`, `tier`, `fit`), or None."""
+    from baton_v12.job_manager import cost_tier
+    held = cost_tier.requested(jobs.store, request_id)
+    one = held['tier'] or held['fit']
+    if one is None:
+        return None
+    return dict(verb=one.get('origin'), work_id=one.get('work_id'), tier=(held['tier'] or {}).get('tier'),
+                fit=(held['fit'] or {}).get('fit'))
+
+
+def _earlier_create(authority, jobs, work_id, entry):
+    """`job create` as a build before bindings journalled it: the capture
+    under the bare request id (title, objective, labels, the RESOLVED
+    project) and the Job's tier and kind records. Whether --project was
+    named or defaulted was not recorded, so only a --project naming another
+    project differs."""
+    records = _earlier_records(jobs, entry['request_id'])
+
+    def earlier(acts):
+        act = acts.get('ID')
+        if (act is not None and act['kind'] != 'work-capture') or (act is None and acts):
+            return None
+        if records is not None and (records['verb'], records['work_id']) != ('job create', work_id):
+            return dict(verb=records['verb'], arguments={}, completed=True)
+        if act is None and records is None:
+            return None
+        known = dict(tier=records['tier'] if records else None, fit=records['fit'] if records else None)
+        if act is not None:
+            operands = act['operands']
+            known.update(title=operands['display_name'], objective=operands['objective'], labels=operands['labels'])
+            names = {operands['project_uuid']} | {row['display_name'] for row in authority.catalog_projects()
+                                                  if row['project_uuid'] == operands['project_uuid']}
+            if entry['project'] is not None and entry['project'] not in names:
+                known['project'] = operands['project_uuid']
+        return dict(verb='job create', arguments=known, completed=act is not None)
+    return earlier
+
+
+def _earlier_revise(jobs, request_id):
+    """`job revise` as a build before bindings journalled it: the objective
+    revision under the bare request id, and the Job's tier and kind records
+    (a tier/kind-only revision journalled nothing else)."""
+    records = _earlier_records(jobs, request_id)
+
+    def earlier(acts):
+        act = acts.get('ID')
+        if (act is not None and act['kind'] != 'work-objective-revise') or (act is None and acts):
+            return None
+        if records is not None and records['verb'] != 'job revise':
+            return dict(verb=records['verb'], arguments={}, completed=True)
+        if act is None and records is None:
+            return None
+        operands = act['operands'] if act is not None else {}
+        return dict(verb='job revise', completed=True, arguments=dict(
+            job=operands.get('work_id') or records['work_id'], title=operands.get('display_name'),
+            objective=operands.get('objective'), tier=records['tier'] if records else None,
+            fit=records['fit'] if records else None))
+    return earlier
+
+
+def _asked(held, work_id, request_id):
+    """The tier and kind a bound request asked, with the scale facts proved
+    when it was bound: what `cost_tier.record_asked` journals. None when it
+    asked neither."""
+    asked = held['arguments']
+    if asked.get('tier') is None and asked.get('fit') is None:
+        return None
+    return dict(held.get('attached') or {}, work_id=work_id, request_id=request_id, origin=held['verb'],
+                tier=asked.get('tier'), fit=asked.get('fit'))
 
 
 def _line(state, receipt, selector_path):
@@ -242,20 +317,50 @@ def create_main(argv, *, prog='baton-v12-stack job create', stream=None):
             raise command_errors.CommandRefusal(prog + ' requires ' + ', '.join(missing) + ' (or --from FILE)')
         entries = [_entry(dict(title=args.title, objective=args.objective, request_id=args.request_id,
                                labels=args.labels, project=args.project), 'job create')]
-    _check_tier_fit(args)
+    from baton_v12.contracts import ContractRefusal
+    from tools import owner_request
     selector_path, owner, opened = _open(args.instance)
     results, refused = [], 0
-    with opened as authority:
+    with opened as authority, _Jobs(selector_path) as jobs:
         for entry in entries:
             try:
-                state, receipt = capture_one(authority, owner, entry)
-                tiered = _record_tier_fit(selector_path, receipt['work_id'], args, 'job create')
-                results.append(dict(state=state, request_id=entry['request_id'], receipt=dict(receipt, **tiered)))
-            except Refusal as exc:
+                # Owner ruling 2026-12-16 (05Q review r6). AUTHENTICATED
+                # (`_open`), THEN THE WHOLE REQUEST IS MATCHED, THEN CURRENT
+                # STATE. Nothing is journalled and nothing current is read
+                # before the Authority answers what this request id is. An
+                # id bound to exactly this request returns its receipt; one
+                # that means anything else refuses, writing nothing; only a
+                # NEW action is checked (catalog, kinds, projects) and it is
+                # bound in the Authority transaction that captures the Job.
+                from baton_v12.authority.labels import canonical_label_set
+                request_id, work_id = entry['request_id'], _work_of(authority, entry['request_id'])
+                request = dict(request_id=request_id, verb='job create', flags=CREATE_FLAGS,
+                               arguments=dict(project=entry['project'], title=entry['title'], objective=entry['objective'],
+                                              labels=list(canonical_label_set(entry['labels'])), tier=args.tier, fit=args.fit),
+                               earlier=_earlier_create(authority, jobs, work_id, entry))
+                held = owner_request.matched(authority, owner, **request)
+                receipt = authority.operation_result(request_id) if held is not None else None
+                if receipt is not None:
+                    state = 'replayed'
+                else:
+                    attached = _checked(jobs, args, held)
+                    project, source = select_project(authority, owner, entry['project'])
+                    act = lambda: authority.capture_work(owner, project_uuid=project, source=source, display_name=entry['title'],
+                                                         objective=entry['objective'], operation_id=request_id,
+                                                         labels=tuple(entry['labels']))
+                    held, created, receipt = owner_request.bound(authority, owner, **request, attached=attached, act=act)
+                    state = 'created' if created else 'replayed'
+                    receipt = receipt if created else authority.operation_result(request_id) or act()
+                results.append(dict(state=state, request_id=request_id,
+                                    receipt=dict(receipt, **_recorded(jobs, _asked(held, work_id, request_id)))))
+            except (Refusal, ContractRefusal) as exc:
+                said = exc.message if isinstance(exc, ContractRefusal) else str(exc)
                 if args.source_file is None:
+                    if isinstance(exc, ContractRefusal):
+                        raise command_errors.CommandRefusal(said + '; nothing was recorded') from exc
                     raise
                 refused += 1
-                results.append(dict(state='refused', request_id=entry['request_id'], title=entry['title'], reason=str(exc)))
+                results.append(dict(state='refused', request_id=entry['request_id'], title=entry['title'], reason=said))
     for result in results:
         if args.json:
             continue
@@ -280,15 +385,42 @@ def revise_main(argv, *, prog='baton-v12-stack job revise', stream=None):
     if args.title is None and args.objective is None and args.tier is None and args.fit is None:
         raise command_errors.CommandRefusal(prog + ' requires --title, --objective, --tier or --fit')
     _request_id(args.request_id, prog)
-    _check_tier_fit(args)
+    from baton_v12.contracts import ContractRefusal
+    from tools import owner_request
     selector_path, owner, opened = _open(args.instance)
-    with opened as authority:
-        if args.title is None and args.objective is None:
-            receipt = _parked(authority, args.work, selector_path)
-        else:
-            receipt = authority.revise_work(owner, work=args.work, operation_id=args.request_id,
-                                            display_name=args.title, objective=args.objective)
-    receipt = dict(receipt, **_record_tier_fit(selector_path, receipt['work_id'], args, 'job revise'))
+    textual = args.title is not None or args.objective is not None
+    with opened as authority, _Jobs(selector_path) as jobs:
+        try:
+            # Owner ruling 2026-12-16 (05Q review r6): authenticated, then
+            # the whole request is matched in one Authority transaction,
+            # then current state. An id bound to exactly this request
+            # returns its receipt whatever became of the Job since
+            # (scheduled, no longer parked, another catalog); one that
+            # means another command or other arguments refuses and nothing
+            # is written; only a NEW revision is checked, and it is bound in
+            # the Authority transaction that revises (or, for a tier/kind-
+            # only one, that proves the Job is still parked).
+            work_id = authority.resolve_work(args.work)
+            shown = dict(work_id=work_id, display_id=authority.work_display_id(work_id))
+            request = dict(request_id=args.request_id, verb='job revise', flags=REVISE_FLAGS,
+                           arguments=dict(job=work_id, title=args.title, objective=args.objective, tier=args.tier, fit=args.fit),
+                           earlier=_earlier_revise(jobs, args.request_id))
+            if textual:
+                act = lambda: authority.revise_work(owner, work=work_id, operation_id=args.request_id,
+                                                    display_name=args.title, objective=args.objective)
+            else:
+                act = lambda: _parked(authority, work_id, selector_path)
+            held = owner_request.matched(authority, owner, **request)
+            receipt = (authority.operation_result(args.request_id) if textual else shown) if held is not None else None
+            if receipt is None:
+                if not textual:
+                    _parked(authority, work_id, selector_path)
+                held, created, receipt = owner_request.bound(authority, owner, **request, attached=_checked(jobs, args, held),
+                                                             act=act)
+                receipt = receipt if created else (authority.operation_result(args.request_id) or act() if textual else shown)
+            receipt = dict(receipt, **_recorded(jobs, _asked(held, work_id, args.request_id)))
+        except ContractRefusal as refusal:
+            raise command_errors.CommandRefusal(refusal.message + '; nothing was recorded') from refusal
     if args.json:
         print(json.dumps(receipt, sort_keys=True), file=stream)
     elif args.title is None and args.objective is None:
@@ -306,17 +438,80 @@ def revise_main(argv, *, prog='baton-v12-stack job revise', stream=None):
 
 # -- 05C (SCH-3c): the owner's starting tier and the reserved task kind --------
 
-def _check_tier_fit(args):
-    """Refused before anything is recorded."""
-    from baton_v12.contracts import ContractRefusal
+class _Jobs:
+    """The instance's Job store for one command: opened when it exists, and
+    created only when a tier or kind is about to be recorded (a refused
+    request leaves no store behind)."""
+
+    def __init__(self, selector_path):
+        from contextlib import ExitStack
+        from tools import instance
+        self.selector, self.store, self._opened = instance.read(selector_path), None, ExitStack()
+
+    def __enter__(self):
+        import os
+        if os.path.exists(self.selector['job_store']):
+            self.ensure()
+        return self
+
+    def __exit__(self, *raised):
+        self._opened.close()
+
+    def ensure(self):
+        if self.store is None:
+            from baton_v12.job_manager import JobStore
+            from tools.job_manager import _utc_clock
+            self.store = self._opened.enter_context(JobStore.open(
+                self.selector['job_store'], authority_uuid=self.selector['authority_uuid'],
+                incarnation='owner-job-tier', clock=_utc_clock()))
+        return self.store
+
+
+def _checked(jobs, args, held):
+    """THE CURRENT-STATE CHECKS OF A NEW ACTION, made after the request was
+    matched and before it is bound: the kind against the catalog's kinds;
+    the tier against THE ONE SCALE it is recorded under
+    (`cost_tier.owner_scale` -- 05Q review r3, r4 (a) and owner ruling R2).
+    Returns the scale facts the binding keeps, so an exact retry journals
+    the tier without asking again; None when no tier is named. `held`: a
+    request a build before bindings left unfinished keeps the tier it
+    already recorded."""
     from baton_v12.job_manager import cost_tier
-    try:
-        if args.tier is not None:
-            cost_tier.check_tier(args.tier)
-        if args.fit is not None:
-            cost_tier.check_fit(args.fit)
-    except ContractRefusal as refusal:
-        raise command_errors.CommandRefusal(refusal.message + '; nothing was recorded') from refusal
+    from tools import pool
+    if held is not None:
+        return None
+    if args.fit is not None:
+        cost_tier.check_fit(args.fit)
+    if args.tier is None:
+        return None
+    destination = jobs.selector['destination']
+    rerun = 'rerun this command (nothing was recorded, so the same --request-id is still unused)'
+    scale = cost_tier.owner_scale(jobs.store, destination, rerun=rerun,
+                                  configured=lambda: pool.configured_scale(destination, store=jobs.store))
+    cost_tier.check_tier(args.tier, tiers=scale['tiers'])
+    return dict(catalog_version=scale['version'],
+                **({'awaits_generation': scale['awaits_generation']} if scale.get('awaits_generation') else {}))
+
+
+def _recorded(jobs, held):
+    """The receipt members of what the request asked: its tier and kind
+    records, journalled in one act or replayed; {} when it asked neither."""
+    if held is None:
+        return {}
+    from baton_v12.job_manager import cost_tier
+    store = jobs.ensure()
+    tier, fit = cost_tier.record_asked(store, held)
+    recorded = {}
+    if tier is not None:
+        recorded['tier'] = tier['tier']
+        waiting = cost_tier.awaited(store, held['work_id'])
+        if waiting is not None and waiting.get('request_id') == held['request_id']:
+            # Review r4 (a): accepted for the refreshed pool; applied
+            # once the next start activates it.
+            recorded['tier_awaits_pool_generation'] = waiting['awaits_generation']
+    if fit is not None:
+        recorded['fit'] = fit['fit']
+    return recorded
 
 
 def _parked(authority, work, selector_path):
@@ -334,28 +529,11 @@ def _parked(authority, work, selector_path):
     return dict(work_id=work_id, display_id=authority.work_display_id(work_id))
 
 
-def _record_tier_fit(selector_path, work_id, args, origin):
-    """Journal --tier/--fit in the Job store, keyed by the Job; {} when neither."""
-    if args.tier is None and args.fit is None:
-        return {}
-    from baton_v12.job_manager import JobStore, cost_tier
-    from tools import instance
-    from tools.job_manager import _utc_clock
-    selector = instance.read(selector_path)
-    recorded = {}
-    with JobStore.open(selector['job_store'], authority_uuid=selector['authority_uuid'],
-                       incarnation='owner-job-tier', clock=_utc_clock()) as store:
-        if args.tier is not None:
-            recorded['tier'] = cost_tier.record_owner_tier(store, work_id=work_id, tier=args.tier,
-                                                           request_id=args.request_id, origin=origin)['tier']
-        if args.fit is not None:
-            recorded['fit'] = cost_tier.record_fit(store, work_id=work_id, fit=args.fit,
-                                                   request_id=args.request_id, origin=origin)['fit']
-    return recorded
-
-
 def _tier_fit_text(receipt):
-    said = (('; starting cost tier ' + str(receipt['tier'])) if 'tier' in receipt else '') \
+    said = (('; starting cost tier ' + str(receipt['tier'])
+             + (' (recorded for the refreshed pool generation ' + str(receipt['tier_awaits_pool_generation'])
+                + ': its Runs start once the next stack start activates it)' if 'tier_awaits_pool_generation' in receipt else ''))
+            if 'tier' in receipt else '') \
         + (('; task kind ' + str(receipt['fit'])) if 'fit' in receipt else '')
     return said
 

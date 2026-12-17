@@ -1097,6 +1097,54 @@ MAX_FEEDBACK_BYTES = 32768
 MAX_REPORT_BYTES = 1 << 20
 
 
+# Job 05H: EVERY ATTACHMENT OF THE GOVERNING REVIEW reaches the correction,
+# read-only beside the task and bound by digest. The bounds are the uniform
+# response contract's (DESIGN "Uniform worker response"), so a review that
+# could be published can always be delivered; past them the delivery refuses
+# with its fix and never truncates.
+CORRECTION_ATTACHMENTS_DOCUMENT = "correction-attachments.json"
+CORRECTION_ATTACHMENTS_SCHEMA = "baton.correction-attachments/1"
+CORRECTION_ATTACHMENTS_MEMBERS = ("schema", "attempt_id", "verdict_id",
+                                  "attachments")
+CORRECTION_ATTACHMENT_MEMBERS = ("name", "path", "digest", "bytes")
+CORRECTION_ATTACHMENT_FILE = "correction-attachment-{:03d}.bin"
+CORRECTION_INPUT_PREFIX = "/input/"
+MAX_CORRECTION_ATTACHMENTS = worker_response.MAX_ENTRIES
+MAX_CORRECTION_ATTACHMENT_BYTES = worker_response.MAX_FILE
+MAX_CORRECTION_ATTACHMENTS_TOTAL = worker_response.MAX_TOTAL
+CORRECTION_ANSWERS = "attachments/correction-answers.md"
+CORRECTION_ATTACHMENTS_DELIVERY_KIND = "correction-attachments.delivered"
+# The exit of every 05H refusal that only a new Run resolves. The host seams
+# (`StageComposition`) that reach these refusals replace it with the same
+# commands filled in for the refused Job and Run; this generic wording stands
+# only for a caller that knows neither.
+CORRECTION_EXIT = ("fix: cancel the Job's current Run with `baton-v12-stack job "
+                   "cancel`, then replace it with `baton-v12-stack job "
+                   "replace-run`")
+
+
+def _correction_sections(attachments):
+    """The attachment listing and the answer instruction a correction prompt
+    ends with -- the worker's `_correction_sections` is its asserted twin."""
+    if type(attachments) is not list:
+        _refuse("correction attachments are a list")
+    if attachments:
+        listing = ("\nTHE REVIEW'S ATTACHMENTS, delivered read-only; each file is "
+                   "bound to the SHA-256 digest shown. The findings may cite them "
+                   "by their attachment name. Read every one before you revise:\n"
+                   + "".join(f"  {one['name']}: {one['path']} ({one['bytes']} bytes, "
+                             f"{one['digest']})\n" for one in attachments))
+    else:
+        listing = ("\nTHE REVIEW'S ATTACHMENTS: the review delivered none; the "
+                   "findings above are the whole review.\n")
+    return (listing
+            + f"\nAnswer every finding in your handoff: write /baton/out/"
+              f"{CORRECTION_ANSWERS} with one entry per finding, each marked "
+              f"either fixed (what you changed and where) or disputed (why it "
+              f"does not apply), and list \"{CORRECTION_ANSWERS}\" in the "
+              f"attachments of response.json.\n")
+
+
 def context_prompt(task, feedback=None):
     """The image's deterministic implementation prompt, without importing it.
 
@@ -1143,6 +1191,13 @@ def correction_feedback_of(control, jobs, attempt_id):
     the verdict's own retained accepted custody, held to the frozen result
     manifest's bytes and digest before one byte is trusted.
     """
+    return _verdict_findings(control, _restore_verdict(control, jobs,
+                                                       attempt_id)[1])
+
+
+def _restore_verdict(control, jobs, attempt_id):
+    """`(verdict_id, verdict)` that opened this restore, by the admission's
+    own provenance (`correction_feedback_of`)."""
     chain, admitted = _use(control, attempt_id)
     facts = admitted["payload"]
     if facts["mode"] != "restore":
@@ -1166,7 +1221,7 @@ def correction_feedback_of(control, jobs, attempt_id):
             or verdict["line_id"] != facts["identity"]["line_id"] \
             or verdict["disposition"] != "changes-requested":
         _refuse("correction verdict disagrees with this restore")
-    return _verdict_findings(control, verdict)
+    return operands["verdict_id"], verdict
 
 
 def _verdict_findings(control, verdict):
@@ -1231,6 +1286,165 @@ def _verdict_findings(control, verdict):
     if len(report["findings"].encode("utf-8")) > MAX_FEEDBACK_BYTES:
         _refuse("the retained review findings exceed the feedback bound")
     return report["findings"]
+
+
+def _verdict_attachments(control, verdict):
+    """Every attachment the verdict's review response published, as
+    `[(name, bytes)]` in the response's own order.
+
+    Job 05H. The 001 field run: the review wrote a one-paragraph findings
+    text ending "See attachments/review.md", and the correction was handed
+    the paragraph alone. The bytes come from the review attempt's sealed
+    response custody, named by its frozen result manifest's worker-response
+    claim and held to each recorded digest -- the same proof
+    `review_response.files_for` gives the producer's evidence -- never from
+    the reviewer's mutable response room. A review frozen before the
+    response contract carries no claim and had no attachments to deliver.
+    """
+    from . import review_response
+    retained = verdict["review_result"]
+    result = manifests.load_manifest(control, retained["manifest_digest"],
+                                     "resultManifest")
+    claims = [one["result_metadata"][worker_response.SCHEMA]
+              for one in result["outputs"]
+              if worker_response.SCHEMA in (one.get("result_metadata") or {})]
+    if not claims:
+        return []
+    if len(claims) != 1 or type(claims[0]) is not dict:
+        _refuse("the review result carries no single response claim")
+    claim = claims[0]
+    if worker_response.NAME not in claim:
+        _refuse("the review response claim names no response document")
+    producer = retained["attempt_id"]
+    evidence = {one["artifact"]["artifact_id"]: one["artifact"]
+                for one in result.get("evidence") or []}
+    artifacts = {}
+    for index, (name, expected) in enumerate(sorted(claim.items())):
+        artifact = evidence.get(f"{producer}:response-{index}")
+        if artifact is None or artifact["content_digest"] != expected:
+            _refuse("the review's sealed response custody is incomplete")
+        artifacts[name] = artifact
+    names = [one for one in sorted(claim) if one != worker_response.NAME]
+    sizes = [artifacts[one]["bytes"] for one in names]
+    if len(names) > MAX_CORRECTION_ATTACHMENTS \
+            or any(type(one) is not int or one > MAX_CORRECTION_ATTACHMENT_BYTES
+                   for one in sizes) \
+            or sum(sizes) > MAX_CORRECTION_ATTACHMENTS_TOTAL:
+        _refuse(f"the review's attachments exceed the correction delivery "
+                f"bound ({MAX_CORRECTION_ATTACHMENTS} files, "
+                f"{MAX_CORRECTION_ATTACHMENT_BYTES} bytes each, "
+                f"{MAX_CORRECTION_ATTACHMENTS_TOTAL} bytes in all); a "
+                f"correction is never handed part of a review. Fix: rerun the "
+                f"review with `baton-v12-stack run start-phase RUN --phase "
+                f"review`, or direct the correction with `baton-v12-stack run "
+                f"thread ruling RUN`")
+
+    def read(name, limit):
+        if name not in artifacts:
+            _refuse("the review response lists an attachment it did not seal")
+        try:
+            return review_response._read(artifacts[name], limit)
+        except ContractRefusal:
+            _refuse("a review attachment differs from its sealed custody")
+    try:
+        response, files = worker_response.collect_retained(read, ("review",))
+    except worker_response.Refusal:
+        _refuse("the review's retained response does not satisfy its contract")
+    if response["outcome"] != "review" \
+            or worker_response.manifest(files) != claim:
+        _refuse("the review's retained response disagrees with its claim")
+    return [(name, files[name]) for name in response["attachments"]]
+
+
+def _attachments_document(*, attempt_id, verdict_id, attachments):
+    """The one correction attachments document and its delivered files."""
+    entries, files = [], {}
+    for index, (name, raw) in enumerate(attachments):
+        place = CORRECTION_ATTACHMENT_FILE.format(index)
+        files[place] = raw
+        entries.append({"name": name, "path": CORRECTION_INPUT_PREFIX + place,
+                        "digest": digest_of_bytes(raw), "bytes": len(raw)})
+    document = {"schema": CORRECTION_ATTACHMENTS_SCHEMA,
+                "attempt_id": attempt_id, "verdict_id": verdict_id,
+                "attachments": entries}
+    return document, files
+
+
+def _record_attachments_delivery(control, document):
+    """Journal WHICH REVIEW FILES THIS ATTEMPT WAS GIVEN, by digest, before it
+    runs. A replay of the same document is a no-op; another one under the
+    same attempt collides, so the fresh composition and a restore's binding
+    can never hand one attempt two different sets."""
+    if type(document) is not dict \
+            or set(document) != set(CORRECTION_ATTACHMENTS_MEMBERS) \
+            or document["schema"] != CORRECTION_ATTACHMENTS_SCHEMA:
+        _refuse("an attachments delivery records one attachments document")
+    held = correction_attachments_of(control, document["attempt_id"])
+    if held is not None and held != document:
+        _refuse("this attempt was already given another set of review "
+                "attachments; " + CORRECTION_EXIT)
+    return control.transact(
+        _id("correction-attachments", document["attempt_id"]),
+        CORRECTION_ATTACHMENTS_DELIVERY_KIND,
+        manager_signature(CORRECTION_ATTACHMENTS_DELIVERY_KIND, document),
+        lambda _connection: dict(document))
+
+
+def correction_attachments_of(control, attempt_id):
+    """The attachments document this attempt was delivered, or `None`."""
+    _text(attempt_id)
+    row = control.operation_record(_id("correction-attachments", attempt_id))
+    if row is None:
+        return None
+    if row["state"] != "committed" \
+            or row["kind"] != CORRECTION_ATTACHMENTS_DELIVERY_KIND:
+        _refuse("correction attachments delivery is not committed")
+    document = json.loads(row["result"])
+    if document.get("attempt_id") != attempt_id \
+            or row["signature"] != manager_signature(
+                CORRECTION_ATTACHMENTS_DELIVERY_KIND, document):
+        _refuse("correction attachments journal disagrees")
+    return document
+
+
+def _delivered_attachments(control, *, attempt_id, verdict_id, verdict):
+    """Compose, journal and answer `(document, files)` for one correction."""
+    document, files = _attachments_document(
+        attempt_id=attempt_id, verdict_id=verdict_id,
+        attachments=_verdict_attachments(control, verdict))
+    _record_attachments_delivery(control, document)
+    files[CORRECTION_ATTACHMENTS_DOCUMENT] = (
+        json.dumps(document, sort_keys=True) + "\n").encode("utf-8")
+    return document, files
+
+
+def correction_attachment_files_for(control, jobs, *, job_id, attempt_id,
+                                    episode):
+    """Job 05H: the input-root files of an implementation attempt in a
+    correction round -- the attachments document and every review
+    attachment -- or `{}` for an attempt in no correction round.
+
+    ONE RESOLUTION FOR EVERY KIND OF CORRECTION. The governing verdict is
+    `_governing_correction`'s, so a fresh, re-offered, restarted or
+    restored attempt and the owner's continue after a correction hold are
+    all given the files of the same verdict their findings come from; a
+    restore's binding journals the same document from its own provenance
+    and a disagreement collides instead of reaching the provider."""
+    _text(job_id)
+    _text(attempt_id)
+    if type(episode) is not int or type(episode) is bool or episode < 1:
+        _refuse("an episode number is a positive integer")
+    governing = _governing_correction(jobs, job_id=job_id, episode=episode)
+    if governing is None:
+        return {}
+    verdict = review_cycles.verdict_of(control, governing["verdict_id"])
+    if verdict["checkpoint_id"] != governing["checkpoint_id"] \
+            or verdict["line_id"] != governing["line_id"] \
+            or verdict["disposition"] != "changes-requested":
+        _refuse("correction verdict disagrees with this correction round")
+    return _delivered_attachments(control, attempt_id=attempt_id,
+                                  verdict_id=governing["verdict_id"],
+                                  verdict=verdict)[1]
 
 
 # -- Job 053: the fresh correction path --------------------------------------
@@ -1432,6 +1646,18 @@ def context_invocation_of(control, attempt_id):
     return value
 
 
+def _unjournalled_restore(control, attempt_id):
+    """Job 05H: `None` -- the findings-only prompt -- for a restore with no
+    journalled attachments, only when its binding was committed before 05H
+    (the input root is composed, and journals its attachments, before any
+    binding from 05H on). Otherwise refuse, naming the exit."""
+    if context_invocation_of(control, attempt_id) is None:
+        _refuse("this restored correction has no journalled review attachments "
+                "and no binding made before Job 05H; a correction never runs "
+                "on part of its review; " + CORRECTION_EXIT)
+    return None
+
+
 def bind_context_invocation(control, jobs, authority, *, attempt_id, writer_id, profile_digest, task_bytes):
     if type(task_bytes) is not bytes or len(task_bytes) > 65536:
         _refuse("serving task exceeds its bound")
@@ -1456,9 +1682,31 @@ def bind_context_invocation(control, jobs, authority, *, attempt_id, writer_id, 
     # newer report can never overwrite a previously bound use, because the
     # committed invocation's prompt digest is what every later reader and
     # the worker itself hold the composition to.
-    feedback = correction_feedback_of(control, jobs, attempt_id) \
-        if facts["mode"] == "restore" else None
-    prompt = context_prompt(task, feedback)
+    feedback = attachments = None
+    if facts["mode"] == "restore":
+        # Job 05H: AND EVERY ATTACHMENT OF THAT VERDICT, named in the bound
+        # prompt so the digests hold the set too. The input root is composed
+        # BEFORE this binding and journals what it delivered; the prompt lists
+        # exactly that journal. No journal is legitimate ONLY for a binding
+        # committed before 05H (`_unjournalled_restore`): it replays its
+        # findings-only prompt instead of refusing. Anything else fails closed.
+        verdict_id, verdict = _restore_verdict(control, jobs, attempt_id)
+        feedback = _verdict_findings(control, verdict)
+        delivered = correction_attachments_of(control, attempt_id)
+        if delivered is not None:
+            taken = boundaries.document(
+                delivered, "a correction attachments document",
+                required=CORRECTION_ATTACHMENTS_MEMBERS)
+            if taken["verdict_id"] != verdict_id:
+                _refuse("the delivered review attachments belong to another "
+                        "verdict than this restore; " + CORRECTION_EXIT)
+            attachments = taken["attachments"]
+        else:
+            attachments = _unjournalled_restore(control, attempt_id)
+    # Job 05H: a correction's prompt ends with the attachment listing and the
+    # answer instruction (the worker's `_prompt` composes the same bytes).
+    prompt = context_prompt(task, feedback) + (
+        "" if attachments is None else _correction_sections(attachments))
     value = dict(_invocation_base(control, admitted), task_digest=digest_of_bytes(task_bytes), prompt_digest=digest_of_bytes(prompt.encode()), argv_digest=digest(serving_argv(profile, facts, prompt)))
     # W236087, DESIGN DB-1/2/4: THE OWNER READING HAPPENS HERE, not in `commit`.
     # `commit` called `_facts` -- other stores, the Authority and two filesystem
@@ -1497,7 +1745,9 @@ def bind_context_invocation(control, jobs, authority, *, attempt_id, writer_id, 
         # composes to the COMMITTED prompt digest, and refuses anything
         # else rather than repairing it.
         if bound["prompt_digest"] != digest_of_bytes(
-                context_prompt(task, feedback).encode()):
+                (context_prompt(task, feedback) + (
+                    "" if attachments is None
+                    else _correction_sections(attachments))).encode()):
             _refuse("serving feedback disagrees with the committed binding")
         from .context_delivery import configured_context_storage, deliver_feedback
         deliver_feedback(control, configured_context_storage(control),

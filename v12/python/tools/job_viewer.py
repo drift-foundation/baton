@@ -276,6 +276,8 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
                      stale_seconds=stale_seconds)]
     from baton_v12.job_manager.admission_drain import summary
     lines.extend(summary(snapshot.document or {}))
+    # 05J round 9 (A7): open temp-space remainders no selected stage carries.
+    lines.extend(job_observation.temp_space_unattached_lines(snapshot.document or {}))
     # 03L: one row per Job, its current Run; earlier Runs are named under it.
     jobs, earlier = job_archive.current_runs(job_archive.select(snapshot.document or {}, (snapshot.document or {}).get("archive_filter", "visible")))
     if (snapshot.document or {}).get("project_filter"):
@@ -339,8 +341,12 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
             #
             # Keep timing and the phase identity in fixed columns. Positions
             # and evidence have their own lines so long words are not clipped.
+            # Workflow phase naming (verify-001): the row leads with the
+            # TEMPLATE'S phase name ("Design review", "Code implementation"),
+            # or the role-derived label for a Run without one; the stage id --
+            # which still spells the raw kind -- keeps the line's end.
             lines.append(
-                "  {kind:<16} {duration:<19} "
+                "  {phase_label:<21} {duration:<19} "
                 "activity {activity:<8} {stage_id}".format(**one)[:width])
             # BOUNDED AND ON ITS OWN LINE, for the reason the activity instant
             # is: it is the sentence a frozen duration under an open stage
@@ -371,7 +377,7 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
 
 
 def _banner(snapshot, now, wall_now=None, stale_seconds=None):
-    """The shared fifteen-second policy applies to every rendering."""
+    """The shared stale-age policy applies to every rendering."""
     said = _freshness(snapshot, now, wall_now=wall_now, stale_seconds=stale_seconds)
     return said if not snapshot.origin else said + "   [" + str(snapshot.origin) + "]"
 
@@ -454,7 +460,8 @@ def render_detail(snapshot, job_id, *, now, wall_now=None,
         lines.append("  STAGE " + one["stage_id"] + "  [" + one["position"] + "]")
         lines.extend("    " + line for line in job_observation.attempt_lines(one, detail=True))
         lines.extend("    " + line for line in one["facts"])
-        rows = [("job", one["work_id"]), ("role", one["role"]),
+        rows = [("job", one["work_id"]), ("phase", one["phase_label"]),
+                ("role", one["role"]),
                 ("dependencies", ", ".join(one["dependencies"]) or "none published"),
                 ("operation", one["operation"]), ("duration" if one["invocation"] else "", one["duration"])]
         if one["admission"] == "admitted":

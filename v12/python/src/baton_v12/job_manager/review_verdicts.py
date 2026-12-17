@@ -72,14 +72,21 @@ def matching(control, *, attempt_id, generation):
     # line's accepted, frozen current checkpoint with this exact accepted
     # verdict (`review_cycles.integration_checkpoint`). Anything it refuses or
     # does not answer is "not established", never "importable".
+    # 00G: a status read never reads retained evidence bytes. It reports a
+    # metadata-only custody fault scoped to this verdict; a faulted candidate
+    # is not importable, and the owner's import path revalidates the bytes.
     importable = False
+    fault = None
     if verdict["disposition"] == "accepted":
         try:
-            eligible = review_cycles.integration_checkpoint(control, attachment["line_id"])
+            eligible = review_cycles.integration_checkpoint(control, attachment["line_id"], retained=False)
         except ContractRefusal:
             eligible = None
         importable = (eligible is not None and eligible["verdict_id"] == verdict["verdict_id"])
-    return {"disposition": verdict["disposition"],
+        from baton_v12.worker_manager import review_response
+        fault = review_response.custody_fault(control, verdict["checkpoint_id"])
+        importable = importable and fault is None
+    found = {"disposition": verdict["disposition"],
             "verdict_id": verdict["verdict_id"],
             "attachment_id": verdict["attachment_id"],
             "attempt_id": attempt_id,
@@ -89,3 +96,6 @@ def matching(control, *, attempt_id, generation):
             "head_object": verdict.get("head_object"),
             "tree_object": verdict.get("tree_object"),
             "importable": importable}
+    if fault is not None:
+        found["retained_evidence_fault"] = fault
+    return found

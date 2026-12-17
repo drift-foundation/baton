@@ -24,7 +24,7 @@ names = [
     "tests.tools.test_job_tui.BackgroundRefresh.test_loading_is_replaced_by_success_or_initial_failure",
     "tests.tools.test_job_tui.BackgroundRefresh.test_blocked_failure_keeps_last_good_view_and_current_selection",
     "tests.tools.test_job_tui.BackgroundRefresh.test_curses_loop_navigates_and_quits_before_reader_is_released",
-    "tests.tools.test_job_tui.Freshness.test_case_07_stale_at_fifteen_seconds_on_both_screens_and_fresh_again",
+    "tests.tools.test_job_tui.Freshness.test_case_07_stale_at_thirty_seconds_on_both_screens_and_fresh_again",
     "tests.tools.test_job_tui.Freshness.test_case_08_a_failed_read_says_why_and_keeps_the_last_good_content",
     "tests.tools.test_job_tui.Freshness.test_case_09_no_status_file_at_start_says_not_read_yet_and_stays_up",
 ]

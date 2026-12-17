@@ -835,6 +835,91 @@ class ReplaceRunCommand(TestCase):
         self.assertEqual(case.turn(held, 'implementation', new['attempt_id'], successor), 0)
         return new
 
+    def test_05H_a_correction_refused_its_attachments_cancels_and_replace_run_moves_on(self):
+        """Job 05H review round 2: the exit every 05H refusal names works.
+        A correction attempt whose findings would be delivered without their
+        attachments index is refused before launch; the installed `job
+        cancel J` reaches a TERMINAL cancellation, and `job replace-run J
+        --expect-run R` admits, launches and acts a new Run. Real owners; the
+        provider, engine and the missing index (the stage owner answering no
+        attachment files) are simulations."""
+        import contextlib
+        import json
+        import re
+        import shlex
+        import uuid
+        from baton_v12.job_manager import cancellation, scheduler
+        from baton_v12.worker_manager import review_cycles
+        from tests.tools.test_connected_startup import fixtures, reconcile, sweep
+        from tests.tools.test_parked_work_nomination import JoinedNomination
+        from tools import instance, stack_command, stage_execution
+        case = JoinedNomination('runTest')
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        held = case.deployment()
+        case.capture_pair()
+        first = case.start()
+        case.adopted(held)
+        old = case.driven(held, case.job)
+        self.assertEqual(case.turn(held, 'implementation', old['attempt_id'], case.job), 0)
+        review = case.driven(held, case.job, kind='review')
+        reviewer = case.worker_of(held['composed'], 'review')
+        attachment = review_cycles.review_for_attempt(held['control'], attempt_id=review['attempt_id'], generation=reviewer.stage.deployment.generation_of(review['attempt_id']))
+        checkpoint = review_cycles.checkpoint_of(held['control'], attachment['checkpoint_id'])
+        case._judging = case.reviewing_agent(checkpoint['evidence'], verdict='changes-requested')
+        self.assertEqual(case.turn(held, 'review', review['attempt_id'], case.job), 0)
+        case._judging = None
+        starts = len(case.engine.starts)
+        reports = []
+        with mock.patch.object(stage_execution.StageComposition, 'correction_attachment_files_for', return_value={}):
+            for _ in range(14):
+                reports.append(reconcile(held['jobs'], held['composed'], now=fixtures.NOW))
+                reports.append(sweep(held['jobs'], held['composed'], now=fixtures.NOW))
+                if case.states(held, case.job).get('implementation') == 'exceptional':
+                    break
+        self.assertEqual(case.states(held, case.job)['implementation'], 'exceptional', reports[-1])
+        refused = episodes.live_of(held['jobs'], case.job + '/implementation')['attempt_id']
+        self.assertEqual(scheduler.allocation_of(held['jobs'], refused)['release_reason'], 'launch-failed-before-runtime')
+        self.assertEqual(len(case.engine.starts), starts)  # refused before launch
+        # THE PRINTED EXIT, EXACTLY: the real Job display id and full Run id.
+        work = first['work_id']
+        display = held['composed'].authority.work_display_id(work)
+        request = str(uuid.UUID(bytes=uuid.uuid5(uuid.NAMESPACE_URL, 'baton:05H:replace-run:' + refused).bytes, version=4))
+        cancel_line = 'baton-v12-stack job cancel ' + display + ' --reason <reason>'
+        replace_line = ('baton-v12-stack job replace-run ' + display + ' --expect-run ' + case.job
+                        + ' --request-id ' + request + ' --reason <reason>')
+        expected = ("a correction's findings are never delivered without its review attachments index; "
+                    'fix: `' + cancel_line + '`, then `' + replace_line + '`')
+        said = json.dumps(reports, default=str)
+        self.assertIn(json.dumps(expected)[1:-1], said)
+        # The commands are taken from what the refusal ACTUALLY printed.
+        printed = list(re.search(r'fix: `(baton-v12-stack job cancel [^`]*)`, then `(baton-v12-stack job replace-run [^`]*)`',
+                                 said).groups())
+        self.assertEqual(printed, [cancel_line, replace_line])
+
+        def run_printed(line, reason):
+            # VERBATIM, only `<reason>` substituted. The installed CLI's own
+            # instance (059) is this fixture's; a source tree has none.
+            argv = [reason if word == '<reason>' else word for word in shlex.split(line)][1:]
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(instance, 'own_selector', return_value=case.selector), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = stack_command.cli(argv)
+            self.assertEqual(code, 0, err.getvalue() + out.getvalue())
+            return out.getvalue()
+        # `job cancel J`, to a terminal cancellation...
+        run_printed(printed[0], 'retire the refused correction')
+        case.ticked(held, rounds=3)
+        report = cancellation.report(held['jobs'], case.job, observed_of=lambda entry: cancellation.observed_from(held['control'], entry['attempt']['attempt_id']), now='2099-01-01T00:00:00.000Z')
+        self.assertEqual(report['shutdown'], 'complete', report['targets'])
+        target = next(one for one in report['targets'] if one['attempt_id'] == refused)
+        self.assertEqual((target['state'], target['cleanup']), ('ceased', 'complete'))
+        # ...then `job replace-run J --expect-run R`: a new Run admitted, launched and acting.
+        answer = json.loads(run_printed(printed[1], 'Fresh Run after the refused correction'))
+        self.launched(case, held, first, answer, refused)
+        # The printed command replays rather than repeats.
+        self.assertEqual(json.loads(run_printed(printed[1], 'Fresh Run after the refused correction'))['run_id'], answer['run_id'])
+
     def test_01L_S6c_job_withdraw_replacement_replays_the_old_wire(self):
         """Owner ruling 2026-12-15: `job withdraw-replacement J --expect-run R`
         withdraws the unadmitted replacement; the old wire's operands replay

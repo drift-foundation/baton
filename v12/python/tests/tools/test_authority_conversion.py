@@ -35,6 +35,7 @@ class HistoryConversion(unittest.TestCase):
             db.execute('DROP TABLE work_run_state')
             db.execute('DROP TABLE work_run_history')
             db.execute('DROP TABLE work_objective_revision')  # Job 015: schema 11 only
+            db.execute('DROP TABLE work_progress')  # Job 05N: schema 12 only
             db.execute("UPDATE meta SET value='9' WHERE key='schema_version'")
             db.commit()
         with JobStore.open(str(self.jobs), authority_uuid=self.uuid, incarnation='fixture', clock=lambda: fixtures.NOW) as jobs:

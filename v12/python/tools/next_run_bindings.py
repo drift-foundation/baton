@@ -420,6 +420,8 @@ def deployment_identities(*, image_reference, image_digest, cli_build,
             provider=selected["provider"])
         if "service_tier" in selected:
             runtime_profile["service_tier"] = selected["service_tier"]
+        if "reasoning_level" in selected:
+            runtime_profile["reasoning_level"] = selected["reasoning_level"]
         adapter = provider_policy.adapter(selected, network=provider_network, research=research, design=design)
     runtime_profile = content_named(runtime_profile, runtime_profile.get("provider") or "claude")
     profile_digest = digest(runtime_profile)

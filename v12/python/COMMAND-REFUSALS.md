@@ -129,6 +129,7 @@ operands; only the command line changed.
 | `work tags --work X` | `job tags J` |
 | `work open-thread --work X` | `job thread open J` |
 | `work post --work X` | `job thread post J` |
+| `work progress --work X` | `job progress J` |
 | `work discussion --work X` | `job discussion J` |
 | `work prerequisite add --work X` | `job prerequisite add J` |
 | `work prerequisite remove --work X` | `job prerequisite remove J` |

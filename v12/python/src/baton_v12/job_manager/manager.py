@@ -187,6 +187,12 @@ def sweep(store, operations, *, now, recovered=None, attach=False):
     refreshed = _refresh(store, operations)
     held = projection.stage_states(store, operations)
     scheduler.reconcile_allocations(store, held)
+    # 05J (DESIGN ART-1a): a settled attempt's scratch is emptied, and an
+    # emptying that failed is retried, on the tick -- after the allocations
+    # this tick released, and without waiting for a later reservation.
+    temp_space_tick = getattr(operations, "temp_space_tick", None)
+    if temp_space_tick is not None:
+        temp_space_tick()
     # Work 03P: a launch intent whose attempt the runtime owner proves never
     # started (released launch-failed-before-runtime AND no attached, live or
     # uncertain runtime in the control store) is ended, contained per intent.

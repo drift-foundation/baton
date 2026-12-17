@@ -63,6 +63,11 @@ def accepted_candidate(store, job_id, operations, control):
     if len(review) != 1:
         _refuse(f"Job {job_id} has {len(review)} review phases; one accepted review decides its candidate")
     verdict = review_verdicts.matching(control, attempt_id=review[0][0], generation=review[0][1])
+    if verdict is not None and verdict["disposition"] == "accepted":
+        # 00G: the import path revalidates retained evidence byte for byte and
+        # refuses with the custody fix; status only reported a metadata fault.
+        from baton_v12.worker_manager import review_response
+        review_response.retained_for_checkpoint(control, verdict["checkpoint_id"])
     if verdict is None or verdict["disposition"] != "accepted" or verdict["importable"] is not True:
         _refuse(f"Job {job_id} has no accepted verdict on its retained, importable candidate")
     return phases, verdict

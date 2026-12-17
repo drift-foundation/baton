@@ -35,8 +35,8 @@ def convert(source, destination, *, kind):
         added = {"admission_permits"}
         source_shape = {key: value for key, value in target_shape.items() if key not in added}
         meta = dict(reading.execute("SELECT key,value FROM meta"))
-        if schema.SCHEMA_VERSION not in (9, 10, 11) or meta.get("store_kind") != schema.STORE_KIND or meta.get("schema_version") != "7":
-            raise ValueError("conversion requires Authority format 7 and a format-9, format-10 or format-11 build")
+        if schema.SCHEMA_VERSION not in (9, 10, 11, 12) or meta.get("store_kind") != schema.STORE_KIND or meta.get("schema_version") != "7":
+            raise ValueError("conversion requires Authority format 7 and a format-9, -10, -11 or -12 build")
         if JobStore._schema_shape(reading) != source_shape or reading.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
             raise ValueError("source Authority has an unsupported shape or failed integrity")
         original, _ = preservation._contents(reading)

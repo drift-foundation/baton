@@ -4685,9 +4685,16 @@ class ComposedOneJobCase(ServingCase):
                 outcome, response_body = "review", json.loads(body)
             elif name == "response.json":
                 outcome, response_body = "reply", json.loads(body)
+            elif name.startswith("attachments/"):
+                continue
             else:
                 self.write(os.path.join(cwd, name), body)
-        attachments = []
+        # Job 05H: a response attachment is written beneath the response
+        # room and listed, exactly as the uniform contract instructs.
+        attachments = [name for name in (edits or {})
+                       if name.startswith("attachments/")]
+        for name in attachments:
+            self.write(os.path.join(channel.ROOT, name), edits[name])
         # This deterministic provider obeys the shared inbox contract. Tests of
         # ignored late posts publish after this response or supply their own
         # provider. Never read the enclosing worker's ambient inbox.
@@ -4759,6 +4766,9 @@ class ComposedOneJobCase(ServingCase):
 
         credentials = os.path.join(self.root, "credential-" + attempt_id[:12])
         os.makedirs(credentials, exist_ok=True)
+        # 05J: the attempt scratch the manager admitted and delivered, bound
+        # where the container would see it (`worker_temp`, simulated mounts).
+        attempt_scratch = os.path.join(os.path.dirname(roots["inputs"]), "scratch")
         roots = self.mounted_view(role, attempt_id, roots)
         # A FILE THAT SAYS IT IS NOT A CREDENTIAL. Its content is never read,
         # so a real bearer would prove nothing this does not and would put a
@@ -4803,11 +4813,13 @@ class ComposedOneJobCase(ServingCase):
             from baton_v12.worker_manager import launch as launch_module
 
             seen = launch_module.payload_of(delivered.document)
-            return baton_worker.serve_exchange(
-                claude_agent.ClaudeAgent(run=self.provider(**operands),
-                                         home=scratch),
-                seen, seen["session"],
-                delivered.exchange.command_root, delivered.exchange.event_root)
+            from tests.manager import worker_temp
+            with worker_temp.bound(attempt_scratch):
+                return baton_worker.serve_exchange(
+                    claude_agent.ClaudeAgent(run=self.provider(**operands),
+                                             home=scratch),
+                    seen, seen["session"],
+                    delivered.exchange.command_root, delivered.exchange.event_root)
         finally:
             for module, name, value in held:
                 setattr(module, name, value)
@@ -4953,6 +4965,277 @@ class ComposedOneJobCase(ServingCase):
         self.drive(job, composed, "implementation", "completed")
         return SimpleNamespace(job=job, control=control, composed=composed,
                                attempt_id=attempt_id, roots=roots)
+
+
+class TheComposedEndingMeasuresTempSpaceAtCessation(ComposedOneJobCase):
+    """05J round 5 finding 5, THE COMPOSED PATH: one submitted Job, the
+    factory's own serving object, a real worker turn and the accepted
+    implementation ending (`review_driver`), with only the engine simulated.
+    The engine leaves excess bytes in the attempt's scratch WHILE IT STOPS
+    the container; the manager measures at the confirmed stop, before the
+    seal, the freeze, the proposal and the route."""
+
+    LIMIT = 64 * 1024 ** 2
+
+    def setUp(self):
+        super().setUp()
+        import claude_agent
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+        # A small setting (SIMULATED installed setting and floor).
+        for target, name, value in ((temp_space, "MIN_BYTES", 1024 ** 2),
+                                    (claude_agent, "TEMP_SPACE_MIN_BYTES", 1024 ** 2),
+                                    (temp_space_ledger, "installed_setting", lambda store: (self.LIMIT, None))):
+            patched = mock.patch.object(target, name, value)
+            patched.start()
+            self.addCleanup(patched.stop)
+
+    def answered(self):
+        from tests.job_manager.fixtures import admitted_submit as submit_jobs
+        job, control, composed = self.serving()
+        submit_jobs(job, self.submission)
+        self.drive(job, composed, "implementation", "waiting")
+        attempt_id = self.only_attempt(composed, "implementation")
+        roots = self.mounted(composed, "implementation", attempt_id)
+        self.assertEqual(self.turn(control, "implementation", attempt_id, roots,
+                                   edits={"harness.py": "print('the corrected harness')\n"}), 0)
+        storage = self.worker_of(composed, "implementation").given["workspace_storage"]
+        return job, control, composed, attempt_id, os.path.join(storage, attempt_id, "scratch")
+
+    def ticks(self, job, composed, count=6):
+        from baton_v12.job_manager import sweep as tick
+        from tests.job_manager import fixtures
+        return [tick(job, composed, now=fixtures.NOW) for _ in range(count)]
+
+    def test_bytes_left_during_the_stop_end_the_attempt_as_a_capacity_failure(self):
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import frozen_output_of, intake_receipt_of
+        job, control, composed, attempt_id, scratch = self.answered()
+        self.assertIsNone(temp_space_ledger.failure_of(job, attempt_id))
+        inner, written = type(self.engine).__call__, []
+
+        def call(engine, argv, *, seconds=None):
+            if argv[1] == "stop" and not written:
+                with open(os.path.join(scratch, "late-object.o"), "wb") as late:
+                    late.write(os.urandom(self.LIMIT + 1024 ** 2))
+                written.append(list(argv))
+            return inner(engine, argv, seconds=seconds)
+
+        type(self.engine).__call__ = call
+        self.addCleanup(setattr, type(self.engine), "__call__", inner)
+        reports = self.ticks(job, composed)
+        self.assertTrue(written, "the ending ordered the engine stop")
+        failed = temp_space_ledger.failure_of(job, attempt_id)
+        self.assertIsNotNone(failed, reports)
+        self.assertEqual((failed["classification"], failed["source"]), ("temp-space", "manager-measured"))
+        self.assertEqual(self.states(job, composed)["implementation"], "exceptional")
+        # NOTHING WAS PUBLISHED: no frozen output, no intake, and the first
+        # refusal is the ending's own, at the stop.
+        self.assertIsNone(frozen_output_of(control, attempt_id))
+        self.assertIsNone(intake_receipt_of(control, attempt_id))
+        refused = [one["detail"]["message"] for report in reports for one in report["spoken"]
+                   if one["act"] == "conclude" and one["outcome"] != "performed"]
+        self.assertTrue(refused, reports)
+        self.assertIn("publishing its successful ending is refused", refused[0])
+        self.assertFalse([one for report in reports for one in report["spoken"]
+                          if one["act"] == "conclude" and one["outcome"] == "performed"])
+
+    def test_within_its_bound_the_same_ending_completes(self):
+        """The control: the measurement at cessation lets an honest ending
+        through unchanged."""
+        from baton_v12.job_manager import temp_space_ledger
+        job, _control, composed, attempt_id, _scratch = self.answered()
+        self.drive(job, composed, "implementation", "completed")
+        self.assertIsNone(temp_space_ledger.failure_of(job, attempt_id))
+        # Round 7: the completed ending stands on a durable final measurement.
+        final = temp_space_ledger.final_of(job, attempt_id)
+        self.assertIsNotNone(final)
+        self.assertEqual(final["outcome"], "within")
+
+    def settled_ticks(self, job, composed, attempt_id, count=8):
+        """Ordinary ticks after the ending, each one a later pacing window
+        (SIMULATED by clearing the pacing memory; the sweep, the stores and
+        the disk are real), until the attempt's release is on record."""
+        from tools import single_worker
+        from baton_v12.job_manager import sweep as tick, temp_space_ledger
+        from tests.job_manager import fixtures
+        for _ in range(count):
+            single_worker._TEMP_SPACE_MEASURED.clear()
+            tick(job, composed, now=fixtures.NOW)
+            if temp_space_ledger.released(job, attempt_id) is not None:
+                break
+        return temp_space_ledger.released(job, attempt_id)
+
+    def left_in_the_scratch(self, scratch):
+        """What the worker kept under names of its own (within its bound),
+        and a link to a file outside the scratch."""
+        kept = os.path.join(scratch, "kept-by-the-worker")
+        os.makedirs(os.path.join(kept, "build"))
+        for name in ("object.o", os.path.join("build", "stuck.o")):
+            with open(os.path.join(kept, name), "wb") as written:
+                written.write(os.urandom(128 * 1024))
+        outside = os.path.join(os.path.dirname(os.path.dirname(scratch)), "outside-the-scratch.txt")
+        with open(outside, "w") as written:
+            written.write("not the attempt's")
+        os.symlink(outside, os.path.join(kept, "a-link-out"))
+        return kept, outside
+
+    def test_05j_the_settled_attempts_scratch_is_emptied_on_the_tick_and_the_job_goes_on(self):
+        """Owner 2026-12-16 (round 7b), THE COMPOSED PATH: the accepted
+        ending completes, its allocation is released, and the serving loop's
+        own tick empties the attempt's whole scratch -- content the worker
+        renamed included -- then records what it removed and releases the
+        reservation. Nothing Baton reads afterwards lived there: the frozen
+        output and the intake stand and the review stage starts."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import frozen_output_of, intake_receipt_of
+        job, control, composed, attempt_id, scratch = self.answered()
+        kept, outside = self.left_in_the_scratch(scratch)
+        self.drive(job, composed, "implementation", "completed")
+        released = self.settled_ticks(job, composed, attempt_id)
+        final = temp_space_ledger.final_of(job, attempt_id)
+        self.assertEqual(final["outcome"], "within")
+        self.assertGreaterEqual(final["total"], 2 * 128 * 1024)
+        self.assertEqual(released, {"attempt_id": attempt_id, "reclaimed": True, "removed": final["total"],
+                                    "retained": 0})
+        self.assertEqual(os.listdir(scratch), [], "the whole scratch is emptied; the directory stays")
+        self.assertEqual(temp_space_ledger.remainders(job), [])
+        with open(outside) as untouched:
+            self.assertEqual(untouched.read(), "not the attempt's")
+        # WHAT OUTLIVES THE ATTEMPT WAS NEVER IN THE SCRATCH.
+        self.assertIsNotNone(frozen_output_of(control, attempt_id))
+        self.assertIsNotNone(intake_receipt_of(control, attempt_id))
+        self.assertEqual(self.states(job, composed)["implementation"], "completed")
+        self.drive(job, composed, "review", "waiting")
+
+    def test_05j_a_failed_emptying_stays_counted_and_a_restarted_manager_finishes_it(self):
+        """THE COMPOSED PATH: one entry cannot be removed (SIMULATED: its
+        unlink is refused). The release says what went and what stayed, the
+        remainder is shown and counted, and nothing is called reclaimed. The
+        manager restarts over reopened stores with the obstacle gone: its
+        tick empties what was left and closes the remainder."""
+        from tools import single_worker
+        from baton_v12.job_manager import status as projected_status, temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+        from tests.job_manager import fixtures
+        job, control, composed, attempt_id, scratch = self.answered()
+        kept, _outside = self.left_in_the_scratch(scratch)
+        real = os.unlink
+
+        def unlink(path, *more, **named):
+            if os.path.basename(path) == "stuck.o":
+                raise PermissionError(1, "Operation not permitted", path)
+            return real(path, *more, **named)
+
+        with mock.patch.object(temp_space.os, "unlink", unlink):
+            self.drive(job, composed, "implementation", "completed")
+            released = self.settled_ticks(job, composed, attempt_id)
+            final = temp_space_ledger.final_of(job, attempt_id)
+            self.assertIs(released["reclaimed"], False)
+            self.assertGreaterEqual(released["retained"], 128 * 1024)
+            self.assertEqual(released["removed"] + released["retained"], final["total"])
+            self.assertIn("stuck.o", released["why"])
+            self.assertTrue(os.path.exists(os.path.join(kept, "build", "stuck.o")))
+            self.assertFalse(os.path.exists(os.path.join(kept, "object.o")))
+            self.assertEqual(temp_space_ledger.remainders(job), [(attempt_id, released["retained"])])
+            # 05J round 8 (r7 blocker 7), IN THE REAL STATUS DOCUMENT: the
+            # remainder's absolute directory and current reason; and one no
+            # stage owns (SIMULATED: a judgment's release row, written
+            # through the ledger) is listed too, under a stage still open.
+            storage = os.path.abspath(os.path.dirname(os.path.dirname(scratch)))
+            place, elsewhere = (os.path.join(storage, one, "scratch") for one in (attempt_id, "judgment-left"))
+            self.assertEqual(os.path.realpath(place), os.path.realpath(scratch))
+            temp_space_ledger.reserve(job, "judgment-left", temp_space.Policy(storage, lambda: (temp_space.MIN_BYTES, None)))
+            temp_space_ledger.release(job, "judgment-left", False, 0, 4096, "1 entry could not be removed, the first x.o", elsewhere)
+            stages = projected_status(job, composed, observed_at=fixtures.NOW)["jobs"][0]["stages"]
+            stage = next(one for one in stages if one["kind"] == "implementation")
+            self.assertEqual((stage["temp_space_enforcement"]["remainder"], stage["temp_space_enforcement"]["retained"]),
+                             (True, released["retained"]))
+            self.assertEqual(stage["temp_space_enforcement"]["scratch"], place)
+            self.assertIn("stuck.o", stage["temp_space_enforcement"]["why"])
+            listed = [one for held in stages for one in (held.get("temp_space_enforcement") or {}).get("remainders", ())]
+            self.assertTrue(listed, "an attempt no stage owns is listed")
+            self.assertEqual({(one["attempt_id"], one["of"], one["scratch"], one["why"]) for one in listed},
+                             {("judgment-left", "other", elsewhere, "1 entry could not be removed, the first x.o")})
+            temp_space_ledger.remainder_ended(job, "judgment-left", "SIMULATED: cleared by hand and observed empty")
+            # Later ticks with the obstacle still there change nothing.
+            self.ticks(job, composed, 2)
+            self.assertEqual(temp_space_ledger.remainders(job), [(attempt_id, released["retained"])])
+        # THE MANAGER RESTARTS over the same engine and the same disk.
+        engine = self.engine
+        composed.close()
+        single_worker._TEMP_SPACE_MEASURED.clear()
+        with mock.patch.object(self, "quiescing", return_value=engine):
+            job, control, composed = self.serving()
+        self.assertEqual(temp_space_ledger.remainders(job), [(attempt_id, released["retained"])])
+        self.ticks(job, composed, 2)
+        self.assertEqual(os.listdir(scratch), [])
+        self.assertEqual(temp_space_ledger.remainders(job), [])
+        enforced = temp_space_ledger.enforcement_of(job, attempt_id)
+        self.assertEqual((enforced["remainder"], enforced["retained"], enforced["removed"]), (False, 0, final["total"]))
+
+    def test_an_unmeasurable_overage_at_the_stop_is_kept_for_the_replay_after_a_restart(self):
+        """Review r6 finding 1, THE COMPOSED ENDING THROUGH REPLAY AND A
+        RESTART. While it stops the container the SIMULATED engine leaves an
+        over-limit tree with an entry the manager cannot read. The accepted
+        ending refuses once and removes NOTHING: no final measurement is
+        journalled, so the evidence stays. The manager is restarted (its
+        serving object closed, the stores reopened, pacing memory gone) with
+        the tree readable: the replayed ending measures the same bytes, ends
+        the attempt on the capacity failure and publishes nothing."""
+        from tools import single_worker
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import frozen_output_of, intake_receipt_of
+        if os.geteuid() == 0:
+            self.skipTest("root reads through mode 000; the unreadable entry cannot be simulated")
+        job, control, composed, attempt_id, scratch = self.answered()
+        root = os.path.join(scratch, "baton-temp-late")
+        hidden, late = os.path.join(root, "hidden"), os.path.join(root, "late-object.o")
+        self.addCleanup(lambda: os.path.isdir(hidden) and os.chmod(hidden, 0o700))
+        inner, stops = type(self.engine).__call__, []
+
+        def call(engine, argv, *, seconds=None):
+            if argv[1] == "stop" and not stops:
+                os.makedirs(hidden)
+                with open(late, "wb") as written:
+                    written.write(os.urandom(self.LIMIT + 1024 ** 2))
+                os.chmod(hidden, 0)
+                stops.append(list(argv))
+            return inner(engine, argv, seconds=seconds)
+
+        type(self.engine).__call__ = call
+        self.addCleanup(setattr, type(self.engine), "__call__", inner)
+        reports = self.ticks(job, composed, 1)
+        self.assertTrue(stops, "the ending ordered the engine stop")
+        refused = [one["detail"]["message"] for report in reports for one in report["spoken"]
+                   if one["act"] == "conclude" and one["outcome"] != "performed"]
+        self.assertTrue(refused, reports)
+        self.assertIn("could not be measured (1 of 3 consecutive measurements", refused[0])
+        # THE EVIDENCE IS STILL THERE, and the strike is in the Job store.
+        self.assertEqual(os.path.getsize(late), self.LIMIT + 1024 ** 2)
+        self.assertEqual(temp_space_ledger.strikes(job, attempt_id), 1)
+        self.assertIsNone(temp_space_ledger.final_of(job, attempt_id))
+        self.assertIsNone(temp_space_ledger.failure_of(job, attempt_id))
+        self.assertIsNone(frozen_output_of(control, attempt_id))
+        # THE MANAGER RESTARTS over the same engine and the same disk.
+        os.chmod(hidden, 0o700)
+        engine = self.engine
+        composed.close()
+        single_worker._TEMP_SPACE_MEASURED.clear()
+        with mock.patch.object(self, "quiescing", return_value=engine):
+            job, control, composed = self.serving()
+        reports = self.ticks(job, composed)
+        failed = temp_space_ledger.failure_of(job, attempt_id)
+        self.assertIsNotNone(failed, reports)
+        self.assertEqual((failed["classification"], failed["source"]), ("temp-space", "manager-measured"))
+        final = temp_space_ledger.final_of(job, attempt_id)
+        self.assertEqual(final["outcome"], "over")
+        self.assertGreater(final["total"], self.LIMIT)
+        self.assertEqual(self.states(job, composed)["implementation"], "exceptional")
+        self.assertIsNone(frozen_output_of(control, attempt_id))
+        self.assertIsNone(intake_receipt_of(control, attempt_id))
+        self.assertFalse([one for report in reports for one in report["spoken"]
+                          if one["act"] == "conclude" and one["outcome"] == "performed"])
 
 
 class CheckpointIdentityAtHostAdmission(ComposedOneJobCase):
@@ -5692,7 +5975,7 @@ class TheComposedJobTraversesReviewAndAcceptance(ComposedOneJobCase):
     REPORT = {"schema": "baton.review-report/1", "verdict": "accepted",
               "findings": "the composed line reads correctly"}
 
-    def reviewed(self, verdict="accepted"):
+    def reviewed(self, verdict="accepted", attachments=None, findings=None):
         """One Job carried through its real review turn."""
         import copy
 
@@ -5701,10 +5984,13 @@ class TheComposedJobTraversesReviewAndAcceptance(ComposedOneJobCase):
         attempt = self.only_attempt(held.composed, "review")
         report = copy.deepcopy(self.REPORT)
         report["verdict"] = verdict
+        if findings is not None:
+            report["findings"] = findings
         self.assertEqual(
             self.turn(held.control, "review", attempt,
                       self.mounted(held.composed, "review", attempt),
-                      edits={"review-report.json": json.dumps(report)}), 0)
+                      edits={"review-report.json": json.dumps(report),
+                             **(attachments or {})}), 0)
         held.review = attempt
         return held
 
@@ -5839,10 +6125,11 @@ class TheComposedJobTraversesReviewAndAcceptance(ComposedOneJobCase):
             return recorded
         return prompts, mock.patch.object(self, "provider", provider)
 
-    def corrected_turn(self):
+    def corrected_turn(self, attachments=None, findings=None):
         prompts, patch = self.recording_provider()
         with patch:
-            held = self.reviewed(verdict="changes-requested")
+            held = self.reviewed(verdict="changes-requested",
+                                 attachments=attachments, findings=findings)
             self.drive(held.job, held.composed, "implementation", "waiting",
                        ticks=12)
             second = self.only_attempt_of(held.composed, "implementation",
@@ -5921,6 +6208,239 @@ class TheComposedJobTraversesReviewAndAcceptance(ComposedOneJobCase):
         self.assertIsNone(provider_context.correction_delivery_for(
             held.control, deployment.jobs, job_id="job-a", episode=1,
             attempt_id=held.attempt_id))
+
+    # -- Job 05H: and every review attachment, bound by digest --------------
+
+    ATTACHED = {
+        "attachments/review.md": "harness.py:1 prints the wrong text\n"
+                                 "Required: print 'round two'.\n",
+        "attachments/reproduce.py": "print('reproduces the defect')\n",
+        "attachments/logs/reproduction-log.txt": "the defect reproduced\n"}
+    CITING = ("Changes requested. See attachments/review.md for locations, "
+              "corrections and attachments/reproduce.py.")
+
+    def test_a_correction_is_given_every_review_attachment_bound_by_digest(self):
+        """Job 05H, from the 001 field run: the review's findings ended "See
+        attachments/review.md" and the correction was handed the paragraph
+        alone. Every attachment now reaches the correction read-only beside
+        its task, each bound by digest in a journalled index, and the prompt
+        names where to read each one and asks for an answer per finding."""
+        from baton_v12.contracts import digest_of_bytes
+        from baton_v12.worker_manager import provider_context
+
+        held, second, roots, status, prompts = self.corrected_turn(
+            attachments=self.ATTACHED, findings=self.CITING)
+        self.assertEqual(status, 0)
+        inputs = roots["inputs"]
+        delivered = json.loads(open(os.path.join(
+            inputs, provider_context.CORRECTION_ATTACHMENTS_DOCUMENT)).read())
+        self.assertEqual(delivered["attempt_id"], second)
+        self.assertEqual(
+            delivered["verdict_id"],
+            provider_context.correction_delivery_of(held.control, second)["verdict_id"])
+        # EVERY ATTACHMENT THE REVIEW RESPONSE LISTED: the reviewer's files
+        # and the worker's own inbox evidence beside them.
+        self.assertEqual(
+            sorted(one["name"] for one in delivered["attachments"]),
+            sorted([*self.ATTACHED, "attachments/inbox-exit.json"]))
+        for index, entry in enumerate(delivered["attachments"]):
+            place = provider_context.CORRECTION_ATTACHMENT_FILE.format(index)
+            self.assertEqual(entry["path"], "/input/" + place)
+            raw = open(os.path.join(inputs, place), "rb").read()
+            if entry["name"] in self.ATTACHED:
+                self.assertEqual(raw, self.ATTACHED[entry["name"]].encode())
+            self.assertEqual(entry["digest"], digest_of_bytes(raw))
+            self.assertEqual(entry["bytes"], len(raw))
+            # Read-only, like every other delivered input.
+            self.assertFalse(os.stat(os.path.join(inputs, place)).st_mode & 0o222)
+        # JOURNALLED UNDER THE ATTEMPT BEFORE IT RAN.
+        self.assertEqual(provider_context.correction_attachments_of(
+            held.control, second), delivered)
+        self.assertIsNone(provider_context.correction_attachments_of(
+            held.control, held.attempt_id))
+        prompt = prompts[-1]
+        self.assertIn("THE REVIEW'S FINDINGS:\n" + self.CITING, prompt)
+        self.assertIn(provider_context._correction_sections(
+            delivered["attachments"]), prompt)
+        for entry in delivered["attachments"]:
+            self.assertIn(f"  {entry['name']}: {entry['path']} ", prompt)
+        self.assertIn("/baton/out/attachments/correction-answers.md", prompt)
+        self.assertIn("fixed", prompt)
+        self.assertIn("disputed", prompt)
+
+    def test_a_review_without_attachments_tells_the_correction_so(self):
+        from baton_v12.worker_manager import provider_context
+
+        held, second, roots, status, prompts = self.corrected_turn()
+        self.assertEqual(status, 0)
+        delivered = provider_context.correction_attachments_of(held.control,
+                                                               second)
+        # Only the worker's own inbox evidence: the reviewer attached nothing.
+        self.assertEqual([one["name"] for one in delivered["attachments"]],
+                         ["attachments/inbox-exit.json"])
+        self.assertIn("  attachments/inbox-exit.json: /input/correction-attachment-000.bin",
+                      prompts[-1])
+        self.assertIn("correction-answers.md", prompts[-1])
+
+    def test_attachments_that_differ_from_custody_never_reach_the_provider(self):
+        from baton_v12.worker_manager import review_response
+
+        def tampered(artifact, limit):
+            review_response.refuse("retained evidence differs from its recorded digest or size")
+        prompts, patch = self.recording_provider()
+        with patch:
+            held = self.reviewed(verdict="changes-requested",
+                                 attachments=self.ATTACHED, findings=self.CITING)
+            with mock.patch.object(review_response, "_read", tampered):
+                reports = [self.tick(held) for unused in range(12)]
+        self.assertEqual(len(prompts), 2)  # the first round and its review only
+        self.assertIn("differs from its sealed custody", json.dumps(reports))
+
+    def test_attachments_over_the_delivery_bound_refuse_with_a_fix(self):
+        """Never truncated: over the bound the delivery refuses by name and
+        names the commands that resolve it."""
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.worker_manager import provider_context
+
+        held, second, roots, status, prompts = self.corrected_turn(
+            attachments=self.ATTACHED, findings=self.CITING)
+        verdict_id = provider_context.correction_attachments_of(
+            held.control, second)["verdict_id"]
+        verdict = provider_context.review_cycles.verdict_of(held.control,
+                                                            verdict_id)
+        self.assertEqual(len(provider_context._verdict_attachments(
+            held.control, verdict)), 4)
+        for name, value in (("MAX_CORRECTION_ATTACHMENTS", 3),
+                            ("MAX_CORRECTION_ATTACHMENT_BYTES", 30),
+                            ("MAX_CORRECTION_ATTACHMENTS_TOTAL", 60)):
+            with self.subTest(bound=name), \
+                    mock.patch.object(provider_context, name, value):
+                with self.assertRaisesRegex(ContractRefusal,
+                                            "exceed the correction delivery bound.*Fix:.*start-phase"):
+                    provider_context._verdict_attachments(held.control, verdict)
+
+    def test_a_review_citing_an_undelivered_attachment_publishes_no_verdict(self):
+        """Job 05H: findings that cite an attachment the response does not
+        deliver are refused at publication -- the repair turn is told the fix,
+        and a repeat leaves the review without a verdict."""
+        from baton_v12.job_manager import review_verdicts
+        from baton_v12.worker_manager import attempts
+
+        held = self.reviewed(verdict="changes-requested",
+                             attachments={"attachments/review.md": "x\n"},
+                             findings="See attachments/missing.md and attachments/review.md.")
+        generation = attempts.assignment_of(held.control, held.review)["generation"]
+        self.assertIsNone(review_verdicts.matching(
+            held.control, attempt_id=held.review, generation=generation))
+        repair = os.path.join(self.config["launch_home"], "responses",
+                              held.review, ".response-repair.json")
+        recorded = json.loads(open(repair).read())["error"]
+        self.assertIn("'attachments/missing.md'", recorded)
+        self.assertNotIn("'attachments/review.md'", recorded)
+        self.assertIn("or remove the citation", recorded)
+
+    def correction_exit(self, held, attempt):
+        """The exit a 05H refusal must print for this fixture's Job and Run,
+        spelled out: real Job display id and full Run id, a request id
+        derived from the refused attempt, `<reason>` the only placeholder."""
+        import uuid
+        deployment = self.deployment_of(held)
+        work = deployment.jobs._connection.execute(
+            "SELECT work_id FROM stages WHERE job_id='job-a' AND kind='implementation'").fetchone()[0]
+        job = deployment.authority.work_display_id(work)
+        self.assertTrue(job)
+        request = uuid.UUID(bytes=uuid.uuid5(uuid.NAMESPACE_URL, "baton:05H:replace-run:" + attempt).bytes, version=4)
+        return ("fix: `baton-v12-stack job cancel " + job + " --reason <reason>`, then "
+                "`baton-v12-stack job replace-run " + job + " --expect-run job-a --request-id "
+                + str(request) + " --reason <reason>`")
+
+    def test_a_post_05h_root_whose_index_is_gone_is_refused_before_launch(self):
+        """Review 05H round 2: an attempt whose attachments are journalled
+        must find the index and every attachment on disk when its root is
+        re-proved before launch; a deleted index refuses and names the exit,
+        it is never read as a root composed before 05H."""
+        from baton_v12.worker_manager import provider_context
+
+        held, second, roots, status, prompts = self.corrected_turn(
+            attachments=self.ATTACHED, findings=self.CITING)
+        self.assertEqual(status, 0)
+        worker = self.worker_of(held.composed, "implementation")
+        stage = {"job_id": "job-a", "episode": 2, "attempt_id": second}
+        inputs = roots["inputs"]
+        # The intact root re-proves.
+        worker._proved_correction_attachments(inputs, stage)
+        for doomed in (provider_context.CORRECTION_ATTACHMENTS_DOCUMENT,
+                       provider_context.CORRECTION_ATTACHMENT_FILE.format(1)):
+            with self.subTest(deleted=doomed):
+                place = os.path.join(inputs, doomed)
+                kept = open(place, "rb").read()
+                os.chmod(inputs, 0o755)
+                os.unlink(place)
+                os.chmod(inputs, 0o555)
+                try:
+                    with self.assertRaises(ContractRefusal) as refused:
+                        worker._proved_correction_attachments(inputs, stage)
+                    self.assertEqual(refused.exception.message,
+                                     "the existing bootstrap input root lacks the delivered review attachment "
+                                     + repr(doomed) + "; a correction never runs on part of its review; "
+                                     + self.correction_exit(held, second))
+                finally:
+                    os.chmod(inputs, 0o755)
+                    with open(place, "wb") as restoring:
+                        restoring.write(kept)
+                    os.chmod(place, 0o444)
+                    os.chmod(inputs, 0o555)
+        self.assertIsNotNone(provider_context.correction_attachments_of(
+            held.control, second))
+
+    def test_a_root_genuinely_composed_before_05h_still_runs(self):
+        """The one legitimate absence: the journal holds this attempt's
+        findings delivery and no attachments delivery, which only a
+        composition before 05H leaves (from 05H on the attachments are
+        journalled first). SIMULATED: the composition is the pre-05H one --
+        findings only."""
+        from baton_v12.worker_manager import provider_context
+
+        def before_05h(worker, stage):
+            return worker._correction_document(stage), {}
+        with mock.patch.object(single_worker._SingleWorker,
+                               "_composed_correction", before_05h):
+            held, second, roots, status, prompts = self.corrected_turn(
+                attachments=self.ATTACHED, findings=self.CITING)
+        self.assertEqual(status, 0)
+        inputs = roots["inputs"]
+        self.assertFalse(os.path.lexists(os.path.join(
+            inputs, provider_context.CORRECTION_ATTACHMENTS_DOCUMENT)))
+        self.assertIsNone(provider_context.correction_attachments_of(
+            held.control, second))
+        self.assertIsNotNone(provider_context.correction_delivery_of(
+            held.control, second))
+        self.assertIn("THE REVIEW'S FINDINGS:\n" + self.CITING, prompts[-1])
+        self.assertNotIn("THE REVIEW'S ATTACHMENTS", prompts[-1])
+        # The upgraded manager re-proves it as composed, journalling nothing.
+        worker = self.worker_of(held.composed, "implementation")
+        stage = {"job_id": "job-a", "episode": 2, "attempt_id": second}
+        self.assertIsNone(worker.stage.proved_correction_attachment_files_for(stage))
+        worker._proved_correction_attachments(inputs, stage)
+        self.assertIsNone(provider_context.correction_attachments_of(
+            held.control, second))
+
+    def test_findings_composed_without_their_index_are_refused(self):
+        """Composition never publishes a correction's findings without the
+        attachments index; the attempt never reaches the provider and the
+        refusal names the exit."""
+        prompts, patch = self.recording_provider()
+        with patch, mock.patch.object(stage_execution.StageComposition,
+                                      "correction_attachment_files_for",
+                                      return_value={}):
+            held = self.reviewed(verdict="changes-requested",
+                                 attachments=self.ATTACHED, findings=self.CITING)
+            reports = [self.tick(held) for unused in range(12)]
+        self.assertEqual(len(prompts), 2)  # the first round and its review only
+        said = json.dumps(reports)
+        refused = self.only_attempt_of(held.composed, "implementation", exclude=held.attempt_id)
+        self.assertIn(json.dumps("a correction's findings are never delivered without its review "
+                                 "attachments index; " + self.correction_exit(held, refused))[1:-1], said)
 
     def test_a_different_delivery_under_one_attempt_collides(self):
         from baton_v12.contracts import ContractRefusal
@@ -6624,6 +7144,128 @@ class OrdinaryTerminalLifecycle(ComposedOneJobCase):
         self.assertEqual(self.states(held.job, held.composed)["integration"], "exceptional")
         self.assertEqual(self.projected()["handler"], "baton.integrator")
         self.assertIsNone(deployment.authority.operation_result("integration-pass:" + held.integration_attempt))
+
+    def owner_held_integration(self):
+        """Installed owner, real Authority/stores/port; simulated engine only."""
+        from tools import instance, stopped_settlement
+        from baton_v12.integration import entries_of
+
+        places = instance.layout(self.root)
+        pathlib.Path(places['stores']).mkdir(mode=0o700)
+        os.rename(self.authority_path, places['authority_store'])
+        self.authority_path = self.config['authority_store'] = places['authority_store']
+        self.job_path, self.control_path = places['job_store'], places['control_store']
+        pathlib.Path(places['distro']).mkdir()
+        pathlib.Path(places['command']).write_text('simulated installed runtime')
+        instance.publish(places['instance'], instance.emit(self.root, authority_uuid=self.config['authority_uuid'],
+            identity={'fixture': True}, runtime=instance.manifest(places['distro']), now=1))
+        instance.publish(places['install_inputs'], {'owner_participant': 'baton.approver'})
+        instructions = pathlib.Path(self.root) / 'integration-instructions'
+        instructions.write_bytes(self.INSTRUCTIONS)
+        original = self.composed_document
+        configuration = dict(original(line_declared_base=self.base), integration_instructions=str(instructions), integration_target=self.source)
+        instance.publish(places['deployment'], configuration)
+        held = self.accepted_correction()
+        held.composed.close()
+        held.composed = stage_execution.operations_from(configuration, held.job, held.control,
+            engine_run=self.engine, credential_provider=lambda *_: self.secret, clock=lambda: NOW, checkout=self.checkout)
+        self.addCleanup(held.composed.close)
+        self._composed = held.composed
+        started = self.tick(held)
+        [launched] = [one for one in started['started'] if one['stage_id'] == 'job-a/integration']
+        held.integration_attempt = launched['attempt_id']
+        held.integration_port = held.composed.integrator.port_for({'job_id': 'job-a'})
+        self.assertIsNotNone(held.integration_port.credential_home.read_state(held.integration_attempt))
+        self.engine.stopped = True
+        held.composed.close()
+        held.composed = stage_execution.operations_from(configuration, held.job, held.control,
+            engine_run=self.engine, credential_provider=lambda *_: self.secret, clock=lambda: NOW, checkout=self.checkout)
+        self.addCleanup(held.composed.close)
+        self._composed = held.composed
+        self.tick(held)
+        deployment = self.deployment_of(held)
+        [entry] = entries_of(deployment.integration, deployment.given['canonical_target_id'])
+        self.assertEqual(entry['state'], 'held')
+        held.composed.close()
+        self.enterContext(mock.patch.object(stopped_settlement, '_composed', side_effect=lambda config, jobs, control:
+            stage_execution.operations_from(config, jobs, control, engine_run=self.engine,
+                credential_provider=lambda *_: self.secret, clock=lambda: NOW, checkout=self.checkout)))
+        held.places = places
+        held.entry = entry
+        return held
+
+    def owner_end_integration(self, held, *, attempt=None, request='owner-end'):
+        import io
+        from contextlib import redirect_stdout
+        from tools import job_manager, stack_command
+        output = io.StringIO()
+        with redirect_stdout(output), mock.patch.object(job_manager, '_utc_clock', return_value=lambda: NOW):
+            self.assertEqual(stack_command.main(['attempt', 'end-integration', '--instance', held.places['instance'],
+                '--attempt', attempt or held.integration_attempt, '--request-id', request]), 0)
+        return json.loads(output.getvalue())
+
+    def assert_owner_integration_ended(self, held):
+        from baton_v12.worker_manager import attempts
+        from baton_v12.integration import IntegrationStore, entries_of, target_of
+        row = attempts.attempt_runtime_of(held.control, held.integration_attempt)
+        self.assertEqual((row['execution_runtime'], row['cleanup']), ('destroyed', 'retained'))
+        home = held.integration_port.credential_home
+        self.assertIsNone(home.read_state(held.integration_attempt))
+        self.assertFalse(os.path.lexists(home.volatile_root(held.integration_attempt)))
+        from baton_v12.authority import Authority
+        with Authority.open(self.authority_path, expected_authority_uuid=self.config['authority_uuid']) as authority:
+            self.assertIsNone(authority.assignment_of(self.work))
+            self.assertIsNone(authority.project_work(self.work)['gate'])
+        with IntegrationStore.open(self.integration_store, incarnation='owner-ending-check', clock=lambda: NOW) as coordinator:
+            target = held.entry['canonical_target_id']
+            self.assertEqual(entries_of(coordinator, target)[0], held.entry)
+            self.assertEqual(target_of(coordinator, target)['state'], 'blocked')
+
+    def test_owner_ends_held_direct_integration_and_frees_slot(self):
+        held = self.owner_held_integration()
+        answer = self.owner_end_integration(held)
+        self.assertEqual(answer['integration_ending']['lease_state'], 'abandoned')
+        self.assertEqual(answer['allocation']['allocation_state'], 'released')
+        self.assert_owner_integration_ended(held)
+
+    def test_owner_direct_integration_ending_replays(self):
+        held = self.owner_held_integration()
+        first = self.owner_end_integration(held)
+        self.assertEqual(self.owner_end_integration(held), first)
+        self.assert_owner_integration_ended(held)
+        with self.assertRaises(ContractRefusal):
+            self.owner_end_integration(held, attempt=held.corrected)
+
+    def test_unproved_cessation_names_the_stop_step_not_the_ending_itself(self):
+        held = self.owner_held_integration()
+        real = stage_execution.attempt_runtime_of
+        running = lambda control, attempt: dict(real(control, attempt), execution_runtime='running', cleanup='pending')
+        with mock.patch.object(stage_execution, 'attempt_runtime_of', side_effect=running):
+            with self.assertRaises(ContractRefusal) as caught:
+                self.owner_end_integration(held, request='owner-end-running')
+        said = str(caught.exception)
+        runtime = real(held.control, held.integration_attempt)['runtime_id']
+        self.assertIn('integration cessation is unproved', said)
+        self.assertIn(' inspect ' + runtime, said)
+        self.assertIn(' stop ' + runtime, said)
+        self.assertNotIn('attempt end-integration', said)
+        self.assertNotIn('job cancel', said)
+        self.assertNotIn('<', said)
+        self.assertIn('no supported command resolves this yet (Baton Job 05L)', said)
+
+    def test_owner_direct_integration_ending_recovers_after_restart(self):
+        from tools import integration_worker
+        held = self.owner_held_integration()
+        with mock.patch.object(integration_worker.IntegrationRuntimePort, '_retain_runtime_log', side_effect=OSError('simulated manager loss after fence')):
+            with self.assertRaisesRegex(OSError, 'simulated manager loss'):
+                self.owner_end_integration(held)
+        self.assertIsNotNone(held.integration_port.credential_home.read_state(held.integration_attempt))
+        # The installed command reopens stores and reconstructs the port. No
+        # in-memory marker or bearer from the stopped manager is handed over.
+        answer = self.owner_end_integration(held)
+        self.assertEqual(answer['integration_ending']['lease_state'], 'abandoned')
+        self.assert_owner_integration_ended(held)
+        self.assertEqual(self.owner_end_integration(held), answer)
 
     def test_serving_observation_reads_only_existing_owners(self):
         held = self.answered_integration()
@@ -9681,6 +10323,87 @@ class TheHeterogeneousPoolTraversesTheSameLifecycle(
                          "implementation-worker")
 
 
+class ANeverStartedChildsCleanupMaterializesNoCredential(unittest.TestCase):
+    """05U round 5 (owner ruling; the r4 review's security concern).
+
+    `PreparationRuntime.adapter` composes the adapter that ends a preparation
+    child. For a child whose runtime NEVER STARTED it used to ask the worker
+    for a credential delivery, and the worker minted a fresh one from its
+    provider as composed, without the per-delivery selection proof: a
+    reference redirected to another source since the admission was read and
+    materialized by a cleanup. It materializes nothing now.
+
+    The real `PreparationRuntime.adapter`, the real worker `_credential`, the
+    real credential home, registry reader and per-delivery provider. SIMULATED:
+    the control store's answer that the runtime is `not-started`, and the
+    worker's mount and adapter composition, which this path only passes
+    through. The redirected source is a fixture file, never a credential."""
+
+    def test_a_redirected_reference_is_not_read_and_no_credential_home_is_created(self):
+        import shutil
+        import tempfile
+        from baton_v12.job_manager import JobStore, account_pause
+        from baton_v12.worker_manager import credentials
+        from tools import account_command, account_identities, user_credentials
+
+        root = tempfile.mkdtemp(prefix="05u-cleanup-")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        registry = pathlib.Path(root, "config", account_command.REGISTRY)
+        registry.parent.mkdir(mode=0o700)
+        broker, redirected = pathlib.Path(root, "fake-broker"), pathlib.Path(root, "config", "redirected-source")
+        redirected.write_text("redirected-fixture-bearer")
+        redirected.chmod(0o600)
+        deployment = dict(credential_sources=str(registry),
+                          credential_profile={"claude": dict(provider="operator-file", reference="team-alias")})
+        # Admitted while the reference named broker account claude-team (whose root does not exist: nothing to read).
+        account_command._publish_private(registry, {
+            "schema": "baton.user-credential-sources/1", "broker_root": str(broker),
+            "sources": [dict(account_command._entry(broker, "claude-team"), reference="team-alias")]})
+        jobs = JobStore.open(os.path.join(root, "jobs.sqlite3"), authority_uuid=UUID, incarnation="cleanup", clock=lambda: NOW)
+        self.addCleanup(jobs.close)
+        account_identities.freeze(jobs, dict(workers=[dict(worker_id="integration-worker", deployment=deployment)]), source="deployment")
+        reads = []
+
+        class Reader(user_credentials.UserCredentialSources):
+            def resolve(inner, provider, reference, **given):
+                reads.append((provider, reference))
+                return super().resolve(provider, reference, **given)
+
+        provider = account_identities.delivery(Reader(str(registry), max_bearer=credentials.MAX_BEARER, refresher=object()),
+                                               jobs, deployment, worker_id="integration-worker", role="pool worker", pooled=True)
+        # THE MAPPING NOW POINTS SOMEWHERE ELSE: a plain source this process could read.
+        account_command._publish_private(registry, {
+            "schema": "baton.user-credential-sources/1",
+            "sources": [dict(path=str(redirected), provider="operator-file", reference="team-alias")]})
+
+        home = os.path.join(root, "credential-home")
+        worker, composed = object.__new__(single_worker._SingleWorker), []
+        worker.given = {"credential_resolution": [{"slot": "claude", "provider": "operator-file", "reference": "team-alias"}]}
+        worker.group, worker.credential_home, worker.credential_provider = None, credentials.CredentialHome(home), provider
+        worker._mounted = lambda stage, attempt, checkpoint=False: ({"workspace": os.path.join(root, "workspace")},)
+        worker._adopted = lambda stage: None
+        worker._adapter = lambda roots, delivery, orphan, launched: composed.append((delivery, orphan, launched)) or "adapter"
+        runtime = object.__new__(stage_execution.PreparationRuntime)
+        runtime.deployment = SimpleNamespace(control=object(), jobs=jobs)
+        runtime._operations = lambda held: SimpleNamespace(_worker=worker)
+        held = {"execution_attempt_id": "preparation-attempt-1", "execution_offer_id": "preparation-offer-1",
+                "execution_work_id": WORK_A, "profile_name": "preparation", "profile_digest": "sha256:" + "0" * 64,
+                "runtime_configuration": {"launch_role": "integration-preparation"}, "request": {"job_id": "job-a"}}
+        with mock.patch.object(stage_execution, "attempt_runtime_of",
+                               lambda control, attempt: {"execution_runtime": "not-started", "runtime_id": None}):
+            self.assertEqual(runtime.adapter(held), "adapter")
+        # NO DELIVERY AND NO ORPHAN CAPABILITY reach the adapter; the redirected source was never read.
+        self.assertEqual((composed, reads), ([(None, None, None)], []))
+        # NO CREDENTIAL HOME WAS CREATED, for this attempt or at all.
+        self.assertFalse(os.path.lexists(home))
+        self.assertFalse(os.path.lexists(worker.credential_home.volatile_root("preparation-attempt-1")))
+        # And nothing was asked of the gate: a cleanup is not a delivery.
+        self.assertEqual((account_pause._records(jobs, account_pause.ADMISSION_KIND), account_pause._records(jobs, account_pause.WAIT_KIND)),
+                         ([], []))
+        self.assertEqual(redirected.read_text(), "redirected-fixture-bearer")
+        self.assertFalse(broker.exists())
+
+
 class TwoBoundJobsTraverseServingAndCorrection(
         EveryJobRoleIsValidatedBeforeAllocation):
     """W130224: two bound Jobs through the ACTUAL serving path, on ticks.
@@ -10194,6 +10917,195 @@ class TwoBoundJobsTraverseServingAndCorrection(
         self.assertEqual(deployment.authority.receipts(result["derived_proposal_id"]), [])
         return held, deployment, result_id, result
 
+    def test_a_pooled_delivery_whose_mapping_moved_is_held_with_a_durable_diagnostic_and_continues_when_restored(self):
+        """05U round 4 (rules U2' and U4'; review blockers 1, 2 and 4), through
+        the ACTUAL serving path: real stores, the real pool, scheduler, sweep
+        and worker launch (`single_worker.start`) of two Jobs.
+
+        Job B's producer is reserved while its credential reference resolves
+        to claude-team. The reference is then pointed at another account by
+        hand, which no journal snapshot sees. Its delivery is refused before
+        anything is prepared or started; the stage stays claimed (a wait, not
+        an ending); status shows WAITING with the expected and the actual
+        identity; and restoring the mapping clears it and starts the runtime.
+        Job A, on another worker, is never held.
+
+        SIMULATED: only the registry resolution of the workers' credential
+        references (`account_identities.of_deployment`), which a fixture
+        credential provider has no registry for."""
+        from unittest.mock import patch
+        from baton_v12.job_manager import account_pause, sweep, worker_lock
+        from baton_v12.job_manager import status as projected_status
+        from tests.job_manager import fixtures as job_fixtures
+        from tests.job_manager.fixtures import admitted_submit as submit
+        from tools import account_identities, job_observation
+
+        delivers = {"implementation-worker-b": "claude-team"}
+
+        def resolved(deployment, *, worker_id, **given):
+            return dict(accounts=[delivers[worker_id]] if worker_id in delivers else [], unresolved=[])
+
+        selector = os.path.join(self.root, "instance.json")
+        with patch.object(account_identities, "of_deployment", resolved), \
+                patch.object(worker_lock, "selector_of", lambda store: selector):
+            job, control, composed = self.serving_two(**self.traversing())
+            self.assertEqual(account_pause.identities(job)["implementation-worker-b"]["accounts"], ["claude-team"])
+            delivers["implementation-worker-b"] = "codex-solo"  # moved by hand after the deployment composed
+            submit(job, self.both_jobs())
+            self.drive_job(job, composed, "job-a", "implementation", "waiting")
+            for _ in range(3):
+                report = sweep(job, composed, now=job_fixtures.NOW)
+            # Job B's stage is reserved and claimed and NOTHING of it was prepared or started: a wait, not an ending.
+            self.assertEqual(self.states_for(job, composed, "job-b")["implementation"], "claimed")
+            self.assertEqual(self.attempts_of(composed, "implementation-worker-b"), [])
+            deferred = [one for one in report["started"] if one["stage_id"] == "job-b/implementation"]
+            self.assertEqual([(one["outcome"], one["detail"]["code"]) for one in deferred], [("deferred", "precondition")])
+            self.assertEqual(account_pause.identities(job)["implementation-worker-b"]["accounts"], ["claude-team"])
+
+            def shown():
+                doc = projected_status(job, composed, observed_at=job_fixtures.NOW)
+                held = next(one for one in doc["jobs"] if one["job_id"] == "job-b")
+                return doc, held, next(one for one in held["stages"] if one["kind"] == "implementation")
+
+            waiting, = account_pause.held_attempts(job)
+            self.assertEqual((waiting["job_id"], waiting["stage_id"], waiting["worker_id"], waiting["pooled"]),
+                             ("job-b", "job-b/implementation", "implementation-worker-b", True))
+            record, = account_pause._records(job, account_pause.WAIT_KIND)  # said once, however many sweeps asked
+            self.assertEqual((record["cause"], record["delivered"], record["expected"]["accounts"], record["accounts"]),
+                             ("identity", False, ["claude-team"], ["codex-solo"]))
+            self.assertTrue(account_pause.undelivered(job, waiting["attempt_id"]))
+            doc, held, stage = shown()
+            self.assertEqual(stage["capacity_wait"], waiting["wait"])
+            cause, = stage["capacity_wait"]["causes"]
+            self.assertEqual((cause["kind"], cause["expected"]["accounts"], cause["actual"]["accounts"]),
+                             ("account-changed", ["claude-team"], ["codex-solo"]))
+            reason = "worker implementation-worker-b's account mapping changed"
+            view = job_observation.job_view(doc, held)
+            self.assertEqual((view["headline"], view["headline_reason"]), ("WAITING", reason))
+            facts = [fact for phase in view["phases"] for fact in phase["facts"]]
+            self.assertTrue(any(fact.startswith("WAITING: pool worker on worker implementation-worker-b: admitted at ")
+                                and "nothing was delivered (refused before the runtime start)" in fact for fact in facts), facts)
+            # RESTORED: the next sweep clears the diagnostic and the same attempt starts.
+            delivers["implementation-worker-b"] = "claude-team"
+            self.drive_job(job, composed, "job-b", "implementation", "waiting")
+            self.assertEqual(self.one_attempt_of(composed, "implementation-worker-b"), waiting["attempt_id"])
+            self.assertEqual([one.get("cause") for one in account_pause._records(job, account_pause.WAIT_KIND)], ["identity", "cleared"])
+            self.assertEqual(account_pause.held_attempts(job), [])
+            self.assertIsNone(shown()[2].get("capacity_wait"))
+            # A runtime the control store holds is never asked again: moving the mapping now holds nothing.
+            delivers["implementation-worker-b"] = "codex-solo"
+            for _ in range(2):
+                sweep(job, composed, now=job_fixtures.NOW)
+            self.assertEqual((account_pause.held_attempts(job), self.states_for(job, composed, "job-b")["implementation"]),
+                             ([], "waiting"))
+
+    def test_a_paused_account_starts_no_new_judge_and_started_judges_finish(self):
+        """05U round 2 (review item 1): a derived-result judge takes no pool
+        reservation, so its fresh admission passes the account-pause gate.
+
+        The real B consumer: real stores, version control, worker and provider
+        children. SIMULATED: only the registry resolution of the judges'
+        credential references (`account_identities.of_deployment`), which a
+        fixture credential provider has no registry for."""
+        from unittest.mock import patch
+        from baton_v12.authority.catalog import _Owner
+        from baton_v12.job_manager import account_pause, worker_lock
+        from tools import account_identities
+
+        judging = {one["worker_id"] for one in self.judgment_workers()["job-b"].values()}
+
+        def resolved(deployment, *, worker_id, **given):
+            return dict(accounts=["claude-judges"] if worker_id in judging else [], unresolved=[])
+
+        selector = os.path.join(self.root, "instance.json")
+        with patch.object(account_identities, "of_deployment", resolved), \
+                patch.object(worker_lock, "selector_of", lambda store: selector):
+            held = self.integrating(result_judgment_workers=self.judgment_workers())
+            deployment = self.deployment_of(held.composed)
+            owner = _Owner(deployment.jobs.authority_uuid, "fixture.owner", "principal:owner", 0, (str(self.root),))
+            account_pause.pause(deployment.jobs, owner, operation_id="pause-judges", account="claude-judges")
+            resume = worker_lock.line(selector, ["account", "resume", "claude-judges"], "pause-judges")
+            # Pooled work is on other accounts and goes on; the judges are not started.
+            self.drive_job(held.job, held.composed, "job-a", "integration", "completed", ticks=4)
+            starts = self.engine.minted
+            reports = [self.tick(held) for _ in range(8)]
+            self.assertTrue(deployment.judges, reports[-1])
+            # The consumer's own act is refused as a WAIT naming the account and the exact resume command.
+            with self.assertRaises(ContractRefusal) as caught:
+                deployment.judge_result(next(iter(deployment.judges))[0])
+            for said in ("derived-result judgment execution", "is waiting, not refused for good",
+                         "account claude-judges is paused (by fixture.owner at ", "`" + resume + "`"):
+                self.assertIn(said, caught.exception.message)
+            for execution in deployment.judges.values():
+                operations, intent = execution.operations, execution.intent
+                self.assertIsNone(operations.receipt_of(operations.canonical_operation("admit", intent["offer_id"])))
+            # No judge was admitted. (05U round 8, P1: the pool reservations' own selections are journalled at their
+            # first validating delivery gate even when they bind no pair, `bound: []`; those are not admissions
+            # of a judge.)
+            decided = account_pause._records(deployment.jobs, account_pause.ADMISSION_KIND)
+            self.assertEqual([one for one in decided if not one.get("pooled") or one["role"] == "derived-result judgment"], [])
+            self.assertEqual({(tuple(one["accounts"]), tuple(one["bound"])) for one in decided}, {((), ())})
+            self.assertEqual(self.engine.minted, starts)
+            # Round 3 (rule U3): THE RUN SHOWS THE WAIT, from the pause journal: WAITING, the paused account and
+            # the exact resume, on job-b's integration phase, in the status document and in what a reader is shown.
+            from baton_v12.job_manager import status as projected_status
+            from tests.job_manager import fixtures as job_fixtures
+            from tools import job_observation
+
+            def shown():
+                doc = projected_status(held.job, held.composed, observed_at=job_fixtures.NOW)
+                job = next(one for one in doc["jobs"] if one["job_id"] == "job-b")
+                return doc, job, [one for one in job["stages"] if type(one.get("capacity_wait")) is dict]
+
+            waiting = account_pause.held_attempts(deployment.jobs)
+            self.assertTrue(waiting)
+            self.assertEqual({(one["job_id"], one["role"]) for one in waiting}, {("job-b", "derived-result judgment")})
+            self.assertTrue({one["worker_id"] for one in waiting} <= judging)
+            doc, job, held_stages = shown()
+            stage, = held_stages
+            wait = stage["capacity_wait"]
+            self.assertEqual((stage["kind"], wait["state"], wait["reason"], wait["fixes"]),
+                             ("integration", "WAITING", "account claude-judges is paused", [resume]))
+            self.assertEqual(wait["attempt"]["role"], "derived-result judgment")
+            view = job_observation.job_view(doc, job)
+            self.assertEqual((view["headline"], view["headline_reason"]), ("WAITING", "account claude-judges is paused"))
+            facts = [fact for phase in view["phases"] for fact in phase["facts"]]
+            self.assertIn(job_observation.COMMAND_FACT + resume, facts)
+            self.assertTrue(any(fact.startswith("WAITING: derived-result judgment on worker ") and
+                                "account claude-judges is paused (by fixture.owner at " in fact for fact in facts), facts)
+            # Resume: the same judges are admitted and started.
+            account_pause.resume(deployment.jobs, owner, operation_id="resume-judges", account="claude-judges")
+            self.assertEqual((account_pause.held_attempts(deployment.jobs), shown()[2]), ([], []))
+            for _ in range(14):
+                self.tick(held)
+                if len(deployment.judges) == 3:
+                    break
+            if len(deployment.judges) != 3:
+                try:
+                    deployment.judge_result(next(iter(deployment.judges))[0])
+                except ContractRefusal:
+                    pass
+            self.assertEqual(len(deployment.judges), 3)
+            self.assertEqual(sorted(one["attempt_id"] for one in account_pause._records(deployment.jobs, account_pause.ADMISSION_KIND)
+                                    if not one.get("pooled")),
+                             sorted(execution.intent["attempt_id"] for execution in deployment.judges.values()))
+            # Paused AGAIN while they run: attempts already admitted finish normally.
+            account_pause.pause(deployment.jobs, owner, operation_id="pause-judges-2", account="claude-judges")
+            for execution in deployment.judges.values():
+                self.judgment_turn(held, execution)
+            self.tick(held)
+            for execution in deployment.judges.values():
+                self.assertEqual(execution.result()["verdict"], "accepted")
+            self.drive_job(held.job, held.composed, "job-b", "integration", "completed", ticks=14)
+            self.assertEqual(len([one for one in account_pause._records(deployment.jobs, account_pause.ADMISSION_KIND)
+                                  if not one.get("pooled")]), 3)
+            # Round 3 (rule U2): each admission binds the role, the ACTUAL judge worker and its canonical account;
+            # running judges were never a wait, though the account was paused again while they ran.
+            self.assertEqual({(one["role"], one["worker_id"], tuple(one["accounts"]), one["job_id"])
+                              for one in account_pause._records(deployment.jobs, account_pause.ADMISSION_KIND) if not one.get("pooled")},
+                             {("derived-result judgment", worker_id, ("claude-judges",), "job-b") for worker_id in judging})
+            self.assertEqual(account_pause.held_attempts(deployment.jobs), [])
+
     def test_real_B_consumer_judges_frozen_reports_and_completes_both_jobs(self):
         from baton_v12.integration import reconciliation
         from baton_v12.worker_manager import attempt_runtime_of
@@ -10233,6 +11145,89 @@ class TwoBoundJobsTraverseServingAndCorrection(
             "judgments": [one.result() for one in deployment.judges.values()],
             "receipts": deployment.authority.receipts(result["derived_proposal_id"]),
             "target": landed, "jobs": {job_id: self.states_for(held.job, held.composed, job_id) for job_id in ("job-a", "job-b")}}, sort_keys=True))
+
+    def test_05j_a_judgment_failed_on_its_temp_space_is_settled_and_the_next_admission_fits(self):
+        """05J round 8 (review r7 blocker 3), THROUGH THE REAL JUDGMENT POLL.
+
+        A derived judgment has no scheduler allocation and no orchestrated
+        ending. Once the manager judged its attempt over its temp space,
+        every `poll` dispatched and was refused, so its cleanup never
+        became terminal, its scratch was never emptied and its reservation
+        was held for ever. The refused dispatch now settles it: the real
+        stop through the engine, the real final measurement, the real
+        fourth ending (`abandon_attempt`) over the real control store and
+        Authority, the real emptying and release -- and the next admission
+        fits. (SIMULATED: the engine, as everywhere in this module; ONE
+        measurement, which answers more than the reservation, because the
+        20 GiB default cannot be written here; and the disk's free bytes.)
+        """
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import scheduler, temp_space_ledger
+        from baton_v12.worker_manager import attempt_runtime_of, temp_space
+
+        held, deployment, _result_id, _result = self.pending_judgments()
+        execution = next(iter(deployment.judges.values()))
+        attempt_id, worker, jobs = execution.intent["attempt_id"], execution.operations._worker, deployment.jobs
+        reserved = temp_space_ledger.reservation_of(jobs, attempt_id)
+        self.assertIsNotNone(reserved)
+        self.assertIsNone(scheduler.allocation_of(jobs, attempt_id), "a judgment has no scheduler allocation")
+        before = attempt_runtime_of(held.control, attempt_id)
+        self.assertIsNotNone(before["runtime_id"])
+        self.assertNotIn(before["cleanup"], ("complete", "retained", "failed"))
+        policy, real = worker.temp_space_policy(), temp_space.attempt_usage
+        scratch = policy.scratch_of(attempt_id)
+        self.assertNotEqual(os.listdir(scratch), [])
+        over = SimpleNamespace(total=reserved["bytes"] + 4096, credited=reserved["bytes"] + 4096, shared=0)
+        with mock.patch.object(temp_space, "attempt_usage",
+                               lambda storage, attempt: over if attempt == attempt_id else real(storage, attempt)):
+            failed = worker._temp_space_judged(attempt_id)
+        self.assertEqual((failed["classification"], failed["source"]), ("temp-space", "manager-measured"))
+        # A disk that holds one more reservation only once this one's hold is gone.
+        others = sum(size for attempt, size in temp_space_ledger.live(jobs._connection) if attempt != attempt_id)
+        tight = mock.patch.object(temp_space, "_free", lambda _storage: others + reserved["bytes"] + 1024 ** 2)
+        with tight:
+            self.assertIn(attempt_id, temp_space_ledger.blocking(jobs._connection, "judgment-next", policy))
+        # THE NEXT POLL: its dispatch is refused for the failure, as before --
+        # and the attempt is ENDED first.
+        # (SIMULATED: the writer-exclusion proof's container inventory. This
+        # module's engine double names its containers `runtime-single-N`,
+        # an identity `prove_no_writable_mount` refuses by design, so that
+        # one listing answers "no container" here.)
+        answered = type(self.engine).__call__
+
+        def listing(engine, argv, **named):
+            if list(argv[1:]) == ["ps", "--all", "--no-trunc", "--format", "{{.ID}}"]:
+                return engine.answer()
+            return answered(engine, argv, **named)
+        with mock.patch.object(type(self.engine), "__call__", listing), self.assertRaises(ContractRefusal) as refused:
+            execution.poll()
+        said = refused.exception.message
+        self.assertIn("terminal temp-space (capacity) failure, so publishing its command is refused", said)
+        self.assertIn("its container is confirmed stopped", said)
+        self.assertNotIn("did not finish", said)
+        after = attempt_runtime_of(held.control, attempt_id)
+        self.assertIn(after["cleanup"], ("complete", "retained"))
+        settlement = temp_space_ledger.settlement_of(jobs, attempt_id)
+        self.assertEqual(settlement["intended"]["attempt_id"], attempt_id)
+        self.assertEqual(settlement["settled"], {"attempt_id": attempt_id, "cleanup": after["cleanup"]})
+        self.assertEqual(temp_space_ledger.stop_of(jobs, attempt_id)["confirmed"], before["runtime_id"])
+        self.assertIsNotNone(temp_space_ledger.final_of(jobs, attempt_id))
+        # Emptied, read back empty, committed: the hold is gone.
+        self.assertEqual(os.listdir(scratch), [])
+        released = temp_space_ledger.released(jobs, attempt_id)
+        self.assertEqual((released["reclaimed"], released["retained"]), (True, 0))
+        self.assertNotIn(attempt_id, [attempt for attempt, _size in temp_space_ledger.live(jobs._connection)])
+        self.assertEqual(temp_space_ledger.remaining(jobs), [])
+        # THE SUBSEQUENT ADMISSION WORKS.
+        with tight:
+            self.assertIsNone(temp_space_ledger.blocking(jobs._connection, "judgment-next", policy))
+            self.assertEqual(temp_space_ledger.reserve(jobs, "judgment-next", policy)["bytes"], reserved["bytes"])
+        # Polled again it names its cause without dispatching, and ends nothing twice.
+        with self.assertRaises(ContractRefusal) as again:
+            execution.poll()
+        self.assertIn("terminal temp-space (capacity) failure, so reading its result is refused", again.exception.message)
+        self.assertIsNone(worker._temp_space_failure_settled(execution.intent))
+        self.assertEqual(attempt_runtime_of(held.control, attempt_id), after)
 
     def test_rejected_derived_judgment_cannot_authorize_import(self):
         from baton_v12.integration import reconciliation
@@ -14957,6 +15952,9 @@ def _research_worker_exchange(mounts, phase, channel, contributor):
     baton_worker.INPUT_ROOT = claude_agent.INPUT_ROOT = mounts["/input"]
     baton_worker.OUTPUT_ROOT = claude_agent.OUTPUT_ROOT = mounts["/output"]
     claude_agent.CREDENTIAL_ROOT = os.path.dirname(mounts["/run/baton/credentials/claude"])
+    # 05J: a research worker (stage=None) gets the same delivered temp space.
+    from tests.manager import worker_temp
+    worker_temp.emulate_mounts(mounts)
     os.environ["BATON_ATTEMPT_LOG_ROOM"] = mounts["/run/baton/attempt-logs"]
     check, prepare = home.checked_home, home.prepare
     host_home = mounts[provider_policy.HOME]
@@ -14996,6 +15994,42 @@ class AnsweredImplementationRecovery(unittest.TestCase):
     def test_stopped_recovery_uses_profile_allocated_after_upgrade(self):
         self.recover(interrupt=False, upgrade=True)
 
+    def bounded_temp_space(self):
+        """A small temp-space setting (SIMULATED installed setting and floor)."""
+        import claude_agent
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+        limit = 8 * 1024 ** 2
+        for target, name, value in ((temp_space, "MIN_BYTES", 1024 ** 2),
+                                    (claude_agent, "TEMP_SPACE_MIN_BYTES", 1024 ** 2),
+                                    (temp_space_ledger, "installed_setting", lambda store: (limit, None))):
+            patched = mock.patch.object(target, name, value)
+            patched.start()
+            self.addCleanup(patched.stop)
+        return limit
+
+    def test_05j_recovery_publishes_nothing_for_an_attempt_left_over_its_temp_space(self):
+        """05J review r6 finding 2, THROUGH THE REAL RECOVERY COMMAND. The
+        worker answered, then left more than its temp-space bound in its
+        scratch before its runtime went away -- a runtime the answered
+        recovery never stops itself, so no stop callback ever measures it.
+        The ending this recovery resumes was begun by a manager that took no
+        final measurement (SIMULATED: that earlier manager has no temp-space
+        owner; a store written before this release is exactly that). The
+        stopped `recover-answered` command owes the measurement all the
+        same: it takes it, records the capacity failure, refuses, and
+        neither settles nor freezes anything -- replayed, the same. (The
+        installed setting and the floor are SIMULATED; the stores, the
+        ending and the command are real.)"""
+        self.recover(interrupt=False, overage=2 * self.bounded_temp_space(), unmeasured=True)
+
+    def test_05j_a_ceased_runtime_is_measured_before_any_recovery_can_be_selected(self):
+        """The same bytes under this release's own serving manager: its read
+        of the ceased runtime takes the final measurement and records the
+        failure, so the answered ending is never registered and the owner's
+        recovery selection is refused before it exists."""
+        self.recover(interrupt=False, overage=2 * self.bounded_temp_space())
+
     def start_after_upgrade(self, case):
         import io
         from pathlib import Path
@@ -15026,7 +16060,7 @@ class AnsweredImplementationRecovery(unittest.TestCase):
         self.assertEqual(case.engine.image, image)
         return places, selector, jobs, control, ops, attempt
 
-    def recover(self, *, interrupt, upgrade=False, inventory=None):
+    def recover(self, *, interrupt, upgrade=False, inventory=None, overage=None, unmeasured=False):
         from datetime import datetime, timedelta
         from pathlib import Path
         from unittest.mock import patch
@@ -15060,10 +16094,18 @@ class AnsweredImplementationRecovery(unittest.TestCase):
         self.assertEqual(case.turn(control, "implementation", attempt, case.mounted(ops, "implementation", attempt),
                                    edits={"harness.py": "print('changed')\n"}), 0)
         later = (datetime.fromisoformat(fixtures.NOW.replace("Z", "+00:00")) + timedelta(seconds=tokens.LIFETIME_SECONDS + 60)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        from baton_v12.job_manager import temp_space_ledger
+        if overage is not None:
+            # 05J: what the worker left in its scratch before its runtime went away.
+            with open(os.path.join(case.worker_of(ops, "implementation").given["workspace_storage"], attempt, "scratch", "late-object.o"), "wb") as late:
+                late.write(os.urandom(overage))
         runtime = attempts.attempt_runtime_of(control, attempt)["runtime_id"]
         case.engine.__dict__.setdefault("gone", set()).add(runtime)
         adapter = _ReclaimAdapter("docker", case.engine, custodian_image_digest="sha256:" + "c"*64)
-        with patch.object(control, "_clock", return_value=later):
+        import contextlib
+        from tools import single_worker
+        earlier = patch.object(single_worker._SingleWorker, "_temp_owner", return_value=None) if unmeasured else contextlib.nullcontext()
+        with earlier, patch.object(control, "_clock", return_value=later):
             intake.reclaim_expired_resource(control, adapter, attempt_id=attempt, govern=tokens.workspace_governance())
             intake.settle_revoked_resource(control, adapter, attempt_id=attempt, govern=tokens.workspace_governance())
             for _ in range(3):
@@ -15071,13 +16113,28 @@ class AnsweredImplementationRecovery(unittest.TestCase):
         def stage():
             return status(jobs, ops, observed_at=later)["jobs"][0]["stages"][0]
         target = stage()
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import ending
+        if overage is not None and not unmeasured:
+            failed = temp_space_ledger.failure_of(jobs, attempt)
+            self.assertEqual((failed["classification"], failed["source"]), ("temp-space", "manager-measured"))
+            self.assertEqual(temp_space_ledger.final_of(jobs, attempt)["outcome"], "over")
+            self.assertEqual(target["state"], "exceptional")
+            self.assertIn("terminal temp-space (capacity) failure", str(target["deferral"]))
+            self.assertIsNone(ending.intent_of(jobs, "job-a/implementation", 1))
+            with self.assertRaises(ContractRefusal):
+                answered_recovery.request_for(jobs, control, attempt=attempt, job="job-a", episode=1, manifest=target["exchange"]["terminal"]["manifest_digest"], head="0" * 40, actor={"fixture": True})
+            self.assertIsNone(frozen_output_of(control, attempt))
+            ops.close()
+            return
         self.assertIn("still holds writer", str(target["deferral"]))
+        if unmeasured:
+            self.assertIsNone(temp_space_ledger.final_of(jobs, attempt))
         writer = review_cycles.writer_for_attempt(control, attempt_id=attempt, generation=attempts.assignment_of(control, attempt)["generation"])
         line = review_cycles.line_of(control, writer["line_id"])
         root = Path(line["line_path"])
         head = case.worker_of(ops, "implementation").stage.deployment.profile.head_of(str(root))
         args = dict(attempt=attempt, job="job-a", episode=1, manifest=target["exchange"]["terminal"]["manifest_digest"], head=head, actor=manual_job._owner_actor(selector, places["instance"]))
-        from baton_v12.contracts import ContractRefusal
         from baton_v12.job_manager import review_driver
         from baton_v12.worker_manager.oci import OciAdapter
         receipt = answered_recovery.request_for(jobs, control, **args)
@@ -15157,6 +16214,22 @@ class AnsweredImplementationRecovery(unittest.TestCase):
         def compose(document, job_store, control_store):
             return stage_execution.operations_from(document, job_store, control_store, engine_run=engine_run,
                 credential_provider=lambda *unused: case.secret, clock=lambda: fixtures.NOW, checkout=case.checkout)
+        if overage is not None:
+            with patch.object(stopped_settlement, "_composed", side_effect=compose):
+                for _ in range(2):
+                    stream = io.StringIO()
+                    self.assertEqual(job_manager.main(argv, stream=stream, clock=lambda: fixtures.NOW), 1, stream.getvalue())
+                    self.assertIn("terminal temp-space (capacity) failure", stream.getvalue())
+                    self.assertIn("publishing its successful ending is refused", stream.getvalue())
+            failed = temp_space_ledger.failure_of(jobs, attempt)
+            self.assertEqual((failed["classification"], failed["source"]), ("temp-space", "manager-measured"))
+            final = temp_space_ledger.final_of(jobs, attempt)
+            self.assertEqual(final["outcome"], "over")
+            self.assertGreaterEqual(final["total"], overage)
+            self.assertIsNone(ending.settlement_of(jobs, "job-a/implementation", 1))
+            self.assertIsNone(frozen_output_of(control, attempt))
+            self.assertEqual(review_cycles.writer_of(control, writer["writer_id"])["state"], "active")
+            return
         replies = []
         with patch.object(stopped_settlement, "_composed", side_effect=compose) as compositions:
             for _ in range(2):
@@ -15181,6 +16254,8 @@ class AnsweredImplementationRecovery(unittest.TestCase):
         self.assertEqual(review_cycles.review_of(control, attachment)["checkpoint_id"], settled_checkpoint)
         self.assertEqual(answered_recovery.request_for(jobs, control, **args), receipt)
         self.assertEqual(len(case.invocations), 1)
+        # 05J round 7: the recovered ending stands on a durable final measurement.
+        self.assertEqual(temp_space_ledger.final_of(jobs, attempt)["outcome"], "within")
 
     def test_writer_inventory_refuses_unknown_and_overlapping_mounts(self):
         import tempfile

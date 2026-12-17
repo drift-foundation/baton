@@ -77,8 +77,14 @@ def run(row, rest):
             from tools import job_capture_command, job_finish
             return job_capture_command.create_main(job_finish.with_own_instance(rest), prog=said)
         rest = [word for word in rest if word != "--schedule"]
-    if row.new in (("job", "revise"), ("job", "cancel")):
+    if row.new in (("job", "label"), ("job", "unlabel")):
+        # 05O review R4: the selector combination is checked BEFORE the
+        # instance is defaulted or anything is opened.
+        _label_selection(said, rest)
+    if row.new in (("job", "revise"), ("job", "cancel"), ("job", "replace-run"), ("job", "label"), ("job", "unlabel"), ("job", "progress")):
         # 05F: --instance is optional here too; it defaults to the command's own instance.
+        # 05H: and for `job replace-run`, the second half of the printed correction exit.
+        # 05O: and for `job label`/`job unlabel`, which then act as the instance owner.
         from tools import job_finish
         rest = job_finish.with_own_instance(rest)
     if row.slot is None:
@@ -103,6 +109,14 @@ def run(row, rest):
         if owner:
             _refuse(item + " is a Run identity, and `" + said + "` takes a Job ID; that Run belongs to Job " + owner
                     + ": retry with `" + cli_renames.spelled([*row.new, owner]) + " ...`")
+    if row.new == ("job", "status"):
+        # 05U round 4 (U3): the status leaf reads the Run selection itself and reports one it cannot read as
+        # UNKNOWN with where to look; refusing here would hide the rest of the recovery view. Nothing is pinned.
+        with opened as authority, _selector_refusals():
+            unread = item_selector.unread_selection(authority, item)
+        if unread is not None:
+            return cli_renames.resolve(row)(words + rest + [row.flag or "--work", unread], **named)
+        opened, selector = _opened(rest)
     with opened as authority, _selector_refusals():
         pin = item_selector.job(authority, item)
         if row.slot == "pin":
@@ -136,8 +150,30 @@ def run(row, rest):
                             + ", not " + item + "; nothing was removed")
             argv = words + rest
         # The selection read above is the one this act was decided on.
-        item_selector.recheck(authority, pin)
+        # 05Q (owner ruling 2026-12-16, review r6): `job revise` and `job replace-run` authenticate the owner and
+        # match their whole request BEFORE any selection check, so a completed request replays whatever the
+        # selection became since; they check the selection themselves (still parked; --expect-run), for a NEW action only.
+        if row.new not in (("job", "revise"), ("job", "replace-run")):
+            item_selector.recheck(authority, pin)
     return cli_renames.resolve(row)(argv, **named)
+
+
+def _label_selection(said, rest):
+    """05O: `--instance` alone, `--authority-store` with `--authority-uuid`,
+    or neither (the command's own instance); anything else names what is
+    wrong and a runnable help line, before any default or open."""
+    import shlex
+    given = {flag for flag in ("--instance", "--authority-store", "--authority-uuid")
+             if any(word == flag or word.startswith(flag + "=") for word in rest)}
+    helped = command_errors.installed_line([shlex.join([*said.split()[1:], "--help"])])
+    if "--instance" in given and given - {"--instance"}:
+        _refuse(" ".join(said.split()[1:]) + " names the Authority twice, by --instance and by " + " and ".join(sorted(given - {"--instance"}))
+                + "; give --instance alone or --authority-store with --authority-uuid; see `" + helped + "`")
+    if len(given & {"--authority-store", "--authority-uuid"}) == 1:
+        [present] = given & {"--authority-store", "--authority-uuid"}
+        missing = "--authority-uuid" if present == "--authority-store" else "--authority-store"
+        _refuse(" ".join(said.split()[1:]) + " was given " + present + " without " + missing + "; name both, or --instance alone; see `"
+                + helped + "`")
 
 
 @contextlib.contextmanager

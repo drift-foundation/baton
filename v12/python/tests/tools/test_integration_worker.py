@@ -54,6 +54,10 @@ TOOLCHAIN = "sha256:" + "f" * 64
 ATTEMPT = "integrator-attempt"
 
 
+UNRESOLVED_START = ("; if the start submission is unresolved, keep the manager that submitted the start serving "
+                    "so it returns the start, then repeat the same ending; if that manager has stopped, "
+                    "no supported command resolves this yet (Baton Job 05L)")
+
 class PortCase(unittest.TestCase):
     """One real accepted world, one claimed integrator offer, one port.
 
@@ -804,6 +808,48 @@ class TheWholeIntegrationRunsThroughThisPort(PortCase):
             attempt_runtime_of(self.world.manager,
                                ATTEMPT)["execution_runtime"], "not-started")
 
+    def test_the_integrators_own_delivery_is_proven_before_its_bearer_is_minted(self):
+        """Job 05U round 4 (U2'): the integration parent's credential is a
+        delivery like every other. A provider proven per delivery is asked
+        for THIS attempt before anything is minted, and the bearer comes from
+        the provider it binds, never from the unbound one. A delivery that
+        waits (SIMULATED: the gate's own ordinary `Held`) leaves no lease, no
+        delivery, no engine call and the runtime `not-started`; the next ask
+        that passes goes on to run the integration."""
+        from baton_v12.integration import entries_of
+        from baton_v12.job_manager import account_pause
+
+        case, asked, read, waits = self, [], [], [True]
+
+        class Proven:
+            def __call__(self, name, reference):
+                raise AssertionError("the unbound provider was read for a delivery")
+
+            def for_attempt(self, attempt_id):
+                asked.append(attempt_id)
+                if waits[0]:
+                    raise account_pause.Held("refused", "precondition", "this delivery waits on its account selection")
+                return lambda name, reference: read.append(reference) or case.credential_provider(name, reference)
+
+        before = self.target_state()
+        held = self.port(credential_provider=Proven())
+        with self.assertRaises(account_pause.Held):
+            held.prepare(self.stage(), None)
+        self.assertEqual((asked, read), ([ATTEMPT], []))
+        self.assertEqual(entries_of(self.world.coordinator, self.world.target), [])
+        self.assertIsNone(self.delivery())
+        self.assertEqual([one for one in self.engine_calls if one[1] == "run"], [])
+        self.assertEqual(self.target_state(), before)
+        self.assertEqual(attempt_runtime_of(self.world.manager, ATTEMPT)["execution_runtime"], "not-started")
+        # THE CAUSE IS GONE: the same attempt is asked again, minted from the bound provider, and runs.
+        waits[0] = False
+        held.prepare(self.stage(), None)
+        self.assertEqual(asked, [ATTEMPT, ATTEMPT])
+        self.assertEqual(len(read), len(self.credential_resolution))
+        self.assertEqual(self.admit(held)["outcome"], "running")
+        held.prepare(self.stage(), None)  # the capability this execution holds is reused: nothing is minted twice
+        self.assertEqual(asked, [ATTEMPT, ATTEMPT])
+
     def test_a_failed_preparation_leaves_the_successor_boundary_intact(self):
         """The other half of acceptance matrix item 6: a pre-mutation refusal
         must preserve the target AND leave the accepted reconciliation state a
@@ -1321,8 +1367,9 @@ class DirectCredentialEndings(unittest.TestCase):
     def test_missing_discharge_capability_refuses_before_fence(self):
         port, started = self.stopped()
         self.case.assignment_port._session.satisfy_gate = None
-        with self.assertRaisesRegex(ContractRefusal, "satisfy_gate"):
+        with self.assertRaisesRegex(ContractRefusal, "satisfy_gate") as caught:
             port.end_stopped(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        self.assertIn('attempt end-integration --attempt ' + ATTEMPT, str(caught.exception))
         self.assertEqual(self.order, [])
         self.assertFalse(self.removed)
 
@@ -1433,3 +1480,61 @@ class DirectCredentialEndings(unittest.TestCase):
             fresh.abandon_held_lease(ATTEMPT, retention_policy_digest=self.case.policy_digest)
         self.assertFalse(self.removed)
         self.assertTrue(self.sweep()["kept"])
+
+
+    def test_retirement_refusals_name_the_stop_step_not_the_ending_itself(self):
+        from baton_v12.worker_manager import integration_retirement
+        port, started = self.case.started()
+        ending = 'attempt end-integration'
+        with self.assertRaises(ContractRefusal) as caught:
+            port.end_stopped(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        said = str(caught.exception)
+        self.assertIn('requires positive cessation', said)
+        self.assertIn(' inspect ', said)
+        self.assertIn(' stop ', said)
+        self.assertIn(UNRESOLVED_START, said)
+        self.assertNotIn('job cancel', said)
+        self.assertNotIn(ending, said)
+        with self.assertRaises(ContractRefusal) as caught:
+            integration_retirement.retire(self.case.world.manager, self.case.assignment_port,
+                port._retirement_adapter(ATTEMPT), attempt_id=ATTEMPT, reason='operator-abandoned',
+                retention_policy_digest=self.case.policy_digest)
+        said = str(caught.exception)
+        self.assertIn('positively stopped', said)
+        self.assertIn(' inspect ', said)
+        self.assertIn(' stop ', said)
+        self.assertNotIn(ending, said)
+        self.assertFalse(self.removed)
+        self.assertTrue(self.sweep()['kept'])
+
+    def test_stop_step_names_the_exact_runtime_and_engine(self):
+        from baton_v12.worker_manager.integration_retirement import stop_step, remediation
+        said = stop_step('rt-1', 'docker')
+        self.assertIn('`docker inspect rt-1`', said)
+        self.assertIn('`docker stop rt-1`', said)
+        self.assertNotIn('end-integration', said)
+        self.assertNotIn('end-integration', stop_step(None))
+        self.assertNotIn('<', said)
+        self.assertNotIn('<', stop_step(None))
+        self.assertNotIn('<', stop_step('rt-1'))
+        self.assertNotIn('job cancel', stop_step('rt-1'))
+        self.assertTrue(said.endswith(UNRESOLVED_START))
+        self.assertTrue(stop_step(None).endswith(UNRESOLVED_START))
+        self.assertIn('attempt end-integration --attempt ' + ATTEMPT, remediation(ATTEMPT))
+
+
+    def test_restart_and_teardown_refusals_name_the_owner_ending(self):
+        from types import SimpleNamespace
+        from baton_v12.worker_manager import attempts, intake
+        port, started = self.stopped()
+        port.end_stopped(ATTEMPT, retention_policy_digest=self.case.policy_digest)
+        with self.assertRaises(ContractRefusal) as caught:
+            attempts._no_preparation_ending(self.case.world.manager, ATTEMPT)
+        self.assertIn('attempt end-integration --attempt ' + ATTEMPT, str(caught.exception))
+        for observed in (
+                {'runtime_id': 'wrong', 'state': 'absent'},
+                {'runtime_id': 'exact', 'state': 'absent', 'credentials': {'lifecycle_state': 'unresolved'}, 'launch': {'lifecycle_state': 'not-delivered'}}):
+            with self.subTest(observed=observed), self.assertRaises(ContractRefusal) as caught:
+                intake.retire_stopped_runtime(SimpleNamespace(retire_stopped=lambda _: observed),
+                    {'attempt_id': ATTEMPT, 'runtime_id': 'exact'}, {}, what='integration')
+            self.assertIn('attempt end-integration --attempt ' + ATTEMPT, str(caught.exception))

@@ -164,6 +164,22 @@ class Authority:
         return objective_revision.revise(self._core, owner, work=work, operation_id=operation_id,
                                          display_name=display_name, objective=objective)
 
+    def owner_request(self, owner, *, request_id, verb, arguments):
+        """Job 05Q: what an owner command's request id already means -- new,
+        bound to exactly this command and arguments, bound to others, or used
+        by an act without a binding. Owner-authenticated; a READ."""
+        from . import request_binding
+        return request_binding.match(self._core, owner, request_id=request_id, verb=verb, arguments=arguments)
+
+    def bind_owner_request(self, owner, *, request_id, verb, arguments, attached=None, act=None):
+        """Job 05Q: bind a new request id to its complete arguments and
+        perform the command's own act (`act`, a call back into this face) in
+        ONE transaction. Journal metadata like `bind_request`: it grants
+        nothing, and the act is authorized on its own terms."""
+        from . import request_binding
+        return request_binding.bind(self._core, owner, request_id=request_id, verb=verb, arguments=arguments,
+                                    attached=attached, act=act)
+
     def work_objective_history(self, work_id):
         """Every title/objective revision of a captured Job, oldest first."""
         from . import capture, objective_revision
@@ -222,10 +238,12 @@ class Authority:
         from .read_snapshot import load
         self = load(self)
         def read():
+            from . import progress
+            latest = progress.latest_by_work(self._core)  # 05N: one read, latest only
             return dict(authority_uuid=self.authority_uuid, observed_at=self._core._now(), works=[
                 dict(self.project_work(work_id), capture=self.work_capture(work_id),
                      nomination=self.work_selection(work_id), prerequisites=self.prerequisites(work_id),
-                     run_selection=self._current_runs(work_id))
+                     run_selection=self._current_runs(work_id), progress=latest.get(work_id))
                 for work_id in self.works_with_labels()])
         return self._core._store.read_snapshot(read)
 
@@ -271,6 +289,24 @@ class Authority:
     def work_discussion(self, work, thread=None):
         from . import discussion
         return discussion.discussion(self._core, work, thread)
+
+    def set_work_progress(self, owner, *, work, text, operation_id, author=None):
+        """05N: a delegated `author` is checked against the instance's worker
+        membership, which the Authority binds itself; no caller supplies it."""
+        from . import progress
+        return progress.set_progress(self._core, owner, work=work, text=text,
+                                     operation_id=operation_id, author=author)
+
+    def work_progress(self, work):
+        from . import progress
+        return progress.history(self._core, work)
+
+    def progress_faults(self, owner, *, work, text, operation_id, author=None):
+        """05N: every fault of one proposed progress call, {field: refusal}, by
+        the setter's own rules; empty when it records or exactly replays. READ-ONLY."""
+        from . import progress
+        return progress.faults(self._core, owner, work_id=self.resolve_work(work), text=text,
+                               operation_id=operation_id, author=author)
 
     def tag_work(self, owner, *, work, key, value, operation_id):
         from . import tags

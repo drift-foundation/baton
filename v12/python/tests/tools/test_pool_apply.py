@@ -13,8 +13,10 @@ import json
 import os
 from pathlib import Path
 import unittest
+import uuid
 from unittest import mock
 
+from baton_v12.job_manager import model_catalog
 from tests.tools import test_broker_accounts as broker_fixtures
 from tests.tools import test_connected_creation as connected
 from tools import account_command, bootstrap, instance, pool, pool_apply, stack, stack_command, stage_execution
@@ -178,6 +180,23 @@ class AddWorker(InstalledPoolCase):
         self.assertIn("use a fresh --request-id", said)
         self.assertEqual(self.snapshot(), before)
 
+    def test_a_receipt_from_before_the_reasoning_level_still_replays(self):
+        """05Q review r1 finding 6: an unset --reasoning-level is no operand,
+        so a pre-upgrade receipt (whose selection never named it) replays,
+        and the same request id naming a level is another request."""
+        import hashlib
+        self.pair()
+        before = self.snapshot()
+        place = Path(self.state, "config", "pool-requests", hashlib.sha256(b"add-review-1").hexdigest() + ".json")
+        self.assertNotIn("reasoning_level", json.loads(place.read_text())["selection"])
+        code, said = self.add("review-1", role="review")
+        self.assertEqual(code, 0, said)
+        self.assertIn("replayed request add-review-1; nothing was changed", said)
+        code, said = self.add("review-1", "--reasoning-level", "high", role="review")
+        self.assertEqual(code, 2, said)
+        self.assertIn("request 'add-review-1' already names `pool ", said)
+        self.assertEqual(self.snapshot(), before)
+
     def test_a_precomposed_document_is_added_through_the_same_path(self):
         self.registered()
         self.assertEqual(self.first()[0], 0)
@@ -264,7 +283,9 @@ class AddWorkerRefusals(InstalledPoolCase):
         self.assert_refused(self.first("--model", "mystery-1", "--reported-identity", "mystery-1"),
                             "model 'mystery-1' is not in the model catalog",
                             "add an entry for 'mystery-1' to this instance's model catalog overlay " + str(overlay),
-                            "then rerun this command")
+                            # 05Q review r2: the complete command, not "rerun this command".
+                            "then run `", "pool add-worker impl-1 --instance " + self.selector + ' --request-id "$(uuidgen)" '
+                            "--role implementation --account claude-team", "--model mystery-1 --reported-identity mystery-1`")
         self.assertEqual(self.inputs().get("workers") or [], [])
         self.assertNotIn(str(Path(self.state, "distro")), model_catalog.overlay_path(self.state))
 
@@ -602,13 +623,126 @@ class ANewRuntimeOrCatalogReMintsThePoolGeneration(InstalledPoolCase):
                         if one["worker_id"] == "review-1")["identity"]
         self.assertEqual(identity["family"], "retuned")
 
+    def test_moving_sonnet_from_tier_1_to_3_keeps_the_tier_list_and_still_takes_refresh_and_the_hold(self):
+        """Owner ruling R2 (05Q review r5, blocker A): the active tier scale
+        is the CONFIGURED POOL GENERATION's, never the tier list alone. An
+        overlay moves Sonnet from tier 1 to tier 3: version, start tier and
+        the placed tiers (1, 2, 3) are what the active generation froze, yet
+        a `--tier` is refused until `pool refresh`, then accepted for the
+        refreshed generation and held from dispatch until the next start
+        activates it -- the real configured pool, through the activation."""
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import cost_tier, model_catalog, scheduler
+        store = self.job_store()
+        configured = self.configuration()["pool_generation"]
+        self.assertEqual(self.starts(store), configured)
+        read = lambda: pool.configured_scale(self.state, store=store)
+        frozen = dict(scheduler.active_pool_document(store)["catalog"])
+        tier_of = lambda: {one["worker_id"]: one.get("cost_tier") for one in scheduler.active_pool_document(store)["workers"]}
+        self.assertEqual((frozen["tiers"], tier_of()["impl-1"]), ([1, 2, 3], 1))
+        overlay = Path(model_catalog.overlay_path(self.state))
+        overlay.parent.mkdir(parents=True, exist_ok=True)
+        overlay.write_text(json.dumps({"schema": model_catalog.SCHEMA, "models": [
+            {"pattern": "claude-sonnet-*", "vendor": "anthropic", "family": "sonnet", "tier": 3, "fitted_for": []}]}))
+        # THE TIER LIST DID NOT CHANGE: every scale fact of the instance's catalog is the active generation's.
+        now = model_catalog.frozen(model_catalog.for_instance(self.state), self.state)
+        self.assertEqual([now[key] for key in ("version", "start_tier", "tiers")],
+                         [frozen[key] for key in ("version", "start_tier", "tiers")])
+        with self.assertRaises(ContractRefusal) as refused:
+            cost_tier.owner_scale(store, self.state, configured=read)
+        self.assertIn("the configured pool has not been re-derived for it (it names pool generation %d and this runtime "
+                      "and model catalog mint generation %d" % (configured, configured + 1), refused.exception.message)
+        self.assertIn("`baton-v12-stack pool refresh --instance " + self.selector + "`", refused.exception.message)
+        code, out = self.pool("refresh", "--instance", self.selector)
+        self.assertEqual(code, 0, out)
+        scale = cost_tier.owner_scale(store, self.state, configured=read)
+        self.assertEqual((scale["tiers"], scale["awaits_generation"], scale["active_generation"]),
+                         ([1, 2, 3], configured + 1, configured))
+        cost_tier.record_owner_tier(store, work_id="work-1", tier=3, request_id="request-1", origin="job create", scale=scale)
+        # THE DISPATCH HOLD on the stale generation, where Sonnet is still a tier-1 worker.
+        stage = {"job_id": "job-1", "work_id": "work-1", "kind": "implementation", "stage_id": "job-1/implementation",
+                 "attempt_id": "attempt-1", "episode": 1}
+        plan = lambda: cost_tier.implementation_plan(
+            store, stage, [{"worker_id": "impl-1"}],
+            {one["worker_id"]: one for one in scheduler.active_pool_document(store)["workers"]})
+        held = plan()
+        self.assertEqual((held["chosen"], held["allowed"], held["awaits"]["awaits_generation"], tier_of()["impl-1"]),
+                         (None, set(), configured + 1, 1))
+        self.assertIn("restart the stack", cost_tier.empty_cause(stage, dict(held, catalog=frozen), "implementation",
+                                                                 "reference")[1])
+        # Through the activation: the refreshed generation is active, Sonnet is tier 3 and the tier applies.
+        self.assertEqual(self.starts(store), configured + 1)
+        self.assertIsNone(cost_tier.awaited(store, "work-1"))
+        chosen = plan()
+        self.assertEqual((tier_of()["impl-1"], chosen["tier"], chosen["chosen"], chosen["allowed"], chosen["reason"]),
+                         (3, 3, 3, {"impl-1"}, "owner"))
+        # In step again: the active scale, no hold.
+        self.assertNotIn("awaits_generation", cost_tier.owner_scale(store, self.state, configured=read))
+
+    def test_an_owner_tier_is_accepted_against_the_refreshed_configured_pool_before_it_is_activated(self):
+        """05Q review r4, decision (a) (DESIGN JR-2): with the stack stopped
+        after an overlay edit, `pool refresh` re-derives the CONFIGURED
+        pool; `pool.configured_scale` validates it as start would, writing
+        nothing, and `cost_tier.owner_scale` accepts a `--tier` against it
+        while the stale generation is still the active one. The tier waits
+        for the activation and applies after the next start."""
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import cost_tier, model_catalog, scheduler
+        store = self.job_store()
+        configured = self.configuration()["pool_generation"]
+        self.assertEqual(self.starts(store), configured)
+        read = lambda: pool.configured_scale(self.state, store=store)
+        # In step: the active generation froze the instance's scale.
+        self.assertEqual(read()["generation"], configured)
+        self.assertNotIn("awaits_generation", cost_tier.owner_scale(store, self.state, configured=read))
+        overlay = Path(model_catalog.overlay_path(self.state))
+        overlay.parent.mkdir(parents=True, exist_ok=True)
+        overlay.write_text(json.dumps({"schema": model_catalog.SCHEMA, "models": [
+            {"pattern": "claude-sonnet-*", "vendor": "anthropic", "family": "sonnet", "tier": 5, "fitted_for": []}]}))
+        # Edited, not refreshed: no scale to record under; the one command, no restart demanded.
+        self.assertEqual((read()["refreshed"], read()["configured"], read()["generation"]),
+                         (False, configured, configured + 1))
+        with self.assertRaises(ContractRefusal) as refused:
+            cost_tier.owner_scale(store, self.state, configured=read)
+        self.assertIn("`baton-v12-stack pool refresh --instance " + self.selector + "`", refused.exception.message)
+        self.assertIn("the stack need not be running", refused.exception.message)
+        before = (Path(self.state, "install-inputs.json").read_text(), scheduler.active_generation(store))
+        code, out = self.pool("refresh", "--instance", self.selector)
+        self.assertEqual(code, 0, out)
+        pending = read()
+        self.assertEqual((pending["generation"], pending["catalog"]["tiers"]), (configured + 1, [1, 2, 3, 5]))
+        # Reading it activated nothing.
+        self.assertEqual(scheduler.active_generation(store), before[1])
+        scale = cost_tier.owner_scale(store, self.state, configured=read)
+        self.assertEqual((scale["tiers"], scale["awaits_generation"], scale["active_generation"]),
+                         ([1, 2, 3, 5], configured + 1, configured))
+        held = cost_tier.record_owner_tier(store, work_id="work-1", tier=cost_tier.check_tier(5, tiers=scale["tiers"]),
+                                           request_id="request-1", origin="job replace-run", scale=scale)
+        self.assertEqual(held["awaits_generation"], configured + 1)
+        self.assertEqual(cost_tier.awaited(store, "work-1")["awaits_generation"], configured + 1)
+        # The next start activates the refreshed pool; the tier is the Job's owner tier on it.
+        self.assertEqual(self.starts(store), configured + 1)
+        self.assertIsNone(cost_tier.awaited(store, "work-1"))
+        self.assertEqual(cost_tier.owner_tier(store, "work-1")["tier"], 5)
+        # A configured pool that does not validate refuses, naming its own fault.
+        overlay.write_text(json.dumps({"schema": model_catalog.SCHEMA, "models": [
+            {"pattern": "claude-sonnet-*", "vendor": "openai", "family": "sonnet", "tier": 5, "fitted_for": []}]}))
+        with self.assertRaises(ContractRefusal) as refused:
+            read()
+        self.assertIn("does not validate, so no tier scale can be read from it", refused.exception.message)
+
 
 
 class PoolCheckSaysTheTiers(InstalledPoolCase):
-    """05C (SCH-3c, clarification 9): `pool check` shows each worker's tier
-    and says plainly when no cheap worker exists."""
+    """05C (SCH-3c, clarification 9), 05Q: `pool check` shows each worker's
+    tier and judges readiness against the instance's start tier."""
 
-    def test_an_all_tier_4_pool_says_every_job_runs_at_tier_4(self):
+    def overlay(self, document):
+        place = Path(model_catalog.overlay_path(self.state))
+        place.parent.mkdir(parents=True, exist_ok=True)
+        place.write_text(json.dumps(dict({"schema": model_catalog.SCHEMA}, **document)))
+
+    def test_a_pool_above_the_start_tier_says_where_every_job_starts(self):
         self.registered()
         code, said = self.first("--model", "claude-fable-5[1m]", "--reported-identity", "claude-fable-5")
         self.assertEqual(code, 0, said)
@@ -616,14 +750,150 @@ class PoolCheckSaysTheTiers(InstalledPoolCase):
                               role="review")
         self.assertEqual(code, 0, said)
         code, said = self.pool("check", "--instance", self.selector)
-        self.assertIn("anthropic/fable/claude-fable-5 tier 4", said)
-        self.assertIn("NOTE      no workers below tier 4: every Job runs at tier 4", said)
+        self.assertIn("anthropic/fable/claude-fable-5@high (provider default level) tier 2", said)
+        self.assertIn("NOTE      no implementation worker at the start tier 1: every Job that names no tier starts at "
+                      "tier 2", said)
+        self.assertIn("ready to schedule", said)
 
-    def test_a_pool_of_one_tier_says_so(self):
+    def test_an_everyday_pool_is_ready_without_a_note(self):
         self.pair()
         code, said = self.pool("check", "--instance", self.selector)
-        self.assertIn("anthropic/sonnet/claude-sonnet-5-5 tier 2", said)
-        self.assertIn("no workers below tier 2", said)
+        self.assertIn("anthropic/sonnet/claude-sonnet-5-5@medium (provider default level) tier 1", said)
+        self.assertNotIn("NOTE", said)
+        self.assertIn("ready to schedule", said)
+
+    def test_a_pool_below_the_instance_start_tier_is_not_ready(self):
+        """05Q review r1 finding 8: readiness reflects the start tier."""
+        self.pair()
+        self.overlay({"start_tier": 2, "models": []})
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertNotEqual(code, 0, said)
+        self.assertIn("no implementation worker is at or above the start tier 2 (tiers present: 1)", said)
+        self.assertIn('set "start_tier": 1 in ' + model_catalog.overlay_path(self.state), said)
+        self.assertIn("pool refresh --instance " + self.selector, said)
+        self.assertNotIn("ready to schedule", said)
+
+    def test_an_all_untiered_pool_is_not_ready_and_an_overlay_tier_0_places_it(self):
+        """05Q: Haiku is untiered in the release; an overlay may place it at
+        tier 0, below the everyday start tier (used only when asked)."""
+        self.registered()
+        code, said = self.first("--model", "claude-haiku-5-5", "--reported-identity", "claude-haiku-5-5")
+        self.assertEqual(code, 0, said)
+        self.assertIn("note      claude-haiku-5-5@medium is untiered", said)
+        code, said = self.add("review-1", "--model", "claude-sonnet-5-5", "--reported-identity", "claude-sonnet-5-5",
+                              role="review")
+        self.assertEqual(code, 0, said)
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertNotEqual(code, 0, said)
+        self.assertIn("no implementation worker has a cost tier (untiered model@level: impl-1; model unknown to the "
+                      "catalog: none), and an untiered or unknown worker is never picked", said)
+        # 05Q review r2: the fault itself names the entry and the command, complete.
+        self.assertIn('add {"pattern": "claude-haiku-5-5@medium", "vendor": "anthropic", "family": "haiku", "tier": 1, '
+                      '"fitted_for": []} to "models" in ' + model_catalog.overlay_path(self.state), said)
+        self.assertIn("pool refresh --instance " + self.selector, said)
+        self.overlay({"models": [{"pattern": "claude-haiku-*", "vendor": "anthropic", "family": "haiku", "tier": 0,
+                                  "fitted_for": []}]})
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertIn("anthropic/haiku/claude-haiku-5-5@medium (provider default level) tier 0", said)
+        self.assertIn("no implementation worker is at or above the start tier 1 (tiers present: 0)", said)
+        self.overlay({"start_tier": 0, "models": [{"pattern": "claude-haiku-*", "vendor": "anthropic", "family": "haiku",
+                                                   "tier": 0, "fitted_for": []}]})
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertNotIn("start tier", said)
+        self.assertIn("ready to schedule", said)
+
+
+class AWorkerNamesItsReasoningLevel(InstalledPoolCase):
+    """05Q (owner 2026-12-16): `pool add-worker --reasoning-level`, checked
+    against the release's version-specific provider/model facts; the
+    selection carries it, and `pool check` shows each worker as model@level
+    at its pair's tier."""
+
+    def selection(self, worker_id):
+        worker = next(one for one in self.inputs()["workers"] if one["worker_id"] == worker_id)
+        return worker["deployment"]["provider_contract"]["selection"]
+
+    def test_the_level_is_carried_and_shown_and_an_omitted_one_is_the_default(self):
+        self.registered()
+        code, said = self.first("--model", "claude-opus-5-5", "--reported-identity", "claude-opus-5-5")
+        self.assertEqual(code, 0, said)
+        self.assertNotIn("reasoning_level", self.selection("impl-1"))
+        code, said = self.add("review-1", "--model", "claude-opus-5-5", "--reported-identity", "claude-opus-5-5",
+                              "--reasoning-level", "max", role="review")
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.selection("review-1")["reasoning_level"], "max")
+        code, said = self.add("review-2", "--model", "claude-haiku-5-5", "--reported-identity", "claude-haiku-5-5",
+                              "--reasoning-level", "low", role="review")
+        self.assertEqual(code, 0, said)
+        # A pair the catalog places nowhere is accepted untiered, with the overlay entry that places it.
+        self.assertIn("note      claude-haiku-5-5@low is untiered", said)
+        self.assertIn('{"pattern": "claude-haiku-5-5@low", "vendor": "anthropic", "family": "haiku", "tier": 1', said)
+        # The tier follows the actual level: an older Opus whose default level is high is tier 2.
+        code, said = self.add("review-3", "--model", "claude-opus-4-8", "--reported-identity", "claude-opus-4-8", role="review")
+        self.assertEqual(code, 0, said)
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertIn("anthropic/opus/claude-opus-5-5@medium (provider default level) tier 1", said)
+        self.assertIn("anthropic/opus/claude-opus-5-5@max tier 3", said)
+        self.assertIn("anthropic/opus/claude-opus-4-8@high (provider default level) tier 2", said)
+        self.assertIn("anthropic/haiku/claude-haiku-5-5@low untiered", said)
+        self.assertIn("review-2's claude-haiku-5-5@low is untiered", said)
+
+    def test_a_level_the_model_does_not_support_is_refused_with_the_complete_command(self):
+        self.registered()
+        code, said = self.first("--model", "claude-opus-5-5", "--reported-identity", "claude-opus-5-5",
+                                "--reasoning-level", "ultra")
+        self.assertNotEqual(code, 0)
+        self.assertIn("has no reasoning level 'ultra'; it supports low, medium, high, xhigh, max (default medium)", said)
+        # The whole command again, every operand the first worker named kept, runnable as printed.
+        self.assertIn("pool add-worker impl-1 --instance " + self.selector + ' --request-id "$(uuidgen)" --role implementation '
+                      "--account claude-team --images " + str(self.images) + " --network " + self.config["network"]
+                      + " --workspace-group " + str(GROUP) + " --verification 'sh tests/verify.sh' --model claude-opus-5-5 "
+                      "--reported-identity claude-opus-5-5 --reasoning-level medium`", said)
+        self.assertNotIn("<", said.split("e.g.")[1])
+        self.assertIn("Nothing was changed.", said)
+        self.assertEqual(self.inputs().get("workers") or [], [])
+
+    def test_a_level_for_an_unknown_model_is_refused_before_anything_is_composed(self):
+        """05Q review r1 finding 5: validated whatever the catalog knows."""
+        self.registered()
+        code, said = self.first("--model", "mystery-model", "--reported-identity", "mystery-model",
+                                "--reasoning-level", "high")
+        self.assertNotEqual(code, 0)
+        self.assertIn("lists no reasoning levels for it", said)
+        self.assertIn("no other fix exists", said)
+        self.assertEqual(self.inputs().get("workers") or [], [])
+
+    def test_a_precomposed_worker_takes_no_reasoning_level(self):
+        self.registered()
+        code, said = self.pool("add-worker", "impl-1", "--instance", self.selector, "--request-id", str(uuid.uuid4()),
+                               "--worker", str(Path(self.state, "worker.json")), "--reasoning-level", "high")
+        self.assertNotEqual(code, 0)
+        self.assertIn("--reasoning-level composes a worker, and --worker", said)
+        # 05Q review r2: the one complete command is printed; the recomposition has none, and says so.
+        self.assertIn("pool add-worker impl-1 --instance " + self.selector + ' --request-id "$(uuidgen)" --worker '
+                      + str(Path(self.state, "worker.json")), said)
+        self.assertIn("no complete command can be printed here: the document does not record the `baton-v12-stack pool "
+                      "compose-worker` operands that wrote it", said)
+        self.assertIn("with --reasoning-level high and --into a new file", said)
+        self.assertNotIn("same operands", said)
+        self.assertEqual(self.inputs().get("workers") or [], [])
+
+    def test_the_inputs_preflight_checks_every_workers_level_and_vendor(self):
+        """05Q review r2: `pool check --inputs` (and every pool change's
+        preflight) validates each configured worker against the catalog."""
+        self.pair()
+        # Review r3: the install-inputs document, whose state_root is the instance destination itself.
+        document = self.inputs()
+        self.assertEqual(document["state_root"], str(self.state))
+        self.assertEqual(pool.catalog_faults(document), [])
+        document["workers"][0]["deployment"]["provider_contract"]["selection"]["reasoning_level"] = "ultra"
+        faults = pool.catalog_faults(document)
+        self.assertEqual(len(faults), 1)
+        self.assertIn("worker 'impl-1': claude model 'claude-sonnet-5-5' has no reasoning level 'ultra'", faults[0])
+        self.assertIn("pool add-worker impl-1 --instance " + self.selector + ' --request-id "$(uuidgen)" --role '
+                      "implementation --account claude-team --model claude-sonnet-5-5 --reported-identity "
+                      "claude-sonnet-5-5 --reasoning-level medium`", faults[0])
+        self.assertNotIn("<", faults[0])
 
 
 class TheOverlayCannotChangeAVendor(InstalledPoolCase):
@@ -668,12 +938,37 @@ class TheOverlayCannotChangeAVendor(InstalledPoolCase):
             derivation._provider_of(self.configuration()["workers"][0])
         for text in said:
             self.assertIn(text, str(raised.exception))
+        # 05Q review r2: ordinary creation checks every selected worker,
+        # whatever its diversity policy (here none is named at all).
+        with self.assertRaises(creation_ports.BindingRefusal) as raised:
+            derivation.derived()
+        for text in said + ("nothing was created",):
+            self.assertIn(text, str(raised.exception))
+        for text in said:
+            self.assertIn(text, " ".join(pool.catalog_faults(self.inputs())))
+        # Review r3: compose-worker checks the model and pair vendors against this instance's catalog
+        # before it writes its document.
+        into = Path(self.state, "never-written.json")
+        with self.assertRaises(pool.PoolRefusal) as raised:
+            pool.compose(os.path.join(self.state, "deployment.json"), into=str(into), provider_selection=dict(
+                provider="claude", requested_model="claude-sonnet-5-5", reported_identity="claude-sonnet-5-5", cli_build="x"))
+        for text in said + ("Nothing was changed.",):
+            self.assertIn(text, str(raised.exception))
+        self.assertFalse(into.exists())
 
     def test_a_relabelled_entry_is_refused_naming_it(self):
         place = self.overlay({"models": [
             {"pattern": "claude-sonnet-*", "vendor": "openai", "family": "sonnet", "tier": 2, "fitted_for": []}]})
         self.refused_everywhere(place, "vendor is not overridable", "correct that entry's vendor to \"anthropic\"",
                                 "pool refresh")
+
+    def test_a_pair_entry_naming_another_vendor_is_refused_even_at_creation(self):
+        """05Q review r1 finding 4: the entry tiering the worker's model@level
+        is vendor-checked too, though its identity entry is correct."""
+        place = self.overlay({"models": [
+            {"pattern": "claude-sonnet-5-5", "vendor": "anthropic", "family": "sonnet", "tier": None, "fitted_for": []},
+            {"pattern": "claude-sonnet-*@medium", "vendor": "openai", "family": "sonnet", "tier": 1, "fitted_for": []}]})
+        self.refused_everywhere(place, "vendor is not overridable", "claude-sonnet-*@medium")
 
     def test_a_providers_map_is_refused_naming_the_overlay(self):
         place = self.overlay({"providers": {"claude": "openai", "codex": "anthropic"}})

@@ -166,6 +166,61 @@ class TheHandoffResponseRemainsValidated(unittest.TestCase):
         self.assertIsNone(claude_agent._response_report(self.room))
 
 
+class ReviewFindingsCiteOnlyDeliveredAttachments(unittest.TestCase):
+    """Job 05H: a review whose findings cite an attachment the response does
+    not deliver is refused by the shared response contract, with the fix."""
+
+    def setUp(self):
+        room = tempfile.TemporaryDirectory()
+        self.addCleanup(room.cleanup)
+        self.room = pathlib.Path(room.name)
+        (self.room / "attachments").mkdir()
+
+    def respond(self, findings, attachments):
+        from baton_v12 import worker_response
+        for name in attachments:
+            place = self.room / name
+            place.parent.mkdir(parents=True, exist_ok=True)
+            place.write_text("evidence\n")
+        (self.room / "response.json").write_text(json.dumps({
+            "schema": worker_response.SCHEMA, "outcome": "review",
+            "body": {"schema": claude_agent.REVIEW_REPORT_SCHEMA,
+                     "verdict": "changes-requested", "findings": findings},
+            "attachments": list(attachments)}))
+
+    def test_a_cited_attachment_that_is_not_delivered_is_refused_with_its_fix(self):
+        from baton_v12 import worker_response
+        self.respond("Summary. See attachments/review.md for locations.", [])
+        with self.assertRaises(worker_response.Refusal) as refused:
+            worker_response.preflight(str(self.room), ("review",))
+        self.assertIn("'attachments/review.md'", str(refused.exception))
+        self.assertIn("list it in \"attachments\", or remove the citation", str(refused.exception))
+        self.assertEqual(refused.exception.state, "attachment-missing")
+        import contextlib
+        import io
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            self.assertEqual(worker_response.main(["--check", "review", "--root", str(self.room)]), 1)
+        self.assertIn("remove the citation", printed.getvalue())
+
+    def test_delivered_citations_and_ordinary_prose_pass(self):
+        from baton_v12 import worker_response
+        self.respond("See attachments/review.md, (attachments/logs/run.txt) and "
+                     "attachments/reproduce.py. Attachments are listed.",
+                     ["attachments/review.md", "attachments/logs/run.txt",
+                      "attachments/reproduce.py"])
+        self.assertEqual(worker_response.preflight(str(self.room), ("review",))["outcome"], "review")
+        self.respond("No supporting files; the attachments/ directory is empty.", [])
+        self.assertEqual(worker_response.preflight(str(self.room), ("review",))["outcome"], "review")
+
+    def test_citations_are_parsed_without_trailing_punctuation(self):
+        from baton_v12 import worker_response
+        self.assertEqual(worker_response.cited_attachments(
+            "See attachments/review.md. Also `attachments/a.txt`: and attachments/review.md!"
+            " not my_attachments/x nor /baton/out/attachments/y"),
+            ["attachments/review.md", "attachments/a.txt"])
+
+
 class TheContextEnvironmentRemainsPrivate(unittest.TestCase):
     def setUp(self):
         from tests.manager.test_claude_context import ServingContextCase
@@ -257,6 +312,17 @@ class AdapterCase(unittest.TestCase):
             held = getattr(module, name)
             setattr(module, name, value)
             self.addCleanup(setattr, module, name, held)
+        # 05J: the manager's delivered disk temp space (see `worker_temp`).
+        from tests.manager import worker_temp
+        self.temp_storage, self.temp_scratch, self.verifier_temp = \
+            worker_temp.delivered(self)
+
+    def temp_parent(self):
+        """05J: the one per-run disk temp root the adapter made (or None)."""
+        found = sorted(os.path.join(self.temp_scratch, name)
+                       for name in os.listdir(self.temp_scratch)
+                       if name.startswith(claude_agent.TEMP_SPACE_PREFIX))
+        return found[-1] if found else None
 
     @staticmethod
     def write(place, body):
@@ -541,10 +607,19 @@ class NeitherChildLeavesEphemeraInTheCandidate(AdapterCase):
         for name in ("HOME", *(one for one, _leaf
                                in ClaudeAgent.EPHEMERA_ROOTS)):
             place = options["env"][name]
+            if name == "TMPDIR":
+                # 05J: THE VERIFIER'S TMPDIR IS THE DISK MOUNT, an ordinary
+                # pathname that is a mount point under immutable ancestors,
+                # and its held descriptor still travels.
+                self.assertEqual(place, self.verifier_temp)
+                continue
             self.assertRegex(place, r"\A/proc/self/fd/[0-9]+\Z")
             self.assertIn(int(place.rsplit("/", 1)[1]), passed)
+            # 05J: HOME stays on the private scratch; the ephemera roots are
+            # on the attempt's disk temp space.
             self.assertTrue(options["resolved_env"][name].startswith(
-                self.scratch + os.sep), (name, options))
+                (self.scratch if name == "HOME" else self.temp_parent())
+                + os.sep), (name, options))
 
     def test_every_ephemeral_root_is_outside_the_candidate(self):
         provider, verifier = self.envs()
@@ -558,9 +633,11 @@ class NeitherChildLeavesEphemeraInTheCandidate(AdapterCase):
                 self.assertTrue(
                     os.path.relpath(place, candidate).startswith(os.pardir),
                     f"the {whose}'s {name} is inside the candidate: {place}")
+                # 05J: on the attempt's disk temp space, never the private
+                # tmpfs scratch.
                 self.assertTrue(
-                    place.startswith(self.scratch + os.sep),
-                    f"the {whose}'s {name} is outside the private scratch: "
+                    place.startswith(self.temp_scratch + os.sep),
+                    f"the {whose}'s {name} is outside the disk temp space: "
                     f"{place}")
 
     def test_every_named_root_exists_before_either_child_starts(self):
@@ -660,7 +737,9 @@ class NeitherChildLeavesEphemeraInTheCandidate(AdapterCase):
                            "print('now covered')\n")
                 for name in (claude_agent.VERIFICATION_HOME,
                              claude_agent.VERIFICATION_EPHEMERA):
-                    place = os.path.join(self.scratch, name)
+                    place = os.path.join(
+                        self.scratch if name == claude_agent.VERIFICATION_HOME
+                        else self.temp_parent(), name)
                     shutil.rmtree(place)
                     os.symlink(candidate, place)
                 return subprocess.CompletedProcess(argv, 0, None, None)
@@ -686,9 +765,6 @@ class NeitherChildLeavesEphemeraInTheCandidate(AdapterCase):
         """
         self.task(dict(TASK, verification=["python3", "-m", "compileall",
                                            "-q", "."]))
-        held = os.path.join(self.scratch,
-                            claude_agent.VERIFICATION_EPHEMERA,
-                            "pycache-held")
         seen = {}
 
         def run(argv, **options):
@@ -697,7 +773,11 @@ class NeitherChildLeavesEphemeraInTheCandidate(AdapterCase):
                 self.write(os.path.join(options["cwd"], "harness.py"),
                            "print('now covered')\n")
                 return subprocess.CompletedProcess(argv, 0, None, None)
-            visible = os.path.join(self.scratch,
+            # 05J: the ephemera live on the attempt's disk temp space.
+            held = seen["held"] = os.path.join(
+                self.temp_parent(), claude_agent.VERIFICATION_EPHEMERA,
+                "pycache-held")
+            visible = os.path.join(self.temp_parent(),
                                    claude_agent.VERIFICATION_EPHEMERA,
                                    "pycache")
             os.rename(visible, held)
@@ -711,6 +791,7 @@ class NeitherChildLeavesEphemeraInTheCandidate(AdapterCase):
         self.assertEqual(answered["disposition"], "completed")
         candidate = os.path.join(self.scratch, claude_agent.CANDIDATE)
         self.assertEqual(self.caches(candidate), [])
+        held = seen["held"]
         self.assertEqual(seen["resolved"], held)
         self.assertTrue(any(files for _base, _directories, files
                             in os.walk(held)),
@@ -737,8 +818,8 @@ class NeitherChildLeavesEphemeraInTheCandidate(AdapterCase):
         # only "no caches in the candidate" would also pass if the command had
         # never compiled anything at all.
         made = [place for place in (
-            os.path.join(self.scratch, claude_agent.VERIFICATION_EPHEMERA,
-                         "pycache"),)
+            os.path.join(self.temp_parent(),
+                         claude_agent.VERIFICATION_EPHEMERA, "pycache"),)
             for _b, _d, files in os.walk(place) if files]
         self.assertTrue(made, "nothing compiled, so nothing was proved")
 
@@ -5641,6 +5722,25 @@ class ReviewReportObservations(ReviewCase):
         self.assertIsNotNone(log["verdict_withheld"])
         from baton_v12.worker_manager.review_reports import review_report_sentence
         self.assertEqual(review_report_sentence({"known": True, "value": log["report_state"]}), "")
+
+    def test_17_the_reviewer_verification_uses_the_verifier_disk_tmpdir(self):
+        """05J: the review role's required verification runs with the same
+        proved disk TMPDIR an implementation's verifier gets."""
+        seen = []
+
+        def checked(agent, task, source, scratch, environment, **kwargs):
+            seen.append(environment["TMPDIR"])
+            return {"outcome": "failed", "seconds_bound": 30, "descendants_gone": True}
+
+        def provider(agent, task, room, *args, **kwargs):
+            self.write(claude_agent.worker_response.PATH, json.dumps({"schema": claude_agent.worker_response.SCHEMA, "outcome": "review", "attachments": [], "body": json.loads(self.report())}))
+            return {"ok": True, "status": 0, "failure_reason": None, "seconds_bound": 30, "seconds_bound_source": "worker-default"}
+        with mock.patch.object(claude_agent, "_reviewer_requirement", return_value={"command_seconds": 30}), \
+             mock.patch.object(ClaudeAgent, "_reviewer_check", checked), \
+             mock.patch.object(ClaudeAgent, "_provider", provider), \
+             mock.patch.object(claude_agent, "_commands_account", return_value={"supervised": 1, "timed_out": 0, "unfinished": 0, "descendants_gone": True, "provider": {}}):
+            self.observed("usable")
+        self.assertEqual(seen, [self.verifier_temp])
 
     def test_other_malformed_forms_record_only_the_closed_word(self):
         forms = ['[]', '{"schema":"x","schema":"y"}',

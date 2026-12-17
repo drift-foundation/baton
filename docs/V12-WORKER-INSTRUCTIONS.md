@@ -114,6 +114,21 @@ was produced (for example the base commit of an exported tree) instead of keepin
 the scratch. If `/scratch` is absent or too small, report that limitation instead
 of staging data in the checkout.
 
+Temporary space is `$TMPDIR`: a private, disk-backed directory that permits
+executing what you build there, sized by the pool's `temp-space` setting
+(default 20 GiB). Compilers, linkers, configure probes and test fixtures should
+use `$TMPDIR`, never a hard-coded `/tmp`; `/tmp` is a small `noexec` memory
+filesystem for the adapter's own bookkeeping. The size is reserved when the
+attempt starts and measured by the manager while your commands run; it is not a
+kernel quota. Everything you keep under `/scratch` counts toward it, whatever it
+is named. If the manager finds the attempt over it, or cannot measure it, it
+stops the container and the attempt ends as a capacity failure.
+
+`/scratch` is disposable: Baton empties the whole of it when your attempt
+settles, whatever the files are called. Nothing there is read back or kept.
+Anything that must outlive the attempt (the candidate, a review, logs, handoff
+and verification evidence) goes in the declared outputs, never in `/scratch`.
+
 Preserve durable continuation before supported compaction or replacement; do not
 reset active sessions or start duplicate consumers. Keep secrets and private
 transcripts out of ordinary output. Retain useful partial evidence on failure and

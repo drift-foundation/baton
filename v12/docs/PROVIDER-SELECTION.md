@@ -20,6 +20,26 @@ digest. Changing a selector changes the worker profile identity; it does not
 change the shared Job tool policy. Admission still enforces that Job identity.
 A pool's separation class is derived from its selected providers and selectors.
 
+### Optional reasoning level
+
+A selection may also carry `reasoning_level` (Job 05Q), set by `pool add-worker
+--reasoning-level <level>` or `pool compose-worker --reasoning-level <level>`.
+Which levels a model supports, and its default, are the release model
+catalog's version-specific `levels` facts, matched on provider and model and
+never changed by an instance overlay (DESIGN SCH-3c); they are checked when the
+worker is composed, added, checked, activated and selected for a Job; an
+unsupported explicit level is refused with the complete command to rerun. The
+worker's cost tier follows the level it actually runs at (an omitted level is
+that model version's default level); the policy only spells the argv, after the model
+argument and before any service tier: Codex `-c 'model_reasoning_effort="<level>"'`,
+Claude `--effort <level>`. A resumed turn repeats the fresh turn's arguments,
+so it keeps the level. Unset is spelled by omitting the member: the provider's
+default level, with every existing digest unchanged. Like the service tier, a
+selected level changes the runtime profile and adapter digests, and requested
+is not observed: no build evidences the level a provider served, and neither
+argument is evidenced by a retained exact-build help (Codex levels come from
+`codex debug models`, Claude's flag from the Claude Code documentation).
+
 ### Optional service tier
 
 A selection may carry one optional member, `service_tier`, beside the model.

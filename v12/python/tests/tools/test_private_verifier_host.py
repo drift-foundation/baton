@@ -76,7 +76,7 @@ class HostComposition(unittest.TestCase):
             "output": {"artifact": {"artifact_id": "producer:proposal", "content_digest": measured["tree_digest"], "locator": "fixture"},
                 "content_manifest": measured, "result_metadata": {"baton.git-proposal/1": {
                     "base": self.base, "head": self.head, "transport": "objects.bundle", "recap": "fixture"}}}}
-        self.created, self.execs, self.stops = [], [], []
+        self.created, self.execs, self.stops, self.kills = [], [], [], []
         self.status = 0
         self.lost = False
         self.container = None
@@ -88,7 +88,8 @@ class HostComposition(unittest.TestCase):
         self.service = private_verifier_storage.compose(self.control, source_root=str(self.root / "source"),
             evidence_root=str(self.root / "evidence"), lock_root=str(self.root / "locks"),
             admission_for=lambda attempt: copy.deepcopy(self.admission), admitted=lambda request: True,
-            provisioner=self, api=self, uid=65532, gid=65532)
+            provisioner=self, api=self, uid=65532, gid=65532,
+            temp_space=lambda: (20 * 1024 ** 3, None))
         self.service.engine.clock = lambda: 1796342401
         self.addCleanup(mock.patch.stopall)
         mock.patch("baton_v12.worker_manager.private_verifier.validate_producer").start()
@@ -141,6 +142,10 @@ class HostComposition(unittest.TestCase):
             return {"Id": str(len(self.execs))}
         if path.startswith("/exec/"):
             return {"ContainerID": self.container["Id"], "Running": False, "ExitCode": 0 if int(path.split("/")[2]) % 2 else self.status}
+        if path.startswith("/containers/") and path.endswith("/kill?signal=KILL"):
+            # 05J: the host-side temp-space guard's kill.
+            self.kills.append(path)
+            return {}
         self.fail("unexpected Docker operation " + path)
 
     def start_exec(self, execution, *, timeout, sink):
@@ -323,6 +328,107 @@ class HostComposition(unittest.TestCase):
         with self.assertRaises(ContractRefusal):
             self.verify()
         self.assertEqual(len(self.created), 1)
+
+    def _05j_overflowing(self, command, *, then=None):
+        """Exec "2" writes past a 1 MiB setting, waits for the guard's kill,
+        removes what it wrote, then returns or raises `then`."""
+        import time
+        resolved = []
+
+        def setting():
+            resolved.append(1)
+            return (1024 * 1024, command)
+
+        self.service.engine.temp_space = setting
+        self.service.engine.TEMP_POLL_SECONDS = 0.02
+        # A setting below the shipped floor, so a small write crosses it.
+        from baton_v12.worker_manager import temp_space
+        mock.patch.object(temp_space, "MIN_BYTES", 1).start()
+        # The fixture's request quota is tiny; give the setting the binding role.
+        self.quota = self.admission["request"]["limits"]["storage_bytes"] = 64 * 1024 * 1024
+        original = self.start_exec
+
+        def start_exec(execution, *, timeout, sink):
+            if execution == "2":
+                temporary = Path(self.runtime_roots["scratch"]) / "tmp"
+                temporary.mkdir(exist_ok=True)
+                (temporary / "object.o").write_bytes(os.urandom(4 * 1024 * 1024))
+                until = time.monotonic() + 10
+                while not self.kills and time.monotonic() < until:
+                    time.sleep(0.01)
+                (temporary / "object.o").unlink()
+                if then is not None:
+                    raise then
+            return original(execution, timeout=timeout, sink=sink)
+
+        self.start_exec = start_exec
+        return resolved
+
+    def test_05j_the_verifiers_temp_space_is_polled_killed_and_named(self):
+        """05J: the managed verifier's /scratch (its TMPDIR) is held to the
+        pool temp-space setting, RESOLVED PER EXEC from the deployment, by the
+        same polled guard: a command that goes past it -- even transiently --
+        is killed, the container's cessation confirmed, and the named failure
+        PERSISTED, so a replay answers it again. Simulated Docker."""
+        command = "/srv/acme/distro/baton-v12-stack pool set-temp-space --instance /srv/acme/instance.json --bytes"
+        resolved = self._05j_overflowing(command)
+        with self.assertRaises(ContractRefusal) as raised:
+            self.verify()
+        said = str(raised.exception)
+        self.assertIn("above the pool temp-space setting of 1048576 bytes", said)
+        # The poll sees the write at whatever size it has reached; the offer
+        # is at least twice the setting and twice what it saw, never less.
+        offered = int(said.split("Raise the setting with `" + command + " ")[1].split("`")[0])
+        seen = int(said.split(" held ")[1].split(" bytes")[0])
+        self.assertGreaterEqual(offered, max(2 * 1024 * 1024, 2 * seen))
+        self.assertIn("killed and its cessation confirmed; nothing was truncated", said)
+        self.assertTrue(self.kills)
+        self.assertTrue(self.stops)
+        self.assertEqual(len(resolved), 2, "resolved once per exec")
+        # The failure is recorded: a later pass re-confirms the stop and
+        # answers the same failure, never re-running the command.
+        stops, execs = len(self.stops), len(self.execs)
+        with self.assertRaises(ContractRefusal) as again:
+            self.verify()
+        self.assertEqual(str(again.exception), said)
+        self.assertGreater(len(self.stops), stops)
+        self.assertEqual(len(self.execs), execs)
+
+    def test_05j_an_exec_that_errors_after_the_overage_still_fails_by_name(self):
+        command = "/srv/acme/distro/baton-v12-stack pool set-temp-space --instance /srv/acme/instance.json --bytes"
+        self._05j_overflowing(command, then=ContractRefusal("ambiguous", "operation", "stream broke on kill"))
+        with self.assertRaises(ContractRefusal) as raised:
+            self.verify()
+        self.assertIn("above the pool temp-space setting of 1048576 bytes", str(raised.exception))
+        self.assertIn("stream broke on kill", str(raised.exception.__cause__))
+        self.assertTrue(self.stops)
+        with self.assertRaises(ContractRefusal) as again:
+            self.verify()
+        self.assertEqual(str(again.exception), str(raised.exception))
+
+    def test_05j_an_exec_without_its_preparation_is_refused_before_it_is_created(self):
+        """Round-3 finding 5: no prepared storage record means no provisioned
+        /scratch to bound. That is an explicit refusal BEFORE any exec is
+        created -- never an unguarded exec (the guard used to arm a no-op)."""
+        engine = self.service.engine
+        engine.temp_space = lambda: (1024 * 1024 * 1024, None)
+        real = engine.storage._read
+        engine.storage._read = lambda request, name: None if name == "prepared" else real(request, name)
+        with self.assertRaises(ContractRefusal) as raised:
+            self.verify()
+        said = str(raised.exception)
+        self.assertIn("has no prepared storage record", said)
+        self.assertIn("no exec is created", said)
+        self.assertIn("No supported command fixes this from here", said)
+        self.assertEqual(self.execs, [])
+        with self.assertRaises(ContractRefusal):
+            engine._temp_watch({"identity": {"operation": "op"}}, {"id": "c"}, "command")
+
+    def test_05j_a_verifier_composed_without_the_setting_executes_nothing(self):
+        self.service.engine.temp_space = None
+        with self.assertRaisesRegex(ContractRefusal, "composed without its deployment's pool temp-space setting"):
+            self.verify()
+        self.assertEqual(self.execs, [])
 
     def test_missing_enforced_quota_refuses_before_container(self):
         self.quota = None

@@ -207,10 +207,47 @@ CANDIDATE_NAME = "candidate"
 VCS_METADATA = ".git"
 
 # The private scratch root. `/tmp` is the adapter's tmpfs: `rw,noexec,nosuid,
-# nodev,size=64m`, private to this container and gone when it ends.
+# nodev,size=64m`, private to this container and gone when it ends. 05J: it
+# holds adapter bookkeeping only; no child's TMPDIR points here when the
+# attempt's disk scratch is delivered (see `TEMP_DISK_ROOT`).
 PRIVATE_ROOT = "/tmp"
 # Manager-delivered per-attempt disk capacity; never the provider home.
 REVIEW_DISK_ROOT = "/scratch"
+
+# 05J: THE ATTEMPT'S TEMPORARY SPACE IS ON DISK, EXECUTABLE AND SIZED.
+#
+# `/tmp` is a 64 MiB `noexec` tmpfs. A compiler or a real build that follows
+# `TMPDIR` fails there on size (compiler temporaries, LTO, linkers, large
+# fixtures) and on `noexec` (configure-style probes that compile and run a
+# program in the temporary directory). So every child's `TMPDIR`, cache home
+# and byte-code prefix live in ONE fresh 0700 directory under the attempt's
+# own disk-backed `/scratch`, created per adapter run, proved not to be a
+# memory filesystem, not `noexec`, and outside every credential and provider
+# home root. The verifier's `TMPDIR` is the manager's second bind of the same
+# disk at `VERIFIER_TEMP_TARGET`, a mount point under immutable ancestors.
+# `/tmp` keeps only this adapter's own bookkeeping.
+#
+# NO FALLBACK. The manager reserves the pool's `temp-space` bytes and
+# delivers `TEMP_SPACE_DOCUMENT` before the runtime exists; a missing or
+# invalid `/scratch`, document or verifier mount refuses before any child.
+#
+# THIS WORKER ENFORCES NOTHING (owner 2026-12-16: "workers shouldn't do
+# killing... we ultimately don't trust it, manager must do it via docker").
+# It proves at start that its temp space was delivered, refuses if not, and
+# then runs normally. Measuring the attempt's usage, recording a capacity
+# failure and stopping the container are the MANAGER's, through the engine
+# (DESIGN ART-1a); nothing here polls, signals or records.
+TEMP_DISK_ROOT = REVIEW_DISK_ROOT
+VERIFIER_TEMP_TARGET = "/scratch-verifier"
+TEMP_SPACE_DOCUMENT = ".baton-temp-space.json"
+TEMP_SPACE_SCHEMA = "baton.v12.temp-space/3"
+TEMP_SPACE_MEMBERS = ("schema", "attempt_id", "bytes", "setting", "command")
+TEMP_SPACE_SETTING = "pool temp-space"
+TEMP_SPACE_PREFIX = "baton-temp-"
+TEMP_SPACE_VERIFIER_DIRECTORY = ".baton-verifier-tmp"
+TEMP_SPACE_MIN_BYTES = 256 * 1024 ** 2
+MAX_TEMP_SPACE_DOCUMENT = 4096
+TEMP_MEMORY_FILESYSTEMS = ("tmpfs", "ramfs", "devtmpfs")
 
 # -- the provider ------------------------------------------------------------
 
@@ -2076,6 +2113,18 @@ class TaskRefusal(Exception):
         self.reason_code = reason_code
 
 
+class TempSpaceRefusal(TaskRefusal):
+    """05J: the attempt's temp space was never validly delivered.
+
+    Raised before any child runs, with the `temp-space` reason code: an
+    operator (capacity) fault, never a provider or library one. The worker
+    raises nothing about usage; that is the manager's to measure and enforce.
+    """
+
+    def __init__(self, message):
+        super().__init__(message, reason_code=fault_detail.TEMP_SPACE)
+
+
 class ClaudeAgent:
     """One real provider turn, over one staged source tree."""
 
@@ -2110,7 +2159,20 @@ class ClaudeAgent:
 
     def provider_argv(self, prompt, *, model=None):
         return [self.provider_program, *self.provider_arguments,
-                *(["--model", model] if model is not None else []), prompt]
+                *(["--model", model] if model is not None else []), *self._reasoning_arguments(model), prompt]
+
+    def _reasoning_arguments(self, model):
+        """05Q: the selected reasoning level's argv, after the model and only
+        with it; the delivered selection is its one source (unset: none)."""
+        selected = self._provider_selection() if model is not None else None
+        level = selected["contract"]["selection"].get("reasoning_level") if selected is not None else None
+        if level is None:
+            return []
+        import provider_policy
+        try:
+            return provider_policy.reasoning_level_arguments(self.provider_program, level)
+        except ValueError as failure:
+            raise TaskRefusal("the selected reasoning level has no realization for this provider") from failure
 
     def provider_session_root(self, home):
         return os.path.join(home, self.provider_home_state)
@@ -2603,7 +2665,7 @@ class ClaudeAgent:
         # name can be replaced with a link into that candidate.
         environments = self._child_environments(scratch)
         verification_environment, verification_directories = (
-            self._pinned_environment(scratch, environments["verification"]))
+            self._verifier_temp_pinned(*self._pinned_environment(scratch, environments["verification"])))
         try:
             if handoff_room is not None:
                 # A FRESH REQUEST ROOM, PROVED BEFORE THE PROVIDER RUNS. The
@@ -2618,7 +2680,7 @@ class ClaudeAgent:
             provider = self._provider(
                 task, candidate, scratch, environments["provider"],
                 prompt=(_handoff_prompt(task, handoff_context,
-                                        self._fresh_feedback())
+                                        *self._fresh_correction())
                         if handoff_context is not None else None),
                 outcomes=("proposal", "request") if handoff_room is not None else ("proposal",))
             # THE PROVIDER OWNED THIS TREE, so it is held to the staged tree's
@@ -3094,6 +3156,10 @@ class ClaudeAgent:
                 f"the review report destination already exists; a report is "
                 f"authored by this turn and never inherited")
         environments = self._child_environments(scratch)
+        # 05J: the reviewer's verification uses the verifier's proved disk
+        # TMPDIR, exactly as an implementation's verification does.
+        environments["verification"] = dict(environments["verification"],
+                                            TMPDIR=VERIFIER_TEMP_TARGET)
         # W385695 C2: THE REQUIRED REVIEWER VERIFICATION, BEFORE THE PROVIDER
         # and inside the same invocation bound. Nothing is run unless the
         # delivered recovery input requires it.
@@ -3141,6 +3207,12 @@ class ClaudeAgent:
                     report_state = "reply"
                 else:
                     submitted = self._provider_response("review")
+                    # Job 05H: findings that cite an undelivered attachment
+                    # are not published; the correction could never read it.
+                    try:
+                        worker_response.check_citations(submitted)
+                    except worker_response.Refusal as failure:
+                        raise TaskRefusal(str(failure), reason_code=fault_detail.INVALID_RESPONSE) from failure
                     report, report_state = _review_body(json.dumps(submitted["body"]).encode())
                     if report is None:
                         raise TaskRefusal(f"{worker_response.PATH}: invalid review body ({report_state})", reason_code=fault_detail.INVALID_RESPONSE)
@@ -3983,6 +4055,8 @@ class ClaudeAgent:
         the commit was taken immediately above, so `HEAD` is that exact object
         and is also a name the recipient can resolve.
         """
+        _source_evidence_paths(relative for relative in self._changed(repository, base, head)
+                               if os.path.lexists(os.path.join(repository, relative)))
         _made(proposal)
         _discarded(proposal, BUNDLE)
         _written(os.path.join(proposal, PATCH),
@@ -4053,11 +4127,144 @@ class ClaudeAgent:
         return made
 
     def _new_ephemera(self, scratch, name):
-        made = self._new_directory(scratch, name)
+        # 05J: ALWAYS ON THE ATTEMPT'S DISK TEMPORARY SPACE, so TMPDIR is
+        # disk-backed, executable and sized; there is no tmpfs fallback.
+        made = self._new_directory(self._ephemera_parent(scratch), name)
         roots = {}
         for variable, leaf in self.EPHEMERA_ROOTS:
             roots[variable] = self._new_directory(made, leaf)
         return made, roots
+
+    # 05J: the disk temporary root made for each private scratch (one per
+    # run), the delivered size and command, and the verifier's proved disk
+    # TMPDIR. Class defaults, so every construction path keeps working.
+    _temp_parents = None
+    _temp_space = None
+    _verification_temp = None
+    _verification_temp_mount = None
+
+    def _ephemera_parent(self, scratch):
+        """Where the child ephemera roots live: the disk temp space."""
+        if self._temp_parents is None:
+            self._temp_parents = {}
+        if scratch not in self._temp_parents:
+            self._temp_parents[scratch] = self._temp_root()
+        return self._temp_parents[scratch]
+
+    @classmethod
+    def _temp_space_unfixable(cls, why):
+        raise TempSpaceRefusal((
+            f"{why}; every worker TMPDIR is disk-backed, executable space the "
+            f"manager reserves under the {TEMP_SPACE_SETTING} setting before "
+            f"the runtime starts, and this worker never falls back to the "
+            f"64 MiB noexec /tmp. No supported command fixes this from inside "
+            f"the attempt: the manager that launched it did not deliver its "
+            f"temp space, so upgrade the instance runtime and start a new Run"))
+
+    def _temp_space_delivered(self):
+        """The pool's `temp-space` size and the command that changes it.
+
+        Read once, bounded and without following a link, BEFORE any child
+        runs, so a provider that later rewrites the file in its writable
+        scratch cannot change the bound it is held to. Absent refuses.
+        """
+        if self._temp_space is not None:
+            return self._temp_space
+        place = os.path.join(TEMP_DISK_ROOT, TEMP_SPACE_DOCUMENT)
+        try:
+            descriptor = os.open(place, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            self._temp_space_unfixable(
+                f"the temp-space document {place} is absent")
+        except OSError as failed:
+            self._temp_space_unfixable(
+                f"the temp-space document {place} cannot be read "
+                f"({type(failed).__name__})")
+        try:
+            raw = os.read(descriptor, MAX_TEMP_SPACE_DOCUMENT + 1)
+        finally:
+            os.close(descriptor)
+        try:
+            held = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            held = None
+        if (len(raw) > MAX_TEMP_SPACE_DOCUMENT or type(held) is not dict
+                or sorted(held) != sorted(TEMP_SPACE_MEMBERS)
+                or held["schema"] != TEMP_SPACE_SCHEMA
+                or type(held["attempt_id"]) is not str
+                or not 0 < len(held["attempt_id"]) <= 256
+                or "/" in held["attempt_id"]
+                or held["attempt_id"] in (".", "..")
+                or any(ord(one) < 33 for one in held["attempt_id"])
+                or type(held["bytes"]) is not int
+                or held["bytes"] < TEMP_SPACE_MIN_BYTES
+                or held["setting"] != TEMP_SPACE_SETTING
+                or not (held["command"] is None
+                        or (type(held["command"]) is str
+                            and held["command"].endswith(" --bytes")))):
+            self._temp_space_unfixable(
+                f"the temp-space document {place} is not a "
+                f"{TEMP_SPACE_SCHEMA} document with exactly "
+                f"{', '.join(TEMP_SPACE_MEMBERS)}")
+        self._temp_space = held
+        return held
+
+    def _temp_root(self):
+        """One fresh 0700 directory on the attempt's disk scratch.
+
+        A scratch that is missing, a memory filesystem, mounted `noexec`, not
+        this worker's own directory, or overlapping a credential or provider
+        home refuses before any child runs -- it never falls back to `/tmp`.
+        Free space is the manager's admission question, not this one's: a
+        reservation is what other live attempts are allowed to be using.
+        """
+        try:
+            held = os.lstat(TEMP_DISK_ROOT)
+        except OSError as failed:
+            self._temp_space_unfixable(
+                f"the attempt disk scratch {TEMP_DISK_ROOT} is missing or "
+                f"unreadable ({type(failed).__name__})")
+        if not stat.S_ISDIR(held.st_mode) or held.st_uid != os.geteuid():
+            self._temp_space_unfixable(
+                f"the attempt disk scratch {TEMP_DISK_ROOT} is not an "
+                f"ordinary directory this worker owns")
+        space = self._temp_space_delivered()
+        root = os.path.realpath(TEMP_DISK_ROOT)
+        self._temp_space_separate(root)
+        self._temp_space_disk(root, self._mount_facts(), space)
+        made = tempfile.mkdtemp(prefix=TEMP_SPACE_PREFIX, dir=root)
+        os.chmod(made, 0o700)
+        return made
+
+    def _temp_space_separate(self, root):
+        """No temp root overlaps a credential or provider-home root."""
+        protected = [CREDENTIAL_ROOT, CONTEXT_ROOT]
+        retained = self._retained_home()
+        if retained:
+            protected.append(retained)
+        for one in protected:
+            one = os.path.realpath(one)
+            if os.path.commonpath((root, one)) in (root, one):
+                self._temp_space_unfixable(
+                    f"the temp root {root} overlaps the credential or "
+                    f"provider-home root {one}")
+
+    def _temp_space_disk(self, root, facts, space):
+        """The filesystem under `root` is disk and permits exec."""
+        mounted = max((point for point in facts
+                       if root == point or root.startswith(point.rstrip("/") + "/")),
+                      key=len, default=None)
+        kind = facts[mounted]["filesystem"] if mounted is not None else None
+        if kind is None or kind in TEMP_MEMORY_FILESYSTEMS:
+            self._temp_space_unfixable(
+                f"the temp root {root} is on {kind or 'an unknown filesystem'}, "
+                f"not disk ({space['bytes']} bytes of the "
+                f"{space['setting']} setting are disk capacity)")
+        if os.statvfs(root).f_flag & os.ST_NOEXEC \
+                or "noexec" in facts[mounted]["options"]:
+            self._temp_space_unfixable(
+                f"the temp root {root} is mounted noexec; TMPDIR must permit "
+                f"executing what a build compiles there")
 
     def _child_environments(self, scratch):
         """Create both child environments before either child may execute.
@@ -4072,6 +4279,9 @@ class ClaudeAgent:
         deployment that could never verify.
         """
         self._layout_preflight()
+        # 05J: EVERY ROLE proves its delivered temp space -- the document and
+        # the verifier's disk mount -- here, before any child exists.
+        self._verifier_temp_proved()
         contextual = self._context_bound()
         provider_home = self._context_home() if contextual is not None else self._prepared_home(scratch)
         _provider_root, provider_roots = self._new_ephemera(
@@ -4167,7 +4377,7 @@ class ClaudeAgent:
             # `compileall` WRITES BYTECODE AS ITS PURPOSE and ignores
             # `PYTHONDONTWRITEBYTECODE`; `PYTHONPYCACHEPREFIX` is the name that
             # decides WHERE, and it is the one that keeps the candidate clean.
-            composed[name] = self._checked_directory(scratch, roots[name])
+            composed[name] = self._checked_directory(self._ephemera_parent(scratch), roots[name])
         selected = self._provider_selection()
         if selected is not None and home == self._retained_home() and "CODEX_HOME" in selected["contract"]["adapter"]["environment_policy"]:
             composed["CODEX_HOME"] = composed["HOME"] + "/codex"
@@ -4178,7 +4388,7 @@ class ClaudeAgent:
         checked = dict(environment)
         checked["HOME"] = self._retained_home() if self._provider_selection() is not None and checked["HOME"] == self._retained_home() else self._context_home() if self._context_bound() is not None and checked["HOME"] == os.path.join(CONTEXT_ROOT, "home") else self._checked_directory(scratch, checked["HOME"])
         for name, _leaf in self.EPHEMERA_ROOTS:
-            checked[name] = self._checked_directory(scratch, checked[name])
+            checked[name] = self._checked_directory(self._ephemera_parent(scratch), checked[name])
         return checked
 
     # W325695: THE LAYOUT IS SELECTED, NEVER DETECTED.
@@ -4790,6 +5000,94 @@ class ClaudeAgent:
             raise
         return pinned, tuple(held)
 
+    def _verifier_temp_proved(self):
+        """The verifier's TMPDIR is the disk mount at `VERIFIER_TEMP_TARGET`.
+
+        Both verifier forms otherwise name a tmpfs TMPDIR: the selected layout
+        its fixed 16 MiB `noexec` root, the legacy form a descriptor path a
+        grandchild cannot resolve. The manager binds the attempt's verifier
+        directory at a fixed target directly under the image's read-only `/`,
+        so the pathname is a MOUNT POINT under immutable ancestors -- one no
+        unprivileged process can rename or replace -- separate from every
+        credential and provider-home root. Every role proves it here, before
+        any child exists; it is held by descriptor and re-proved (object
+        identity and the same mount) by `_revalidated_directories` before the
+        verifier runs. Absent or wrong refuses: there is no fallback.
+        """
+        place = VERIFIER_TEMP_TARGET
+        space = self._temp_space_delivered()
+        try:
+            descriptor = os.open(place, os.O_RDONLY | os.O_DIRECTORY
+                                 | os.O_NOFOLLOW)
+        except OSError as failed:
+            self._temp_space_unfixable(
+                f"the verifier temp mount {place} cannot be opened as a "
+                f"directory ({type(failed).__name__})")
+        try:
+            facts = self._mount_facts()
+            carried = facts.get(place)
+            if carried is None:
+                self._temp_space_unfixable(
+                    f"the verifier temp directory {place} is not a mount "
+                    f"point in this runtime's mount table; an ordinary "
+                    f"directory can be renamed by a process sharing this uid")
+            self._temp_space_disk(place, facts, space)
+            self._temp_space_separate(place)
+            self._proved_ancestors(place, facts)
+            state, named = os.fstat(descriptor), os.lstat(place)
+            if (not stat.S_ISDIR(state.st_mode)
+                    or stat.S_IMODE(state.st_mode) != 0o700
+                    or state.st_uid != os.geteuid()
+                    or (state.st_dev, state.st_ino)
+                    != (named.st_dev, named.st_ino)):
+                self._temp_space_unfixable(
+                    f"the verifier temp mount {place} is not the exact "
+                    f"mode-0700 directory this worker owns")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        if self._verification_temp_held is not None:
+            os.close(self._verification_temp_held)
+        self._verification_temp_held = descriptor
+        self._verification_temp = place
+        self._verification_temp_mount = {one: carried[one] for one in
+                                         ("mount_id", "device", "root")}
+        return place
+
+    _verification_temp_held = None
+
+    def _verifier_temp_pinned(self, pinned, held):
+        """The pinned verifier environment, its TMPDIR the proved mount."""
+        if self._verification_temp_held is None:
+            self._verifier_temp_proved()
+        kept = []
+        for name, one in held:
+            if name == "TMPDIR":
+                os.close(one)
+            else:
+                kept.append((name, one))
+        kept.append(("TMPDIR", os.dup(self._verification_temp_held)))
+        return dict(pinned, TMPDIR=self._verification_temp), tuple(kept)
+
+    def _verifier_temp_emptied(self):
+        """Remove whatever the provider planted in the verifier TMPDIR."""
+        place = self._verification_temp
+        if place is None:
+            return
+        for name in os.listdir(place):
+            one = os.path.join(place, name)
+            if os.path.isdir(one) and not os.path.islink(one):
+                shutil.rmtree(one, ignore_errors=True)
+            else:
+                try:
+                    os.unlink(one)
+                except FileNotFoundError:
+                    pass
+        if os.listdir(place):
+            raise TaskRefusal(
+                f"the verifier temp mount {place} could not be emptied of "
+                f"what the provider left there before verification")
+
     def _revalidated_directories(self, environment, directories):
         """Validate held objects, never provider-writable pathnames.
 
@@ -4822,6 +5120,31 @@ class ClaudeAgent:
                     f"provider ran")
             named = environment[name]
             if named == f"/proc/self/fd/{descriptor}":
+                continue
+            # 05J: THE VERIFIER'S DISK TMPDIR is an ordinary pathname by
+            # design, so a compiler's grandchildren can resolve it; what is
+            # re-proved is that the name still reaches the very object held
+            # AND is still the same mount, after the provider ran.
+            if name == "TMPDIR" and named == self._verification_temp:
+                try:
+                    current = os.lstat(named)
+                except OSError as failed:
+                    raise TaskRefusal(
+                        f"the verification TMPDIR {named} cannot be "
+                        f"validated ({type(failed).__name__})") from failed
+                carried = self._mount_facts().get(named)
+                if (not stat.S_ISDIR(current.st_mode)
+                        or (current.st_dev, current.st_ino)
+                        != (state.st_dev, state.st_ino)
+                        or carried is None
+                        or {one: carried[one] for one in
+                            ("mount_id", "device", "root")}
+                        != self._verification_temp_mount):
+                    raise TaskRefusal(
+                        f"the verification TMPDIR {named} no longer names "
+                        f"the mounted directory proved for it before the "
+                        f"provider ran")
+                self._verifier_temp_emptied()
                 continue
             # THE SELECTED FORM IS RE-PROVED, NOT RE-ASSUMED. Review [R2]:
             # presence is not the topology, so the fs type, the options and
@@ -4934,7 +5257,7 @@ class ClaudeAgent:
                     "why": "inbox continuation was already dispatched; its ending must be reconciled"}
         contextual = self._context_bound()
         if prompt is None:
-            prompt = _prompt(task, self._turn_feedback(contextual))
+            prompt = _prompt(task, *self._turn_correction(contextual))
         if contextual is None and worker_inbox.available():
             prompt += worker_inbox.prompt()
         selected = self._provider_selection()
@@ -5317,6 +5640,107 @@ class ClaudeAgent:
                 f"{CORRECTION_DOCUMENT}; one attempt has no second transport")
         return self._context_feedback(contextual)
 
+    def _turn_correction(self, contextual):
+        """Job 05H: `(findings, attachments)` THIS implementation turn is
+        told; `(None, None)` outside a correction round. A restore's findings
+        come from its bound feedback file and a fresh turn's from its
+        document; both are given the same delivered review attachments."""
+        if contextual is None:
+            return self._fresh_correction()
+        feedback = self._turn_feedback(contextual)
+        if feedback is None:
+            return None, None
+        return feedback, self._correction_attachments(None)
+
+    def _fresh_correction(self):
+        document = self._fresh_document()
+        if document is None:
+            return None, None
+        return (document["findings"],
+                self._correction_attachments(document["verdict_id"]))
+
+    def _correction_attachments(self, verdict_id):
+        """Every review attachment delivered beside the task, each re-read
+        no-follow, bounded and held to its digest before the provider runs.
+
+        NO INDEX IS TREATED AS A ROOT COMPOSED BEFORE JOB 05H (`None`, the
+        findings-only prompt) ONLY BEHIND THE HOST'S GUARANTEE: the manager
+        refuses to compose findings without their index, and before launch
+        re-proves the index and every attachment of any root whose journal
+        does not positively say its correction predates 05H. This reader
+        cannot see that journal and does not decide it. A restore is
+        additionally held to its bound prompt digest."""
+        raw = self._input_bytes(CORRECTION_ATTACHMENTS_DOCUMENT,
+                                MAX_REPORT_BYTES)
+        if raw is None:
+            return None
+        try:
+            document = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            document = None
+        if type(document) is not dict \
+                or set(document) != set(CORRECTION_ATTACHMENTS_MEMBERS) \
+                or document["schema"] != CORRECTION_ATTACHMENTS_SCHEMA \
+                or type(document["attachments"]) is not list:
+            raise TaskRefusal(f"the delivered {CORRECTION_ATTACHMENTS_DOCUMENT} "
+                              f"is not one correction attachments document")
+        attempt = ((self._seen or {}).get("job_execution") or {}).get(
+            "attempt_id")
+        if document["attempt_id"] != attempt:
+            raise TaskRefusal(
+                f"the delivered {CORRECTION_ATTACHMENTS_DOCUMENT} names another "
+                f"attempt than this launch's")
+        if verdict_id is not None and document["verdict_id"] != verdict_id:
+            raise TaskRefusal(
+                f"the delivered {CORRECTION_ATTACHMENTS_DOCUMENT} belongs to "
+                f"another review than the delivered findings")
+        entries = document["attachments"]
+        if len(entries) > MAX_CORRECTION_ATTACHMENTS:
+            raise TaskRefusal("delivered review attachments exceed their bound")
+        total = 0
+        for index, entry in enumerate(entries):
+            place = CORRECTION_ATTACHMENT_FILE.format(index)
+            if type(entry) is not dict \
+                    or set(entry) != set(CORRECTION_ATTACHMENT_MEMBERS) \
+                    or type(entry["name"]) is not str \
+                    or not entry["name"].startswith("attachments/") \
+                    or not entry["name"].isprintable() \
+                    or entry["path"] != CORRECTION_INPUT_PREFIX + place \
+                    or type(entry["bytes"]) is not int \
+                    or not 0 <= entry["bytes"] <= MAX_CORRECTION_ATTACHMENT_BYTES:
+                raise TaskRefusal(f"the delivered {CORRECTION_ATTACHMENTS_DOCUMENT} "
+                                  f"lists an unusable attachment")
+            total += entry["bytes"]
+            if total > MAX_CORRECTION_ATTACHMENTS_TOTAL:
+                raise TaskRefusal("delivered review attachments exceed their bound")
+            data = self._input_bytes(place, entry["bytes"])
+            if data is None or len(data) != entry["bytes"] \
+                    or _task_digest(data) != entry["digest"]:
+                raise TaskRefusal(f"delivered review attachment {index} differs "
+                                  f"from its bound digest")
+        return entries
+
+    def _input_bytes(self, name, limit):
+        """One delivered input, no-follow, regular and bounded; `None` if
+        absent."""
+        try:
+            fd = os.open(os.path.join(INPUT_ROOT, name),
+                         os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        except OSError as failure:
+            raise TaskRefusal(f"the delivered {name} cannot be opened "
+                              f"({type(failure).__name__})") from None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise TaskRefusal(f"the delivered {name} is not a regular file")
+            raw = os.read(fd, limit + 1)
+        finally:
+            os.close(fd)
+        if len(raw) > limit:
+            raise TaskRefusal(f"the delivered {name} exceeds its bound")
+        return raw
+
     def _fresh_document_present(self):
         return os.path.lexists(os.path.join(INPUT_ROOT, CORRECTION_DOCUMENT))
 
@@ -5330,6 +5754,11 @@ class ClaudeAgent:
         This reads it no-follow and bounded, holds it to this attempt, and
         holds the findings to their bound digest before the provider runs.
         An attempt in no correction round is delivered no document."""
+        document = self._fresh_document()
+        return None if document is None else document["findings"]
+
+    def _fresh_document(self):
+        """The validated fresh-path correction document, or None."""
         try:
             fd = os.open(os.path.join(INPUT_ROOT, CORRECTION_DOCUMENT),
                          os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -5371,7 +5800,7 @@ class ClaudeAgent:
         if _task_digest(findings) != document["findings_digest"]:
             raise TaskRefusal("delivered correction findings differ from "
                               "their bound digest")
-        return document["findings"]
+        return document
 
     def _context_home(self):
         slot = os.path.join(CREDENTIAL_ROOT, CREDENTIAL_SLOT)
@@ -7491,7 +7920,7 @@ def _handoff_answer(output, room, document):
             "result_metadata": {HANDOFF_SCHEMA: document}}
 
 
-def _handoff_prompt(task, context, feedback=None):
+def _handoff_prompt(task, context, feedback=None, attachments=None):
     """The implementation prompt with the handoff addendum.
 
     THE PROVIDER IS STILL NOT TOLD ABOUT THE PROTOCOL. It learns one more
@@ -7502,7 +7931,7 @@ def _handoff_prompt(task, context, feedback=None):
     """
     # Job 053: a correction round's findings are part of the opening, here
     # as on every other fresh turn.
-    opening = _prompt(task, feedback).replace(worker_response.instruction("proposal"), worker_response.instruction("proposal", "request"))
+    opening = _prompt(task, feedback, attachments).replace(worker_response.instruction("proposal"), worker_response.instruction("proposal", "request"))
     addendum = (
         f"\nIf, and only if, you cannot finish without a clarification that "
         f"stays within the stated scope, or you discover an in-scope finding "
@@ -8099,9 +8528,46 @@ CORRECTION_DOCUMENT = "correction-feedback.json"
 CORRECTION_SCHEMA = "baton.correction-feedback/1"
 CORRECTION_MEMBERS = ("schema", "attempt_id", "verdict_id", "checkpoint_id",
                       "findings", "findings_digest")
+# Job 05H: every attachment of the governing review, read-only beside the
+# task and bound by digest, for fresh and restored corrections alike -- the
+# worker twins of `provider_context.CORRECTION_ATTACHMENT*`. The bounds are
+# the uniform response contract's, so nothing a review published is cut.
+CORRECTION_ATTACHMENTS_DOCUMENT = "correction-attachments.json"
+CORRECTION_ATTACHMENTS_SCHEMA = "baton.correction-attachments/1"
+CORRECTION_ATTACHMENTS_MEMBERS = ("schema", "attempt_id", "verdict_id",
+                                  "attachments")
+CORRECTION_ATTACHMENT_MEMBERS = ("name", "path", "digest", "bytes")
+CORRECTION_ATTACHMENT_FILE = "correction-attachment-{:03d}.bin"
+CORRECTION_INPUT_PREFIX = "/input/"
+MAX_CORRECTION_ATTACHMENTS = worker_response.MAX_ENTRIES
+MAX_CORRECTION_ATTACHMENT_BYTES = worker_response.MAX_FILE
+MAX_CORRECTION_ATTACHMENTS_TOTAL = worker_response.MAX_TOTAL
+CORRECTION_ANSWERS = "attachments/correction-answers.md"
 
 
-def _prompt(task, feedback=None):
+def _correction_sections(attachments):
+    """The attachment listing and the answer instruction; the asserted twin
+    of `provider_context.correction_sections`."""
+    if type(attachments) is not list:
+        raise TaskRefusal("correction attachments are a list")
+    if attachments:
+        listing = ("\nTHE REVIEW'S ATTACHMENTS, delivered read-only; each file is "
+                   "bound to the SHA-256 digest shown. The findings may cite them "
+                   "by their attachment name. Read every one before you revise:\n"
+                   + "".join(f"  {one['name']}: {one['path']} ({one['bytes']} bytes, "
+                             f"{one['digest']})\n" for one in attachments))
+    else:
+        listing = ("\nTHE REVIEW'S ATTACHMENTS: the review delivered none; the "
+                   "findings above are the whole review.\n")
+    return (listing
+            + f"\nAnswer every finding in your handoff: write /baton/out/"
+              f"{CORRECTION_ANSWERS} with one entry per finding, each marked "
+              f"either fixed (what you changed and where) or disputed (why it "
+              f"does not apply), and list \"{CORRECTION_ANSWERS}\" in the "
+              f"attachments of response.json.\n")
+
+
+def _prompt(task, feedback=None, attachments=None):
     """The one prompt, composed from the frozen task and nothing else.
 
     THE PROVIDER IS NOT TOLD ABOUT THE PROTOCOL. It gets the instructions, the
@@ -8124,6 +8590,8 @@ def _prompt(task, feedback=None):
                f"  {' '.join(task['verification'])}\n")
     opening += worker_response.instruction("proposal") + "For a finished proposal use an empty body.\n"
     if feedback is None:
+        if attachments is not None:
+            raise TaskRefusal("review attachments travel only with review findings")
         return opening
     if type(feedback) is not str or not feedback \
             or len(feedback.encode("utf-8")) > MAX_FEEDBACK_BYTES:
@@ -8133,7 +8601,8 @@ def _prompt(task, feedback=None):
             f"working copy requested changes. Revise your work here "
             f"accordingly; the verification command above is unchanged and "
             f"must still pass.\n\n"
-            f"THE REVIEW'S FINDINGS:\n{feedback}\n")
+            f"THE REVIEW'S FINDINGS:\n{feedback}\n"
+            + ("" if attachments is None else _correction_sections(attachments)))
 
 
 def _open_under(root, relative, what):
@@ -8579,6 +9048,32 @@ def _removed_from(baseline, written, *, skip=None):
     return sorted(removed)
 
 
+# 00G (review round 1): ONLY BATON'S OWN generated-evidence location is
+# reserved. A user project's directory that happens to be named `evidence`
+# (for example a `src/evidence/` package) is ordinary source and is never
+# refused; this worker is project-neutral.
+SOURCE_EVIDENCE_ROOTS = ("v12/python/evidence/",)
+
+
+def _source_evidence_paths(paths):
+    """Generated evidence belongs to response custody, never source transport.
+
+    Baton's generated verification archive root (SOURCE_EVIDENCE_ROOTS) is
+    refused for added or changed paths. Every other path, including any other
+    directory named evidence and maintained test fixtures, is source.
+    Deletions can remove old archives.
+    """
+    for relative in paths:
+        if not relative.startswith(SOURCE_EVIDENCE_ROOTS):
+            continue
+        raise TaskRefusal(
+            f"generated verification evidence in source proposal: {relative}; "
+            "move this archive to /baton/out/attachments/, list it in response.json, "
+            "and run `python3 /opt/baton/worker_response.py --check proposal request`. "
+            "The manager retains attachments by digest bound to this candidate; "
+            "the ordinary source proposal limit remains 1 MiB.")
+
+
 def _diff(source, candidate, written, *, skip=None):
     """Which paths the provider changed, the unified diff, AND what was read.
 
@@ -8610,6 +9105,7 @@ def _diff(source, candidate, written, *, skip=None):
                     else None)
         if original == after:
             continue
+        _source_evidence_paths([relative])
         changed[relative] = "".join(difflib.unified_diff(
             original or [], after,
             fromfile=f"a/{relative}" if original is not None else "/dev/null",

@@ -2843,3 +2843,32 @@ New Runs default to 2 CPUs and 4 GiB RAM. See
 profile ceilings, inspection, historical retry pins and the matched host/image
 rollout. Pool composition supports `--cpu-millis` and `--memory-bytes`; neither
 setting is Docker's RAM-plus-swap limit.
+
+
+### End a held direct-integration attempt
+
+As the installed owner, run:
+
+```sh
+baton-v12-stack attempt end-integration --instance /absolute/instance.json --attempt ATTEMPT
+```
+
+The installed binary defaults to its own instance if `--instance` is omitted.
+The attempt resolves its recorded Run and phase; `--request-id` is optional
+and defaults to one stable ending identity for that attempt. Repeat the same
+command after interruption. It uses the authenticated settlement queue when
+the manager is serving and the same settlement owner when it is stopped.
+`run settle-attempt R --instance /absolute/instance.json --phase integration
+--attempt ATTEMPT --request-id REQUEST` also reaches this owner.
+
+The owner reconciles the exact runtime, fences its Authority assignment,
+retires the stopped runtime and destroys its credential slot. A live or uncertain
+runtime refuses and names the exact `ENGINE inspect RUNTIME` and
+`ENGINE stop RUNTIME` commands for it; stop it, then repeat the ending. An
+unresolved start submission refuses too: if the start submission is unresolved,
+keep the manager that submitted the start serving so it returns the start, then
+repeat the same ending; if that manager has stopped, no supported command
+resolves this yet (Baton Job 05L). `job cancel` does not resolve it. The target stays blocked, its entry stays held, and its evidence and
+output stay retained. This ending does not approve or repeat the target effect.
+Managed integration has its ordinary settlement path and is refused by the
+`attempt end-integration` verb.

@@ -156,6 +156,7 @@ PUBLICATION_DOCUMENT = "publication.json"
 # Job 053: a fresh correction attempt's review findings, at the name the
 # Worker Manager's resolver and the adapter both spell.
 from baton_v12.worker_manager.provider_context import CORRECTION_DOCUMENT  # noqa: E402
+from baton_v12.worker_manager.provider_context import CORRECTION_ATTACHMENTS_DOCUMENT  # noqa: E402
 # The launch role of the deterministic publication worker. Spelled once here
 # because this module's own preflight decides with it; it is the same word the
 # Job manager's publication stage kind and lane carry.
@@ -179,6 +180,38 @@ _MEMBERS = (
     "retention_policy_digest", "retention_disposition")
 _DIGEST = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
 _NETWORK = re.compile(r"\A[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\Z")
+
+
+def _temp_space_ending(method):
+    """05J: EVERY ENDING RECLAIMS, whichever one it is and however it ends.
+
+    Wraps one of the worker composition's ending acts. When the act returns
+    OR refuses, the attempt's temp space is settled (`_temp_space_settled`):
+    idempotent, and state-guarded by the control store, so it removes nothing
+    unless that attempt's writer is confirmed stopped or never started, and
+    it never replaces the ending's own answer or refusal.
+
+    Round 7: IT REMOVES NOTHING THE MANAGER HAS NOT DURABLY MEASURED. The
+    settlement itself refuses to touch a stopped attempt's scratch until its
+    final measurement (or its final unmeasurable strike) is a Job-store row,
+    so an ending that refused -- on an unreadable tree, for one -- leaves
+    the evidence exactly where it is for the replay. The settlement takes
+    that final measurement itself when no ending did (a cancellation, an
+    abandonment), but never within `TEMP_SPACE_MEASURE_SECONDS` of the last
+    read of the same attempt: an ending that has just read and refused is
+    not read a second time by its own `finally`."""
+    import functools
+
+    @functools.wraps(method)
+    def ending(self, *arguments, **keywords):
+        stage = keywords.get("stage", arguments[0] if arguments else None)
+        attempt_id = keywords.get("attempt_id") or (stage["attempt_id"] if isinstance(stage, dict) else None)
+        try:
+            return method(self, *arguments, **keywords)
+        finally:
+            if attempt_id is not None:
+                self._temp_space_settled(attempt_id)
+    return ending
 
 
 def _refuse(message, *, category="integrity", code="schema"):
@@ -1884,7 +1917,9 @@ class _SingleWorker:
             recovery = self._recovery_document(stage)
             if recovery is not None:
                 self._published_task(roots["inputs"], name="recovery-review.json", content=recovery)
-            correction = self._correction_document(stage)
+            correction, attachments = self._composed_correction(stage)
+            for name, content in attachments.items():
+                self._published_task(roots["inputs"], name=name, content=content)
             if correction is not None:
                 self._published_task(roots["inputs"], name=CORRECTION_DOCUMENT, content=correction)
             publication = self._publication_document(stage)
@@ -1942,6 +1977,9 @@ class _SingleWorker:
         recovery = self._recovery_document(stage)
         if recovery is not None:
             self._proved_task(roots["inputs"], name="recovery-review.json", content=recovery)
+        # Job 05H: the attachments are proved BEFORE the findings are
+        # replayed, so the journal decides what this root must hold.
+        self._proved_correction_attachments(roots["inputs"], stage)
         correction = self._correction_document(stage)
         if correction is not None:
             self._proved_task(roots["inputs"], name=CORRECTION_DOCUMENT, content=correction)
@@ -1976,6 +2014,66 @@ class _SingleWorker:
             return None
         compose = getattr(self.stage, "correction_document_for", None)
         return compose(stage) if compose is not None else None
+
+    def _composed_correction(self, stage):
+        """Job 05H: `(findings document or None, attachment files)` for a
+        first composition.
+
+        THE ATTACHMENTS ARE JOURNALLED FIRST. From 05H on an attempt's
+        attachments are journalled before its findings
+        (`correction-feedback.delivered`) and before a restore's binding, so
+        findings or a binding with no attachments journal is a positive
+        journal fact that the correction was composed before 05H -- the one
+        case `_proved_correction_attachments` lets go unproved. And a
+        findings document is never published without its index."""
+        attachments = self._correction_attachment_files(stage)
+        correction = self._correction_document(stage)
+        if correction is not None \
+                and CORRECTION_ATTACHMENTS_DOCUMENT not in attachments:
+            _refuse("a correction's findings are never delivered without its "
+                    "review attachments index; " + self._correction_exit(stage),
+                    category="refused", code="precondition")
+        return correction, attachments
+
+    def _proved_correction_attachments(self, inputs, stage):
+        """Job 05H: re-prove an existing root's review attachments.
+
+        Whenever an attachments delivery is journalled for this attempt --
+        or none is and nothing in the journal says the correction predates
+        05H -- the index and every attachment must be on disk as delivered;
+        a missing one refuses before launch and names the exit. Skipped only
+        when the stage owner answers `None`: the journal proves the root was
+        composed before 05H."""
+        if stage is None:
+            return
+        prove = getattr(self.stage, "proved_correction_attachment_files_for",
+                        None)
+        expected = prove(stage) if prove is not None \
+            else self._correction_attachment_files(stage)
+        if expected is None:
+            return
+        for name in sorted(expected):
+            if not os.path.lexists(os.path.join(inputs, name)):
+                _refuse(f"the existing bootstrap input root lacks the "
+                        f"delivered review attachment {name!r}; a correction "
+                        f"never runs on part of its review; "
+                        + self._correction_exit(stage), code="path")
+        for name, content in expected.items():
+            self._proved_task(inputs, name=name, content=content)
+
+    def _correction_exit(self, stage):
+        """Job 05H: the stage owner's filled-in exit, or the generic one."""
+        from baton_v12.worker_manager import provider_context
+        shape = getattr(self.stage, "correction_exit_for", None)
+        return shape(stage) if shape is not None else provider_context.CORRECTION_EXIT
+
+    def _correction_attachment_files(self, stage):
+        """Job 05H: the governing review's attachments and their index, for
+        a correction attempt whether or not it serves a provider context."""
+        if stage is None:
+            return {}
+        compose = getattr(self.stage, "correction_attachment_files_for", None)
+        return compose(stage) if compose is not None else {}
 
     def _publication_document(self, stage):
         """W385695: the pinned request a deterministic publication worker
@@ -2177,6 +2275,858 @@ class _SingleWorker:
                     code="path")
         return place
 
+    def _temp_owner(self):
+        """05J: this composition's Job-store temp-space capability, or None."""
+        factory = getattr(getattr(self, "execution_context", None), "temp_space", None)
+        if factory is None:
+            return None
+        return factory(self.given["workspace_storage"])
+
+    def temp_space_policy(self):
+        """05J: the policy the scheduler reserves this worker's temp space
+        under, or None for a composition handed no Job-store owner."""
+        owner = self._temp_owner()
+        return owner.policy if owner is not None else None
+
+    def _temp_space(self, attempt_id, scratch):
+        """05J: deliver this attempt's RESERVED temp space, for every role.
+
+        The reservation is the Job store's: the scheduler wrote it with the
+        allocation, and an attempt it did not admit (a judgment, an analysis,
+        or one admitted before this build) is reserved here, as its own act,
+        before any runtime exists -- after reclaiming what confirmed-ended
+        attempts left. A shortage refuses naming the attempts that hold the
+        space and the remedy. A composition handed no Job-store owner
+        refuses, and so does an attempt whose reservation has already ended:
+        there is no unreserved fallback.
+        """
+        from baton_v12.worker_manager import temp_space
+        owner = self._temp_owner()
+        if owner is None:
+            _refuse(f"attempt {attempt_id} has no Job-store temp-space owner, so "
+                    f"its disk TMPDIR cannot be reserved and it does not start. "
+                    f"No supported command fixes this: the deployment composes "
+                    f"its workers with `single_worker.job_execution_reader` over "
+                    f"its Job store", category="refused", code="precondition")
+        held = owner.reservation(attempt_id)
+        if held is None:
+            self._temp_space_swept()
+            held = owner.reserve(attempt_id)
+        elif not owner.live(attempt_id):
+            _refuse(f"attempt {attempt_id}'s temp-space reservation has ended (its "
+                    f"scheduler allocation was released, or its release is "
+                    f"recorded), so its disk TMPDIR is not delivered again and it "
+                    f"does not start. No supported command restarts an ended "
+                    f"attempt: start a new Run", category="refused", code="precondition")
+        return temp_space.deliver(self.given["workspace_storage"], scratch,
+                                  attempt_id, held["bytes"], held["command"])
+
+    def _temp_runtime(self, attempt_id):
+        """05J: what the control store records of this attempt's runtime, as
+        (execution_runtime or None when it has no record, whether it is
+        POSITIVELY ENDED BEFORE ANY START: a recorded start or preparation
+        failure, or a never-started attempt whose pre-launch settlement is
+        complete). The one fact every temp-space ending is guarded by; age
+        and a missing runtime id are never one."""
+        state = attempt_runtime_of(self.control, attempt_id)
+        if state is None:
+            return None, False
+        ended = (attempt_start_failure_of(self.control, attempt_id) is not None
+                 or attempt_preparation_failure_of(self.control, attempt_id) is not None
+                 or (state["execution_runtime"] == "not-started" and state["runtime_id"] is None
+                     and state.get("cleanup") == "complete"))
+        return state["execution_runtime"], ended
+
+    # 05J: the runtime states in which no writer of this attempt can exist --
+    # none was ever requested, or the engine's exact container was observed
+    # stopped or gone. `start-requested`, `running` and `uncertain` are not.
+    _TEMP_NO_WRITER = (None, "not-started", "quiescent", "destroyed")
+
+    # 05J round 7b: the cleanup-axis values that are terminal (`attempts.TRANSITIONS`).
+    _TEMP_SETTLED = ("complete", "retained", "failed")
+
+    def _temp_settled(self, attempt_id):
+        """05J round 7b: WHETHER AN ATTEMPT WITH NO SCHEDULER ALLOCATION HAS
+        SETTLED: the control store records its cleanup axis terminal, which
+        is the last step of every ending (the stage is `answering` until
+        then). An attempt WITH an allocation settles when that allocation is
+        released, which the Job store answers. Until an attempt has settled
+        its scratch is not emptied and its reservation is not released."""
+        state = attempt_runtime_of(self.control, attempt_id)
+        return state is not None and state.get("cleanup") in self._TEMP_SETTLED
+
+    def _temp_space_ceased(self, attempt_id):
+        """05J round 7: WHAT PROVES THIS ATTEMPT'S WRITER HAS POSITIVELY
+        CEASED, as a sentence, or None while a writer may exist.
+
+        Two proofs, and EITHER is enough to measure: the control store
+        records the runtime quiescent or destroyed, or the ENGINE ITSELF
+        answered a stop of this exact runtime with `quiescent` and the Job
+        store holds that answer (`temp_space_ledger.stop_answered`). The
+        second does not pass through runtime reconciliation, so a
+        reconciliation that is refused or unreachable cannot keep the
+        manager from its final measurement. A never-started attempt is not
+        "ceased": it never had a writer and owes no measurement."""
+        recorded, _failed = self._temp_runtime(attempt_id)
+        if recorded in self._TEMP_STOPPED:
+            return f"the control store records its runtime {recorded}"
+        owner = self._temp_owner()
+        confirmed = owner.stop(attempt_id)["confirmed"] if owner is not None and recorded is not None else None
+        if confirmed is None:
+            return None
+        state = attempt_runtime_of(self.control, attempt_id)
+        if state is not None and state["runtime_id"] == confirmed:
+            return f"the engine observed runtime {confirmed} quiescent after its stop"
+        return None
+
+    def _temp_space_reclaimed(self, attempt_id):
+        """05J: reclaim this attempt's temp space once it has no writer.
+
+        IDEMPOTENT AND STATE-GUARDED, so every ending and every recovery path
+        may call it. Nothing is removed unless the control store records the
+        attempt's runtime as never requested, quiescent or destroyed (`None`
+        is answered then: a writer may still exist). It judges nothing: the
+        manager's measurement is the serving poll's and each gate's.
+
+        Round 7, NO REMOVAL BEFORE THE DURABLE LAST WORD. For a runtime that
+        ran and stopped, nothing is removed and nothing is released until
+        the Job store holds its final measurement or its final unmeasurable
+        strike (`concluded`), and no decision is still waiting for the store
+        (`unrecorded`): the bytes are the evidence, and they stay until the
+        manager has durably said what they were. This is read from the
+        store, so it holds for a restarted manager and for a replayed
+        ending exactly as for the first pass.
+
+        THE SCRATCH IS EMPTIED AT SETTLEMENT (owner 2026-12-16, round 7b),
+        IN THIS ORDER: the final measurement is durable (above); the
+        attempt has settled, which is when its reservation is over (an
+        attempt with a scheduler allocation once that allocation is
+        released; one without once its runtime is confirmed stopped AND its
+        cleanup axis is terminal (`_temp_settled`), or it ended before any
+        start); the WHOLE scratch is emptied (`temp_space.settle`:
+        iterative, one held descriptor, no link followed, no mount
+        crossed), whatever its content is called; and only then the release
+        is journalled, saying what was actually removed and what the
+        manager measured still there, and why.
+
+        Round 8, rule X: THAT IS THE ONLY REMOVAL. Before settlement NOTHING
+        is removed, by any name: a stopped attempt whose allocation is still
+        held, or whose ending is still running, keeps every byte (the
+        earlier removal of the manager's named temp roots is gone -- it
+        went around the mount guard). Rule W: nothing is removed either
+        while the store lacks the attempt's POSITIVE verdict -- `within`,
+        or `over`/unmeasurable WITH its failure row (`owner.judged`) -- or
+        while a decision or an engine answer still waits to be recorded.
+
+        HONEST ACCOUNTING. `reclaimed` is True only for a scratch emptied
+        without an obstacle, READ BACK EMPTY and measured at zero, and the
+        reservation's hold ends only when that row is committed
+        (`temp_space_ledger.live`). An emptying that failed leaves a
+        remainder the ledger keeps open and counted, status lists with its
+        path and reason, and the sweep empties again on later ticks and
+        after a restart (`_temp_space_remainder`); an emptying that was
+        interrupted, or whose release the store could not take, wrote no
+        release, so the reservation stays whole and the next sweep runs it
+        again. Answers whether the reservation is closed (None: nothing was
+        done).
+        """
+        from baton_v12.worker_manager import temp_space
+        owner = self._temp_owner()
+        if owner is None:
+            # No Job-store owner: `_temp_space` refused, so this composition
+            # delivered no temp space and has none to reclaim.
+            return None
+        state, failed = self._temp_runtime(attempt_id)
+        if state not in self._TEMP_NO_WRITER:
+            return None
+        owner.failure(attempt_id)       # a decision kept for the store is retried first,
+        owner.stop(attempt_id)          # and so is an engine answer
+        if owner.unrecorded(attempt_id):
+            # A judged failure or an engine answer is not in the Job store
+            # yet (a full disk): the evidence stays on disk.
+            return None
+        held = owner.reservation(attempt_id)
+        if held is None:
+            return None                 # nothing was delivered, so there is nothing to remove
+        if owner.released(attempt_id) is not None:
+            return owner.closed(attempt_id)     # what it left is the sweep's (`_temp_space_remainder`)
+        if state in self._TEMP_STOPPED and not owner.judged(attempt_id):
+            return None
+        allocation = owner.allocation_state(attempt_id)
+        over = (allocation == "released" if allocation is not None
+                else failed or (state in ("quiescent", "destroyed") and self._temp_settled(attempt_id)))
+        if not over:
+            return None                 # not settled: nothing is removed before settlement
+        final = owner.final(attempt_id)
+        # Rule W: INTENT, then the effect, then its durable outcome (the
+        # release). A store that cannot take the intent removes nothing.
+        if owner.emptying_intended(attempt_id, temp_space.scratch_of(self.given["workspace_storage"],
+                                                                     attempt_id)) is None:
+            return None
+        settled = temp_space.settle(self.given["workspace_storage"], attempt_id,
+                                    None if final is None else final["total"])
+        owner.read(attempt_id)          # pacing: the next emptying of a remainder is a later tick's
+        owner.release(attempt_id, settled["whole"], settled["removed"], settled["retained"], settled["why"],
+                      settled["scratch"])
+        return settled["whole"]
+
+    def _temp_space_remainder(self, owner, standing):
+        """05J round 7b: EMPTY A SETTLED ATTEMPT'S SCRATCH AGAIN. Its release
+        is journalled and left a remainder (`standing`: the bytes, None when
+        unmeasured, the reason and the path) because an earlier emptying
+        failed. The remainder is the Job store's, so this runs on later
+        ticks and for a restarted manager alike; it is paced like every
+        other walk (`TEMP_SPACE_MEASURE_SECONDS`). Nothing is touched while
+        this control store records a possible writer.
+
+        Round 8, THE ORDER IS REMOVE, VERIFY, COMMIT, CLOSE. A pass that
+        changed anything -- bytes removed, or a different obstacle, so
+        status always shows the CURRENT reason and the path -- is journalled
+        first, and a pass the store could not take closes nothing: the hold
+        stays and the next tick tries again, computing what was removed
+        from the remainder the journal still states. The remainder closes
+        only when the scratch was emptied without an obstacle and read back
+        empty (`settled["whole"]`, never "zero bytes" alone) AND that pass
+        is committed. Until then the bytes stay on the disk, counted, and
+        are never reported as reclaimed."""
+        import sqlite3
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+        attempt_id, retained = standing["attempt_id"], standing["retained"]
+        state, _failed = self._temp_runtime(attempt_id)
+        if state not in self._TEMP_NO_WRITER or not owner.due(attempt_id):
+            return None
+        owner.read(attempt_id)
+        try:
+            settled = temp_space.settle(self.given["workspace_storage"], attempt_id, retained)
+        except (ContractRefusal, OSError, sqlite3.Error):
+            return None
+        why = None if settled["why"] is None else settled["why"][:temp_space_ledger.MAX_WHY]
+        if settled["removed"] or settled["retained"] != retained or why != standing["why"] \
+                or settled["scratch"] != standing["scratch"]:
+            if owner.emptied(attempt_id, settled["removed"], settled["retained"], why, settled["scratch"]) is None:
+                return None             # not on record: nothing closes on an unrecorded removal
+        if settled["whole"]:
+            owner.remainder_ended(attempt_id, "the manager emptied its scratch and read it back empty")
+        return settled
+
+    def _temp_space_settled(self, attempt_id):
+        """05J: `_temp_space_reclaimed` for an ending's `finally`: it never
+        replaces the ending's own answer or refusal. What it could not do now
+        the sweep does on the next reservation.
+
+        Round 7: it first takes the FINAL MEASUREMENT of a stopped attempt
+        that has none yet (`_temp_space_final`, paced: not within
+        `TEMP_SPACE_MEASURE_SECONDS` of the attempt's last read). An attempt
+        left without its durable last word keeps every byte."""
+        import sqlite3
+        try:
+            self._temp_space_final(attempt_id, paced=True)
+            return self._temp_space_reclaimed(attempt_id)
+        except (ContractRefusal, OSError, sqlite3.Error):
+            return None
+
+    def _temp_space_swept(self):
+        """05J: reclaim every reservation whose attempt has ended, WHICHEVER
+        PATH ENDED IT. Run before each reservation (the scheduler's and this
+        composition's own), so no ending path has to be remembered for the
+        space to come back, and a stage waiting for space is never waiting on
+        an ending nobody will repeat.
+
+        The Job store names every reservation not yet reclaimed. One whose
+        allocation is still live is its own ending's. One whose allocation is
+        released, or that never had one, is reclaimed here once THIS control
+        store records no possible writer; an attempt with no allocation and
+        no confirmed stop is reclaimed only when its start is recorded failed
+        (a not-started one may be about to start). A stopped attempt with no
+        final measurement yet is measured here first (one read per sweep),
+        and keeps its bytes until that is journalled. A stopped attempt with
+        no allocation that has NOT SETTLED yet (its ending is still running)
+        loses NOTHING here and keeps its reservation; it is emptied and
+        released by the sweep that finds it settled.
+
+        Round 7b: A REMAINDER IS EMPTIED AGAIN, AND CLOSED ONLY WHEN IT IS
+        MEASURED GONE. Bytes a failed emptying left in a settled attempt's
+        scratch stay on the ledger; each sweep (paced) empties that scratch
+        again (`_temp_space_remainder`), after a restart too.
+        Answers the attempt ids reclaimed."""
+        owner = self._temp_owner()
+        if owner is None:
+            return []
+        done = []
+        for attempt_id, _held, allocation in owner.unreleased():
+            if allocation in ("reserved", "recovery-required"):
+                continue
+            state, failed = self._temp_runtime(attempt_id)
+            if state not in self._TEMP_NO_WRITER:
+                continue
+            if allocation is None and not (state in ("quiescent", "destroyed")
+                                           or (failed and state == "not-started")):
+                continue
+            if self._temp_space_settled(attempt_id) is not None and owner.released(attempt_id) is not None:
+                done.append(attempt_id)
+        for standing in owner.remaining():
+            self._temp_space_remainder(owner, standing)
+        return done
+
+    # The pacing identity of the whole per-tick sweep (no attempt has it).
+    _TEMP_SWEEP = "sweep"
+
+    def _temp_space_ticked(self):
+        """05J round 7b: THE SWEEP, ON EVERY TICK OF THE SERVING LOOP, so a
+        settled attempt's scratch is emptied when its settlement is on
+        record -- not when some later stage happens to reserve -- and an
+        emptying that failed is retried without anybody asking. Paced (one
+        sweep per `TEMP_SPACE_MEASURE_SECONDS` for a Job store, whichever of
+        its workers is asked first), and it never fails a tick: what it
+        could not do it does on a later one. The unpaced sweep before each
+        reservation is unchanged."""
+        import sqlite3
+        owner = self._temp_owner()
+        if owner is None or not owner.due(self._TEMP_SWEEP):
+            return []
+        owner.read(self._TEMP_SWEEP)
+        try:
+            return self._temp_space_swept()
+        except (ContractRefusal, OSError, sqlite3.Error):
+            return []
+
+    def _temp_space_read(self, owner, attempt_id, held, ceased):
+        """05J round 7: ONE READ OF ONE ATTEMPT, EVERY RESULT JOURNALLED
+        BEFORE ANYTHING ACTS ON IT. Answers the terminal failure, or None.
+
+        - Unmeasurable: one STRIKE row. The count is the store's, so it
+          survives a restart; the final strike records the terminal failure
+          (source `manager-unmeasurable`, no fix command exists), and a
+          final strike whose failure row was not written is retried here
+          without another read. A strike the store cannot take fails the
+          attempt closed at once: an unjournalled count is not a count.
+        - Measured: the strike run is closed; over its reservation, the
+          terminal failure row.
+        - `ceased` (what proved the writer gone): the measurement is THE
+          FINAL ONE and is journalled as such, after the failure row it may
+          have caused. Nothing is published, removed or released before.
+
+        Round 8, rule W: EVERY WRITE HERE MAY FAIL AND NONE OF THEM TURNS
+        INTO SUCCESS. The failure is answered to the caller whether or not
+        its row could be written (`owner.fail` keeps it); the final row is
+        the verdict, and only one that says `within` lets anything through
+        (`_temp_space_gate`); a verdict of `over` or a final strike whose
+        failure row is missing still fails the attempt on every later read,
+        and that read writes the row (`owner.failure`)."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+        limit = temp_space_ledger.UNMEASURED_LIMIT
+        if owner.strikes(attempt_id) >= limit:
+            return owner.fail(attempt_id, *temp_space_ledger.judgment(held))
+        owner.read(attempt_id)
+        usage = temp_space.attempt_usage(self.given["workspace_storage"], attempt_id)
+        if usage is None:
+            polls = owner.strike(attempt_id)
+            if polls is None:
+                return owner.fail(
+                    attempt_id, "manager-unmeasurable",
+                    f"the manager could not measure attempt {attempt_id}'s temporary space and the Job store "
+                    f"could not journal that read, so its reserved {temp_space.SETTING} of {held['bytes']} "
+                    f"bytes cannot be held and it fails closed", None)
+            if polls < limit:
+                return None
+            return owner.fail(attempt_id, *temp_space_ledger.judgment(held))
+        if owner.cleared(attempt_id) is None:
+            # Round 9 (A1, rule W): a reset the store could not take leaves
+            # the prior state, an open strike run. Nothing is finalized or
+            # failed on this read; the next read retries.
+            return None
+        failed = None
+        if usage.total > held["bytes"]:
+            failed = owner.fail(attempt_id, *temp_space_ledger.judgment(held, usage.total))
+        if ceased is not None:
+            owner.finalize(attempt_id, "over" if usage.total > held["bytes"] else "within",
+                           usage.total, held["bytes"], ceased)
+        return failed
+
+    def _temp_space_judged(self, attempt_id, *, paced=False):
+        """05J: THE MANAGER'S TERMINAL CAPACITY DECISION for one attempt: its
+        recorded failure, a failure judged and recorded now, or None.
+
+        THE MANAGER'S OWN MEASUREMENT IS THE ONLY SOURCE (owner 2026-12-16:
+        the worker is not trusted to enforce or to report): the no-follow
+        walk of the attempt's whole scratch against the reservation the Job
+        store holds. The failure is a Job-store row (`temp_space_ledger.
+        fail`), so it outlives the worker and its scratch and keeps the
+        `temp-space` classification; its remedy is ONE complete command
+        generated from the reservation's own manager-recorded command, or
+        none. No worker text enters it.
+
+        UNMEASURABLE IS NOT A WAY UNDER THE BOUND (owner 2026-12-16). A
+        measurement that is uncertain judges nothing the first times (a walk
+        can lose a race with an honest writer), and is counted IN THE JOB
+        STORE (`_temp_space_read`); after `UNMEASURED_LIMIT` CONSECUTIVE
+        uncertain measurements the attempt fails as a capacity failure whose
+        cause is that its usage cannot be measured, exactly like an overage.
+        A measurement that succeeds closes the run; while it is open the
+        attempt is UNRESOLVED and every gate refuses (`_temp_space_gate`).
+
+        A store that cannot take the row (a full disk) leaves the decision
+        in a manager-owned marker on disk (`temp_space.pending_put`) and the
+        bytes unreclaimed, so a restarted manager reads it back.
+
+        `paced` is the serving loop's read, which asks on every tick: the
+        tree walk is then made at most once per `TEMP_SPACE_MEASURE_SECONDS`
+        for an attempt. Every gate measures unpaced.
+        """
+        from baton_v12.job_manager import temp_space_ledger
+        owner = self._temp_owner()
+        if owner is None:
+            return None
+        found = owner.failure(attempt_id)
+        if found is not None:
+            return found
+        held = owner.reservation(attempt_id)
+        if held is None:
+            return None
+        if owner.strikes(attempt_id) < temp_space_ledger.UNMEASURED_LIMIT and paced and not owner.due(attempt_id):
+            return None
+        return self._temp_space_read(owner, attempt_id, held, self._temp_space_ceased(attempt_id))
+
+    def _temp_space_final(self, attempt_id, *, paced=False):
+        """05J round 7: THE FINAL MEASUREMENT of an attempt whose writer has
+        positively ceased, taken once and journalled. Answers whether the
+        attempt's temp space has its durable last word (the final
+        measurement, or the final unmeasurable strike); False while it does
+        not -- the runtime is not proved stopped, the tree could not be read
+        this time, or the store could not take the row -- and then nothing
+        of it is published, removed or released. An attempt with no
+        reservation was delivered nothing and has nothing to conclude."""
+        owner = self._temp_owner()
+        if owner is None:
+            return True
+        held = owner.reservation(attempt_id)
+        if held is None or owner.concluded(attempt_id):
+            return True
+        ceased = self._temp_space_ceased(attempt_id)
+        if ceased is None or (paced and not owner.due(attempt_id)):
+            return False
+        self._temp_space_read(owner, attempt_id, held, ceased)
+        return owner.concluded(attempt_id)
+
+    # 05J: the runtime states that are a positive stop of an attached runtime.
+    _TEMP_STOPPED = ("quiescent", "destroyed")
+
+    def _temp_stop_adapter(self, attempt_id):
+        """05J round 7: AN ADAPTER THAT CAN ONLY NAME AND STOP, composed from
+        the deployment's own derivation of the attempt's roots (as `_naming`
+        does) and from nothing that can refuse: no workspace is validated,
+        allocated or adopted, and no credential or launch delivery is read.
+        A stop takes the engine and the exact runtime id; an attempt whose
+        workspace no longer validates is exactly one that must still stop."""
+        home = os.path.join(self.given["workspace_storage"], attempt_id)
+        return self._adapter({"inputs": os.path.join(home, "inputs"),
+                              "workspace": os.path.join(home, "workspace")},
+                             None, None, None, attempt_id=attempt_id)
+
+    def _temp_space_stopped(self, attempt_id):
+        """05J: ORDER THE EXACT CONTAINER STOPPED THROUGH THE ENGINE: the
+        manager's stop of an attempt it judged failed on its temp space. The
+        whole runtime, every process in it; nothing is asked of the worker.
+
+        ANY RUNTIME NOT POSITIVELY STOPPED IS ORDERED STOPPED, whatever its
+        axis says: `running` and `uncertain`, and equally `cancel-requested`,
+        `stopping` and `start-requested`, each of which can name a container
+        that still executes.
+
+        Round 7, IT DEPENDS ON NOTHING ELSE SUCCEEDING. The adapter is
+        composed without validating the workspace (`_temp_stop_adapter`).
+        The engine's own answer is what is honoured: `ordered` is whether
+        the ENGINE accepted the order, and `quiescent` is the engine's own
+        observation of the exact runtime -- both journalled in the Job store
+        (`stop_intended` before the engine is asked, `stop_answered` after),
+        so they stand across a reconciliation that is refused or
+        unreachable, and across a restart. Reconciliation into the control
+        store is attempted afterwards and its failure is reported, never
+        raised: it cannot un-order a stop or hide a confirmed one.
+
+        A MISSING IDENTITY NEVER PROVES ABSENCE. An attempt whose start was
+        requested and whose runtime identity is not recorded may have a
+        container: the engine is asked to identify it by the assignment's
+        labels (the reconciliation a restart would have made, which the gate
+        has just refused), and it is stopped if found. Only an attempt for
+        which no runtime was ever requested has no container.
+
+        Answers {recorded, runtime_id, asked, accepted, confirmed, why}. The
+        temp space is measured and reclaimed only once the stop is positive."""
+        import sqlite3
+        owner = self._temp_owner()
+        report = {"recorded": None, "runtime_id": None, "asked": False, "accepted": False,
+                  "confirmed": False, "why": None}
+        state = attempt_runtime_of(self.control, attempt_id)
+        if state is None or owner is None:
+            return report
+        notes = []
+
+        def said(failure):
+            return getattr(failure, "message", None) or str(failure) or type(failure).__name__
+
+        adapter = None
+        if state["execution_runtime"] not in self._TEMP_STOPPED \
+                and (state["runtime_id"] is not None or state["execution_runtime"] != "not-started"):
+            try:
+                adapter = self._temp_stop_adapter(attempt_id)
+            except ContractRefusal as refused:
+                notes.append(f"no engine adapter could be composed ({said(refused)})")
+        if adapter is not None and state["runtime_id"] is None:
+            try:
+                reconcile_runtime(self.control, adapter, attempt_id=attempt_id)
+            except (ContractRefusal, OSError, subprocess.TimeoutExpired, sqlite3.Error) as unknown:
+                notes.append(f"the engine could not be asked to identify its runtime ({said(unknown)})")
+            state = attempt_runtime_of(self.control, attempt_id)
+        runtime_id = state["runtime_id"]
+        # Round 8, rule W: WHAT THE ENGINE ANSWERED IS HONOURED AS ANSWERED,
+        # in hand, whatever the journal could take: an accepted order is
+        # reported accepted and a quiescent runtime is measured even when
+        # both the row and its marker failed (`owner.stop_answered` keeps
+        # the answer and retries its recording on every later read).
+        accepted = quiescent = False
+        if adapter is not None and runtime_id is not None and state["execution_runtime"] not in self._TEMP_STOPPED \
+                and owner.stop(attempt_id)["confirmed"] != runtime_id:
+            owner.stop_intended(attempt_id, runtime_id)
+            report["asked"] = True
+            try:
+                answered = adapter.stop({"runtime_id": runtime_id, "operation_id": f"temp-space:{attempt_id}"})
+            except (OSError, subprocess.TimeoutExpired) as unreachable:
+                notes.append(f"the engine could not be reached ({said(unreachable)})")
+            except ContractRefusal as refused:
+                notes.append(f"the engine refused the stop ({said(refused)})")
+            else:
+                answered = answered if type(answered) is dict else {}
+                accepted, quiescent = answered.get("ordered") is True, answered.get("state") == "quiescent"
+                owner.stop_answered(attempt_id, runtime_id, accepted=accepted, quiescent=quiescent)
+                if answered.get("ordered") is not True:
+                    notes.append("the engine did not accept the stop order")
+                try:
+                    reconcile_runtime(self.control, adapter, attempt_id=attempt_id)
+                except (ContractRefusal, OSError, subprocess.TimeoutExpired, sqlite3.Error) as unreconciled:
+                    notes.append(f"the control store could not reconcile the stop ({said(unreconciled)})")
+            state = attempt_runtime_of(self.control, attempt_id)
+        stop = owner.stop(attempt_id)
+        ceased = self._temp_space_ceased(attempt_id)
+        if ceased is None and quiescent:
+            ceased = f"the engine answered the manager's stop of runtime {runtime_id} quiescent"
+            held = owner.reservation(attempt_id)
+            if held is not None and not owner.concluded(attempt_id):
+                self._temp_space_read(owner, attempt_id, held, ceased)
+        report.update(recorded=state["execution_runtime"], runtime_id=runtime_id,
+                      accepted=runtime_id is not None and (accepted or stop["accepted"] == runtime_id),
+                      confirmed=ceased is not None,
+                      why="; ".join(notes) or None)
+        if report["confirmed"]:
+            # The read that judged it was of a live writer; this one, after
+            # the stop, is the final measurement, and only then is anything
+            # reclaimed.
+            self._temp_space_final(attempt_id)
+            self._temp_space_settled(attempt_id)
+        return report
+
+    def _temp_space_gate(self, attempt_id, what, *, measure=True, read=True, stage=None, ceased=None):
+        """05J: NOTHING FURTHER IS LAUNCHED OR PUBLISHED FOR AN ATTEMPT THAT
+        FAILED ITS TEMP SPACE. Asked, on the manager's own record and a fresh
+        measurement, before any runtime start or restart, before any command
+        is published and before a successful ending publishes anything.
+
+        THE RECORD IS THE JOB STORE'S (round 7): the terminal row, a
+        decision kept for the store, the strike count and the final
+        measurement are all read from it on every ask, so a replayed ending
+        and a restarted manager meet exactly what the first pass left.
+
+        A STOPPED ATTEMPT IS HELD TO ITS FINAL MEASUREMENT. Once the writer
+        has positively ceased, the gate takes the final measurement if the
+        store has none (whatever `measure` says) and lets nothing through
+        until it is journalled; `measure=False` only spares a LIVE runtime a
+        read here (the ending's entry: the read is taken at the stop), and
+        `read=False` is the caller that has JUST read (the ending's stop):
+        the gate then asks the journal alone, so one moment is one strike.
+
+        THE STOP COMES BEFORE THE REFUSAL: a caller that is refused here
+        (a judgment or an analysis dispatches before it refreshes) may never
+        reach the serving read, so this orders the exact container stopped
+        itself, and only then refuses, saying what the engine actually
+        answered.
+
+        UNRESOLVED BLOCKS TOO: while the attempt's usage could not be
+        measured, nothing is started or published for it; the refusal is
+        not terminal and the next ask measures again.
+
+        Round 8, rule W: A STOPPED ATTEMPT PASSES ONLY ON A POSITIVE DURABLE
+        `within` (`owner.verdict`). "No failure row was found" lets nothing
+        through: a verdict of `over` or a final strike fails the attempt
+        even when its failure row could not be written (`owner.failure`
+        derives it from the verdict and writes it), and with no verdict at
+        all the gate holds.
+
+        Blocker 3: A FAILED, STOPPED ATTEMPT NOBODY ELSE WILL END IS SETTLED
+        HERE, by the caller that holds its `stage` (a judgment's or an
+        analysis's dispatch and ending), before the refusal
+        (`_temp_space_failure_settled`).
+
+        `ceased` is a cessation the CALLER HOLDS IN HAND (the ending's own
+        stop, answered `quiescent` by the engine): the gate holds the
+        attempt to its final measurement on it even when neither the
+        journal nor the control store could record that answer."""
+        from baton_v12.job_manager import temp_space_ledger
+        owner = self._temp_owner()
+        if owner is None:
+            return
+        limit = temp_space_ledger.UNMEASURED_LIMIT
+        failed = owner.failure(attempt_id)
+        held = owner.reservation(attempt_id)
+        if failed is None and held is not None:
+            ceased = self._temp_space_ceased(attempt_id) or ceased
+            if read and (owner.strikes(attempt_id) >= limit or (ceased is None and measure)
+                         or (ceased is not None and owner.verdict(attempt_id) is None)):
+                failed = self._temp_space_read(owner, attempt_id, held, ceased)
+            elif not read:
+                failed = owner.failure(attempt_id)
+            if failed is None:
+                # Round 9 (A1, rule W): a durable final verdict outranks an
+                # open strike run, so a reset the store could not take when
+                # that verdict was written is retried here (no measurement
+                # is needed), and a final verdict is never reported as
+                # "could not be measured".
+                if 0 < owner.strikes(attempt_id) < limit and owner.verdict(attempt_id) in ("within", "over"):
+                    owner.cleared(attempt_id)
+                polls = owner.strikes(attempt_id)
+                if polls and owner.verdict(attempt_id) is None and (measure or ceased is not None):
+                    _refuse(f"attempt {attempt_id}'s temporary space could not be measured ({polls} of "
+                            f"{limit} consecutive measurements before it fails closed), so "
+                            f"{what} is held until the manager can measure it. No command is needed: the manager "
+                            f"measures again when this is asked again", category="refused", code="precondition")
+                if ceased is not None and owner.verdict(attempt_id) != "within":
+                    _refuse(f"attempt {attempt_id}'s final temp-space measurement could not be recorded in the "
+                            f"Job store, so {what} is held and its temporary space is kept as it is. No command "
+                            f"is needed: the manager records it when this is asked again; if the Job store's "
+                            f"disk is full, free space on it", category="refused", code="precondition")
+        if failed is None:
+            return
+        import sqlite3
+        try:
+            report = self._temp_space_stopped(attempt_id)
+        except (ContractRefusal, sqlite3.Error) as broken:
+            report = {"recorded": None, "runtime_id": True, "asked": False, "accepted": False, "confirmed": False,
+                      "why": getattr(broken, "message", None) or type(broken).__name__}
+        recorded, why = report["recorded"], (f" ({report['why']})" if report["why"] else "")
+        unsettled = self._temp_space_failure_settled(stage) if report["confirmed"] and stage is not None else None
+        if report["confirmed"]:
+            ceased = "its container is confirmed stopped" + (
+                "" if unsettled is None else f"; its failure settlement did not finish ({unsettled}) and is "
+                                             f"repeated when this is asked again")
+        elif report["runtime_id"] is None and recorded in (None, "not-started"):
+            ceased = (f"no runtime was ever requested for it (recorded {recorded}), so there is no container "
+                      f"to stop")
+        elif report["runtime_id"] is None:
+            ceased = (f"no runtime identity is recorded for it while its start is {recorded}, so a container MAY "
+                      f"exist and it was NOT stopped{why}; the next serving read asks the engine to identify "
+                      f"and stop it")
+        elif report["accepted"]:
+            ceased = (f"its container was ordered stopped and the engine has not confirmed it (recorded "
+                      f"{recorded}){why}; the next serving read asks again")
+        else:
+            ceased = f"its container could NOT be ordered stopped{why}; the next serving read orders it again"
+        fix = (f"To give the next Run more, run exactly: {failed['fix']}" if failed["fix"] is not None
+               else "No supported command changes this")
+        _refuse(f"attempt {attempt_id} ended on a terminal temp-space (capacity) failure, so {what} is "
+                f"refused and no further provider turn is launched for it: {failed['detail']}; {ceased}. "
+                f"Settle this Run and start a new one. {fix}", category="refused", code="precondition")
+
+    # Why the failure settlement ends the attempt (its journalled intent says so).
+    _TEMP_FAILURE_REASON = ("the manager ended this attempt: it failed on its temporary space (a terminal "
+                            "capacity failure) and its container is confirmed stopped")
+
+    def _temp_space_failure_settled(self, stage):
+        """05J round 8 (blocker 3): THE RESTARTABLE FAILURE SETTLEMENT of a
+        derived judgment or a failure analysis that failed on its temp
+        space. Answers None when there is nothing (more) to do, else one
+        sentence saying why it could not finish this time.
+
+        WHY IT EXISTS. Such an attempt has no scheduler allocation and no
+        orchestrated ending: its only driver is `poll`, which dispatches,
+        and every dispatch of a failed attempt is refused -- so nothing
+        ever moved its cleanup axis to a terminal state, its scratch was
+        never emptied and its reservation was held for ever. A stage's
+        attempt is ended by its own orchestrator and a bootstrap attempt by
+        its serving loop; this composition (`judgment_document`) has
+        neither, so the manager ends it here.
+
+        WHAT IT REQUIRES: the terminal failure is a Job-store ROW (never a
+        decision still waiting for the store), the attempt has no scheduler
+        allocation, and its exact runtime is positively stopped.
+
+        INTENT, EFFECT, OUTCOME (rule W). The intent is journalled first; a
+        store that cannot take it ends nothing. The effect is the existing
+        settlement of an exact STOPPED runtime
+        (`settle_ended_attempt(retire_stopped=True)`, the act an owner's
+        stopped-Run settlement performs), which is itself restartable: it
+        commits its own intent, proves the runtime stopped and no writer
+        left, retires the stopped container, returns the workspace token
+        and settles the cleanup axis `retained`, keeping every exchange and
+        output byte; replayed, it answers its committed result. (The fourth
+        ending, `abandon_attempt`, is for a runtime that never answered and
+        refuses here: a judgment's workspace token is still held by its
+        start.) Its refusal is answered, never raised -- it must not
+        replace the temp-space refusal the caller is about to make -- and
+        the next ask runs it again, as does a restarted manager, which
+        reads the intent and the control store and resumes. The outcome row
+        is written once the control store records the cleanup terminal; the
+        ending's own settlement then empties the scratch and releases the
+        reservation (`_temp_space_reclaimed`), so the next admission fits.
+
+        IT DOES NOT FENCE THE ASSIGNMENT AT THE AUTHORITY: the attempt is
+        stopped and never runs again (a quiescent runtime has no way back),
+        and ending the judgment's Work is its Job's cancellation, as before."""
+        import sqlite3
+        attempt_id = stage.get("attempt_id") if isinstance(stage, dict) else None
+        owner = self._temp_owner()
+        if owner is None or attempt_id is None or self.judgment_document is None:
+            return None
+        if owner.recorded_failure(attempt_id) is None or owner.allocation_state(attempt_id) is not None:
+            return None
+        state = attempt_runtime_of(self.control, attempt_id)
+        if state is None or state["runtime_id"] is None or self._temp_space_ceased(attempt_id) is None:
+            return None
+        if state.get("cleanup") not in self._TEMP_SETTLED:
+            if owner.settlement_intended(attempt_id, self._TEMP_FAILURE_REASON) is None:
+                return "the Job store could not record its intent, so nothing was ended"
+            try:
+                self.settle_ended_attempt(stage=stage, retire_stopped=True)
+            except (ContractRefusal, OSError, subprocess.TimeoutExpired, sqlite3.Error) as unfinished:
+                return getattr(unfinished, "message", None) or str(unfinished) or type(unfinished).__name__
+            state = attempt_runtime_of(self.control, attempt_id)
+            if state is None or state.get("cleanup") not in self._TEMP_SETTLED:
+                return "its cleanup is not recorded terminal yet"
+        if owner.settlement(attempt_id)["settled"] is None:
+            if owner.settlement_recorded(attempt_id, state["cleanup"]) is None:
+                return "the Job store could not record its outcome yet"
+        self._temp_space_settled(attempt_id)
+        return None
+
+    def temp_space_failure_refused(self, stage):
+        """05J round 8: REFUSE, NAMING THE TEMP-SPACE FAILURE, for an attempt
+        that has one -- asked by a judgment's or an analysis's `poll` once
+        the attempt has settled, so the cause is not replaced by "no frozen
+        result". An attempt without a recorded failure passes."""
+        owner = self._temp_owner()
+        if owner is not None and owner.failure(stage["attempt_id"]) is not None:
+            self._temp_space_gate(stage["attempt_id"], "reading its result", measure=False, stage=stage)
+
+    def _temp_space_enforced(self, attempt_id):
+        """05J: THE MANAGER'S MEASUREMENT AND STOP DECISION, on the serving
+        loop's runtime read -- and BEFORE that read asks the workspace or
+        the engine anything of its own (round 7), so neither a workspace
+        that no longer validates nor a reconciliation the recorder refuses
+        can keep an attempt from being measured and stopped.
+
+        A runtime that may still be writing is measured (paced) and, judged
+        failed, ordered stopped (`_temp_space_stopped`); so is one that
+        already carries the terminal row or a decision kept for the store,
+        which is retried here first. A runtime that has positively ceased
+        owes its FINAL measurement, taken here (paced) when no ending has
+        taken it: an unresolved or unrecorded decision about a stopped
+        attempt is retried on every serving read, not forgotten."""
+        owner = self._temp_owner()
+        if owner is None or owner.reservation(attempt_id) is None:
+            return
+        failed = owner.failure(attempt_id)
+        owner.stop(attempt_id)          # an engine answer kept for the store is recorded here
+        if self._temp_space_ceased(attempt_id) is not None:
+            self._temp_space_final(attempt_id, paced=True)
+            return
+        if failed is None:
+            failed = self._temp_space_judged(attempt_id, paced=True)
+        if failed is not None:
+            self._temp_space_stopped(attempt_id)
+
+    def _temp_space_ending_adapter(self, adapter, attempt_id):
+        """05J: THE ENDING'S ADAPTER, MEASURING AT CESSATION. Every ending
+        driver quiesces through `adapter.stop`. The moment that stop answers
+        a positive `quiescent` -- no writer left -- and before the driver
+        does anything else (seal, freeze, proposal, route, cleanup), the
+        ENGINE'S ANSWER is journalled, the manager takes the attempt's FINAL
+        measurement and journals it, and the gate asks the record. Over,
+        unmeasured, unrecorded or already failed refuses out of the driver,
+        so nothing built past the bound is published.
+
+        Round 7: the measurement stands on the engine's own answer and does
+        not wait for the control store's reconciliation, which stays the
+        driver's own next step. Every other verb is the adapter's own."""
+        worker = self
+
+        class MeasuredAtCessation:
+            def __getattr__(self, name):
+                return getattr(adapter, name)
+
+            def stop(self, request):
+                stopped = adapter.stop(request)
+                if type(stopped) is dict and stopped.get("state") == "quiescent":
+                    worker._temp_space_at_cessation(attempt_id, request, stopped, adapter)
+                return stopped
+
+        return MeasuredAtCessation()
+
+    def _temp_space_at_cessation(self, attempt_id, request, stopped, adapter):
+        """05J round 7: what the ending does the moment the engine answers
+        its stop `quiescent` (`_temp_space_ending_adapter`): journal the
+        engine's answer, take and journal the final measurement, and only
+        then tell the control store (best effort: the driver reconciles
+        again itself, and raises what that finds) and ask the gate."""
+        owner = self._temp_owner()
+        if owner is None:
+            return
+        held = owner.reservation(attempt_id)
+        runtime_id = request.get("runtime_id") if type(request) is dict else None
+        answered = f"the engine answered the ending's stop of runtime {runtime_id} quiescent"
+        if held is not None:
+            if type(runtime_id) is str:
+                owner.stop_answered(attempt_id, runtime_id, accepted=stopped.get("ordered") is True, quiescent=True)
+            self._temp_space_read(owner, attempt_id, held, self._temp_space_ceased(attempt_id) or answered)
+            try:
+                reconcile_runtime(self.control, adapter, attempt_id=attempt_id)
+            except (ContractRefusal, OSError, subprocess.TimeoutExpired):
+                pass
+        # Round 8, rule W: the engine's answer is IN HAND, so the gate holds
+        # this ending to a durable `within` whether or not that answer, or
+        # the measurement taken on it, could be recorded anywhere.
+        self._temp_space_gate(attempt_id, "publishing its successful ending", measure=False, read=False,
+                              ceased=answered)
+
+    def release_unstarted_temp_space(self, stage, *, reason):
+        """05J (owner 2026-12-16): THE EXIT FOR A NEVER-STARTED ATTEMPT THAT
+        HOLDS A RESERVATION NO ALLOCATION WILL END (a judgment or an analysis
+        whose manager died between reserving and starting, and which nobody
+        will start again).
+
+        It reuses the existing pre-attachment acts and adds no proof of its
+        own: `fence_unstarted_attempt` ends the assignment at the Authority,
+        after which no start can commit, and `settle_unstarted_attempt`
+        requires the positive never-started proof and moves the runtime axis
+        to its terminal state. Only then is the reservation released (each
+        act replays, and the release is idempotent). An attempt with a
+        runtime identity, a start that may be in flight, or a refused fence
+        keeps its reservation: neither age nor a missing runtime id alone
+        releases anything. Answers the release document, or None when
+        nothing was released."""
+        attempt_id = stage["attempt_id"]
+        owner = self._temp_owner()
+        if owner is None or owner.reservation(attempt_id) is None:
+            return None
+        if owner.released(attempt_id) is None and owner.allocation_state(attempt_id) is None:
+            state = attempt_runtime_of(self.control, attempt_id)
+            if state is not None and state["runtime_id"] is None \
+                    and state["execution_runtime"] in ("not-started", "cancel-requested"):
+                if state["execution_runtime"] == "not-started":
+                    self.fence_unstarted_attempt(stage, reason=reason)
+                self.settle_unstarted_attempt(stage)
+        self._temp_space_settled(attempt_id)
+        return owner.released(attempt_id)
+
     def _adapter(self, roots, delivery, orphan, launched, boundary=None,
                  scratch=None, stage=None, attempt_id=None):
         # W363066: THE DOCUMENT THIS STAGE IS SERVED UNDER when the caller
@@ -2255,15 +3205,26 @@ class _SingleWorker:
             self.control, launched.attempt_id)
 
     def _credential(self, attempt_id, state, roots, launched=None, *,
-                    seconds=None):
+                    seconds=None, starting=False):
         given = self.given
         if not given["credential_resolution"]:
             return None, None
         if state["execution_runtime"] == "not-started":
+            # Job 05U (round 4, U2'): EVERY DELIVERY IS PROVEN. Nothing has been delivered to this attempt (the
+            # control store holds no runtime for it, whatever launch intent exists), so the journalled account
+            # selection is validated now and the materialization below is bound to exactly that selection.
+            # `starting` is the launch path, the only one that goes on to start a runtime over this delivery.
+            credential_provider = self._proved_provider(attempt_id) if starting else None
             root = self.credential_home.volatile_root(attempt_id)
             if self.credential_home.read_state(attempt_id) is not None \
                     or os.path.lexists(root):
                 self.credential_home.discard_orphan(attempt_id)
+            if not starting:
+                # Job 05U (round 5, owner ruling): A NEVER-STARTED ATTEMPT'S CLEANUP, RECOVERY OR ADAPTER
+                # CONSTRUCTION MATERIALIZES NO CREDENTIAL. No runtime ever received one and none is started
+                # here, so there is nothing a delivery could serve; minting one would read whatever account the
+                # worker's reference resolves to NOW, without the selection proof. The adapter takes no delivery.
+                return None, None
             contract = given.get("provider_contract")
             if contract is not None and contract["adapter"]["credential"]["mode"] in ("seeded-retained", "seeded-refreshed"):
                 from baton_v12 import provider_policy
@@ -2280,7 +3241,7 @@ class _SingleWorker:
                     nonlocal delivery
                     delivery = self.credential_home.materialize(
                         given["credential_resolution"], attempt_id=attempt_id,
-                        workspace_group=self.group, credential_provider=self.credential_provider,
+                        workspace_group=self.group, credential_provider=credential_provider,
                         file_slots=[slot] if contract["selection"]["provider"] == "codex" else ())
                     home, unused, writable = mount.boundary()
                     source, target = delivery.mounts()[0]
@@ -2309,7 +3270,7 @@ class _SingleWorker:
             return (self.credential_home.materialize(
                 given["credential_resolution"], attempt_id=attempt_id,
                 workspace_group=self.group,
-                credential_provider=self.credential_provider), None)
+                credential_provider=credential_provider), None)
         recovered = self._recovered(attempt_id, state, roots, launched,
                                     seconds=seconds)
         if recovered is not None:
@@ -2322,6 +3283,17 @@ class _SingleWorker:
         # pretending the delivery never existed.
         return None, credentials.OrphanTeardown(
             attempt_id, homes=[self.credential_home])
+
+    def _proved_provider(self, attempt_id):
+        """Job 05U (round 4): the credential provider of THIS attempt's delivery.
+
+        A provider composed with `for_attempt` (`account_identities.Delivery`)
+        validates the attempt's journalled account selection against the
+        mapping as it resolves now and answers a provider bound to it; it
+        raises the ordinary `account_pause.Held` when the delivery waits. Any
+        other provider is used as it is."""
+        bound = getattr(self.credential_provider, "for_attempt", None)
+        return self.credential_provider if bound is None else bound(attempt_id)
 
     def _recovered(self, attempt_id, state, roots, launched=None, *,
                    seconds=None):
@@ -2422,11 +3394,18 @@ class _SingleWorker:
         # `admit_preparation` reports it UNKNOWN -- which is the honest remainder.
         self._releasing = None
         from baton_v12.worker_manager.provider_home import HomePending
+        from baton_v12.job_manager.account_pause import Held
+        if self.given["credential_resolution"] and attempt_runtime_of(self.control, attempt_id)["execution_runtime"] == "not-started":
+            # Job 05U (round 4): asked BEFORE anything is prepared, so a held delivery prepares nothing. An
+            # ordinary refusal, like a pending provider home below: the stage stays claimed and is asked again.
+            self._proved_provider(attempt_id)
         try:
           try:
             return self._prepared(stage, row, attempt_id)
           finally:
             self._released()
+        except Held:
+            raise  # the same hold, met where the credential is materialized: a wait, never a recorded ending
         except HomePending as failure:
             raise ContractRefusal("refused", "precondition", str(failure)) from failure
         except SourceRefusal as failure:
@@ -2815,7 +3794,7 @@ class _SingleWorker:
         delivery = None
         adapter = None
         try:
-            delivery, orphan = self._credential(attempt_id, state, roots, launched)
+            delivery, orphan = self._credential(attempt_id, state, roots, launched, starting=True)
             self.checkpoint("credential")
             # W71917: RE-PROVED IMMEDIATELY BEFORE THE START, and this is the
             # gate the ruling asks for. Everything between composition and here
@@ -2843,9 +3822,18 @@ class _SingleWorker:
             # W202663: the per-attempt disk-backed scratch travels with the
             # START path only -- identification and recovery adapters compose
             # exactly what they composed before.
+            scratch = self._attempt_scratch(attempt_id)
+            # 05J: NO START AND NO RESTART for an attempt the manager judged
+            # over its temp space.
+            self._temp_space_gate(attempt_id, "starting or restarting its runtime")
+            if fresh:
+                # 05J: THE WORKER'S DISK TMPDIR IS RESERVED BEFORE IT EXISTS.
+                # A restart over a started runtime keeps the reservation that
+                # runtime already holds; it neither re-reserves nor rewrites.
+                self._temp_space(attempt_id, scratch)
             adapter = self._adapter(
                 roots, delivery, orphan, launched, boundary,
-                scratch=self._attempt_scratch(attempt_id), stage=stage,
+                scratch=scratch, stage=stage,
                 attempt_id=attempt_id)
             if fresh:
                 # W285464, amended TOK-7: NO LAUNCH WHILE A HOST WRITER COULD STILL
@@ -2924,8 +3912,20 @@ class _SingleWorker:
             else:
                 answer = reconcile_runtime(self.control, adapter,
                                            attempt_id=attempt_id)
-        except (SourceRefusal, ContractRefusal):
-            self._unwound(adapter, delivery, launched, fresh)
+        except (SourceRefusal, ContractRefusal) as refusal:
+            from baton_v12.job_manager.account_pause import Held
+            if not (isinstance(refusal, Held) and delivery is None and adapter is None):
+                self._unwound(adapter, delivery, launched, fresh)
+                # 05J: a start that refused before any runtime existed leaves no
+                # writer, so what was delivered for it is reclaimed (guarded by
+                # the recorded runtime state; a start still in flight keeps it).
+                self._temp_space_settled(attempt_id)
+            # Job 05U (round 5, A3): A HELD DELIVERY KEEPS ITS LAUNCH DOCUMENT. The hold is a wait and the SAME
+            # attempt is asked again, so this is the state a crash between the "launch" and "credential"
+            # checkpoints leaves: a launch delivery, no credential, a runtime `not-started`. The next pass adopts
+            # it (`_adopted`). Unwinding it here would leave the attempt's surviving log room in the way of the
+            # second authoring, which refuses an existing room. No credential was materialized to end.
+            # (int-r47 merge, 05U x 05J: the held attempt also keeps its temp space for that same next pass.)
             raise
         self.checkpoint("runtime")
         return answer
@@ -3051,8 +4051,12 @@ class _SingleWorker:
                     "unreadable": {"category": refusal.category,
                                    "code": refusal.code}}
 
-    def refresh_runtime(self, stage):
+    def refresh_runtime(self, stage, *, enforce=True):
         """Ask the ENGINE what this attempt's attached runtime is now.
+
+        05J: `enforce` is the SERVING read's (the default): an attempt the
+        manager measures over its temp space is stopped here. A recovery
+        observation passes False and stays an observation.
 
         W85500. THE SERVING LOOP'S ONE RUNTIME READ, and until this existed
         there was none after the start. `request_runtime_start` attaches a
@@ -3087,6 +4091,26 @@ class _SingleWorker:
         state = attempt_runtime_of(self.control, attempt_id)
         if state is None:
             return None
+        # 05J round 7: THE MANAGER'S MEASUREMENT AND STOP COME FIRST AND
+        # STAND ALONE. They run before this read validates a workspace or
+        # asks the engine to reconcile anything, so a refusal from either
+        # cannot prevent them; and a refusal of THEIRS is raised only after
+        # the observation below was still made.
+        enforcement = None
+        if enforce:
+            import sqlite3
+            try:
+                self._temp_space_enforced(attempt_id)
+            except (ContractRefusal, sqlite3.Error) as failed:
+                enforcement = failed
+            state = attempt_runtime_of(self.control, attempt_id)
+        answered = self._refreshed_runtime(attempt_id, state)
+        if enforcement is not None:
+            raise enforcement
+        return answered
+
+    def _refreshed_runtime(self, attempt_id, state):
+        """The observation half of `refresh_runtime` (its text is there)."""
         unidentified_failure = (state["runtime_id"] is None
                                 and state["execution_runtime"] == "start-requested"
                                 and attempt_preparation_failure_of(self.control, attempt_id) is not None)
@@ -3217,6 +4241,8 @@ class _SingleWorker:
         """
         self._matches(stage, job)
         attempt_id = stage["attempt_id"]
+        # 05J: no command (so no provider turn) for a failed temp space.
+        self._temp_space_gate(attempt_id, "publishing its command", stage=stage)
         launched = self._adopted(stage)
         if launched is None or launched.exchange is None:
             _refuse(f"attempt {attempt_id!r} has no exchange delivery to "
@@ -3235,6 +4261,7 @@ class _SingleWorker:
         return {"published": published["published"],
                 "command_digest": published["command_digest"]}
 
+    @_temp_space_ending
     def cancel_attempt(self, *, attempt_id, reason):
         """Stop an attempt that is STILL EXECUTING, through the accepted path.
 
@@ -3275,6 +4302,7 @@ class _SingleWorker:
             self._adapter(roots, None, None, None, attempt_id=attempt_id),
             attempt_id=attempt_id, reason=reason)
 
+    @_temp_space_ending
     def fence_unstarted_attempt(self, stage, *, reason):
         """W383215: fence a CLAIMED attempt whose runtime never started.
 
@@ -3336,6 +4364,7 @@ class _SingleWorker:
             return True
         return isinstance(fenced, (list, tuple)) and generation in fenced
 
+    @_temp_space_ending
     def settle_prelaunch_custody(self, stage, *, reason):
         """Work 03Q: end a never-started attempt of a cancelled Run through its owners.
 
@@ -3367,6 +4396,7 @@ class _SingleWorker:
         self._credential_converged(attempt_id)
         return dict(released=released, settled=settled)
 
+    @_temp_space_ending
     def settle_unstarted_attempt(self, stage):
         """Work 030: finish a pre-attach fence's ending through its owner."""
         from baton_v12.worker_manager import intake
@@ -3401,9 +4431,27 @@ class _SingleWorker:
         state = attempt_runtime_of(self.control, attempt)
         if (state is None or state["runtime_id"] is None
                 or state["execution_runtime"] not in ("running", "uncertain")):
+            # 05J: A NEVER-STARTED OR ALREADY-STOPPED ATTEMPT has no writer,
+            # so its temp space is reclaimed here too; one whose start may
+            # still be in flight keeps it.
+            if state is not None and state["runtime_id"] is None \
+                    and state["execution_runtime"] == "not-started":
+                # The owner-approved exit: a never-started attempt whose
+                # reservation no allocation ends is fenced and settled by
+                # the existing pre-attachment acts, then released. A refusal
+                # leaves the reservation held; it is never released on a
+                # missing runtime id alone.
+                try:
+                    self.release_unstarted_temp_space(stage, reason="stale recovery of a never-started attempt")
+                except ContractRefusal:
+                    pass
+            elif state is None or state["execution_runtime"] in ("quiescent", "destroyed"):
+                self._temp_space_settled(attempt)
             return
         try:
-            self.refresh_runtime(stage)
+            # 05J: OBSERVATION ONLY, as this method promises: no temp-space
+            # stop is ordered from a stale reconciliation.
+            self.refresh_runtime(stage, enforce=False)
         except ContractRefusal as failure:
             raise ContractRefusal(
                 "refused", "precondition",
@@ -3426,7 +4474,11 @@ class _SingleWorker:
                 f"record said {state['execution_runtime']!r} and the engine now answers "
                 f"{refreshed!r}; verify the engine is serving and what that exact "
                 f"container is, then retry this exact settlement -- the reservation is kept")
+        # 05J: recovery reclaims the stopped writer's temp space too, after
+        # its final measurement.
+        self._temp_space_settled(attempt)
 
+    @_temp_space_ending
     def settle_ended_attempt(self, *, stage, retire_stopped=False):
         """Recover this worker's original mounts; preserve all exchange/output bytes."""
         attempt = stage["attempt_id"]
@@ -3453,6 +4505,7 @@ class _SingleWorker:
             self._released()
             workspaces.release_adopted_workspace(roots)
 
+    @_temp_space_ending
     def abandon_attempt(self, *, attempt_id, reason, stage, seconds=None,
                         reclaim=None):
         """The fourth ending, and THE ADOPTION WINDOW IT OPENS IS CLOSED BY
@@ -3667,6 +4720,7 @@ class _SingleWorker:
         self._credential_converged(stage["attempt_id"])
         return answered
 
+    @_temp_space_ending
     def _ending(self, stage, job):
         """Drive ONE answered attempt through the already-ruled ending.
 
@@ -3720,6 +4774,16 @@ class _SingleWorker:
         self._matches(stage, job)
         row = self._claim(stage)
         attempt_id = stage["attempt_id"]
+        # 05J: THE RECORD IS ASKED ON EVERY ENTRY, a replay and a recovery
+        # included, before any branch: an attempt the manager recorded
+        # failed on its temp space has no successful ending left to resume.
+        # Round 7: AND A STOPPED ATTEMPT MUST HAVE ITS FINAL MEASUREMENT.
+        # Every branch below that does not stop the runtime itself -- the
+        # historical ending, the answered recovery, the cancelled-unable
+        # ending -- runs over a runtime that has already ceased, so the
+        # final measurement is required (and taken, if the store has none)
+        # right here, before any of them can publish.
+        self._temp_space_gate(attempt_id, "resuming or publishing its successful ending", measure=False, stage=stage)
         if stage.get("kind") == "research":
             from baton_v12.worker_manager import model_attribution
             hold = model_attribution.held(model_attribution.assessment_of(self.control, attempt_id))
@@ -3791,6 +4855,12 @@ class _SingleWorker:
                     f"{view['state']!r}; only a correlated answered terminal "
                     f"authorizes the successful ending",
                     category="refused", code="precondition")
+        # 05J: A SUCCESSFUL ENDING PUBLISHES NOTHING FOR AN ATTEMPT OVER ITS
+        # TEMP SPACE. Measured here, which for a runtime already quiescent (a
+        # re-entered ending) IS the measurement after cessation; a runtime
+        # still up is measured again the moment its stop is confirmed, by
+        # the adapter the ending is given below.
+        self._temp_space_gate(attempt_id, "publishing its successful ending")
         disposition = terminal["disposition"]
         if disposition not in DISPOSITIONS:
             _refuse(f"attempt {attempt_id!r}'s worker answered disposition "
@@ -3817,8 +4887,8 @@ class _SingleWorker:
         roots = self._mounted(stage, attempt_id, checkpoint=False,
                               writer=False)[0]
         delivery, orphan = self._credential(attempt_id, state, roots, launched)
-        adapter = self._adapter(roots, delivery, orphan, launched,
-                                stage=stage, attempt_id=attempt_id)
+        adapter = self._temp_space_ending_adapter(
+            self._adapter(roots, delivery, orphan, launched, stage=stage, attempt_id=attempt_id), attempt_id)
         if self.stage is not None:
             # W103083: AND THE ENDING ITSELF IS THE STAGE'S. Everything above
             # is the part that is the same for all three roles -- the terminal
@@ -3853,6 +4923,11 @@ class _SingleWorker:
                     f"the same proof because its writer was never seen to "
                     f"finish", category="refused", code="precondition")
         reconcile_runtime(self.control, adapter, attempt_id=attempt_id)
+        # 05J: the adapter took and journalled the final measurement at the
+        # confirmed stop and refused an attempt over its bound; within it,
+        # the manager's own temp roots go now (the whole scratch is emptied
+        # later, once the attempt has settled).
+        self._temp_space_settled(attempt_id)
         observe(self.control, attempt_id=attempt_id, axis="worker_disposition",
                 value=disposition)
         frozen = request_freeze(self.control, self.port, adapter,
@@ -3903,6 +4978,7 @@ class _SingleWorker:
             return attribution_hold
         return self._retain_and_release(attempt_id, _assignment(row), adapter, frozen, disposition)
 
+    @_temp_space_ending
     def _held_research_ending(self, stage, assignment, hold):
         from baton_v12.job_manager import research
 
@@ -3925,6 +5001,7 @@ class _SingleWorker:
                 or observed.get("observed") not in ("quiescent", "destroyed")):
             _refuse("owner-disposed research attempt still needs confirmed runtime cessation",
                     category="refused", code="precondition")
+        self._temp_space_settled(attempt)
         return self._retain_and_release(attempt, assignment, adapter, frozen, None, owner_decision=decision)
 
     def _retain_and_release(self, attempt_id, assignment, adapter, frozen, disposition, *, owner_decision=None):
@@ -4284,6 +5361,28 @@ class _Operations(ManagerOperations):
         self._worker = worker
         self._dispose = dispose
 
+    @property
+    def temp_space(self):
+        """05J: the scheduler reserves this worker's temp space under this."""
+        return self._worker.temp_space_policy()
+
+    def release_unstarted_temp_space(self, stage, *, reason):
+        """05J: the owner-approved exit for a never-started attempt's
+        allocation-less reservation (fence, settle, then release)."""
+        return self._worker.release_unstarted_temp_space(stage, reason=reason)
+
+    def temp_space_sweep(self):
+        """05J: reclaim this worker's ended attempts' temp space (idempotent)."""
+        return self._worker._temp_space_swept()
+
+    def temp_space_tick(self):
+        """05J round 7b: the same sweep on the serving loop's tick (paced)."""
+        return self._worker._temp_space_ticked()
+
+    def temp_space_failure_refused(self, stage):
+        """05J round 8: refuse naming this attempt's temp-space failure, if it has one."""
+        return self._worker.temp_space_failure_refused(stage)
+
     def admit(self, stage, job):
         return self._worker.admit(super().admit, stage, job)
 
@@ -4615,6 +5714,9 @@ def job_execution_reader(job_store):
             runtime_policy_digest=runtime_policy_digest)
 
     reader.for_snapshot = job_execution_reader
+    # 05J: AND THE ONE TEMP-SPACE CAPABILITY over the same owner, bound to the
+    # worker's own workspace storage by the composition that uses it.
+    reader.temp_space = lambda storage: _TempSpaceOwner(job_store, storage)
     return reader
 
 
@@ -4764,6 +5866,323 @@ def layout_idle_proof(given, control_store):
             "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")}
 
 
+def temp_space_source(job_store):
+    """05J: the pool temp-space bytes and the command that changes them,
+    RESOLVED NOW, from the installed instance this deployment's Job store
+    belongs to (`temp_space_ledger.installed_setting`: the instance whose
+    `db/` holds the store, its setting document, and a command composed from
+    its real installed paths). A deployment that is not an installed instance
+    gets the default size and NO command, and every refusal then says plainly
+    that no supported command changes it rather than printing a placeholder.
+    """
+    from baton_v12.job_manager import temp_space_ledger
+    return temp_space_ledger.installed_setting(job_store)
+
+
+# 05J: when the serving loop last walked an attempt's temp roots, and how
+# often it may (`_TempSpaceOwner.due`). PACING ONLY: nothing is decided from
+# it, and losing it (a restart) costs one extra read. Every enforcement fact
+# -- the strike count, a decision the store could not take, the stop, the
+# final measurement -- is on disk (`temp_space_ledger`, `temp_space.pending_*`).
+_TEMP_SPACE_MEASURED = {}
+# 05J round 8: terminal failure decisions NEITHER the Job store NOR the marker on
+# the workspace storage could take, by (store, attempt): the last resort, so the
+# manager that judged does not forget before one of the two takes the record.
+_TEMP_SPACE_UNWRITTEN = {}
+TEMP_SPACE_MEASURE_SECONDS = 10.0
+# 05J: consecutive uncertain measurements of one attempt that fail it closed
+# (the ledger's own constant; kept here under its round-6 name).
+TEMP_SPACE_UNMEASURED_POLLS = 3
+
+
+class _TempSpaceOwner:
+    """05J: the narrow Job-store capability a worker composition is handed
+    for its attempts' temp space -- look up, reserve (an attempt the
+    scheduler did not reserve), release, record and read a terminal capacity
+    failure, and journal and read the enforcement facts -- and nothing else.
+
+    Round 7: IT KEEPS NOTHING IN MEMORY THAT DECIDES ANYTHING. Each answer is
+    read from the Job store (or, for a decision the store could not take,
+    from the manager-owned marker on the workspace storage), so a second
+    owner over a reopened store answers exactly what the first one left."""
+
+    def __init__(self, job_store, storage):
+        from baton_v12.worker_manager import temp_space
+        self._jobs = job_store
+        self._storage = storage
+        self.policy = temp_space.Policy(
+            storage, lambda: temp_space_source(job_store))
+
+    def reservation(self, attempt_id):
+        from baton_v12.job_manager import temp_space_ledger
+        return temp_space_ledger.reservation_of(self._jobs, attempt_id)
+
+    def reserve(self, attempt_id):
+        from baton_v12.job_manager import temp_space_ledger
+        return temp_space_ledger.reserve(self._jobs, attempt_id, self.policy)
+
+    def live(self, attempt_id):
+        """Whether this attempt may still be DELIVERED its temp space (its
+        allocation is live, or it has none and no release). The accounting
+        hold lasts longer: until `closed`."""
+        from baton_v12.job_manager import temp_space_ledger
+        return temp_space_ledger.active(self._jobs, attempt_id)
+
+    def closed(self, attempt_id):
+        from baton_v12.job_manager import temp_space_ledger
+        return temp_space_ledger.closed(self._jobs, attempt_id)
+
+    def allocation_state(self, attempt_id):
+        from baton_v12.job_manager import scheduler
+        found = scheduler.allocation_of(self._jobs, attempt_id)
+        return None if found is None else found["allocation_state"]
+
+    def release(self, attempt_id, reclaimed, removed=None, retained=None, why=None, scratch=None):
+        from baton_v12.job_manager import temp_space_ledger
+        return temp_space_ledger.release(self._jobs, attempt_id, reclaimed, removed, retained, why, scratch)
+
+    def emptied(self, attempt_id, removed, retained, why=None, scratch=None):
+        from baton_v12.job_manager import temp_space_ledger
+        return self._journalled(temp_space_ledger.emptied, attempt_id, removed, retained, why, scratch)
+
+    def released(self, attempt_id):
+        from baton_v12.job_manager import temp_space_ledger
+        return temp_space_ledger.released(self._jobs, attempt_id)
+
+    def unreleased(self):
+        from baton_v12.job_manager import temp_space_ledger
+        return temp_space_ledger.unreleased(self._jobs)
+
+    def remainders(self):
+        from baton_v12.job_manager import temp_space_ledger
+        return temp_space_ledger.remainders(self._jobs)
+
+    def remaining(self):
+        from baton_v12.job_manager import temp_space_ledger
+        return temp_space_ledger.remaining(self._jobs)
+
+    def emptying_intended(self, attempt_id, scratch):
+        from baton_v12.job_manager import temp_space_ledger
+        return self._journalled(temp_space_ledger.emptying_intended, attempt_id, scratch)
+
+    def settlement(self, attempt_id):
+        from baton_v12.job_manager import temp_space_ledger
+        return temp_space_ledger.settlement_of(self._jobs, attempt_id)
+
+    def settlement_intended(self, attempt_id, reason):
+        from baton_v12.job_manager import temp_space_ledger
+        return self._journalled(temp_space_ledger.settlement_intended, attempt_id, reason)
+
+    def settlement_recorded(self, attempt_id, cleanup):
+        from baton_v12.job_manager import temp_space_ledger
+        return self._journalled(temp_space_ledger.settlement_recorded, attempt_id, cleanup)
+
+    def remainder_ended(self, attempt_id, observed):
+        from baton_v12.job_manager import temp_space_ledger
+        return self._journalled(temp_space_ledger.remainder_ended, attempt_id, observed)
+
+    def _key(self, attempt_id):
+        return (getattr(self._jobs, "database", None) or id(self._jobs), attempt_id)
+
+    def due(self, attempt_id):
+        """Whether a paced measurement of this attempt is due (at most one
+        tree walk per `TEMP_SPACE_MEASURE_SECONDS` since its last read)."""
+        import time
+        last = _TEMP_SPACE_MEASURED.get(self._key(attempt_id))
+        return last is None or time.monotonic() - last >= TEMP_SPACE_MEASURE_SECONDS
+
+    def read(self, attempt_id):
+        """Note that this attempt is being read now (pacing only)."""
+        import time
+        if len(_TEMP_SPACE_MEASURED) > 4096:
+            _TEMP_SPACE_MEASURED.clear()
+        _TEMP_SPACE_MEASURED[self._key(attempt_id)] = time.monotonic()
+
+    def _journalled(self, act, *operands, **named):
+        """One journal write; None when the store cannot take it now (a full
+        disk), which every caller treats as NOT recorded."""
+        import sqlite3
+        try:
+            return act(self._jobs, *operands, **named)
+        except (sqlite3.Error, OSError):
+            return None
+
+    def strikes(self, attempt_id):
+        """The CONSECUTIVE unmeasurable reads of this attempt the Job store
+        holds (so a restart resumes the count)."""
+        from baton_v12.job_manager import temp_space_ledger
+        return temp_space_ledger.strikes(self._jobs, attempt_id)
+
+    def strike(self, attempt_id):
+        """Journal one more; the count it makes, or None when the store
+        could not take it (the caller fails closed)."""
+        from baton_v12.job_manager import temp_space_ledger
+        return self._journalled(temp_space_ledger.strike, attempt_id)
+
+    def cleared(self, attempt_id):
+        """A measurement succeeded: close the strike run. A run the store
+        cannot close stays open, and the attempt unresolved."""
+        from baton_v12.job_manager import temp_space_ledger
+        return self._journalled(temp_space_ledger.cleared, attempt_id)
+
+    _STOP_KEPT = (("accepted", "stop-accepted"), ("confirmed", "stop-confirmed"))
+
+    def stop(self, attempt_id):
+        """The stop of this attempt: {intended, accepted, confirmed}, each
+        the runtime id or None -- THE JOURNAL'S ROWS AND EVERY ENGINE ANSWER
+        KEPT FOR IT (round 8, rule W). An answer the store could not take
+        when it was given stands from its marker, and its row is written
+        here, on whichever read comes first after the store takes writes
+        again (a restarted manager's included)."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+        found = self._journalled(temp_space_ledger.stop_of, attempt_id) \
+            or {"intended": None, "accepted": None, "confirmed": None}
+        for name, kind in self._STOP_KEPT:
+            kept = temp_space.pending_of(self._storage, attempt_id, kind)
+            if kept is None:
+                continue
+            runtime_id = kept.get("runtime_id")
+            if found[name] is None and type(runtime_id) is str and runtime_id:
+                found[name] = runtime_id
+                if self._journalled(temp_space_ledger.stop_answered, attempt_id, runtime_id,
+                                    accepted=name == "accepted", quiescent=name == "confirmed") is None:
+                    continue            # still not recorded: the marker stays
+            # Recorded now, already recorded, or a marker that could not even
+            # hold the runtime id (the engine is simply asked again).
+            temp_space.pending_cleared(self._storage, attempt_id, kind)
+        return found
+
+    def stop_intended(self, attempt_id, runtime_id):
+        """Journal the stop BEFORE the engine is asked. A store that cannot
+        take it does not hold the stop back: stopping is the one act that is
+        safe unjournalled, and the engine's answer is journalled after."""
+        from baton_v12.job_manager import temp_space_ledger
+        return self._journalled(temp_space_ledger.stop_intended, attempt_id, runtime_id)
+
+    def stop_answered(self, attempt_id, runtime_id, *, accepted, quiescent):
+        """Record what the ENGINE answered. Round 8, rule W: AN ANSWER THAT
+        WAS RECEIVED IS NEVER LOST TO A FAILED WRITE. Each fact the journal
+        could not take is kept in a manager-owned marker on the workspace
+        storage (`temp_space.pending_put`), where `stop` reads it -- so it
+        is honoured at once and by a restarted manager -- and its row is
+        written by the first later read the store accepts."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+        for (name, kind), true in zip(self._STOP_KEPT, (accepted, quiescent)):
+            if true and self._journalled(temp_space_ledger.stop_answered, attempt_id, runtime_id,
+                                         accepted=name == "accepted", quiescent=name == "confirmed") is None:
+                temp_space.pending_put(self._storage, attempt_id, {"runtime_id": runtime_id}, kind)
+        return self.stop(attempt_id)
+
+    def finalize(self, attempt_id, outcome, total, held, ceased):
+        from baton_v12.job_manager import temp_space_ledger
+        return self._journalled(temp_space_ledger.finalize, attempt_id, outcome, total, held, ceased)
+
+    def final(self, attempt_id):
+        from baton_v12.job_manager import temp_space_ledger
+        return temp_space_ledger.final_of(self._jobs, attempt_id)
+
+    def concluded(self, attempt_id):
+        from baton_v12.job_manager import temp_space_ledger
+        return temp_space_ledger.concluded(self._jobs, attempt_id)
+
+    def verdict(self, attempt_id):
+        """The DURABLE verdict: `within`, `over`, `unmeasurable` or None."""
+        from baton_v12.job_manager import temp_space_ledger
+        return temp_space_ledger.verdict_of(self._jobs, attempt_id)
+
+    def judged(self, attempt_id):
+        """Whether the store holds this stopped attempt's COMPLETE last
+        word: a final measurement that says `within`, or a verdict of `over`
+        or unmeasurable TOGETHER WITH its failure row. Nothing is removed or
+        released on less (round 8, rule W)."""
+        from baton_v12.job_manager import temp_space_ledger
+        verdict = temp_space_ledger.verdict_of(self._jobs, attempt_id)
+        return verdict == "within" or (verdict is not None
+                                       and temp_space_ledger.failure_of(self._jobs, attempt_id) is not None)
+
+    def recorded_failure(self, attempt_id):
+        """The terminal failure AS A JOB-STORE ROW, or None (a decision that
+        still waits for the store is not one)."""
+        from baton_v12.job_manager import temp_space_ledger
+        return temp_space_ledger.failure_of(self._jobs, attempt_id)
+
+    def unrecorded(self, attempt_id):
+        """Whether a decision about this attempt, or an engine answer, still
+        waits for the store (its marker is on disk, or -- when not even the
+        marker could be written -- this process holds it)."""
+        from baton_v12.worker_manager import temp_space
+        return (temp_space.pending_of(self._storage, attempt_id) is not None
+                or self._key(attempt_id) in _TEMP_SPACE_UNWRITTEN
+                or any(temp_space.pending_of(self._storage, attempt_id, kind) is not None
+                       for _name, kind in self._STOP_KEPT))
+
+    def fail(self, attempt_id, source, detail, fix):
+        """Record the terminal failure. A store that cannot take it now (a
+        full disk) leaves the decision in the manager-owned marker on the
+        workspace storage (`temp_space.pending_put`), never only in this
+        process: `failure` reads it back, after a restart too, and writes
+        the row as soon as the store takes it.
+
+        Round 8, rule W: THE DECISION IS ANSWERED AND KEPT WHATEVER COULD BE
+        WRITTEN. When neither the row nor the marker could be made, this
+        process still holds it (`_TEMP_SPACE_UNWRITTEN`, the last resort
+        under two durable media) so no later read of the same manager takes
+        the attempt for unjudged; a restarted manager measures it again,
+        and a stopped attempt passes only on a durable `within`."""
+        import sqlite3
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+        try:
+            found = temp_space_ledger.fail(self._jobs, attempt_id, source, detail, fix)
+        except (sqlite3.Error, OSError):
+            found = temp_space_ledger.failure(attempt_id, source, detail, fix)
+            if not temp_space.pending_put(self._storage, attempt_id, found):
+                if len(_TEMP_SPACE_UNWRITTEN) > 4096:
+                    _TEMP_SPACE_UNWRITTEN.clear()
+                _TEMP_SPACE_UNWRITTEN[self._key(attempt_id)] = found
+            return found
+        temp_space.pending_cleared(self._storage, attempt_id)
+        _TEMP_SPACE_UNWRITTEN.pop(self._key(attempt_id), None)
+        return found
+
+    def failure(self, attempt_id):
+        """The terminal failure: the row; else a decision kept for the store
+        (the marker), which is written now if the store takes it and stands
+        either way. A marker that could hold no document (the disk was too
+        full even for that) still fails the attempt, saying so.
+
+        Round 8, rule W: ELSE THE FAILURE A DURABLE VERDICT OWES. A final
+        measurement that says `over`, or a final strike, fails the attempt
+        even when its failure row and its marker were both lost
+        (`temp_space_ledger.owed_failure`): the failure is derived from the
+        verdict, answered, and its row written here. So does a decision
+        only this process still holds."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+        found = temp_space_ledger.failure_of(self._jobs, attempt_id)
+        if found is not None:
+            temp_space.pending_cleared(self._storage, attempt_id)
+            _TEMP_SPACE_UNWRITTEN.pop(self._key(attempt_id), None)
+            return found
+        pending = temp_space.pending_of(self._storage, attempt_id)
+        if pending is None:
+            pending = temp_space_ledger.owed_failure(self._jobs, attempt_id) \
+                or _TEMP_SPACE_UNWRITTEN.get(self._key(attempt_id))
+            if pending is None:
+                return None
+        try:
+            pending = temp_space_ledger.failure(attempt_id, pending.get("source"), pending.get("detail"),
+                                                pending.get("fix"))
+        except ContractRefusal:
+            pending = temp_space_ledger.failure(
+                attempt_id, "manager-measured",
+                f"the manager judged attempt {attempt_id} failed on its temporary space while neither the Job "
+                f"store nor the marker document could be written (a full disk); only the marker was kept", None)
+        return self.fail(attempt_id, pending["source"], pending["detail"], pending["fix"])
+
+
 def worker_operations(given, control_store, authority, provider, *,
                       engine_run=None, clock=None, checkpoint=None,
                       dispose=None, stage=None, judgment_document=None,
@@ -4879,8 +6298,12 @@ class JudgmentExecution:
 
     def __init__(self, given, control, authority, provider, *, worker_id,
                  subject, source, engine_run=None, clock=None,
-                 execution_context=None):
+                 execution_context=None, admission_gate=None):
         self.control = control
+        # 05U: asked before this judgment's FRESH admission, and again before
+        # its delivery (round 3, U2: a replay is bound to the admitted
+        # identity). A judgment whose runtime started is never asked.
+        self.admission_gate = admission_gate
         self.subject = dict(subject)
         self.given = dict(given, source_nomination=source_boundary.nominate_source(source))
         self.document = json.dumps(subject, sort_keys=True, separators=(",", ":")).encode()
@@ -4938,17 +6361,26 @@ class JudgmentExecution:
         for act in ("admit", "claim"):
             if operations.receipt_of(operations.canonical_operation(act, intent["offer_id"])) is None:
                 if act == "admit":
+                    if self.admission_gate is not None:
+                        # 05U: no new attempt on a paused account.
+                        self.admission_gate(intent["attempt_id"], job_id=intent["job_id"])
                     operations.admit(intent, self.input)
                 else:
                     operations.claim(intent)
         view = operations.observe(intent)
         state = view["runtime"]
         if state is not None and state["cleanup"] in ("complete", "retained"):
+            # 05J round 8: an attempt the manager ended on its temp space
+            # (`_temp_space_failure_settled`) says so, not "no frozen result".
+            operations.temp_space_failure_refused(intent)
             return self.result()
         if view["start_failure"] is not None or view["preparation_failure"] is not None:
             _refuse("the derived-result judge failed preparation or start",
                     category="refused", code="precondition")
         if state is None or state["runtime_id"] is None:
+            if self.admission_gate is not None:
+                # 05U round 3 (U2): nothing is delivered under an identity other than the admitted one.
+                self.admission_gate(intent["attempt_id"], job_id=intent["job_id"])
             operations.launch(intent, self.input)
         operations.dispatch(intent, self.input)
         operations.refresh_runtime(intent)

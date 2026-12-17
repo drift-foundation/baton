@@ -158,6 +158,9 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     "tests.tools.test_parked_work_nomination",
     "tests.tools.test_parked_work_dependencies",
     "tests.tools.test_stable_work_id",
+    # 05N: the progress status through the installed CLI, snapshot and TUI;
+    # the same installed-fixture shape as test_stable_work_id.
+    "tests.tools.test_job_progress",
     "tests.authority.test_work_display",
     "tests.tools.test_dependency_observation_growth",
     "tests.tools.test_sticky_worker_assignment",
@@ -240,6 +243,10 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     # every case runs against a per-case temporary tree with
                     # the workload's root constants patched onto the module.
                     "tests.manager.test_claude_agent",
+                    # 05J: the worker's disk-backed, executable, sized TMPDIR.
+                    # PARALLEL for `test_claude_agent`'s reason; its disk
+                    # scratch is a per-case `disk_roots` directory.
+                    "tests.manager.test_worker_temp_space",
                     # W38956's Docker worker-entry transport. PARALLEL: the
                     # positive cases run the image's own program in a THREAD
                     # over a private pipe pair with the worker's root
@@ -595,6 +602,8 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     "tests.authority.test_dossier",
     "tests.job_manager.test_creation",
     "tests.job_manager.test_admission_drain",
+    "tests.job_manager.test_worker_lock",
+    "tests.job_manager.test_account_pause",
     "tests.job_manager.test_fresh_attempt",
     # W385331: the host's side of one native handoff -- classification before
     # publication, the yield that is not a completed stage, the response that

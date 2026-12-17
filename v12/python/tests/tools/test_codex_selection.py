@@ -223,6 +223,115 @@ class CodexServiceTier(unittest.TestCase):
                 self.assertEqual(compose.call_args.kwargs["provider_selection"], expected)
 
 
+LEVELED = dict(fixture.SELECTED, reasoning_level="max")
+
+
+class ReasoningLevel(unittest.TestCase):
+    """05Q: a worker's optional reasoning level, spelled per provider after
+    the model argument; synthetic realization, never a qualified row."""
+
+    setUp = CodexServiceTier.setUp
+    compose = CodexServiceTier.compose
+    CLAUDE = dict(provider="claude", requested_model="fixture-selector", reported_identity="fixture-reported",
+                  cli_build="2.1.247")
+
+    def test_selection_takes_a_short_lowercase_level_and_unset_is_omitted(self):
+        with fixture.simulated(policy):
+            self.assertEqual(policy.selection(LEVELED), LEVELED)
+            for level in (None, "", "MAX", "max ", "-c", 'x"y', "a" * 33, 1, ["max"]):
+                with self.subTest(level=level), self.assertRaises(policy.PolicyRefusal):
+                    policy.selection(dict(fixture.SELECTED, reasoning_level=level))
+        self.assertEqual(policy.selection(dict(self.CLAUDE, reasoning_level="high"))["reasoning_level"], "high")
+
+    def test_argv_names_the_level_after_the_model_for_each_provider(self):
+        with fixture.simulated(policy):
+            plain = policy.adapter(fixture.SELECTED, network="bridge")
+            leveled = policy.adapter(LEVELED, network="bridge")
+            self.assertNotIn("reasoning_level", plain["argv_policy"])
+            self.assertEqual(leveled["argv_policy"]["reasoning_level"],
+                             {"requested": "max", "arguments": ["-c", 'model_reasoning_effort="max"']})
+            self.assertNotEqual(policy.digest(leveled), policy.digest(plain))
+            self.assertEqual(policy.argv(leveled, LEVELED, "work")[-5:],
+                             ["--model", "fixture-selector", "-c", 'model_reasoning_effort="max"', "work"])
+            both = dict(LEVELED, service_tier="fast")
+            self.assertEqual(policy.argv(policy.adapter(both, network="bridge"), both, "work")[-7:],
+                             ["--model", "fixture-selector", "-c", 'model_reasoning_effort="max"', "-c", 'service_tier="fast"', "work"])
+            for document, selected in ((leveled, fixture.SELECTED), (plain, LEVELED)):
+                with self.assertRaises(policy.PolicyRefusal):
+                    policy.argv(document, selected, "work")
+        claude = dict(self.CLAUDE, reasoning_level="high")
+        self.assertEqual(policy.argv(policy.adapter(claude, network="bridge"), claude, "work")[-5:],
+                         ["--model", "fixture-selector", "--effort", "high", "work"])
+
+    def test_configuration_composes_binds_and_revalidates_the_level(self):
+        with fixture.simulated(policy):
+            plain = self.compose(fixture.SELECTED)["deployment"]
+            self.assertNotIn("reasoning_level", plain["provider_contract"]["runtime_profile"])
+            worker = self.compose(LEVELED)
+            given = pool.admitted(self.fixture.held, worker, "fixture-principal")["deployment"]
+            contract = given["provider_contract"]
+            self.assertEqual((contract["selection"]["reasoning_level"], contract["runtime_profile"]["reasoning_level"]), ("max", "max"))
+            Path(given["nominated_source"]).mkdir(parents=True)
+            self.assertEqual(single_worker._held(given)["provider_contract"], contract)
+            broken = copy.deepcopy(given)
+            del broken["provider_contract"]["selection"]["reasoning_level"]
+            with self.assertRaises(ContractRefusal):
+                single_worker._held(broken)
+            profile = {"schema": "baton.single-implementation-runtime-profile/2", "provider": "codex",
+                       "model": LEVELED["requested_model"], "reported_identity": LEVELED["reported_identity"],
+                       "cli_build": LEVELED["cli_build"]}
+            adapter = policy.adapter(LEVELED, network="bridge")
+            for held in (profile, dict(profile, reasoning_level="low")):
+                with self.subTest(held=held), self.assertRaises(policy.PolicyRefusal):
+                    policy.delivery({"selection": LEVELED, "adapter": adapter, "runtime_profile": held},
+                                    adapter_digest=policy.digest(adapter), profile_digest=policy.digest(held),
+                                    tool_policy_digest=policy.digest(policy.POLICY), authority_uuid="a", job_id="j",
+                                    worker_id="w", attempt_id="t")
+
+    def test_compose_worker_operand_is_optional_and_forwarded(self):
+        from unittest import mock
+        base = ["compose-worker", "--deployment", "/synthetic/deployment.json", "--into", "/synthetic/worker.json",
+                "--worker-id", "w", "--role", "implementation", "--participant", "p",
+                "--image-reference", "i", "--image-digest", "sha256:" + "0" * 64, "--cli-build", "0.169.0",
+                "--network", "n", "--credential-sources", "/synthetic/registry", "--credential", "codex=operator-file:synthetic-only",
+                "--provider", "codex", "--requested-model", "fixture-selector", "--reported-identity", "fixture-reported",
+                "--workspace-group", "1", "--task-document", "/synthetic/task.md", "--record", "/synthetic/record",
+                "--legacy-verifier-layout", "--reasoning-level", "max"]
+        with mock.patch.object(pool, "compose") as compose:
+            pool.main(base)
+            self.assertEqual(compose.call_args.kwargs["provider_selection"], LEVELED)
+
+
+    def test_compose_refuses_an_unsupported_level_before_reading_anything(self):
+        """05Q review r1 finding 5: compose-worker validates the level too."""
+        for model, level, said in (("gpt-6.3-astra", "huge", "supports low, medium, high, xhigh, max, ultra"),
+                                   ("fixture-selector", "max", "lists no reasoning levels for it")):
+            selection = dict(fixture.SELECTED, requested_model=model, reasoning_level=level)
+            with self.subTest(model=model), self.assertRaises(pool.PoolRefusal) as refused:
+                pool.compose("/synthetic/absent-deployment.json", into="/synthetic/worker.json",
+                             provider_selection=selection)
+            self.assertIn(said, str(refused.exception))
+            self.assertIn("Nothing was changed.", str(refused.exception))
+
+
+    def test_a_refused_level_prints_the_whole_compose_worker_command_again(self):
+        """05Q review r2: no "same operands"; the command runs as printed."""
+        argv = ["compose-worker", "--deployment", "/synthetic/my deployment.json", "--into", "/synthetic/worker.json",
+                "--worker-id", "w", "--provider", "codex", "--requested-model", "gpt-6.3-astra", "--reasoning-level", "huge",
+                "--legacy-verifier-layout"]
+        self.assertEqual(pool._with_level(argv, "medium"),
+                         "`baton-v12-stack pool compose-worker --deployment '/synthetic/my deployment.json' --into "
+                         "/synthetic/worker.json --worker-id w --provider codex --requested-model gpt-6.3-astra "
+                         "--legacy-verifier-layout --reasoning-level medium`")
+        self.assertNotIn("--reasoning-level", pool._with_level(argv[:-3] + ["--reasoning-level=huge"], None))
+        selection = dict(fixture.SELECTED, requested_model="gpt-6.3-astra", reasoning_level="huge")
+        with self.assertRaises(pool.PoolRefusal) as refused:
+            pool.compose("/synthetic/absent-deployment.json", into="/synthetic/worker.json", provider_selection=selection,
+                         rerun=lambda good: pool._with_level(argv, good))
+        self.assertIn("e.g. " + pool._with_level(argv, "medium"), str(refused.exception))
+        self.assertNotIn("same operands", str(refused.exception))
+
+
 class CodexMissingAttribution(unittest.TestCase):
     def test_host_holds_evidenced_terminal_success_and_refuses_ending(self):
         import json

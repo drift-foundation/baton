@@ -602,6 +602,94 @@ def recipes(text, instance_path):
     return found
 
 
+class AnExistingOwnerGainsTheLabelGrant(Fixture):
+    """05O: an instance installed before `manage-work-labels` joined
+    `bootstrap.OWNER_GRANTS` gains that one grant from `instance
+    upgrade-runtime` (which `just deploy` runs) for its configured owner: in
+    the deployment scope whether or not a Job is bound, and in every existing
+    Work's own scope. No other owner grant is ever reinstated. An unchanged
+    runtime adds it too, so the label refusal can name the command."""
+
+    OWNER = "baton.slaw"
+    DEPLOYMENT = "scope:deployment"
+    PLATFORM = "scope:platform"
+
+    def setUp(self):
+        super().setUp()
+        from baton_v12.authority import Authority, V12
+        self.authority_uuid = instance.read(self.places["instance"])["authority_uuid"]
+        self.work = self.authority_uuid[:8] + "-W1"
+        self.scoped = self.authority_uuid[:8] + "-W2"
+        authority = Authority.create(self.places["authority_store"], authority_uuid=self.authority_uuid)
+        try:
+            authority.create_work(self.work, "impl", contract=V12, operation_id="create-w1")
+            authority.create_work(self.scoped, "impl", contract=V12, operation_id="create-w2", scope=self.PLATFORM)
+            # WHAT AN EARLIER RUNTIME GRANTED: the four owner grants, no label grant.
+            for capability in ("approve", "integrate", "close", "start-phase"):
+                authority.grant_capability(self.OWNER, capability, scope=self.DEPLOYMENT)
+        finally:
+            authority.dispose()
+        self.inputs(jobs=[{"job_id": "job-a", "work_id": self.work}])
+
+    def inputs(self, **document):
+        Path(self.places["install_inputs"]).write_text(json.dumps(dict({"owner_participant": self.OWNER}, **document)))
+
+    def holds(self, capability="manage-work-labels", scope=DEPLOYMENT):
+        from baton_v12.authority import Authority
+        with Authority.open_readonly(self.places["authority_store"], expected_authority_uuid=self.authority_uuid) as one:
+            return one.holds_capability(self.OWNER, capability, scope=scope)
+
+    def revoke(self, capability, scope=DEPLOYMENT):
+        from baton_v12.authority import Authority
+        with Authority.open(self.places["authority_store"], expected_authority_uuid=self.authority_uuid) as one:
+            one.revoke_capability(self.OWNER, capability, scope=scope)
+
+    def test_the_upgrade_grants_the_label_grant_once_in_every_scope(self):
+        self.assertFalse(self.holds())
+        code, said_out = self.upgrade()
+        self.assertEqual(code, 0, said_out)
+        self.assertTrue(self.holds())
+        self.assertTrue(self.holds(scope=self.PLATFORM))
+        self.assertIn("owner     baton.slaw granted manage-work-labels in scope:deployment, scope:platform", said_out)
+        # A repeat (an unchanged runtime) finds it held and says nothing about it.
+        code, again = self.upgrade()
+        self.assertEqual(code, 0, again)
+        self.assertNotIn("granted", again)
+
+    def test_with_no_bound_job_the_deployment_scope_is_still_granted(self):
+        self.inputs(jobs=[])
+        code, said_out = self.upgrade()
+        self.assertEqual(code, 0, said_out)
+        self.assertTrue(self.holds())
+
+    def test_a_revoked_owner_grant_stays_revoked(self):
+        self.revoke("close")
+        code, said_out = self.upgrade()
+        self.assertEqual(code, 0, said_out)
+        self.assertTrue(self.holds())
+        self.assertFalse(self.holds("close"))
+        self.assertTrue(self.holds("approve"))
+        self.revoke("start-phase")
+        self.upgrade()
+        self.assertFalse(self.holds("start-phase"))
+        self.assertFalse(self.holds("close"))
+
+    def test_an_unchanged_runtime_still_grants_it(self):
+        self.upgrade()
+        self.revoke("manage-work-labels")
+        code, said_out = self.upgrade()
+        self.assertEqual(code, 0, said_out)
+        self.assertIn("already runs runtime", said_out)
+        self.assertTrue(self.holds())
+
+    def test_no_owner_configured_grants_nothing(self):
+        Path(self.places["install_inputs"]).write_text(json.dumps({"jobs": [{"job_id": "job-a", "work_id": self.work}]}))
+        code, said_out = self.upgrade()
+        self.assertEqual(code, 0, said_out)
+        self.assertIn("owner     none configured", said_out)
+        self.assertFalse(self.holds())
+
+
 class TheDeployedJustfileFollowsTheRuntime(Fixture):
     """01L S6e, owner RULINGS 2026-12-15: an rc.1-shaped instance (the justfile
     the old bootstrap wrote, a runtime that serves the old spellings) upgraded
@@ -868,12 +956,74 @@ def schema_10_store(path, authority_uuid):
         authority.create_work(authority_uuid[:8] + "-W7", "impl", contract=V12, phase="parked", operation_id="held-work")
     with closing(sqlite3.connect(path, isolation_level=None)) as connection:
         connection.execute("DROP TABLE work_objective_revision")
+        connection.execute("DROP TABLE work_progress")  # Job 05N: schema 12 only
         connection.execute("UPDATE meta SET value='10' WHERE key='schema_version'")
     with closing(sqlite3.connect(path)) as connection, closing(sqlite3.connect(":memory:")) as model:
         connection.row_factory = model.row_factory = sqlite3.Row
         model.executescript(schema.SCHEMA_10)
         assert JobStore._schema_shape(connection) == JobStore._schema_shape(model), "not the schema-10 shape"
     return authority_uuid[:8] + "-W7"
+
+
+def schema_11_store(path, authority_uuid):
+    """An rc.10-shaped (schema 11) Authority store holding one parked Work:
+    this build's store less exactly what schema 12 added, checked against
+    `SCHEMA_11`."""
+    import sqlite3
+    from contextlib import closing
+    from baton_v12.authority import Authority, schema
+    from baton_v12.authority.identity import V12
+    from baton_v12.job_manager import JobStore
+    with Authority.create(path, authority_uuid=authority_uuid) as authority:
+        authority.create_work(authority_uuid[:8] + "-W7", "impl", contract=V12, phase="parked", operation_id="held-work")
+    with closing(sqlite3.connect(path, isolation_level=None)) as connection:
+        connection.execute("DROP TABLE work_progress")
+        connection.execute("UPDATE meta SET value='11' WHERE key='schema_version'")
+    with closing(sqlite3.connect(path)) as connection, closing(sqlite3.connect(":memory:")) as model:
+        connection.row_factory = model.row_factory = sqlite3.Row
+        model.executescript(schema.SCHEMA_11)
+        assert JobStore._schema_shape(connection) == JobStore._schema_shape(model), "not the schema-11 shape"
+    return authority_uuid[:8] + "-W7"
+
+
+class TheAuthorityStepsFromElevenToTwelveInPlace(Fixture):
+    """Job 05N: the progress table arrives only through upgrade-runtime (11 -> 12),
+    an older store stays readable, and an open never adds it."""
+
+    def setUp(self):
+        super().setUp()
+        self.authority_uuid = instance.read(self.places["instance"])["authority_uuid"]
+        self.work = schema_11_store(self.places["authority_store"], self.authority_uuid)
+
+    version = lambda self: TheAuthorityStepsFromTenToElevenInPlace.version(self)
+
+    def test_an_rc10_store_reads_without_progress_refuses_writing_and_steps_once(self):
+        import sqlite3
+        from contextlib import closing
+        from baton_v12.authority import Authority, Refusal
+        with Authority.open_readonly(self.places["authority_store"], expected_authority_uuid=self.authority_uuid) as authority:
+            self.assertEqual(authority.work_progress(self.work)["progress"], [])
+            self.assertIsNone(next(one for one in authority.work_snapshot()["works"] if one["work_id"] == self.work)["progress"])
+        with self.assertRaisesRegex(Refusal, "schema '11'.*instance upgrade-runtime"):
+            Authority.open(self.places["authority_store"], expected_authority_uuid=self.authority_uuid)
+        with closing(sqlite3.connect(Path(self.places["authority_store"]).as_uri() + "?mode=ro", uri=True)) as connection:
+            self.assertIsNone(connection.execute("SELECT name FROM sqlite_master WHERE name='work_progress'").fetchone())
+        self.assertEqual(self.version(), "11")
+        code, said_out = self.upgrade()
+        self.assertEqual(code, 0, said_out)
+        self.assertIn("migrated   authority store schema 11 -> 12 in place", said_out)
+        self.assertEqual(self.version(), "12")
+        with closing(sqlite3.connect(Path(self.places["authority_store"]).as_uri() + "?mode=ro", uri=True)) as connection:
+            self.assertEqual({row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE name LIKE 'work_progress%'")}, {"work_progress", "work_progress_by_work"})
+        self.assertIsNone(Authority.upgrade_store_in_place(self.places["authority_store"],
+                                                           expected_authority_uuid=self.authority_uuid))
+
+    def test_a_schema_12_store_is_too_new_for_an_rc10_runtime(self):
+        from tools import release
+        self.assertEqual(release.compatibility({"authority_store": 12}, {"authority_store": 11})[0], "too-old")
+        self.assertEqual(release.compatibility({"authority_store": 11}, {"authority_store": 12}), ("ok", ""))
+        self.assertEqual(release.compatibility({"authority_store": 10}, {"authority_store": 12}), ("ok", ""))
 
 
 class TheAuthorityStepsFromTenToElevenInPlace(Fixture):
@@ -900,8 +1050,8 @@ class TheAuthorityStepsFromTenToElevenInPlace(Fixture):
         self.assertEqual(self.version(), "10")
         code, said_out = self.upgrade()
         self.assertEqual(code, 0, said_out)
-        self.assertIn("migrated   authority store schema 10 -> 11 in place", said_out)
-        self.assertEqual(self.version(), "11")
+        self.assertIn("migrated   authority store schema 10 -> 12 in place", said_out)  # 05N: 10 -> 12 in one step
+        self.assertEqual(self.version(), "12")
         with Authority.open(self.places["authority_store"], expected_authority_uuid=self.authority_uuid) as authority:
             self.assertEqual(authority.project_work(self.work)["phase"], "parked")
         self.assertIsNone(Authority.upgrade_store_in_place(self.places["authority_store"],
@@ -914,7 +1064,7 @@ class TheAuthorityStepsFromTenToElevenInPlace(Fixture):
             self.upgrade()
         # Stepped under the intent, the old runtime still installed: an rc.1
         # runtime now refuses this store, so the rerun is the way on.
-        self.assertEqual(self.version(), "11")
+        self.assertEqual(self.version(), "12")
         self.assertTrue((Path(self.destination) / runtime_upgrade.INTENT).exists())
         self.assertEqual(instance.manifest(self.places["distro"])["digest"], self.old["digest"])
         code, said_out = self.upgrade()

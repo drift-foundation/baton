@@ -73,6 +73,7 @@ from baton_v12.job_manager.delegation import INTEGRATION_OBSERVATION_SCHEMA
 from baton_v12.job_manager.scheduler import allocation_of
 from baton_v12.job_manager.submission import job_of
 from baton_v12.source_profiles.checkout import clone_vector
+from tools import account_identities
 from baton_v12.job_manager.scheduler import PooledManagerOperations
 from baton_v12.worker_manager.attempts import inbox_readable_attempts, runtime_axes_of
 from baton_v12.worker_manager import (assignment_of,
@@ -1611,6 +1612,82 @@ class StageComposition:
             job_id=stage["job_id"], attempt_id=stage["attempt_id"],
             episode=stage["episode"])
 
+    def correction_exit_for(self, stage):
+        """Job 05H: the exit every correction-delivery refusal names, filled
+        in for this stage's Job and Run: `job cancel <J> --reason <reason>`,
+        then `job replace-run <J> --expect-run <R>` with a UUIDv4-shaped
+        request id derived from the refused attempt, so the printed command
+        replays rather than repeats. `<reason>` is the one free-text placeholder."""
+        import uuid
+        run = stage["job_id"]
+        work = stage.get("work_id")
+        if not work:
+            from baton_v12.job_manager import submission
+            work = next((one["work_id"] for one in submission.stages_of(self.deployment.jobs, run)
+                         if one.get("work_id")), None)
+        display = None
+        lookup = getattr(self.deployment.authority, "work_display_id", None)
+        if work and lookup is not None:
+            try:
+                display = lookup(work)
+            except (ContractRefusal, Refusal):
+                display = None
+        job = display or work
+        if not job:
+            from baton_v12.worker_manager import provider_context
+            return provider_context.CORRECTION_EXIT
+        request = uuid.UUID(bytes=uuid.uuid5(uuid.NAMESPACE_URL, "baton:05H:replace-run:" + stage["attempt_id"]).bytes, version=4)
+        return ("fix: `baton-v12-stack job cancel " + job + " --reason <reason>`, then `baton-v12-stack job replace-run "
+                + job + " --expect-run " + run + " --request-id " + str(request) + " --reason <reason>`")
+
+    def _with_correction_exit(self, stage, compose):
+        """`compose()`, with a provider-context refusal's generic exit
+        replaced by this stage's filled-in one."""
+        from baton_v12.worker_manager import provider_context
+        try:
+            return compose()
+        except ContractRefusal as refused:
+            if provider_context.CORRECTION_EXIT not in refused.message:
+                raise
+            raise ContractRefusal(refused.category, refused.code, refused.message.replace(
+                provider_context.CORRECTION_EXIT, self.correction_exit_for(stage)), durable=refused.durable) from None
+
+    def correction_attachment_files_for(self, stage):
+        """Job 05H: the review attachments an implementation attempt in a
+        correction round is given beside its task, with their digest-bound
+        index document; `{}` for every other role and attempt.
+
+        Asked of EVERY implementation attempt, fresh or restored: both are
+        told the same findings, and both read the same files."""
+        if self.role != "implementation":
+            return {}
+        from baton_v12.worker_manager import provider_context
+        return self._with_correction_exit(stage, lambda: provider_context.correction_attachment_files_for(
+            self.deployment.control, self.deployment.jobs,
+            job_id=stage["job_id"], attempt_id=stage["attempt_id"],
+            episode=stage["episode"]))
+
+    def proved_correction_attachment_files_for(self, stage):
+        """Job 05H: the attachment files an EXISTING input root of this
+        attempt must hold, or `None` when Baton's journal positively says
+        its correction was composed before 05H.
+
+        From 05H on the attachments are journalled before the findings and
+        before a restore's binding, so `None` is answered ONLY when no
+        attachments delivery is journalled while the findings delivery
+        (`correction-feedback.delivered`) or the restored invocation's
+        binding is. Every other case answers the governing verdict's files:
+        an index that should be there and is not refuses, never passes."""
+        if self.role != "implementation":
+            return {}
+        from baton_v12.worker_manager import provider_context
+        control, attempt = self.deployment.control, stage["attempt_id"]
+        if provider_context.correction_attachments_of(control, attempt) is None \
+                and (provider_context.correction_delivery_of(control, attempt) is not None
+                     or provider_context.context_invocation_of(control, attempt) is not None):
+            return None
+        return self.correction_attachment_files_for(stage)
+
     def managed_verification_document_for(self, stage):
         if self.role != "review":
             return None
@@ -1707,7 +1784,7 @@ class StageComposition:
         # shared installed configuration. `_for_job` answers the installed
         # pair for a Job with no own task, so a legacy delivery is unchanged.
         held_task = worker._given_for(stage)["task_bytes"]
-        return provider_context.bind_context_invocation(self.deployment.control, self.deployment.jobs, worker.port, attempt_id=stage["attempt_id"], writer_id=prepared["writer_id"], profile_digest=selected["profile_digest"], task_bytes=held_task)
+        return self._with_correction_exit(stage, lambda: provider_context.bind_context_invocation(self.deployment.control, self.deployment.jobs, worker.port, attempt_id=stage["attempt_id"], writer_id=prepared["writer_id"], profile_digest=selected["profile_digest"], task_bytes=held_task))
 
     def revalidate_context(self, worker, stage):
         from baton_v12.worker_manager import provider_context
@@ -3544,10 +3621,10 @@ class Integration:
                 self._retire_direct(stage)
         return answered
 
-    def _retire_direct(self, stage):
+    def _direct_retirement_port(self, stage):
         delivery, assignment = self._published(stage)
         if assignment is None:
-            return
+            return None
         port = self.port_for(stage)
         if port is None:
             job_id = _bound_id(self.deployment, stage)
@@ -3556,7 +3633,30 @@ class Integration:
             entry = next(one for one in entries if one["entry_id"] == assignment["entry_id"])
             port = self._constructed(stage, None, line_id=line["line_id"],
                 proposal_id=entry["proposal_id"], canonical_target_id=assignment["canonical_target_id"])
-        port.retire(stage["attempt_id"], retention_policy_digest=self.deployment.retention_policy_digest, job_id=stage.get("job_id"))
+        return port
+
+    def _retire_direct(self, stage):
+        port = self._direct_retirement_port(stage)
+        if port is not None:
+            return port.retire(stage["attempt_id"], retention_policy_digest=self.deployment.retention_policy_digest, job_id=stage.get("job_id"))
+
+    def end_direct(self, stage):
+        """Owner-selected ending, reconstructed from the exact retained grant."""
+        if _prepares(self.deployment.given):
+            return None
+        port = self._direct_retirement_port(stage)
+        if port is None:
+            return None
+        row = attempt_runtime_of(self.deployment.control, stage["attempt_id"])
+        if row["runtime_id"] is not None and row["cleanup"] not in ("retained", "complete"):
+            port.refresh(stage["attempt_id"])
+            current = attempt_runtime_of(self.deployment.control, stage["attempt_id"])
+            if current["execution_runtime"] not in ("quiescent", "destroyed"):
+                import shlex
+                from baton_v12.worker_manager.integration_retirement import stop_step
+                _refuse("integration cessation is unproved" + stop_step(row["runtime_id"], port.engine),
+                        category="refused", code="precondition")
+        return port.end_stopped(stage["attempt_id"], retention_policy_digest=self.deployment.retention_policy_digest, job_id=stage["job_id"])
 
     def managed(self, stage, job):
         from . import integration_worker, integration_placement
@@ -5238,7 +5338,10 @@ class StageDeployment:
                     # runs a real container over a real candidate, and it was
                     # the one execution in this deployment that received no Job
                     # context at all.
-                    execution_context=single_worker.job_execution_reader(self.jobs))
+                    execution_context=single_worker.job_execution_reader(self.jobs),
+                    # 05U: a judge takes no pool reservation, so its fresh admission and its delivery are gated here.
+                    admission_gate=account_identities.gate(self.jobs, one["deployment"], worker_id=one["worker_id"],
+                                                           role="derived-result judgment"))
             answers[kind] = self.judges[key].poll()
         if any(answer is None for answer in answers.values()):
             _refuse("the derived candidate awaits its configured judges' frozen reports",
@@ -7900,8 +8003,12 @@ class PreparationResolver:
 class PreparationRuntime:
     """Compose one ordinary child runtime; consume only its retained result."""
 
-    def __init__(self, deployment, worker, authority, provider, engine_run, clock):
+    def __init__(self, deployment, worker, authority, provider, engine_run, clock, admission_gate=None):
         self.deployment = deployment
+        # 05U round 3 (U1): the child is its own physical attempt on this
+        # worker, so its fresh admission and its delivery pass the pause gate
+        # even inside the parent's reservation.
+        self.admission_gate = admission_gate
         self.worker = worker
         self.authority = authority
         self.provider = provider
@@ -8021,6 +8128,11 @@ class PreparationRuntime:
         return {"input_digest": held["job_input_digest"],
                 "policy_digest": held["policy_digest"]}
 
+    def gate(self, held, parent):
+        """05U round 3 (U1, U2): the child attempt's pause gate; a WAIT refusal defers the parent's admit."""
+        if self.admission_gate is not None:
+            self.admission_gate(held["execution_attempt_id"], job_id=held["request"]["job_id"], stage_id=parent["stage_id"])
+
     def admit(self, held):
         return self._operations(held).admit(self._stage(held), self._inputs(held))
 
@@ -8068,6 +8180,7 @@ class PreparationRuntime:
             if view["start_failure"] is not None or view["preparation_failure"] is not None:
                 _refuse("the managed preparation failed preparation or start", category="refused", code="precondition")
             if state is None or state["runtime_id"] is None:
+                self.gate(held, parent)  # 05U round 3 (U2): delivered only under the admitted identity
                 execution.start(held["orchestration_id"], attempt,
                                 lambda: operations.launch(stage, inputs))
             operations.dispatch(stage, inputs)
@@ -8242,7 +8355,10 @@ def _integration_operations(given, worker, provider, control_store, authority,
                 mint_bearer=single_worker._bearer,
                 orchestration=resolver.orchestration, operands=resolver,
                 runtime=PreparationRuntime(deployment, worker["deployment"],
-                                           authority, provider, engine_run, clock))
+                                           authority, provider, engine_run, clock,
+                                           admission_gate=account_identities.gate(
+                                               deployment.jobs, worker["deployment"], worker_id=worker["worker_id"],
+                                               role="integration preparation", pooled=True)))
         held = [(job_id,
                  integration_worker.PreparationAdmission(one, preparation))
                 for job_id, one in composed]
@@ -8268,7 +8384,7 @@ def provider_separation(workers):
     return "same-provider/same-model-fresh-context"
 
 
-def worker_identity(worker, catalog=None):
+def worker_identity(worker, catalog=None, destination=None):
     """05C (SCH-3b): vendor, family and model from the catalog for the worker's
     selected model; account is its credential-source reference(s)."""
     from baton_v12.job_manager import model_catalog
@@ -8277,16 +8393,38 @@ def worker_identity(worker, catalog=None):
     references = sorted({str(slot.get("reference")) for slot in (deployment.get("credential_profile") or {}).values()
                          if type(slot) is dict and slot.get("reference")})
     return model_catalog.identity(selection.get("provider"), selection.get("requested_model"),
-                                  ",".join(references) or None, worker["worker_id"], catalog)
+                                  ",".join(references) or None, worker["worker_id"], catalog,
+                                  level=selection.get("reasoning_level"),
+                                  recompose=lambda good: model_catalog.recompose_line(
+                                      worker["worker_id"], selection.get("requested_model"), good,
+                                      destination=destination,
+                                      role=worker.get("role"), account=references[0] if len(references) == 1 else None,
+                                      reported=selection.get("reported_identity")))
 
 
 def worker_cost_tier(worker, catalog=None):
-    """05C (SCH-3c): the catalog tier of the worker's selected model, or None."""
+    """05C (SCH-3c): the catalog tier of the worker's selected model at its
+    reasoning level (05Q: the model@level pair), or None when unplaced."""
     from baton_v12.job_manager import model_catalog
     contract = worker["deployment"].get("provider_contract")
     if not contract:
         return None
-    return model_catalog.tier_of(contract["selection"].get("requested_model"), catalog)
+    return model_catalog.tier_of(contract["selection"].get("requested_model"), catalog,
+                                 level=contract["selection"].get("reasoning_level"),
+                                 provider=contract["selection"].get("provider"))
+
+
+def worker_reasoning_level(worker, catalog=None):
+    """05Q: the level a worker runs at and its basis (configured, or the
+    provider's default), frozen with its generation; None when unknown."""
+    from baton_v12.job_manager import model_catalog
+    contract = worker["deployment"].get("provider_contract")
+    if not contract or not contract["selection"].get("requested_model"):
+        return None
+    chosen = contract["selection"]
+    return {"level": model_catalog.resolved_level(chosen.get("provider"), chosen["requested_model"],
+                                                  chosen.get("reasoning_level"), catalog),
+            "basis": "configured" if chosen.get("reasoning_level") is not None else "provider-default"}
 
 
 def _pool(given, resolved):
@@ -8316,6 +8454,7 @@ def _pool(given, resolved):
 
 
 def _pool_with(given, resolved, catalog):
+    from baton_v12.job_manager import model_catalog
     workers = []
     for one in given["workers"]:
         deployment = one["deployment"]
@@ -8323,10 +8462,13 @@ def _pool_with(given, resolved, catalog):
                         # 05C (SCH-3b): the worker's identity, resolved from
                         # the model catalog at activation and frozen in this
                         # generation; nothing persisted earlier is rewritten.
-                        **({"identity": worker_identity(one, catalog)} if deployment.get("provider_contract") else {}),
+                        **({"identity": worker_identity(one, catalog, model_catalog.destination_of(given))}
+                           if deployment.get("provider_contract") else {}),
                         # 05C (SCH-3c): and its cost tier; a model the
                         # catalog does not know has none.
                         **({"cost_tier": tier} if (tier := worker_cost_tier(one, catalog)) is not None else {}),
+                        # 05Q: and its reasoning level with its basis.
+                        **({"reasoning_level": level} if (level := worker_reasoning_level(one, catalog)) else {}),
                         "worker_id": one["worker_id"],
                         # W385695: AND A PUBLICATION WORKER IS IN THE
                         # PUBLICATION LANE, explicitly. It fell through to
@@ -8343,6 +8485,9 @@ def _pool_with(given, resolved, catalog):
     del resolved
     return {"schema": scheduler.POOL_SCHEMA, "variant": CONFIG_SCHEMA,
             "separation_class": provider_separation(given["workers"]), "workers": workers,
+            # 05Q: the catalog's tier scale, start tier and the instance's
+            # paths, frozen with the generation: a reservation reads no file.
+            "catalog": model_catalog.frozen(catalog, model_catalog.destination_of(given)),
             **({"stage_image_upgrades": given["stage_image_upgrades"]} if given.get("stage_image_upgrades") else {})}
 
 
@@ -8484,9 +8629,12 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
         # `worker_preflight` is the half of a worker deployment the engine,
         # image, network and workspace group can refuse, and it CONFIGURES the
         # control store to do it.
-        providers = [single_worker.worker_preflight(
+        # 05U round 4 (U2'): each worker's provider is PROVEN PER DELIVERY: it validates an attempt's journalled
+        # account selection, and binds the materialization to it, every time a credential is delivered.
+        providers = [account_identities.delivery(single_worker.worker_preflight(
             one["deployment"], control_store,
-            credential_provider=credential_provider, engine_run=engine_run)
+            credential_provider=credential_provider, engine_run=engine_run),
+            job_store, one["deployment"], worker_id=one["worker_id"], role="pool worker", pooled=True)
             for one in given["workers"]]
         # THE INCARNATION AND THE CLOCK ARE THE ONES DRIVING THIS RUN, taken
         # from the control store rather than invented. A coordinator opened
@@ -8538,9 +8686,10 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
         composed.deployment = deployment
         for judges in (given.get("result_judgment_workers") or {}).values():
             for one in judges.values():
-                deployment.judgment_providers[one["worker_id"]] = single_worker.worker_preflight(
+                deployment.judgment_providers[one["worker_id"]] = account_identities.delivery(single_worker.worker_preflight(
                     one["deployment"], control_store,
-                    credential_provider=credential_provider, engine_run=engine_run)
+                    credential_provider=credential_provider, engine_run=engine_run),
+                    job_store, one["deployment"], worker_id=one["worker_id"], role="derived-result judgment", pooled=False)
         # W103068: AND THE CONFIGURED TARGETS ARE ADOPTED. This is the first
         # act after the coordinator is open, and it is here rather than in the
         # integration branch because a target is deployment configuration: a
@@ -8705,10 +8854,12 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
         if analyst is not None:
             composed.recovery_analysis = RecoveryAnalysis(
                 analyst, control=control_store, authority=composed.authority,
-                provider=single_worker.worker_preflight(
+                provider=account_identities.delivery(single_worker.worker_preflight(
                     analyst["deployment"], control_store,
                     credential_provider=credential_provider,
                     engine_run=engine_run),
+                    job_store, analyst["deployment"], role="recovery analysis", pooled=False,
+                    worker_id=str(analyst.get("worker_id") or analyst["declaration"]["worker_id"])),
                 jobs=job_store, engine_run=engine_run, clock=clock)
         if given.get("recovery_verification") is not None:
             from tools.recovery_execution import verification_seam
@@ -8719,6 +8870,9 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
                      private_verifier=verifier_ports.get("service"),
                      managed_request_for=verifier_ports.get("retained_request_for"),
                      clock=clock or getattr(control_store, "_now", None) or _now))
+        # 05U: freeze every configured execution's canonical broker accounts for the pause filter
+        # (round 3: the analyst and the judges beside the pool too).
+        account_identities.freeze(job_store, given, source="deployment")
         composed.pooled = PooledManagerOperations(
             job_store,
             {} if idle else _attached_workers(job_store, generation,
@@ -9055,12 +9209,18 @@ class AnalysisExecution:
         view = operations.observe(intent)
         state = view["runtime"]
         if state is not None and state["cleanup"] in ("complete", "retained"):
+            # 05J round 8: an analysis the manager ended on its temp space
+            # says so here, as its dispatch did before it was settled.
+            operations.temp_space_failure_refused(intent)
             return None
         if view["start_failure"] is not None \
                 or view["preparation_failure"] is not None:
             _refuse("the declared analysis worker failed preparation or start",
                     category="refused", code="precondition")
         if state is None or state["runtime_id"] is None:
+            if getattr(self, "admission_gate", None) is not None:
+                # 05U round 3 (U2): nothing is delivered under an identity other than the admitted one.
+                self.admission_gate()
             operations.launch(intent, self.input)
         operations.dispatch(intent, self.input)
         operations.refresh_runtime(intent)
@@ -9109,6 +9269,13 @@ class RecoveryAnalysis:
         self._engine_run = engine_run
         self._clock = clock
         self._executions = {}
+        # 05U: the analysis worker takes no pool reservation; the Job manager
+        # asks this before it commits a fresh dispatch intent, and the
+        # execution asks it again before it delivers (round 3, U2). THE
+        # DECLARED WORKER ID is the actual worker, not its participant.
+        self.admission_gate = account_identities.gate(
+            jobs, given["deployment"], role="recovery analysis",
+            worker_id=str(given.get("worker_id") or given["declaration"]["worker_id"]))
 
     def launch(self, *, attempt_id, document, intent):
         """Order or re-enter THIS attempt's analysis turn.
@@ -9131,6 +9298,9 @@ class RecoveryAnalysis:
                 engine_run=self._engine_run, clock=self._clock,
                 execution_context=single_worker.job_execution_reader(
                     self._jobs))
+            # 05U round 3 (U2): the delivery is bound to the admitted identity.
+            held.admission_gate = lambda: self.admission_gate(
+                attempt_id, job_id=intent["job_id"], stage_id=intent["stage_id"], failure_key=intent.get("failure_key"))
         return held.poll()
 
 
@@ -9201,6 +9371,22 @@ class StageObservation:
             self.readers[one["worker_id"]] = single_worker._Observation(
                 raw[one["worker_id"]], control_store, job_store=job_store,
                 roles=WORKER_ROLES, worker_id=one["worker_id"])
+
+    @property
+    def temp_space(self):
+        """05J: the installed worker temp-space policy, for read-only status.
+
+        The one workspace storage every worker of this deployment shares, and
+        the setting and its complete command resolved at each use from the
+        installed instance the Job store belongs to. No reservation is made
+        or read through it; the ledger's rows come with the status snapshot."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+        if not self.given["workers"]:
+            return None
+        jobs = self.jobs
+        return temp_space.Policy(self.given["workers"][0]["deployment"]["workspace_storage"],
+                                 lambda: temp_space_ledger.installed_setting(jobs))
 
     def for_snapshot(self, jobs, control):
         from copy import copy

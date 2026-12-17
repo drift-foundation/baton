@@ -2309,6 +2309,9 @@ class TheConnectedHANDOFFIsProvedEndToEnd(SingleWorkerCase):
             (os.path.join(home, "inputs"), "/input", "ro"),
             (os.path.join(home, "workspace"), "/output", "rw"),
             (os.path.join(home, "scratch"), "/scratch", "rw"),
+            # 05J: the verifier's disk TMPDIR, the admitted directory bound again
+            # at its fixed target under the image's read-only `/`.
+            (os.path.join(home, "scratch", ".baton-verifier-tmp"), "/scratch-verifier", "rw"),
             # THE SOURCE NOMINATION IS THE NOMINATED TREE ITSELF, mounted read-only
             # at the mountpoint inside the input root rather than copied into it.
             (self.source, "/input/source", "ro"),
@@ -6200,7 +6203,7 @@ class TheAnsweredEndingRunsThroughTheRealOwners(SingleWorkerCase):
         import baton_worker
         import scripted_agent
 
-        engine = self.quiescing()
+        engine = self._engine = self.quiescing()
         job, control = self.stores(incarnation)
         submit(job, self.submission)
         operations = self.operations(job, control, engine)
@@ -6312,6 +6315,314 @@ class TheAnsweredEndingRunsThroughTheRealOwners(SingleWorkerCase):
                 self.assertEqual(
                     status(job, operations, observed_at=fixtures.NOW)
                     ["jobs"][0]["stages"][0]["state"], "exceptional")
+        operations.close()
+
+    # -- 05J: the temp-space bound, at this ending's real cessation ----------
+
+    def bounded(self, size):
+        """A small temp-space setting for this deployment (the installed
+        setting and the floor are SIMULATED; everything else is real)."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+        for target, name, value in ((temp_space, "MIN_BYTES", 1024 ** 2),
+                                    (temp_space_ledger, "installed_setting", lambda store: (size, None))):
+            patched = mock.patch.object(target, name, value)
+            patched.start()
+            self.addCleanup(patched.stop)
+
+    def writing_during_the_stop(self, attempt_id, size):
+        """The SIMULATED engine leaves `size` bytes in the attempt's scratch
+        WHILE IT STOPS the container: a writer racing its own stop, which
+        only a measurement taken after cessation can see."""
+        inner, written = Engine.__call__, []
+
+        def call(engine, argv, *, seconds=None):
+            if argv[1] == "stop" and not written:
+                place = os.path.join(self.storage, attempt_id, "scratch", "late-object.o")
+                with open(place, "wb") as late:
+                    late.write(os.urandom(size))
+                written.append(place)
+            return inner(engine, argv, seconds=seconds)
+
+        Engine.__call__ = call
+        self.addCleanup(setattr, Engine, "__call__", inner)
+        return written
+
+    def test_05j_bytes_left_during_the_stop_end_the_attempt_as_a_capacity_failure(self):
+        """THE REAL ENDING, the bootstrap path: the terminal is answered and
+        the attempt is within its bound until the engine stops it. The
+        manager measures AT the confirmed stop, records the terminal row and
+        publishes nothing: no disposition, no freeze, no intake, no route."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import frozen_output_of, intake_receipt_of
+        self.bounded(8 * 1024 ** 2)
+        job, control, operations, attempt_id, _held = self.worked("ending-over")
+        self.assertIsNone(temp_space_ledger.failure_of(job, attempt_id))
+        written = self.writing_during_the_stop(attempt_id, 16 * 1024 ** 2)
+        report = sweep(job, operations, now=fixtures.NOW)
+        self.assertEqual(self.spoke(report), [("conclude", "deferred")])
+        self.assertTrue(written, "the engine was asked to stop")
+        said = report["spoken"][0]["detail"]["message"]
+        self.assertIn("terminal temp-space (capacity) failure, so publishing its successful ending is refused", said)
+        self.assertIn("its container is confirmed stopped", said)
+        failed = temp_space_ledger.failure_of(job, attempt_id)
+        self.assertEqual((failed["classification"], failed["source"]), ("temp-space", "manager-measured"))
+        self.assertIsNone(frozen_output_of(control, attempt_id))
+        self.assertIsNone(intake_receipt_of(control, attempt_id))
+        projected = status(job, operations, observed_at=fixtures.NOW)["jobs"][0]["stages"][0]
+        self.assertEqual(projected["state"], "exceptional")
+        self.assertEqual(projected["temp_space_failure"], failed)
+        # REPLAYED, it is the row that answers: nothing is concluded later.
+        self.assertEqual(sweep(job, operations, now=fixtures.NOW)["spoken"], [])
+        self.assertIsNone(frozen_output_of(control, attempt_id))
+        operations.close()
+
+    def test_05j_a_recorded_failure_refuses_the_ending_on_entry_and_stops_the_container(self):
+        """The terminal row already stands (recorded by an earlier serving
+        read) when the answered ending is entered: it is asked FIRST, the
+        still-running container is ordered stopped, and nothing is published
+        -- with no excess byte left to measure."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import frozen_output_of, intake_receipt_of
+        job, control, operations, attempt_id, _held = self.worked("ending-row")
+        temp_space_ledger.fail(job, attempt_id, "manager-measured", "the manager measured it over earlier", None)
+        stage = status(job, operations, observed_at=fixtures.NOW)["jobs"][0]["stages"][0]
+        self.assertEqual(stage["state"], "exceptional")
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import attempting, live_of, stage_rows
+        row = stage_rows(job)[0]
+        attempt = attempting(row, live_of(job, row["stage_id"]))
+        with self.assertRaises(ContractRefusal) as raised:
+            operations.conclude(attempt, self.submission["jobs"][0])
+        self.assertIn("resuming or publishing its successful ending is refused", raised.exception.message)
+        self.assertIn("its container is confirmed stopped", raised.exception.message)
+        self.assertIsNone(frozen_output_of(control, attempt_id))
+        self.assertIsNone(intake_receipt_of(control, attempt_id))
+        operations.close()
+
+    # -- 05J round 7: replay, restart and real reconciliation ----------------
+
+    def during_the_stop(self, act):
+        """The SIMULATED engine runs `act()` once WHILE IT STOPS the
+        container, and records every stop it is asked for."""
+        inner, stops = Engine.__call__, []
+
+        def call(engine, argv, *, seconds=None):
+            if argv[1] == "stop":
+                if not stops:
+                    act()
+                stops.append(list(argv))
+            return inner(engine, argv, seconds=seconds)
+
+        Engine.__call__ = call
+        self.addCleanup(setattr, Engine, "__call__", inner)
+        return stops
+
+    def restarted(self, job, control, operations, incarnation):
+        """A RESTARTED MANAGER over the same engine: the serving object and
+        both stores are closed and REOPENED, and the process's pacing memory
+        is gone. Nothing but what is on disk carries over."""
+        operations.close()
+        job.close()
+        control.close()
+        single_worker._TEMP_SPACE_MEASURED.clear()
+        job, control = self.stores(incarnation)
+        return job, control, self.operations(job, control, self._engine)
+
+    def unreadable_overage(self, attempt_id, size):
+        """What the engine leaves during the stop: a manager temp root with
+        `size` bytes and an entry the manager cannot read."""
+        root = os.path.join(self.storage, attempt_id, "scratch", "baton-temp-late")
+        hidden, late = os.path.join(root, "hidden"), os.path.join(root, "late-object.o")
+
+        def leave():
+            os.makedirs(hidden)
+            with open(late, "wb") as written:
+                written.write(os.urandom(size))
+            os.chmod(hidden, 0)
+
+        self.addCleanup(lambda: os.path.isdir(hidden) and os.chmod(hidden, 0o700))
+        return hidden, late, leave
+
+    def test_05j_an_unmeasurable_overage_at_the_stop_is_still_there_for_the_replay(self):
+        """Review r6 finding 1, THE BOOTSTRAP ENDING THROUGH REPLAY AND A
+        RESTART. The engine leaves an over-limit tree the manager cannot read
+        while it stops. The ending refuses once -- and its own `finally`
+        removes NOTHING, because no final measurement is journalled. The
+        manager restarts over reopened stores; the tree is readable now; the
+        replayed ending measures the same bytes and ends the attempt on the
+        capacity failure. Nothing is ever published."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import frozen_output_of, intake_receipt_of
+        if os.geteuid() == 0:
+            self.skipTest("root reads through mode 000; the unreadable entry cannot be simulated")
+        self.bounded(8 * 1024 ** 2)
+        job, control, operations, attempt_id, _held = self.worked("ending-unread")
+        hidden, late, leave = self.unreadable_overage(attempt_id, 16 * 1024 ** 2)
+        stops = self.during_the_stop(leave)
+        report = sweep(job, operations, now=fixtures.NOW)
+        self.assertEqual(self.spoke(report), [("conclude", "deferred")])
+        self.assertTrue(stops, "the ending ordered the stop")
+        self.assertIn("could not be measured (1 of 3 consecutive measurements",
+                      report["spoken"][0]["detail"]["message"])
+        self.assertTrue(os.path.exists(late), "the refused ending's finally removed the evidence")
+        self.assertEqual(temp_space_ledger.strikes(job, attempt_id), 1)
+        self.assertIsNone(temp_space_ledger.final_of(job, attempt_id))
+        self.assertIsNone(temp_space_ledger.failure_of(job, attempt_id))
+        self.assertIsNone(frozen_output_of(control, attempt_id))
+        os.chmod(hidden, 0o700)
+        job, control, operations = self.restarted(job, control, operations, "ending-unread-restarted")
+        self.assertEqual(temp_space_ledger.strikes(job, attempt_id), 1, "the count is the store's")
+        report = sweep(job, operations, now=fixtures.NOW)
+        failed = temp_space_ledger.failure_of(job, attempt_id)
+        self.assertIsNotNone(failed, report)
+        self.assertEqual(failed["source"], "manager-measured")
+        self.assertEqual(temp_space_ledger.final_of(job, attempt_id)["outcome"], "over")
+        self.assertIsNone(frozen_output_of(control, attempt_id))
+        self.assertIsNone(intake_receipt_of(control, attempt_id))
+        self.assertEqual(status(job, operations, observed_at=fixtures.NOW)["jobs"][0]["stages"][0]["state"],
+                         "exceptional")
+        self.assertEqual([one for one in sweep(job, operations, now=fixtures.NOW)["spoken"]
+                          if one["outcome"] == "performed"], [])
+        operations.close()
+
+    def test_05j_a_tree_never_readable_fails_closed_on_the_third_strike_across_a_crash(self):
+        """The same ending, and the tree STAYS unreadable. The first pass
+        dies before any `finally` runs (SIMULATED: the settlement is skipped,
+        as a killed process skips it); the restarted manager resumes the
+        strike count from the reopened store, keeps every byte until the
+        third strike is journalled, and never publishes."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import frozen_output_of
+        if os.geteuid() == 0:
+            self.skipTest("root reads through mode 000; the unreadable entry cannot be simulated")
+        self.bounded(8 * 1024 ** 2)
+        job, control, operations, attempt_id, _held = self.worked("ending-crash")
+        _hidden, late, leave = self.unreadable_overage(attempt_id, 1024 ** 2)
+        self.during_the_stop(leave)
+        with mock.patch.object(single_worker._SingleWorker, "_temp_space_settled", lambda *_a, **_k: None):
+            sweep(job, operations, now=fixtures.NOW)
+        self.assertEqual(temp_space_ledger.strikes(job, attempt_id), 1)
+        seen = []
+        for restart in range(1, 4):
+            job, control, operations = self.restarted(job, control, operations, f"ending-crash-{restart}")
+            seen.append(temp_space_ledger.strikes(job, attempt_id))
+            if temp_space_ledger.failure_of(job, attempt_id) is None:
+                self.assertTrue(os.path.exists(late), "evidence went before the durable last word")
+            sweep(job, operations, now=fixtures.NOW)
+            self.assertIsNone(frozen_output_of(control, attempt_id))
+        self.assertEqual(seen[0], 1, "the restarted manager read the count from the store")
+        self.assertEqual(seen, sorted(seen))
+        failed = temp_space_ledger.failure_of(job, attempt_id)
+        self.assertEqual((failed["source"], failed["fix"]), ("manager-unmeasurable", None))
+        self.assertEqual(status(job, operations, observed_at=fixtures.NOW)["jobs"][0]["stages"][0]["state"],
+                         "exceptional")
+        operations.close()
+
+    def test_05j_a_readable_tree_within_its_bound_completes_after_one_unmeasurable_read(self):
+        """The control: one unreadable read at the stop, then readable and
+        within the bound. The replay measures, journals the final
+        measurement and completes the ordinary ending."""
+        from baton_v12.job_manager import temp_space_ledger
+        if os.geteuid() == 0:
+            self.skipTest("root reads through mode 000; the unreadable entry cannot be simulated")
+        self.bounded(8 * 1024 ** 2)
+        job, control, operations, attempt_id, _held = self.worked("ending-clears")
+        hidden, _late, leave = self.unreadable_overage(attempt_id, 64 * 1024)
+        self.during_the_stop(leave)
+        self.assertEqual(self.spoke(sweep(job, operations, now=fixtures.NOW)), [("conclude", "deferred")])
+        os.chmod(hidden, 0o700)
+        scratch = os.path.join(self.storage, attempt_id, "scratch")
+        with open(os.path.join(scratch, "kept-by-the-worker.o"), "wb") as kept:
+            kept.write(b"x" * 4096)                 # left under a name of the worker's own
+        self.assertIsNone(temp_space_ledger.released(job, attempt_id), "stopped, not settled: nothing is released")
+        job, control, operations = self.restarted(job, control, operations, "ending-clears-restarted")
+        for _tick in range(3):
+            sweep(job, operations, now=fixtures.NOW)
+        self.assertEqual(status(job, operations, observed_at=fixtures.NOW)["jobs"][0]["stages"][0]["state"],
+                         "completed")
+        final = temp_space_ledger.final_of(job, attempt_id)
+        self.assertEqual(final["outcome"], "within")
+        self.assertEqual(temp_space_ledger.strikes(job, attempt_id), 0)
+        self.assertIsNone(temp_space_ledger.failure_of(job, attempt_id))
+        # Round 7b: SETTLED (its cleanup axis is terminal), ITS WHOLE SCRATCH
+        # IS EMPTIED, the worker's own names included, and the release says
+        # exactly what went: the bytes of the final measurement.
+        self.assertEqual(os.listdir(scratch), [])
+        released = temp_space_ledger.released(job, attempt_id)
+        self.assertEqual((released["reclaimed"], released["removed"], released["retained"]),
+                         (True, final["total"], 0))
+        self.assertGreaterEqual(final["total"], 64 * 1024 + 4096)
+        operations.close()
+
+    def test_05j_the_serving_read_measures_and_stops_whatever_validation_and_reconciliation_refuse(self):
+        """Review r6 findings 3 and 4, THROUGH THE REAL SERVING READ AND THE
+        REAL RUNTIME RECONCILIATION (`refresh_runtime`, `reconcile_runtime`,
+        the real control store; only the engine is simulated).
+
+        (i) The attempt's workspace no longer validates: the read still
+        measures, records the failure and orders the exact container
+        stopped, and only then surfaces the validation's own refusal.
+        (ii) The record says `stopping` while the engine still answers
+        `running`, a transition the recorder refuses: the stop is ordered
+        again all the same, the engine's acceptance stays on record across
+        the refused reconciliation, and the refusal says exactly that.
+        (iii) The engine stops it: its own `quiescent` answer is journalled
+        and the final measurement taken."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import attempt_runtime_of, observe
+        self.bounded(8 * 1024 ** 2)
+        job, control, operations, attempt_id, _held = self.worked("serving-refused")
+        worker = operations._worker
+        runtime_id = attempt_runtime_of(control, attempt_id)["runtime_id"]
+        root = os.path.join(self.storage, attempt_id, "scratch", "baton-temp-run")
+        os.makedirs(root)
+        with open(os.path.join(root, "big.o"), "wb") as written:
+            written.write(os.urandom(16 * 1024 ** 2))
+        inner, stops, stubborn = Engine.__call__, [], [True]
+        # (The serving read is paced; the pacing interval has passed.)
+        single_worker._TEMP_SPACE_MEASURED.clear()
+
+        def call(engine, argv, *, seconds=None):
+            answer = inner(engine, argv, seconds=seconds)
+            if argv[1] == "stop":
+                stops.append(list(argv))
+                if stubborn[0]:
+                    engine.stopped = False          # accepted, and the container keeps running
+            return answer
+
+        Engine.__call__ = call
+        self.addCleanup(setattr, Engine, "__call__", inner)
+        # (i)
+        refusing = ContractRefusal("integrity", "path", "this workspace is not the attempt's any more")
+        with mock.patch.object(single_worker.workspaces, "assignment_workspace", side_effect=refusing):
+            with self.assertRaises(ContractRefusal) as raised:
+                worker.refresh_runtime({"attempt_id": attempt_id})
+        self.assertIs(raised.exception, refusing)
+        self.assertEqual(temp_space_ledger.failure_of(job, attempt_id)["source"], "manager-measured")
+        self.assertEqual(len(stops), 1)
+        self.assertIn(runtime_id, stops[0])
+        self.assertEqual(temp_space_ledger.stop_of(job, attempt_id),
+                         {"intended": runtime_id, "accepted": runtime_id, "confirmed": None})
+        # (ii)
+        observe(control, attempt_id=attempt_id, axis="execution_runtime", value="stopping")
+        with self.assertRaises(ContractRefusal):
+            worker.refresh_runtime({"attempt_id": attempt_id})
+        self.assertEqual(len(stops), 2, "a refused reconciliation prevented the stop")
+        with self.assertRaises(ContractRefusal) as raised:
+            worker._temp_space_gate(attempt_id, "publishing its command")
+        self.assertIn("its container was ordered stopped and the engine has not confirmed it (recorded stopping) "
+                      "(the control store could not reconcile the stop (", raised.exception.message)
+        self.assertEqual(attempt_runtime_of(control, attempt_id)["execution_runtime"], "stopping")
+        self.assertIsNone(temp_space_ledger.final_of(job, attempt_id), "no final measurement of a live writer")
+        self.assertTrue(os.path.exists(os.path.join(root, "big.o")))
+        # (iii)
+        stubborn[0] = False
+        self.assertEqual(worker.refresh_runtime({"attempt_id": attempt_id}), {"execution_runtime": "quiescent"})
+        self.assertEqual(temp_space_ledger.stop_of(job, attempt_id)["confirmed"], runtime_id)
+        final = temp_space_ledger.final_of(job, attempt_id)
+        self.assertEqual(final["outcome"], "over")
+        self.assertIn("quiescent", final["ceased"])
         operations.close()
 
     def rewrite(self, held, manifest_digest):
@@ -7695,3 +8006,323 @@ class TheLayoutSelectionReachesTheRuntimeVector(SingleWorkerCase):
         self.assertFalse(os.path.lexists(
             os.path.join(self.config["launch_home"], "verifier-layout")))
 
+
+
+class AReferenceRemovedAfterTheFinalGateIsAWait(SingleWorkerCase):
+    """Job 05U round 5 (A3), through the REAL launch path: real stores, the
+    production worker (`single_worker.start`), the production registry reader
+    and the per-delivery proof (`account_identities.delivery`), as an analyst
+    beside the pool is composed.
+
+    The attempt's reference is removed from the registry AFTER its final gate
+    passed, inside the read that would deliver it (SIMULATED by the one hook
+    below, which edits the registry file by hand as the read begins). Round 4
+    let the reader's "names no source" refusal end the preparation for good.
+    It is now a hold: the wait is journalled with `delivered: false`, no
+    preparation failure is recorded, nothing starts, and when the reference is
+    restored the next tick delivers and starts the SAME attempt.
+
+    The source is a plain fixture file inside this test's root, never a
+    credential."""
+
+    def test_the_same_attempt_is_held_then_delivered_when_the_reference_is_restored(self):
+        from baton_v12.job_manager import account_pause
+        from baton_v12.worker_manager import credentials
+        from tools import account_command, account_identities, user_credentials
+
+        registry = pathlib.Path(self.root, "registry", "credential-sources.json")
+        registry.parent.mkdir(mode=0o700)
+        selection, = self.config["credential_profile"].values()
+        sources = {}
+        for reference in (selection["reference"], "fixture/kept"):
+            sources[reference] = pathlib.Path(registry.parent, "source-" + str(len(sources)))
+            sources[reference].write_text(self.secret)
+            sources[reference].chmod(0o600)
+
+        def publish(*references):
+            account_command._publish_private(registry, {"schema": "baton.user-credential-sources/1", "sources": [
+                dict(path=str(sources[one]), provider=selection["provider"], reference=one) for one in references]})
+
+        publish(selection["reference"], "fixture/kept")
+        removing, reads = [True], []
+
+        class Reader(user_credentials.UserCredentialSources):
+            def resolve(inner, provider, reference, **given):
+                if removing:
+                    removing.clear()
+                    publish("fixture/kept")  # REMOVED AFTER THE FINAL GATE, as the read that would deliver it begins
+                reads.append(reference)
+                return super().resolve(provider, reference, **given)
+
+        engine = Engine()
+        job, control = self.stores("removed-reference")
+        submit(job, self.submission)
+        deployment = dict(credential_sources=str(registry), credential_profile=self.config["credential_profile"])
+        provider = account_identities.delivery(Reader(str(registry), max_bearer=credentials.MAX_BEARER, refresher=object()),
+                                               job, deployment, worker_id="analysis-worker-1", role="recovery analysis", pooled=False)
+        operations = single_worker.operations_from(self.config, job, control, engine_run=engine, credential_provider=provider,
+                                                   clock=lambda: fixtures.NOW)
+        self.addCleanup(operations.close)
+        for _ in range(6):
+            reconcile(job, operations, now=fixtures.NOW)
+        stage = status(job, operations, observed_at=fixtures.NOW)["jobs"][0]["stages"][0]
+        attempt_id = stage["attempt_id"]
+        # A WAIT, NOT AN ENDING: still claimed, no preparation or start failure, nothing started, nothing delivered.
+        self.assertEqual((stage["state"], engine.starts), ("claimed", []))
+        self.assertIsNone(attempt_preparation_failure_of(control, attempt_id))
+        self.assertEqual(reads, [selection["reference"]])  # the one read that found the reference gone
+        self.assertFalse(os.path.lexists(credentials.CredentialHome(self.config["credential_home"]).volatile_root(attempt_id)))
+        waits = account_pause._records(job, account_pause.WAIT_KIND)
+        self.assertEqual({one["attempt_id"] for one in waits}, {attempt_id})
+        first = waits[0]
+        self.assertEqual((first["cause"], first["delivered"], first["proof"], first["actual"], first["role"], first["worker_id"]),
+                         ("identity", False, "refused at materialization, before any byte was delivered", None,
+                          "recovery analysis", "analysis-worker-1"))
+        self.assertEqual((first["expected"]["accounts"], first["expected"]["unresolved"],
+                          [one["reference"] for one in first["unresolved"]]), ([], [], [selection["reference"]]))
+        # Every later tick is refused by the gate itself, said once more with its own proof and then not again.
+        self.assertEqual([(one["cause"], one["delivered"]) for one in waits], [("identity", False)] * 2)
+        self.assertEqual(waits[1]["proof"], "refused before the runtime start")
+        self.assertTrue(account_pause.undelivered(job, attempt_id))
+        # RESTORED: the next tick clears the wait and delivers and starts the SAME attempt.
+        publish(selection["reference"], "fixture/kept")
+        for _ in range(6):
+            reconcile(job, operations, now=fixtures.NOW)
+        after = status(job, operations, observed_at=fixtures.NOW)["jobs"][0]["stages"][0]
+        self.assertEqual((after["attempt_id"], len(engine.starts)), (attempt_id, 1))
+        self.assertNotIn(after["state"], ("claimed", "exceptional"))
+        self.assertIsNone(attempt_preparation_failure_of(control, attempt_id))
+        self.assertEqual([one["cause"] for one in account_pause._records(job, account_pause.WAIT_KIND)],
+                         ["identity", "identity", "cleared"])
+        self.assertFalse(account_pause.undelivered(job, attempt_id))
+        self.assertEqual(reads, [selection["reference"]] * 2)
+
+    def held_then_delivered(self, name, *, change, also=None, restore=None):
+        """The real launch path over a real registry: `change(registry, publish)` alters it AFTER the final gate, as
+        the read that would deliver begins (SIMULATED by the one hook below); then it is restored. Returns the
+        waits journalled while held. `also` adds pairs to what the worker's gate holds as its selection; `restore`
+        puts back what the registry document alone does not."""
+        from baton_v12.job_manager import account_pause
+        from baton_v12.worker_manager import credentials
+        from tools import account_command, account_identities, user_credentials
+
+        registry = pathlib.Path(self.root, "registry", "credential-sources.json")
+        registry.parent.mkdir(mode=0o700)
+        selection, = self.config["credential_profile"].values()
+        source = pathlib.Path(registry.parent, "source")
+        source.write_text(self.secret)
+        source.chmod(0o600)
+
+        def publish():
+            account_command._publish_private(registry, {"schema": "baton.user-credential-sources/1", "sources": [
+                dict(path=str(source), provider=selection["provider"], reference=selection["reference"])]})
+
+        publish()
+        changing = [True]
+
+        class Reader(user_credentials.UserCredentialSources):
+            def resolve(inner, provider, reference, **given):
+                if changing:
+                    changing.clear()
+                    change(registry, source)  # AFTER THE FINAL GATE, as the read that would deliver it begins
+                return super().resolve(provider, reference, **given)
+
+        engine = Engine()
+        job, control = self.stores(name)
+        submit(job, self.submission)
+        deployment = dict(credential_sources=str(registry), credential_profile=dict(self.config["credential_profile"], **(also or {})))
+        provider = account_identities.delivery(Reader(str(registry), max_bearer=credentials.MAX_BEARER, refresher=object()),
+                                               job, deployment, worker_id="analysis-worker-1", role="recovery analysis", pooled=False)
+        operations = single_worker.operations_from(self.config, job, control, engine_run=engine, credential_provider=provider,
+                                                   clock=lambda: fixtures.NOW)
+        self.addCleanup(operations.close)
+        for _ in range(6):
+            reconcile(job, operations, now=fixtures.NOW)
+        stage = status(job, operations, observed_at=fixtures.NOW)["jobs"][0]["stages"][0]
+        attempt_id = stage["attempt_id"]
+        # A WAIT, NOT AN ENDING: still claimed, no preparation or start failure, nothing started, nothing delivered.
+        self.assertEqual((stage["state"], engine.starts), ("claimed", []))
+        self.assertIsNone(attempt_preparation_failure_of(control, attempt_id))
+        self.assertFalse(os.path.lexists(credentials.CredentialHome(self.config["credential_home"]).volatile_root(attempt_id)))
+        waits = account_pause._records(job, account_pause.WAIT_KIND)
+        self.assertEqual({one["attempt_id"] for one in waits}, {attempt_id})
+        # Held at the read, then by the gate itself on every later tick: said once each, never a hold and a clearance in turn.
+        self.assertEqual([(one["cause"], one["delivered"], one["proof"]) for one in waits],
+                         [("identity", False, "refused at materialization, before any byte was delivered"),
+                          ("identity", False, "refused before the runtime start")])
+        self.assertTrue(account_pause.undelivered(job, attempt_id))
+        # RESTORED: the next tick clears the wait and delivers and starts the SAME attempt.
+        if restore is not None:
+            restore(source)
+        publish()
+        for _ in range(6):
+            reconcile(job, operations, now=fixtures.NOW)
+        after = status(job, operations, observed_at=fixtures.NOW)["jobs"][0]["stages"][0]
+        self.assertEqual((after["attempt_id"], len(engine.starts)), (attempt_id, 1))
+        self.assertNotIn(after["state"], ("claimed", "exceptional"))
+        self.assertIsNone(attempt_preparation_failure_of(control, attempt_id))
+        self.assertEqual([one["cause"] for one in account_pause._records(job, account_pause.WAIT_KIND)],
+                         ["identity", "identity", "cleared"])
+        self.assertFalse(account_pause.undelivered(job, attempt_id))
+        return waits
+
+    def test_a_resolved_pair_removed_while_another_providers_pair_of_that_name_is_unresolved_continues_when_restored(self):
+        """Round 6 (A3). The gate also holds `other-provider:<the same reference>`, which the registry never named.
+        Round 5 exempted that reference NAME from the hold, so removing the RESOLVED pair after the gate ended
+        the preparation for good. The exemption is the exact pair: a hold, and the same attempt is delivered."""
+        from tools import account_command
+        selection, = self.config["credential_profile"].values()
+        kept = pathlib.Path(self.root, "kept-source")
+        kept.write_text(self.secret)
+        kept.chmod(0o600)
+
+        def removed(registry, source):
+            account_command._publish_private(registry, {"schema": "baton.user-credential-sources/1", "sources": [
+                dict(path=str(kept), provider=selection["provider"], reference="fixture/kept")]})
+
+        waits = self.held_then_delivered("removed-pair", change=removed,
+                                         also={"other": dict(provider="other-provider", reference=selection["reference"])})
+        self.assertEqual((waits[0]["actual"], waits[0]["expected"]["unresolved"], waits[0]["expected"]["accounts"]),
+                         (None, [selection["reference"]], []))
+
+    def test_the_last_entry_removed_deletes_the_registry_and_the_same_attempt_is_delivered_when_it_is_restored(self):
+        """Round 6 (the folded dead end). Removing the last registry entry deletes the registry file. Round 5 let
+        the reader's "could not be opened" refusal end the preparation for good although the registry was then
+        restored. It is a hold, and the same attempt is delivered."""
+        waits = self.held_then_delivered("deleted-registry", change=lambda registry, source: registry.unlink())
+        self.assertEqual((waits[0]["actual"], [one["reference"] for one in waits[0]["unresolved"]]),
+                         (None, [next(iter(self.config["credential_profile"].values()))["reference"]]))
+
+    def test_a_plain_source_replaced_by_another_file_is_held_and_the_admitted_file_is_delivered_to_the_same_attempt(self):
+        """Round 6 (the folded security concern). The plain source is replaced, at its own path, by another file
+        after the gate. Round 5 delivered the replacement unchecked and started the runtime with it. Nothing is
+        delivered and nothing starts; the admitted file put back is delivered to the same attempt."""
+        aside = pathlib.Path(self.root, "aside")
+
+        def replaced(registry, source):
+            os.rename(source, aside)
+            source.write_text("replaced-" + self.secret)
+            source.chmod(0o600)
+
+        registry_source = pathlib.Path(self.root, "registry", "source")
+        waits = self.held_then_delivered("replaced-plain", change=replaced, restore=lambda source: os.replace(aside, source))
+        self.assertEqual((waits[0]["actual"]["format"], waits[0]["actual"]["path"], waits[0]["fix"]), ("plain", str(registry_source), None))
+        self.assertNotEqual(waits[0]["actual"]["file"], "absent")
+        self.assertIn("was admitted as plain source " + str(registry_source) + " (file ", waits[0]["advice"])
+
+
+class EveryDeliveryIsProvenAtTheLaunchPath(unittest.TestCase):
+    """Job 05U round 4 (rule U2'): the launch path asks the attempt's provider
+    to prove the delivery where the credential is materialized, hands the
+    materialization the bound provider it answers, and lets a held delivery
+    travel out as the ordinary wait it is.
+
+    The worker's own methods over a recording credential home; no engine, no
+    registry and no credential."""
+
+    ATTEMPT = "attempt-1"
+
+    class Home:
+        def __init__(self, root):
+            self.root, self.materialized = root, []
+
+        def volatile_root(self, attempt_id):
+            return os.path.join(self.root, "absent", attempt_id)
+
+        def read_state(self, attempt_id):
+            return self.orphan if hasattr(self, "orphan") else None
+
+        def discard_orphan(self, attempt_id):
+            self.discarded = getattr(self, "discarded", []) + [attempt_id]
+
+        def materialize(self, resolution, *, attempt_id, workspace_group, credential_provider, file_slots=()):
+            self.materialized.append((attempt_id, credential_provider))
+            return "delivery"
+
+    def worker(self, provider):
+        root = tempfile.mkdtemp(prefix="05u-delivery-")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        held = object.__new__(single_worker._SingleWorker)
+        held.given = {"credential_resolution": [{"slot": "claude", "provider": "operator-file", "reference": "team"}]}
+        held.group, held.credential_home, held.credential_provider = "group", self.Home(root), provider
+        return held
+
+    def proven(self, answer):
+        asked = []
+
+        def provider(provider, reference):
+            return "unbound"
+
+        def for_attempt(attempt_id):
+            asked.append(attempt_id)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        provider.for_attempt = for_attempt
+        return provider, asked
+
+    def test_a_starting_delivery_is_proven_and_materializes_the_bound_provider(self):
+        bound = lambda provider, reference: "bound"
+        provider, asked = self.proven(bound)
+        held = self.worker(provider)
+        self.assertEqual(held._credential(self.ATTEMPT, {"execution_runtime": "not-started"}, {}, starting=True), ("delivery", None))
+        self.assertEqual((asked, held.credential_home.materialized), ([self.ATTEMPT], [(self.ATTEMPT, bound)]))
+
+    def test_a_held_delivery_materializes_nothing_and_travels_out_as_itself(self):
+        from baton_v12.job_manager import account_pause
+        wait = account_pause.Held("refused", "precondition", "the delivery waits")
+        provider, asked = self.proven(wait)
+        held = self.worker(provider)
+        with self.assertRaises(account_pause.Held) as caught:
+            held._credential(self.ATTEMPT, {"execution_runtime": "not-started"}, {}, starting=True)
+        self.assertIs(caught.exception, wait)
+        self.assertFalse(caught.exception.durable)
+        self.assertEqual((asked, held.credential_home.materialized), ([self.ATTEMPT], []))
+
+    def test_a_runtime_the_control_store_holds_is_positive_delivery_evidence_and_is_not_asked(self):
+        """Only a started runtime skips the proof: nothing is delivered to it
+        again, its published delivery is adopted. A launch intent is not asked
+        about here at all, because it is not evidence of a delivery."""
+        provider, asked = self.proven(lambda provider, reference: "bound")
+        held = self.worker(provider)
+        held._recovered = lambda attempt_id, state, roots, launched=None, *, seconds=None: "adopted"
+        for started in ("start-requested", "running", "quiescent"):
+            with self.subTest(execution_runtime=started):
+                self.assertEqual(held._credential(self.ATTEMPT, {"execution_runtime": started}, {}, starting=True), ("adopted", None))
+        self.assertEqual((asked, held.credential_home.materialized), ([], []))
+
+    def test_a_provider_without_the_proof_is_used_as_it_is_and_a_path_that_starts_nothing_materializes_nothing(self):
+        plain = lambda provider, reference: "plain"
+        held = self.worker(plain)
+        self.assertIs(held._proved_provider(self.ATTEMPT), plain)
+        held._credential(self.ATTEMPT, {"execution_runtime": "not-started"}, {}, starting=True)
+        provider, asked = self.proven(lambda provider, reference: "bound")
+        other = self.worker(provider)
+        # An ending over an attempt that never started: round 4 minted from the provider as composed; round 5 mints nothing.
+        self.assertEqual(other._credential(self.ATTEMPT, {"execution_runtime": "not-started"}, {}), (None, None))
+        self.assertEqual((held.credential_home.materialized, asked, other.credential_home.materialized),
+                         ([(self.ATTEMPT, plain)], [], []))
+
+    def test_a_never_started_attempt_reached_without_a_start_materializes_no_credential(self):
+        """Round 5 (owner ruling). Cleanup, recovery or adapter construction
+        that reaches an attempt whose runtime never started used to mint a
+        fresh credential from the worker's provider as composed, without the
+        selection proof, so a reference redirected since then was read. It
+        materializes nothing: the provider is neither asked nor read, a stale
+        orphan is still discarded, and the answer is no delivery and no
+        orphan capability, which the adapter already accepts."""
+        for proof in (True, False):
+            with self.subTest(provider_proven_per_delivery=proof):
+                read = []
+                provider, asked = self.proven(lambda provider, reference: "bound") if proof else (
+                    lambda provider, reference: read.append(reference) or "redirected", [])
+                held = self.worker(provider)
+                self.assertEqual(held._credential(self.ATTEMPT, {"execution_runtime": "not-started"}, {}), (None, None))
+                self.assertEqual((asked, read, held.credential_home.materialized, getattr(held.credential_home, "discarded", [])),
+                                 ([], [], [], []))
+                # The orphan a previous incarnation left is still discarded, and nothing replaces it.
+                held.credential_home.orphan = {"state": "materialized"}
+                self.assertEqual(held._credential(self.ATTEMPT, {"execution_runtime": "not-started"}, {}), (None, None))
+                self.assertEqual((asked, read, held.credential_home.materialized, held.credential_home.discarded),
+                                 ([], [], [], [self.ATTEMPT]))

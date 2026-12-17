@@ -279,6 +279,52 @@ def stale_generation(place):
             "would refuse")
 
 
+def configured_scale(destination, *, store=None):
+    """05Q (review r4, decision (a)): the tier scale of the instance's
+    CONFIGURED pool -- the one the next start activates -- or None when the
+    instance configures no worker. `generation` is what activating it would
+    answer, `configured` the generation the configuration names, `refreshed`
+    whether they agree (`stale_generation`'s question: it has been
+    re-derived for this build and model catalog), `catalog` what that pool
+    freezes. Owner ruling R2 (review r5): this generation, not the tier
+    list, is the identity of the tier scale -- moving one model between two
+    placed tiers changes the pool document and so the generation.
+
+    VALIDATED BEFORE ANY ACTIVATION, and nothing is written: the pool
+    document is built and owned exactly as start builds it
+    (`held_configuration`, `_pool`, `own_pool`, so a worker's level and
+    vendor and the frozen catalog are checked), and the generation is the
+    scheduler's own answer (`minted_generation`). An owner `--tier` named
+    while the stack is stopped is accepted against this scale
+    (`cost_tier.owner_scale`); a configuration that does not validate
+    refuses there, naming its own fault."""
+    from baton_v12.contracts import ContractRefusal
+    from baton_v12.job_manager import scheduler
+    from baton_v12.job_manager.model_catalog import CatalogRefusal
+    from tools import instance
+
+    place = instance.layout(destination)["deployment"]
+    if not os.path.isfile(place):
+        return None
+    try:
+        held = read_configuration(place)
+        if not held.get("workers"):
+            return None
+        proved = stage_execution.held_configuration(held)
+        pool = scheduler.own_pool(stage_execution._pool(proved, None))
+        minted = minted_generation(held, proved, store=store)
+    except ContractRefusal as refusal:
+        raise ContractRefusal("refused", "precondition", "the configured pool (" + place + ") does not validate, so no "
+                              "tier scale can be read from it: " + refusal.message) from refusal
+    except (CatalogRefusal, PoolRefusal) as refusal:
+        raise ContractRefusal("refused", "precondition", "the configured pool (" + place + ") does not validate, so no "
+                              "tier scale can be read from it: " + str(refusal)) from refusal
+    if type(pool.get("catalog")) is not dict:
+        return None
+    return {"generation": minted, "configured": held.get("pool_generation"),
+            "refreshed": minted == held.get("pool_generation"), "catalog": pool["catalog"]}
+
+
 def rederive(destination, *, stream):
     """05C review R1: re-derive the configured pool generation with THIS
     build, as `worker_image_upgrade` does for an image upgrade (04X).
@@ -1302,10 +1348,33 @@ def _written_fresh(target, body):
     return str(target)
 
 
-def compose(place, *, into, stream=sys.stdout, admit_into_pool=False,
+def compose(place, *, into, stream=sys.stdout, admit_into_pool=False, rerun=None,
             **selection):
     """Compose, write ONE new file, and only then -- if asked -- admit."""
+    chosen = selection.get("provider_selection") or {}
+    if chosen.get("reasoning_level") is not None:
+        # 05Q: a level the release's provider/model facts do not list is
+        # refused before anything is read or written.
+        from baton_v12.job_manager import model_catalog
+        try:
+            model_catalog.check_level(chosen.get("provider"), chosen.get("requested_model"), chosen["reasoning_level"],
+                                      retry=rerun or (lambda good: "--reasoning-level " + good if good
+                                                      else "no --reasoning-level (no complete command can be "
+                                                      "printed: this caller passed no command line)"))
+        except model_catalog.CatalogRefusal as refusal:
+            raise PoolRefusal(str(refusal) + ". Nothing was changed.") from None
     held = read_configuration(place)
+    if chosen.get("requested_model"):
+        # 05Q (review r3): and the vendor of the entries naming its model
+        # and its model@level, against this instance's catalog (its overlay
+        # included), before anything is written.
+        from baton_v12.job_manager import model_catalog
+        try:
+            catalog = model_catalog.for_instance(model_catalog.destination_of(held))
+            model_catalog.resolve(chosen.get("provider"), chosen["requested_model"], catalog)
+            model_catalog.resolve_pair(chosen.get("provider"), chosen["requested_model"], chosen.get("reasoning_level"), catalog)
+        except model_catalog.CatalogRefusal as refusal:
+            raise PoolRefusal(str(refusal) + ". Nothing was changed.") from None
     answer = composed(held, **selection)
     body = json.dumps(answer["worker"], indent=1, sort_keys=True) + "\n"
     written = _written_fresh(into, body)
@@ -1342,13 +1411,54 @@ def compose(place, *, into, stream=sys.stdout, admit_into_pool=False,
     return dict(answer, written=written)
 
 
+def _with_level(argv, level):
+    """05Q (review r2): this exact `pool` command line with its
+    --reasoning-level replaced by `level` (None: dropped), every word
+    shell-quoted, so a level refusal prints a command that runs as is."""
+    import shlex
+    words, skip = [], False
+    for word in argv:
+        if skip:
+            skip = False
+        elif word == "--reasoning-level":
+            skip = True
+        elif not word.startswith("--reasoning-level="):
+            words.append(word)
+    return "`baton-v12-stack pool " + " ".join(shlex.quote(word) for word in words + (["--reasoning-level", level] if level else [])) + "`"
+
+
+def catalog_faults(document):
+    """05Q (review r2): every configured worker's selection against the
+    instance's model catalog, as activation checks it and whatever a Job's
+    diversity policy: a reasoning level the release's facts do not list for
+    the worker's model, or an entry giving its model or its model@level
+    another vendor than the release's. Read-only. `document` is the
+    install-inputs document, whose `state_root` IS the instance destination
+    (review r3: used directly, never its parent)."""
+    from baton_v12.job_manager import model_catalog
+    destination = document.get("state_root")
+    try:
+        catalog = model_catalog.for_instance(destination)
+    except model_catalog.CatalogRefusal as refusal:
+        return [str(refusal)]
+    faults = []
+    for worker in bootstrap.workers_of(document):
+        if not (type(worker) is dict and (worker.get("deployment") or {}).get("provider_contract")):
+            continue
+        try:
+            stage_execution.worker_identity(worker, catalog, destination)
+        except model_catalog.CatalogRefusal as refusal:
+            faults.append("worker " + repr(worker.get("worker_id")) + ": " + str(refusal))
+    return faults
+
+
 def check(place, *, stream=sys.stdout):
     """W02W: `bootstrap`'s pool-change preflight, alone and read-only."""
     try:
         document = bootstrap.held(bootstrap.without_installer_members(
             _read(place, stage_execution.MAX_CONFIG_BYTES, "the install-inputs document")))
         bootstrap.credential_preflight(document)
-        faults = bootstrap.pool_change_faults(document)
+        faults = bootstrap.pool_change_faults(document) + catalog_faults(document)
     except bootstrap.BootstrapRefusal as refusal:
         raise PoolRefusal(str(refusal))
     if faults:
@@ -1411,6 +1521,9 @@ def main(argv=None, *, stream=None, runner=None):
     adding.add_argument("--model", default=None, help="the selected model (required; the model catalog gives its vendor, family and cost tier)")
     adding.add_argument("--reported-identity", default=None,
                         help="the exact identity the provider reports for --model")
+    adding.add_argument("--reasoning-level", default=None, metavar="LEVEL",
+                        help="the model's reasoning level (05Q), one the model catalog lists for its family; omitted "
+                             "means the provider's default level")
     adding.add_argument("--participant", default=None, help="default: worker.W")
     adding.add_argument("--image-reference", default=None, help="override the image record (with --image-digest, "
                                                                 "--cli-build and a verifier layout)")
@@ -1444,6 +1557,20 @@ def main(argv=None, *, stream=None, runner=None):
                         "overlay edit (<instance>/config/model-catalog.json), so start activates it (05C)",
         usage="%(prog)s --instance I")
     refreshing.add_argument("--instance", required=True, metavar="I", help="the instance's instance.json")
+    # 05J: the pool's worker temp-space size (disk-backed, executable TMPDIR).
+    from baton_v12.worker_manager import temp_space
+    sizing = verbs.add_parser(
+        "set-temp-space",
+        help="set the size of the disk-backed, executable TMPDIR every worker attempt gets (default "
+             + str(temp_space.DEFAULT_BYTES) + " bytes = 20 GiB); it is reserved with each attempt's scheduler "
+             "allocation, which waits while free space less live attempts' reservations is short; usage is "
+             "polled (not a kernel quota) and an "
+             "attempt that exceeds it is stopped and fails naming this command; "
+             "takes effect at the next attempt, safe while the stack is serving",
+        usage="%(prog)s --instance I --bytes N")
+    sizing.add_argument("--instance", required=True, metavar="I", help="the instance's instance.json")
+    sizing.add_argument("--bytes", required=True, type=int, metavar="N",
+                        help="the temp space in bytes, from " + str(temp_space.MIN_BYTES) + " up")
     from tools import worker_image_upgrade, pool_policy, worker_image_install
     pool_policy.arguments(verbs)
     worker_image_upgrade.arguments(verbs)
@@ -1484,6 +1611,9 @@ def main(argv=None, *, stream=None, runner=None):
                            help="optional provider service tier, only where "
                                 "the selected provider and CLI build realize "
                                 "it; omitted means none is requested")
+    composing.add_argument("--reasoning-level", default=None,
+                           help="optional reasoning level of --requested-model "
+                                "(05Q); omitted means the provider's default")
     composing.add_argument("--network", default=None,
                            help="the approved OCI network name (every role "
                                 "but publication, which reaches none)")
@@ -1561,8 +1691,11 @@ def main(argv=None, *, stream=None, runner=None):
             return check(taken.inputs, stream=stream)
         if taken.verb in (VERB, "remove-worker"):
             from tools import pool_apply
+            # 05Q: an unset --reasoning-level is no operand, so a request
+            # receipt written before the option existed still replays.
             selection = {name: value for name, value in sorted(vars(taken).items())
-                         if name not in ("request_id", "instance")}
+                         if name not in ("request_id", "instance")
+                         and not (name == "reasoning_level" and value is None)}
             if taken.verb == VERB:
                 perform = lambda said: pool_apply.add_worker(taken.instance, taken.worker_id, taken, stream=said,
                                                              runner=runner)
@@ -1570,6 +1703,23 @@ def main(argv=None, *, stream=None, runner=None):
                 perform = lambda said: pool_apply.remove_worker(taken.instance, taken.worker_id, stream=said,
                                                                 runner=runner)
             return pool_apply.requested(taken.instance, taken.request_id, selection, perform, stream)
+        if taken.verb == "set-temp-space":
+            from tools import pool_apply
+            from baton_v12.worker_manager import temp_space
+            installed = pool_apply.Instance(taken.instance)
+            from baton_v12.contracts import ContractRefusal
+            from tools import instance as instance_layout
+            import shlex
+            places = instance_layout.layout(str(installed.destination))
+            command = shlex.join([places["command"], "pool", "set-temp-space",
+                                  "--instance", places["instance"], "--bytes"])
+            try:
+                place = temp_space.write_setting(str(installed.destination), taken.bytes, command)
+            except ContractRefusal as refused:
+                raise PoolRefusal(str(refused) + ". Nothing was changed.") from refused
+            print("temp-space " + str(taken.bytes) + " bytes for every worker attempt from the next one ("
+                  + place + ")", file=stream)
+            return 0
         if taken.verb == "transition-policy":
             return pool_policy.run(taken, stream)
         if taken.verb == "upgrade-image":
@@ -1590,6 +1740,7 @@ def main(argv=None, *, stream=None, runner=None):
                     "Nothing was changed.")
         if taken.verb == VERB_COMPOSE:
             compose(taken.deployment, into=taken.into, stream=stream,
+                    rerun=lambda good: _with_level(list(sys.argv[1:] if argv is None else argv), good),
                     admit_into_pool=taken.admit, worker_id=taken.worker_id,
                     role=taken.role, participant=taken.participant,
                     image_reference=taken.image_reference,
@@ -1598,8 +1749,9 @@ def main(argv=None, *, stream=None, runner=None):
                         "requested_model": taken.requested_model,
                         "reported_identity": taken.reported_identity,
                         "cli_build": taken.cli_build},
-                        **({} if taken.service_tier is None else {"service_tier": taken.service_tier}))
-                        if any(value is not None for value in (taken.provider, taken.requested_model, taken.reported_identity, taken.service_tier)) else None),
+                        **({} if taken.service_tier is None else {"service_tier": taken.service_tier}),
+                        **({} if taken.reasoning_level is None else {"reasoning_level": taken.reasoning_level}))
+                        if any(value is not None for value in (taken.provider, taken.requested_model, taken.reported_identity, taken.service_tier, taken.reasoning_level)) else None),
                     resource_bounds={"cpu_millis": taken.cpu_millis, "memory_bytes": taken.memory_bytes},
                     cli_build=taken.cli_build, network=taken.network,
                     credential_sources=taken.credential_sources,

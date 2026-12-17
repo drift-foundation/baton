@@ -227,9 +227,12 @@ class HostPhases(unittest.TestCase):
         row = job_observation.shared_job_view(document, dict(acting_run=dict(reference='jobs', job_id='job-a'), acting_run_id='job-a',
                                                              job_id='job-a', job_word='ACTIVE', observation_state='available'))
         self.assertEqual(row['run_word'], 'HOST')
-        self.assertEqual(job_observation.index_reason(hosted), 'implementation (host) · Halfway')
+        # 05N (owner 2026-12-16): the row drops only the open phase's name,
+        # which its host/impl column says; the latest note stays.
+        self.assertEqual(job_observation.index_reason(hosted), 'Halfway')
         line = self.list_line(document)
-        self.assertIn('M HOST · implementation (host) · Halfway', line)
+        self.assertIn('host/impl  M HOST · Halfway', line)
+        self.assertNotIn('implementation (host)', line)
         self.assertNotIn('DECISION', line)
         self.renders(document, 'job-a', 'implementation (host)', 'Halfway')
 
@@ -362,7 +365,8 @@ class HostPhases(unittest.TestCase):
         self.assertTrue(line.startswith('  ' + display + ' '), line)
         self.assertIn('Complete v12 setup first', line)
         self.assertRegex(line, r'Baton-v12 \| +Baton ')
-        self.assertIn('M HOST · implementation (host) · Repro captured', line)
+        self.assertIn('host/impl  M HOST · Repro captured', line)  # 05N: the phase name goes, the note stays
+        self.assertNotIn('implementation (host)', line)
         self.assertNotIn('AWAITING ASSIGNMENT', line)
         self.assertNotIn(run[:3] + ' ', line[:6])
         view = job_tui.view_of(type('S', (), {'document': document})())

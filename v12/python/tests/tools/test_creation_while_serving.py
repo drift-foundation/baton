@@ -336,9 +336,10 @@ class TwoJobsAreSubmittedToOneServingManager(ServingCase):
                 agent._seen = launch.payload_of(json.loads(mounts[launch.LAUNCH_TARGET].read_bytes()))
                 scratch = Path(self.root, "scratch-" + worker)
                 scratch.mkdir(mode=0o700)
-                _, roots = agent._new_ephemera(str(scratch), "provider")
-                # Translate this container's retained-home mount into the fixture.
+                # Translate this container's retained-home mount into the fixture
+                # (05J: the temp root is proved apart from it, so ephemera too).
                 with mock.patch.object(agent, "_retained_home", return_value=str(home)):
+                    _, roots = agent._new_ephemera(str(scratch), "provider")
                     environment = agent._closed_environment(home=str(home), roots=roots, scratch=str(scratch))
                 argv = agent.provider_argv("Implement " + identity["job_id"])
                 self.assertEqual(argv[0:2], ["codex", "exec"])

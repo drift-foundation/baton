@@ -25,6 +25,14 @@ arguments prints that original result and changes nothing; the same id with
 different arguments refuses. A refused or unsuccessful request keeps no
 receipt, so its id may be retried once the named fix is made. The interactive
 `login` takes none (owner 2026-12-15).
+
+Job 05U (owner 2026-12-16): `pause` and `resume` stop and restore this ONE
+instance's use of an account for new attempts. They are instance scheduling
+state in the instance's Job store journal (`job_manager.account_pause`), which
+is their receipt: the same id with the same arguments prints the original
+result, the same id with other arguments refuses. They never open the broker
+root, the registry's lock or any credential, and are safe while the stack
+serves.
 """
 import argparse
 import contextlib
@@ -53,7 +61,10 @@ VERBS = {
     "login": "Interactive provider login of one account that needs it (or --force); no --request-id.",
     "refresh": "Refresh this instance's accounts whose access token would not outlive the delivery threshold.",
     "remove": "Drop an account from this instance's registry; the broker root is untouched.",
+    "pause": "Stop this instance admitting new attempts on the account's workers; running attempts finish.",
+    "resume": "End this instance's pause of the account; its workers take new attempts again.",
 }
+PAUSE_VERBS = ("pause", "resume")
 
 
 class AccountRefusal(command_errors.CommandRefusal):
@@ -71,14 +82,25 @@ def _fresh():
 # -- the instance, its registry and its broker root ---------------------------
 
 
-class Context:
-    def __init__(self, selector_path, broker_root=None):
-        from tools import broker_custody, instance
+class Selected:
+    """05U: the instance alone. `pause` and `resume` start from this, so a
+    damaged registry cannot stop a resume or a replay; only a FRESH pause loads
+    the registry (through `Context`)."""
+
+    def __init__(self, selector_path):
+        from tools import instance
 
         self.selector = os.path.abspath(selector_path)
         held = instance.read(self.selector)
         self.destination = Path(held["destination"])
         self.deployment = held["deployment"]
+
+
+class Context(Selected):
+    def __init__(self, selector_path, broker_root=None):
+        from tools import broker_custody
+
+        super().__init__(selector_path)
         named = broker_custody.instance_registries(self.selector)
         if len(named) > 1:
             raise AccountRefusal(
@@ -178,10 +200,16 @@ class Context:
             document = json.loads(Path(self.deployment).read_bytes())
         except (OSError, ValueError):
             return []
+        from tools import credential_broker
+
+        # 05U round 2: the account's own name and every ALIAS reference whose source lives in its directory.
+        names = {name} | {entry.get("reference") for entry in (self.document or {}).get("sources", ())
+                          if entry.get("format") in credential_broker.BROKER_FORMATS
+                          and os.path.basename(os.path.dirname(str(entry.get("path")))) == name}
         found = []
         for worker in document.get("workers") or ():
             profile = ((worker or {}).get("deployment") or {}).get("credential_profile") or {}
-            if any(type(one) is dict and one.get("reference") == name for one in profile.values()):
+            if any(type(one) is dict and one.get("reference") in names for one in profile.values()):
                 found.append(worker.get("worker_id"))
         return sorted(str(one) for one in found)
 
@@ -272,6 +300,16 @@ class Receipts:
         self.request_id = request_id
         self.selection = selection
 
+    def held(self):
+        """The kept receipt document of this id, {} when unreadable, None when there is none."""
+        if not os.path.lexists(self.place):
+            return None
+        try:
+            found = json.loads(self.place.read_bytes())
+        except (OSError, ValueError):
+            return {}
+        return found if type(found) is dict else {}
+
     def replayed(self, stream):
         if not os.path.lexists(self.place):
             return None
@@ -345,20 +383,34 @@ def cmd_list(context, args, stream, now):
     except OSError:
         accounts = []
     registered = context.registered()
+    paused, problem = paused_here(context)
     for account in accounts:
         timing = provider_checks.render_token(None, provider_checks.token_times(account.provider, account.dir), now) \
             if os.path.lexists(account.source) else []
         reason = account.login_reason()
         print("[" + account.name + "] " + (timing[0].removeprefix("Token: ") if timing else "credential unavailable")
               + "; registered here " + ("yes" if account.name in registered else "no")
-              + ("; needs login: " + reason if reason else ""), file=stream)
+              + ("; needs login: " + reason if reason else "")
+              + ("; " + _paused_words(paused[account.name]) if account.name in paused else ""), file=stream)
+    _paused_lines(context, paused, problem, stream, shown={one.name for one in accounts})
     if not accounts:
         print("no accounts under " + str(context.root) + "; add one with "
               + _line("account", "add", "claude-<label>", "--instance", context.selector, "--request-id", _fresh()),
               file=stream)
     print(str(len(accounts)) + " accounts, " + str(sum(one.name in registered for one in accounts))
-          + " registered here", file=stream)
+          + " registered here" + (", " + str(len(paused)) + " paused here" if paused else ""), file=stream)
     return 0 if usable else 1
+
+
+def _paused_lines(context, paused, problem, stream, shown=None):
+    """05U: one `PAUSED` line per paused account with its workers and exact resume command. A pause is the
+    operator's own choice, so it is shown and never counted as a fault. `list` names the pause on the account's
+    own line too; an account paused here but absent from the root still gets its line."""
+    if problem:
+        print(problem, file=stream)
+    for name, one in sorted(paused.items()):
+        print("PAUSED  [" + name + "] " + _paused_words(one).removeprefix("PAUSED ") + "; workers: "
+              + (", ".join(one["workers"]) or "none yet") + "; resume: `" + _resume_words(context, one) + "`", file=stream)
 
 
 def cmd_check(context, args, stream, now):
@@ -399,7 +451,10 @@ def cmd_check(context, args, stream, now):
                   + ("" if account.modes_ok() else "; MODES NOT PRIVATE: fix `chmod 700 " + str(account.dir)
                      + " && chmod 600 " + account.source + "`"), file=stream)
             failed += not account.modes_ok()
+    paused, problem = paused_here(context)
+    _paused_lines(context, paused, problem, stream)
     print(str(len(names)) + " accounts, " + str(failed) + " need attention"
+          + (", " + str(len(paused)) + " paused here" if paused else "")
           + (", " + str(attention) + " broker custody/contract findings" if attention else ""), file=stream)
     return 1 if failed or attention else 0
 
@@ -429,7 +484,10 @@ def cmd_add(context, args, stream, now):
                 "make sure the `" + account.spec["login"][0] + "` CLI is installed on PATH and rerun the same command "
                 "(the same --request-id is reusable: a refused request keeps no receipt)")
     elif name in registered:
-        print("[" + name + "] already registered in " + str(context.registry) + "; nothing changed", file=stream)
+        # Round 3 (U4): say under which reference, so nobody reads this as "reference NAME now resolves".
+        under = registered[name].get("reference")
+        print("[" + name + "] already registered in " + str(context.registry)
+              + ("" if under == name else " under reference " + str(under)) + "; nothing changed", file=stream)
         return 0
     with _registry_lock(context.registry):
         document = context._read_registry() or {"schema": "baton.user-credential-sources/1", "sources": []}
@@ -502,6 +560,272 @@ def cmd_login(context, args, stream, now):
         return broker_accounts.cmd_login([account], SimpleNamespace(force=name if args.force else None), now)
 
 
+# -- pause and resume (05U) ---------------------------------------------------
+
+
+class StoreInaccessible(AccountRefusal):
+    """Round 3 (U4): the Job store PATH cannot be examined, or holds something
+    that is not a store file. That is not an absent store: one may be there."""
+
+    def __init__(self, place, why):
+        self.place, self.why = place, why
+        super().__init__("this instance's Job store path " + str(place) + " is inaccessible (" + why + "); that is not "
+                         "an absent store, because one may exist there")
+
+
+def _job_store(context, *, write, clock=None):
+    """This instance's Job store, or None when the instance HAS NONE YET.
+
+    ABSENT IS PROVEN, NOT ASSUMED (round 3, U4). None is answered only when
+    the path does not exist. A path that cannot be examined (permission, a
+    parent that is not a directory), a dangling link, or anything that is not
+    a regular file raises `StoreInaccessible`, so no caller reads "cannot
+    look" as "nothing journalled and nothing paused"."""
+    import stat
+
+    from baton_v12.job_manager import JobStore
+    from tools import instance, stage_execution
+
+    held = instance.read(context.selector)
+    place = instance.layout(held["destination"])["job_store"]
+    try:
+        found = os.stat(place)
+    except FileNotFoundError:
+        if os.path.lexists(place):
+            raise StoreInaccessible(place, "it is a link to nothing")
+        return None
+    except OSError as failure:
+        raise StoreInaccessible(place, type(failure).__name__ + ": " + str(failure.strerror or failure))
+    if not stat.S_ISREG(found.st_mode):
+        raise StoreInaccessible(place, "it is not a regular file")
+    return (JobStore.open if write else JobStore.open_readonly)(
+        place, authority_uuid=held["authority_uuid"], incarnation="account-pause", clock=clock or stage_execution._now)
+
+
+def paused_here(context):
+    """({account: published pause}, problem or None), read-only. No Job store means nothing is paused."""
+    from baton_v12.job_manager import account_pause
+
+    try:
+        store = _job_store(context, write=False)
+        if store is None:
+            return {}, None
+        try:
+            return {one["account"]: one for one in account_pause.report(store, context.selector)["accounts"]}, None
+        finally:
+            store.close()
+    except StoreInaccessible as failure:
+        return {}, ("PAUSED unknown: " + str(failure) + ", so nothing can be said about pauses. No `account` command "
+                    "changes file access: restore access to " + str(failure.place) + ", then rerun "
+                    + _line("account", "list", "--instance", context.selector))
+    except Exception as failure:                             # noqa: BLE001
+        return {}, ("PAUSED unknown: this instance's Job store exists but could not be read (" + str(failure) + "); a "
+                    "Run's status names any paused account it waits on: " + _line("job", "list", "--instance", context.selector))
+
+
+def _paused_words(one):
+    return ("PAUSED for this instance since " + str(one["at"]) + " by " + str(one["actor"])
+            + (" (" + str(one["reason"]) + ")" if one.get("reason") else ""))
+
+
+def _resume_words(context, one):
+    return one.get("resume") or command_errors.installed_line(
+        ["account", "resume", one["account"], "--instance", context.selector, "--request-id", _uuid()])
+
+
+def _uuid():
+    import uuid
+    return str(uuid.uuid4())
+
+
+def _requested(context, args, request_id):
+    import shlex
+    return "`" + command_errors.installed_line([shlex.quote(word) for word in (
+        "account", args.verb, args.account, "--instance", context.selector,
+        *(("--reason", args.reason) if getattr(args, "reason", None) else ()), "--request-id", request_id)]) + "`"
+
+
+def _fresh_pause(context, args, store):
+    """What only a FRESH pause needs: the registry (is the account this
+    instance's?) and every configured worker's canonical broker account,
+    resolved here and frozen in the journal before the pause is recorded.
+    A mapping that cannot be resolved refuses the pause: the worker might
+    deliver this account under an alias and escape it."""
+    from baton_v12.job_manager import account_pause
+    from tools import account_identities
+
+    name = args.account
+    if name not in Context(context.selector).registered():
+        raise AccountRefusal(
+            name + " is not registered with this instance, so no worker here delivers it and there is nothing "
+            "to pause; see this instance's accounts with " + _line("account", "list", "--instance", context.selector)
+            + ". Nothing was changed.")
+    try:
+        mapping = account_identities.of_instance(context.selector)
+    except command_errors.CommandRefusal as refusal:
+        raise AccountRefusal(str(refusal) + " " + _requested(context, args, args.request_id) + ". Nothing was changed.")
+    unresolved = [(worker_id, entry) for worker_id, one in sorted(mapping.items()) for entry in one["unresolved"]]
+    if unresolved:
+        # Round 3 (U4): EVERY unresolved mapping is named here with ITS OWN
+        # remedy: the command proven to resolve it, or the plain statement
+        # that no supported command does and what to do instead.
+        raise AccountRefusal(
+            str(len(unresolved)) + " credential mapping" + (" does" if len(unresolved) == 1 else "s do") + " not resolve to a "
+            "broker account, so a worker could deliver " + name + " and escape the pause: " + "; ".join(
+                "worker " + worker_id + " maps credential reference " + repr(entry["reference"]) + " (" + entry["why"] + "): "
+                + ("register it with `" + entry["fix"] + "`" if entry["fix"] else str(entry["advice"]))
+                for worker_id, entry in unresolved)
+            + ". Then rerun " + _requested(context, args, args.request_id) + ". Nothing was changed.")
+    account_pause.record_identities(store, mapping, source="account pause")
+
+
+def _refrozen(context):
+    """Round 4 (U4'): A REGISTRY CHANGE RE-FREEZES the canonical accounts this
+    instance's workers deliver, in its Job store journal.
+
+    The scheduler's pause filter reads the frozen mapping, never a file. So
+    without this a worker held because its mapping was unresolved stayed held,
+    still naming a repair command already spent, until the stack restarted or
+    another account was paused. One journalled act, safe while the stack is
+    serving, written only when a mapping actually differs. Best effort: the
+    registry change is already made and receipted, an instance without a Job
+    store schedules nothing, and a serving deployment freezes again whenever
+    it composes."""
+    from baton_v12.job_manager import account_pause
+    from tools import account_identities
+
+    try:
+        store = _job_store(context, write=True)
+        if store is None:
+            return
+        try:
+            account_pause.record_identities(store, account_identities.of_instance(context.selector), source="account registry change")
+        finally:
+            store.close()
+    except Exception:                                        # noqa: BLE001
+        return
+
+
+def cmd_pause(context, args, stream, now, clock=None):
+    """`account pause` / `account resume`: one journalled act in this instance's Job store."""
+    from baton_v12.authority import Refusal
+    from baton_v12.contracts import ContractRefusal
+    from baton_v12.job_manager import account_pause
+    from tools import instance, project_catalog
+
+    name, verb = args.account, args.verb
+    if type(args.request_id) is not str or not args.request_id.strip() or len(args.request_id) > 256:
+        raise AccountRefusal("--request-id is " + command_errors.REQUEST_ID_HELP + "; rerun as "
+                             + _requested(context, args, _uuid()) + ". Nothing was changed.")
+    # Round 2: ONE request-id namespace for every `account` verb. An id that
+    # already names a file-receipt verb (add, remove, refresh) is not reused here.
+    filed = Receipts(context, args.request_id, None).held()
+    if filed is not None:
+        raise AccountRefusal("request " + repr(args.request_id) + " already names `account "
+                             + str((filed.get("selection") or {}).get("verb", "?")) + "`; this " + verb + " needs its own id: "
+                             "rerun as " + _requested(context, args, _uuid()) + ". Nothing was changed.")
+    try:
+        held = instance.read(context.selector)
+        instance.verify(held)
+        owner = project_catalog._authenticate(held, context.selector)
+        store = _job_store(context, write=True, clock=clock)
+        if store is None:
+            raise AccountRefusal(
+                "this instance has no Job store yet (" + instance.layout(held["destination"])["job_store"] + "), so it "
+                "schedules nothing and there is nothing to " + verb + "; finish installing it with its release's "
+                "`instance bootstrap`, then rerun " + _requested(context, args, args.request_id) + ". Nothing was changed.")
+        try:
+            replayed = store.operation_record(args.request_id) is not None
+            if verb == "pause" and not replayed:
+                _fresh_pause(context, args, store)
+            if verb == "pause":
+                record = account_pause.pause(store, owner, operation_id=args.request_id, account=name,
+                                             reason=args.reason, selector=context.selector)
+            else:
+                record = account_pause.resume(store, owner, operation_id=args.request_id, account=name,
+                                              selector=context.selector)
+        finally:
+            store.close()
+    except StoreInaccessible as failure:
+        raise AccountRefusal(str(failure) + ", so nothing was " + verb + "d. No `account` command changes file access: "
+                             "restore access to " + str(failure.place) + ", then rerun "
+                             + _requested(context, args, args.request_id) + ". Nothing was changed.")
+    except ContractRefusal as refusal:
+        if refusal.code != "operation-collision":
+            raise AccountRefusal(str(refusal.message) + ". Nothing was changed; no `account` command repairs this, so "
+                                 "fix what it names and rerun " + _requested(context, args, args.request_id))
+        raise AccountRefusal("request " + repr(args.request_id) + " already recorded a different act; this " + verb
+                             + " needs its own id: rerun as " + _requested(context, args, _uuid()) + ". Nothing was changed.")
+    except (Refusal, instance.InstanceRefusal) as refusal:
+        raise AccountRefusal(str(refusal) + " Nothing was changed; no `account` command repairs an instance, so fix "
+                             "what it names and rerun " + _requested(context, args, args.request_id))
+    actor = (record.get("actor") or {}).get("participant")
+    workers = ", ".join(record["workers"]) or "none yet (a worker added on it later is covered)"
+    if verb == "pause" and record["changed"]:
+        print("[" + name + "] paused for this instance at " + record["at"] + " by " + str(actor)
+              + (" (" + record["reason"] + ")" if record.get("reason") else "") + "; workers: " + workers, file=stream)
+        print("no new attempt is admitted on those workers; " + str(len(record["running"])) + " running attempt(s) finish "
+              "normally" + "".join("; " + str(one["run"]) + " " + str(one["phase"]) + " on " + str(one["worker_id"])
+                                   for one in record["running"]), file=stream)
+        print("the broker root and other instances are untouched; resume with `" + record["resume"] + "`", file=stream)
+    elif verb == "pause":
+        current = record["current"]
+        print("[" + name + "] already " + _paused_words(current) + "; nothing changed; resume with `"
+              + _resume_words(context, current) + "`", file=stream)
+    elif record["changed"]:
+        print("[" + name + "] resumed for this instance at " + record["at"] + " by " + str(actor) + " (it was paused since "
+              + str(record["ended"]["at"]) + " by " + str(record["ended"]["actor"]) + "); workers: " + workers
+              + " take new attempts again", file=stream)
+    else:
+        print("[" + name + "] is not paused for this instance; nothing changed", file=stream)
+    if replayed:
+        print("replayed request " + args.request_id + "; nothing was changed", file=stream)
+    return 0
+
+
+def _unjournalled(context, args):
+    """Round 2: the other direction of the one request-id namespace. A FRESH
+    file-receipt request (add, remove, refresh) refuses an id this instance's
+    Job store journal already recorded (`account pause` / `account resume`
+    keep theirs there). An instance with no Job store has journalled nothing.
+    A Job store that cannot be read refuses too: the id cannot be shown unused."""
+    import shlex
+
+    words = ["account", args.verb, *([args.account] if hasattr(args, "account") else sorted(args.accounts)),
+             "--instance", context.selector,
+             *(("--broker-root", args.broker_root) if getattr(args, "broker_root", None) else ())]
+    rerun = "`" + command_errors.installed_line([shlex.quote(word) for word in (*words, "--request-id", _uuid())]) + "`"
+    from baton_v12.contracts import ContractRefusal
+    from baton_v12.worker_manager import boundaries
+
+    try:
+        boundaries.identity(args.request_id, "an operation identity")
+    except ContractRefusal:
+        return  # not a journal identity at all: no journalled request can hold it
+    try:
+        store = _job_store(context, write=False)
+        if store is None:
+            return
+        try:
+            found = store.operation_record(args.request_id)
+        finally:
+            store.close()
+    except StoreInaccessible as failure:
+        raise AccountRefusal("request " + repr(args.request_id) + " cannot be shown unused: " + str(failure) + ", and it "
+                             "would keep the `account pause` and `account resume` requests. No `account` command changes "
+                             "file access: restore access to " + str(failure.place) + ", then rerun " + rerun
+                             + ". Nothing was changed.")
+    except Exception as failure:                             # noqa: BLE001
+        raise AccountRefusal("request " + repr(args.request_id) + " cannot be shown unused: this instance's Job store, "
+                             "which keeps the `account pause` and `account resume` requests, exists but could not be "
+                             "read (" + str(failure) + "). No `account` command repairs a Job store; once it reads again "
+                             "rerun " + rerun + ". Nothing was changed.")
+    if found is not None:
+        raise AccountRefusal("request " + repr(args.request_id) + " is already recorded in this instance's Job store "
+                             "journal (" + str(found["kind"]) + "); this `account " + args.verb + "` needs its own id: "
+                             "rerun as " + rerun + ". Nothing was changed.")
+
+
 # -- the parser and the entry -------------------------------------------------
 
 
@@ -514,12 +838,13 @@ def parser():
     verbs = held.add_subparsers(dest="verb", required=True, metavar="VERB")
     for verb, purpose in VERBS.items():
         one = verbs.add_parser(verb, help=purpose, description=purpose,
-                               usage="%(prog)s" + (" ACCOUNT" if verb in ("add", "login", "remove") else
+                               usage="%(prog)s" + (" ACCOUNT" if verb in ("add", "login", "remove", *PAUSE_VERBS) else
                                                    " [ACCOUNT ...]" if verb in ("check", "refresh") else "")
                                + " --instance I" + (" [--broker-root P]" if verb == "add" else "")
                                + (" [--force]" if verb == "login" else "")
-                               + (" --request-id ID" if verb in ("add", "remove", "refresh") else ""))
-        if verb in ("add", "login", "remove"):
+                               + (" [--reason TEXT]" if verb == "pause" else "")
+                               + (" --request-id ID" if verb in ("add", "remove", "refresh", *PAUSE_VERBS) else ""))
+        if verb in ("add", "login", "remove", *PAUSE_VERBS):
             one.add_argument("account", metavar="ACCOUNT")
         elif verb in ("check", "refresh"):
             one.add_argument("accounts", metavar="ACCOUNT", nargs="*")
@@ -530,7 +855,9 @@ def parser():
                                   "$BATON_BROKER_ROOT, else ~/.config/baton/broker)")
         if verb == "login":
             one.add_argument("--force", action="store_true", help="log this account in again even if it is healthy")
-        if verb in ("add", "remove", "refresh"):
+        if verb == "pause":
+            one.add_argument("--reason", default=None, metavar="TEXT", help="optional free text recorded with the pause")
+        if verb in ("add", "remove", "refresh", *PAUSE_VERBS):
             command_errors.request_id(one, required=True)
     return held
 
@@ -540,8 +867,11 @@ def main(argv=None, *, stream=None, refresher=None, opener=None, clock=None):
     args = parser().parse_args(list(sys.argv[1:] if argv is None else argv))
     for name in ([args.account] if hasattr(args, "account") else getattr(args, "accounts", [])):
         _name(name)
-    context = Context(args.instance, getattr(args, "broker_root", None))
     now = (clock or time.time)()
+    if args.verb in PAUSE_VERBS:
+        # 05U: the Job store journal is this request's receipt and replay; the registry is not loaded.
+        return cmd_pause(Selected(args.instance), args, stream, now)
+    context = Context(args.instance, getattr(args, "broker_root", None))
     verbs = {"list": cmd_list, "check": cmd_check, "add": cmd_add, "remove": cmd_remove, "login": cmd_login,
              "refresh": lambda *a: cmd_refresh(*a, refresher=refresher, opener=opener, clock=clock)}
     if not hasattr(args, "request_id"):
@@ -553,8 +883,11 @@ def main(argv=None, *, stream=None, refresher=None, opener=None, clock=None):
     replayed = receipts.replayed(stream)
     if replayed is not None:
         return replayed
+    _unjournalled(context, args)
     tee = _Tee(stream)
     code = verbs[args.verb](context, args, tee, now)
+    if code == 0 and args.verb in ("add", "remove"):
+        _refrozen(context)
     if code == 0:
         receipts.keep(code, tee.lines())
     return code

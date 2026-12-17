@@ -2000,7 +2000,9 @@ def check_analysis_seam(seam, *, what="a configured analysis seam"):
             "destination": boundaries.text(
                 seam.destination, f"{what}'s owner destination"),
             "launch": boundaries.capability(
-                seam.launch, f"{what}'s analysis launch")}
+                seam.launch, f"{what}'s analysis launch"),
+            # 05U: the optional account-pause gate of a fresh dispatch.
+            "gate": getattr(seam, "admission_gate", None)}
 
 
 def _analysis_record(*, act, stage_id, failure_key, outcome, detail=None):
@@ -2205,6 +2207,17 @@ def _dispatching(store, seam, key, intent, now):
                  f"dispatched; queue time is included in that bound"))
     _failure, fixed = _fixed_input(store, control, key)
     attempt_id = analysis_attempt_id(key)
+    # 05U: A PAUSED ACCOUNT STARTS NO NEW ANALYSIS. The gate is one journalled
+    # act in this store and it comes BEFORE the dispatch intent, so a refused
+    # analysis keeps `analysis-intended` and is asked again next tick (its
+    # Job deadline still bounds the wait); an already dispatched analysis is
+    # never asked.
+    if seam.get("gate") is not None:
+        # Round 3 (U3): the gate is told whose wait this is, so a refusal is
+        # recorded as this failure's WAITING cause. The fence and the Job
+        # deadline above were answered FIRST: a paused analysis still expires
+        # and is delivered to the owner (REC-8).
+        seam["gate"](attempt_id, job_id=intent["job_id"], stage_id=intent["stage_id"], failure_key=key)
     admit_dispatch(store, control, key=key, analysis_attempt_id=attempt_id,
                    now=now)
     # THE EXTERNAL EFFECT, LAST. The seam owns the worker, the provider and
@@ -2287,7 +2300,14 @@ def _delivering(store, seam, key, intent, now, disposition=None):
             why=(f"the dispatched analysis froze its result "
                  f"{name_value(frozen['disposition'])}; its partial evidence "
                  f"is preserved and no replacement is ordered"))
-    if reconciled["state"] == "unknown":
+    # 05U round 4 (U4'): AN UNACCOUNTED DISPATCH WITH PROVEN NON-DELIVERY IS NOT UNKNOWN. The account gate
+    # refuses a delivery before anything is ordered and journals that refusal in this store; while it is the
+    # newest thing recorded about this attempt's delivery, nothing was launched, so the pass re-enters the
+    # same execution (clause 4) instead of holding until expiry. A passing gate journals its clearance before
+    # it delivers, so a turn that may have been launched afterwards is unknown again.
+    from . import account_pause
+    undelivered = reconciled["state"] == "unknown" and account_pause.undelivered(store, reconciled["analysis_attempt_id"])
+    if reconciled["state"] == "unknown" and not undelivered:
         if not expiry_reached(intent, now):
             return [_analysis_record(
                 act="deliver", stage_id=intent["stage_id"], failure_key=key,
@@ -2296,7 +2316,8 @@ def _delivering(store, seam, key, intent, now, disposition=None):
             store, seam, key, outcome="analysis-unknown-cessation", now=now,
             why=reconciled["why"])
     fenced = _fenced(store, intent["job_id"],
-                     "while its analysis was running")
+                     "while its analysis delivery was held on its account selection; nothing was delivered" if undelivered
+                     else "while its analysis was running")
     if fenced is not None:
         return _delivering_endpoint(store, seam, key, now=now, **fenced)
     if expiry_reached(intent, now):
@@ -2305,7 +2326,8 @@ def _delivering(store, seam, key, intent, now, disposition=None):
             why=(f"the analysis admitted at "
                  f"{intent['deadlines']['admitted_at']} reached its "
                  f"{intent['deadlines']['job_seconds']}-second Job deadline "
-                 f"{intent['deadlines']['job_deadline_at']} mid-turn"))
+                 f"{intent['deadlines']['job_deadline_at']} "
+                 + ("while its delivery was held on its account selection; nothing was delivered" if undelivered else "mid-turn")))
     _failure, fixed = _fixed_input(store, control, key)
     seam["launch"](attempt_id=reconciled["analysis_attempt_id"],
                    document=fixed, intent=intent)

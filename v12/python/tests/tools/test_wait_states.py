@@ -12,6 +12,36 @@ from tests.tools import test_job_tui as tui, test_native_handoffs as native
 from tools import job_observation, job_tui, job_viewer, stack
 
 
+class _Terminal:
+    """The curses attributes `paint` uses."""
+    A_NORMAL, A_REVERSE, A_BLINK, A_BOLD, A_UNDERLINE = 0, 1, 2, 4, 8
+    error = RuntimeError
+
+
+class _Window:
+    """A curses window capture: `addnstr` writes at most n code points and,
+    like curses, may not put more than the window's cells on one row."""
+
+    def __init__(self, rows, columns):
+        self.columns = columns
+        self.rows = [""] * rows
+
+    def erase(self):
+        self.rows = [""] * len(self.rows)
+
+    def addnstr(self, row, column, text, n, attribute):
+        written = text[:n]
+        if job_tui.cells(written) > self.columns:
+            raise AssertionError("more cells than the window row holds: " + written)
+        self.rows[row] = written
+
+    def addstr(self, row, column, text, attribute):
+        pass
+
+    def refresh(self):
+        pass
+
+
 class WaitStates(scheduling.PoolCase, tui.Case):
     def publish(self, doc):
         settings = {"BATON_V12_JOB_STORE": self.job_path,
@@ -293,6 +323,332 @@ class ImpossibleAdmission(scheduling.PoolCase, tui.Case):
         self.assertEqual(retired["filter"], "retired-workers")
         self.assertFalse(any("reopen" in fix for fix in retired["fixes"]))
 
+    def test_only_eligible_reviewer_locked_is_a_decision_naming_the_unlock_in_every_surface(self):
+        """02Y: a locked worker takes no new admission; when only locked
+        workers fit, the Run is a DECISION naming the lock and its unlock."""
+        from baton_v12.authority.catalog import _Owner
+        from baton_v12.job_manager import worker_lock
+        review = self.shape(review_profiles=("review-codex",), reviewers=(("review-claude", "claude"), ("review-codex-1", "codex")))
+        import shlex
+        from unittest import mock
+        from tests.tools import test_cli_help as cli
+        owner = _Owner(fixtures.UUID, "fixture.owner", "principal:owner", 0, (str(self.root),))
+        # 02Y R2: a valid path with Unicode, a backslash and a space reaches every surface VERBATIM.
+        selector = str(self.root) + "/zażółć \\ dir/instance.json"
+        with mock.patch.object(worker_lock, "selector_of", lambda store: selector):
+            worker_lock.lock(self.jobs, owner, operation_id="lock", worker_id="review-codex-1", reason="codex weekly limit")
+            impossible = scheduler.admission_impossible(self.jobs, review)
+            doc = status(self.jobs, fixtures.FakeOperations(), observed_at=tui.NOW)
+        self.assertEqual(impossible["filter"], "locked-workers")
+        unlock = shlex.join(["baton-v12-stack", "pool", "unlock", "review-codex-1", "--instance", selector, "--request-id",
+                             worker_lock.request_id("pool", "unlock", "review-codex-1", "lock")])
+        self.assertEqual(impossible["fixes"], [unlock])
+        # The printed fix is what the installed parsers take, as written.
+        self.assertEqual(cli.invocation_problems(shlex.split(unlock)[1:], cli.installed_leaves()), [])
+        self.assertEqual(shlex.split(unlock)[shlex.split(unlock).index("--instance") + 1], selector)
+        self.assertNotIn("QUEUED", json.dumps(tui.seen(doc, "04D")))
+        self.surfaces(doc, "04D", "DECISION", "eligible workers locked",
+                      ["review-codex-1 locked: codex weekly limit", unlock])
+        worker_lock.unlock(self.jobs, owner, operation_id="unlock", worker_id="review-codex-1")
+        self.assertIsNone(scheduler.admission_impossible(self.jobs, review))
+        self.assertEqual(scheduler.reserve(self.jobs, review)["worker_id"], "review-codex-1")
+
+    def test_each_alternative_fix_is_its_own_line_in_every_surface(self):
+        """02Y R2: alternatives are never joined into one pasteable line (no
+        `;` or `|` between two acts); each is shown and numbered separately."""
+        from baton_v12.authority.catalog import _Owner
+        from baton_v12.job_manager import worker_lock
+        from unittest import mock
+        review = self.shape(review_profiles=("review-codex",))
+        owner = _Owner(fixtures.UUID, "fixture.owner", "principal:owner", 0, (str(self.root),))
+        selector = str(self.root) + "/instance.json"
+        with mock.patch.object(worker_lock, "selector_of", lambda store: selector):
+            worker_lock.lock(self.jobs, owner, operation_id="lock-1", worker_id="review-codex-1", reason="limit one")
+            worker_lock.lock(self.jobs, owner, operation_id="lock-2", worker_id="review-codex-2", reason="limit two")
+            impossible = scheduler.admission_impossible(self.jobs, review)
+            with self.assertRaises(ContractRefusal) as caught:
+                scheduler.reserve(self.jobs, review)
+            doc = status(self.jobs, fixtures.FakeOperations(), observed_at=tui.NOW)
+        self.assertEqual(len(impossible["fixes"]), 2)
+        for fix in impossible["fixes"]:
+            self.assertNotIn("; ", fix)
+            self.assertNotIn(" | ", fix)
+        # The reservation refusal lists the same alternatives, one per numbered line.
+        self.assertIn("run exactly ONE of these:\n  1. " + impossible["fixes"][0] + "\n  2. " + impossible["fixes"][1],
+                      caught.exception.message)
+        job = next(one for one in doc["jobs"] if one["job_id"] == "04D")
+        self.assertEqual(job_observation.impossible_commands(self.stage_of(doc, "04D")["admission_impossible"], job),
+                         impossible["fixes"])
+        published = self.surfaces(doc, "04D", "DECISION", "eligible workers locked", impossible["fixes"])
+        snapshot = job_viewer.Snapshot(published, received_at=0)
+        for line in job_viewer.render_list(snapshot, now=0, wall_now=tui.EPOCH):
+            self.assertFalse(all(fix in line for fix in impossible["fixes"]), line)
+
+    def test_a_command_wider_than_the_viewport_is_hard_wrapped_by_display_cells_and_rejoins_exactly(self):
+        """02Y R3/R4: a quoted selector wider than the terminal, with double-width
+        and combining characters, is never clipped: every painted line fits the
+        terminal in DISPLAY CELLS, a note says it is one command, and the painted
+        pieces joined with nothing are the command."""
+        from baton_v12.authority.catalog import _Owner
+        from baton_v12.job_manager import worker_lock
+        from unittest import mock
+        review = self.shape(review_profiles=("review-codex",))
+        owner = _Owner(fixtures.UUID, "fixture.owner", "principal:owner", 0, (str(self.root),))
+        selector = str(self.root) + "/" + "長いインスタンス名ｆｕｌｌ e\u0301 " * 6 + "/instance.json"
+        with mock.patch.object(worker_lock, "selector_of", lambda store: selector):
+            worker_lock.lock(self.jobs, owner, operation_id="lock-1", worker_id="review-codex-1", reason="limit one")
+            worker_lock.lock(self.jobs, owner, operation_id="lock-2", worker_id="review-codex-2", reason="limit two")
+            fixes = scheduler.admission_impossible(self.jobs, review)["fixes"]
+            doc = status(self.jobs, fixtures.FakeOperations(), observed_at=tui.NOW)
+        self.assertTrue(all(job_tui.cells(fix) > 100 and len(fix) < job_tui.cells(fix) for fix in fixes))
+        session = tui.Case.session(self, self.publish(doc))
+        self.addCleanup(session.close)
+        tui.read(session)
+        while session.state.job_id != "04D":
+            session.key("down")
+        session.key("open")
+        painted = session.frame(200, 100).lines
+        self.assertTrue(all(job_tui.cells(line) <= 100 for line in painted),
+                        [line for line in painted if job_tui.cells(line) > 100])
+        self.assertIn(job_tui.OVERFLOW_NOTE[:40], "\n".join(painted))
+        text = "".join(painted)
+        for fix in fixes:
+            self.assertIn(fix, text)  # the visible pieces, joined with nothing, are the command
+        self.assertFalse(hasattr(job_tui, "leave"))
+        self.assertEqual(job_tui.cells("長ｆe\u0301"), 5)
+        # R5: the PAINTED window, not only the frame: what curses receives keeps
+        # every visible cell of every line, combining marks included.
+        window = _Window(200, 100)
+        job_tui.paint(window, session.frame(200, 100), 100, _Terminal)
+        self.assertEqual(window.rows[:len(painted)], list(painted))
+        for fix in fixes:
+            self.assertIn(fix, "".join(window.rows))
+        marked = "e\u0301" * 100  # 100 cells, 200 code points
+        window = _Window(1, 100)
+        job_tui.paint(window, job_tui.Frame((marked + "TAIL",), None, None), 100, _Terminal)
+        self.assertEqual(window.rows, [marked])
+
+    def paused_pool(self):
+        """05U: the 04D pool with the identities a release freezes: one account per reviewer."""
+        accounts = {"impl-claude": ("anthropic", "claude-main"), "review-claude": ("anthropic", "claude-main"),
+                    "review-codex-1": ("openai", "codex-one"), "review-codex-2": ("openai", "codex-two")}
+        pool = self.pool_of((("review-claude", "claude"), ("review-codex-1", "codex"), ("review-codex-2", "codex")))
+        for worker in pool["workers"]:
+            vendor, account = accounts[worker["worker_id"]]
+            worker["identity"] = {"vendor": vendor, "family": None, "model": None, "account": account,
+                                  "worker": worker["worker_id"]}
+        return pool
+
+    def test_only_paused_reviewers_is_waiting_with_the_account_and_resume_in_every_surface(self):
+        """05U: a Run whose only eligible workers are paused shows WAITING (not
+        DECISION, not a silent QUEUED) with `account <A> is paused` and the
+        exact resume command; reviewer diversity is respected throughout."""
+        import shlex
+        from unittest import mock
+        from baton_v12.authority.catalog import _Owner
+        from baton_v12.job_manager import account_pause, worker_lock
+        from tests.tools import test_cli_help as cli
+        review = self.shape(review_profiles=("review-claude", "review-codex"))
+        self.activate(self.paused_pool())
+        owner = _Owner(fixtures.UUID, "fixture.owner", "principal:owner", 0, (str(self.root),))
+        # A valid selector with Unicode, a backslash and a space reaches every surface VERBATIM.
+        selector = str(self.root) + "/zażółć \\ dir/instance.json"
+        with mock.patch.object(worker_lock, "selector_of", lambda store: selector):
+            account_pause.pause(self.jobs, owner, operation_id="pause-one", account="codex-one", reason="weekly limit")
+            # Another eligible reviewer exists: scheduling uses it, and nothing waits on the pause.
+            other = scheduler.capacity_wait(self.jobs, review)
+            usable = account_pause.admissible(self.jobs, review, scheduler._eligible_workers(self.jobs, review, None)[2])
+            account_pause.pause(self.jobs, owner, operation_id="pause-two", account="codex-two")
+            # Both cross-vendor reviewers are paused. The unpaused same-vendor reviewer is
+            # NOT used (required diversity), so the Run legitimately waits on the pauses.
+            with self.assertRaises(ContractRefusal) as caught:
+                scheduler.reserve(self.jobs, review)
+            manager._defer(self.jobs, dict(review, act="admit"), dict(category=caught.exception.category,
+                           code=caught.exception.code, message=caught.exception.message))
+            doc = status(self.jobs, fixtures.FakeOperations(), observed_at=tui.NOW)
+        self.assertIsNone(other)
+        self.assertEqual([one["worker_id"] for one in usable], ["review-codex-2"])
+        resumes = [shlex.join(["baton-v12-stack", "account", "resume", account, "--instance", selector, "--request-id",
+                               worker_lock.request_id("account", "resume", account, operation)])
+                   for account, operation in (("codex-one", "pause-one"), ("codex-two", "pause-two"))]
+        stage = self.stage_of(doc, "04D")
+        self.assertEqual(stage["state"], "queued")
+        self.assertEqual((stage["capacity_wait"]["state"], stage["capacity_wait"]["fixes"]), ("WAITING", resumes))
+        self.assertEqual(stage["capacity_wait"]["workers"], ["review-codex-1", "review-codex-2"])
+        self.assertFalse(stage.get("admission_impossible"))
+        for resume in resumes:
+            self.assertEqual(cli.invocation_problems(shlex.split(resume)[1:], cli.installed_leaves()), [])
+            self.assertEqual(shlex.split(resume)[shlex.split(resume).index("--instance") + 1], selector)
+        view = tui.seen(doc, "04D")
+        self.assertEqual((view["headline"], view["headline_reason"]),
+                         ("WAITING", "account codex-one is paused; account codex-two is paused"))
+        self.assertNotIn("DECISION", json.dumps(view))
+        self.assertNotIn("QUEUED", json.dumps(view))
+        self.assertEqual(job_observation.decision_actions(next(one for one in doc["jobs"] if one["job_id"] == "04D"),
+                                                          view["phases"]), [])
+        self.surfaces(doc, "04D", "WAITING", "account codex-one is paused",
+                      ["WAITING; account paused",
+                       "account codex-one is paused (by fixture.owner at " + fixtures.NOW + ": weekly limit)",
+                       "account codex-two is paused (by fixture.owner at " + fixtures.NOW + ")", *resumes])
+        # Resuming one account is enough: the wait ends and the stage is admitted on it.
+        account_pause.resume(self.jobs, owner, operation_id="resume-two", account="codex-two")
+        fresh = status(self.jobs, fixtures.FakeOperations(), observed_at=tui.NOW)
+        self.assertIsNone(self.stage_of(fresh, "04D")["capacity_wait"])
+        self.assertEqual(tui.seen(fresh, "04D")["headline"], "QUEUED")
+        self.assertEqual(scheduler.reserve(self.jobs, review)["worker_id"], "review-codex-2")
+
+    def test_a_published_wait_without_a_command_says_so_and_a_busy_pool_keeps_its_wording(self):
+        """05U: where the store names no installed instance the WAITING detail
+        explains instead of printing a template; ordinary capacity is unchanged."""
+        doc = tui.document(tui.queued_job("paused"), tui.queued_job("busy"))
+        paused = doc["jobs"][0]["stages"][0]
+        paused["capacity_wait"] = dict(state="WAITING", reason="account codex-one is paused", workers=["w"], fixes=[],
+                                       detail="account codex-one is paused (by fixture.owner at " + fixtures.NOW + ")",
+                                       paused=[dict(account="codex-one", at=fixtures.NOW, actor="fixture.owner", reason=None,
+                                                    operation_id="p", resume=None)],
+                                       causes=[dict(kind="account-paused", reason="account codex-one is paused", fix=None,
+                                                    detail="account codex-one is paused (by fixture.owner at " + fixtures.NOW + ")")])
+        doc["jobs"][1]["stages"][0]["capacity_wait"] = dict(state="WAITING", reason="Waiting for worker capacity", workers=["w"])
+        view = tui.seen(doc, "paused")
+        self.assertEqual((view["headline"], view["headline_reason"]), ("WAITING", "account codex-one is paused"))
+        facts = view["phases"][0]["facts"]
+        self.assertIn("Resume: no command is printed here; run `account resume` for the named account on this instance", facts)
+        self.assertFalse(any("<" in fact for fact in facts), facts)
+        busy = tui.seen(doc, "busy")
+        self.assertEqual((busy["headline"], busy["headline_reason"]), ("WAITING", "Waiting for worker capacity"))
+        self.assertEqual(busy["phases"][0]["position"], "WAITING; worker capacity")
+
+    def test_a_wait_is_a_list_of_causes_and_each_cause_keeps_its_own_fix_in_every_surface(self):
+        """05U round 2 (review item 7): WAITING is rendered from the
+        observation's `causes`, one remedy per cause, so another owner's
+        remedy (05J's temp-space reservation edits this same renderer) sits
+        beside the account's resume and neither replaces the other. The
+        second cause here is a STAND-IN for such a remedy: an unknown kind
+        with its own command."""
+        doc = tui.document(tui.queued_job("two"), tui.queued_job("busy"))
+        resume = "baton-v12-stack account resume codex-one --instance /srv/i/instance.json --request-id 11111111-1111-5111-8111-111111111111"
+        other = "baton-v12-stack pool drain-status --instance /srv/i/instance.json"
+        stage = doc["jobs"][0]["stages"][0]
+        stage["capacity_wait"] = dict(
+            state="WAITING", reason="account codex-one is paused", workers=["w"], fixes=[resume, other],
+            detail="account codex-one is paused (by fixture.owner at " + fixtures.NOW + ")",
+            causes=[dict(kind="account-paused", reason="account codex-one is paused", fix=resume,
+                         detail="account codex-one is paused (by fixture.owner at " + fixtures.NOW + ")"),
+                    dict(kind="stand-in-remedy", reason="another resource is held", fix=other,
+                         detail="another resource is held by Run 04Z"),
+                    dict(kind="account-unresolved", reason="worker w has an unresolved credential mapping", fix=None,
+                         detail="worker w maps credential reference odd, which is not resolved to a broker account")])
+        doc["jobs"][1]["stages"][0]["capacity_wait"] = dict(state="WAITING", reason="Waiting for worker capacity", workers=["w"])
+        self.assertEqual([(one["kind"], one["fix"]) for one in job_observation.wait_causes(stage)],
+                         [("account-paused", resume), ("stand-in-remedy", other), ("account-unresolved", None)])
+        view = tui.seen(doc, "two")
+        self.assertEqual((view["headline"], view["headline_reason"]), ("WAITING", "account codex-one is paused"))
+        self.assertEqual(view["phases"][0]["position"], "WAITING; account paused")
+        facts = view["phases"][0]["facts"]
+        at = facts.index("WAITING: account codex-one is paused (by fixture.owner at " + fixtures.NOW + ")")
+        # Each cause, then ITS fix as its own verbatim command fact; a cause with no command says so.
+        self.assertEqual(facts[at:at + 6], [
+            "WAITING: account codex-one is paused (by fixture.owner at " + fixtures.NOW + ")", job_observation.COMMAND_FACT + resume,
+            "WAITING: another resource is held by Run 04Z", job_observation.COMMAND_FACT + other,
+            "WAITING: worker w maps credential reference odd, which is not resolved to a broker account",
+            "Fix: no supported command is printed for this cause"])
+        self.surfaces(doc, "two", "WAITING", "account codex-one is paused",
+                      ["WAITING; account paused", "another resource is held by Run 04Z", resume, other])
+        # Ordinary busy capacity is the one cause that names nothing and has no fix: its wording is unchanged.
+        busy = doc["jobs"][1]["stages"][0]
+        self.assertEqual(job_observation.wait_causes(busy),
+                         [dict(kind="capacity", reason="Waiting for worker capacity", detail="Waiting for worker capacity", fix=None)])
+        self.assertIsNone(job_observation.wait_reason(busy))
+        self.assertEqual(job_observation.wait_facts(busy), ["WAITING: Waiting for worker capacity"])
+        self.assertEqual(job_observation.wait_causes(dict(busy, capacity_wait=None)), [])
+
+    def test_a_held_attempt_and_a_mixed_wait_say_waiting_with_the_resume_in_every_surface(self):
+        """05U round 3 (rule U3). Two waits round 2 did not show: an attempt
+        that takes no pool reservation, held on a phase that is NOT queued
+        (the projection marks it with `attempt`), and busy capacity beside a
+        paused account (a `capacity` cause first, then the account's)."""
+        doc = tui.document(tui.running_job("judged"), tui.queued_job("mixed"), tui.running_job("moving"))
+        resume = "baton-v12-stack account resume codex-one --instance /srv/i/instance.json --request-id 11111111-1111-5111-8111-111111111111"
+        paused = "account codex-one is paused (by fixture.owner at " + fixtures.NOW + ")"
+        held = "derived-result judgment on worker judge-a: " + paused
+        judged = doc["jobs"][0]["stages"][0]
+        judged["capacity_wait"] = dict(
+            state="WAITING", reason="account codex-one is paused", workers=["judge-a"], fixes=[resume], detail=held,
+            attempt=dict(attempt_id="judgment-1", role="derived-result judgment", worker_id="judge-a"),
+            causes=[dict(kind="account-paused", reason="account codex-one is paused", fix=resume, detail=held)])
+        busy = "every worker that could take it now and is not paused is busy (w)"
+        mixed = doc["jobs"][1]["stages"][0]
+        mixed["capacity_wait"] = dict(
+            state="WAITING", reason="Waiting for worker capacity; account codex-one is paused", workers=["v", "w"], fixes=[resume],
+            detail=busy + "; " + paused,
+            causes=[dict(kind="capacity", reason="Waiting for worker capacity", fix=None, detail=busy),
+                    dict(kind="account-paused", reason="account codex-one is paused", fix=resume, detail=paused)])
+        # The held attempt: its phase is running by its own word, and the Run is WAITING with the resume.
+        self.assertEqual(job_observation.attempt_wait(judged)["role"], "derived-result judgment")
+        self.assertTrue(job_observation.waits_now(judged, "running"))
+        view = tui.seen(doc, "judged")
+        self.assertEqual((view["headline"], view["headline_reason"]), ("WAITING", "account codex-one is paused"))
+        self.assertNotIn("WAITING", view["phases"][0]["position"])
+        facts = view["phases"][0]["facts"]
+        self.assertEqual(facts[facts.index("WAITING: " + held) + 1], job_observation.COMMAND_FACT + resume)
+        self.surfaces(doc, "judged", "WAITING", "account codex-one is paused", [held, resume])
+        # The mixed wait: capacity is its position, and the paused account is named with its own command.
+        self.assertIsNone(job_observation.attempt_wait(mixed))
+        view = tui.seen(doc, "mixed")
+        self.assertEqual((view["headline"], view["headline_reason"]),
+                         ("WAITING", "Waiting for worker capacity; account codex-one is paused"))
+        self.assertEqual(view["phases"][0]["position"], "WAITING; worker capacity")
+        facts = view["phases"][0]["facts"]
+        at = facts.index("WAITING: " + busy)
+        self.assertEqual(facts[at:at + 3], ["WAITING: " + busy, "WAITING: " + paused, job_observation.COMMAND_FACT + resume])
+        self.surfaces(doc, "mixed", "WAITING", "Waiting for worker capacity", ["WAITING; worker capacity", paused, resume])
+        # A Run nothing holds keeps its own word, and a running phase without the mark is not a wait.
+        self.assertEqual(tui.seen(doc, "moving")["headline"], "IN PROGRESS")
+        unmarked = dict(judged, capacity_wait={key: value for key, value in judged["capacity_wait"].items() if key != "attempt"})
+        self.assertFalse(job_observation.waits_now(unmarked, "running"))
+
+    def test_a_delivery_held_by_a_changed_mapping_says_so_in_every_surface(self):
+        """05U round 4 (rule U4'). The durable diagnostic of a delivery the
+        gate refused (the cause kind `account-changed`) is WAITING in status,
+        the TUI and the viewer, with the expected and the actual identity, and
+        with its repair command verbatim when one is proven."""
+        doc = tui.document(tui.running_job("moved"), tui.running_job("repairable"))
+        repair = "baton-v12-stack account add claude-one --instance /srv/i/instance.json --request-id 22222222-2222-5222-8222-222222222222"
+
+        def changed(worker, now, tail, fix):
+            reason = "worker " + worker + "'s account mapping changed"
+            detail = ("pool worker on worker " + worker + ": admitted at " + fixtures.NOW + " on worker " + worker + " delivering broker "
+                      "account claude-one, and worker " + worker + " now delivers " + now + "; nothing was delivered (refused before "
+                      "the runtime start); " + tail)
+            return reason, detail, dict(
+                state="WAITING", reason=reason, detail=detail, workers=[worker], paused=[], fixes=[fix] if fix else [],
+                attempt=dict(attempt_id="attempt-1", role="pool worker", worker_id=worker),
+                causes=[dict(kind="account-changed", reason=reason, detail=detail, fix=fix,
+                             expected=dict(worker_id=worker, accounts=["claude-one"], unresolved=[]),
+                             actual=dict(worker_id=worker, accounts=[], unresolved=[]))])
+
+        reason, detail, doc["jobs"][0]["stages"][0]["capacity_wait"] = changed(
+            "w-a", "broker account codex-one", "no supported command points a credential reference at another broker account: make "
+            "worker w-a deliver broker account claude-one again and this attempt continues", None)
+        view = tui.seen(doc, "moved")
+        self.assertEqual((view["headline"], view["headline_reason"]), ("WAITING", reason))
+        facts = view["phases"][0]["facts"]
+        self.assertEqual(facts[facts.index("WAITING: " + detail) + 1], "Fix: no supported command is printed for this cause")
+        self.surfaces(doc, "moved", "WAITING", reason, ["delivering broker account claude-one", "now delivers broker account codex-one",
+                                                        "nothing was delivered"])
+        reason, detail, doc["jobs"][1]["stages"][0]["capacity_wait"] = changed(
+            "w-b", "an unresolved credential mapping (reference claude-one)", "repair it with `" + repair + "`", repair)
+        view = tui.seen(doc, "repairable")
+        self.assertEqual((view["headline"], view["headline_reason"]), ("WAITING", reason))
+        facts = view["phases"][0]["facts"]
+        self.assertEqual(facts[facts.index("WAITING: " + detail) + 1], job_observation.COMMAND_FACT + repair)
+        self.surfaces(doc, "repairable", "WAITING", reason, ["an unresolved credential mapping (reference claude-one)", repair])
+        # A QUEUED phase held this way names the cause in its position too (the cause's own label, not "worker capacity").
+        doc = tui.document(tui.queued_job("held"))
+        reason, detail, doc["jobs"][0]["stages"][0]["capacity_wait"] = changed("w-c", "broker account codex-one", "restore it", None)
+        view = tui.seen(doc, "held")
+        self.assertEqual((view["headline"], view["phases"][0]["position"]), ("WAITING", "WAITING; account mapping changed"))
+
     def test_every_named_fix_parses_through_the_installed_parsers(self):
         """05B review: each command a decision or the creation refusal names
         is one the installed router and the leaf's own parser accept as
@@ -303,7 +659,7 @@ class ImpossibleAdmission(scheduling.PoolCase, tui.Case):
         impossible = scheduler.admission_impossible(self.jobs, review)
         doc = status(self.jobs, fixtures.FakeOperations(), observed_at=tui.NOW)
         shown = job_observation.impossible_commands(impossible, next(one for one in doc["jobs"] if one["job_id"] == "04D"))
-        commands = [*scheduler.fix_spellings(), *impossible["fixes"], *shown.split("; "),
+        commands = [*scheduler.fix_spellings(), *impossible["fixes"], *shown,
                     " ".join(DeploymentDerivation.add_reviewer_words())]
         self.assertGreaterEqual(len(commands), 10)
         leaves = cli.installed_leaves()

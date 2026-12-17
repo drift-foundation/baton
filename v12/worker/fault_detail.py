@@ -14,6 +14,8 @@ REFUSAL_MODULES = {
     "DeclarationRefusal": "claude_agent", "WorkloadRefusal": "integration_workload",
     "BundleRefusal": "integration_contract", "PreparationRefusal": "reconciliation_task",
     "AdapterDeclarationRefusal": "adapter_refusal",
+    # 05J: an operator (capacity) fault, never a provider or library one.
+    "TempSpaceRefusal": "claude_agent",
 }
 LINE_HEAD_MOVED = "line-head-moved"
 ENTRY_NOT_ANCESTOR = "entry-not-ancestor"
@@ -21,7 +23,11 @@ INVALID_RESPONSE = "invalid-provider-response"
 CONTEXT_LABEL = "context-label-invalid"
 CONTEXT_RECEIPT = "context-receipt-invalid"
 ATTRIBUTION = "provider-attribution-invalid"
-REASONS = frozenset((ENTRY_NOT_ANCESTOR, LINE_HEAD_MOVED, INVALID_RESPONSE, CONTEXT_LABEL, CONTEXT_RECEIPT, ATTRIBUTION))
+TEMP_SPACE = "temp-space"
+REASONS = frozenset((ENTRY_NOT_ANCESTOR, LINE_HEAD_MOVED, INVALID_RESPONSE, CONTEXT_LABEL, CONTEXT_RECEIPT, ATTRIBUTION, TEMP_SPACE))
+# The refusal classes allowed to carry a reason code, and the one code a
+# temp-space refusal carries.
+REASONED = ("TaskRefusal", "TempSpaceRefusal")
 MEMBERS = ("schema", "session", "attempt_id", "sequence_id", "command_digest", "operation", "operation_id", "fault_code", "exception_type", "detail")
 
 
@@ -108,7 +114,8 @@ def exception_detail(failure, *, mask_exact=unchanged):
 def reason_member(failure):
     # Read only the exception's own storage, without invoking a property.
     code = BaseException.__dict__["__dict__"].__get__(failure).get("reason_code")
-    if baton_refusal(failure) and type(failure).__name__ == "TaskRefusal" and type(code) is str and code in REASONS:
+    if baton_refusal(failure) and type(failure).__name__ in REASONED and type(code) is str and code in REASONS \
+            and (type(failure).__name__ == "TaskRefusal") == (code != TEMP_SPACE):
         return {"reason_code": code}
     return {}
 
@@ -135,7 +142,8 @@ def valid_detail(value, attempt):
             and value["fault_code"] in ("agent", "answer", "entitlement", "exchange", "input", "launch", "output", "protocol", "replay", "session")
             and value["exception_type"].isidentifier()
             and bounded(single_line(value["exception_type"]), MAX_TYPE) == value["exception_type"]
-            and ("reason_code" not in value or (value["exception_type"] == "TaskRefusal"
+            and ("reason_code" not in value or (value["exception_type"] in REASONED
+                and (value["exception_type"] == "TaskRefusal") == (value["reason_code"] != TEMP_SPACE)
                 and source == "baton" and value["operation"] == "work" and value["fault_code"] == "agent"))
             and len(value["detail"].encode("utf-8", "surrogatepass")) <= MAX_DETAIL
             and safe_detail(value["detail"]) == value["detail"])

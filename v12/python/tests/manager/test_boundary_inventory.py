@@ -1838,7 +1838,12 @@ _DUPLICATE_COLUMN_CHECKS = {
         "persisted integration eligibility", "_verdict_row", "identity", "a checkpoint verdict identity", "INTEGRATION_ELIGIBILITY_COLUMNS",
         # Recovery eligibility and current-verdict guards were added around
         # the unchanged row -> verdict_id -> _verdict_row relation.
-        "sha256:566b2c3ac961f7fdc30a49dc798cd7cc3e8673ed67d0c59d7485e88b2d18ed12",
+        # 00G (review 2026-12-16, work/scratch/00Gh/witness.md): a keyword-only
+        # `retained` operand, a docstring and a trailing `if retained:` retained-
+        # evidence revalidation after every row/verdict check; the eligibility
+        # row, its INTEGRATION_ELIGIBILITY_COLUMNS boundary and the verdict_id ->
+        # _verdict_row relation are unchanged on both values. Receiver moves.
+        "sha256:f4e66f46928629be76fe6224eff3381c9b1873f087f6ff96e03a9dfcadf43dbc",
         "sha256:ec4f2987efc7ee3e5cd342dd2691a66b2f45d4559872f8d7272ade353e774f83",
         "sha256:82f4d9b3ae3b9f6c3fb574022a0cde25607dec2ac8c230190018b44672e3d303"),
 }
@@ -2784,6 +2789,19 @@ STATED_OWNERS = {
     **PREPARATION_OWNERS,
     ("adopted", "review_cycles.py:consumption_subject", "line_writers"):
         "exactly one active row for the caller attempt/generation; its sole projected identity is forwarded to writer_of",
+    # 04L: the ending's refusal prose; nothing here acts on an operand. A missing
+    # capability refuses BEFORE `_require_attempt` runs, so each caller's own
+    # source of `attempt_id` is what it is. `stop_step` takes no attempt id.
+    ("caller", "integration_retirement.py:remediation", "attempt_id"):
+        "printed only. retire: held by its boundaries.identity first statement; abandon_held_lease passes its own argument straight on (integration_worker.py:504); recovery calls end_stopped with the published assignment's id (integration_worker.py:645); attempts.py:1844 (start refusal) and intake.py:6517 (retirement refusal) pass the id they were already handling; _ending_refuse forwards its caller's id (integration_worker.py:121, :430, :466), including credential and port-retirement refusals that happen before integration_retirement.retire runs",
+    ("caller", "integration_retirement.py:require_capabilities", "attempt_id"):
+        'printed only. Three direct callers: retire (held by its boundaries.identity first statement; its capability probes run through retire), abandon_held_lease (passes its own argument straight on, integration_worker.py:504) and end_stopped (integration_worker.py:611). Only end_stopped does its own row lookup after the check; recovery reads the row before calling it (integration_worker.py:642/:645)',
+    ("caller", "integration_retirement.py:stop_step", "runtime_id"):
+        "printed only. retire and end_stopped read it from _require_attempt's row (integration_retirement.py:69, "
+        "integration_worker.py:612); end_direct reads it with attempt_runtime_of (stage_execution.py:3573)",
+    ("caller", "integration_retirement.py:stop_step", "engine"):
+        "printed only. The port's constructor checks ENGINES membership itself (integration_worker.py:180); retire reads "
+        "the adapter's engine attribute, and only the OCI adapter types it with _engine (oci.py:2318); None when absent",
     ("caller", "workspaces.py:AllocatedRoots.__init__", "_line"):
         "the manager mint gates construction; the line marker selects policy, "
         "while a lifecycle-owned proof binds actual roots to the durable writer at launch",
@@ -2807,6 +2825,13 @@ STATED_OWNERS = {
     # the same `_profile` as the verdict record.
     ("caller", "review_cycles.py:record_response", "profile"): "the same",
     ("caller", "review_cycles.py:audit_checkpoint", "profile"): "the same",
+    # 00G: a read-mode selector, not a document. Every row, verdict and fence
+    # check runs for either value; truthy (the default) adds the retained-
+    # evidence byte revalidation, falsy is the status read that skips only it.
+    ("caller", "review_cycles.py:integration_checkpoint", "retained"):
+        "a read-mode selector decided by `if retained:` after every row/verdict check; "
+        "a truthy value (the default) adds review_response.retained_for_checkpoint, a falsy "
+        "value skips only that byte revalidation, so no value can skip a row or verdict check",
     ("caller", "review_cycles.py:review_boundary", "profile"):
         "an injected profile aggregate whose validate capability is typed before use",
     # W384870 S1: the two restoration entries type their profile aggregate
@@ -4502,6 +4527,9 @@ DELEGATED = {
                              ("correction_delivery_for", "attempt_id"),
                              ("correction_delivery_for", "job_id"),
                              ("correction_delivery_of", "attempt_id"),
+                             ("correction_attachment_files_for", "attempt_id"),
+                             ("correction_attachment_files_for", "job_id"),
+                             ("correction_attachments_of", "attempt_id"),
                              ("hold_context_use", "attempt_id"),
                              ("prove_context_execution", "attempt_id"),
                              ("qualification_deployment", "authority_uuid"))},
@@ -4615,6 +4643,8 @@ STAGE_C_CONTROL_SITES = (
     "provider_context.py:correction_feedback_of",
     "provider_context.py:correction_delivery_for",
     "provider_context.py:correction_delivery_of",
+    "provider_context.py:correction_attachment_files_for",
+    "provider_context.py:correction_attachments_of",
     "provider_context.py:finalize_context_use",
     "provider_context.py:hold_context_use",
     "provider_context.py:prove_context_execution",
@@ -5140,11 +5170,13 @@ STAGE_C_STATED = {
        "a store capability proven by use (`jobs.authority_uuid`, `authority.assignment_of`, `jobs.operation_record`) before any transition; the W275774 precedent `test_a_token_control_capability_is_proven_by_use`"
        for site, names in (("admit_context_use", ("authority", "jobs")), ("bind_context_invocation", ("authority", "jobs")),
                            ("correction_feedback_of", ("jobs",)), ("correction_delivery_for", ("jobs",)),
+                           ("correction_attachment_files_for", ("jobs",)),
                            ("finalize_context_use", ("authority", "jobs")),
                            ("revalidate_context_start", ("authority", "jobs")))
        for name in names},
     ("caller", "provider_context.py:authorize_qualification_run", "note"): "inline: non-empty str bounded by 2000, else `_refuse`",
     ("caller", "provider_context.py:correction_delivery_for", "episode"): "inline: a positive non-bool int, else `_refuse`",
+    ("caller", "provider_context.py:correction_attachment_files_for", "episode"): "inline: a positive non-bool int, else `_refuse`",
     ("caller", "provider_context.py:certify_production_profile", "evidence.evidence_refs"):
         "a named member of the closed evidence document (`_document` requires it); not consumed by this reader",
     ("caller", "provider_context.py:certify_production_profile", "evidence.run_id"):
@@ -5264,6 +5296,88 @@ STAGE_C_STATED = {
        for subject in ("replay", "replay.operation_id")},
 }
 STATED_OWNERS.update(STAGE_C_STATED)
+
+# 05J: the worker temp-space admission and delivery (`temp_space.py`). Every
+# public parameter is a manager-composed operand (instance destination,
+# workspace storage, the attempt's own scratch, a configured byte count, the
+# pinned set-temp-space command) checked by the module's own closed rules
+# before any effect; one witness drives each rule negatively.
+TEMP_SPACE_OWNERS = {
+    ("caller", "temp_space.py:deliver", "storage"): "_directory: absolute canonical ordinary directory, never through a link",
+    ("caller", "temp_space.py:deliver", "scratch_delivered"):
+        "_directory plus the exact `<storage>/<attempt_id>/scratch` layout under storage",
+    ("caller", "temp_space.py:deliver", "attempt_id"): "_attempt: one bounded path component, never `.`, `..`, a slash or a control",
+    ("caller", "temp_space.py:deliver", "limit"): "_size: an exact int from MIN_BYTES to MAX_BYTES",
+    ("caller", "temp_space.py:deliver", "command"): "_command: None, or one bounded control-free line ending in ` --bytes`",
+    ("caller", "temp_space.py:shortage", "storage"): "_directory: absolute canonical ordinary directory, never through a link",
+    ("caller", "temp_space.py:shortage", "limit"): "_size: an exact int from MIN_BYTES to MAX_BYTES",
+    ("caller", "temp_space.py:shortage", "command"): "_command: None, or one bounded control-free line ending in ` --bytes`",
+    ("caller", "temp_space.py:shortage", "live"):
+        "each (attempt id, bytes): _attempt and _size, read from the Job store's journal",
+    ("caller", "temp_space.py:Policy.__init__", "storage"): "_directory: absolute canonical ordinary directory, never through a link",
+    ("caller", "temp_space.py:Policy.__init__", "setting"):
+        "callable, answered through `resolved` at each use",
+    ("caller", "temp_space.py:Policy.scratch_of", "attempt_id"): "_attempt: one bounded path component, never `.`, `..`, a slash or a control",
+    ("caller", "temp_space.py:resolved", "setting"):
+        "callable answering exactly (bytes, command): _size and _command",
+    ("caller", "temp_space.py:configured", "root"):
+        "_directory: the instance destination, canonical and link-free",
+    ("caller", "temp_space.py:configured", "command"): "_command: None, or one bounded control-free line ending in ` --bytes`",
+    ("caller", "temp_space.py:write_setting", "root"):
+        "_directory: the instance destination, canonical and link-free",
+    ("caller", "temp_space.py:write_setting", "limit"): "_size: an exact int from MIN_BYTES to MAX_BYTES",
+    ("caller", "temp_space.py:write_setting", "command"): "_command: None, or one bounded control-free line ending in ` --bytes`",
+    ("caller", "temp_space.py:measured", "place"): "_directory: absolute canonical ordinary directory, never through a link",
+}
+STATED_OWNERS.update(TEMP_SPACE_OWNERS)
+
+# 05J round 10: the measurement, settlement and kept-record half of
+# `temp_space.py`. Its operands are the manager's own too (the workspace
+# storage, an attempt id it minted, a byte count or a document it composed);
+# each is held by the module's closed rule before any effect, or -- three
+# rows, each saying so -- by the rule that holds it on the way in and out.
+TEMP_SPACE_SETTLEMENT_OWNERS = {
+    ("caller", "temp_space.py:assessment", "storage"): "_directory: absolute canonical ordinary directory, never through a link",
+    ("caller", "temp_space.py:assessment", "limit"): "_size: an exact int from MIN_BYTES to MAX_BYTES",
+    ("caller", "temp_space.py:assessment", "command"): "_command: None, or one bounded control-free line ending in ` --bytes`",
+    ("caller", "temp_space.py:assessment", "live"):
+        "each (attempt id, bytes): _attempt and _size, read from the Job store's journal",
+    ("caller", "temp_space.py:assessment", "ended"):
+        "each attempt id: _attempt; the reservations the Job store's journal states are over and not reclaimed yet",
+    ("caller", "temp_space.py:attempt_usage", "attempt_id"): "_attempt: one bounded path component, never `.`, `..`, a slash or a control",
+    ("caller", "temp_space.py:attempt_usage", "storage"):
+        "no refusing rule of its own, by design: a measurement answers uncertain (None) and never raises into a serving "
+        "read. _pinned_scratch opens it O_DIRECTORY|O_NOFOLLOW and pins `<attempt>/scratch` under that descriptor on the "
+        "same device, so a link or anything that is not a directory is uncertain and the whole reservation stays held. "
+        "Its callers pass storage a _directory rule already holds: assessment and settle (through scratch_of) first, and "
+        "single_worker the composition's own workspace storage, which its Policy holds",
+    ("caller", "temp_space.py:empty", "storage"): "_directory: absolute canonical ordinary directory, never through a link",
+    ("caller", "temp_space.py:empty", "attempt_id"): "_attempt: one bounded path component, never `.`, `..`, a slash or a control",
+    ("caller", "temp_space.py:scratch_of", "storage"): "_directory: absolute canonical ordinary directory, never through a link",
+    ("caller", "temp_space.py:scratch_of", "attempt_id"): "_attempt: one bounded path component, never `.`, `..`, a slash or a control",
+    ("caller", "temp_space.py:settle", "storage"): "scratch_of, its first statement: _directory",
+    ("caller", "temp_space.py:settle", "attempt_id"): "scratch_of, its first statement: _attempt",
+    ("caller", "temp_space.py:settle", "measured_before"):
+        "no rule of its own: None, or the bytes a Job-store row states -- the final measurement's total "
+        "(temp_space_ledger.finalize: an exact int, never negative) or the standing remainder's retained "
+        "(temp_space_ledger.release and emptied: None or an exact int, never negative). It is used once, as the "
+        "minuend of `removed`, which release and emptied hold to the same rule before it is recorded",
+    ("caller", "temp_space.py:pending_put", "storage"): "_pending_place: _directory",
+    ("caller", "temp_space.py:pending_put", "attempt_id"): "_pending_place: _attempt",
+    ("caller", "temp_space.py:pending_put", "kind"): "_pending_place: None (the failure decision) or one of the two engine stop answers, STOP_ACCEPTED and STOP_CONFIRMED; anything else refuses",
+    ("caller", "temp_space.py:pending_put", "document"):
+        "manager-composed and only serialized: written as JSON into a marker that is still empty (the first record "
+        "stands). pending_of answers a mapping or the empty marker and nothing else, and each adopter holds every "
+        "member again before acting (_TempSpaceOwner.failure through temp_space_ledger.failure; stop requires a "
+        "non-empty str runtime id)",
+    ("caller", "temp_space.py:pending_of", "storage"): "_pending_place: _directory",
+    ("caller", "temp_space.py:pending_of", "attempt_id"): "_pending_place: _attempt",
+    ("caller", "temp_space.py:pending_of", "kind"): "_pending_place: None (the failure decision) or one of the two engine stop answers, STOP_ACCEPTED and STOP_CONFIRMED; anything else refuses",
+    ("caller", "temp_space.py:pending_cleared", "storage"): "_pending_place: _directory",
+    ("caller", "temp_space.py:pending_cleared", "attempt_id"): "_pending_place: _attempt",
+    ("caller", "temp_space.py:pending_cleared", "kind"): "_pending_place: None (the failure decision) or one of the two engine stop answers, STOP_ACCEPTED and STOP_CONFIRMED; anything else refuses",
+}
+STATED_OWNERS.update(TEMP_SPACE_SETTLEMENT_OWNERS)
 
 STAGE_C_DELEGATED = {
     **{("caller", f"attempt_logs.py:{site}", "attempt_id"): ("attempt_logs.py:AttemptLogs.__init__", "caller:attempt_id")
@@ -5448,6 +5562,10 @@ DELEGATED.update({
 
 
 NOT_AN_ENTRY.update({
+    ("provider_context.py:bind_context_invocation", "document", "a correction attachments document"):
+        "Job 05H: the restore prompt's attachment listing, read back through `correction_attachments_of` (the journal "
+        "row held to its manager signature) and owned here as the closed document before its listing is composed; "
+        "RestoredCorrectionBoundary.test_a_restored_correction_is_given_the_same_review_attachments witnesses it",
     ("private_verifier.py:_text", "text", "{what}"): "private verifier request/result parser family, witnessed by FamilyOwnershipDeclarations",
     ("workspaces.py:_retained_entries", "text", "a retained output entry path"): "retained_output_of names are validated by the private workspace parser",
     ("workspaces.py:_retained_output_place", "text", "a declared output path"): "retained_output_of applies this parser to each retained output",
@@ -11324,6 +11442,13 @@ class EveryProbeProvesItArrived(BoundaryCase):
               lambda: provider_context.correction_delivery_for(None, None, job_id=SURROGATE, attempt_id="attempt-1", episode=2))
         probe("provider_context.py:correction_delivery_of", "attempt_id", text,
               lambda: provider_context.correction_delivery_of(None, SURROGATE))
+        # Job 05H: and the correction attachments delivery.
+        probe("provider_context.py:correction_attachment_files_for", "attempt_id", text,
+              lambda: provider_context.correction_attachment_files_for(None, None, job_id="job-a", attempt_id=SURROGATE, episode=2))
+        probe("provider_context.py:correction_attachment_files_for", "job_id", text,
+              lambda: provider_context.correction_attachment_files_for(None, None, job_id=SURROGATE, attempt_id="attempt-1", episode=2))
+        probe("provider_context.py:correction_attachments_of", "attempt_id", text,
+              lambda: provider_context.correction_attachments_of(None, SURROGATE))
         probe("provider_context.py:hold_context_use", "attempt_id", text,
               lambda: provider_context.hold_context_use(None, attempt_id=SURROGATE, reason=sorted(provider_context.REASONS)[0], evidence_refs=[]))
         probe("provider_context.py:prove_context_execution", "attempt_id", text,
@@ -11481,7 +11606,7 @@ class EveryProbeProvesItArrived(BoundaryCase):
             def require_ending_capabilities(self):
                 return None
 
-        def lacking(name):
+        def port_lacking(name):
             held = EndingPort()
             setattr(held, name, None)
             return held
@@ -11493,7 +11618,8 @@ class EveryProbeProvesItArrived(BoundaryCase):
         retire = "integration_retirement.py:retire"
         probe(retire, "attempt_id", "an integration attempt", retiring(attempt_id=SURROGATE))
         for name in ("assignment_of", "cancel", "satisfy_gate", "require_ending_capabilities"):
-            probe(retire, "port", "integration Authority " + name, retiring(port=lacking(name)))
+            probe("integration_retirement.py:require_capabilities", "port", "integration Authority " + name,
+                  retiring(port=port_lacking(name)))
         probe(retire, "retention_policy_digest", "the retention policy", retiring(retention_policy_digest=SURROGATE))
         probe("intake.py:inaccessible_output", "attempt_id", "an assignment identity",
               lambda: intake.inaccessible_output(store, SURROGATE, None))
@@ -13803,6 +13929,11 @@ WITNESSES = {
 # W71918's stated owners are exercised together because they are the three
 # nominal aggregates and already-owned projections of one lifecycle seam.
 WITNESSES.update({
+    ("caller", "integration_retirement.py:" + site, operand): "test_integration_retirement_prose_operands_are_only_printed"
+    for site, operand in (("remediation", "attempt_id"), ("require_capabilities", "attempt_id"),
+                          ("stop_step", "runtime_id"), ("stop_step", "engine"))
+})
+WITNESSES.update({
     entry: "test_review_cycle_stated_owners"
     for entry in STATED_OWNERS
     if ("review_cycles.py" in entry[1]
@@ -13827,6 +13958,8 @@ WITNESSES[("adopted", "review_cycles.py:freeze_unreleased_recovered_checkpoint",
 WITNESSES[("caller", "review_cycles.py:freeze_unreleased_recovered_checkpoint", "profile")] = "test_recovery_freeze_profile_owner"
 WITNESSES[("adopted", "workspaces.py:_retained_line_home", "line_writers")] = "test_retained_line_home_excludes_a_later_or_active_writer"
 WITNESSES.update({entry: _stage_c_witness(entry) for entry in STAGE_C_STATED})
+WITNESSES.update({entry: "test_temp_space_stated_owners" for entry in TEMP_SPACE_OWNERS})
+WITNESSES.update({entry: "test_temp_space_settlement_stated_owners" for entry in TEMP_SPACE_SETTLEMENT_OWNERS})
 
 for _entry in DEADLINE_OWNERS:
     if _entry[1].startswith("documents.py:"):
@@ -15639,6 +15772,185 @@ def composed(store, value):
 
 
 class StatedRules(BoundaryCase):
+
+    def test_integration_retirement_prose_operands_are_only_printed(self):
+        """04L: what each refusal-prose operand is, and that nothing acts on it."""
+        from baton_v12.worker_manager import integration_retirement as ending
+
+        class Port:
+            assignment_of = cancel = satisfy_gate = require_ending_capabilities = None
+        # A missing capability refuses BEFORE any attempt row is read (no store
+        # exists here), and its prose carries the attempt id it was handed.
+        with self.assertRaises(ContractRefusal) as caught:
+            ending.require_capabilities(Port(), "attempt 1")
+        self.assertIn("--attempt 'attempt 1'", str(caught.exception))
+        # `retire` holds the id at its own identity door before that check runs.
+        with self.assertRaises(ContractRefusal) as caught:
+            ending.retire(None, Port(), None, attempt_id=SURROGATE, reason="integrated", retention_policy_digest=RETENTION_POLICY)
+        self.assertNotIn("integration Authority", str(caught.exception))
+        # `stop_step` only quotes the runtime and the engine into text.
+        said = ending.stop_step("rt 1", "docker")
+        self.assertIn("`docker inspect 'rt 1'`", said)
+        self.assertIn("`docker stop 'rt 1'`", said)
+        self.assertIn("exact runtime 'rt 1' through its container engine", ending.stop_step("rt 1"))
+        self.assertNotIn("inspect", ending.stop_step(None, "docker"))
+
+    def test_temp_space_stated_owners(self):
+        """05J WITNESS: each temp-space operand rule refuses before any effect."""
+        from baton_v12.worker_manager import temp_space
+        from . import disk_roots
+        storage = disk_roots.disk_backed_under(self)
+        scratch = os.path.join(storage, "attempt-1", "scratch")
+        os.makedirs(scratch, mode=0o700)
+        elsewhere = os.path.join(storage, "elsewhere")
+        os.mkdir(elsewhere)
+        link = os.path.join(storage, "link")
+        os.symlink(elsewhere, link)
+        good = temp_space.MIN_BYTES
+        command = "x pool set-temp-space --bytes"
+        policy = temp_space.Policy(storage, lambda: (good, command))
+        for name, call in (
+                ("deliver storage relative", lambda: temp_space.deliver("storage", scratch, "attempt-1", good, None)),
+                ("deliver storage link", lambda: temp_space.deliver(link, scratch, "attempt-1", good, None)),
+                ("deliver scratch outside layout", lambda: temp_space.deliver(storage, elsewhere, "attempt-1", good, None)),
+                ("deliver another attempt's scratch", lambda: temp_space.deliver(storage, scratch, "attempt-2", good, None)),
+                ("deliver attempt dotdot", lambda: temp_space.deliver(storage, scratch, "..", good, None)),
+                ("deliver limit below floor", lambda: temp_space.deliver(storage, scratch, "attempt-1", good - 1, None)),
+                ("deliver limit bool", lambda: temp_space.deliver(storage, scratch, "attempt-1", True, None)),
+                ("deliver command without --bytes", lambda: temp_space.deliver(storage, scratch, "attempt-1", good, "pool set-temp-space")),
+                ("deliver command control char", lambda: temp_space.deliver(storage, scratch, "attempt-1", good, "a\nb --bytes")),
+                ("shortage storage link", lambda: temp_space.shortage(link, good, None, [])),
+                ("shortage limit bool", lambda: temp_space.shortage(storage, True, None, [])),
+                ("shortage command", lambda: temp_space.shortage(storage, good, "x", [])),
+                ("shortage live attempt", lambda: temp_space.shortage(storage, good, None, [("a/b", good)])),
+                ("shortage live bytes", lambda: temp_space.shortage(storage, good, None, [("a", "1")])),
+                ("policy storage link", lambda: temp_space.Policy(link, lambda: (good, None))),
+                ("policy setting not callable", lambda: temp_space.Policy(storage, (good, None))),
+                ("policy scratch_of slash", lambda: policy.scratch_of("a/b")),
+                ("resolved not callable", lambda: temp_space.resolved((good, None))),
+                ("resolved wrong shape", lambda: temp_space.resolved(lambda: good)),
+                ("resolved bad command", lambda: temp_space.resolved(lambda: (good, "rm"))),
+                ("configured root unnormalised", lambda: temp_space.configured(storage + "/.")),
+                ("configured command", lambda: temp_space.configured(storage, "x")),
+                ("write_setting root link", lambda: temp_space.write_setting(link, good)),
+                ("write_setting limit too large", lambda: temp_space.write_setting(storage, temp_space.MAX_BYTES + 1)),
+                ("write_setting command", lambda: temp_space.write_setting(storage, good, "x")),
+                ("measured link", lambda: temp_space.measured(link))):
+            with self.subTest(name=name), self.assertRaises(ContractRefusal):
+                call()
+        self.assertFalse(os.path.exists(os.path.join(scratch, temp_space.DOCUMENT)))
+        self.assertFalse(os.path.exists(os.path.join(storage, "config")))
+
+    def test_temp_space_settlement_stated_owners(self):
+        """05J round 10 WITNESS: EXACTLY ONE PROBE PER ENTRY of the
+        measurement, settlement and kept-record half. A rule that refuses is
+        driven negatively and leaves the disk as it was; the three rows
+        whose owner is not a refusal at the entry show what holds them."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+        from . import disk_roots
+        storage = disk_roots.disk_backed_under(self)
+        scratch = os.path.join(storage, "attempt-1", "scratch")
+        os.makedirs(scratch, mode=0o700)
+        kept = os.path.join(scratch, "kept.o")
+        with open(kept, "wb") as written:
+            written.write(os.urandom(8192))
+        # A link to a storage-shaped directory: followed, it would be measured.
+        elsewhere = os.path.join(disk_roots.disk_backed_under(self), "elsewhere")
+        os.makedirs(os.path.join(elsewhere, "attempt-1", "scratch"))
+        with open(os.path.join(elsewhere, "attempt-1", "scratch", "theirs.o"), "wb") as written:
+            written.write(os.urandom(8192))
+        link = os.path.join(storage, "link")
+        os.symlink(elsewhere, link)
+        good = temp_space.MIN_BYTES
+        site = lambda name, operand: ("caller", "temp_space.py:" + name, operand)    # noqa: E731
+        refusing = {
+            site("assessment", "storage"): lambda: temp_space.assessment(link, good, None, []),
+            site("assessment", "limit"): lambda: temp_space.assessment(storage, True, None, []),
+            site("assessment", "command"): lambda: temp_space.assessment(storage, good, "x", []),
+            site("assessment", "live"): lambda: temp_space.assessment(storage, good, None, [("a/b", good)]),
+            site("assessment", "ended"): lambda: temp_space.assessment(storage, good, None, [], ["a/b"]),
+            site("attempt_usage", "attempt_id"): lambda: temp_space.attempt_usage(storage, ".."),
+            site("empty", "storage"): lambda: temp_space.empty(link, "attempt-1"),
+            site("empty", "attempt_id"): lambda: temp_space.empty(storage, "a/b"),
+            site("scratch_of", "storage"): lambda: temp_space.scratch_of("storage", "attempt-1"),
+            site("scratch_of", "attempt_id"): lambda: temp_space.scratch_of(storage, "a/b"),
+            site("settle", "storage"): lambda: temp_space.settle(link, "attempt-1"),
+            site("settle", "attempt_id"): lambda: temp_space.settle(storage, ".."),
+            site("pending_put", "storage"): lambda: temp_space.pending_put(link, "attempt-1", {}),
+            site("pending_put", "attempt_id"): lambda: temp_space.pending_put(storage, "a/b", {}),
+            site("pending_put", "kind"): lambda: temp_space.pending_put(storage, "attempt-1", {}, "stop-refused"),
+            site("pending_of", "storage"): lambda: temp_space.pending_of(link, "attempt-1"),
+            site("pending_of", "attempt_id"): lambda: temp_space.pending_of(storage, "a/b"),
+            site("pending_of", "kind"): lambda: temp_space.pending_of(storage, "attempt-1", "stop-refused"),
+            site("pending_cleared", "storage"): lambda: temp_space.pending_cleared(link, "attempt-1"),
+            site("pending_cleared", "attempt_id"): lambda: temp_space.pending_cleared(storage, "a/b"),
+            site("pending_cleared", "kind"): lambda: temp_space.pending_cleared(storage, "attempt-1", "stop-refused"),
+        }
+
+        def uncertain_through_a_link():
+            # `attempt_usage` storage: never a refusal, never a measurement of
+            # somewhere else. Through the link it is uncertain; directly, measured.
+            self.assertIsNone(temp_space.attempt_usage(link, "attempt-1"))
+            self.assertGreaterEqual(temp_space.attempt_usage(storage, "attempt-1").total, 8192)
+            self.assertGreaterEqual(temp_space.attempt_usage(elsewhere, "attempt-1").total, 8192)
+
+        def a_kept_document_is_only_ever_a_mapping_and_is_held_again_when_adopted():
+            # `pending_put` document: serialized as given; the first record stands.
+            self.assertIs(temp_space.pending_put(storage, "attempt-2", ["not", "a", "mapping"]), True)
+            self.assertEqual(temp_space.pending_of(storage, "attempt-2"), {})
+            said = {"source": "the-worker-said-so", "detail": "x", "fix": None}
+            self.assertIs(temp_space.pending_put(storage, "attempt-3", said), True)
+            self.assertIs(temp_space.pending_put(storage, "attempt-3", {"source": "manager-measured"}), True)
+            read = temp_space.pending_of(storage, "attempt-3")
+            self.assertEqual(read, said)
+            with self.assertRaises(ContractRefusal):
+                temp_space_ledger.failure("attempt-3", read.get("source"), read.get("detail"), read.get("fix"))
+
+        def the_journalled_figure_is_the_minuend_and_its_rules_hold_it_on_both_sides():
+            # `settle` measured_before: None measures now; a figure is what
+            # `removed` is taken from; the rows it comes from, and the row
+            # `removed` goes to, refuse anything but None or an exact int >= 0.
+            before = temp_space.attempt_usage(storage, "attempt-1").total
+            settled = temp_space.settle(storage, "attempt-1", before + 4096)
+            self.assertEqual((settled["whole"], settled["retained"], settled["removed"]), (True, 0, before + 4096))
+            self.assertEqual(temp_space.settle(storage, "attempt-1")["removed"], 0)
+            for bad in (True, -1, "4096", 1.5):
+                with self.subTest(figure=bad):
+                    with self.assertRaises(ContractRefusal):
+                        temp_space_ledger.finalize(None, "attempt-1", "within", bad, good, "its runtime is quiescent")
+                    for write in (lambda: temp_space_ledger.release(None, "attempt-1", False, 0, bad),
+                                  lambda: temp_space_ledger.release(None, "attempt-1", False, bad, 0),
+                                  lambda: temp_space_ledger.emptied(None, "attempt-1", 0, bad),
+                                  lambda: temp_space_ledger.emptied(None, "attempt-1", bad, 0)):
+                        with self.assertRaises(ContractRefusal):
+                            write()
+
+        shown = {
+            site("attempt_usage", "storage"): uncertain_through_a_link,
+            site("pending_put", "document"): a_kept_document_is_only_ever_a_mapping_and_is_held_again_when_adopted,
+            site("settle", "measured_before"): the_journalled_figure_is_the_minuend_and_its_rules_hold_it_on_both_sides,
+        }
+        # ONE PROBE EACH, and none for an entry that is not owned here.
+        self.assertEqual(sorted([*refusing, *shown]), sorted(TEMP_SPACE_SETTLEMENT_OWNERS))
+        for entry, call in sorted(refusing.items()):
+            with self.subTest(entry=entry), self.assertRaises(ContractRefusal):
+                call()
+        # Nothing a refused call named was touched: the scratch behind the
+        # link, the real scratch, and no marker directory was made.
+        self.assertEqual(os.listdir(os.path.join(elsewhere, "attempt-1", "scratch")), ["theirs.o"])
+        self.assertTrue(os.path.isfile(kept))
+        self.assertEqual(sorted(os.listdir(storage)), ["attempt-1", "link"])
+        for entry, show in sorted(shown.items()):
+            with self.subTest(entry=entry):
+                show()
+        self.assertEqual(os.listdir(os.path.join(elsewhere, "attempt-1", "scratch")), ["theirs.o"])
+        # THE TALLY TAKES NO CALLER VALUE: its one feeder is the walk, with
+        # the lstat the kernel answered for an entry under a pinned descriptor.
+        source = pathlib.Path(temp_space.__file__).read_text(encoding="utf-8")
+        self.assertEqual(source.count("._add("), 1)
+        self.assertIn("        tally._add(found)\n", source)
+        self.assertFalse(hasattr(temp_space._Tally, "add"))
 
     def test_stopped_settlement_preview_stated_owners(self):
         from .test_stopped_settlement import StoppedSettlement

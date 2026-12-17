@@ -841,7 +841,24 @@ CONTRACTS = {
                       "attempt_id", "episodes", "corrections", "allocation",
                       "allocations", "gates", "receipts", "deferral",
                       "runtime", "exchange", "artifacts"),
-                     ("capacity_wait", "admission_impossible", "worker_identity", "attempt_tier", "owner_start_required", "integration_hold", "settlement", "owner_start_history", "owner_starts", "owner_start_pending", "inbox_delivery", "attempt_diagnostics", "diagnostic_degradation", "selected_at", "settled_at", "result", "execution_job_id", "execution_cancellation", "review_verdict", "removal", "verifier_diagnostics", "attempt_cause_history")),
+                     ("capacity_wait", "admission_impossible", "temp_space_failure", "temp_space_assessment", "temp_space_enforcement", "worker_identity", "attempt_tier", "attempt_tiers", "owner_start_required", "integration_hold", "settlement", "owner_start_history", "owner_starts", "owner_start_pending", "inbox_delivery", "attempt_diagnostics", "diagnostic_degradation", "selected_at", "settled_at", "result", "execution_job_id", "execution_cancellation", "review_verdict", "removal", "verifier_diagnostics", "attempt_cause_history", "phase")),
+    # Job 05U (round 8): the OPTIONAL `capacity_wait` observation publishes
+    # `causes`: `[{"kind", "reason", "detail", "fix"}]`, and a credential-hold
+    # cause (`kind` `account-changed`) adds `expected`, `actual` and `exits`:
+    # `[{"label": "restore" | "cancel" | "re-run", "command": <one complete
+    # shell command, or null when none can be printed>, "text": <prose>}]`.
+    # CONTRACT: `detail`, `reason` and `text` are prose and carry no command;
+    # a command is only ever a `fix` or an exit's `command`, so a reader may
+    # escape prose and must print a command verbatim on its own line.
+    # Optional and additive: a reader that ignores `exits` reads as before.
+    # Workflow phase naming (verify-001) added the OPTIONAL `phase` member:
+    # `{"name", "origin"}`, where `name` is the selected template's own display
+    # name for this stage and `origin` is `template`, or the stage kind under
+    # `origin` `role` for a Job without a registered template version --
+    # labelled role-derived rather than relabelled. Optional and additive, so
+    # a reader that ignores it reads exactly as before; the stage's persisted
+    # `kind` and `stage_id` are unchanged and remain the identities commands
+    # take.
     # W102482 (00A) added the OPTIONAL `attempt_cause_history` member: each
     # NON-CURRENT attempt the episode history names, with its own attached
     # `runtime_id` and the retained per-attempt `diagnostics` and `removal`
@@ -933,8 +950,11 @@ CONTRACTS = {
                             "outcome"), ("detail",)),
     # 03H added the OPTIONAL `work_archives` member: each Job's (Work's)
     # current owner visibility receipt, present only when one exists.
+    # 05J round 9 (A7) added the OPTIONAL `temp_space_remainders` member:
+    # the open temp-space remainders no selected stage carries (a selection
+    # with no stage at all), present only when there is one.
     "status": (("schema", "observed_at", "incarnation", "canonical",
-                "jobs"), ("work_archives",)),
+                "jobs"), ("work_archives", "temp_space_remainders")),
     "reconciliation": (("stage_id", "episode", "act", "outcome",
                         "operation_id"), ("detail",)),
     # W76207: ONE claimed stage's attempt at becoming a live worker. It is a

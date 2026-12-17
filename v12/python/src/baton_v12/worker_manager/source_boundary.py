@@ -49,7 +49,10 @@ memory-backed; a checkout, a build cache, test artifacts, the declared output
 and the logs are none of those things. `NON_SCRATCH_USES` names them, the
 declared capacity's floor is strictly above the whole scratch bound, and
 `check_disk_backed` refuses a workspace on a memory filesystem before a
-runtime starts rather than after a worker has filled one.
+runtime starts rather than after a worker has filled one. 05J: a child's
+`TMPDIR` is not scratch either -- it is on the attempt's disk-backed
+`oci.SCRATCH_TARGET`, sized and reserved by `temp_space`, and `/tmp` is adapter
+bookkeeping only.
 
 THE WORKSPACE BOUND IS AN ADMISSION PROOF AND NOT A LIVE CEILING, and W71917
 rules that it says so in its own names. Scratch is bounded by the kernel: the

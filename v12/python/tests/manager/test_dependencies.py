@@ -997,6 +997,17 @@ class NoPublicOperationTakesInternalState(unittest.TestCase):
         # declared.
         "job_execution", "provider_context", "layout_delivered",
         "scratch_delivered", "context_delivered",
+        # 05J: the deployment capability answering the pool temp-space
+        # setting (resolved at each use), and the live reservations the Job
+        # store holds, as one shortage reading is given them.
+        "setting", "live",
+        # 05J: `ended` names the attempts whose reservation is over and whose
+        # scratch is not reclaimed yet, as the Job store states them to one
+        # assessment; `measured_before` is the byte count the Job store's own
+        # row states for a settled scratch (its final measurement, or its
+        # standing remainder), handed to the one settlement that empties it.
+        # Both are facts the caller supplies, not traversal bookkeeping.
+        "ended", "measured_before",
         # Review cycles, source boundary, store, tokens: the injected launcher
         # a restoration uses, the verifier-layout marker an image carries, the
         # failure a reading refusal reports, and the permission a token is
@@ -1011,6 +1022,12 @@ class NoPublicOperationTakesInternalState(unittest.TestCase):
         # same injected-capability shape as `control`).
         "owned", "physical", "under", "group", "permission_eligible",
         "prepared", "stop", "admitted", "connection",
+        # 00G: `retained` is the caller's choice whether integration eligibility
+        # revalidates the retained response evidence bytes (eligibility and
+        # import) or not (status reads); `content_digest` is the caller-named
+        # sealed artifact digest `read_digest` retrieves for one checkpoint.
+        # Both are facts the caller supplies, not traversal bookkeeping.
+        "retained", "content_digest",
     }
 
     # Names that are BOOKKEEPING whatever they are attached to. This is the

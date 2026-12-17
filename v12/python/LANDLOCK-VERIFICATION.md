@@ -139,8 +139,13 @@ shape, the delivered accounting reader and the host's credential roots
 forbidden (the worker credential roots, and the invoking user's provider homes
 and broker root, so a host sweep never reads a real login), retries failures once without the
 boundary so pre-existing container failures are never attributed to isolation,
-and records the accepted evidence at `v12/python/evidence/landlock-sweep.json`.
-The document's `source` names HEAD and, for an uncommitted candidate, a
+and writes one sweep document. Inside a worker it defaults to
+`/baton/out/attachments/landlock-sweep.json`: list it in `response.json` and the
+manager retains it by digest bound to the candidate. Never add it to the source
+proposal; new files under `v12/python/evidence/` are refused at publication.
+Outside a worker `--output` is required; a host-committed record at
+`v12/python/evidence/landlock-sweep.json` is a deliberate host act with an
+explicit `--output`. The document's `source` names HEAD and, for an uncommitted candidate, a
 digest of the change set the gates ran on. Run it with the scratch root
 (`--root`) OUTSIDE every Git repository: the suites refuse fixture roots
 inside one. `--group NAME`, run with the prepared interpreter, runs one whole

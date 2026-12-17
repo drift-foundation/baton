@@ -1513,6 +1513,138 @@ class OneManagedPreparationCompletes(unittest.TestCase):
     def test_unexpected_pre_intent_fault_recovers_the_held_allocation(self):
         self.complete("unexpected-decide")
 
+    # -- 05U round 3 (rule U1): the child is its own physical attempt ---------
+    #
+    # A managed preparation child runs on the integration worker INSIDE the
+    # parent stage's reservation, and it is still a fresh physical attempt
+    # (ID-4): a paused account admits none. Both cases run the whole ordinary
+    # preparation above (real stores, version control, worker child) and add
+    # only a pause. SIMULATED, and nothing else: the registry resolution of
+    # the fixture workers' credentials (`account_identities.of_deployment`;
+    # a fixture credential provider has no registry) and the installed
+    # instance a printed command names (`worker_lock.selector_of`).
+
+    def paused(self, script):
+        import baton_v12.job_manager as product
+        from baton_v12.authority.catalog import _Owner
+        from baton_v12.job_manager import account_pause, worker_lock
+        from tools import account_identities, stage_execution
+
+        seen = {"sweeps": [], "selector": "/installed/instance.json", "pause": account_pause}
+        real_sweep, real_configure = product.sweep, stage_execution.PreparationRuntime.configure
+
+        def configure(runtime, held):
+            if "child" not in seen:
+                jobs = runtime.deployment.jobs
+                seen.update(child=held["execution_attempt_id"], orchestration=held["orchestration_id"], jobs=jobs,
+                            owner=_Owner(jobs.authority_uuid, "fixture.owner", "principal:owner", 0, ("/installed",)))
+                script("before-child", seen)
+            return real_configure(runtime, held)
+
+        def sweep(store, operations, **given):
+            answer = real_sweep(store, operations, **given)
+            if "child" in seen:
+                script("swept", dict(seen, store=store, operations=operations))
+            return answer
+
+        resolved = lambda deployment, **given: dict(accounts=["claude-team"], unresolved=[])
+        # int-r47 merge (05U x 05J): the fixture selector above names no real instance and serves the printed
+        # pause commands only. 05J's temp-space setting also derives the destination from `selector_of`; it keeps
+        # this store's own answer (not inside an installed instance: the default size and no command).
+        from baton_v12.job_manager import temp_space_ledger
+        installed = temp_space_ledger.installed_setting
+
+        def setting(store):
+            with mock.patch.object(worker_lock, "selector_of", lambda store: None):
+                return installed(store)
+        with mock.patch.object(account_identities, "of_deployment", resolved), \
+                mock.patch.object(worker_lock, "selector_of", lambda store: seen["selector"]), \
+                mock.patch.object(temp_space_ledger, "installed_setting", setting), \
+                mock.patch.object(stage_execution.PreparationRuntime, "configure", configure), \
+                mock.patch.object(product, "sweep", sweep):
+            self.complete()
+        return seen
+
+    def test_a_paused_account_admits_no_fresh_preparation_child_inside_its_parents_reservation(self):
+        from baton_v12.job_manager import account_pause, status, worker_lock
+        from baton_v12.job_manager.integration_capacity import integration_capacity_of, preparation_intent_of
+        from baton_v12.job_manager.scheduler import allocation_of
+        from tools import job_observation
+
+        observed = []
+
+        def script(moment, seen):
+            if moment == "before-child":
+                # The parent stage HOLDS its reservation; the pause arrives before its child is admitted.
+                account_pause.pause(seen["jobs"], seen["owner"], operation_id="pause-team", account="claude-team", reason="weekly limit")
+                return
+            if len(observed) >= 3:
+                return
+            store = seen["store"]
+            members = {one["phase"]: one for one in integration_capacity_of(store, seen["orchestration"])["members"]}
+            doc = status(store, seen["operations"], observed_at=store._now())
+            job = next(one for one in doc["jobs"] if any(type(stage.get("capacity_wait")) is dict for stage in one["stages"]))
+            stage = next(one for one in job["stages"] if type(one.get("capacity_wait")) is dict)
+            view = job_observation.job_view(doc, job)
+            observed.append(dict(
+                member=members["prepare"]["state"], intent=preparation_intent_of(store, seen["orchestration"]),
+                admitted=account_pause.admission_of(store, seen["child"]), held=account_pause.held_attempts(store),
+                parent=(allocation_of(store, stage["attempt_id"]) or {}).get("allocation_state"),
+                stage=stage, headline=(view["headline"], view["headline_reason"]),
+                facts=[fact for phase in view["phases"] for fact in phase["facts"]]))
+            if len(observed) == 3:
+                account_pause.resume(seen["jobs"], seen["owner"], operation_id="resume-team", account="claude-team")
+
+        seen = self.paused(script)
+        resume = worker_lock.line(seen["selector"], ["account", "resume", "claude-team"], "pause-team")
+        self.assertEqual(len(observed), 3)
+        for one in observed:
+            # NOTHING OF THE CHILD EXISTS: no admission, no intent, its capacity member only planned; the parent
+            # keeps the reservation it already had.
+            self.assertEqual((one["member"], one["intent"], one["admitted"], one["parent"]), ("planned", None, None, "reserved"))
+            held, = one["held"]
+            self.assertEqual((held["attempt_id"], held["role"], held["stage_id"]),
+                             (seen["child"], "integration preparation", one["stage"]["stage_id"]))
+            # AND THE RUN SAYS SO: WAITING, the paused account, the exact resume.
+            wait = one["stage"]["capacity_wait"]
+            self.assertEqual((one["stage"]["kind"], wait["state"], wait["reason"], wait["fixes"]),
+                             ("integration", "WAITING", "account claude-team is paused", [resume]))
+            self.assertEqual(wait["attempt"], dict(attempt_id=seen["child"], role="integration preparation", worker_id=held["worker_id"]))
+            self.assertEqual(one["headline"], ("WAITING", "account claude-team is paused"))
+            said = next(at for at, fact in enumerate(one["facts"]) if fact.startswith(
+                "WAITING: integration preparation on worker " + held["worker_id"] + ": account claude-team is paused (by "
+                "fixture.owner at ") and fact.endswith(": weekly limit)"))
+            self.assertEqual(one["facts"][said + 1], job_observation.COMMAND_FACT + resume)
+        # Said once in the journal, however many sweeps asked; and (round 4, U4') the pass that admitted the
+        # child journalled the wait's clearance before anything was delivered.
+        self.assertEqual([one.get("cause") for one in account_pause._records(seen["jobs"], account_pause.WAIT_KIND)], [None, "cleared"])
+        self.assertFalse(account_pause.undelivered(seen["jobs"], seen["child"]))
+        # RESUMED: `complete` above proved the one ordinary preparation ran to its adoption. Its admission is
+        # journalled for the child attempt, bound to the role and the actual integration worker.
+        admitted = account_pause.admission_of(seen["jobs"], seen["child"])
+        self.assertEqual((admitted["role"], admitted["worker_id"], admitted["accounts"]),
+                         ("integration preparation", observed[0]["held"][0]["worker_id"], ["claude-team"]))
+        self.assertEqual(account_pause.held_attempts(seen["jobs"]), [])
+
+    def test_a_preparation_child_already_admitted_finishes_under_a_later_pause(self):
+        from baton_v12.job_manager import account_pause
+
+        def script(moment, seen):
+            if moment == "swept" and not account_pause.state(seen["jobs"]) \
+                    and account_pause.admission_of(seen["store"], seen["child"]) is not None:
+                account_pause.pause(seen["jobs"], seen["owner"], operation_id="pause-team", account="claude-team")
+
+        seen = self.paused(script)
+        # `complete` proved one child Work, one runtime, one adoption; the pause never ended and never held it.
+        self.assertEqual(sorted(account_pause.state(seen["jobs"])), ["claude-team"])
+        # 05U round 8 (P1): a pool reservation's selection is journalled at its first validating delivery gate even
+        # when it binds no pair (`bound: []`, never "no binding"), so the pooled attempts have documents too.
+        decided = account_pause._records(seen["jobs"], account_pause.ADMISSION_KIND)
+        self.assertEqual([one["attempt_id"] for one in decided if not one.get("pooled")], [seen["child"]])
+        self.assertEqual({tuple(one["bound"]) for one in decided if one.get("pooled")}, {()})
+        self.assertEqual((account_pause._records(seen["jobs"], account_pause.WAIT_KIND), account_pause.held_attempts(seen["jobs"])),
+                         ([], []))
+
     # -- W170382 group2: the rest of the selected restart matrix -----------
     #
     # ONE CASE PER SELECTED CUT, each on the ordinary path group1 accepted and

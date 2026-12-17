@@ -308,7 +308,7 @@ COMMAND_HELP = {
     "job": "Create, schedule, inspect, discuss, decide and close Jobs (J).",
     "run": "Start, settle, discuss and recover one Run (R); close a Run that belongs to no Job.",
     "identity": "Report this runtime build and its resources.",
-    "pool": "Compose, check and admit configured workers; close, reopen and retire them.",
+    "pool": "Compose, check and admit configured workers; close, reopen, lock, unlock and retire them.",
     "scheduler": "Run and control the scheduler service.",
     "instance": "Instance execution lifecycle and credential cleanup.",
     "admin": "Store conversion, display IDs, recovery sets and writer qualification.",

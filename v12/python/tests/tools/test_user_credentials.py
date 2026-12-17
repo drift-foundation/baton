@@ -1816,7 +1816,9 @@ class DedicatedClaudeWorkerCredential(_Seam):
                 "adapter": {"credential": {"mode": "mounted-readonly", "path": ".claude/.credentials.json"}}}},
             credential_home=self.manager, credential_provider=self.reader, group=os.getgid(),
             _provider_mount=lambda launched: SimpleNamespace(boundary=lambda: (provider_home, "/run/baton/provider-home", True)))
-        delivery, orphan = _SingleWorker._credential(worker, attempt, {"execution_runtime": "not-started"}, None)
+        # 05U round 5: this IS the launch path, and only the launch path materializes for an unstarted attempt.
+        worker._proved_provider = lambda attempt_id: _SingleWorker._proved_provider(worker, attempt_id)
+        delivery, orphan = _SingleWorker._credential(worker, attempt, {"execution_runtime": "not-started"}, None, starting=True)
         self.assertIsNone(orphan)
         return self.delivered(self.manager, delivery)
 

@@ -14,7 +14,7 @@ this deployment. Lists show each Job once; its Runs and attempts appear in
 detail. The CLI realignment (01L slice S6) is landing in steps. Its first step
 (S6a) moved the service, instance, store, attempt and admin verbs to their
 final nouns: `scheduler serve`, `instance prepare-stop|lossless-stop|resume-execution|credential-sweep`,
-`pool close-worker|reopen-worker|retire-worker`, `admin run-store|authority-store|writer-preflight|upgrade-display-ids|recovery-manifest|recovery-check`
+`pool close-worker|reopen-worker|retire-worker` (and, 02Y, `pool lock|unlock`), `admin run-store|authority-store|writer-preflight|upgrade-display-ids|recovery-manifest|recovery-check`
 and `attempt logs|diagnostics`. The second step (S6b) put every Job verb on
 `job VERB J`, where J is the Job's display ID (or full `<8 hex>-W<n>` ID) as
 the first operand: `job list|status|label|unlabel|labels|tag|untag|tags|discussion`,
@@ -58,7 +58,8 @@ Job archive/restore as described there is likewise target behavior until its
 slice ships; this page documents the commands installed today.
 
 The TUI counter column, status/viewer summary and Job detail show the Run's
-progress as `phase/attempt/round`, for example `review/7/0` or `impl/2/1`
+progress as `phase/attempt/round`, for example `review/7/0`, `impl/2/1` or,
+for a Run whose template named its phases, `Code review/7/0`
 (phase/attempt/round: the active phase, else the last finished; that phase's
 attempt number (every worker launch: retries, restarts, start-phase and
 corrections); review rounds that requested changes). The active phase is one
@@ -1785,8 +1786,15 @@ and restart the stack: a worker's identity and cost tier are frozen in its
 pool generation, so the configured generation must be re-derived (`pool check`
 reports a stale one). `instance upgrade-runtime` re-derives it itself.
 
-**Cost tiers (05C, DESIGN SCH-3c).** A Run starts at tier 1 (cheap and fast)
-unless the owner names one: `job create … --tier N` or `job revise J --tier N`
+**Cost tiers (05C, 05Q, DESIGN SCH-3c).** The release catalog (version 2)
+has three tiers: 1 everyday, 2 strong, 3 hard. Tiers are non-negative ordered
+integers with no fixed maximum: an instance overlay may place pairs at a new
+tier. Tier 0 is reserved: an overlay may define it, and it is used only when
+explicitly asked (`--tier 0`, a design tier 0 or `"start_tier": 0`), never as
+a fallback. A Run starts at the instance's
+start tier, the catalog's `start_tier` (1 in the release) unless the overlay
+`$INSTANCE/config/model-catalog.json` sets its own (a tier it places); it uses a
+lower tier only when asked. The owner names one: `job create … --tier N` or `job revise J --tier N`
 while the Job is parked, or `job replace-run J … --tier N` for a retry. A
 design phase may propose one (`tier`, `tier_reason` in its assignment). After
 two rounds whose findings repeat, or one unchanged candidate, the next
@@ -1794,7 +1802,73 @@ implementation attempt moves to the next higher tier in the pool; a reviewer
 is always of at least the reviewed attempt's tier, and an instance with no
 such reviewer shows the Run as DECISION naming `pool add-worker`. `--fit KIND`
 records a Job's task kind (shown, not yet used). The index's TIER column shows
-a Run's current tier with `↑` when it escalated.
+a Run's start tier, `→` its current tier when that changed, `↑` when it
+escalated, and the `model@level` its latest implementation attempt ran.
+
+A worker may name a reasoning level (`pool add-worker … --reasoning-level LEVEL`).
+The levels a model supports, and its default, are the release catalog's
+version-specific `levels` facts for its provider and model (an overlay cannot
+change them); an unlisted level, or any level for a model with none listed, is
+refused with the command to rerun. Omitted, the worker runs the provider's
+default level and its pair is that default (`claude-opus-5-5@medium`). A tier
+follows the level the worker actually runs at; no catalog entry keys on
+"default" (an omitted level is resolved to the model version's default, then
+looked up as `model@level`). The release places: tier 1 Sonnet at any level,
+Sol and Terra at any of theirs, Opus at low or medium, Astra at low, medium or
+high; tier 2 Opus at high or xhigh, Astra at xhigh, Fable at low, medium or
+high; tier 3 Opus at max, Astra at max or ultra, Fable at xhigh or max. So a
+worker on Opus 5.5 with no level (default medium) is tier 1, and one on Opus
+4.6, 4.8 or 5 (default high) or Opus 4.7 (default xhigh) is tier 2. In an
+overlay, `MODEL@LEVEL` places that pair and a bare `MODEL` places the model at
+every level. Haiku and Luna are untiered unless an overlay places them. An
+untiered worker, or one whose model the catalog does not know, is never
+picked while the pool has a catalogued model to tier by: `pool check` prints
+the overlay entry that places it, and a pool whose implementation workers are
+catalogued but none tiered, or none at or above the start tier, is not ready
+to schedule (a Run there holds DECISION with the same fix). A phase in which
+no eligible worker runs a catalogued model still runs, and says so: status,
+the Job detail and the TIER column show "untiered: tier selection not
+applied" with the `pool check`, overlay and `pool refresh` steps that end it;
+later phases decide again and never fall to an untiered worker or tier 0.
+`run reassign-worker` and the reassignment a recovery names take only a
+worker the Run's tier can keep; while an escalation (or any other re-tiering)
+is pending, that is a worker of the tier the next attempt moves to. Once the
+overlay places a formerly unknown model, the phase's next attempt is a fresh
+tier choice: the worker bound while nothing could be tiered does not keep the
+role by stickiness. Earlier untiered attempts stay visible beside the Run's
+tier (`+untiered` in the TIER column, the attempts and phases in the Job
+detail).
+
+A `--tier` on `job create`, `job revise` or `job replace-run` is recorded
+against the instance's current catalog. After an overlay edit run `pool
+refresh`; the stack need not be running. If the active pool generation is
+still the older one, the tier is accepted for the refreshed pool and the
+receipt says which pool generation it waits for (`tier_awaits_pool_generation`):
+the Job's Runs reserve no worker (DECISION, naming the restart) until the next
+start activates that pool, so the tier is never applied on the old scale.
+Before `pool refresh` the command refuses, naming it. This holds for every
+edit that changes a model's tier, also one that leaves the list of tiers as
+it was (moving a model from tier 1 to tier 3): the scale is the configured
+pool generation's, not the tier list. Repeating a completed
+request with its `--request-id` replays the tier it recorded, whatever the
+catalog says now and even after the Job was scheduled. A request id names one
+whole request: `job create`, `job revise` and `job replace-run` replay only
+when the command and every argument are the same, omitted ones included
+(`--project`, `--tier`, `--fit`, `--title`, `--objective`, `--label`,
+`--expect-run`, `--reason`). Anything else under that id is refused before
+anything is recorded, and the refusal names the argument that differs; repeat
+the command as first given, or use a fresh `--request-id`.
+
+Every tier a Run records names the catalog version it was recorded under; a
+record without one is from rc.9's four-tier catalog (version 1, 1 cheap ..
+4 premium). Status and the TIER column mark such tiers `(catalog v1)` / `(v1)`,
+and a Run continuing on the new catalog restarts at the start tier. Tiers of
+two catalog versions are never compared: a `--tier` or design tier named under
+the old catalog is ignored (name it again with `job revise J --tier N`); `--tier`
+while the configured pool has not been refreshed onto the current catalog is
+refused with the `pool refresh` command, before the Job is changed (after the
+refresh it is accepted and waits for that pool's activation, as above); and
+the review of an old-catalog attempt uses reviewers at or above the start tier.
 
 It composes the worker with this build's defaults (the image fields from the
 `pool install-images` record named by `--images DIR` on the first worker, the

@@ -820,8 +820,8 @@ def worker_pool_facts(store, worker_id):
                 **({"provider": named["provider"]} if "provider" in named else {}))
 
 
-def worker_safety(store, control, worker_id, *, entries=None):
-    from . import scheduler
+def worker_safety(store, control, worker_id, *, entries=None, locks=None, selector=None):
+    from . import scheduler, worker_lock
     state = worker_state(store, worker_id)
     rows = scheduler.allocation_rows(store)
     allocations = [item for item in rows if item["worker_id"] == worker_id and item["allocation_state"] != "released"]
@@ -845,7 +845,11 @@ def worker_safety(store, control, worker_id, *, entries=None):
     reboot = idle and execution_state(store)["open"] is not None
     retire = reboot and state["closed"] and not bindings
     classification = "SAFE TO RETIRE" if retire else "SAFE TO REBOOT" if reboot else "ACTIVE" if allocations else "IDLE" if idle else "UNKNOWN"
-    return dict(**state, classification=classification, safe_to_reboot=reboot, safe_to_retire=retire,
+    # 02Y: the locks that hold this worker out of new admissions, published
+    # with reason, instant, actor and the unlock that releases each.
+    held = worker_lock.published(worker_lock.locked(store, worker_id, locks),
+                                 selector if selector is not None else worker_lock.selector_of(store))
+    return dict(**state, locked=held, classification=classification, safe_to_reboot=reboot, safe_to_retire=retire,
                 allocations=allocations, outstanding_bindings=bindings, blockers=instance["blockers"],
                 job_revision=instance["job_revision"], runtime_revision=instance["runtime_revision"],
                 pool=worker_pool_facts(store, worker_id), last_released_at=last_released)
@@ -928,7 +932,15 @@ def report(store, control, authority, instance_id, *, target=None, authority_sto
     observations = {row["request_id"]: row for row in _records(store._connection, recovery_admission.HOLD)}
     recovery = [dict(row, status=observations.get(row["operation_id"])) for row in recovery_admission.pending(store)]
     workers = sorted({row[0] for row in read_rows(store._connection, 'pool_workers', columns=('worker_id',), distinct=True)})
-    return dict(instance_id=instance_id, observed_at=store._now(), drain=drain,
+    from . import worker_lock
+    locks = worker_lock.state(store)
+    selector = worker_lock.selector_of(store) or _selector_in(instance_id)
+    shown = {account: dict(record, unlock=worker_lock.published([record], selector)[0]["unlock"])
+             for account, record in locks["accounts"].items()}
+    # 05U: accounts paused for this instance, and the workers each pause holds.
+    from . import account_pause
+    pauses = account_pause.report(store, selector)
+    return dict(locks=dict(workers=locks["workers"], accounts=shown), paused_accounts=pauses["accounts"], instance_id=instance_id, observed_at=store._now(), drain=drain,
                 stop=execution_state(store), pending_stops=pending_stops(store), safety=safety(store, control),
                 lossless_stop_history=_records(store._connection, LOSSLESS_KIND),
                 pending_execution_resumes=pending_execution_resumes(store),
@@ -938,7 +950,15 @@ def report(store, control, authority, instance_id, *, target=None, authority_sto
                 requests=pending, creation_requests=creation_requests.pending(store), recovery_requests=recovery,
                 permits=permits,
                 **({} if jobs is not None else {"jobs": result["jobs"]}),
-                workers=[worker_safety(store, control, worker_id, entries=entries) for worker_id in workers])
+                workers=[dict(worker_safety(store, control, worker_id, entries=entries, locks=locks,
+                                            selector=selector), paused=pauses["workers"].get(worker_id, []))
+                         for worker_id in workers])
+
+
+def _selector_in(instance_id):
+    """The selector of the instance rooted at `instance_id`, if it is one (tools.instance.layout)."""
+    candidate = os.path.join(str(instance_id), "instance.json")
+    return candidate if os.path.isfile(candidate) else None
 
 
 def summary(document):
@@ -957,7 +977,20 @@ def summary(document):
              + "; ready to switch: " + ("yes" if held["switch"]["ready_to_switch"] else "no/unknown")]
     for worker in held["workers"]:
         lines.append(worker["worker_id"] + ": " + worker["classification"] + ("; closed" if worker["closed"] else "")
+                     + "".join("; LOCKED " + ("(account " + one["target"] + ") " if one["scope"] == "account" else "")
+                               + str(one["reason"]) + " (by " + str(one["actor"]) + " at " + str(one["at"])
+                               + ("; unlock: " + one["unlock"] if one.get("unlock") else "") + ")"
+                               for one in worker.get("locked") or ())
+                     + "".join("; PAUSED (account " + str(one["account"]) + ")" for one in worker.get("paused") or ())
                      + "; outstanding bindings: " + str(len(worker["outstanding_bindings"])))
+    for account, one in sorted(((held.get("locks") or {}).get("accounts") or {}).items()):
+        lines.append("account " + account + ": LOCKED " + str(one["reason"]) + " (by "
+                     + str((one.get("actor") or {}).get("participant")) + " at " + str(one["at"]) + ")"
+                     + ("; unlock: " + one["unlock"] if one.get("unlock") else ""))
+    for one in held.get("paused_accounts") or ():
+        lines.append("account " + str(one["account"]) + ": PAUSED" + (" " + str(one["reason"]) if one.get("reason") else "")
+                     + " (by " + str(one.get("actor")) + " at " + str(one["at"]) + ")"
+                     + ("; resume: " + one["resume"] if one.get("resume") else ""))
     for request in held["requests"]:
         lines.append(request["request_id"] + ": " + request["state"])
     for request in held["creation_requests"]:

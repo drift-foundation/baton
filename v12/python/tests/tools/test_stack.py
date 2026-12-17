@@ -2650,7 +2650,9 @@ class AnInstanceViewReadsThePublishersFile(unittest.TestCase):
                 self.assertEqual(len(self.reads), 2, "one in-process read per tick")
                 self.assertIn("DONE", text)
                 self.assertIn("in-process read (slow): no publisher is running", text)
-                self.assertIn("in-process read (slow): no publisher is running", self.tui_frame())
+                # 05I: a down publisher is abnormal like STALE, so its note shows on a fresh frame, alone.
+                frame = self.tui_frame().splitlines()
+                self.assertEqual(frame[1], "in-process read (slow): no publisher is running")
 
     def test_the_fallback_read_stamps_one_instant(self):
         """047c's pin, on the instance read path: `read_status` is handed a

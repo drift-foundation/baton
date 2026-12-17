@@ -324,6 +324,22 @@ is explicitly unverified where the snapshot cannot establish it. No reader adds
 collectors or interprets raw logs. JSON schemas and service-health checks remain
 unchanged (W385263).
 
+### Phase names
+
+Every phase row leads with its workflow's own phase name. A Run created from a
+template shows the display name its retained selection recorded for each stage
+(a retry reads its lineage's original selection, never today's registry) — on
+`design-code/2`: Design, Design review, Code implementation, Code review — so a
+design revision reads "Design", never "implementation running". A MANUAL phase
+keeps the distinct name its stage identity declares (`<name> · <role>`), and a
+host phase its declared name marked `(host)`. A Run with no recorded template
+phase name — admitted before templates named phases, or by plain submission —
+keeps its role-derived label, marked `(role)` rather than
+relabelled. The raw stage kind and stage id stay beside the name everywhere:
+they are the persisted identities that commands such as `run start-phase
+--phase <kind>` take. Retries and owner reruns keep the phase name while that
+phase's attempt count moves independently.
+
 ### Planned phases and admitted attempts
 
 Both `just status` and the monitor use the pure `tools/job_observation.py`

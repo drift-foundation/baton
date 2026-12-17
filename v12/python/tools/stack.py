@@ -1221,7 +1221,11 @@ def _print_job_outcomes(published, stream):
         print("  Job age " + job_observation.job_age(job, published["document"].get("observed_at")), file=stream)
         print("  " + observed["summary"], file=stream)
         for one in observed["phases"]:
-            print("  " + _status_text(one["stage_id"]) + ": " + one["position"], file=stream)
+            # Workflow phase naming (verify-001): the phase is read under its
+            # template's own name; the stage id stays beside it as the exact
+            # identity an operator hands to commands.
+            print("  " + str(one.get("phase_label") or one["stage_id"]) + " — "
+                  + _status_text(one["stage_id"]) + ": " + one["position"], file=stream)
             print("    " + one["duration"] + "; " + one["timeout"], file=stream)
             if one["duration_note"]:
                 print("    " + one["duration_note"], file=stream)

@@ -71,7 +71,7 @@ from . import (attempt_logs, boundaries, credentials, documents, exchange,
 __all__ = ["ENGINES", "EnginePort", "LABEL_PREFIX", "LABEL_CONTEXT",
            "MAX_DIAGNOSTIC",
            "POSTURES", "ROOT_NAMES", "MOUNTABLE", "RESOLVED_IDENTITY",
-           "RESTRICTIONS", "SCRATCH_TARGET", "OciAdapter", "destroy_vector",
+           "RESTRICTIONS", "SCRATCH_TARGET", "VERIFIER_TEMP_TARGET", "OciAdapter", "destroy_vector",
            "inspect_vector",
            "list_vector", "run_vector", "stop_vector"]
 
@@ -255,6 +255,13 @@ INPUT_TARGET = "/input"
 # LANDS, when the deployment delivers one. A constant for the same reason as
 # `INPUT_TARGET`; see `_scratch_mount` for what it is and is not.
 SCRATCH_TARGET = "/scratch"
+# 05J: THE VERIFIER'S DISK TMPDIR, a second bind of the attempt's
+# `temp_space.VERIFIER_DIRECTORY` at a fixed target directly under the image's
+# read-only, root-owned `/`. A mount point cannot be renamed or replaced by an
+# unprivileged process (EBUSY), so the verifier's TMPDIR pathname stays the
+# object proved before the provider ran, whatever the provider does to
+# `/scratch`. Composed only when the manager delivered that directory.
+VERIFIER_TEMP_TARGET = "/scratch-verifier"
 
 
 # THE ONE RESOLVED IDENTITY a delivery is made under. Review: the adapter
@@ -1115,7 +1122,18 @@ def _scratch_mount(scratch_delivered):
         _refuse(f"an attempt-scratch delivery names {name_value(source)}, "
                 f"which is not a directory; the scratch is one namespace at "
                 f"one path", code="path")
-    return ((source, SCRATCH_TARGET, True),)
+    # 05J: AND THE VERIFIER'S DISK TMPDIR, always, from the directory the
+    # temp-space delivery made. Absent is a refusal, never an omission: a
+    # worker started without it would have no disk TMPDIR for verification.
+    from .temp_space import VERIFIER_DIRECTORY
+    verifier = os.path.join(source, VERIFIER_DIRECTORY)
+    if not os.path.isdir(verifier) or os.path.islink(verifier):
+        _refuse(f"an attempt-scratch delivery {name_value(source)} carries no "
+                f"verifier temp directory {VERIFIER_DIRECTORY}; the temp-space "
+                f"delivery makes it before any runtime starts, so this start "
+                f"is refused rather than composed without it", code="path")
+    return ((source, SCRATCH_TARGET, True),
+            (verifier, VERIFIER_TEMP_TARGET, True))
 
 
 def _source_mount(source_delivered, assigned, roots):

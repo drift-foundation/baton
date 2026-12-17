@@ -111,11 +111,97 @@ class Engine:
     roots, records bounded stream artifacts, and never accepts paths from code
     inside the candidate. `resources` supplies the existing resource-token owner.
     """
-    def __init__(self, control, *, api, storage, resources, uid, gid, clock=time.time):
+    # 05J: how often the host measures the verifier's provisioned /scratch.
+    TEMP_POLL_SECONDS = 1.0
+
+    def __init__(self, control, *, api, storage, resources, uid, gid, clock=time.time, temp_space=None):
         if type(uid) is not int or uid <= 0 or type(gid) is not int or gid <= 0:
             contract.refuse("verifier requires an explicit non-root uid and gid", "schema")
         self.control, self.api, self.storage, self.resources = control, api, storage, resources
         self.uid, self.gid, self.clock = uid, gid, clock
+        # 05J: the deployment's capability answering the pool temp-space
+        # setting as (bytes, command), RESOLVED AT EACH EXEC so a changed
+        # setting reaches the next verification. `deployment_ports` binds it
+        # from the deployment's own Job store; there is no default size.
+        if temp_space is not None and not callable(temp_space):
+            contract.refuse("the verifier temp-space setting is a capability", "schema")
+        self.temp_space = temp_space
+
+    def _temp_watch(self, request, runtime, phase):
+        """05J: poll the verifier's /scratch (its TMPDIR) from the host while
+        one exec runs; over the bound, or unmeasurable, kills the container.
+
+        The bound is the smaller of the pool temp-space setting and the
+        provisioner's enforced quota; the quota stays the kernel bound and
+        this is the same polled guard every worker child gets. The setting
+        is RESOLVED HERE, before the exec is created, so a verifier with no
+        setting, or an invalid one, creates no exec at all; the answer is
+        `arm`, which starts the poll once the exec exists."""
+        from baton_v12.worker_manager import temp_space as sizing
+        prepared = self.storage._read(request, "prepared")
+        if prepared is None:
+            # NOT A NO-OP: an exec with no prepared storage has no /scratch
+            # this engine provisioned and so no TMPDIR it can bound or watch.
+            contract.refuse("this verifier request has no prepared storage record, so its /scratch (its TMPDIR) "
+                            "was never provisioned and cannot be bounded; no exec is created for " + phase + ". No "
+                            "supported command fixes this from here: the verifier's prepare step runs before any "
+                            "exec, so run the verification again from its start", "precondition")
+        if self.temp_space is None:
+            contract.refuse("this managed verifier was composed without its deployment's pool temp-space "
+                            "setting, so its TMPDIR has no bound and nothing is executed. No supported command "
+                            "fixes this: the deployment composes the verifier through "
+                            "`private_verifier_storage.deployment_ports`, which binds it", "precondition")
+        setting = sizing.resolved(self.temp_space)
+        scratch = prepared["roots"]["scratch"]
+        limit = min(setting[0], prepared["quota_bytes"])
+        return lambda: self._temp_armed(runtime, phase, sizing, setting, scratch, limit)
+
+    def _temp_armed(self, runtime, phase, sizing, setting, scratch, limit):
+        import threading
+        stop, over = threading.Event(), []
+
+        def poll():
+            while not stop.wait(self.TEMP_POLL_SECONDS):
+                try:
+                    used = sizing.measured(scratch)
+                except contract.ContractRefusal:
+                    used = None
+                if used is None or used > limit:
+                    over.append(used)
+                    try:
+                        self.api.call("POST", "/containers/" + quote(runtime["id"], safe="") + "/kill?signal=KILL")
+                    except contract.ContractRefusal:
+                        pass
+                    return
+
+        watcher = threading.Thread(target=poll, daemon=True)
+        watcher.start()
+
+        def verdict():
+            stop.set()
+            watcher.join()
+            if over:
+                used = over[0]
+            else:
+                try:
+                    used = sizing.measured(scratch)
+                except contract.ContractRefusal:
+                    used = None
+            if used is not None and used <= limit:
+                return None
+            command = setting[1]
+            if limit < setting[0]:
+                bound = "the verifier's enforced storage quota of " + str(limit) + " bytes (its request's storage_bytes limit)"
+                fix = "no temp-space command changes that quota; the verifier profile's storage limit does"
+            else:
+                bound = "the " + sizing.SETTING + " setting of " + str(limit) + " bytes"
+                fix = ("no supported command changes the setting of this deployment, which is not an installed instance"
+                       if command is None else "raise the setting with `" + command + " "
+                       + str(min(max(2 * setting[0], 2 * (used or 0)), sizing.MAX_BYTES)) + "`")
+            return ("the private verifier's /scratch (its TMPDIR) " + ("could not be measured" if used is None else "held " + str(used) + " bytes")
+                    + " during " + phase + ", above " + bound + ". " + fix[0].upper() + fix[1:]
+                    + ". The verifier container was killed and its cessation confirmed; nothing was truncated")
+        return verdict
 
     def _id(self, request, phase):
         return "verifier-engine:" + digest({"operation": request["identity"]["operation"], "phase": phase}).split(":")[-1]
@@ -219,6 +305,12 @@ class Engine:
         completed = self._read(request, phase + "-completed")
         if completed is not None:
             return completed
+        # 05J: A RECORDED CAPACITY FAILURE IS THE ANSWER on every later pass,
+        # after the exact container is confirmed stopped again.
+        failed = self._read(request, phase + "-temp-space")
+        if failed is not None:
+            self.stop(request, runtime)
+            contract.refuse(failed["refusal"], "precondition")
         intended = self._read(request, phase + "-intent")
         if intended is not None:
             # The command is never redispatched. Stop the exact container and
@@ -231,6 +323,7 @@ class Engine:
         remaining = self._remaining(request, ceiling)
         if not self.resources.permitted(request, self.resources.lease(request)):
             contract.refuse("verifier permission ended before exec")
+        arm = self._temp_watch(request, runtime, phase)
         body = {"AttachStdout": True, "AttachStderr": True, "AttachStdin": False,
                 "Tty": False, "Privileged": False, "User": f"{self.uid}:{self.gid}",
                 "WorkingDir": cwd, "Env": [k + "=" + v for k, v in sorted(environment.items())], "Cmd": argv}
@@ -239,10 +332,28 @@ class Engine:
         if execution is None or not execution.get("Id"):
             contract.refuse("verifier exec creation is uncertain", "operation")
         self._write(request, phase + "-exec", {"id": execution["Id"]})
+        verdict = arm()
+        failure = None
         try:
             with self.storage.streams(request, phase) as sink:
                 self.api.start_exec(execution["Id"], timeout=remaining, sink=sink)
-        except (contract.ContractRefusal, VerifierDeadline) as failure:
+        except BaseException as caught:                    # noqa: BLE001
+            failure = caught
+        # 05J: THE TEMP-SPACE VERDICT IS TAKEN ON EVERY EXIT -- a return, a
+        # refusal, a deadline, or the error the guard's own kill caused -- and
+        # an overage is recorded, the container confirmed stopped, and the
+        # named capacity failure raised in place of whatever ended the exec.
+        exceeded = verdict()
+        if exceeded is not None:
+            self._write(request, phase + "-temp-space", {"refusal": exceeded})
+            self.stop(request, runtime)
+            try:
+                contract.refuse(exceeded, "precondition")
+            except contract.ContractRefusal as refusal:
+                raise refusal from failure
+        if failure is not None:
+            if not isinstance(failure, (contract.ContractRefusal, VerifierDeadline)):
+                raise failure
             # An uncertain response fences further work and retains the same
             # execution identity. Reconciliation never calls start_exec again.
             self.stop(request, runtime)

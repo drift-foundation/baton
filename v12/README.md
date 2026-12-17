@@ -47,6 +47,9 @@ and `J`/`R` are a Job's display ID and a Run's UUID.
    workers with `baton-v12-stack pool refresh --instance I`);
    `baton-v12-stack pool check --instance I` says whether the pool can schedule, and
    `baton-v12-stack pool remove-worker W --instance I --request-id <new-uuid>` removes one.
+   Each worker attempt's `$TMPDIR` is disk-backed, executable scratch of 20 GiB by default;
+   `baton-v12-stack pool set-temp-space --instance I --bytes 42949672960` (40 GiB) changes it
+   from the next attempt.
 6. **Register the project.** `baton-v12-stack catalog register-team --instance I --team T --name 'My team' --request-id first-team`,
    then `catalog register-project` with the implementation worker's source.
    See [INSTALL.md](INSTALL.md#register-the-project-and-create-the-first-run).

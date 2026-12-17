@@ -159,6 +159,9 @@ class ResourceCaps(fixtures.JobManagerCase):
             definition = copy.deepcopy(base)
             definition["version"] = name
             definition["roles"][0]["resource_limits"] = {"cpu_millis": cpu}
+            # A custom template names its own phases (SCH-1b, verify-001).
+            for role, phase in zip(definition["roles"], ("Implementation", "Review")):
+                role["phase"] = phase
             templates.check_template(definition)
             registry[name] = definition
         with patch.object(templates, "TEMPLATES", registry):

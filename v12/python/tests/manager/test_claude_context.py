@@ -628,7 +628,7 @@ class ServingEnding(ServingContextCase):
 class RestoredCorrectionBoundary(ServingContextCase):
     FINDINGS = "adjust the implementation"
 
-    def corrected_ready(self):
+    def corrected_ready(self, attachments=None):
         """The flow to a BOUND correction: episode 1 served, a
         changes-requested review frozen, the restore use admitted,
         materialized and bound -- the second turn NOT yet run. W177936's
@@ -642,7 +642,7 @@ class RestoredCorrectionBoundary(ServingContextCase):
         self.assertNotIn("provider_context", review_launch)
         self.assertNotEqual(review_launch["session"], self.worker_of(held.composed, "implementation")._session_of(held.attempt_id))
         self.assertEqual(review_launch["job_execution"]["runtime_input_digest"], self.manifest["manifest_digest"])
-        self.assertEqual(self.turn(held.control, "review", reviewer, self.mounted(held.composed, "review", reviewer), edits={"review-report.json": json.dumps({"schema": "baton.review-report/1", "verdict": "changes-requested", "findings": self.FINDINGS})}), 0)
+        self.assertEqual(self.turn(held.control, "review", reviewer, self.mounted(held.composed, "review", reviewer), edits={"review-report.json": json.dumps({"schema": "baton.review-report/1", "verdict": "changes-requested", "findings": self.FINDINGS}), **(attachments or {})}), 0)
         self.drive(held.job, held.composed, "implementation", "waiting", ticks=12)
         attempts = self.worker_of(held.composed, "implementation").stage._prepared
         [second] = [one for one in attempts if one != held.attempt_id]
@@ -704,6 +704,123 @@ class RestoredCorrectionBoundary(ServingContextCase):
         self.assertIsNone(context.correction_delivery_of(held.control, second))
         self.assertTrue(self.feedback_file(held, second).exists())
 
+    ATTACHED = {"attachments/review.md": "harness.py:1 -- print the corrected text\n",
+                "attachments/reproduce.py": "print('reproduced')\n"}
+
+    def test_a_restored_correction_is_given_the_same_review_attachments(self):
+        """Job 05H parity: a correction that RESTORES its conversation is
+        given every review attachment too -- the same digest-bound files and
+        index the fresh path delivers, journalled once under the attempt and
+        named in the bound restore prompt the resumed conversation receives."""
+        held, first, reviewer, second = self.corrected_ready(attachments=self.ATTACHED)
+        inputs = self.mounted(held.composed, "implementation", second)["inputs"]
+        self.assertFalse(os.path.exists(os.path.join(inputs, context.CORRECTION_DOCUMENT)))
+        delivered = json.loads(Path(inputs, context.CORRECTION_ATTACHMENTS_DOCUMENT).read_text())
+        self.assertEqual(context.correction_attachments_of(held.control, second), delivered)
+        names = [one["name"] for one in delivered["attachments"]]
+        self.assertTrue(set(self.ATTACHED) <= set(names), names)
+        for index, entry in enumerate(delivered["attachments"]):
+            raw = Path(inputs, context.CORRECTION_ATTACHMENT_FILE.format(index)).read_bytes()
+            self.assertEqual(entry["digest"], digest_of_bytes(raw))
+            if entry["name"] in self.ATTACHED:
+                self.assertEqual(raw, self.ATTACHED[entry["name"]].encode())
+        # THE FRESH PATH'S COMPOSITION FOR THIS ATTEMPT IS THE SAME DOCUMENT
+        # (it replays the journal; a different set would collide).
+        jobs = self.worker_of(held.composed, "implementation").stage.deployment.jobs
+        episode = episodes.live_of(jobs, "job-a/implementation")["episode"]
+        files = context.correction_attachment_files_for(held.control, jobs, job_id="job-a",
+                                                        attempt_id=second, episode=episode)
+        self.assertEqual(json.loads(files[context.CORRECTION_ATTACHMENTS_DOCUMENT]), delivered)
+        # THE BOUND RESTORE PROMPT NAMES THEM.
+        task = json.loads(self.task_bytes)
+        bound = context.context_invocation_of(held.control, second)
+        self.assertEqual(bound["prompt_digest"], digest_of_bytes(
+            (context.context_prompt(task, self.FINDINGS) + context._correction_sections(delivered["attachments"])).encode()))
+        self.assertEqual(self.turn(held.control, "implementation", second, self.mounted(held.composed, "implementation", second), edits={"harness.py": "print('correction round')\n"}), 0)
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertTrue(calls[-1]["restored"])
+        self.assertIn("THE REVIEW'S FINDINGS:\n" + self.FINDINGS, calls[-1]["argv"][-1])
+        self.assertIn(context._correction_sections(delivered["attachments"]), calls[-1]["argv"][-1])
+
+    def test_a_restore_bound_before_05h_replays_and_its_run_moves_on(self):
+        """Review 05H round 1: a restore whose input root was composed and
+        whose invocation was bound BEFORE 05H (no attachments index, a
+        findings-only prompt) must not dead-end after the upgrade. Its
+        replayed binding is the committed one, its root proves as composed,
+        the worker composes the same findings-only prompt, and the correction
+        runs to completion."""
+        # SIMULATED pre-05H composition and binding: no attachments delivered
+        # and the findings-only prompt bound (the guard admits it only for a
+        # binding already committed, which this first binding stands in for).
+        with mock.patch.object(context, "correction_attachment_files_for", return_value={}), \
+                mock.patch.object(context, "_unjournalled_restore", return_value=None):
+            held, first, reviewer, second = self.corrected_ready(attachments=self.ATTACHED)
+        inputs = self.mounted(held.composed, "implementation", second)["inputs"]
+        self.assertFalse(os.path.exists(os.path.join(inputs, context.CORRECTION_ATTACHMENTS_DOCUMENT)))
+        self.assertIsNone(context.correction_attachments_of(held.control, second))
+        bound = context.context_invocation_of(held.control, second)
+        task = json.loads(self.task_bytes)
+        self.assertEqual(bound["prompt_digest"], digest_of_bytes(context.context_prompt(task, self.FINDINGS).encode()))
+        # THE UPGRADED MANAGER REPLAYS THE BINDING (a restart before launch)...
+        facts = context._use(held.control, second)[1]["payload"]
+        worker = self.worker_of(held.composed, "implementation")
+        replayed = context.bind_context_invocation(
+            held.control, worker.stage.deployment.jobs, worker.port, attempt_id=second,
+            writer_id=facts["writer_id"], profile_digest=facts["profile_digest"],
+            task_bytes=worker._given_for({"job_id": "job-a"})["task_bytes"])
+        self.assertEqual(replayed, bound)
+        self.assertIsNone(context.correction_attachments_of(held.control, second))
+        # ...AND THE UPGRADED WORKER RUNS IT; the Run moves on.
+        self.assertEqual(self.turn(held.control, "implementation", second, self.mounted(held.composed, "implementation", second), edits={"harness.py": "print('correction round')\n"}), 0)
+        self.drive(held.job, held.composed, "implementation", "completed")
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertTrue(calls[-1]["restored"])
+        self.assertIn("THE REVIEW'S FINDINGS:\n" + self.FINDINGS, calls[-1]["argv"][-1])
+        self.assertNotIn("THE REVIEW'S ATTACHMENTS", calls[-1]["argv"][-1])
+
+    def test_a_restore_without_attachments_or_an_earlier_binding_refuses_with_the_exit(self):
+        """Review 05H round 2: no attachments journal is legitimate for a
+        restore only when its binding was committed before 05H; anything
+        else refuses and names the exit instead of binding findings only."""
+        # SIMULATED: a post-05H root whose attachments were never journalled.
+        import uuid
+        captured, implemented = {}, self.implemented
+        def keep():
+            captured["held"] = implemented()
+            return captured["held"]
+        with mock.patch.object(context, "correction_attachment_files_for", return_value={}), \
+                mock.patch.object(self, "implemented", keep):
+            with self.assertRaises(AssertionError) as never:
+                self.corrected_ready(attachments=self.ATTACHED)
+        held = captured["held"]
+        deployment = self.worker_of(held.composed, "implementation").stage.deployment
+        [second] = [one for one in self.worker_of(held.composed, "implementation").stage._prepared if one != held.attempt_id]
+        work = deployment.jobs._connection.execute(
+            "SELECT work_id FROM stages WHERE job_id='job-a' AND kind='implementation'").fetchone()[0]
+        job = deployment.authority.work_display_id(work)
+        self.assertTrue(job)
+        request = uuid.UUID(bytes=uuid.uuid5(uuid.NAMESPACE_URL, "baton:05H:replace-run:" + second).bytes, version=4)
+        expected = ("provider context: this restored correction has no journalled review attachments and no "
+                    "binding made before Job 05H; a correction never runs on part of its review; "
+                    "fix: `baton-v12-stack job cancel " + job + " --reason <reason>`, then "
+                    "`baton-v12-stack job replace-run " + job + " --expect-run job-a --request-id "
+                    + str(request) + " --reason <reason>`")
+        self.assertIn(expected, str(never.exception))
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertFalse(any(one["restored"] for one in calls))
+
+    def test_a_tampered_attachment_refuses_a_restored_correction_before_the_provider(self):
+        held, first, reviewer, second = self.corrected_ready(attachments=self.ATTACHED)
+        inputs = self.mounted(held.composed, "implementation", second)["inputs"]
+        place = Path(inputs, context.CORRECTION_ATTACHMENT_FILE.format(0))
+        os.chmod(inputs, 0o755)
+        place.unlink()
+        place.write_text("something else\n")
+        os.chmod(inputs, 0o555)
+        calls_before = len(self.calls.read_text().splitlines()) if self.calls.exists() else 0
+        self.assertNotEqual(self.turn(held.control, "implementation", second, self.mounted(held.composed, "implementation", second), edits={"harness.py": "print('never runs')\n"}), 0)
+        self.assertEqual(calls_before, len(self.calls.read_text().splitlines()) if self.calls.exists() else 0)
+
     def test_the_feedback_prompt_twins_agree(self):
         import claude_agent
         task = json.loads(self.task_bytes)
@@ -711,6 +828,14 @@ class RestoredCorrectionBoundary(ServingContextCase):
                          claude_agent._prompt(task, self.FINDINGS))
         self.assertEqual(context.context_prompt(task),
                          claude_agent._prompt(task))
+        # Job 05H: the attachment listing and answer instruction are twins too.
+        listed = [{"name": "attachments/review.md", "path": "/input/correction-attachment-000.bin",
+                   "digest": "sha256:" + "1" * 64, "bytes": 7}]
+        for attachments in ([], listed):
+            self.assertEqual(context.context_prompt(task, self.FINDINGS) + context._correction_sections(attachments),
+                             claude_agent._prompt(task, self.FINDINGS, attachments))
+            self.assertEqual(context._correction_sections(attachments),
+                             claude_agent._correction_sections(attachments))
 
     def test_an_oversized_feedback_refuses_on_both_sides(self):
         import claude_agent
@@ -1190,8 +1315,13 @@ class AnOpenTurnInACorrectionRoundRefuses(ServingContextCase):
     def test_the_admission_refuses_and_no_provider_runs(self):
         job, control, composed = self.serving()
         submit(job, self.submission)
+        # Job 05H: the input root's attachment composition resolves the same
+        # governing verdict; this case is about the admission, so it is told
+        # no attachments rather than a fabricated verdict.
         with mock.patch.object(context, "_governing_correction", create=True,
-                               return_value=({}, {})):
+                               return_value=({}, {})), \
+                mock.patch.object(context, "correction_attachment_files_for",
+                                  return_value={}):
             reports = [sweep(job, composed, now=fixtures.NOW) for unused in range(6)]
         self.assertIn("would open a new conversation that is told no review findings",
                       json.dumps(reports))
@@ -1214,12 +1344,26 @@ class FreshCorrectionFindingsReachEveryAdapter(__import__("unittest").TestCase):
         self.inputs = tempfile.mkdtemp()
         self.addCleanup(__import__("shutil").rmtree, self.inputs)
 
-    def deliver(self, **changes):
+    ATTACHED = (("attachments/review.md", b"rows.py:12 uses the Run name\n"),
+                ("attachments/reproduce.py", b"print('repro')\n"))
+
+    def deliver(self, attachments=(), index=None, **changes):
         document = context._correction_document(
             attempt_id="attempt-x", verdict_id="verdict-1",
             checkpoint_id="checkpoint-1", findings=self.FINDINGS)
         document.update(changes)
         Path(self.inputs, context.CORRECTION_DOCUMENT).write_text(json.dumps(document))
+        self.deliver_attachments(attachments, **(index or {}))
+
+    def deliver_attachments(self, attachments=(), **changes):
+        """The manager's own composition of the index and its files."""
+        document, files = context._attachments_document(
+            attempt_id="attempt-x", verdict_id="verdict-1", attachments=list(attachments))
+        document.update(changes)
+        for name, raw in files.items():
+            Path(self.inputs, name).write_bytes(raw)
+        Path(self.inputs, context.CORRECTION_ATTACHMENTS_DOCUMENT).write_text(json.dumps(document))
+        return document["attachments"]
 
     def prompt(self, adapter, *, contextual=None, handoff=None):
         import claude_agent
@@ -1241,7 +1385,7 @@ class FreshCorrectionFindingsReachEveryAdapter(__import__("unittest").TestCase):
                 mock.patch.object(agent, "provider_argv", side_effect=lambda prompt: rendered.append(prompt) or ["x", prompt]):
             prompt = None
             if handoff is not None:
-                prompt = claude_agent._handoff_prompt(self.TASK, handoff, agent._fresh_feedback())
+                prompt = claude_agent._handoff_prompt(self.TASK, handoff, *agent._fresh_correction())
             with self.assertRaises(Reached):
                 agent._provider(self.TASK, None, None, None, prompt=prompt)
         return rendered[0]
@@ -1257,7 +1401,7 @@ class FreshCorrectionFindingsReachEveryAdapter(__import__("unittest").TestCase):
         for name, adapter in self.adapters():
             with self.subTest(adapter=name):
                 prompt = self.prompt(adapter)
-                self.assertEqual(prompt, claude_agent._prompt(self.TASK, self.FINDINGS))
+                self.assertEqual(prompt, claude_agent._prompt(self.TASK, self.FINDINGS, []))
                 self.assertIn("THE REVIEW'S FINDINGS:\n" + self.FINDINGS, prompt)
                 handed = self.prompt(adapter, handoff={"recipient": "reviewer"})
                 self.assertIn("THE REVIEW'S FINDINGS:\n" + self.FINDINGS, handed)
@@ -1269,10 +1413,89 @@ class FreshCorrectionFindingsReachEveryAdapter(__import__("unittest").TestCase):
         self.deliver()
         prompt = self.prompt(codex_agent.CodexAgent)
         self.assertIn("THE REVIEW'S FINDINGS:\n" + self.FINDINGS, prompt)
-        self.assertEqual(prompt, claude_agent._prompt(self.TASK, self.FINDINGS))
+        self.assertEqual(prompt, claude_agent._prompt(self.TASK, self.FINDINGS, []))
         handed = self.prompt(codex_agent.CodexAgent, handoff={"recipient": "reviewer"})
         self.assertIn("THE REVIEW'S FINDINGS:\n" + self.FINDINGS, handed)
         self.assertIn("outcome request", handed)
+
+    def test_each_adapter_names_every_delivered_review_attachment(self):
+        """Job 05H: both adapters read the digest-bound attachments index and
+        name each file, where to read it and its digest, and ask for an
+        answer per finding -- on the plain and the handoff prompt."""
+        import claude_agent
+        self.deliver(self.ATTACHED)
+        entries = json.loads(Path(self.inputs, context.CORRECTION_ATTACHMENTS_DOCUMENT).read_text())["attachments"]
+        for name, adapter in self.adapters():
+            with self.subTest(adapter=name):
+                prompt = self.prompt(adapter)
+                self.assertEqual(prompt, claude_agent._prompt(self.TASK, self.FINDINGS, entries))
+                for entry, (attached, raw) in zip(entries, self.ATTACHED):
+                    self.assertIn(f"  {attached}: /input/{context.CORRECTION_ATTACHMENT_FILE.format(entries.index(entry))} "
+                                  f"({len(raw)} bytes, {digest_of_bytes(raw)})", prompt)
+                self.assertIn("correction-answers.md", prompt)
+                handed = self.prompt(adapter, handoff={"recipient": "reviewer"})
+                self.assertIn(context._correction_sections(entries), handed)
+                self.assertIn("outcome request", handed)
+
+    def test_an_unusable_attachment_delivery_refuses_before_the_provider(self):
+        import claude_agent
+
+        def tamper():
+            Path(self.inputs, context.CORRECTION_ATTACHMENT_FILE.format(0)).write_bytes(b"changed")
+
+        def link():
+            place = Path(self.inputs, context.CORRECTION_ATTACHMENT_FILE.format(1))
+            place.unlink()
+            os.symlink(Path(self.inputs, context.CORRECTION_ATTACHMENT_FILE.format(0)), place)
+
+        def missing_index():
+            Path(self.inputs, context.CORRECTION_ATTACHMENTS_DOCUMENT).unlink()
+        cases = (("tampered", {}, tamper, "differs from its bound digest"),
+                 ("link", {}, link, "cannot be opened|not a regular file"),
+                 ("attempt", {"attempt_id": "attempt-y"}, None, "another attempt"),
+                 ("verdict", {"verdict_id": "verdict-2"}, None, "another review"),
+                 ("schema", {"schema": "baton.other/1"}, None, "not one correction attachments document"))
+        for name, adapter in self.adapters():
+            for case, changes, damage, why in cases:
+                with self.subTest(adapter=name, case=case):
+                    for one in Path(self.inputs).iterdir():
+                        one.unlink()
+                    self.deliver(self.ATTACHED, index=changes)
+                    if damage is not None:
+                        damage()
+                    with self.assertRaisesRegex(claude_agent.TaskRefusal, why):
+                        self.prompt(adapter)
+
+    def test_findings_without_an_index_are_a_delivery_composed_before_05h(self):
+        """A root composed before 05H carries findings and no attachments
+        index; the turn keeps the findings-only prompt it was composed for
+        (a post-05H root always carries the index beside the findings)."""
+        import claude_agent
+        self.deliver()
+        Path(self.inputs, context.CORRECTION_ATTACHMENTS_DOCUMENT).unlink()
+        for name, adapter in self.adapters():
+            with self.subTest(adapter=name):
+                self.assertEqual(self.prompt(adapter), claude_agent._prompt(self.TASK, self.FINDINGS))
+
+    def test_a_second_different_attachments_set_refuses_with_a_fix(self):
+        import shutil, tempfile
+        from baton_v12.worker_manager import ControlStore
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        control = ControlStore.open(os.path.join(root, "control.sqlite3"), incarnation="attachments-case",
+                                    clock=lambda: "2026-09-02T00:00:00.000Z")
+        self.addCleanup(control.close)
+        document, files = context._attachments_document(
+            attempt_id="attempt-x", verdict_id="verdict-1", attachments=list(self.ATTACHED))
+        context._record_attachments_delivery(control, document)
+        context._record_attachments_delivery(control, document)  # an exact replay
+        other, files = context._attachments_document(
+            attempt_id="attempt-x", verdict_id="verdict-2", attachments=[])
+        with self.assertRaises(ContractRefusal) as refused:
+            context._record_attachments_delivery(control, other)
+        # Generic here, where no Job or Run is known; the stage seam fills it in.
+        self.assertEqual(refused.exception.message, "provider context: this attempt was already given another "
+                         "set of review attachments; " + context.CORRECTION_EXIT)
 
     def test_no_document_is_the_ordinary_first_round(self):
         import claude_agent
@@ -1310,6 +1533,12 @@ class FreshCorrectionFindingsReachEveryAdapter(__import__("unittest").TestCase):
 
     def test_the_document_name_and_schema_are_one_contract(self):
         import claude_agent
+        for name in ("CORRECTION_ATTACHMENTS_DOCUMENT", "CORRECTION_ATTACHMENTS_SCHEMA",
+                     "CORRECTION_ATTACHMENTS_MEMBERS", "CORRECTION_ATTACHMENT_MEMBERS",
+                     "CORRECTION_ATTACHMENT_FILE", "CORRECTION_INPUT_PREFIX",
+                     "MAX_CORRECTION_ATTACHMENTS", "MAX_CORRECTION_ATTACHMENT_BYTES",
+                     "MAX_CORRECTION_ATTACHMENTS_TOTAL", "CORRECTION_ANSWERS"):
+            self.assertEqual(getattr(claude_agent, name), getattr(context, name), name)
         self.assertEqual(claude_agent.CORRECTION_DOCUMENT, context.CORRECTION_DOCUMENT)
         self.assertEqual(claude_agent.CORRECTION_SCHEMA, context.CORRECTION_SCHEMA)
         self.assertEqual(claude_agent.MAX_FEEDBACK_BYTES, context.MAX_FEEDBACK_BYTES)

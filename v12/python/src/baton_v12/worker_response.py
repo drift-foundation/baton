@@ -1,6 +1,7 @@
 """The shared provider-facing response contract. All paths are attempt-local."""
 import json
 import os
+import re
 import stat
 from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
@@ -182,6 +183,38 @@ def _collect(root, outcomes, read=None):
         raise failure from error
 
 
+# Job 05H: a findings text may cite its supporting files only as delivered
+# attachments. A citation is `attachments/` and the path after it, up to
+# whitespace, a quote or a bracket; trailing sentence punctuation is not part
+# of the name.
+_CITATION = re.compile(r"(?<![\w./-])attachments/[^\s'\"`()<>\[\]{},;]+")
+
+
+def cited_attachments(text):
+    """The attachment names a findings text cites, in order, once each."""
+    cited = []
+    for match in _CITATION.findall(text if type(text) is str else ""):
+        name = match.rstrip(".:!?/")
+        if name != "attachments" and name not in cited:
+            cited.append(name)
+    return cited
+
+
+def check_citations(response):
+    """Refuse a review whose findings cite an attachment the response does
+    not deliver, with the fix the reviewer can make in its repair turn."""
+    body = response.get("body")
+    findings = body.get("findings") if type(body) is dict else None
+    listed = response.get("attachments") or []
+    missing = [name for name in cited_attachments(findings) if name not in listed]
+    if missing:
+        raise Refusal("body: findings cite " + ", ".join(repr(name) for name in missing[:5])
+                      + (f" and {len(missing) - 5} more" if len(missing) > 5 else "")
+                      + ", which response.json does not list in attachments; write each cited file beneath "
+                      + ROOT + "/attachments/ and list it in \"attachments\", or remove the citation from findings",
+                      "attachment-missing")
+
+
 def manifest(files):
     return {name: "sha256:" + hashlib.sha256(data).hexdigest()
             for name, data in sorted(files.items())}
@@ -215,6 +248,7 @@ def validate_body(response, files):
                 report, state = claude_agent._review_body(raw)
                 if report is None:
                     raise Refusal(f"body: invalid review body ({state}); use the delivered review schema, verdict and nonempty findings text")
+                check_citations(response)
         except claude_agent.TaskRefusal as error:
             raise Refusal(str(error)) from error
     elif outcome == "integration":

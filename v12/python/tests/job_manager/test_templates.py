@@ -648,9 +648,11 @@ class TheFrozenTable(unittest.TestCase):
                 "terminal_policy": TERMINAL_POLICIES[0],
                 "permitted_overrides": ("execution_limits",),
                 "roles": ({"role": "implementation",
-                           "kind": "implementation", "depends_on": (),
+                           "kind": "implementation", "phase": "Implementation",
+                           "depends_on": (),
                            "consumes": (), "produces": ("proposal",)},
                           {"role": "review", "kind": "review",
+                           "phase": "Review",
                            "depends_on": ("implementation",),
                            "consumes": ("proposal",),
                            "produces": ("findings", "logs")}),
@@ -699,8 +701,9 @@ class TheFrozenTable(unittest.TestCase):
         written.
         """
         roles = ({"role": "implementation", "kind": "implementation",
+                  "phase": "Implementation",
                   "depends_on": (), "consumes": (), "produces": ()},
-                 {"role": "review", "kind": "review",
+                 {"role": "review", "kind": "review", "phase": "Review",
                   "depends_on": ("planning",), "consumes": (),
                   "produces": ()})
         with self.assertRaises(ContractRefusal) as caught:
@@ -716,8 +719,9 @@ class TheFrozenTable(unittest.TestCase):
         read. A satisfiable graph does not say a stage can run.
         """
         roles = ({"role": "implementation", "kind": "implementation",
+                  "phase": "Implementation",
                   "depends_on": (), "consumes": (), "produces": ("logs",)},
-                 {"role": "review", "kind": "review",
+                 {"role": "review", "kind": "review", "phase": "Review",
                   "depends_on": ("implementation",),
                   "consumes": ("proposal",), "produces": ()})
         with self.assertRaises(ContractRefusal) as caught:
@@ -733,9 +737,11 @@ class TheFrozenTable(unittest.TestCase):
         without gating on it would be eligible before the candidate existed.
         """
         roles = ({"role": "implementation", "kind": "implementation",
+                  "phase": "Implementation",
                   "depends_on": (), "consumes": (),
                   "produces": ("proposal",)},
-                 {"role": "review", "kind": "review", "depends_on": (),
+                 {"role": "review", "kind": "review", "phase": "Review",
+                  "depends_on": (),
                   "consumes": ("proposal",), "produces": ()})
         with self.assertRaises(ContractRefusal) as caught:
             check_template(self.definition(roles=roles))
@@ -743,6 +749,7 @@ class TheFrozenTable(unittest.TestCase):
 
     def test_a_role_gating_on_itself_refuses(self):
         roles = ({"role": "implementation", "kind": "implementation",
+                  "phase": "Implementation",
                   "depends_on": ("implementation",), "consumes": (),
                   "produces": ()},)
         with self.assertRaises(ContractRefusal) as caught:
@@ -758,24 +765,29 @@ class TheFrozenTable(unittest.TestCase):
         template, which is the wrong place to discover it.
         """
         roles = ({"role": "first", "kind": "implementation",
-                  "depends_on": (), "consumes": (), "produces": ()},
+                  "phase": "First", "depends_on": (), "consumes": (),
+                  "produces": ()},
                  {"role": "second", "kind": "implementation",
-                  "depends_on": (), "consumes": (), "produces": ()})
+                  "phase": "Second", "depends_on": (), "consumes": (),
+                  "produces": ()})
         with self.assertRaises(ContractRefusal) as caught:
             check_template(self.definition(roles=roles))
         self.assertIn("one stage identity", self.refused(caught))
 
     def test_a_repeated_role_name_refuses(self):
         roles = ({"role": "same", "kind": "implementation",
-                  "depends_on": (), "consumes": (), "produces": ()},
-                 {"role": "same", "kind": "review", "depends_on": (),
+                  "phase": "One", "depends_on": (), "consumes": (),
+                  "produces": ()},
+                 {"role": "same", "kind": "review", "phase": "Two",
+                  "depends_on": (),
                   "consumes": (), "produces": ()})
         with self.assertRaises(ContractRefusal) as caught:
             check_template(self.definition(roles=roles))
         self.assertIn("twice", self.refused(caught))
 
     def test_a_stage_kind_outside_the_submission_vocabulary_refuses(self):
-        roles = ({"role": "planning", "kind": "planning", "depends_on": (),
+        roles = ({"role": "planning", "kind": "planning",
+                  "phase": "Planning", "depends_on": (),
                   "consumes": (), "produces": ()},)
         with self.assertRaises(ContractRefusal) as caught:
             check_template(self.definition(roles=roles))
@@ -785,7 +797,8 @@ class TheFrozenTable(unittest.TestCase):
 
     def test_more_roles_than_a_job_has_stages_refuses(self):
         roles = tuple({"role": f"role-{n}", "kind": "implementation",
-                       "depends_on": (), "consumes": (), "produces": ()}
+                       "phase": f"Phase {n}", "depends_on": (),
+                       "consumes": (), "produces": ()}
                       for n in range(documents.MAX_STAGES + 1))
         with self.assertRaises(ContractRefusal) as caught:
             check_template(self.definition(roles=roles))
@@ -827,6 +840,7 @@ class TheFrozenTable(unittest.TestCase):
 
     def test_a_role_declaration_missing_a_member_refuses(self):
         roles = ({"role": "implementation", "kind": "implementation",
+                  "phase": "Implementation",
                   "depends_on": (), "consumes": ()},)
         with self.assertRaises(ContractRefusal) as caught:
             check_template(self.definition(roles=roles))
@@ -1250,7 +1264,7 @@ class TheRegisteredTemplateCannotBeWrittenTo(ResolverCase):
             "terminal_policy": TERMINAL_POLICIES[0],
             "permitted_overrides": ("execution_limits",),
             "roles": (MappingProxyType(
-                {"role": "review", "kind": "review",
+                {"role": "review", "kind": "review", "phase": "Review",
                  "depends_on": (), "consumes": ("proposal",),
                  "produces": ()}),),
             "completion": MappingProxyType({}),
@@ -1946,3 +1960,215 @@ class VerificationProfiles(unittest.TestCase):
     def test_legacy_contract_refuses_new_selector(self):
         with self.assertRaises(ContractRefusal):
             resolve(request(verification_profile={'name': 'baton-python'}), configuration=configuration())
+
+
+class ThePhaseNames(ResolverCase):
+    """Workflow phase naming (verify-001): the author's own distinct nonblank
+    phase names, held at template load, carried by every resolution, with the
+    persisted identifiers untouched."""
+
+    DESIGN_PROFILE = "sha256:" + "c" * 64
+
+    def definition(self, **named):
+        held = {"version": "baton.v12.job-template.custom-flow/1",
+                "terminal_policy": TERMINAL_POLICIES[0],
+                "permitted_overrides": ("execution_limits",),
+                "roles": ({"role": "implementation",
+                           "kind": "implementation",
+                           "phase": "Dependency design revision",
+                           "depends_on": (), "consumes": (),
+                           "produces": ("proposal",)},
+                          {"role": "review", "kind": "review",
+                           "phase": "Design check",
+                           "depends_on": ("implementation",),
+                           "consumes": ("proposal",),
+                           "produces": ("findings", "logs")}),
+                "completion": {}, "correction": {}, "failure": {}}
+        held.update(named)
+        return held
+
+    def design_configuration(self):
+        return configuration(profiles={
+            "design": {"profile_name": "designer",
+                       "profile_digest": self.DESIGN_PROFILE},
+            "implementation": {"profile_name": "reference",
+                               "profile_digest": IMPLEMENTATION_PROFILE},
+            "review": {"profile_name": "reviewer",
+                       "profile_digest": REVIEW_PROFILE}})
+
+    def test_every_registered_template_names_each_phase_distinctly(self):
+        for version, definition in TEMPLATES.items():
+            names = list(templates.phase_names(version).values())
+            self.assertEqual(len(names), len(definition["roles"]), version)
+            self.assertTrue(all(type(one) is str and one.strip()
+                                for one in names), version)
+            self.assertEqual(len(set(names)), len(names), version)
+
+    def test_registered_names_live_outside_the_frozen_declarations(self):
+        """SCH-2n: no registered declaration carries `phase`, so every
+        existing version keeps its bytes (the pinned digests in
+        test_design_approval and test_proposal_output_limit are unchanged);
+        its names are `PHASE_NAMES`, which names every role of every
+        registered version."""
+        self.assertEqual(set(templates.PHASE_NAMES), set(TEMPLATES))
+        for version, definition in TEMPLATES.items():
+            self.assertNotIn("phase", json.dumps(
+                templates.template_document(version)), version)
+            self.assertEqual(set(templates.PHASE_NAMES[version]),
+                             {role["role"] for role in definition["roles"]})
+
+    def test_a_phase_name_over_forty_characters_refuses_at_load_with_the_fix(self):
+        roles = list(self.definition()["roles"])
+        roles[0] = dict(roles[0], phase="P" * 40)
+        check_template(self.definition(roles=tuple(roles)))
+        roles[0] = dict(roles[0], phase="P" * 41)
+        with self.assertRaises(ContractRefusal) as caught:
+            check_template(self.definition(roles=tuple(roles)))
+        self.assertIn("41-character phase", self.refused(caught))
+        self.assertIn("shorten it to at most 40 characters",
+                      self.refused(caught))
+
+    def test_a_role_with_no_name_anywhere_refuses_with_the_fix(self):
+        roles = list(self.definition()["roles"])
+        roles[0] = {key: value for key, value in roles[0].items()
+                    if key != "phase"}
+        with self.assertRaises(ContractRefusal) as caught:
+            check_template(self.definition(roles=tuple(roles)))
+        self.assertIn("names no phase", self.refused(caught))
+        self.assertIn("give the role a `phase`", self.refused(caught))
+
+    def test_the_design_code_template_names_its_four_phases(self):
+        self.assertEqual(templates.phase_names(templates.DESIGN_CODE_2),
+                         {"design": "Design",
+                          "design-review": "Design review",
+                          "implementation": "Code implementation",
+                          "review": "Code review"})
+        # AND NO PERSISTED IDENTIFIER MOVED: the kinds -- which stage ids are
+        # derived from -- and the roles are exactly what they were.
+        self.assertEqual([role["kind"] for role
+                          in TEMPLATES[templates.DESIGN_CODE_2]["roles"]],
+                         ["design", "design-review", "implementation",
+                          "review"])
+        self.assertEqual(templates.phase_names(IMPLEMENTATION_REVIEW),
+                         {"implementation": "Implementation",
+                          "review": "Review"})
+
+    def test_two_phases_may_share_a_worker_role_under_distinct_names(self):
+        from baton_v12.job_manager.stage_roles import assignment_role
+        names = templates.phase_names(templates.DESIGN_CODE_2)
+        lanes = {names[role["kind"]]: assignment_role(role["kind"]) for role
+                 in TEMPLATES[templates.DESIGN_CODE_2]["roles"]}
+        self.assertEqual(lanes["Design review"], "review")
+        self.assertEqual(lanes["Code review"], "review")
+
+    def test_a_custom_workflow_names_arbitrary_phases(self):
+        check_template(self.definition())
+
+    def test_a_blank_phase_name_refuses_at_load_with_the_fix(self):
+        roles = list(self.definition()["roles"])
+        roles[0] = dict(roles[0], phase="   ")
+        with self.assertRaises(ContractRefusal) as caught:
+            check_template(self.definition(roles=tuple(roles)))
+        self.assertIn("blank phase", self.refused(caught))
+        self.assertIn("nonblank display name", self.refused(caught))
+        roles[0] = dict(roles[0], phase="")
+        with self.assertRaises(ContractRefusal):
+            check_template(self.definition(roles=tuple(roles)))
+
+    def test_a_duplicate_phase_name_refuses_at_load_with_the_fix(self):
+        roles = list(self.definition()["roles"])
+        roles[1] = dict(roles[1], phase=roles[0]["phase"])
+        with self.assertRaises(ContractRefusal) as caught:
+            check_template(self.definition(roles=tuple(roles)))
+        self.assertIn("implementation", self.refused(caught))
+        self.assertIn("review", self.refused(caught))
+        self.assertIn("two phases may share a worker role or provider but "
+                      "never a name", self.refused(caught))
+        self.assertIn("give each phase its own display name",
+                      self.refused(caught))
+
+    def test_a_role_without_a_phase_name_refuses_at_load(self):
+        roles = list(self.definition()["roles"])
+        first = dict(roles[0])
+        del first["phase"]
+        roles[0] = first
+        with self.assertRaises(ContractRefusal) as caught:
+            check_template(self.definition(roles=tuple(roles)))
+        self.assertIn("phase", self.refused(caught))
+
+    def test_the_resolved_stages_carry_the_selected_phase_names(self):
+        held = resolve(request(template=templates.DESIGN_CODE_2),
+                       configuration=self.design_configuration())
+        self.assertEqual({stage["kind"]: stage["phase"]
+                          for stage in held["stages"]},
+                         templates.phase_names(templates.DESIGN_CODE_2))
+        # The resolution is owned exactly as composed, and the SUBMISSION is
+        # untouched: a phase name is display text, not a persisted stage
+        # member.
+        self.assertEqual(templates.owned_resolution(held), held)
+        for stage in held["submission"]["jobs"][0]["stages"]:
+            self.assertNotIn("phase", stage)
+
+    def test_a_custom_workflow_resolves_under_its_authors_names(self):
+        """A custom workflow -- the field example's Run, authored as its own
+        template whose producing phase IS the dependency design revision --
+        resolves, and its stages carry those names."""
+        from types import MappingProxyType
+        from unittest import mock
+        custom = self.definition()
+        check_template(custom)
+        extended = MappingProxyType({**TEMPLATES,
+                                     custom["version"]:
+                                         templates._frozen(custom)})
+        with mock.patch.object(templates, "TEMPLATES", extended):
+            held = resolve(request(template=custom["version"]),
+                           configuration=configuration())
+            self.assertEqual([stage["phase"] for stage in held["stages"]],
+                             ["Dependency design revision", "Design check"])
+            self.assertEqual(templates.phase_names(custom["version"]),
+                             {"implementation": "Dependency design revision",
+                              "review": "Design check"})
+        # OUTSIDE THE REGISTRY THE TEMPLATE NAMES NOTHING: a build that does
+        # not hold it reports no names for it. Its Jobs still read the names
+        # their retained resolutions recorded (test_status
+        # TemplatePhaseNames), never this registry lookup.
+        self.assertEqual(templates.phase_names(custom["version"]), {})
+
+    def test_a_resolution_recorded_before_phase_names_is_still_owned(self):
+        import copy
+
+        held = copy.deepcopy(self.resolved())
+        for stage in held["stages"]:
+            del stage["phase"]
+        taken = templates.owned_resolution(held)
+        self.assertNotIn("phase", taken["stages"][0])
+        # SCH-2n: IT IS STILL ADMITTED. The registered declaration did not
+        # move, and the one forgiven difference is the display-only name the
+        # saved stage never had.
+        self.assertEqual(templates.submission_for_admission(held),
+                         self.resolved()["submission"])
+
+    def test_every_registered_version_admits_a_resolution_saved_before_names(self):
+        import copy
+
+        for version in TEMPLATES:
+            with self.subTest(version=version):
+                configured = (self.design_configuration()
+                              if version == templates.DESIGN_CODE_2
+                              else configuration())
+                fresh = resolve(request(template=version),
+                                configuration=configured)
+                held = copy.deepcopy(fresh)
+                for stage in held["stages"]:
+                    del stage["phase"]
+                self.assertEqual(templates.submission_for_admission(held),
+                                 templates.submission_for_admission(fresh))
+
+    def test_an_edited_saved_phase_name_is_still_refused(self):
+        import copy
+
+        held = copy.deepcopy(self.resolved())
+        held["stages"][0]["phase"] = "Something else"
+        with self.assertRaises(ContractRefusal) as caught:
+            templates.submission_for_admission(held)
+        self.assertIn("stages", self.refused(caught))

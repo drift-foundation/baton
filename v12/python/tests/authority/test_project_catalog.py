@@ -315,6 +315,98 @@ class ProjectCatalog(unittest.TestCase):
             self.assertEqual(authority.work_capture(replay['work_id']), replay)
             self.assertEqual(len(authority.works_with_labels(all_of=['later'])), 1)
 
+    def test_an_owner_request_is_bound_whole_with_its_act_in_one_transaction(self):
+        """Job 05Q (owner ruling 2026-12-16): one request id, one complete
+        owner request. The owner is authenticated; the id is matched on the
+        command and its FULL argument document; a new id is bound in the
+        transaction of its act; anything else is answered and nothing is
+        written."""
+        from dataclasses import replace
+        owner = self.capture_setup()
+        args = self.capture_args()
+        request = args['operation_id']
+        asked = dict(request_id=request, verb='job create', arguments=dict(title='Parked', project=None, tier=2, fit=None))
+        with Authority.open(self.places['authority_store']) as authority:
+            self.assertEqual(authority.owner_request(owner, **asked), dict(state='new'))
+            # A refused act leaves no binding: the id stays unused.
+            with self.assertRaises(Refusal):
+                authority.bind_owner_request(owner, **asked, act=lambda: authority.capture_work(owner, **dict(args, objective=' ')))
+            self.assertEqual(authority.owner_request(owner, **asked), dict(state='new'))
+            self.assertIsNone(authority.operation_record('owner-request:' + request))
+            bound = authority.bind_owner_request(owner, **asked, attached=dict(catalog_version=2),
+                                                 act=lambda: authority.capture_work(owner, **args))
+            self.assertEqual((bound['state'], bound['created'], bound['value']),
+                             ('bound', True, authority.work_capture(bound['value']['work_id'])))
+            binding = bound['binding']
+            self.assertEqual((binding['verb'], binding['arguments'], binding['attached'], binding['request_id']),
+                             ('job create', asked['arguments'], dict(catalog_version=2), request))
+            self.assertEqual(authority.operation_result('owner-request:' + request), binding)
+            # Exactly this request: bound, and never performed twice.
+            self.assertEqual(authority.owner_request(owner, **asked), dict(state='bound', binding=binding))
+            again = authority.bind_owner_request(owner, **asked, act=lambda: self.fail('the act ran twice'))
+            self.assertEqual((again['state'], again['created'], again['binding']), ('bound', False, binding))
+            # Anything else under the id is answered `differs`, and nothing is written.
+            journal = authority.operation_record('owner-request:' + request)
+            for other in (dict(asked, arguments=dict(asked['arguments'], tier=None)),
+                          dict(asked, arguments=dict(asked['arguments'], project=self.first)),
+                          dict(asked, arguments=dict(title='Parked', tier=2, fit=None)),
+                          dict(asked, verb='job revise')):
+                with self.subTest(other=other):
+                    self.assertEqual(authority.owner_request(owner, **other), dict(state='differs', binding=binding))
+                    refused = authority.bind_owner_request(owner, **other, act=lambda: self.fail('a different request acted'))
+                    self.assertEqual((refused['state'], refused['created']), ('differs', False))
+            self.assertEqual(authority.operation_record('owner-request:' + request), journal)
+            # An act journalled without a binding (a build before bindings, or another command) is answered, not bound.
+            earlier = self.capture_args()
+            captured = authority.capture_work(owner, **earlier)
+            found = authority.owner_request(owner, **dict(asked, request_id=earlier['operation_id']))
+            self.assertEqual((found['state'], sorted(found['acts']), found['acts']['ID']['kind'], found['acts']['ID']['state'],
+                              found['acts']['ID']['operands']['display_name']),
+                             ('earlier', ['ID'], 'work-capture', 'committed', captured['display_name']))
+            unbound = authority.bind_owner_request(owner, **dict(asked, request_id=earlier['operation_id']),
+                                                   act=lambda: self.fail('an act ran under a used id'))
+            self.assertEqual((unbound['state'], unbound['created']), ('earlier', False))
+            self.assertIsNone(authority.operation_record('owner-request:' + earlier['operation_id']))
+            # Owner-authenticated, and a request is a document under a canonical id.
+            for actor in (replace(owner, authority_uuid='0' * 32), dict(vars(owner))):
+                with self.subTest(actor=type(actor).__name__), self.assertRaises(Refusal):
+                    authority.owner_request(actor, **asked)
+            for bad in (dict(asked, request_id='not-a-uuid'), dict(asked, verb=' '), dict(asked, arguments=['tier', 2]),
+                        dict(asked, arguments=dict(tier=object()))):
+                with self.subTest(bad=sorted(bad)), self.assertRaises(Refusal):
+                    authority.bind_owner_request(owner, **bad)
+        with Authority.open_readonly(self.places['authority_store']) as authority:
+            self.assertEqual(authority.owner_request(owner, **asked), dict(state='bound', binding=binding))
+            with self.assertRaises(Refusal):
+                authority.bind_owner_request(owner, **dict(asked, request_id=str(uuid4())))
+
+    def test_two_different_owner_requests_racing_for_one_id_have_one_winner(self):
+        """Two processes' worth of connections bind DIFFERENT arguments under
+        one request id at the same moment, each with the capture as its act:
+        exactly one is bound and captures; the other is answered `differs`
+        and has written nothing."""
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        owner = self.capture_setup()
+        args = self.capture_args()
+        barrier = threading.Barrier(2)
+
+        def bind(tier):
+            with Authority.open(self.places['authority_store']) as authority:
+                barrier.wait(timeout=10)
+                return authority.bind_owner_request(
+                    owner, request_id=args['operation_id'], verb='job create', arguments=dict(title='Parked', tier=tier),
+                    act=lambda: authority.capture_work(owner, **args))
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = [future.result(timeout=20) for future in [executor.submit(bind, tier) for tier in (None, 2)]]
+        self.assertEqual(sorted((one['state'], one['created']) for one in results), [('bound', True), ('differs', False)])
+        winner, loser = sorted(results, key=lambda one: not one['created'])
+        self.assertEqual(loser['binding'], winner['binding'])
+        with Authority.open_readonly(self.places['authority_store']) as authority:
+            self.assertEqual(authority.operation_result('owner-request:' + args['operation_id']), winner['binding'])
+            self.assertEqual(authority.operation_result(args['operation_id']), winner['value'])
+            self.assertEqual(len(authority.works_with_labels(all_of=['later'])), 1)
+
     def test_capture_authorization_validation_and_readonly_negatives(self):
         from dataclasses import replace
         from baton_v12.authority.session import Session

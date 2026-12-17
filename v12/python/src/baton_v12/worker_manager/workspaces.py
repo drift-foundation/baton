@@ -2205,7 +2205,8 @@ ROOT_NAMES = ("inputs", "workspace")
 # created in it afterwards. It is deliberately NOT a `ROOT_NAMES` member: what
 # a container may MOUNT through the assignment operand is unchanged; the
 # scratch crosses as its own delivery (`oci._scratch_mount`) at the constant
-# `oci.SCRATCH_TARGET`, and its retention follows the home's own disposition.
+# `oci.SCRATCH_TARGET`. It is DISPOSABLE (owner 2026-12-16, DESIGN ART-1a): the
+# manager empties it when the attempt settles; the directory stays with the home.
 HOME_ENTRIES = ("credential-state", "credentials", "custody",
                 "scratch") + ROOT_NAMES
 _REVIEW_LINE_HOME = ".baton-review-lines"

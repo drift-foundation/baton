@@ -51,10 +51,12 @@ def _perform(selector_path, operands, *, clock, expected_actor=None):
 
 
 
-def settle(selector_path, *, job_id, phase, attempt_id, operation_id, clock, accept_attribution=None):
+def settle(selector_path, *, job_id, phase, attempt_id, operation_id, clock, accept_attribution=None, ending=None):
     from baton_v12.worker_manager import boundaries
     operands = dict(job_id=job_id, phase=phase, attempt_id=attempt_id, operation_id=operation_id,
                     **({'accept_attribution': accept_attribution} if accept_attribution else {}))
+    if ending is not None:
+        operands['ending'] = ending
     for key, value in operands.items():
         boundaries.identity(value, 'settlement ' + key)
     try:

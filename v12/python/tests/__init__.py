@@ -77,3 +77,71 @@ def _install_live_engine_guard():
 
 
 _install_live_engine_guard()
+
+
+
+def _install_worker_temp_space():
+    """05J: in-process adapter harnesses stand in for a container, and a
+    container always has the manager's temp-space delivery. Whenever this
+    process imports the adapter, `tests.manager.worker_temp.process_default`
+    installs one emulated delivery (LABELLED SIMULATED MOUNTS). The import
+    itself is untouched: no search path is added and nothing is imported
+    early, so a process that never imports the adapter pays nothing."""
+    import importlib.abc
+    import sys
+
+    class AfterAdapter(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, path, target=None):
+            if name != "claude_agent":
+                return None
+            for finder in sys.meta_path:
+                if finder is self or not hasattr(finder, "find_spec"):
+                    continue
+                spec = finder.find_spec(name, path, target)
+                if spec is not None:
+                    break
+            else:
+                return None
+            loaded = spec.loader.exec_module
+
+            def exec_module(module):
+                loaded(module)
+                from tests.manager import worker_temp
+                worker_temp.process_default()
+
+            spec.loader.exec_module = exec_module
+            return spec
+
+    if not any(type(one).__name__ == "AfterAdapter" for one in sys.meta_path):
+        sys.meta_path.insert(0, AfterAdapter())
+
+
+_install_worker_temp_space()
+
+
+def _install_fixture_temp_space_floor():
+    """05J: every deployment a test composes reserves the setting's floor.
+    Its stores live in a throwaway directory on this developer's one disk,
+    and many simulated workers each reserving the 20 GiB default (a fixture
+    that is not an installed instance, or an installed-layout one that never
+    set it) would test this host's free space, not the code under test. The
+    command each answers is unchanged. The real resolution (the instance's
+    setting, the default, the command) is driven through
+    `temp_space_source._baton_05j_original`, and a case that wants a specific
+    setting patches `temp_space_source` itself."""
+    from baton_v12.worker_manager import temp_space
+    from tools import single_worker
+
+    real = single_worker.temp_space_source
+    if getattr(real, "_baton_05j_original", None) is not None:
+        return
+
+    def floored(job_store):
+        _size, command = real(job_store)
+        return temp_space.MIN_BYTES, command
+
+    floored._baton_05j_original = real
+    single_worker.temp_space_source = floored
+
+
+_install_fixture_temp_space_floor()

@@ -306,14 +306,14 @@ class StaleBytesAreNeverReportedFresh(ViewerCase):
         document = self.document()
         started = _epoch(document["observed_at"])
         for interval in (0.1, 1.0, 5.0, 30.0):
-            for age in (14.9, 15.0):
+            for age in (29.9, 30.0):
                 with self.subTest(interval=interval, age=age):
                     stream = io.StringIO()
                     JobViewer(lambda: document, clock=lambda: self.now,
                               wall=lambda: started + age, interval=interval,
                               sleeper=lambda _: None).run(ticks=1, stream=stream)
-                    self.assertEqual("!! STALE" in stream.getvalue(), age >= 15)
-                    self.assertEqual(job_viewer.stale_after(interval), 15.0)
+                    self.assertEqual("!! STALE" in stream.getvalue(), age >= 30)
+                    self.assertEqual(job_viewer.stale_after(interval), 30.0)
 
 class AMalformedRefreshDoesNotEndTheView(ViewerCase):
     """REVIEW claim168071 [P2]. The read was inside the handler and the PARSE

@@ -1600,3 +1600,30 @@ class EmptyReportAfterSuccessfulExit(FakeTreeCase):
         self.assertEqual(ledger['passed'], ['tests.test_good.Good.test_a'])
         self.assertEqual(ledger['unaccounted'], ['tests.test_empty.Empty.test_a'])
         self.assertFalse(ledger['ok'])
+
+
+class FocusedGateDiagnostics(unittest.TestCase):
+    def test_04I_reports_ledger_failure_and_source_drift_independently(self):
+        import contextlib
+        import importlib.metadata
+        import io
+        import json
+        import os
+        from pathlib import Path
+        import sys
+        import time
+        from unittest import mock
+
+        script = (Path(__file__).resolve().parents[2] / 'verify-04I.sh').read_text()
+        tail = script[script.index("print('[04I] ledger result:'"):script.rindex('\nCHECK')]
+        for ledger_ok, drift in ((True, False), (False, False), (True, True), (False, True)):
+            with self.subTest(ledger_ok=ledger_ok, drift=drift):
+                scope = dict(ledger={'ok': ledger_ok}, before='original', after='changed' if drift else 'original',
+                    reports=[], jobs=1, started=time.monotonic(), time=time, sys=sys, os=os,
+                    importlib=importlib, json=json, Path=Path)
+                output = io.StringIO()
+                with mock.patch.dict(os.environ, {}, clear=True), contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as stopped:
+                    exec(compile(tail, 'verify-04I.sh diagnostic tail', 'exec'), scope)
+                self.assertEqual(stopped.exception.code, 0 if ledger_ok and not drift else 1)
+                self.assertIn('ledger result: ' + ('OK' if ledger_ok else 'FAILED'), output.getvalue())
+                self.assertIn('source drift: ' + ('FAILED: source changed during verification' if drift else 'NONE'), output.getvalue())

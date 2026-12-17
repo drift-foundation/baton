@@ -158,6 +158,455 @@ class TheAccountNoun(AccountCase):
         self.assertIn("registered here no", out)
         self.assertIn("3 accounts, 2 registered here", out)
 
+    def test_list_and_check_show_an_account_paused_for_this_instance_with_its_resume(self):
+        """05U: `account list` and `account check` show a paused account with
+        actor, time and the exact resume command; a pause is the operator's
+        own choice, so it is never counted as a fault, and nothing in the
+        broker root is written to show it."""
+        import shlex
+        from baton_v12.authority.catalog import _Owner
+        from baton_v12.job_manager import JobStore, account_pause, worker_lock
+        self.broker_account("claude-good", fixtures.claude_doc(T0 + 86400))
+        self.broker_account("codex-elsewhere", fixtures.codex_doc(T0 + 864000, T0 - 60))
+        self.assertEqual(self.account("add", "claude-good", "--instance", str(self.selector), "--request-id", "a-1")[0], 0)
+        code, clean, err = self.account("check", "--instance", str(self.selector))
+        self.assertEqual(code, 0, err)
+        # No Job store yet: nothing is paused and nothing is said about it.
+        self.assertNotIn("PAUSED", clean + self.account("list", "--instance", str(self.selector))[1])
+        place = Path(instance.layout(self.destination)["job_store"])
+        place.parent.mkdir(parents=True, exist_ok=True)
+        at = "2026-12-16T08:00:00.000Z"
+        store = JobStore.open(str(place), authority_uuid="0" * 32, incarnation="pause-fixture", clock=lambda: at)
+        try:
+            owner = _Owner("0" * 32, "fixture.owner", "principal:owner", 0, (str(self.tmp),))
+            account_pause.pause(store, owner, operation_id="p-1", account="claude-good", reason="conserve the subscription",
+                                selector=str(self.selector))
+        finally:
+            store.close()
+        before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        resume = shlex.join(["baton-v12-stack", "account", "resume", "claude-good", "--instance", str(self.selector),
+                             "--request-id", worker_lock.request_id("account", "resume", "claude-good", "p-1")])
+        said = ("PAUSED  [claude-good] for this instance since " + at + " by fixture.owner (conserve the subscription); "
+                "workers: none yet; resume: `" + resume + "`")
+        code, out, err = self.account("check", "--instance", str(self.selector))
+        self.assertEqual(code, 0, err)  # still healthy: a pause is not a fault
+        self.assertIn(said, out)
+        self.assertIn("1 accounts, 0 need attention, 1 paused here", out)
+        code, out, err = self.account("list", "--instance", str(self.selector))
+        self.assertEqual(code, 0, err)
+        self.assertIn("registered here yes; PAUSED for this instance since " + at + " by fixture.owner (conserve the subscription)", out)
+        self.assertIn(said, out)
+        self.assertIn("2 accounts, 1 registered here, 1 paused here", out)
+        self.assertFalse(any("[codex-elsewhere]" in line and "PAUSED" in line for line in out.splitlines()))
+        self.assertEqual({path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}, before)
+        # An unreadable Job store is said, with where a wait is still shown; never a silent "not paused".
+        place.write_bytes(b"not a database")
+        code, out, err = self.account("list", "--instance", str(self.selector))
+        self.assertEqual(code, 0, err)
+        self.assertIn("PAUSED unknown: this instance's Job store exists but could not be read", out)
+        self.assertIn("`baton-v12-stack job list --instance " + str(self.selector) + "`", out)
+
+    def test_pause_and_resume_are_listed_parsed_and_refused_with_a_runnable_command(self):
+        """05U: the verbs are served by the installed router; a stand-in
+        instance (no installed Job store) is refused with the command to rerun."""
+        code, out, err = self.account("--help")
+        self.assertEqual(code, 0, err)
+        for verb in ("pause", "resume"):
+            self.assertRegex(out, r"(?m)^\s+" + verb + r"\s+\S")
+        code, out, err = self.account("pause", "not-an-account", "--instance", str(self.selector), "--request-id", "p-0")
+        self.assertEqual(code, 2)
+        self.assertIn("is not an account name", err)
+        self.broker_account("claude-good", fixtures.claude_doc(T0 + 86400))
+        self.assertEqual(self.account("add", "claude-good", "--instance", str(self.selector), "--request-id", "a-1")[0], 0)
+        receipts = sorted((self.destination / "config" / "account-requests").iterdir())
+        code, out, err = self.account("pause", "claude-good", "--instance", str(self.selector), "--request-id", "p-1")
+        self.assertEqual(code, 2, out)
+        self.assertTrue(err.startswith("refused: "), err)
+        self.assertIn("Nothing was changed; no `account` command repairs an instance, so fix what it names and rerun "
+                      "`baton-v12-stack account pause claude-good --instance " + str(self.selector) + " --request-id p-1`", err)
+        # No file receipt is kept for a pause: the Job store journal is its receipt.
+        self.assertEqual(sorted((self.destination / "config" / "account-requests").iterdir()), receipts)
+
+    def test_a_request_id_the_job_store_journal_holds_is_refused_by_the_file_receipt_verbs(self):
+        """05U round 2 (review item 5): ONE request-id namespace for every
+        `account` verb. `pause` and `resume` keep theirs in the Job store
+        journal; a fresh add, remove or refresh refuses such an id before it
+        touches anything, and names its own command with a fresh id."""
+        import shlex
+        import uuid
+        from baton_v12.authority.catalog import _Owner
+        from baton_v12.job_manager import JobStore, account_pause
+        self.broker_account("claude-good", fixtures.claude_doc(T0 + 60))
+        self.broker_account("claude-new", fixtures.claude_doc(T0 + 86400))
+        code, added, err = self.account("add", "claude-good", "--instance", str(self.selector), "--request-id", "a-1")
+        self.assertEqual(code, 0, err)
+        place = Path(instance.layout(self.destination)["job_store"])
+        place.parent.mkdir(parents=True, exist_ok=True)
+        store = JobStore.open(str(place), authority_uuid="0" * 32, incarnation="pause-fixture", clock=lambda: "2026-12-16T08:00:00.000Z")
+        try:
+            owner = _Owner("0" * 32, "fixture.owner", "principal:owner", 0, (str(self.tmp),))
+            account_pause.pause(store, owner, operation_id="p-1", account="claude-good", selector=str(self.selector))
+        finally:
+            store.close()
+        registered, calls = self.registered(), self.cli_calls()
+        receipts = sorted((self.destination / "config" / "account-requests").iterdir())
+        refresher = fixtures.FakeRefresher()
+        for argv in (("add", "claude-new"), ("remove", "claude-good"), ("refresh",), ("refresh", "claude-good")):
+            with self.subTest(argv=argv):
+                code, out, err = self.account(*argv, "--instance", str(self.selector), "--request-id", "p-1", refresher=refresher)
+                self.assertEqual((code, out), (2, ""), err)
+                self.assertIn("request 'p-1' is already recorded in this instance's Job store journal (account.pause-control); "
+                              "this `account " + argv[0] + "` needs its own id: rerun as `", err)
+                self.assertIn("Nothing was changed.", err)
+                words = shlex.split(err[err.index("rerun as `") + len("rerun as `"):].split("`")[0])
+                self.assertEqual(words[:-1], ["baton-v12-stack", "account", *argv, "--instance", str(self.selector), "--request-id"])
+                self.assertNotEqual(words[-1], "p-1")
+                uuid.UUID(words[-1])
+        # Nothing was changed, refreshed, logged in or receipted.
+        self.assertEqual((self.registered(), self.cli_calls(), refresher.calls), (registered, calls, []))
+        self.assertEqual(sorted((self.destination / "config" / "account-requests").iterdir()), receipts)
+        # A kept file receipt still replays (the journal is asked about FRESH requests only), and a fresh id works.
+        code, out, err = self.account("add", "claude-good", "--instance", str(self.selector), "--request-id", "a-1")
+        self.assertEqual((code, out), (0, added + "replayed request a-1; nothing was changed\n"), err)
+        self.assertEqual(self.account("add", "claude-new", "--instance", str(self.selector), "--request-id", "a-2")[0], 0)
+        # A Job store that cannot be read cannot show the id unused: refused, never assumed.
+        place.write_bytes(b"not a database")
+        code, out, err = self.account("remove", "claude-new", "--instance", str(self.selector), "--request-id", "x-9")
+        self.assertEqual(code, 2)
+        self.assertIn("request 'x-9' cannot be shown unused: this instance's Job store", err)
+        self.assertIn("No `account` command repairs a Job store", err)
+        self.assertEqual(sorted(one["reference"] for one in self.registered()["sources"]), ["claude-good", "claude-new"])
+
+    def test_a_worker_on_an_alias_of_the_account_counts_as_delivering_it(self):
+        """05U round 2 (review item 2): a registry entry may name the broker
+        account under another reference. The worker mapping follows the
+        broker directory, so `remove` cannot strand a worker that delivers
+        the account under an alias."""
+        self.broker_account("claude-a", fixtures.claude_doc(T0 + 86400))
+        self.assertEqual(self.account("add", "claude-a", "--instance", str(self.selector), "--request-id", "a-1")[0], 0)
+        document = self.registered()
+        document["sources"][0]["reference"] = "team-alias"
+        self.registry.write_text(json.dumps(document))
+        self.write_workers([{"worker_id": "impl-1", "deployment": {
+            "credential_sources": str(self.registry),
+            "credential_profile": {"claude": {"provider": "operator-file", "reference": "team-alias"}}}}])
+        self.assertEqual(account_command.Context(str(self.selector)).workers_mapping("claude-a"), ["impl-1"])
+        code, out, err = self.account("remove", "claude-a", "--instance", str(self.selector), "--request-id", "x-1")
+        self.assertEqual(code, 2, out)
+        self.assertIn("worker(s) impl-1 of this instance deliver claude-a", err)
+        self.assertEqual(self.registered(), document)
+
+    # -- 05U round 3 (rule U4): every refusal names a PROVEN remedy, or says plainly that none exists ----------
+
+    def pool_worker(self, worker_id, reference, sources="registry", provider="operator-file"):
+        return {"worker_id": worker_id, "deployment": {
+            "credential_sources": str(self.registry) if sources == "registry" else sources,
+            "credential_profile": {"claude": {"provider": provider, "reference": reference}}}}
+
+    def mapping(self):
+        from tools import account_identities
+        return account_identities.of_instance(str(self.selector))
+
+    def test_the_remedy_an_unresolved_mapping_names_is_proven_by_running_it(self):
+        """A worker selects `operator-file:claude-ghost`, which the one
+        registry its instance's pool workers name does not hold. The remedy
+        printed is `account add claude-ghost`; this runs exactly that command
+        and the mapping resolves. (The login is the fixture's fake CLI.)"""
+        import shlex
+        from tests.tools import test_cli_help as cli
+        self.write_workers([self.pool_worker("impl-1", "claude-ghost")])
+        entry, = self.mapping()["impl-1"]["unresolved"]
+        self.assertIn("does not exist yet, so it has no source operator-file:claude-ghost", entry["why"])
+        self.assertIsNone(entry["advice"])
+        words = shlex.split(entry["fix"])
+        self.assertEqual(words[:6], ["baton-v12-stack", "account", "add", "claude-ghost", "--instance", str(self.selector)])
+        self.assertEqual(cli.invocation_problems(words[1:], cli.installed_leaves()), [])
+        code, out, err = self.account(*words[2:])
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(self.mapping()["impl-1"], dict(accounts=["claude-ghost"], unresolved=[]))
+
+    def test_a_reference_that_goes_missing_again_is_repaired_by_a_fresh_request_each_time(self):
+        """Round 4 (rule U4'; review blocker 6). The repair command's request
+        id was derived from the worker and the reference only, so the SECOND
+        time the same reference went missing the printed command replayed the
+        receipt of the first repair and changed nothing. Each recurrence now
+        names the first id of that repair with no kept receipt. The repair is
+        run twice here, and the stale command is shown to replay.
+
+        Also the durable diagnostic of a delivery (blocker 4): the attempt was
+        admitted delivering claude-ghost; when the reference is gone the gate
+        refuses before delivery, journals expected and actual identity with
+        this repair, and clears it by itself once the repair is run."""
+        import shlex
+        from baton_v12.job_manager import JobStore, account_pause
+        from tools import account_identities
+        worker = self.pool_worker("impl-1", "claude-ghost")
+        self.write_workers([worker])
+        missing = lambda: self.mapping()["impl-1"]["unresolved"][0]["fix"]
+        run = lambda command: self.account(*shlex.split(command)[2:])
+        drop = self.registry.unlink  # by hand: the registry that named the reference is gone again
+        first = missing()
+        self.assertEqual(missing(), first)  # stable while the repair is owed
+        self.assertEqual(run(first)[0], 0)
+        self.assertEqual(self.mapping()["impl-1"], dict(accounts=["claude-ghost"], unresolved=[]))
+        Path(instance.layout(self.destination)["job_store"]).parent.mkdir(parents=True, exist_ok=True)
+        jobs = JobStore.open(instance.layout(self.destination)["job_store"], authority_uuid="0" * 32, incarnation="repair",
+                             clock=lambda: "2026-09-02T00:00:00.000Z")
+        self.addCleanup(jobs.close)
+        gate = account_identities.gate(jobs, worker["deployment"], worker_id="impl-1", role="derived-result judgment", pooled=True)
+        self.assertEqual(gate("attempt-1", job_id="job-1")["accounts"], ["claude-ghost"])
+        freeze = lambda: account_pause.record_identities(jobs, self.mapping(), source="deployment")  # as a composing deployment does
+        seen = [first]
+        for recurrence in (1, 2):
+            with self.subTest(recurrence=recurrence):
+                drop()
+                repair = missing()
+                self.assertNotIn(repair, seen)
+                freeze()
+                self.assertEqual([one["fix"] for one in account_pause.unresolved(jobs).get("impl-1", [])] or
+                                 [one["fix"] for one in account_pause.identities(jobs)["impl-1"]["unresolved"]], [repair])
+                # THE DELIVERY IS REFUSED with a durable diagnostic that names exactly this repair.
+                for _ in range(2):
+                    with self.assertRaises(account_pause.Held) as caught:
+                        gate("attempt-1", job_id="job-1")
+                self.assertIn("`" + repair + "` restores it", caught.exception.message)
+                held, = account_pause.held_attempts(jobs)
+                cause, = held["wait"]["causes"]
+                self.assertEqual((cause["kind"], cause["fix"], held["wait"]["fixes"]), ("account-changed", repair, [repair]))
+                self.assertEqual((cause["expected"]["accounts"], cause["actual"]), (["claude-ghost"], dict(
+                    worker_id="impl-1", accounts=[], unresolved=["claude-ghost"])))
+                # 05U round 8 (P2): the command never travels inside the escaped prose; it is the cause's `fix` and
+                # the `restore` exit's own `command`, which a reader prints verbatim.
+                self.assertIn("nothing was delivered (refused before the runtime start); repair it with the restore command printed "
+                              "for this cause", cause["detail"])
+                self.assertNotIn(repair, cause["detail"])
+                self.assertEqual([(one["label"], one["command"]) for one in cause["exits"]][:1], [("restore", repair)])
+                # WHY IT MUST BE FRESH: every earlier repair command replays its own receipt and repairs nothing.
+                for stale in seen:
+                    code, out, err = run(stale)
+                    self.assertEqual(code, 0)
+                    self.assertIn("replayed request", out)
+                self.assertEqual(missing(), repair)
+                with self.assertRaises(account_pause.Held):
+                    gate("attempt-1", job_id="job-1")
+                # RUN AS PRINTED: it registers the reference again; the next ask clears the diagnostic and passes.
+                code, out, err = run(repair)
+                self.assertEqual((code, err), (0, ""), out)
+                self.assertNotIn("replayed request", out)
+                self.assertEqual(self.mapping()["impl-1"], dict(accounts=["claude-ghost"], unresolved=[]))
+                # The registry change re-froze the mapping, so the scheduler's pause filter (which reads the journal,
+                # never the file) stops holding this worker as unresolved without a restart.
+                self.assertEqual(account_pause.identities(jobs)["impl-1"], dict(accounts=["claude-ghost"], unresolved=[]))
+                self.assertEqual(account_pause.unresolved(jobs), {})
+                self.assertEqual(gate("attempt-1", job_id="job-1")["accounts"], ["claude-ghost"])
+                self.assertEqual(account_pause.held_attempts(jobs), [])
+                self.assertFalse(account_pause.undelivered(jobs, "attempt-1"))
+                seen.append(repair)
+        self.assertEqual([one.get("cause") for one in account_pause._records(jobs, account_pause.WAIT_KIND)],
+                         ["identity", "cleared", "identity", "cleared"])
+
+    def test_a_reference_removed_between_the_gate_and_the_read_is_held_with_its_repair_and_continues(self):
+        """Round 5 (A3, A4). The attempt was admitted delivering claude-ghost
+        and its final gate passed; the reference is then removed from the
+        registry, before the read that would deliver it. Round 4 let the
+        reader's "names no source" refusal end the attempt's preparation for
+        good. With a journalled selection it is that selection CHANGED: the
+        delivery is held, the hold is journalled where it happens with the
+        expected identity, nothing as the actual one, the proof, and the
+        repair command proven to restore it; running that command lets the
+        SAME attempt pass again and clears the diagnostic. Without a
+        journalled selection the reader refuses as it always did."""
+        import shlex
+        from baton_v12.job_manager import JobStore, account_pause
+        from tools import account_identities, user_credentials
+        worker = self.pool_worker("impl-1", "claude-ghost")
+        self.write_workers([worker])
+        run = lambda command: self.account(*shlex.split(command)[2:])
+        self.assertEqual(run(self.mapping()["impl-1"]["unresolved"][0]["fix"])[0], 0)
+        # A second registered account, so removing one reference leaves a valid registry behind.
+        self.assertEqual(self.account("add", "claude-other", "--instance", str(self.selector), "--request-id", "other-1")[0], 0)
+
+        def forget(reference):
+            document = json.loads(self.registry.read_text())
+            document["sources"] = [one for one in document["sources"] if one["reference"] != reference]
+            account_command._publish_private(self.registry, document)
+
+        Path(instance.layout(self.destination)["job_store"]).parent.mkdir(parents=True, exist_ok=True)
+        jobs = JobStore.open(instance.layout(self.destination)["job_store"], authority_uuid="0" * 32, incarnation="removed",
+                             clock=lambda: "2026-09-02T00:00:00.000Z")
+        self.addCleanup(jobs.close)
+        account_pause.record_identities(jobs, self.mapping(), source="deployment")
+        reader = user_credentials.UserCredentialSources(str(self.registry), max_bearer=4096, refresher=object())
+        admit = account_identities.gate(jobs, worker["deployment"], worker_id="impl-1", role="recovery analysis", pooled=True)
+        self.assertEqual(admit("attempt-1", job_id="job-1")["accounts"], ["claude-ghost"])
+        provider = account_identities.delivery(reader, jobs, worker["deployment"], worker_id="impl-1", role="recovery analysis", pooled=True)
+        bound = provider.for_attempt("attempt-1")  # THE FINAL GATE PASSES
+        self.assertEqual(account_pause._records(jobs, account_pause.WAIT_KIND), [])
+        forget("claude-ghost")                     # and the reference is removed after it
+        repair = self.mapping()["impl-1"]["unresolved"][0]["fix"]
+        self.assertEqual(shlex.split(repair)[:4], ["baton-v12-stack", "account", "add", "claude-ghost"])
+        for resolve in (bound, bound.resolve_file):
+            with self.assertRaises(account_pause.Held) as caught:
+                resolve("operator-file", "claude-ghost")
+        self.assertFalse(caught.exception.durable)  # a wait, never an ending
+        self.assertIn("the credential source registry names no source for ", caught.exception.message)
+        self.assertIn("; this hold is journalled and clears by itself when the mapping is restored", caught.exception.message)
+        record, = account_pause._records(jobs, account_pause.WAIT_KIND)  # said once
+        self.assertEqual((record["cause"], record["attempt_id"], record["job_id"], record["actual"], record["delivered"], record["proof"],
+                          record["fix"], record["expected"]["accounts"], record["accounts"],
+                          [one["reference"] for one in record["unresolved"]]),
+                         ("identity", "attempt-1", "job-1", None, False, "refused at materialization, before any byte was delivered",
+                          repair, ["claude-ghost"], [], ["claude-ghost"]))
+        self.assertTrue(account_pause.undelivered(jobs, "attempt-1"))
+        held, = account_pause.held_attempts(jobs)
+        cause, = held["wait"]["causes"]
+        self.assertEqual((held["attempt_id"], cause["kind"], cause["fix"], held["wait"]["fixes"]),
+                         ("attempt-1", "account-changed", repair, [repair]))
+        # 05U round 8 (P2): prose only in `detail`; the command is `fix` and the `restore` exit's own `command`.
+        self.assertIn("nothing was delivered (refused at materialization, before any byte was delivered); repair it with the restore "
+                      "command printed for this cause", cause["detail"])
+        self.assertNotIn(repair, cause["detail"])
+        self.assertEqual([(one["label"], one["command"]) for one in cause["exits"]][:1], [("restore", repair)])
+        # WITHOUT A JOURNALLED SELECTION the reader's own refusal is unchanged.
+        with self.assertRaises(user_credentials.SourceRefusal) as plain:
+            reader.resolve_file("operator-file", "claude-ghost")
+        self.assertNotIsInstance(plain.exception, user_credentials.SelectionChanged)
+        # RUN AS PRINTED: the reference is registered again, and the next pass of the SAME attempt clears the wait.
+        code, out, err = run(repair)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertNotIn("replayed request", out)
+        provider.for_attempt("attempt-1")
+        self.assertEqual([one.get("cause") for one in account_pause._records(jobs, account_pause.WAIT_KIND)], ["identity", "cleared"])
+        self.assertEqual((account_pause.held_attempts(jobs), account_pause.undelivered(jobs, "attempt-1")), ([], False))
+        self.assertEqual([one["attempt_id"] for one in account_pause._records(jobs, account_pause.ADMISSION_KIND)], ["attempt-1"])
+
+    def test_no_command_is_offered_where_account_add_would_not_resolve_the_mapping(self):
+        """The reviewer's case: the broker account is registered under ANOTHER
+        reference, so `account add ACCOUNT` answers "already registered" and
+        the worker's reference stays missing. No command is offered for it;
+        the refusal says so and names what to do, and the claim is proven by
+        running `account add`."""
+        import shlex
+        from tests.tools import test_cli_help as cli
+        self.broker_account("claude-team", fixtures.claude_doc(T0 + 86400))
+        self.assertEqual(self.account("add", "claude-team", "--instance", str(self.selector), "--request-id", "a-1")[0], 0)
+        document = self.registered()
+        document["sources"][0]["reference"] = "team-alias"
+        self.registry.write_text(json.dumps(document))
+        self.write_workers([self.pool_worker("impl-1", "claude-team")])
+        entry, = self.mapping()["impl-1"]["unresolved"]
+        self.assertIsNone(entry["fix"])
+        self.assertIn("broker account claude-team is registered here under reference team-alias, so `account add claude-team` "
+                      "answers already registered and changes nothing; no supported command adds a second reference: "
+                      "remove the worker with `", entry["advice"])
+        self.assertTrue(entry["advice"].endswith("and add it again on a registered account (reference team-alias)"))
+        removal = shlex.split(entry["advice"][entry["advice"].index("remove the worker with `") + 24:].split("`")[0])
+        self.assertEqual(removal[:6], ["baton-v12-stack", "pool", "remove-worker", "impl-1", "--instance", str(self.selector)])
+        self.assertEqual(cli.invocation_problems(removal[1:], cli.installed_leaves()), [])
+        # PROVEN: the command that is NOT offered really changes nothing, and now says under which reference.
+        code, out, err = self.account("add", "claude-team", "--instance", str(self.selector), "--request-id", "a-2")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("[claude-team] already registered in " + str(self.registry) + " under reference team-alias; nothing changed", out)
+        self.assertEqual(self.registered(), document)
+        self.assertEqual(self.mapping()["impl-1"]["unresolved"], [entry])
+        # The other mappings `account add` cannot resolve, each said plainly with what to do instead.
+        other = self.tmp / "other-registry.json"
+        other.write_text("not a registry")
+        analyst = dict(self.pool_worker("analyst-1", "claude-ghost", sources=str(self.tmp / "analyst-registry.json")))
+        Path(instance.layout(self.destination)["deployment"]).write_text(json.dumps({
+            "workers": [self.pool_worker("vaulted", "claude-vault", provider="vault"), self.pool_worker("labelled", "team label"),
+                        self.pool_worker("nowhere", "claude-ghost", sources=None)],
+            "analysis_worker": analyst,
+            "result_judgment_workers": {"job-a": {"review": self.pool_worker("damaged", "claude-ghost", sources=str(other))}}}))
+        found = self.mapping()
+        self.assertEqual(sorted(found), ["analyst-1", "damaged", "labelled", "nowhere", "vaulted"])
+        for worker_id, said in (
+                ("vaulted", "`account add` registers only `operator-file` sources named claude-<label> or codex-<label>, and this "
+                            "worker selects vault:claude-vault; no supported command registers that: remove the worker with `"),
+                ("labelled", "this worker selects operator-file:team label; no supported command registers that: "),
+                ("nowhere", "no `account` command resolves this (the worker names no credential registry): restore the registry, or "
+                            "remove the worker with `"),
+                # Beside the pool (a judge, the analyst): `pool remove-worker` does not apply, and that is said.
+                ("damaged", "could not be read"),
+                ("damaged", "worker damaged is not a pool worker, so correct its credential mapping in this instance's deployment "
+                            "configuration and restart the stack"),
+                ("analyst-1", "`account add` writes the one registry this instance's pool workers name, which is not the registry "
+                              "this worker reads (" + str(self.tmp / "analyst-registry.json") + "); no supported command registers "
+                              "claude-ghost there: worker analyst-1 is not a pool worker")):
+            with self.subTest(worker=worker_id):
+                one, = found[worker_id]["unresolved"]
+                self.assertIsNone(one["fix"])
+                self.assertIn(said, one["advice"])
+
+    def test_an_inaccessible_job_store_path_is_never_read_as_an_absent_store(self):
+        """The review's follow-up. ABSENT (nothing at the path) means nothing
+        is journalled and nothing is paused. A path that cannot be examined,
+        or that holds something other than a store file, may hide a store:
+        a fresh request refuses, `list` says PAUSED unknown, and each says
+        which of the two it is and what to do."""
+        import shlex
+        import uuid
+        from tests.tools import test_cli_help as cli
+        self.broker_account("claude-good", fixtures.claude_doc(T0 + 86400))
+        place = Path(instance.layout(self.destination)["job_store"])
+        self.assertFalse(os.path.lexists(place))
+        self.assertIsNone(account_command._job_store(account_command.Context(str(self.selector)), write=False))
+        self.assertEqual(self.account("add", "claude-good", "--instance", str(self.selector), "--request-id", "a-1")[0], 0)
+        self.assertNotIn("PAUSED unknown", self.account("list", "--instance", str(self.selector))[1])
+        parent, kept = place.parent, None
+        if parent.exists():
+            kept = parent.with_name(parent.name + ".kept")
+            parent.rename(kept)
+
+        def parent_is_a_file():
+            parent.write_text("")
+            return parent.unlink
+
+        def a_directory():
+            place.mkdir(parents=True)
+            return lambda: (place.rmdir(), parent.rmdir())
+
+        def a_link_to_nothing():
+            parent.mkdir()
+            place.symlink_to(parent / "nowhere")
+            return lambda: (place.unlink(), parent.rmdir())
+
+        for label, make, why in (("parent", parent_is_a_file, "NotADirectoryError: Not a directory"),
+                                 ("directory", a_directory, "it is not a regular file"),
+                                 ("link", a_link_to_nothing, "it is a link to nothing")):
+            with self.subTest(path=label):
+                undo = make()
+                try:
+                    inaccessible = ("this instance's Job store path " + str(place) + " is inaccessible (" + why + "); that is "
+                                    "not an absent store, because one may exist there")
+                    with self.assertRaises(account_command.StoreInaccessible) as caught:
+                        account_command._job_store(account_command.Context(str(self.selector)), write=False)
+                    self.assertEqual(str(caught.exception), inaccessible)
+                    code, out, err = self.account("refresh", "claude-good", "--instance", str(self.selector), "--request-id", "x-1",
+                                                  refresher=fixtures.FakeRefresher())
+                    self.assertEqual((code, out), (2, ""), err)
+                    self.assertIn("request 'x-1' cannot be shown unused: " + inaccessible + ", and it would keep the `account "
+                                  "pause` and `account resume` requests. No `account` command changes file access: restore "
+                                  "access to " + str(place) + ", then rerun `", err)
+                    self.assertNotIn("exists but could not be read", err)
+                    words = shlex.split(err[err.index("then rerun `") + len("then rerun `"):].split("`")[0])
+                    self.assertEqual(words[:-1], ["baton-v12-stack", "account", "refresh", "claude-good", "--instance",
+                                                  str(self.selector), "--request-id"])
+                    uuid.UUID(words[-1])
+                    self.assertEqual(cli.invocation_problems(words[1:], cli.installed_leaves()), [])
+                    code, out, err = self.account("list", "--instance", str(self.selector))
+                    self.assertIn("PAUSED unknown: " + inaccessible + ", so nothing can be said about pauses. No `account` "
+                                  "command changes file access: restore access to " + str(place) + ", then rerun "
+                                  "`baton-v12-stack account list --instance " + str(self.selector) + "`", out)
+                finally:
+                    undo()
+        if kept is not None:
+            kept.rename(parent)
+        # Absent again: the same fresh request is served.
+        code, out, err = self.account("refresh", "claude-good", "--instance", str(self.selector), "--request-id", "x-1",
+                                      refresher=fixtures.FakeRefresher())
+        self.assertEqual(code, 0, err)
+
     def test_check_without_registered_accounts_names_add(self):
         code, out, err = self.account("check", "--instance", str(self.selector))
         self.assertEqual(code, 2)

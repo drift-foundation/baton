@@ -299,6 +299,9 @@ class NamedPhaseRetry(unittest.TestCase):
         definition['version'] = version
         definition['roles'][0]['role'] = self.name
         definition['roles'][1]['depends_on'] = [self.name]
+        # A custom template names its own phases (SCH-1b, verify-001).
+        definition['roles'][0]['phase'] = 'Investigate runtime invariants'
+        definition['roles'][1]['phase'] = 'Review'
         templates.check_template(definition)
         self.enterContext(mock.patch.object(templates, 'TEMPLATES',
             dict(templates.TEMPLATES, **{version: templates._frozen(definition)})))

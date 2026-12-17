@@ -47,7 +47,32 @@ baton-v12-stack scheduler resume --instance /instance/instance.json --request-id
 baton-v12-stack pool close-worker worker-id --instance /instance/instance.json --request-id worker-close --reason maintenance
 baton-v12-stack pool reopen-worker worker-id --instance /instance/instance.json --request-id worker-open
 baton-v12-stack pool retire-worker worker-id --instance /instance/instance.json --request-id worker-retire
+baton-v12-stack pool lock worker-id --instance /instance/instance.json --reason "provider outage" --request-id worker-lock
+baton-v12-stack pool lock --account claude-team --instance /instance/instance.json --reason "weekly limit" --request-id account-lock
+baton-v12-stack pool unlock --account claude-team --instance /instance/instance.json --request-id account-unlock
+baton-v12-stack pool unlock worker-id --instance /instance/instance.json --request-id worker-unlock
 ```
+
+A lock (DESIGN SCH-6a, Job 02Y) is for an exhausted subscription or a provider
+outage. It stops new admissions to the worker, bound roles included, and leaves
+running attempts to finish; the lock receipt names each live stage with the
+`run settle-attempt` and `run reassign-worker` commands that move it off.
+`--account` locks every worker of this instance that delivers the account,
+across all its teams and projects and including workers added later; unlocking
+the account keeps a worker's own lock. A Run that only locked workers could
+take shows DECISION with the unlock command. Status, `pool check` and the TUI
+workers page show LOCKED with the reason, time and owner. Nothing is locked
+automatically, and a lock never touches the broker or any credential.
+
+To make an instance wait instead (a shared subscription to conserve, DESIGN
+SCH-6b, Job 05U), pause the account for it with
+`baton-v12-stack account pause claude-team --instance /instance/instance.json --request-id account-pause`
+and end it with
+`baton-v12-stack account resume claude-team --instance /instance/instance.json --request-id account-resume`.
+Runs that only paused workers could take show WAITING with the resume command,
+not DECISION; `drain-status` lists `paused_accounts` and each worker's pauses.
+During a drain an underway Run whose worker is paused still shows the pause;
+a Run that never dispatched is held by the drain itself.
 
 Execution resume also hands off to the serving owner when its instance guard is
 held; an accepted response is not a completed resume. Pending requests and

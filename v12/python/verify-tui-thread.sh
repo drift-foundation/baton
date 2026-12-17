@@ -27,7 +27,7 @@ names = [
     'tests.tools.test_job_tui.TheDetail.test_case_06_the_selected_phase_is_kept_and_a_vanished_one_is_one_line',
     'tests.tools.test_job_tui.TheDetailOfALongPhase.test_case_06_the_last_fact_of_a_tall_phase_is_reachable_and_the_phase_stays_selected',
     'tests.tools.test_job_tui.TheDetailOfALongPhase.test_case_10_page_home_and_end_within_and_between_tall_phases',
-    'tests.tools.test_job_tui.Freshness.test_case_07_stale_at_fifteen_seconds_on_both_screens_and_fresh_again',
+    'tests.tools.test_job_tui.Freshness.test_case_07_stale_at_thirty_seconds_on_both_screens_and_fresh_again',
     'tests.tools.test_job_tui.Freshness.test_case_08_a_failed_read_says_why_and_keeps_the_last_good_content',
     'tests.tools.test_job_tui.Freshness.test_case_09_no_status_file_at_start_says_not_read_yet_and_stays_up',
     'tests.tools.test_job_tui.Keys.test_case_10_every_key_at_the_top_middle_and_bottom_and_unknown_keys',

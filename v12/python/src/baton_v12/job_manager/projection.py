@@ -105,6 +105,62 @@ def replaceable(entry):
             in documents.REPLACEABLE_ENDINGS)
 
 
+def _temp_space_failure(store, attempt_id):
+    from . import temp_space_ledger
+    try:
+        return temp_space_ledger.failure_of(store, attempt_id)
+    except ContractRefusal:
+        return None  # an id no reservation was ever made under
+
+
+def _temp_space_enforcement(store, attempt_id):
+    from . import temp_space_ledger
+    try:
+        return temp_space_ledger.enforcement_of(store, attempt_id)
+    except ContractRefusal:
+        return None
+
+
+def _temp_space_remainders(store, jobs):
+    """05J round 8 (rule X): EVERY OPEN REMAINDER OF THE JOB STORE IS LISTED
+    IN STATUS, whichever attempt left it. A stage's CURRENT attempt already
+    carries its own (`temp_space_enforcement`). Every other one is added
+    here, as `temp_space_enforcement["remainders"]`, each with its absolute
+    manager-derived directory and current reason: an EARLIER attempt of a
+    stage under that stage (`of: "earlier"`), and one no stage of this
+    document owns -- a judgment's, an analysis's, another Job's -- under
+    every stage that has not ended, or under the last stage when all have
+    (`of: "other"`), so it is shown at least once whatever is selected.
+
+    Round 9 (A7): A SELECTION WITH NO STAGE AT ALL STILL SHOWS THEM. The
+    remainders attached to no selected stage are ANSWERED (the same
+    `remaining()` documents), and `status` publishes them as its optional
+    top-level `temp_space_remainders`; with a stage to carry each, the
+    answer is empty and the document is what it was."""
+    from . import temp_space_ledger
+    stages = [stage for job in jobs for stage in job.get("stages") or ()]
+    try:
+        open_ = temp_space_ledger.remaining(store)
+    except (ContractRefusal, KeyError, TypeError, ValueError):
+        return []
+    if not stages:
+        return sorted(open_, key=lambda held: held["attempt_id"])
+    current = {stage.get("attempt_id") for stage in stages}
+    earlier = {episode.get("attempt_id"): stage for stage in stages
+               for episode in stage.get("episodes") or () if isinstance(episode, dict)}
+    running = [stage for stage in stages
+               if stage.get("state") not in ("completed", "changes-requested", "exceptional", "cancelled")]
+    for one in sorted(open_, key=lambda held: held["attempt_id"]):
+        if one["attempt_id"] in current:
+            continue
+        owner = earlier.get(one["attempt_id"])
+        for stage in ([owner] if owner is not None else running or stages[-1:]):
+            held = dict(stage.get("temp_space_enforcement") or {"attempt_id": stage.get("attempt_id")})
+            held["remainders"] = [*held.get("remainders", ()), dict(one, of="earlier" if owner is not None else "other")]
+            stage["temp_space_enforcement"] = held
+    return []
+
+
 def _observed_state(entry):
     """One stage's state from evidence, before dependencies are considered.
 
@@ -166,6 +222,12 @@ def _observed_state(entry):
     integrated = observed.get("integration")
     if type(integrated) is dict:
         return _integrating(integrated, observed.get("runtime"))
+    # 05J: AN ATTEMPT THE MANAGER RECORDED OVER ITS TEMP SPACE HAS STOPPED,
+    # and it is read before the ending: an answered terminal beside the
+    # terminal capacity row owes no successful ending (the gate in the
+    # worker composition refuses it), so it must not project `answering`.
+    if entry.get("temp_space_failure") is not None:
+        return "exceptional"
     # W81857 review 2026-09-04T03-43-45Z [P1]: THE ENDING IS OWED UNTIL ITS
     # LAST SUBSTEP IS SETTLED, AND A FROZEN OUTPUT IS NOT THAT SUBSTEP.
     #
@@ -659,6 +721,10 @@ def materialized(store, stages=None, *, job_ids=None):
                     failed_integration_of(store, stage_id, live["episode"])
                     if live is not None and stage["kind"] == "integration"
                     else None),
+                # 05J: the manager's terminal temp-space (capacity) failure
+                # of the live attempt, from the Job store alone.
+                "temp_space_failure": (_temp_space_failure(store, live["attempt_id"])
+                                       if live is not None else None),
                 # THE ALLOCATION AXIS, IN THE SAME VIEW AS THE EPISODE THAT
                 # OWNS IT. `_stage_status` used to read these after the
                 # projection had been composed, which is how a status could
@@ -672,8 +738,9 @@ def materialized(store, stages=None, *, job_ids=None):
                 # 05C (SCH-3b): the configured identity of the allocated worker.
                 "worker_identity": scheduler.worker_identity_of(store, allocation),
                 # 05C (SCH-3c): the allocated attempt's cost tier and why.
-                "attempt_tier": (cost_tier.attempt_record(store, allocation["assignment_id"])
+                "attempt_tier": (cost_tier.attempt_view(store, allocation["assignment_id"])
                                  if allocation and allocation.get("assignment_id") else None),
+                "attempt_tiers": _attempt_tiers(store, scheduler.allocation_rows(store, stage_id), allocation),
                 "successful_done": successful_done.receipt_of(store, stage["job_id"]),
                 # Job 054: THE RUN'S HOLD FOR THE OWNER, journal-derived, so
                 # it closes every stage of the Run in the same read view.
@@ -1247,6 +1314,30 @@ def deferral_of(store, stage_id, settled=()):
             for one in sorted(held, key=lambda one: (one["episode"],
                                                        one["act"]))]
 
+# 05Q (review r2): what one attempt's tier record publishes. A record that
+# names no catalog version was written by rc.9 (version 1); `model` and
+# `level_basis` are absent before 05Q.
+_ATTEMPT_TIER = ("tier", "reason", "rebound", "catalog_version", "model", "level_basis", "floor", "floor_basis")
+
+
+def _attempt_tier(record):
+    if record.get("untiered"):
+        # 05Q (review r4): an attempt tier selection was not applied to.
+        return {"untiered": True, "basis": record.get("basis"), "catalog_version": record.get("catalog_version")}
+    return {key: record[key] for key in _ATTEMPT_TIER if key in record and (record[key] is not None or key in _ATTEMPT_TIER[:3])}
+
+
+def _attempt_tiers(store, rows, allocation):
+    held = {}
+    for row in rows:
+        identity = row.get("assignment_id")
+        if identity and not (allocation and allocation.get("assignment_id") == identity):
+            record = cost_tier.attempt_view(store, identity)
+            if record:
+                held[identity] = record
+    return held
+
+
 def _cost_tier(store, job_id, rows):
     """05C: `{"cost_tier": ..., "fit": ...}` members of one Run's status."""
     work_id = next((row["work_id"] for row in rows if row.get("work_id")), None)
@@ -1286,6 +1377,40 @@ def _superseded_attempts(store, operations, job_id, stages):
     return {"superseded_attempts": found} if found else {}
 
 
+def _recorded_phase_names(store, job_id):
+    """Stage kind -> the phase name this Job's retained resolution records.
+
+    THE JOB'S OWN SELECTION, NOT THE CURRENT REGISTRY. The creation row of
+    the Job -- or, for a fresh attempt, of the root of its retry lineage
+    (`fresh_attempts.prior_job_id`) -- keeps the resolution the Job was
+    admitted under, and each resolved stage carries the name its template
+    declared then, or none if it was resolved before names existed. This is
+    a read-only status surface, so a missing, circular or unreadable lineage
+    answers `{}` (role-derived labels) instead of refusing the status
+    document; the full creation reader still reports such a row's integrity
+    at the affected Job's admission.
+    """
+    seen, held = set(), job_id
+    while held not in seen:
+        seen.add(held)
+        row = read_rows(store._connection, 'template_jobs', columns=('resolution',), equal=(('job_id', held),)).fetchone()
+        if row is not None:
+            try:
+                stages = json.loads(row[0]).get('stages')
+            except (TypeError, ValueError, AttributeError):
+                return {}
+            if type(stages) is not list:
+                return {}
+            return {stage['kind']: stage['phase'] for stage in stages
+                    if type(stage) is dict and type(stage.get('kind')) is str
+                    and type(stage.get('phase')) is str and stage['phase'].strip()}
+        prior = read_rows(store._connection, 'fresh_attempts', columns=('prior_job_id',), equal=(('job_id', held),)).fetchone()
+        if prior is None:
+            return {}
+        held = prior[0]
+    return {}
+
+
 def status(store, operations, *, observed_at, job_ids=None):
     """The read-only status document, versioned and whole.
 
@@ -1322,6 +1447,14 @@ def status(store, operations, *, observed_at, job_ids=None):
     held = stage_states(store, operations, snapshot=snapshot)
     jobs = []
     gathered = {}  # 04N: this build's corrections, read once for every Job
+    # 05U round 3 (U3): the attempts that take no pool reservation (a recovery
+    # analysis, a derived-result judgment, an integration preparation child)
+    # and are held by a paused account NOW, by Run. Derived from this same
+    # read view; nothing is paused in most reads, and then this is empty.
+    from . import account_pause
+    attempt_waits = {}
+    for one in account_pause.held_attempts(store):
+        attempt_waits.setdefault(one["job_id"], []).append(one)
     for job in snapshot["jobs"]:
         stages = []
         for row in snapshot["stages_by_job"][job["job_id"]]:
@@ -1338,6 +1471,33 @@ def status(store, operations, *, observed_at, job_ids=None):
                     impossible = scheduler.admission_impossible(store, entry["attempt"])
                     if impossible is not None:
                         stage["admission_impossible"] = impossible
+                    else:
+                        # 05J: a free worker whose disk temp space cannot be
+                        # reserved waits (naming the attempts that hold it) or
+                        # needs the owner (the disk is short on its own).
+                        policy = getattr(operations, "temp_space", None)
+                        temp = scheduler.temp_space_wait(store, entry["attempt"], policy)
+                        if policy is None and getattr(operations, "temp_space_unassessed", False):
+                            # A reader that holds no installed policy SAYS SO
+                            # rather than show a queue it did not assess.
+                            stage["temp_space_assessment"] = "unavailable"
+                        if temp is not None and temp["state"] == "WAITING":
+                            stage["capacity_wait"] = temp
+                        elif temp is not None:
+                            stage["admission_impossible"] = temp
+            # 05J: THE MANAGER'S RECORDED TERMINAL CAPACITY FAILURE of this
+            # stage's current attempt, with its classification, from the Job
+            # store alone (nothing a worker can write or delete).
+            if entry.get("attempt"):
+                failed = _temp_space_failure(store, entry["attempt"]["attempt_id"])
+                if failed is not None:
+                    stage["temp_space_failure"] = failed
+                # Round 7: and what the enforcement journal says of it --
+                # unresolved measurements, the stop, the final measurement
+                # and any bytes a release left behind.
+                enforced = _temp_space_enforcement(store, entry["attempt"]["attempt_id"])
+                if enforced is not None:
+                    stage["temp_space_enforcement"] = enforced
             read_verifier = getattr(operations, "verifier_diagnostics", None)
             if read_verifier is not None:
                 reports = read_verifier(stage)
@@ -1366,6 +1526,9 @@ def status(store, operations, *, observed_at, job_ids=None):
             if refused:
                 stage["inbox_delivery"]["refused"] = refused
             stages.append(stage)
+        if job["job_id"] in attempt_waits and snapshot["cancellations"].get(job["job_id"]) is None:
+            # 05U round 3 (U3): WAITING with the trusted cause and the exact resume, on the phase it belongs to.
+            account_pause.attach(stages, attempt_waits[job["job_id"]])
         jobs.append(documents.job_status(
             job_id=job["job_id"], submission_id=job["submission_id"],
             project_binding=snapshot["project_bindings"][job["job_id"]],
@@ -1418,6 +1581,20 @@ def status(store, operations, *, observed_at, job_ids=None):
     for job in jobs:
         template = next(iter(read_rows(store._connection, 'template_jobs', columns=('template_version',), equal=(('job_id', job['job_id']),))), None)
         job['activity_word'] = 'CODING' if template and template['template_version'].startswith('baton.v12.job-template.implementation-review/') else 'WORKING'
+        # Workflow phase naming (verify-001): EVERY STAGE SAYS WHAT ITS PHASE
+        # IS CALLED, read from the resolution THIS Job retained when it was
+        # created -- never from today's registry, which may since have named
+        # a version that recorded no names, renamed a phase, or dropped a
+        # custom template. A fresh attempt reads its retry lineage's original
+        # creation, so a retry keeps the selection it inherited. A stage whose
+        # retained resolution records no name -- admitted before phase names
+        # or by plain submission -- is labelled role-derived (`origin:
+        # "role"`, the stage kind as the name) rather than relabelled.
+        names = _recorded_phase_names(store, job['job_id'])
+        for stage in job['stages']:
+            named = names.get(stage['kind'])
+            stage['phase'] = ({'name': named, 'origin': 'template'} if named
+                              else {'name': stage['kind'], 'origin': 'role'})
         takeover = snapshot["takeovers"].get(job["job_id"])
         job["control_mode"] = "MANUAL" if takeover else "AUTOMATIC"
         from . import work_dependencies
@@ -1480,6 +1657,7 @@ def status(store, operations, *, observed_at, job_ids=None):
     selected = getattr(store, '_status_selected_jobs', None)
     if selected is not None:
         jobs = [job for job in jobs if job['job_id'] in selected]
+    unattached = _temp_space_remainders(store, jobs)
     return documents.status(
         schema=version, observed_at=observed_at,
         incarnation=store.incarnation,
@@ -1487,7 +1665,8 @@ def status(store, operations, *, observed_at, job_ids=None):
         # without the manager can still report what was submitted and what
         # this store received receipts for, and saying so is the difference
         # between "nothing is running" and "nobody looked".
-        canonical=operations.canonical, jobs=jobs, **({"work_archives": work_archives} if work_archives else {}))
+        canonical=operations.canonical, jobs=jobs, **({"work_archives": work_archives} if work_archives else {}),
+        **({"temp_space_remainders": unattached} if unattached else {}))
 
 
 def _decision_records(store, job_id):
@@ -1657,8 +1836,12 @@ def _stage_status(entry, held):
                          in documents.CORRECTION_ENDINGS]),
         allocation=allocation, allocations=allocations,
         **({"worker_identity": _worker_identity(entry.get("worker_identity"), runtime)} if entry.get("worker_identity") else {}),
-        **({"attempt_tier": {key: entry["attempt_tier"][key] for key in ("tier", "reason", "rebound")
-                             if key in entry["attempt_tier"]}} if entry.get("attempt_tier") else {}),
+        **({"attempt_tier": _attempt_tier(entry["attempt_tier"])} if entry.get("attempt_tier") else {}),
+        # 05Q (review r2): and every EARLIER attempt's, by attempt id, so a
+        # historical attempt is shown with the tier scale, model@level and
+        # level basis it was recorded with.
+        **({"attempt_tiers": {key: _attempt_tier(value) for key, value in sorted(entry["attempt_tiers"].items())}}
+           if entry.get("attempt_tiers") else {}),
         gates=gates_of(stage, held),
         receipts=[documents.receipt(
             stage_id=record["stage_id"], episode=record["episode"],

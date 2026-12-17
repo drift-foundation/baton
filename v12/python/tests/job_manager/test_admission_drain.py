@@ -867,6 +867,7 @@ class RestartRetention(DocumentAcceptance):
             connection.execute("DROP TABLE work_run_state")
             connection.execute("DROP TABLE work_run_history")
             connection.execute("DROP TABLE work_objective_revision")  # Job 015: schema 11 only
+            connection.execute("DROP TABLE work_progress")  # Job 05N: schema 12 only
             connection.execute("UPDATE meta SET value='7' WHERE key='schema_version'")
         before = source.read_bytes()
         result = admission_conversion.convert(source, destination, kind="authority")
@@ -885,7 +886,7 @@ class RestartRetention(DocumentAcceptance):
         self.assertEqual(destination.read_bytes(), intermediate)
         self.assertEqual(source.read_bytes(), before)
         # Job 015: ... -> 10 -> 11, the last step in place as upgrade-runtime takes it.
-        self.assertEqual(Authority.upgrade_store_in_place(str(current), expected_authority_uuid=UUID), (10, 11))
+        self.assertEqual(Authority.upgrade_store_in_place(str(current), expected_authority_uuid=UUID), (10, 12))
         with Authority.open(str(current)) as authority:
             self.assertEqual(authority.create_work("0000000a-W99", "impl", operation_id="original"), receipt)
             self.assertIsNone(authority.work_project("0000000a-W99"))

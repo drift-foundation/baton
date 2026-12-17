@@ -80,7 +80,7 @@ def _unique(values, what):
 def own_pool(document):
     """Own one closed pool document; principals arrive from deployment."""
     taken = boundaries.document(document, "a worker pool",
-                                required=POOL_MEMBERS, optional=("stage_image_upgrades",))
+                                required=POOL_MEMBERS, optional=("stage_image_upgrades", "catalog"))
     if taken["schema"] not in POOL_SCHEMAS:
         _refuse(f"a worker pool is one of "
                 f"{', '.join(name_value(one) for one in POOL_SCHEMAS)}; this "
@@ -105,7 +105,7 @@ def own_pool(document):
     owned = []
     for entry in workers:
         worker = boundaries.document(entry, "a configured worker",
-                                     required=WORKER_MEMBERS, optional=("provider", "identity", "cost_tier"))
+                                     required=WORKER_MEMBERS, optional=("provider", "identity", "cost_tier", "reasoning_level"))
         worker_id = boundaries.identity(worker["worker_id"], "a worker id")
         lane = worker["lane"]
         if lane not in admitted_lanes:
@@ -143,6 +143,8 @@ def own_pool(document):
         owned.append({**({"provider": boundaries.text(worker["provider"], "worker provider")} if "provider" in worker else {}),
                       **({"identity": _identity(worker["identity"], worker_id)} if "identity" in worker else {}),
                       **({"cost_tier": _cost_tier(worker["cost_tier"], worker_id)} if "cost_tier" in worker else {}),
+                      **({"reasoning_level": _reasoning_level(worker["reasoning_level"], worker_id)}
+                         if "reasoning_level" in worker else {}),
                       "worker_id": worker_id, "lane": lane,
                       "participant": participant,
                       "profile_name": profile_name,
@@ -182,6 +184,7 @@ def own_pool(document):
             updates[stage_id].update(profile_choices.own(record))
             updates[stage_id].update({"worker_ids": sorted(ids)} if "worker_ids" in record else {"worker_id": ids[0]})
     return {**({"stage_image_upgrades": updates} if updates else {}),
+            **({"catalog": _frozen_catalog(taken["catalog"])} if "catalog" in taken else {}),
             "schema": generation, "variant": variant,
             "separation_class": separation,
             "workers": sorted(owned, key=lambda one: one["worker_id"])}
@@ -197,10 +200,38 @@ def _identity(value, worker_id):
 
 
 def _cost_tier(value, worker_id):
-    """05C (SCH-3c): a worker's frozen cost tier, from the model catalog."""
-    if type(value) is not int or value < 1:
-        _refuse(f"worker {name_value(worker_id)} carries cost tier {name_value(value)}; a cost tier is an integer from 1")
+    """05C (SCH-3c): a worker's frozen cost tier, from the model catalog.
+    05Q: tiers are non-negative ordered integers (0 is the reserved tier, used only when asked)."""
+    if type(value) is not int or value < 0:
+        _refuse(f"worker {name_value(worker_id)} carries cost tier {name_value(value)}; a cost tier is an integer from 0")
     return value
+
+
+def _reasoning_level(value, worker_id):
+    """05Q: a worker's frozen level and whether it was configured or is the
+    provider's default."""
+    held = boundaries.document(value, "a worker reasoning level", required=("level", "basis"))
+    if held["basis"] not in ("configured", "provider-default"):
+        _refuse(f"worker {name_value(worker_id)}'s reasoning level basis is configured or provider-default")
+    return {"level": boundaries.text(held["level"], "a reasoning level"), "basis": held["basis"]}
+
+
+def _frozen_catalog(value):
+    """05Q: what a generation froze of its model catalog (`model_catalog.frozen`)."""
+    held = boundaries.document(value, "a pool's frozen catalog", required=("version", "start_tier", "tiers", "instance", "overlay"))
+    if (type(held["version"]) is not int or type(held["start_tier"]) is not int or held["start_tier"] < 0
+            or type(held["tiers"]) is not list or any(type(one) is not int or one < 0 for one in held["tiers"])
+            or any(held[key] is not None and type(held[key]) is not str for key in ("instance", "overlay"))
+            # Review r3: at least one placed tier, and the start is one of them.
+            or not held["tiers"] or held["start_tier"] not in held["tiers"]):
+        from . import model_catalog
+        # Review r4: no selector placeholder. The document's own instance
+        # path when it names one, else the line says what completes it.
+        named = held.get("instance") if type(held.get("instance")) is str and held.get("instance") else None
+        _refuse("a pool's frozen catalog names an integer version, at least one placed tier from 0, a start tier "
+                "that is one of them, and the instance and overlay paths; refresh the pool from the instance's model "
+                "catalog with " + model_catalog.refresh_line(selector=named))
+    return dict(held, tiers=sorted(set(held["tiers"])))
 
 
 def _principals(principals, workers):
@@ -708,6 +739,88 @@ def _reassign_fix(kind, worker_id):
             f"--expected-worker {worker_id} --request-id <new-uuid>")
 
 
+def temp_space_wait(store, stage, policy):
+    """05J: why a ready stage with a free worker still waits for, or can never
+    get, its disk temp space; None when it fits. Display-only: the scheduler
+    decides under its reservation transaction.
+
+    WHAT IT PROJECTS IS THE REAL THING: the installed policy (storage, bytes
+    and the complete command, resolved now), and the ACTUAL live reservations
+    -- the ledger's rows, which a status snapshot carries instance-wide
+    (`temp_space_ledger.snapshot`) -- each with what this manager measured it
+    using. Blockers are named by attempt id. A remedy is one complete command
+    generated from the manager's policy (`remedies` / `fixes`, carried apart
+    from every sentence so it is shown verbatim on its own line) or the
+    explicit statement that none exists (`no_fix`); no placeholder.
+
+    WAITING, NOT DECISION, WHENEVER ENDINGS WILL FREE IT: the bytes the live
+    and the ended-but-unreclaimed attempts occupy come back when they end
+    and are reclaimed, so a shortage they cover (or one that cannot be told
+    because a root is unmeasurable) is a wait. Only a storage that could not
+    hold the setting even then needs the owner."""
+    from ..worker_manager import temp_space as sizing
+    from . import temp_space_ledger
+    if policy is None:
+        return None
+    projected = {"storage": policy.storage}
+    try:
+        size, command = policy.setting()
+        projected.update(bytes=size, command=command)
+        live = temp_space_ledger.live(store._connection, exclude=stage["attempt_id"])
+        waiting = temp_space_ledger.ended(store._connection)
+        found = sizing.assessment(policy.storage, size, command, live, waiting)
+        projected.update({name: found[name] for name in ("free", "reserved", "room", "reclaimable")})
+        projected["reservations"] = found["holders"]
+        # Round 7b: a settled attempt's scratch is emptied. Bytes an emptying
+        # could NOT remove are not reclaimed and are not said to be: they are
+        # still on the disk (the free reading above already counts them), and
+        # the ledger keeps each remainder open, emptied again every sweep.
+        # Round 8: EVERY remainder of the Job store is named -- whichever
+        # attempt left it -- with the directory it is in (absolute, as the
+        # manager derives it) and the reason it is still there NOW.
+        kept = sorted(temp_space_ledger.remaining(store), key=lambda one: one["attempt_id"])
+        projected["retained"] = [{"attempt_id": one["attempt_id"], "bytes": one["retained"], "why": one["why"],
+                                  "scratch": one["scratch"]} for one in kept]
+        if found["fits"]:
+            return None
+        if kept:
+            def said(one):
+                return (f"{one['attempt_id']} keeps "
+                        + ("an amount the manager could not measure" if one["retained"] is None
+                           else f"{one['retained']} bytes")
+                        + (f" in {one['scratch']}" if one["scratch"] else " in its scratch")
+                        + (f" ({one['why']})" if one["why"] else ""))
+            found["cause"] += ("; settled attempts still keep temp space the manager could not remove yet (their "
+                               "reservations stay held and counted, and it empties those scratches again on "
+                               "every tick): " + "; ".join(said(one) for one in kept[:8])
+                               + (f"; and {len(kept) - 8} more" if len(kept) > 8 else ""))
+        blockers = sorted({one["attempt_id"] for one in found["holders"]} | set(waiting))
+        if blockers and found["recoverable"]:
+            # It fits once the named attempts end and are reclaimed.
+            return dict(state="WAITING", workers=[], blockers=blockers, temp_space=projected,
+                        remedies=[] if found["fix"] is None else [found["fix"]],
+                        no_fix=found["no_fix"],
+                        reason=found["cause"] + "; it is admitted when attempts "
+                        + ", ".join(blockers[:8]) + (f" and {len(blockers) - 8} more" if len(blockers) > 8 else "")
+                        + " end and their temp space is reclaimed"
+                        + ("; a smaller setting would admit it now" if found["fix"] else ""))
+        cause, fixes, absent = found["cause"], ([] if found["fix"] is None else [found["fix"]]), found["no_fix"]
+    except ContractRefusal as refusal:
+        # The setting or the storage itself is unusable. Its fix, when one
+        # exists, is the refusal's own structured command.
+        fix = getattr(refusal, "temp_space_fix", None)
+        cause, fixes, absent = refusal.message, ([] if fix is None else [fix]), "no supported command fixes this"
+    advice = (f"free disk space on {policy.storage}, or cancel this Job"
+              + ("" if fixes else f"; no command is printed: {absent}"))
+    decision = _decision("temp-space", stage["stage_id"], cause, fixes, advice)
+    decision["alternatives"] = True
+    decision["temp_space"] = projected
+    decision["no_fix"] = None if fixes else absent
+    decision["message"] = (f"stage {name_value(stage['stage_id'])} cannot be admitted: {cause}. Owner decision "
+                           f"needed ({advice})" + (": run this:\n  1. " + fixes[0] if fixes else ""))
+    return decision
+
+
 def fix_spellings():
     """Every fix command form this module can name (tests parse each one)."""
     return [CANCEL_FIX, *CORRECTED_RUN_FIXES, WITHDRAW_START_FIX, _reopen_fix("<worker-id>"),
@@ -757,7 +870,9 @@ def _emptied(store, stage, lane, generation, survivors, chosen, tiering=None):
         # tier. Not a wait: no busy worker would ever qualify.
         from . import cost_tier
         cause, advice = cost_tier.empty_cause(stage, tiering, lane, profiles)
-        fixes = [_add_worker_fix(lane), CANCEL_FIX]
+        # 05Q (review r4): a Run waiting for its refreshed pool's activation
+        # is not helped by another worker.
+        fixes = [CANCEL_FIX] if (tiering or {}).get("awaits") else [_add_worker_fix(lane), CANCEL_FIX]
     else:
         # 05C (SCH-3b): required diversity is a floor at the VENDOR level.
         pool = {w["worker_id"]: w for w in active_pool_document(store).get("workers", [])}
@@ -777,7 +892,7 @@ def _emptied(store, stage, lane, generation, survivors, chosen, tiering=None):
     return _decision(emptied, stage_id, cause, fixes, advice)
 
 
-def admission_impossible(store, stage):
+def admission_impossible(store, stage, excluded=None):
     """05B (owner 2026-12-16): why a ready stage can NEVER be admitted, or None.
 
     QUEUED means waiting for a resource that exists and can free up. This
@@ -788,21 +903,35 @@ def admission_impossible(store, stage):
     busy bound worker are waits and answer None. A read: it reserves nothing
     and the scheduler still decides under its own lock.
     """
-    from . import admission_drain
+    from . import admission_drain, worker_lock
+    # 02Y review R1: THE ELIGIBLE SET RESERVATION USES, deployment exclusions
+    # included (recorded by the serving manager before it reserves).
+    if excluded is None:
+        excluded = recorded_exclusions(store, stage)
     try:
-        generation, lane, eligible, _, tiering = _eligible_workers(store, stage)
+        generation, lane, eligible, _, tiering = _eligible_workers(store, stage, excluded)
     except ContractRefusal as refusal:
         return getattr(refusal, "impossible", None)
     from .native_handoffs import pending_answer_destination
-    if pending_answer_destination(store, stage) is not None:
-        return None
+    locks = worker_lock.applying(store)
     kind, stage_id = stage["kind"], stage["stage_id"]
+    if pending_answer_destination(store, stage) is not None:
+        # An addressed answer goes to its addressed worker(s), whatever the
+        # reviewer binding; closure does not apply to it, a lock does.
+        if not eligible or any(w["worker_id"] not in locks for w in eligible):
+            return None
+        return _locked_decision(store, stage, lane, [w["worker_id"] for w in eligible], locks, answering=True)
     # 05C: a binding SCH-3c re-picks (an escalation, a reviewer below the
     # floor) is a first assignment among the narrowed candidates.
     binding = None if (tiering or {}).get("rebind") else role_assignment(store, stage["job_id"], kind)
     if binding:
         if any(all(w[key] == binding[key] for key in ("worker_id", "participant", "canonical_principal")) for w in eligible):
-            return None
+            if binding["worker_id"] not in locks:
+                return None
+            # 02Y: a locked bound worker takes no new admission; the owner
+            # makes it admissible or moves the role off it.
+            return _locked_decision(store, stage, lane, [binding["worker_id"]], locks, bound=binding["worker_id"],
+                                    excluded=excluded)
         state = admission_drain.worker_state(store, binding["worker_id"])
         why = ("was retired" if state["retired"] else "is no longer an eligible worker in the active pool")
         cause = f"this Run's {kind} role is bound to worker {binding['worker_id']}, which {why}"
@@ -810,8 +939,12 @@ def admission_impossible(store, stage):
         filter_name, advice = "bound-worker", None
     else:
         states = {w["worker_id"]: admission_drain.worker_state(store, w["worker_id"]) for w in eligible}
-        if any(not one["closed"] and not one["retired"] for one in states.values()):
+        if any(not one["closed"] and not one["retired"] and worker not in locks for worker, one in states.items()):
             return None
+        if any(worker in locks and not one["retired"] for worker, one in states.items()):
+            # 02Y: every worker that could take this stage is locked or
+            # closed (others retired): a DECISION naming every way back.
+            return _locked_decision(store, stage, lane, sorted(states), locks)
         retired = sorted(w for w, one in states.items() if one["retired"])
         closed = sorted(w for w, one in states.items() if not one["retired"])
         cause = (f"every eligible {lane} worker is closed to new assignments"
@@ -825,8 +958,141 @@ def admission_impossible(store, stage):
     return _decision(filter_name, stage_id, cause, fixes, advice)
 
 
-def reserve(store, stage, *, excluded=None):
-    """Reserve one eligible worker before the offer side effect."""
+def _locked_decision(store, stage, lane, worker_ids, locks, *, bound=None, answering=False, excluded=None):
+    """02Y: the DECISION when only locked (or closed) workers could take a stage.
+
+    Each fix is ONE ALTERNATIVE: a single complete shell command making one
+    worker admissible (its steps -- every lock holding it, and its closure
+    when closure matters -- joined with `&&`, required together), or the
+    reassignment. The message lists the alternatives on separate numbered
+    lines and says to run exactly one; nothing joins two alternatives into
+    one pasteable line. A bound role and an addressed answer are served
+    through closure, so for them unlocking alone is the way back."""
+    from . import admission_drain, worker_lock
+    selector = worker_lock.selector_of(store)
+    open_ = {"closed": False, "retired": False}
+    fixes, said = [], []
+    for worker_id in sorted(worker_ids):
+        state = admission_drain.worker_state(store, worker_id)
+        closure = dict(open_, retired=state["retired"]) if (answering or bound) else state
+        held = locks.get(worker_id, [])
+        words = ([worker_lock.describe(one) for one in held] + (["closed"] if state["closed"] else [])
+                 + (["retired"] if state["retired"] else []))
+        said.append(f"{worker_id} " + "; ".join(words))
+        commands, _ = worker_lock.recovery_steps(store, worker_id, selector, locks=None, closure=closure)
+        if commands:
+            fixes.append(" && ".join(commands))
+    notes = [] if selector is not None else [worker_lock.NO_SELECTOR]
+    if bound:
+        cause = f"this Run's {stage['kind']} role is bound to worker {said[0]}"
+        reassign, impossible = worker_lock.reassign_line(store, stage, bound, selector, excluded=excluded)
+        if reassign is not None:
+            fixes.append(reassign)
+        elif impossible != worker_lock.NO_SELECTOR:
+            notes.append(impossible)
+        advice = "unlock the bound worker" + (", or move the role to an unlocked worker" if reassign else "")
+        filter_name = "locked-worker"
+    else:
+        cause = f"every eligible {lane} worker is locked or closed (" + "; ".join(said) + ")"
+        advice = ("make one worker admissible again; any one is enough. A new " + lane + " worker is another way, but "
+                  "`pool add-worker` needs its model and account, so no command is printed for it")
+        filter_name = "locked-workers"
+    if notes:
+        advice += "; " + "; ".join(notes)
+    decision = _decision(filter_name, stage["stage_id"], cause, fixes, advice)
+    decision["alternatives"] = True
+    decision["message"] = (f"stage {name_value(stage['stage_id'])} can never be admitted as frozen: {cause}. Owner decision "
+                           f"needed ({advice})" + (": run exactly ONE of these:" + "".join(
+                               f"\n  {index}. {fix}" for index, fix in enumerate(fixes, 1)) if fixes else ""))
+    return decision
+
+
+EXCLUSIONS_KIND = "stage.admission-exclusions"
+
+
+def _normal_exclusions(excluded):
+    if excluded is None:
+        return None
+    return {key: sorted(str(one) for one in excluded.get(key, ())) for key in ("worker_ids", "participants", "principals")
+            if excluded.get(key)}
+
+
+def current_exclusions(store, stage_id):
+    """(version, set) of this stage's ONE current exclusion record; (0, None) when none was ever recorded.
+    A cleared set is a version whose set is None."""
+    version, found = 0, None
+    for row in read_rows(store._connection, "operations", columns=("result",),
+                         equal=(("kind", EXCLUSIONS_KIND), ("state", "committed")), order=("rowid",)):
+        held = json.loads(row[0])
+        if held.get("stage_id") == stage_id and held["version"] > version:
+            version, found = held["version"], held["excluded"]
+    return version, found
+
+
+def record_exclusions(store, stage, excluded):
+    """02Y review R1/R2: journal the deployment exclusions the serving manager
+    applies before it reserves, as ONE current versioned set per stage, so
+    status classifies a stage with the SAME eligible set, as a standalone act
+    (the serving manager publishes inside `reserve` instead); returns the
+    current version. An unchanged set writes nothing; a
+    change (including a reversal A -> B -> A, or None clearing it) is the next
+    version; a competing writer makes this re-read and retry."""
+    held = _normal_exclusions(excluded)
+    stage_id = stage["stage_id"]
+    for attempt in range(3):
+        version, current = current_exclusions(store, stage_id)
+        if current == held:
+            return version
+        operands = dict(stage_id=stage_id, version=version + 1, excluded=held)
+
+        def perform(connection, version=version):
+            if current_exclusions(store, stage_id)[0] != version:
+                raise ContractRefusal("refused", "precondition", "the stage's exclusion set changed concurrently")
+            return operands
+        try:
+            store.transact("admission-exclusions:" + stage_id + ":" + str(version + 1), EXCLUSIONS_KIND,
+                           job_signature(EXCLUSIONS_KIND, operands), perform)
+            return version + 1
+        except ContractRefusal as refusal:
+            if refusal.code not in ("operation-collision", "precondition") or attempt == 2:
+                raise
+    raise AssertionError("unreachable")
+
+
+def _publish_within(store, connection, stage, excluded, refusal=None):
+    """02Y R3/R4: publish this stage's exclusion set INSIDE the reservation's
+    own writer transaction -- with the admission, or with the refusal it was
+    decided under (`transact(on_refusal=)`) -- so the set status reads and the
+    decision commit together, in decision order: a concurrent publisher waits
+    on the write lock, no pass is starved by churn, and an older refusal can
+    never overwrite a newer decision's set."""
+    held = _normal_exclusions(excluded)
+    version, current = current_exclusions(store, stage["stage_id"])
+    if current == held:
+        return version
+    operands = dict(stage_id=stage["stage_id"], version=version + 1, excluded=held)
+    if refusal is not None:
+        operands["refused"] = dict(code=refusal.code, message=refusal.message)
+    store.journal_within(connection, "admission-exclusions:" + stage["stage_id"] + ":" + str(version + 1), EXCLUSIONS_KIND,
+                         job_signature(EXCLUSIONS_KIND, operands), operands)
+    return version + 1
+
+
+def recorded_exclusions(store, stage):
+    """The current journalled exclusions for this stage, or None."""
+    return current_exclusions(store, stage["stage_id"])[1]
+
+
+def reserve(store, stage, *, excluded=None, publish_exclusions=False, temp_space=None):
+    """Reserve one eligible worker before the offer side effect.
+
+    05J: AND ITS DISK TEMP SPACE, IN THE SAME ACT. `temp_space` answers the
+    selected worker's `temp_space.Policy` (or None) from (generation, worker
+    id); the reservation row commits with the allocation row and lives
+    exactly as long (`temp_space_ledger`). A shortage refuses as a wait,
+    naming the blocking attempts and the remedy: the allocation and the
+    reservation are rolled back together, and (02Y) the exclusion set that
+    refusal was decided under still commits with it."""
     assignment_id = boundaries.identity(stage["attempt_id"],
                                         "a stage assignment id")
     existing = allocation_of(store, assignment_id)
@@ -837,6 +1103,9 @@ def reserve(store, stage, *, excluded=None):
                     durable=True)
         return existing
     operation_id = "allocation.reserve:" + assignment_id
+    # 05U: the selector a WAIT refusal prints, resolved before the transaction (DB-1).
+    from . import account_pause
+    pause_selector = account_pause.selector_before(store)
     signature = job_signature(
         "allocation.reserve", {"assignment_id": assignment_id,
                                "stage_id": stage["stage_id"],
@@ -875,6 +1144,37 @@ def reserve(store, stage, *, excluded=None):
                                        f"reserving a worker for stage "
                                        f"{name_value(stage['stage_id'])}")
         generation, lane, eligible, ranks, tiering = _eligible_workers(store, stage, excluded)
+        # 02Y: A LOCKED WORKER TAKES NO NEW ADMISSION, bound or not; its
+        # live allocations are left alone.
+        from . import worker_lock
+        locks = worker_lock.applying(store)
+        held = {worker["worker_id"] for worker in eligible if worker["worker_id"] in locks}
+        if held:
+            from .native_handoffs import pending_answer_destination as addressed
+            # An addressed answer ignores the reviewer binding (review R1).
+            answering_now = addressed(store, stage) is not None
+            binding_now = (None if answering_now or (tiering or {}).get("rebind")
+                           else role_assignment(store, stage["job_id"], stage["kind"]))
+            if binding_now and binding_now["worker_id"] in held:
+                raise ContractRefusal("refused", "precondition", _locked_decision(
+                    store, stage, lane, [binding_now["worker_id"]], locks, bound=binding_now["worker_id"],
+                    excluded=excluded)["message"])
+            everyone = [worker["worker_id"] for worker in eligible]
+            eligible = [worker for worker in eligible if worker["worker_id"] not in held]
+            if not answering_now and not binding_now:
+                # A bound role and an addressed answer are not first assignments: closure does not stop them.
+                from .admission_drain import allows_first_assignment
+                usable = [worker for worker in eligible if allows_first_assignment(store, worker["worker_id"])]
+            else:
+                usable = eligible
+            if not usable:
+                # The SAME recovery builder as the DECISION, mixed locked and closed pools included.
+                raise ContractRefusal("refused", "precondition", _locked_decision(
+                    store, stage, lane, everyone, locks, answering=answering_now)["message"])
+        # 05U: A PAUSED ACCOUNT ADMITS NOTHING NEW on its workers; live
+        # allocations finish. Only paused candidates left is a WAIT refusal.
+        eligible = account_pause.admissible(store, stage, eligible, rebind=bool((tiering or {}).get("rebind")),
+                                            selector=pause_selector)
         live = list(connection.execute(
             "SELECT worker_id, canonical_principal FROM stage_allocations "
             "WHERE allocation_state IN ('reserved', 'recovery-required')"))
@@ -925,6 +1225,11 @@ def reserve(store, stage, *, excluded=None):
             available.sort(key=lambda worker: (ranks.get(worker["worker_id"], 0),
                            last.get(worker["worker_id"], ""), worker["worker_id"]))
         selected = available[0]
+        policy = (temp_space(generation, selected["worker_id"])
+                  if temp_space is not None else None)
+        if policy is not None:
+            from . import temp_space_ledger
+            temp_space_ledger.admit(store, connection, assignment_id, policy)
         outcome = "preferred" if binding else "initial"
         reserved_at = store._now()
         connection.execute(
@@ -948,8 +1253,19 @@ def reserve(store, stage, *, excluded=None):
                         answer_destination=selected["participant"])
         return allocation_of(store, assignment_id)
 
-    return store.transact(operation_id, "allocation.reserve", signature,
-                          perform)
+    def admitted(connection):
+        allocation = perform(connection)
+        # 02Y R3/R4: the set status reads commits WITH this admission decision.
+        _publish_within(store, connection, stage, excluded)
+        return allocation
+
+    def refused(connection, refusal):
+        # ... or with this refusal, before the writer lock is released.
+        _publish_within(store, connection, stage, excluded, refusal)
+
+    if not publish_exclusions:
+        return store.transact(operation_id, "allocation.reserve", signature, perform)
+    return store.transact(operation_id, "allocation.reserve", signature, admitted, on_refusal=refused)
 
 
 def _move(store, assignment_id, state, reason, *, refuse_recovery=False):
@@ -1352,8 +1668,51 @@ class PooledManagerOperations:
         if allocation is None and create:
             excluded = (None if self._independence is None else
                         self._independence(stage))
-            allocation = reserve(self.store, stage, excluded=excluded)
+            # Admitted or refused, the set commits with the decision (02Y R4).
+            # 05J: reclaim what confirmed-ended attempts left before deciding.
+            self._temp_space_swept()
+            allocation = reserve(self.store, stage, excluded=excluded, publish_exclusions=True,
+                                 temp_space=self._temp_space_for)
         return allocation
+
+    def _temp_space_swept(self):
+        """05J: every worker composition reclaims the temp space of its
+        confirmed-stopped and never-started attempts. Idempotent; a failure
+        to sweep never blocks a reservation (the ledger still decides)."""
+        workers = getattr(self, "workers", None) or {}
+        for key in sorted(workers):
+            sweep = getattr(workers[key], "temp_space_sweep", None)
+            if sweep is not None:
+                try:
+                    sweep()
+                except (ContractRefusal, OSError):
+                    pass
+
+    def temp_space_tick(self):
+        """05J round 7b: the sweep on every tick of the serving loop
+        (`manager.sweep`), paced by each worker composition: a settled
+        attempt's scratch is emptied, and an emptying that failed is
+        retried, without waiting for a later reservation."""
+        workers = getattr(self, "workers", None) or {}
+        for key in sorted(workers):
+            tick = getattr(workers[key], "temp_space_tick", None)
+            if tick is not None:
+                tick()
+
+    def _temp_space_for(self, generation, worker_id):
+        """05J: the selected worker's temp-space policy, or None."""
+        held = (getattr(self, "workers", None) or {}).get((generation, worker_id))
+        return getattr(held, "temp_space", None) if held is not None else None
+
+    @property
+    def temp_space(self):
+        """05J: the deployment's temp-space policy, for status; or None."""
+        workers = getattr(self, "workers", None) or {}
+        for key in sorted(workers):
+            found = getattr(workers[key], "temp_space", None)
+            if found is not None:
+                return found
+        return None
 
     def _reader(self, stage):
         """The worker that can ANSWER ABOUT this stage, or a refusal.
@@ -1734,6 +2093,14 @@ def reassign(store, *, operation_id, job_id, role, worker_id, expected_worker_id
         from .admission_drain import allows_first_assignment
         if not allows_first_assignment(store, worker_id):
             _refuse("reassignment target is closed or retired")
+        from . import worker_lock
+        held = worker_lock.locked(store, worker_id)
+        if held:
+            steps, why = worker_lock.recovery_steps(store, worker_id, worker_lock.selector_of(store))
+            raise ContractRefusal("refused", "precondition",
+                                  f"reassignment target {worker_id} is " + "; ".join(worker_lock.describe(one) for one in held)
+                                  + "; choose an unlocked worker, or make it admissible first"
+                                  + (": `" + " && ".join(steps) + "`" if steps else f" ({why})"))
         if expected_generation is not None and active_generation(store)["generation"] != expected_generation:
             raise ContractRefusal("refused", "precondition", "pool changed during reassignment; revalidate target eligibility")
         stages = [s for s in stages_of(store, job_id) if s["kind"] == role]
@@ -1761,6 +2128,21 @@ def reassign(store, *, operation_id, job_id, role, worker_id, expected_worker_id
         ids.update(hard_excluded)
         if len(workers) != 1 or workers[0]["worker_id"] in ids or workers[0]["participant"] in participants or workers[0]["canonical_principal"] in principals:
             _refuse("reassignment target violates eligibility or hard independence")
+        # 05Q (review r3): AND THE COST TIER, as the next reservation will
+        # apply it. A target the reservation would re-pick (untiered, unknown
+        # to the catalog, the reserved tier 0 for a Run that did not ask for
+        # it, a reviewer below the floor, and -- review r4 -- a worker off the
+        # tier a re-tiering reservation such as a pending escalation will
+        # choose) is refused here, before binding.
+        from . import cost_tier
+        kept = cost_tier.fresh_choice(store, stage, _eligible_workers(store, stage, excluded, before_tier=True))
+        if kept is not None and worker_id not in kept:
+            pool_facts = cost_tier.facts(store)
+            _refuse(f"reassignment target {worker_id} has no cost tier this Run can use (it is untiered, unknown to the "
+                    f"model catalog, the reserved tier 0, below the reviewed attempt's tier, or off the tier this Run's "
+                    f"next attempt moves to), so the next reservation would re-pick the role; "
+                    + (f"choose one of: {', '.join(sorted(kept))}" if kept else
+                       "no worker of this role qualifies: " + cost_tier.no_choice_fix(store, stage, pool_facts)))
         if any(binding[key] != workers[0][key] for key in ("worker_id", "participant", "canonical_principal")):
             bind_role(connection, stage, workers[0], store._now())
         return dict(operands, operation_id=operation_id)
@@ -1806,13 +2188,15 @@ def identity_of(worker):
     """05C: a pool worker's identity. A worker from a generation activated
     before 05C carries none: its vendor is its provider's (so a frozen Run's
     required diversity keeps its meaning), family and model are unknown."""
-    from .model_catalog import ORDER, vendor_of_provider
+    from .model_catalog import ORDER, LEGACY_PROVIDER_VENDORS
     if type(worker) is not dict:
         return {key: None for key in ORDER}
     held = worker.get("identity")
     if type(held) is dict:
         return {key: held.get(key) for key in ORDER}
-    return {"vendor": vendor_of_provider(worker.get("provider")), "family": None, "model": None,
+    # 05Q (review r2): the vendor rc.9 gave the provider, a constant: this
+    # runs inside a reservation, which reads no catalog file.
+    return {"vendor": LEGACY_PROVIDER_VENDORS.get(worker.get("provider")), "family": None, "model": None,
             "account": None, "worker": worker.get("worker_id")}
 
 
@@ -1886,7 +2270,7 @@ def _generation_workers(store, generation, digest=None):
     return workers
 
 
-def capacity_wait(store, stage):
+def capacity_wait(store, stage, excluded=None):
     """Display-only observation of ready work, using reservation eligibility.
 
     Missing eligibility, admission fences and recovery-required capacity are
@@ -1895,13 +2279,25 @@ def capacity_wait(store, stage):
     """
     from ..records import Records
     from . import admission_drain
+    # 05U: only paused candidates is WAITING naming the account and its
+    # resume, over reservation's own eligibility (also for an underway Run
+    # during a drain).
+    from . import account_pause
+    paused = account_pause.observed(store, stage, excluded)
+    if paused is not None:
+        return paused
     if admission_drain.execution_state(store)["open"] or admission_drain.drain_state(store)["open"]:
         return None
+    if excluded is None:
+        excluded = recorded_exclusions(store, stage)
     try:
-        _, _, eligible, _, _ = _eligible_workers(store, stage)
+        _, _, eligible, _, _ = _eligible_workers(store, stage, excluded)
     except ContractRefusal:
         return None
     from .native_handoffs import pending_answer_destination
+    from .worker_lock import applying
+    locks = applying(store)
+    eligible = [worker for worker in eligible if worker["worker_id"] not in locks]
     binding = (None if pending_answer_destination(store, stage) is not None
                else role_assignment(store, stage["job_id"], stage["kind"]))
     if binding:
@@ -1909,6 +2305,7 @@ def capacity_wait(store, stage):
                     for key in ("worker_id", "participant", "canonical_principal"))]
     else:
         eligible = [worker for worker in eligible if admission_drain.allows_first_assignment(store, worker["worker_id"])]
+    eligible = account_pause.unpaused(store, eligible)
     if not eligible:
         return None
     connection = store._connection

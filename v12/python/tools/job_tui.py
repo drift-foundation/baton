@@ -26,6 +26,7 @@ import re
 import signal
 import sys
 import threading
+import shlex
 import textwrap
 import time
 
@@ -86,6 +87,8 @@ class State:
     stage_top: int = 0
     thread_line: int = 0        # independent scrolling in the selected Job main thread
     stage_line: int = 0         # lines of the selected phase scrolled past, when it is taller than the screen
+    info: bool = False          # 05N: the Run detail's Job information block holds the movement keys
+    info_line: int = 0          # lines of that block scrolled past
     workers_line: int = 0       # lines of the workers page scrolled past
     query: str = ""
     labels: str = ""
@@ -104,6 +107,8 @@ class View:
     failure: object = None
     transitions: tuple = ()    # (former row key, the same Job's row key now)
     jobs: tuple = ()            # ((job_id, job_view dict, job document), ...)
+    document: object = None     # 05N: the snapshot document and its observation time, so the keys
+    observed_at: object = None  # and the paint compute Details from the SAME complete lines
 
     def ids(self):
         return [one[0] for one in self.jobs]
@@ -152,6 +157,7 @@ def view_of(snapshot, project=None, archive="visible"):
         if held in works:
             seen = dict(seen, **job_observation.closed_marks(works[held], job, seen))  # S5: one word once the Job closes and its Run settles
             seen = dict(seen, work_name=works[held].get("display_name"))  # 04R: the Job's name first, display id or not
+            seen = dict(seen, work_labels=works[held].get("labels") or [])  # 05N: the Job's labels on its Run row and Details
         if displays.get(held):
             if works[held].get("status") == "open" and work_views.run_cancelled(job):
                 seen = dict(seen, headline="PARKED", headline_reason=work_views.PARKED_HINT)  # 03W
@@ -177,7 +183,7 @@ def view_of(snapshot, project=None, archive="visible"):
     current.update((work['job_id'], work_views.identity(work)) for work in work_views.backlog(document) if work.get('job_id'))
     transitions = tuple((work_views.identity(work), current.get(work['job_id'], work['job_id'])) for work in document.get('works', []) if work.get('job_id')) \
         + tuple(current.items())
-    return View(jobs=tuple(jobs), transitions=transitions)
+    return View(jobs=tuple(jobs), transitions=transitions, document=snapshot.document, observed_at=getattr(snapshot, "observed_at", None))
 
 
 def label_view(view, expression):
@@ -200,10 +206,13 @@ def search_hits(view, query):
 # 04W: the `?` key's answer: what each row marker and cell means, then the keys.
 # 058 (owner ruling 2026-12-16): the bottom bars carry keys only; every legend
 # and state explanation lives here.
-HELP = ("Row: > marks the selected row; Job ID; name; project | team; progress; tier; M manual (blank: automatic, or no Run); "
+HELP = ("Row: > marks the selected row; Job ID; name; labels (whole labels in stored order, +N counts the rest; "
+        "Details lists all); project | team; progress; tier; M manual (blank: automatic, or no Run); "
         "status (· its short reason). An ID followed by '— not in the current snapshot' is a selected Job the latest reading no longer has. "
         + job_observation.PROGRESS_LEGEND + ". host/<phase>: a host Run and its open host phase. Blank progress: no phase started yet. "
         + job_observation.TIER_LEGEND + ". "
+        "In a Run's Details, when any of the Job information (objective, progress status, labels) is off screen, "
+        "↑ at the first phase scrolls it line by line and ↓ past its end returns to the phases. "
         "? marks a contradiction or damaged value. Keys:" + LIST_KEYS)
 
 
@@ -241,7 +250,7 @@ def settle(state, view):
         linked = dict(view.transitions).get(job_id)
         if linked in ids:
             job_id = linked
-            state = dataclasses.replace(state, stage_id=None, stage_top=0, stage_line=0)
+            state = dataclasses.replace(state, stage_id=None, stage_top=0, stage_line=0, info=False, info_line=0)
     if job_id is None and ids:
         job_id = ids[0]
     if job_id in ids:
@@ -277,7 +286,7 @@ def _moved(present, selected, at, key, page):
     return chosen, (present.index(chosen) if chosen in present else at)
 
 
-def _hidden(state, view, rows, columns=None):
+def _hidden(state, view, rows, columns=None, spare=0):
     """How many lines of the selected phase do not fit beneath its own first
     line on a screen of `rows`; 0 when it fits or the size is not known."""
     held = view.job(state.job_id)
@@ -286,16 +295,29 @@ def _hidden(state, view, rows, columns=None):
     phase = next((one for one in held[1]["phases"] if one["stage_id"] == state.stage_id), None)
     if phase is None:
         return 0
-    head = 5 if held[1]["headline_reason"] else 4
+    head = (5 if held[1]["headline_reason"] else 4) - spare
     return max(0, len(_phase_block(phase, True, columns or (1 << 20))) - (rows - head - 1))
 
 
-def step(state, key, view, *, page=10, rows=None, columns=None):
+def _info_hidden(state, view, rows, columns=None, spare=0):
+    """05N: how many lines of the Run detail's Job information block do not
+    fit on a screen of `rows` -- the same lines `frame` paints; 0 when the
+    block fits or the size is not known."""
+    held = view.job(state.job_id)
+    if rows is None or held is None:
+        return 0
+    head = (5 if held[1]["headline_reason"] else 4) - spare
+    return max(0, len(_information(view, held, columns or (1 << 20))) - (rows - head - 1))
+
+
+def step(state, key, view, *, page=10, rows=None, columns=None, spare=0):
     """One key. Unknown keys, and keys with nowhere to go, change nothing.
 
     `read` is not handled here: a read is the session's act, not a movement.
     `rows` is the screen height; with it, a selected phase taller than the
     screen is moved through line by line before the selection leaves it.
+    `spare` is 1 while the snapshot is fresh (05I): no freshness line is
+    painted, so every body has one more row.
     """
     state = settle(state, view)
     if state.screen == LIST and key == "search":
@@ -321,13 +343,13 @@ def step(state, key, view, *, page=10, rows=None, columns=None):
             return dataclasses.replace(state, job_id=chosen, job_at=ids.index(chosen))
         if key == "open" and state.job_id is not None:
             return settle(dataclasses.replace(state, screen=DETAIL, stage_id=None,
-                                              stage_at=0, stage_top=0), view)
+                                              stage_at=0, stage_top=0, info=False, info_line=0), view)
         return state
     if state.screen == THREAD:
         if key == "back":
             return dataclasses.replace(state, screen=DETAIL)
         if key in ("up", "down", "pgup", "pgdn", "home", "end"):
-            limit = max(0, len(_thread_lines(view, columns or 80)) - max(1, (rows or 8) - 4))
+            limit = max(0, len(_thread_lines(view, columns or 80)) - max(1, (rows or 8) - 4 + spare))
             line = {"up": state.thread_line - 1, "down": state.thread_line + 1,
                     "pgup": state.thread_line - page, "pgdn": state.thread_line + page,
                     "home": 0, "end": limit}[key]
@@ -347,16 +369,32 @@ def step(state, key, view, *, page=10, rows=None, columns=None):
     if key == "inbox" and view.job(state.job_id) is not None and not isinstance(state.job_id, tuple):
         return dataclasses.replace(state, screen=THREAD, thread_line=0)
     if key == "back":
-        return dataclasses.replace(state, screen=LIST, stage_id=None, stage_at=0, stage_top=0)
+        return dataclasses.replace(state, screen=LIST, stage_id=None, stage_at=0, stage_top=0, info=False, info_line=0)
     if key in ("up", "down", "pgup", "pgdn", "home", "end"):
         held = view.job(state.job_id)
         if held and held[1].get('kind') == 'work':
-            limit = max(0, len(_detail_lines(held[1]['details'], columns or (1 << 20))) - ((rows or 8) - 3))
+            # 05N review r4: the limit counts the lines the paint shows -- the
+            # inserted status and labels included -- so End reaches the last one.
+            limit = max(0, len(_work_details(view, held, columns or (1 << 20))) - ((rows or 8) - 3 + spare))
             line = {'up': state.stage_line - 1, 'down': state.stage_line + 1,
                     'pgup': state.stage_line - page, 'pgdn': state.stage_line + page,
                     'home': 0, 'end': limit}[key]
             return dataclasses.replace(state, stage_line=max(0, min(limit, line)))
-        hidden = _hidden(state, view, rows, columns)
+        # The phase rows as painted: the present phases plus the selected one
+        # the snapshot no longer has (its ABSENT row stays a row; review r5).
+        stages = _entries(view.stages(state.job_id), state.stage_id, state.stage_at)
+        if held and (state.info or not stages):
+            # 05N review r4: THE JOB INFORMATION BLOCK HOLDS THE KEYS. It
+            # scrolls line by line on its own, whatever the phases' height;
+            # past its last window the keys go back to the phases.
+            limit = _info_hidden(state, view, rows, columns, spare)
+            at = max(0, min(state.info_line, limit))
+            if stages and key in ("down", "pgdn") and at >= limit:
+                return dataclasses.replace(state, info=False, info_line=0)
+            line = {"up": at - 1, "down": at + 1, "pgup": at - max(1, page), "pgdn": at + max(1, page),
+                    "home": 0, "end": limit}[key]
+            return dataclasses.replace(state, info=True, info_line=max(0, min(limit, line)))
+        hidden = _hidden(state, view, rows, columns, spare)
         line = min(state.stage_line, hidden)
         # WITHIN THE SELECTED PHASE FIRST. Its identity stays selected while its
         # lines move; only at its last (or first) line does the key leave it.
@@ -366,10 +404,18 @@ def step(state, key, view, *, page=10, rows=None, columns=None):
             return dataclasses.replace(state, stage_line=max(0, line - (1 if key == "up" else max(1, page))))
         stage_id, stage_at = _moved(view.stages(state.job_id), state.stage_id,
                                     state.stage_at, key, max(1, page))
+        if held and rows is not None and key in ("up", "pgup") and stage_id == state.stage_id and (
+                state.stage_top or hidden or _info_hidden(state, view, rows, columns, spare)):
+            # 05N review r4: above the first phase is the Job information
+            # block. When any of it is off screen (the window has moved down,
+            # the phase is taller than the screen, or the block is) the keys
+            # enter it at its last window and scroll it; when it is all in
+            # sight, Up at the first phase stays the no-op it was.
+            return dataclasses.replace(state, info=True, info_line=_info_hidden(state, view, rows, columns, spare))
         moved = dataclasses.replace(state, stage_id=stage_id, stage_at=stage_at, stage_line=0)
         if key == "end" or (key in ("up", "pgup") and stage_id != state.stage_id):
             # Arriving from below, or by End, shows the phase's last lines.
-            moved = dataclasses.replace(moved, stage_line=_hidden(moved, view, rows))
+            moved = dataclasses.replace(moved, stage_line=_hidden(moved, view, rows, spare=spare))
         elif key == "home" or stage_id != state.stage_id:
             moved = dataclasses.replace(moved, stage_line=0)
         else:
@@ -395,10 +441,19 @@ def _cut(text, columns):
     return text if len(text) <= columns else text[:max(0, columns - 1)] + "…"
 
 
+# job_status labels a read it does itself because no publisher runs with this prefix.
+DOWN_PUBLISHER_ORIGIN = "in-process read"
+
+
 def banner(snapshot, now, wall_now):
-    """How old this reading is, by the shared fifteen-second rule, and (048)
+    """How old this reading is, only when that is news: "" while the snapshot is
+    fresh (05I), else the STALE / DISCONNECTED / not-read-yet line with (048)
     where it came from when that explains it."""
     said = _freshness(snapshot, now, wall_now)
+    if not said:
+        # A down publisher is abnormal like STALE: its note shows even while fresh.
+        origin = str(snapshot.origin or "")
+        return origin if origin.startswith(DOWN_PUBLISHER_ORIGIN) else ""
     return said if not snapshot.origin else said + "; " + str(snapshot.origin)
 
 
@@ -415,7 +470,7 @@ def _freshness(snapshot, now, wall_now):
     age = snapshot.observation_age(wall_now)
     if snapshot.stale(now, wall_now=wall_now):
         return "!! STALE observed " + _age(age) + " ago; observed " + observed
-    return "observed " + observed + " (" + _age(age) + " old)"
+    return ""
 
 
 def _window(blocks, selected, top, height):
@@ -493,7 +548,21 @@ def _list_layout(view, columns):
     prefix_width = max(3, max(map(len, prefixes.values()), default=0))
     tier = max((len(seen.get("tier") or "") for _, seen, _ in view.jobs), default=0)
     tier = max(tier, len(COLUMN_TITLES["tier"][0])) if tier else 0
-    return (prefixes, prefix_width) + tuple(_list_columns(view, columns - (tier + 2 if tier else 0), prefix_width)) + (tier,)
+    name, project, team, progress = _list_columns(view, columns - (tier + 2 if tier else 0), prefix_width)
+    # 05N (owner 2026-12-16): the LABELS cell after the name, paid for from the
+    # name's share alone: as wide as its widest cell, at most a quarter of the
+    # row (at least 8). The cell always has room for the whole "+N" of its
+    # row's count. No row with labels: no column.
+    rows = [_row_labels(seen, record) for _, seen, record in view.jobs]
+    wanted = max((len(" ".join(one)) for one in rows), default=0)
+    count = max((len("+%d" % len(one)) for one in rows if len(one) > 1), default=0)
+    labels = max(count, min(wanted, max(LABELS_MIN, columns // 4))) if wanted else 0
+    # THE TITLE KEEPS NAME_KEPT COLUMNS, UNCONDITIONALLY (review r3): its first
+    # character and its "…" stay whatever the labels, a long status (a host
+    # note) or the terminal take, so every row still names its Job; a row
+    # that then does not fit wraps, exactly as a long status always has.
+    name = max(NAME_KEPT, name - labels - 2 if labels else name)
+    return (prefixes, prefix_width, name, project, team, progress, tier, labels)
 
 
 # 05D (owner, 2026-12-16): the index's column titles, each a short idea of
@@ -503,10 +572,36 @@ def _list_layout(view, columns):
 # column the layout drops (no progress cell on any row) drops its title too.
 # 05C: the TIER column; PROJECT and TEAM gain narrow titles (PRJ, TM) so a
 # column cut to 3 or 2 characters keeps a readable title.
-COLUMN_TITLES = {"id": ("ID",), "name": ("JOB",), "project": ("PROJECT", "PROJ", "PRJ"),
+COLUMN_TITLES = {"id": ("ID",), "name": ("JOB",), "labels": ("LABELS", "LBL", "L"), "project": ("PROJECT", "PROJ", "PRJ"),
                  "team": ("TEAM", "TM"), "progress": ("P/A/R", "PAR"), "tier": ("TIER", "T"),
                  "control": ("M",), "status": ("STATE",), "phase": ("PHASE",)}
 RULE = "-"
+LABELS_MIN = 8
+NAME_KEPT = 2
+
+
+def _row_labels(seen, record):
+    """The Job's live labels in stored order: the record's own (what the L
+    filter matches), else its Job's when the row is a Run."""
+    labels = record.get("labels") or seen.get("work_labels") or ()
+    return [one for one in labels if isinstance(one, str) and one] if isinstance(labels, (list, tuple)) else []
+
+
+def _labels_cell(labels, width):
+    """05N: as many WHOLE labels as fit with the complete "+N" for the rest;
+    when no whole label fits beside the count, "+N" counts them all. Only a
+    lone label wider than the cell is cut, with "…". All labels or a count of
+    the hidden ones, never a silent subset."""
+    count = len(labels)
+    if not count or width <= 0:
+        return ""
+    if count == 1:
+        return _cut(labels[0], width)
+    for shown in range(count, 0, -1):
+        text = " ".join(labels[:shown]) + (" +%d" % (count - shown) if shown < count else "")
+        if len(text) <= width:
+            return text
+    return "+%d" % count
 
 
 def _title(column, width):
@@ -517,9 +612,10 @@ def _title(column, width):
 def _list_header(view, columns):
     """The index's pinned header line and the rule beneath it, aligned with
     `_list_blocks`' rows at this width."""
-    _, prefix_width, name_width, project_width, team_width, progress_width, tier_width = _list_layout(view, columns)
+    _, prefix_width, name_width, project_width, team_width, progress_width, tier_width, labels_width = _list_layout(view, columns)
     line = ("  " + _title("id", prefix_width).ljust(prefix_width) + " "
             + _title("name", name_width).ljust(name_width) + "  "
+            + (_title("labels", labels_width).ljust(labels_width) + "  " if labels_width else "")
             + _title("project", project_width).rjust(project_width) + " | "
             + _title("team", team_width).rjust(team_width) + "  "
             + (_title("progress", progress_width).ljust(progress_width) + "  " if progress_width else "")
@@ -532,7 +628,7 @@ def _list_blocks(state, view, columns):
     blocks, selected, highlights = [], None, []
     line_at = 0
     present = {one[0]: one for one in view.jobs}
-    prefixes, prefix_width, name_width, project_width, team_width, progress_width, tier_width = _list_layout(view, columns)
+    prefixes, prefix_width, name_width, project_width, team_width, progress_width, tier_width, labels_width = _list_layout(view, columns)
     for index, job_id in enumerate(_entries(view.ids(), state.job_id, state.job_at)):
         mark = "> " if job_id == state.job_id else "  "
         if job_id == state.job_id:
@@ -557,7 +653,8 @@ def _list_blocks(state, view, columns):
         attribution = (_cut(seen["project_name"], project_width).rjust(project_width)
                        + " | " + _cut(seen["team_name"], team_width).rjust(team_width))
         progress = seen.get("progress", "")
-        front = (mark + shown_name.ljust(name_width) + "  " + attribution + "  "
+        labelled = (_labels_cell(_row_labels(seen, held[2]), labels_width).ljust(labels_width) + "  ") if labels_width else ""
+        front = (mark + shown_name.ljust(name_width) + "  " + labelled + attribution + "  "
                  + progress.ljust(progress_width) + ("  " if progress_width else "")
                  + ((seen.get("tier") or "").ljust(tier_width) + "  " if tier_width else "")
                  + job_observation.control_indicator(held[2]) + " ")
@@ -576,6 +673,14 @@ def _list_blocks(state, view, columns):
 
 
 def _phase_label(phase, job_id):
+    # Workflow phase naming (verify-001): the TEMPLATE'S own phase name leads
+    # when the shared model carries one ("Design review", "Code
+    # implementation"); a Run without a registered template keeps its
+    # role-derived label, honestly marked "(role)". The raw role stays the
+    # command identity and is not repeated when the name already spells it.
+    label = phase.get("phase_label")
+    if isinstance(label, str) and label:
+        return label
     role = str(phase["role"])
     name = phase.get("stage_id")
     if isinstance(name, str):
@@ -613,6 +718,11 @@ def _phase_block(phase, chosen, columns, *, label=None, label_width=15):
         if "inbox_refused" in attempt:
             block.append(_cut("      inbox acknowledgement refused: " + str(attempt["inbox_refused"]) + " — fetch cursor unchanged; attempt " + str(attempt["attempt_id"]), columns))
     for fact in phase["facts"]:
+        if job_observation.is_command_fact(fact):
+            # 02Y R2: a printed command is never escaped, cut or split mid-word.
+            label, command = job_observation.split_command_fact(fact)
+            block.extend(command_lines(label, command, columns, indent=6))
+            continue
         block.extend("      " + part for part in textwrap.wrap(str(fact), width=max(1, columns - 6), break_on_hyphens=False, replace_whitespace=False, drop_whitespace=False))
     for line in phase.get("verifier_details", []):
         block.extend("      " + part for part in textwrap.wrap(line, width=max(1, columns - 6), replace_whitespace=False, drop_whitespace=False))
@@ -624,6 +734,140 @@ def _phase_block(phase, chosen, columns, *, label=None, label_width=15):
     if phase.get("worker_identity"):
         block.append(_cut("      " + str(phase["worker_identity"]), columns))
     return block
+
+
+OVERFLOW_NOTE = "(ONE command: it is hard-wrapped at the screen edge; join the lines below with nothing between them)"
+
+
+def cells(text):
+    """Terminal display cells: wide and fullwidth characters take 2, combining
+    and other zero-width characters 0, everything else 1 (02Y R4)."""
+    import unicodedata
+    return sum(0 if unicodedata.combining(char) or unicodedata.category(char) in ("Mn", "Me", "Cf")
+               else 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1 for char in text)
+
+
+def command_lines(label, command, columns, *, indent):
+    """02Y R2-R4: `label command` on one line when it fits. Otherwise the
+    label, then the command split only BETWEEN shell words with ` \\`
+    continuations, so a paste of the lines runs exactly the same words. When
+    even that cannot fit (one quoted word wider than the screen, or a command
+    not in canonical shell-quoted form), the command is hard-wrapped at the
+    screen edge with no indent -- the pieces concatenate to it exactly --
+    under a note saying it is one line. Widths are display cells."""
+    pad = " " * indent
+    if cells(pad + label + " " + command) <= columns:
+        return [pad + label + " " + command]
+    words = []
+    for part in command.split(" && "):
+        try:
+            quoted = [shlex.quote(word) for word in shlex.split(part)]
+        except ValueError:
+            quoted = []
+        if not quoted or " ".join(quoted) != part:
+            return _hard_wrapped(pad, label, command, columns)
+        words += (["&&"] if words else []) + quoted
+    lines, current = [pad + label], pad + "  " + words[0]
+    for word in words[1:]:
+        if cells(current + " " + word + " \\") > columns:
+            lines.append(current + " \\")
+            current = pad + "    " + word
+        else:
+            current += " " + word
+    lines.append(current)
+    if any(cells(line) > columns for line in lines):
+        return _hard_wrapped(pad, label, command, columns)
+    return lines
+
+
+def _hard_wrapped(pad, label, command, columns):
+    """Pieces of at most `columns` cells; a zero-width mark stays with its base."""
+    width = max(2, columns)
+    pieces, current, used = [], "", 0
+    for char in command:
+        size = cells(char)
+        if current and size and used + size > width:
+            pieces.append(current)
+            current, used = "", 0
+        current += char
+        used += size
+    pieces.append(current)
+    return [pad + label] + textwrap.wrap(OVERFLOW_NOTE, width=width, initial_indent=pad, subsequent_indent=pad) + pieces
+
+
+def _status_lines(work, labels, observed_at, columns, *, phase=None, indent=""):
+    """05N: Details' progress status in full (wrapped, with author and age),
+    the host phase when the Run is a host Run, and the live labels -- the
+    same `labels` the L filter matches. Nothing for what the Job lacks.
+    Wrapped by DISPLAY CELLS (02Y's `cells`), so `paint` cuts nothing."""
+    said = [job_observation.progress_line(work, observed_at), ("Phase: " + phase) if phase else None]
+    return [part for line in said if line for part in _filled(line.split(" "), columns, indent)] + _labels_lines(labels, columns, indent)
+
+
+def _filled(tokens, columns, indent=""):
+    """Tokens joined by one space into lines of at most `columns` display
+    cells (wide characters take 2, combining marks 0). A line breaks only
+    BETWEEN tokens; a token wider than a whole line is hard-wrapped by
+    character, a zero-width mark staying with its base. Continuation lines
+    are indented two more. Every character of every token appears."""
+    columns = max(2, columns)
+    first = indent if cells(indent) + 2 <= columns else ""
+    more = first + "  " if cells(first) + 4 <= columns else first
+    lines, current, used, empty = [], first, cells(first), True
+    for token in tokens:
+        size = cells(token)
+        if not empty and used + 1 + size <= columns:
+            current, used = current + " " + token, used + 1 + size
+            continue
+        if not empty:
+            lines.append(current)
+            current, used, empty = more, cells(more), True
+        for char in token:
+            wide = cells(char)
+            if wide and used + wide > columns:
+                lines.append(current)
+                current, used = more, cells(more)
+            current, used = current + char, used + wide
+        empty = empty and not token
+    lines.append(current)
+    return [one for one in lines if one.strip()]
+
+
+def _labels_lines(labels, columns, indent=""):
+    """05N: every label, every character, never clipped. One line when it
+    fits; a narrower terminal continues it on the next lines BETWEEN labels,
+    and only a single label longer than a whole line is hard-wrapped by
+    character. No "…" in Details. Widths are display cells."""
+    words = [one for one in labels or () if isinstance(one, str) and one]
+    if not words:
+        return []
+    return _filled(["Labels:"] + [word + ("," if index < len(words) - 1 else "") for index, word in enumerate(words)],
+                   columns, indent)
+
+
+def _work_details(view, held, columns):
+    """05N: a parked Job's COMPLETE Details lines -- its fields with the
+    progress status and the live labels after the Job ID and name. The keys
+    (`step`) and the paint (`frame`) both read this one list."""
+    seen = held[1]
+    status = _status_lines(held[2], _row_labels(seen, held[2]), view.observed_at, columns)
+    return _detail_lines(seen['details'][:2], columns) + status + _detail_lines(seen['details'][2:], columns)
+
+
+def _information(view, held, columns):
+    """05N: a Run detail's COMPLETE Job information block: the Job's identity
+    and full objective (04H), then its progress status, the host phase beside
+    it (the row no longer says it) and the Job's live labels. The keys and
+    the paint both read this one list."""
+    seen, job = held[1], held[2]
+    document = view.document or {}
+    identity = [part for line in job_observation.job_identity_lines(document, job)
+                for part in textwrap.wrap("  " + line, width=max(1, columns), subsequent_indent="    ",
+                                          break_on_hyphens=False, replace_whitespace=False, drop_whitespace=False) or [""]]
+    work = next((one for one in document.get("works") or ()
+                 if isinstance(one, dict) and one.get("work_id") == job_observation.run_work_id(job)), {})
+    phase = seen["wait_reasons"][0] if seen["headline"] == job_observation.HOST and seen["wait_reasons"] else None
+    return identity + _status_lines(work, _row_labels(seen, job), view.observed_at, columns, phase=phase, indent="  ")
 
 
 def _detail_lines(details, columns):
@@ -719,7 +963,23 @@ def _worker_lines(document, columns):
         else:
             timing = row["state"] + " for " + _age(row["seconds"])
         lines.append(_cut(str(row["worker_id"]) + "   " + (row["role"] or "role unknown")
-                          + "   " + timing + (" · draining" if row["draining"] else ""), columns))
+                          + "   " + timing + (" · draining" if row["draining"] else "")
+                          + (" · LOCKED" if row["locked"] else "")
+                          + (" · PAUSED" if row.get("paused") else ""), columns))
+        # 02Y review R1: the reason, owner, time and the whole unlock command
+        # are wrapped, never cut.
+        for said, unlock in row["locked"]:
+            lines.extend(textwrap.wrap(said, width=max(20, columns), initial_indent="      ",
+                                       subsequent_indent="        ", break_long_words=True, break_on_hyphens=False))
+            # The unlock command is never escaped, cut or split mid-word (R2).
+            lines.extend(command_lines("unlock:", unlock, columns, indent=8) if unlock
+                         else ["        unlock: (no command can be printed here)"])
+        # 05U: the paused account, who and when, and the whole resume command.
+        for said, resume in row.get("paused") or ():
+            lines.extend(textwrap.wrap(said, width=max(20, columns), initial_indent="      ",
+                                       subsequent_indent="        ", break_long_words=True, break_on_hyphens=False))
+            lines.extend(command_lines("resume:", resume, columns, indent=8) if resume
+                         else ["        resume: (no command can be printed here)"])
         profile = (("provider " + row["provider"] + " · ") if row["provider"] else "") \
             + ("profile " + row["profile"] if row["profile"] else "no pool facts in this snapshot") \
             + ((" · " + row["participant"]) if row["participant"] else "")
@@ -752,12 +1012,14 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
         view = label_view(view_of(snapshot, state.project, state.archive), state.labels)
     state = settle(state, view)
     said = banner(snapshot, now, wall_now)
+    # 05I: a fresh snapshot paints no freshness line at all, not a blank one.
+    saying = [_cut(said, columns)] if said else []
     if view.failure:
-        lines = ["Project filter unavailable", _cut(said, columns), _cut(view.failure, columns)]
-        return Frame(tuple(lines + [""] * (rows - 4) + [_cut(LIST_KEYS, columns)]), None, state)
+        lines = ["Project filter unavailable"] + saying + [_cut(view.failure, columns)]
+        return Frame(tuple(lines + [""] * (rows - 1 - len(lines)) + [_cut(LIST_KEYS, columns)]), None, state)
     if state.screen == THREAD:
         held = view.job(state.job_id)
-        head = [_cut("Main inbox | " + str(state.job_id), columns), _cut(said, columns),
+        head = [_cut("Main inbox | " + str(state.job_id), columns)] + saying + [
                 _cut("Read only; no acknowledgement. Use CLI to reply.", columns)]
         details = _thread_lines(view, columns) if held else [str(state.job_id) + ABSENT]
         height = rows - len(head) - 1
@@ -770,7 +1032,7 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
         worker_line = job_observation.worker_header(snapshot.document or {})
         role_line = job_observation.worker_role_line(snapshot.document or {})
         head = [_cut("Baton v12 Workers" + ((" | " + worker_line) if worker_line else ""), columns)] \
-            + ([_cut(role_line, columns)] if role_line else []) + [_cut(said, columns), ""]
+            + ([_cut(role_line, columns)] if role_line else []) + saying + [""]
         details = _worker_lines(snapshot.document or {}, columns)
         height = max(1, rows - len(head) - 1)
         top = max(0, min(state.workers_line, len(details) - height))
@@ -784,10 +1046,10 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
         work_count = sum(isinstance(one[0], tuple) for one in view.jobs)
         head = [_cut("Baton v12 Jobs   %d Job%s · %d need%s a decision"
                      % (count, "" if count == 1 else "s", waiting, "s" if waiting == 1 else ""), columns),
-                _cut(said, columns), _cut(project_views.filter_label(snapshot.document or {}, state.project) + "; Jobs: " + state.archive, columns)]
+                *saying, _cut(project_views.filter_label(snapshot.document or {}, state.project) + "; Jobs: " + state.archive, columns)]
         if work_count or 'work_read' in (snapshot.document or {}):
             head[0] = _cut(head[0] + ' · %d without a Run' % work_count, columns)
-        head[2] = _cut(head[2] + '; ' + work_views.availability(snapshot.document or {}), columns)
+        head[-1] = _cut(head[-1] + '; ' + work_views.availability(snapshot.document or {}), columns)
         from baton_v12.job_manager.admission_drain import summary
         admission = job_observation.admission_header(snapshot.document or {}, summary(snapshot.document or {}))
         head.extend(_cut(line, columns) for line in admission)
@@ -819,22 +1081,22 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
     else:
         held = view.job(state.job_id)
         if held is None:
-            head = [_cut(str(state.job_id) + ABSENT, columns), _cut(said, columns), ""]
+            head = [_cut(str(state.job_id) + ABSENT, columns)] + saying + [""]
             body, at, top, keys = [], None, 0, ABSENT_KEYS
         elif held[1].get('kind') == 'work':
             seen = held[1]
             front = (seen.get('work_display') + ' ') if seen.get('work_display') else ''
-            head = [_cut(front + seen['job_name'] + ' | ' + seen['project_name'] + ' | ' + seen['team_name'] + '   ' + seen['headline'], columns), _cut(said, columns)]
+            head = [_cut(front + seen['job_name'] + ' | ' + seen['project_name'] + ' | ' + seen['team_name'] + '   ' + seen['headline'], columns)] + saying
             height = rows - len(head) - 1
-            details = _detail_lines(seen['details'], columns)
+            # 05N: the progress status and the live labels follow the Job ID and name.
+            details = _work_details(view, held, columns)
             top = min(state.stage_line, max(0, len(details) - height))
             body = details[top:top + height]
             at, keys = None, DETAIL_KEYS
         else:
             seen, job = held[1], held[2]
             front = (seen.get("work_display") + " ") if seen.get("work_display") else ""
-            head = [_cut(front + seen["job_name"] + " | " + seen["project_name"] + "   " + job_observation.tui_job_headline(seen["labelled_headline"]), columns),
-                    _cut(said, columns)]
+            head = [_cut(front + seen["job_name"] + " | " + seen["project_name"] + "   " + job_observation.tui_job_headline(seen["labelled_headline"]), columns)] + saying
             if seen["headline_reason"]:
                 head.append(_cut("  " + seen["headline_reason"], columns))
             head.append(_cut("  " + seen["summary"] + " · Run age "
@@ -845,7 +1107,8 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
             named = any(labels[stage_id] != str(phase["role"]) for stage_id, phase in phases.items())
             label_width = max(15, max(map(len, labels.values()), default=0)) if named else 15
             blocks, selected = [], None
-            for index, stage_id in enumerate(_entries(list(phases), state.stage_id, state.stage_at)):
+            entries = _entries(list(phases), state.stage_id, state.stage_at)
+            for index, stage_id in enumerate(entries):
                 if stage_id == state.stage_id:
                     selected = index
                 if stage_id in phases:
@@ -855,10 +1118,9 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
                     blocks.append([_cut("> " + str(stage_id) + ABSENT, columns)])
             if not blocks:
                 blocks = [["  this Run publishes no phases"]]
-            # 04H: the Job's identity and full objective lead the Run detail.
-            identity = [part for line in job_observation.job_identity_lines(snapshot.document or {}, job)
-                        for part in textwrap.wrap("  " + line, width=max(1, columns), subsequent_indent="    ",
-                                                  break_on_hyphens=False, replace_whitespace=False, drop_whitespace=False) or [""]] + [""]
+            # 04H/05N: the Job information block leads the Run detail.
+            information = _information(view, held, columns)
+            identity = information + [""]
             # 05D: the phase rows are columns too; their titles and rule head them.
             titles = [_cut("  " + _title("phase", label_width).ljust(label_width) + " " + _title("status", columns), columns),
                       RULE * columns]
@@ -866,7 +1128,17 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
             selected = None if selected is None else selected + 2
             height = rows - len(head) - 1
             tall = selected is not None and state.stage_id in phases and len(blocks[selected]) > height
-            if tall:
+            if state.info or not entries:
+                # 05N review r4: THE JOB INFORMATION BLOCK, scrolled on its own
+                # line by line, the titles and phases following it as they
+                # fit; every line of it is reachable at any size, however
+                # tall the phases are.
+                hidden = max(0, len(information) - height)
+                line = max(0, min(state.info_line, hidden))
+                body, at, top = [one for block in blocks for one in block][line:line + height], None, state.stage_top
+                keys = SCROLL_KEYS % (line, hidden - line) if state.info or hidden else DETAIL_KEYS
+                state = dataclasses.replace(state, info_line=line)
+            elif tall:
                 # THE SELECTED PHASE ALONE, its first line pinned so the selection
                 # stays in sight, and the rest moved beneath it line by line.
                 block = blocks[selected]
@@ -1099,7 +1371,8 @@ class Session:
         elif name == "help":
             self.state = dataclasses.replace(self.state, message=HELP)
         elif name is not None:
-            self.state = step(self.state, name, self.view, page=page, rows=self.rows, columns=getattr(self, "columns", None))
+            self.state = step(self.state, name, self.view, page=page, rows=self.rows, columns=getattr(self, "columns", None),
+                              spare=0 if banner(self.snapshot, self.clock(), self.wall()) else 1)
         if self.state.screen == THREAD and previous_screen != THREAD:
             self.read()
         return self.state
@@ -1165,6 +1438,39 @@ def row_attribute(terminal, row, painted):
     return attribute
 
 
+def fit_cells(line, columns):
+    """The longest prefix of `line` within `columns` display cells, zero-width
+    marks kept with their base character (02Y R5)."""
+    used = 0
+    for at, char in enumerate(line):
+        size = cells(char)
+        if size and used + size > columns:
+            return line[:at]
+        used += size
+    return line
+
+
+def paint(screen, painted, columns, terminal):
+    """Paint one frame. Each line is cut by DISPLAY CELLS, and curses gets the
+    whole cut line (its own length, not `columns` code points), so a line
+    with combining marks or wide characters keeps its full visible suffix."""
+    screen.erase()
+    for row, line in enumerate(painted.lines):
+        fitted = fit_cells(line, columns)
+        try:
+            screen.addnstr(row, 0, fitted, len(fitted), row_attribute(terminal, row, painted))
+        except terminal.error:
+            # Writing the bottom-right cell cannot advance the cursor and
+            # reports that; the character itself has been written.
+            pass
+    for row, start, end in painted.highlights:
+        try:
+            screen.addstr(row, start, painted.lines[row][start:end], terminal.A_BOLD | terminal.A_UNDERLINE | row_attribute(terminal, row, painted))
+        except terminal.error:
+            pass
+    screen.refresh()
+
+
 class _Signalled(Exception):
     def __init__(self, number):
         super().__init__(number)
@@ -1202,20 +1508,7 @@ def run(place, *, interval=INTERVAL_SECONDS, source=None, project=None, archive=
             # THE REAL DIMENSIONS decide the layout; a 60-column terminal is 60 columns.
             painted = session.frame(rows, columns)
             if (painted.lines, painted.selected, painted.highlights, painted.blinking) != shown:
-                screen.erase()
-                for row, line in enumerate(painted.lines):
-                    try:
-                        screen.addnstr(row, 0, line, columns, row_attribute(curses, row, painted))
-                    except curses.error:
-                        # Writing the bottom-right cell cannot advance the cursor and
-                        # reports that; the character itself has been written.
-                        pass
-                for row, start, end in painted.highlights:
-                    try:
-                        screen.addstr(row, start, painted.lines[row][start:end], curses.A_BOLD | curses.A_UNDERLINE | row_attribute(curses, row, painted))
-                    except curses.error:
-                        pass
-                screen.refresh()
+                paint(screen, painted, columns, curses)
                 shown = (painted.lines, painted.selected, painted.highlights, painted.blinking)
             try:
                 code = screen.get_wch()

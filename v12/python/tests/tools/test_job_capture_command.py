@@ -101,7 +101,11 @@ class ParkedCreateAndRevise(test_connected_creation.ConnectedCreationCase):
             with self.subTest(changed=changed):
                 argv = list(operands)
                 argv[argv.index(changed[0]) + 1] = changed[1]
-                with self.assertRaisesRegex(Refusal, 'reused for different operands'):
+                # 05Q (owner ruling 2026-12-16): the whole request is matched before the Authority act, and the
+                # refusal says which argument differs.
+                with self.assertRaisesRegex(command_errors.CommandRefusal, 'is already bound to `job create` with other '
+                                            'arguments: ' + changed[0] + r" \(recorded '.*', this command names '"
+                                            + changed[1] + r"'\)"):
                     self.create(*argv)
                 self.assertEqual(self.works(), before)
 
@@ -125,10 +129,427 @@ class ParkedCreateAndRevise(test_connected_creation.ConnectedCreationCase):
         text, _ = self.run_command(job_capture_command.revise_main, ['--work', receipt['work_id'], '--tier', '1',
                                                                      '--request-id', request_id()])
         self.assertIn('starting cost tier 1', text)
-        for argv, said in ((('--tier', '9'), 'name a tier from 1 to 4'), (('--fit', 'Bad Kind'), '--fit tui-column')):
+        for argv, said in ((('--tier', '9'), 'name a tier from 0 to 3'), (('--fit', 'Bad Kind'), '--fit tui-column')):
             with self.subTest(argv=argv):
                 with self.assertRaisesRegex(command_errors.CommandRefusal, said):
                     self.create('--title', 'T', '--objective', 'O', '--request-id', request_id(), *argv)
+
+    def test_a_tier_under_a_stale_pool_generation_is_refused_before_the_job_is_captured(self):
+        """05Q review r3: --tier is validated against the one scale it is
+        recorded under BEFORE the Job is touched; a pool generation that
+        froze another scale refuses with the refresh command, and neither
+        the Job nor a tier record exists afterwards."""
+        from baton_v12.job_manager import cost_tier, scheduler
+        store, _ = self.rows()
+        one = {"worker_id": "impl-1", "lane": "implementation", "participant": "baton.impl-1", "profile_name": "reference",
+               "profile_digest": "sha256:" + "0" * 64, "eligible_kinds": ["implementation"], "cost_tier": 4}
+        scheduler.activate_pool(store, {"schema": scheduler.POOL_SCHEMA, "variant": "primary",
+                                        "separation_class": "provider-diverse", "workers": [one]},
+                                {"baton.impl-1": "principal:impl-1"})
+        store.close()
+        before = self.works()
+        with self.assertRaises(command_errors.CommandRefusal) as refused:
+            self.create('--title', 'Tiered', '--objective', 'Start strong', '--tier', '3', '--request-id', request_id())
+        said = str(refused.exception)
+        self.assertIn("--tier cannot be recorded yet: the active pool generation was activated under a build before model "
+                      "catalog versions", said)
+        self.assertIn("`baton-v12-stack pool refresh --instance ", said)
+        self.assertIn("nothing was recorded", said)
+        self.assertEqual(self.works(), before)
+        store, _ = self.rows()
+        self.assertEqual(cost_tier._records(store, cost_tier.KIND_JOB, None), [])
+        # Without --tier the same create is untouched by the stale generation.
+        self.create('--title', 'Plain', '--objective', 'No tier', '--request-id', request_id())
+        self.assertEqual(len(self.works()), len(before) + 1)
+
+    def stale_generation(self):
+        """A pool generation activated before 05Q: it froze no catalog."""
+        from baton_v12.job_manager import scheduler
+        store, _ = self.rows()
+        one = {"worker_id": "impl-1", "lane": "implementation", "participant": "baton.impl-1", "profile_name": "reference",
+               "profile_digest": "sha256:" + "0" * 64, "eligible_kinds": ["implementation"], "cost_tier": 4}
+        scheduler.activate_pool(store, {"schema": scheduler.POOL_SCHEMA, "variant": "primary",
+                                        "separation_class": "provider-diverse", "workers": [one]},
+                                {"baton.impl-1": "principal:impl-1"})
+        generation = scheduler.active_generation(store)["generation"]
+        store.close()
+        return generation
+
+    def test_a_completed_tier_request_replays_before_the_current_catalog_is_checked(self):
+        """05Q review r4 (owner blocker 2): `job create` and `job revise`
+        authenticate, then read the request's own tier record, and only a
+        request not yet recorded is checked against today's catalog. An
+        overlay that placed tier 5 and was then removed, and a pool
+        generation gone stale since, refuse neither replay; each replays
+        the tier it recorded, and another tier under the same id refuses."""
+        import os
+        from baton_v12.job_manager import cost_tier, model_catalog
+        overlay = Path(model_catalog.overlay_path(self.state))
+        overlay.parent.mkdir(parents=True, exist_ok=True)
+        overlay.write_text(json.dumps({"schema": model_catalog.SCHEMA, "models": [
+            {"pattern": "claude-opus-5-5@max", "vendor": "anthropic", "family": "opus", "tier": 5, "fitted_for": []}]}))
+        create = ('--title', 'Tiered', '--objective', 'Start at five', '--tier', '5', '--request-id', request_id(), '--json')
+        first = json.loads(self.create(*create)[0])
+        self.assertEqual(first['tier'], 5)
+        revise = ('--tier', '2', '--request-id', request_id())
+        revised = self.revise(first['work_id'], *revise)
+        self.assertEqual(revised['tier'], 2)
+        # The catalog moves on twice: the overlay is gone (tier 5 is no longer placed) and the active
+        # pool generation is one that froze another scale.
+        os.unlink(overlay)
+        before = self.works()
+        with self.assertRaisesRegex(command_errors.CommandRefusal, 'name a tier from 0 to 3'):
+            self.create('--title', 'New', '--objective', 'A new request is still checked', '--tier', '5',
+                        '--request-id', request_id())
+        self.assertEqual(json.loads(self.create(*create)[0]), first)
+        self.assertEqual(self.revise(first['work_id'], *revise), revised)
+        self.stale_generation()
+        with self.assertRaisesRegex(command_errors.CommandRefusal, '--tier cannot be recorded yet'):
+            self.create('--title', 'New', '--objective', 'A new request is still checked', '--tier', '2',
+                        '--request-id', request_id())
+        self.assertEqual(json.loads(self.create(*create)[0]), first)
+        self.assertEqual(self.revise(first['work_id'], *revise), revised)
+        self.assertEqual(self.works(), before)
+        store, _ = self.rows()
+        self.assertEqual([(one['tier'], one['origin']) for one in cost_tier._work_records(store, cost_tier.KIND_JOB,
+                                                                                         first['work_id'])],
+                         [(5, 'job create'), (2, 'job revise')])
+        store.close()
+        # The same id with another tier refuses, changing nothing.
+        other = list(create)
+        other[other.index('--tier') + 1] = '3'
+        with self.assertRaises(command_errors.CommandRefusal) as refused:
+            self.create(*other)
+        self.assertIn('is already bound to `job create` with other arguments: --tier (recorded 5, this command names 3)',
+                      str(refused.exception))
+        self.assertIn('nothing was recorded', str(refused.exception))
+        self.assertEqual(self.works(), before)
+
+    def tier_records(self, work):
+        from baton_v12.job_manager import cost_tier
+        store, _ = self.rows()
+        try:
+            return ([(one['tier'], one['origin']) for one in cost_tier._work_records(store, cost_tier.KIND_JOB, work)],
+                    cost_tier.fit_of(store, work))
+        finally:
+            store.close()
+
+    def journal(self):
+        """Every operation id the Run store's journal holds."""
+        from baton_v12.records import read_rows
+        store, _ = self.rows()
+        try:
+            return sorted(row[0] for row in read_rows(store._connection, 'operations', columns=('operation_id',)))
+        finally:
+            store.close()
+
+    def bound(self, request):
+        """The Authority's binding of a request id (None when it holds none)."""
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            return authority.operation_result('owner-request:' + request)
+
+    def refusal(self, call, *argv):
+        with self.assertRaises(command_errors.CommandRefusal) as refused:
+            call(*argv)
+        self.assertIn('nothing was recorded', str(refused.exception))
+        return str(refused.exception)
+
+    def test_a_completed_untiered_create_refuses_a_replay_that_adds_a_tier_or_a_kind(self):
+        """Owner ruling R1 (05Q review r5, blocker B): whether --tier is
+        present is part of the request. A create that completed without one
+        does not gain an owner tier (or a kind) by being repeated with it."""
+        create = ('--title', 'Plain', '--objective', 'No tier asked', '--request-id', request_id(), '--json')
+        first = json.loads(self.create(*create)[0])
+        before, journal = self.works(), self.journal()
+        for added, said in ((('--tier', '2'), ['--tier (not named when recorded, this command names 2)']),
+                            (('--fit', 'docs'), ["--fit (not named when recorded, this command names 'docs')"]),
+                            (('--tier', '2', '--fit', 'docs'), ["--tier (not named when recorded, this command names 2); "
+                                                                "--fit (not named when recorded, this command names 'docs')"])):
+            with self.subTest(added=added):
+                refused = self.refusal(self.create, *create, *added)
+                self.assertIn('is already bound to `job create` with other arguments: ' + said[0], refused)
+                self.assertIn('or use a fresh --request-id (e.g. "$(uuidgen)") for this one', refused)
+        self.assertEqual(self.tier_records(first['work_id']), ([], None))
+        self.assertEqual((self.works(), self.journal()), (before, journal))
+        self.assertEqual(json.loads(self.create(*create)[0]), first)
+
+    def test_a_completed_tiered_create_refuses_a_replay_that_drops_or_changes_its_tier_or_kind(self):
+        """Owner ruling R1, the opposite toggle: a create that recorded
+        --tier 2 --fit docs replays only with both, exactly."""
+        create = ['--title', 'Tiered', '--objective', 'Tier and kind asked', '--request-id', request_id(), '--json']
+        asked = ['--tier', '2', '--fit', 'docs']
+        first = json.loads(self.create(*create, *asked)[0])
+        self.assertEqual((first['tier'], first['fit']), (2, 'docs'))
+        journal = self.journal()
+        for given, said in (([], "--tier (recorded 2, this command omits it); --fit (recorded 'docs', this command omits it)"),
+                            (['--tier', '2'], "arguments: --fit (recorded 'docs', this command omits it)"),
+                            (['--fit', 'docs'], 'arguments: --tier (recorded 2, this command omits it)'),
+                            (['--tier', '2', '--fit', 'other'], "arguments: --fit (recorded 'docs', this command names 'other')"),
+                            (['--tier', '1', '--fit', 'docs'], 'arguments: --tier (recorded 2, this command names 1)')):
+            with self.subTest(given=given):
+                self.assertIn(said, self.refusal(self.create, *create, *given))
+        self.assertEqual(self.tier_records(first['work_id']), ([(2, 'job create')], 'docs'))
+        self.assertEqual(self.journal(), journal)
+        self.assertEqual(json.loads(self.create(*create, *asked)[0]), first)
+
+    def test_a_completed_textual_revision_refuses_a_replay_that_adds_a_tier(self):
+        """Owner ruling R1, `job revise`: a title revision the Authority
+        committed under this request id named no tier; repeating it with one
+        must not add an owner tier to the Job."""
+        work = self.captures[0]['work_id']
+        revise = ('--title', 'Renamed once', '--request-id', request_id())
+        first = self.revise(work, *revise)
+        for added, said in ((('--tier', '3'), '--tier (not named when recorded, this command names 3)'),
+                            (('--fit', 'docs'), "--fit (not named when recorded, this command names 'docs')")):
+            with self.subTest(added=added):
+                self.assertIn('is already bound to `job revise` with other arguments: ' + said,
+                              self.refusal(self.revise, work, *revise, *added))
+        # Nor by dropping the title: the request revised a text, and a tier-only command is another request.
+        self.assertIn("with other arguments: --title (recorded 'Renamed once', this command omits it); "
+                      "--tier (not named when recorded, this command names 3)", self.refusal(self.revise, work, *revise[2:], '--tier', '3'))
+        self.assertEqual(self.tier_records(work), ([], None))
+        self.assertEqual(self.revise(work, *revise), first)
+
+    def test_a_completed_tiered_revision_refuses_a_replay_that_drops_its_tier(self):
+        """Owner ruling R1, `job revise`, the opposite toggle: textual and
+        tier/kind-only revisions replay only with the tier and kind they
+        recorded."""
+        work = self.captures[0]['work_id']
+        textual = ('--title', 'Renamed with a tier', '--request-id', request_id())
+        first = self.revise(work, *textual, '--tier', '3')
+        self.assertEqual(first['tier'], 3)
+        for given, said in (((), '--tier (recorded 3, this command omits it)'),
+                            (('--tier', '2'), '--tier (recorded 3, this command names 2)'),
+                            (('--tier', '3', '--fit', 'docs'), "--fit (not named when recorded, this command names 'docs')")):
+            with self.subTest(given=given):
+                self.assertIn('is already bound to `job revise` with other arguments: ' + said,
+                              self.refusal(self.revise, work, *textual, *given))
+        self.assertIn("with other arguments: --title (recorded 'Renamed with a tier', this command omits it)",
+                      self.refusal(self.revise, work, *textual[2:], '--tier', '3'))
+        self.assertEqual(self.revise(work, *textual, '--tier', '3'), first)
+        only = ('--request-id', request_id())
+        second = self.revise(work, *only, '--tier', '2', '--fit', 'docs')
+        for given, said in ((('--tier', '2'), "--fit (recorded 'docs', this command omits it)"),
+                            (('--fit', 'docs'), '--tier (recorded 2, this command omits it)'),
+                            (('--tier', '1', '--fit', 'docs'), '--tier (recorded 2, this command names 1)')):
+            with self.subTest(given=given):
+                self.assertIn('is already bound to `job revise` with other arguments: ' + said,
+                              self.refusal(self.revise, work, *only, *given))
+        before = self.works()
+        self.assertIn("with other arguments: --title (not named when recorded, this command names 'Added to a tier-only request')",
+                      self.refusal(self.revise, work, *only, '--tier', '2', '--fit', 'docs', '--title', 'Added to a tier-only request'))
+        self.assertEqual(self.works(), before)
+        self.assertEqual(self.revise(work, *only, '--tier', '2', '--fit', 'docs'), second)
+        self.assertEqual(self.tier_records(work), ([(3, 'job revise'), (2, 'job revise')], 'docs'))
+
+    def test_an_exact_retry_of_a_completed_revision_or_create_returns_its_receipt_after_the_job_was_scheduled(self):
+        """Owner ruling R1 (05Q review r5, blocker C): the identity match
+        comes before any current-state check. A tier-only revision and a
+        textual one replay their receipts after the Job was scheduled (no
+        longer parked), as does a create of another Job; a NEW revision is
+        still refused, and the same id with other arguments refuses as
+        different arguments."""
+        create = ('--title', 'Selected B', '--objective', 'To be scheduled', '--tier', '2', '--request-id', request_id(),
+                  '--json')
+        created = json.loads(self.create(*create)[0])
+        work = self.captures[1]['work_id']
+        only = ('--tier', '2', '--fit', 'docs', '--request-id', request_id())
+        tiered = self.revise(work, *only)
+        self.assertEqual((tiered['tier'], tiered['fit']), (2, 'docs'))
+        textual = ('--objective', 'Revised before scheduling', '--tier', '3', '--request-id', request_id())
+        revised = self.revise(work, *textual)
+        self.start()
+        self.assertEqual(self.revise(work, *only), tiered)
+        self.assertEqual(self.revise(work, *textual), revised)
+        self.assertEqual(json.loads(self.create(*create)[0]), created)
+        with self.assertRaisesRegex(Refusal, 'is not a parked Job, and its tier and kind are revised only while parked'):
+            self.revise(work, '--tier', '1', '--request-id', request_id())
+        self.assertIn('--tier (recorded 2, this command names 1)',
+                      self.refusal(self.revise, work, '--tier', '1', '--fit', 'docs', *only[4:]))
+        self.assertEqual(self.tier_records(work), ([(2, 'job revise'), (3, 'job revise')], 'docs'))
+
+    def test_a_completed_create_replays_after_its_own_job_was_scheduled(self):
+        """Review r6 (suggestion): the Job scheduled here is THE ONE THIS
+        REQUEST CREATED. Its exact retry returns the original receipt -- the
+        capture as it was recorded, its tier and kind -- although the Job is
+        no longer parked and its Run is selected; nothing is journalled."""
+        create = ('--title', 'Created then scheduled', '--objective', 'Replay me after my Run was nominated', '--tier', '2',
+                  '--fit', 'docs', '--request-id', request_id(), '--json')
+        created = json.loads(self.create(*create)[0])
+        self.start(work=created['work_id'], task='Created then scheduled')
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            self.assertIsNotNone(authority.work_selection(created['work_id']))
+        works, journal = self.works(), self.journal()
+        self.assertEqual(json.loads(self.create(*create)[0]), created)
+        self.assertTrue(self.create(*create[:-1])[0].startswith('replayed parked Job ' + created['display_id']))
+        self.assertEqual((self.works(), self.journal()), (works, journal))
+
+    def test_a_create_reusing_a_revisions_request_id_refuses_and_journals_nothing(self):
+        """Owner ruling 2026-12-16 (05Q review r6, blocker 1): ONE REQUEST
+        ID, ONE COMPLETE REQUEST. The Authority is asked what the id is
+        before anything is journalled, so a tiered `job create` under the id
+        of a completed text-only revision refuses with nothing written --
+        no request, tier or kind record -- and the revision still replays.
+        The same for a revision an EARLIER BUILD journalled (made here
+        through the Authority's own act, which is all such a build wrote)."""
+        work = self.captures[0]['work_id']
+
+        def earlier_build(request):
+            with Authority.open(self.owned['authority_store']) as authority:
+                return authority.revise_work(self.owner, work=work, operation_id=request, display_name='Renamed by an earlier build')
+        for build, title, revise, said in (
+                ('this', 'Renamed once', lambda request: self.revise(work, '--title', 'Renamed once', '--request-id', request),
+                 'is already bound to `job revise`, and this command is `job create`; one request id names one request'),
+                ('earlier', 'Renamed by an earlier build', earlier_build,
+                 'was already used by another command (it journalled work-objective-revise), and this command is `job create`')):
+            with self.subTest(build=build):
+                request = request_id()
+                first = revise(request)
+                works, journal, bound = self.works(), self.journal(), self.bound(request)
+                self.assertEqual(bound is None, build == 'earlier')
+                for tiered in (('--tier', '2'), ('--tier', '2', '--fit', 'docs'), ()):
+                    refused = self.refusal(self.create, '--title', 'Reuses a revision id', '--objective', 'Must not be created',
+                                           '--request-id', request, *tiered)
+                    self.assertIn(said, refused)
+                    self.assertIn('Repeat that command as first given to replay its result, or use a fresh --request-id', refused)
+                self.assertEqual((self.works(), self.journal(), self.bound(request)), (works, journal, bound))
+                self.assertEqual(self.revise(work, '--title', title, '--request-id', request), first)
+        self.assertEqual(self.tier_records(work), ([], None))
+
+    def test_a_create_replays_only_with_the_project_it_named_or_left_to_the_default(self):
+        """Owner ruling 2026-12-16 (05Q review r6, blocker 2): an OMITTED
+        argument is part of the request. A create that named --project does
+        not replay without it, and one that left the project to the default
+        does not replay with it named, though both resolve to one project."""
+        plain = lambda *argv: self.run_command(job_capture_command.create_main, list(argv))
+        named = ('--title', 'Project named', '--objective', 'Its project was named', '--request-id', request_id(), '--json')
+        first = json.loads(self.create(*named)[0])
+        self.assertIn("is already bound to `job create` with other arguments: --project (recorded '" + self.creation_project
+                      + "', this command omits it)", self.refusal(plain, *named))
+        default = ('--title', 'Project defaulted', '--objective', 'Its project was the default', '--request-id', request_id(),
+                   '--json')
+        second = json.loads(plain(*default)[0])
+        self.assertEqual(second['project_uuid'], first['project_uuid'])
+        works, journal = self.works(), self.journal()
+        self.assertIn("with other arguments: --project (not named when recorded, this command names '" + self.creation_project
+                      + "')", self.refusal(self.create, *default))
+        self.assertEqual(json.loads(self.create(*named)[0]), first)
+        self.assertEqual(json.loads(plain(*default)[0]), second)
+        self.assertEqual((self.works(), self.journal()), (works, journal))
+
+    def interleaved(self, outer, inner):
+        """Two concurrent `job create` commands, made deterministic: `inner`
+        runs to completion at the moment `outer` has asked the Authority
+        about its request id (new) and is checking current state -- its
+        project selection -- before it acts. Returns `inner`'s receipt and
+        `outer`'s refusal."""
+        real, started, done = job_capture_command.select_project, [], []
+
+        def selecting(*operands):
+            if not started:
+                started.append(True)
+                done.append(json.loads(self.create(*inner)[0]))
+            return real(*operands)
+        with mock.patch.object(job_capture_command, 'select_project', side_effect=selecting):
+            refused = self.refusal(self.create, *outer)
+        self.assertEqual(len(done), 1)
+        return done[0], refused
+
+    def test_of_two_different_creates_under_one_request_id_only_one_succeeds(self):
+        """Owner ruling 2026-12-16 (05Q review r6, blocker 2): a new id binds
+        its FULL argument set atomically, so a plain and a tiered create
+        racing under one id cannot both succeed. The loser is refused in the
+        Authority transaction that would have bound it and has written
+        nothing: no tier, no kind, no second Job."""
+        plain = ('--title', 'Raced', '--objective', 'One id, two requests', '--request-id', request_id(), '--json')
+        tiered = plain + ('--tier', '2', '--fit', 'docs')
+        before = self.works()
+        won, refused = self.interleaved(tiered, plain)
+        self.assertIn("is already bound to `job create` with other arguments: --tier (not named when recorded, this command "
+                      "names 2); --fit (not named when recorded, this command names 'docs')", refused)
+        self.assertEqual(self.works() - before, {won['work_id']})
+        self.assertEqual((self.tier_records(won['work_id']), 'tier' in won), (([], None), False))
+        self.assertEqual(json.loads(self.create(*plain)[0]), won)
+        # The other order, under another id: the tiered one wins and the plain one is refused.
+        plain = ('--title', 'Raced again', '--objective', 'One id, two requests', '--request-id', request_id(), '--json')
+        tiered = plain + ('--tier', '2', '--fit', 'docs')
+        before = self.works()
+        won, refused = self.interleaved(plain, tiered)
+        self.assertIn("with other arguments: --tier (recorded 2, this command omits it); --fit (recorded 'docs', this command "
+                      "omits it)", refused)
+        self.assertEqual(self.works() - before, {won['work_id']})
+        self.assertEqual((self.tier_records(won['work_id']), won['tier'], won['fit']), (([(2, 'job create')], 'docs'), 2, 'docs'))
+        self.assertEqual(json.loads(self.create(*tiered)[0]), won)
+
+    def test_requests_an_earlier_build_journalled_are_matched_by_what_it_recorded(self):
+        """A build before request bindings journalled a create as its
+        capture, a revision as its Authority act and a tier/kind as Job-store
+        records under the request id, and nothing else. Such a request still
+        replays exactly, refuses other arguments or another command, and is
+        never bound afterwards. (`self.captures` are such captures: made by
+        the Authority's own act; the tier record is written as that build
+        wrote it.)"""
+        from baton_v12.job_manager import cost_tier
+        from tests.tools.test_parked_work_nomination import CAPTURE_OPERATIONS
+        request, capture = CAPTURE_OPERATIONS['A'], self.captures[0]
+        create = ('--title', 'A', '--objective', 'Implement objective A', '--label', 'backlog', '--request-id', request, '--json')
+        works, journal = self.works(), self.journal()
+        self.assertEqual(json.loads(self.create(*create)[0]), capture)
+        # Whether --project was named was not recorded: only another project differs.
+        self.assertEqual(json.loads(self.run_command(job_capture_command.create_main, list(create))[0]), capture)
+        for changed, said in ((create + ('--tier', '2'), '--tier (not named when recorded, this command names 2)'),
+                              (('--title', 'Another') + create[2:], "--title (recorded 'A', this command names 'Another')"),
+                              (create[:4] + create[6:], "--label (recorded [backlog], this command names [])")):
+            with self.subTest(said=said):
+                self.assertIn('is already bound to `job create` by an earlier build with other arguments: ' + said,
+                              self.refusal(self.create, *changed))
+        self.assertIn('was already used by another command (it journalled work-capture), and this command is `job revise`',
+                      self.refusal(self.revise, capture['work_id'], '--tier', '2', '--request-id', request))
+        self.assertEqual((self.works(), self.journal(), self.bound(request)), (works, journal, None))
+        # A tier/kind-only revision of an earlier build: its record is the whole request.
+        work, request = self.captures[1]['work_id'], request_id()
+        store, _ = self.rows()
+        cost_tier.record_owner_tier(store, work_id=work, tier=2, request_id=request, origin='job revise')
+        store.close()
+        self.start()
+        revise = ('--tier', '2', '--request-id', request)
+        self.assertEqual(self.revise(work, *revise)['tier'], 2)
+        for changed, said in ((revise + ('--fit', 'docs'), "--fit (not named when recorded, this command names 'docs')"),
+                              (revise + ('--title', 'Added'), "--title (not named when recorded, this command names 'Added')"),
+                              (('--tier', '3') + revise[2:], '--tier (recorded 2, this command names 3)')):
+            with self.subTest(said=said):
+                self.assertIn('is already bound to `job revise` by an earlier build with other arguments: ' + said,
+                              self.refusal(self.revise, work, *changed))
+        self.assertIn('is already bound to `job revise` by an earlier build, and this command is `job create`',
+                      self.refusal(self.create, '--title', 'Reuses a tier id', '--objective', 'x', '--request-id', request))
+        self.assertIsNone(self.bound(request))
+
+    def test_a_tier_named_after_pool_refresh_is_accepted_while_the_stale_generation_is_still_active(self):
+        """05Q review r4, decision (a): once the configured pool was
+        refreshed, `--tier` is accepted without a restart and the receipt
+        says its Runs wait for that pool's activation. SIMULATED: the
+        configured pool's validated scale (`pool.configured_scale`; the real
+        read is exercised in tests.tools.test_pool_apply) -- this fixture
+        instance configures no worker."""
+        from baton_v12.job_manager import cost_tier, model_catalog
+        from tools import pool
+        active = self.stale_generation()
+        pending = {"generation": active + 1, "configured": active + 1, "refreshed": True,
+                   "catalog": model_catalog.frozen(model_catalog.load(), self.state)}
+        with mock.patch.object(pool, 'configured_scale', return_value=pending) as read:
+            said, _ = self.create('--title', 'Tiered', '--objective', 'Start strong', '--tier', '3',
+                                  '--request-id', request_id(), '--json')
+            receipt = json.loads(said)
+            text, _ = self.create('--title', 'Other', '--objective', 'Start strong too', '--tier', '2',
+                                  '--request-id', request_id())
+        self.assertTrue(read.called)
+        self.assertEqual((receipt['tier'], receipt['tier_awaits_pool_generation']), (3, active + 1))
+        self.assertIn('starting cost tier 2 (recorded for the refreshed pool generation ' + str(active + 1)
+                      + ': its Runs start once the next stack start activates it)', text)
+        store, _ = self.rows()
+        held = cost_tier._work_records(store, cost_tier.KIND_JOB, receipt['work_id'])[-1]
+        self.assertEqual((held['tier'], held['catalog_version'], held['awaits_generation']), (3, 2, active + 1))
+        self.assertEqual(cost_tier.awaited(store, receipt['work_id'])['active_generation'], active)
 
     def test_create_refuses_without_request_id_or_an_ambiguous_project(self):
         with self.assertRaisesRegex(command_errors.CommandRefusal, '--request-id'):
@@ -222,7 +643,8 @@ class ParkedCreateAndRevise(test_connected_creation.ConnectedCreationCase):
         self.assertEqual((receipt['revision'], receipt['display_name'], receipt['objective'], receipt['changed']),
                          (2, 'B', 'Sharper objective', ['objective']))
         self.assertEqual(self.revise(original['display_id'], '--objective', 'Sharper objective', '--request-id', request), receipt)
-        with self.assertRaisesRegex(Refusal, 'reused for different operands'):
+        with self.assertRaisesRegex(command_errors.CommandRefusal, r"is already bound to `job revise` with other arguments: "
+                                    r"--objective \(recorded 'Sharper objective', this command names 'Something else'\)"):
             self.revise(work, '--objective', 'Something else', '--request-id', request)
         renamed = self.revise(original['display_id'], '--title', 'B renamed', '--request-id', request_id())
         self.assertEqual((renamed['revision'], renamed['display_name'], renamed['objective']), (3, 'B renamed', 'Sharper objective'))
@@ -403,6 +825,38 @@ class TheInstalledCommand(test_connected_creation.ConnectedCreationCase):
         self.assertEqual([one['objective'] for one in json.loads(out)['objective_history']], ['First text', 'Sharper text'])
         # A Run identity is never a Job: J only.
         self.stack('job', 'revise', '--instance', self.selector, '--objective', 'x', '--request-id', request_id(), expected=2)
+
+    start_argv = ParkedCreateAndRevise.start_argv
+    start = ParkedCreateAndRevise.start
+
+    def test_a_completed_revision_replays_through_the_router_though_the_selection_changed_under_the_dispatcher(self):
+        """Owner ruling 2026-12-16 (05Q review r6, blocker 3): authentication
+        and the request match come before any selection check, in the
+        dispatcher too. The Job is scheduled BETWEEN the router's read of J
+        and the act (a real nomination, run at that moment); the exact retry
+        of a completed tier-only revision, and of a textual one, still
+        returns its receipt. A NEW revision is refused by the selection."""
+        from tools import item_selector
+        work, shown = self.captures[1]['work_id'], self.captures[1]['display_id']
+        revise = lambda *argv: ('job', 'revise', shown, '--instance', self.selector, *argv, '--json')
+        tiered = revise('--tier', '2', '--request-id', request_id())
+        textual = revise('--objective', 'Sharper before scheduling', '--request-id', request_id())
+        first, second = json.loads(self.stack(*tiered)[0]), json.loads(self.stack(*textual)[0])
+        read, nominated = item_selector.job, []
+
+        def scheduled_meanwhile(authority, value):
+            pin = read(authority, value)
+            if not nominated:
+                nominated.append(self.start())
+            return pin
+        with mock.patch.object(item_selector, 'job', side_effect=scheduled_meanwhile):
+            self.assertEqual(json.loads(self.stack(*tiered)[0]), first)
+        self.assertEqual(len(nominated), 1)
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            self.assertIsNotNone(authority.work_selection(work))
+        self.assertEqual(json.loads(self.stack(*textual)[0]), second)
+        _, said = self.stack(*revise('--tier', '1', '--request-id', request_id()), expected=1)
+        self.assertIn('is not a parked Job, and its tier and kind are revised only while parked', said)
 
     def test_the_installed_help_lists_both_forms(self):
         out, _ = self.stack('job', '--help')

@@ -834,7 +834,7 @@ def _prepared_line(custody, prepared, *, authority_uuid, work_id, what):
             f"recovery restored {name_value(prepared['checkpoint_id'])}; a "
             f"later round has superseded it")
     if review_cycles.integration_checkpoint(
-            custody, prepared["line_id"]) is not None:
+            custody, prepared["line_id"], retained=False) is not None:
         raise ContractRefusal(
             "refused", "precondition",
             f"development line {name_value(prepared['line_id'])} already has "

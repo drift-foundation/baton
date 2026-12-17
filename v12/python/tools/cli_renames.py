@@ -53,6 +53,8 @@ def _words(*words):
 
 
 RENAMES = (
+    Rename((), ("attempt", "end-integration"), "End a stopped direct integration through the Authority and destroy its credential slot; preserve held target evidence.",
+           "tools.integration_ending:main"),
     Rename(("manager", "serve"), ("scheduler", "serve"), "Run the persistent scheduler control loop.",
            "tools.job_manager:serve_main"),
     Rename(("manager", "prepare-stop"), ("instance", "prepare-stop"), "Prepare lossless execution stop.",
@@ -70,6 +72,11 @@ RENAMES = (
            "tools.admission_control:main", (("command", "reopen-worker"),)),
     Rename(("manager", "retire-worker"), ("pool", "retire-worker"), "Retire a closed worker after its allocations end.",
            "tools.admission_control:main", (("command", "retire-worker"),)),
+    # 02Y (owner 2026-12-16): new verbs, no old spelling.
+    Rename((), ("pool", "lock"), "Lock a worker, or with --account every worker of one subscription, out of new admissions.",
+           "tools.admission_control:main", (("command", "lock"),)),
+    Rename((), ("pool", "unlock"), "Unlock a worker or an --account lock; running work was never touched.",
+           "tools.admission_control:main", (("command", "unlock"),)),
     Rename(("work", "upgrade-display-ids"), ("admin", "upgrade-display-ids"),
            "Assign stable three-character Job IDs to the existing backlog; never renumbers.",
            "tools.work_annotations:main", (("verb", "upgrade-display-ids"),)),
@@ -107,6 +114,12 @@ _JOB_WORK = (
      "tools.work_annotations:main", _words("open-thread"), "work"),
     (("work", "post"), ("job", "thread", "post"), "Post to one open thread of a Job.", "tools.work_annotations:main",
      _words("post"), "work"),
+    # 05N (owner rulings 2026-12-16): the Job's progress status. A new verb of
+    # the annotation parser; its `work` spelling, like its siblings', refuses
+    # naming this one.
+    (("work", "progress"), ("job", "progress"),
+     "Set the Job's progress status (at most 255 characters; --as P records another author, owner-attested).",
+     "tools.work_annotations:main", _words("progress"), "work"),
     (("work", "discussion"), ("job", "discussion"), "One Job's threads and posts, in order.", "tools.work_annotations:main",
      _words("discussion"), "work"),
     (("work", "prerequisite", "add"), ("job", "prerequisite", "add"), "Make a Job wait for another (--requires J).",

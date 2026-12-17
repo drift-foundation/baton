@@ -112,7 +112,7 @@ class SharedObservation(unittest.TestCase):
     def test_publication_and_observation_ages_share_exact_boundary(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "status.json"
-            for observed_age, published_age in ((14.999, 0), (15, 0), (0, 15), (0, 14.999), (60, 0)):
+            for observed_age, published_age in ((29.999, 0), (30, 0), (0, 30), (0, 29.999), (60, 0)):
                 doc = document()
                 doc["observed_at"] = datetime.datetime.fromtimestamp(EPOCH - observed_age, datetime.timezone.utc).isoformat()
                 path.write_text(json.dumps(doc))
@@ -120,7 +120,7 @@ class SharedObservation(unittest.TestCase):
                 read = stack.snapshot(root, EPOCH)
                 viewer = job_viewer.JobViewer(job_viewer._source_from(path), clock=lambda: 0, wall=lambda: EPOCH)
                 viewer.refresh()
-                expected = max(observed_age, published_age) >= 15
+                expected = max(observed_age, published_age) >= 30
                 self.assertEqual(read["state"] == "stale", expected)
                 self.assertEqual(viewer.snapshot.stale(0, wall_now=EPOCH), expected)
                 viewer.refresh()
@@ -506,7 +506,7 @@ class Timing(unittest.TestCase):
 
     def test_unknown_future_stale_control_and_terminal(self):
         job = self.job(); stage = {"stage_id": "implementation", "state": "running"}
-        for instant in ("bad", "2026-11-19T18:00:01Z", "2026-11-19T17:59:45Z"):
+        for instant in ("bad", "2026-11-19T18:00:01Z", "2026-11-19T17:59:29Z"):
             job["control"]["observed_at"] = instant
             self.assertEqual(model.stage_timing(stage, job, NOW)["timeout"], "timeout unknown")
         self.assertIsNone(model._elapsed("2026-11-19T18:00:01Z", None, NOW))
@@ -1225,7 +1225,7 @@ class A1Contract(unittest.TestCase):
             path = Path(root) / "status.json"
             path.write_text(json.dumps(doc))
             os.utime(path, (EPOCH, EPOCH))
-            for age, stale in ((14.999, False), (15, True)):
+            for age, stale in ((29.999, False), (30, True)):
                 answer = stack.snapshot(Path(root), EPOCH + age)
                 self.assertEqual(answer["state"] == "stale", stale)
                 output = io.StringIO()
@@ -1468,7 +1468,7 @@ class AFrozenReviewWithoutAReportIsBlocked(unittest.TestCase):
             self.assertIn("BLOCKED", text)
         self.assertNotIn("Review held: review report missing", painted)
         self.assertIn("Review held: review report missing", opened)
-        self.assertIn("review          held", opened)
+        self.assertIn("review (role)" + " " * 9 + "held", opened)
 
     def test_the_hold_survives_its_runtime_stopping_on_every_surface(self):
         """M386388 after expiry reclaim: the same frozen attempt, now ceased.
@@ -1505,7 +1505,7 @@ class AFrozenReviewWithoutAReportIsBlocked(unittest.TestCase):
                 self.assertNotIn("Review held: review report missing", painted)
                 for text in (status, listed, detail, opened):
                     self.assertIn("Review held: review report missing", text)
-                self.assertIn("review          " + row, opened)
+                self.assertIn("review (role)" + " " * 9 + row, opened)
         # A stopped review that never froze is no hold; genuine parallel work still leads.
         doc = self.job({"disposition": "unable", "review_report": "missing"})
         doc["jobs"][0]["stages"][1]["attempt_diagnostics"]["cause"] = stopped
@@ -2926,3 +2926,239 @@ class TheProducerRetainsEveryAttemptsCauseAcrossEpisodes(stores.JobManagerCase):
         self.advanced()
         snapshot = status(self.jobs, Unobserved(), observed_at=stores.NOW)
         self.assertNotIn("attempt_cause_history", self.stage_of(snapshot))
+
+
+class WorkflowPhaseNamesOnEverySurface(unittest.TestCase):
+    """Workflow phase naming (verify-001): the selected template's phase names
+    are what the operator surfaces show, the owner approval gate stays its own
+    distinct line, and a Run without template names is labelled role-derived.
+
+    THE FIELD EXAMPLE THESE CASES FIX: a design revision was read as
+    "implementation running" before code approval, because the only label a
+    stage row had was its raw role. Here the design-to-code Run's revising
+    stage says "Design", its unapproved coding stage says "Code
+    implementation" and is NOT running, and the approval gate is shown as its
+    own decision rather than as a phase word.
+    """
+
+    def design_code_document(self):
+        """A design-code/2 Run as the projection publishes it: the design
+        phase on its second attempt (the revision), design review accepted,
+        code implementation held behind the owner approval gate."""
+        def phase(name):
+            return {"name": name, "origin": "template"}
+        job_id = "job-dc2"
+        stages = [
+            {"stage_id": job_id + "/design", "kind": "design",
+             "phase": phase("Design"), "state": "running",
+             "attempt_id": "attempt-design-2", "episode": 2, "gates": [],
+             "episodes": [{"episode": 1, "attempt_id": "attempt-design-1"},
+                          {"episode": 2, "attempt_id": "attempt-design-2"}],
+             "allocation": {"episode": 2, "assignment_id": "attempt-design-2"},
+             "runtime": {"execution_runtime": "running",
+                         "activity": {"attempt_id": "attempt-design-2",
+                                      "bytes_observed": 12,
+                                      "observed_at": NOW}},
+             "exchange": {"states": [{"operation": "work",
+                                      "state": "dispatched"}]}},
+            {"stage_id": job_id + "/design-review", "kind": "design-review",
+             "phase": phase("Design review"), "state": "completed",
+             "attempt_id": "attempt-dr", "episode": 1,
+             "gates": [{"open": True, "stage_id": job_id + "/design",
+                        "state": "running"}],
+             "episodes": [{"episode": 1, "attempt_id": "attempt-dr"}],
+             "allocation": None},
+            {"stage_id": job_id + "/implementation", "kind": "implementation",
+             "phase": phase("Code implementation"), "state": "blocked",
+             "attempt_id": None, "episode": None,
+             "gates": [{"open": False, "stage_id": job_id + "/design",
+                        "state": "design-approval"}],
+             "episodes": [], "allocation": None},
+            {"stage_id": job_id + "/review", "kind": "review",
+             "phase": phase("Code review"), "state": "blocked",
+             "attempt_id": None, "episode": None,
+             "gates": [{"open": False,
+                        "stage_id": job_id + "/implementation",
+                        "state": "blocked"}],
+             "episodes": [], "allocation": None}]
+        job = {"job_id": job_id, "submission_id": "sub-dc2",
+               "display_name": "job-dc2", "stages": stages,
+               "design_approval": {"epoch": 0, "receipt": None,
+                                   "opened": None, "launched": None,
+                                   "design": {"head": "abc123"}}}
+        return {"schema": stack.STATUS_SCHEMA, "observed_at": NOW,
+                "canonical": True, "incarnation": "publisher", "jobs": [job]}
+
+    def test_the_design_revision_reads_design_not_implementation_running(self):
+        doc = self.design_code_document()
+        view = model.job_view(doc, doc["jobs"][0])
+        labels = {one["stage_id"]: one["phase_label"]
+                  for one in view["phases"]}
+        self.assertEqual(labels, {
+            "job-dc2/design": "Design",
+            "job-dc2/design-review": "Design review",
+            "job-dc2/implementation": "Code implementation",
+            "job-dc2/review": "Code review"})
+        positions = {one["phase_label"]: one["execution_position"]
+                     for one in view["phases"]}
+        self.assertEqual(positions["Design"], "in progress")
+        self.assertNotEqual(positions["Code implementation"], "in progress")
+        # The revision is the second attempt OF THE DESIGN PHASE, counted
+        # independently of the coding phase that has not started.
+        episodes = {one["phase_label"]: one["episode"]
+                    for one in view["phases"]}
+        self.assertEqual(episodes["Design"], 2)
+        attempts = {one["phase_label"]: one["attempt_count"]
+                    for one in view["phases"]}
+        self.assertEqual(attempts["Code implementation"], 0)
+        # And the active-phase progress cell names the template's phase.
+        self.assertTrue(view["progress"].startswith("Design/2/"),
+                        view["progress"])
+        # `status` reads the same names: the revising phase is Design, and no
+        # phase line says the coding phase is in progress.
+        output = io.StringIO()
+        stack._print_job_outcomes(
+            {"state": "fresh", "canonical": True, "document": doc}, output)
+        text = output.getvalue()
+        self.assertIn("Design — job-dc2/design: in progress", text)
+        self.assertIn("Code implementation — job-dc2/implementation: "
+                      "planned — waiting on job-dc2/design (design-approval)",
+                      text)
+
+    def test_the_approval_gate_is_its_own_decision_line_on_each_surface(self):
+        doc = self.design_code_document()
+        view = model.job_view(doc, doc["jobs"][0])
+        actions = model.decision_actions(doc["jobs"][0], view["phases"])
+        self.assertIn(("design", "Awaiting design approval"),
+                      [(one["phase"], one["reason"]) for one in actions])
+        snapshot = job_viewer.read_snapshot(doc, received_at=0)
+        detail = "\n".join(job_viewer.render_detail(
+            snapshot, "job-dc2", now=0, wall_now=EPOCH))
+        self.assertIn("Awaiting design approval", detail)
+        self.assertIn("phase        Design", detail)
+        self.assertIn("Code implementation", detail)
+        # The raw role still appears as the stage identity and command
+        # operand, never as the phase label.
+        self.assertIn("job-dc2/implementation", detail)
+        self.assertIn("phase        Code implementation", detail)
+        self.assertIn("role         implementation", detail)
+
+    def test_the_tui_detail_shows_the_template_phase_names(self):
+        from tools import job_tui
+        doc = self.design_code_document()
+        with tempfile.TemporaryDirectory(prefix="v12-phase-names-") as room:
+            place = os.path.join(room, "status.json")
+            Path(place).write_text(json.dumps(doc))
+            session = job_tui.Session(job_tui.source_from(place))
+            from tests.tools import test_job_tui
+            test_job_tui.read(session)
+            session.key("open")
+            opened = "\n".join(session.frame(30, 120).lines)
+            session.close()
+        for label in ("Design", "Design review", "Code implementation",
+                      "Code review"):
+            self.assertIn(label, opened)
+        self.assertIn("Awaiting design approval", opened)
+        # The honest role-derived marker belongs to Runs WITHOUT template
+        # names; a template-named Run carries none.
+        self.assertNotIn("(role)", opened)
+
+    def test_a_custom_workflow_carries_its_authors_phase_names(self):
+        """The same surfaces under a custom workflow's own names: the field
+        example's Run, authored as a workflow whose producing phase IS the
+        dependency design revision."""
+        doc = self.design_code_document()
+        job = doc["jobs"][0]
+        del job["design_approval"]
+        job["stages"] = [dict(job["stages"][0], phase={
+                                  "name": "Dependency design revision",
+                                  "origin": "template"}),
+                         dict(job["stages"][1], phase={
+                                  "name": "Design check",
+                                  "origin": "template"},
+                              gates=[{"open": True,
+                                      "stage_id": "job-dc2/design",
+                                      "state": "running"}])]
+        view = model.job_view(doc, job)
+        self.assertEqual([one["phase_label"] for one in view["phases"]],
+                         ["Dependency design revision", "Design check"])
+        self.assertEqual(view["headline"], "IN PROGRESS")
+        listed = "\n".join(job_viewer.render_list(
+            job_viewer.read_snapshot(doc, received_at=0), now=0,
+            wall_now=EPOCH))
+        self.assertIn("Dependency design revision", listed)
+        self.assertNotIn("implementation (role)", listed)
+
+    def test_a_run_without_template_names_is_labelled_role_derived(self):
+        """An historical Run -- no template phase names recorded -- keeps its
+        role-derived labels and says so, instead of being relabelled."""
+        doc = self.design_code_document()
+        job = doc["jobs"][0]
+        del job["design_approval"]
+        for stage in job["stages"]:
+            del stage["phase"]
+        view = model.job_view(doc, job)
+        self.assertEqual([one["phase_label"] for one in view["phases"]],
+                         ["design (role)", "design-review (role)",
+                          "implementation (role)", "review (role)"])
+        self.assertEqual([one["phase"]["origin"] for one in view["phases"]],
+                         ["role"] * 4)
+        listed = "\n".join(job_viewer.render_list(
+            job_viewer.read_snapshot(doc, received_at=0), now=0,
+            wall_now=EPOCH))
+        self.assertIn("design (role)", listed)
+        self.assertNotIn("Code implementation", listed)
+
+    # Review 001 correction 2: THE INDEX PROGRESS CELL NAMES THE PHASE. The
+    # attempt and round counters are unchanged; only the phase word moves
+    # from the worker role's code to the recorded template name.
+
+    def active_only(self, index, **changes):
+        doc = self.design_code_document()
+        job = doc["jobs"][0]
+        job["review_rounds"] = 1
+        stage = dict(job["stages"][0], **changes)
+        stage["kind"] = job["stages"][index]["kind"]
+        stage["stage_id"] = job["stages"][index]["stage_id"]
+        stage["phase"] = job["stages"][index]["phase"]
+        job["stages"] = [stage]
+        return job
+
+    def test_the_index_progress_names_a_custom_phase_on_the_implementation_lane(self):
+        job = self.active_only(2)
+        job["stages"][0]["phase"] = {"name": "Dependency design revision",
+                                     "origin": "template"}
+        self.assertEqual(job["stages"][0]["kind"], "implementation")
+        # Cut to 12 characters with "…" in the index (owner, 001); the
+        # detail's phase label keeps the whole name.
+        self.assertEqual(model.run_progress(job), "Dependency d…/2/1")
+        doc = self.design_code_document()
+        doc["jobs"][0] = job
+        view = model.job_view(doc, job)
+        self.assertEqual(view["phases"][0]["phase_label"],
+                         "Dependency design revision")
+
+    def test_the_index_progress_cut_is_exact_at_its_bound(self):
+        job = self.active_only(2)
+        for name, shown in (("Twelve chars", "Twelve chars"),
+                            ("Thirteen char", "Thirteen cha…"),
+                            ("X" * 40, "X" * 12 + "…")):
+            with self.subTest(name=name):
+                job["stages"][0]["phase"] = {"name": name, "origin": "template"}
+                self.assertEqual(model.run_progress(job), shown + "/2/1")
+
+    def test_the_index_progress_names_each_design_code_phase(self):
+        for index, name in enumerate(("Design", "Design review",
+                                      "Code implementation", "Code review")):
+            with self.subTest(phase=name):
+                shown = name if len(name) <= 12 else name[:12] + "…"
+                self.assertEqual(model.run_progress(self.active_only(index)),
+                                 shown + "/2/1")
+
+    def test_the_index_progress_keeps_the_role_code_without_a_template_name(self):
+        job = self.active_only(2)
+        del job["stages"][0]["phase"]
+        self.assertEqual(model.run_progress(job), "impl/2/1")
+        job["stages"][0]["phase"] = {"name": "implementation",
+                                     "origin": "role"}
+        self.assertEqual(model.run_progress(job), "impl/2/1")

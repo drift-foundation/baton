@@ -155,6 +155,16 @@ class DeploymentDerivation:
                 if set(names) != {one["deployment"]["profile_name"] for one in found}:
                     raise BindingRefusal("requested profile is not installed for this role")
             lanes[kind] = found
+        # 05Q (review r2): EVERY selected worker is checked against the model
+        # catalog as activation checks it -- its reasoning level and the
+        # vendor of its model and model@level entries -- whatever the Job's
+        # diversity policy, and before any effect.
+        for found in lanes.values():
+            for one in found:
+                try:
+                    self._provider_of(one)
+                except BindingRefusal as refusal:
+                    raise BindingRefusal(f"{one['role']} worker {one['worker_id']!r}: {refusal}; nothing was created") from None
         if isinstance(selection, dict):
             self._admissible_review(lanes, diversity, producer)
         if isinstance(selection, dict):
@@ -343,7 +353,19 @@ class DeploymentDerivation:
         selection = (worker["deployment"].get("provider_contract") or {}).get("selection") or {}
         try:
             catalog = model_catalog.for_instance(str(destination))
+            if selection.get("requested_model"):
+                references = sorted({str(slot.get("reference")) for slot in (worker["deployment"].get("credential_profile") or {}).values()
+                                     if type(slot) is dict and slot.get("reference")})
+                model_catalog.check_level(selection.get("provider"), selection["requested_model"], selection.get("reasoning_level"),
+                                          catalog, retry=lambda good: model_catalog.recompose_line(
+                                              worker["worker_id"], selection["requested_model"], good, destination=str(destination),
+                                              role=worker.get("role"), account=references[0] if len(references) == 1 else None,
+                                              reported=selection.get("reported_identity")))
             model_catalog.resolve(selection.get("provider"), selection.get("requested_model"), catalog)
+            # 05Q: the entry tiering the worker's model@level pair is
+            # vendor-checked too, as activation checks it.
+            model_catalog.resolve_pair(selection.get("provider"), selection.get("requested_model"),
+                                       selection.get("reasoning_level"), catalog)
         except model_catalog.CatalogRefusal as refusal:
             raise BindingRefusal(str(refusal)) from None
         return model_catalog.release_vendor(selection.get("provider"), selection.get("requested_model"), catalog)

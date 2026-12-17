@@ -106,7 +106,8 @@ __all__ = ["ACCEPTANCE_LIMIT", "CANDIDATE_OUTPUT", "CONFIGURATION_MEMBERS",
            "SELECTION_MEMBERS", "SELECTION_ORIGINS", "SOURCE_MEMBERS",
            "SCOPE_MEMBERS", "TASK_MEMBERS", "TASK_OPTIONAL", "TEMPLATES",
            "IMPLEMENTATION_REVIEW_2", "IMPLEMENTATION_REVIEW_3", "IMPLEMENTATION_REVIEW_4",
-           "check_template", "owned_resolution", "resolution_digest",
+           "check_template", "owned_resolution", "PHASE_NAMES", "phase_names",
+           "resolution_digest",
            "resolve", "submission_for_admission", "submission_id_for",
            "template_document", "template_of"]
 
@@ -146,6 +147,17 @@ SELECTION_ORIGINS = ("request", "configured-default")
 # registered template at import, so a table entry that grows a member nobody
 # resolves fails the build rather than being half-read.
 ROLE_MEMBERS = ("role", "kind", "depends_on", "consumes", "produces")
+#
+# AND ONE OPTIONAL MEMBER, `phase`: THE WORKFLOW AUTHOR'S OWN NAME FOR THE
+# STAGE (SCH-1b). It is display text rather than an identity: the stage keeps
+# its persisted `kind` and `stage_id`. A registered version's names live in
+# `PHASE_NAMES`, OUTSIDE its frozen declaration, because SCH-2n keeps every
+# existing registered version byte-identical and a saved resolution of it
+# admissible; a template authored after this (a custom workflow) may declare
+# them on its roles instead. Either way every role has exactly one name.
+ROLE_OPTIONAL = ("phase",)
+# A phase name is a label, not a sentence: refused at load above this length.
+PHASE_NAME_LIMIT = 40
 
 # And what a template declaration carries. Same rule, one level up.
 TEMPLATE_MEMBERS = ("version", "terminal_policy", "permitted_overrides",
@@ -333,6 +345,31 @@ _AUTHORED[DESIGN_CODE_2] = dict(_AUTHORED[IMPLEMENTATION_REVIEW_3], version=DESI
 # It is still RESOLVED and still SHOWN: the saving is typing, not visibility.
 DEFAULT_TEMPLATE = IMPLEMENTATION_REVIEW
 
+# THE REGISTERED VERSIONS' PHASE NAMES (SCH-1b), keyed by version and role.
+# Held beside the frozen table rather than inside it, so no registered
+# declaration's bytes move (SCH-2n). Checked at import with the same rules a
+# declared `phase` meets -- nonblank and distinct within a template -- and
+# asserted to name every role of every registered version.
+#
+# design-code/1 is the legacy one-assignment workflow -- "one implementation
+# assignment producing both design and code" -- so its producing phase is
+# named for what it does. design-code/2's two review phases share the review
+# lane (`stage_roles.assignment_role`), which is exactly why their NAMES are
+# what tell an owner which one is running.
+_ORDINARY_PHASES = {"implementation": "Implementation", "review": "Review"}
+PHASE_NAMES = MappingProxyType({
+    IMPLEMENTATION_REVIEW: MappingProxyType(_ORDINARY_PHASES),
+    IMPLEMENTATION_REVIEW_2: MappingProxyType(_ORDINARY_PHASES),
+    IMPLEMENTATION_REVIEW_3: MappingProxyType(_ORDINARY_PHASES),
+    IMPLEMENTATION_REVIEW_4: MappingProxyType(_ORDINARY_PHASES),
+    DESIGN_CODE: MappingProxyType({"implementation": "Design and code",
+                                   "review": "Review"}),
+    DESIGN_CODE_2: MappingProxyType({"design": "Design",
+                                     "design-review": "Design review",
+                                     "implementation": "Code implementation",
+                                     "review": "Code review"})})
+del _ORDINARY_PHASES
+
 # -- the request -------------------------------------------------------------
 
 REQUEST_MEMBERS = ("schema", "task", "source", "scope", "acceptance")
@@ -492,14 +529,55 @@ def check_template(definition):
         _refuse(f"template {name_value(version)} carries {len(roles)} roles "
                 f"and a Job admits {documents.MAX_STAGES} stages")
     named = {}
+    phases = {}
     for one in roles:
-        role = _exactly(one, ROLE_MEMBERS + (("resource_limits",) if isinstance(one, (dict, MappingProxyType)) and "resource_limits" in one else ()),
+        role = _exactly(one, ROLE_MEMBERS + tuple(member for member in ("resource_limits",) + ROLE_OPTIONAL if isinstance(one, (dict, MappingProxyType)) and member in one),
                         f"a role of template {version}")
         if "resource_limits" in role:
             from .worker_resources import caps
             value = role["resource_limits"]
             caps(dict(value) if type(value) is MappingProxyType else value, partial=True)
         name = boundaries.text(role["role"], "a template role name")
+        # THE PHASE NAME IS THE AUTHOR'S, AND IT IS HELD TO TWO RULES AT LOAD.
+        # It exists and is nonblank, because a blank name is a phase an owner
+        # cannot read anywhere it is shown; and it is distinct within the
+        # template, because two phases MAY share a worker role or provider --
+        # the design-to-code workflow's two reviews already do -- so the
+        # display name is the only member that tells an owner which one is
+        # running. A registered version's name comes from `PHASE_NAMES`.
+        # Every refusal says the fix, because a template load is where an
+        # author can still apply it.
+        phase = (role["phase"] if "phase" in role
+                 else PHASE_NAMES.get(version, {}).get(name))
+        if phase is None:
+            _refuse(f"template {name_value(version)}'s role "
+                    f"{name_value(name)} names no phase; the phase name is "
+                    f"what every status surface shows for this stage, so give "
+                    f"the role a `phase` display name (for example "
+                    f"'Design review')")
+        phase = boundaries.text(phase, f"template {version}'s role {name}'s "
+                                       f"phase name")
+        if not phase.strip():
+            _refuse(f"template {name_value(version)}'s role "
+                    f"{name_value(name)} names a blank phase; the phase name "
+                    f"is what every status surface shows for this stage, so "
+                    f"give it a nonblank display name (for example "
+                    f"'Design review')")
+        if len(phase) > PHASE_NAME_LIMIT:
+            _refuse(f"template {name_value(version)}'s role "
+                    f"{name_value(name)} names a {len(phase)}-character "
+                    f"phase; a phase name is a short label every status "
+                    f"surface shows, so shorten it to at most "
+                    f"{PHASE_NAME_LIMIT} characters (for example "
+                    f"'Design review')")
+        if phase in phases:
+            _refuse(f"template {name_value(version)} names the phase "
+                    f"{name_value(phase)} on both its {name_value(phases[phase])} "
+                    f"and {name_value(name)} roles; two phases may share a "
+                    f"worker role or provider but never a name, so give each "
+                    f"phase its own display name (for example 'Design review' "
+                    f"and 'Code review')")
+        phases[phase] = name
         for member in ("depends_on", "consumes", "produces"):
             role[member] = _entries(
                 role[member], f"template {version}'s role {name}'s {member}")
@@ -596,6 +674,13 @@ for _version, _definition in TEMPLATES.items():
     assert _version == _definition["version"], _version
     check_template(_definition)
 del _version, _definition
+# EVERY REGISTERED VERSION IS NAMED, AND ONLY REGISTERED ROLES ARE: a name for
+# a role no template has is a table entry nobody reads.
+assert set(PHASE_NAMES) == set(TEMPLATES), set(PHASE_NAMES) ^ set(TEMPLATES)
+for _version, _names in PHASE_NAMES.items():
+    assert set(_names) == {one["role"] for one in TEMPLATES[_version]["roles"]}, _version
+    assert not any("phase" in one for one in TEMPLATES[_version]["roles"]), _version
+del _version, _names
 
 # W371294: THE DESCRIPTOR AND THE REGISTRY, HELD TOGETHER AT IMPORT.
 #
@@ -673,6 +758,24 @@ def template_of(version):
                 f"resolving the nearest one would run a Job under stages, "
                 f"gates and rules nobody selected")
     return TEMPLATES[version]
+
+
+def phase_names(version):
+    """Stage kind -> a template's phase display name, `{}` when unregistered.
+
+    Describes the TEMPLATE as this build registers it, for resolution and
+    inspection. It is NOT how a Job's phases are named on status surfaces:
+    those read the names the Job's own retained resolution recorded
+    (`projection`), so a registry change never relabels an admitted Job.
+    """
+    if type(version) is not str or version not in TEMPLATES:
+        return {}
+    return {role["kind"]: _phase_of(version, role)
+            for role in TEMPLATES[version]["roles"]}
+
+
+def _phase_of(version, role):
+    return role["phase"] if "phase" in role else PHASE_NAMES[version][role["role"]]
 
 
 def template_document(version):
@@ -1106,6 +1209,12 @@ def _stages(definition, task, profiles):
             **{key: profile[key] for key in ("eligible_profiles", "provider_diversity", "resource_bounds") if key in profile},
             "role": role["role"],
             "kind": kind,
+            # THE AUTHOR'S PHASE NAME TRAVELS WITH THE RESOLVED STAGE, so a
+            # recorded resolution says what each stage is CALLED as well as
+            # what it is, and observation reads it back from the Job's own
+            # record. It reaches no submission member: the stage keeps its
+            # persisted identity (`stage_id` is still the Job and the kind).
+            "phase": _phase_of(definition["version"], role),
             "stage_id": documents.stage_id(job_id, kind),
             # ONE WORK, EVERY STAGE. See `_task`.
             "work_id": task["work_id"],
@@ -1299,8 +1408,14 @@ def owned_resolution(resolution):
         _refuse(f"a resolution carries {len(stages)} stages and a Job admits "
                 f"{documents.MAX_STAGES}")
     for one in stages:
+        # `phase` IS OPTIONAL HERE AND ONLY HERE: every resolution this build
+        # composes carries it, and a resolution saved before phase names
+        # existed is still owned, admitted and read honestly without one --
+        # the observation surfaces label such a stage role-derived instead.
         stage = boundaries.document(one, "a resolved stage",
-                                    required=RESOLVED_STAGE_MEMBERS, optional=("eligible_profiles", "provider_diversity", "resource_bounds"))
+                                    required=RESOLVED_STAGE_MEMBERS, optional=("phase", "eligible_profiles", "provider_diversity", "resource_bounds"))
+        if "phase" in stage:
+            boundaries.text(stage["phase"], "a resolved stage's phase name")
         if stage["kind"] not in documents.STAGE_KINDS:
             _refuse(f"a resolved stage's kind is one of "
                     f"{', '.join(documents.STAGE_KINDS)}; this is "
@@ -1434,7 +1549,7 @@ def submission_for_admission(resolution, *, generation=None):
     # origin is `request` where the original may have been
     # `configured-default`, and that one member is excluded rather than
     # ignored.
-    expected = _without_origin(again)
+    expected = _phases_as_saved(_without_origin(again), taken)
     found = _without_origin(taken)
     differing = sorted(member for member
                        in RESOLUTION_MEMBERS + RESOLUTION_OPTIONAL
@@ -1449,6 +1564,24 @@ def submission_for_admission(resolution, *, generation=None):
     # consumer is a document `submission.submit` has already agreed to rather
     # than a member read out of a dictionary.
     return documents.owned_submission(taken["submission"])
+
+
+def _phases_as_saved(expected, saved):
+    """The re-derivation, without the phase names a SAVED stage never had.
+
+    SCH-2n: a resolution saved before phase names existed stays admissible.
+    Its stages lack the display-only `phase` member this build now adds, and
+    that absence is the one difference forgiven -- a saved stage that DOES
+    carry a name must still match the re-derived one exactly, so an edited
+    name is refused like any other edit.
+    """
+    stages = expected.get("stages")
+    held = saved.get("stages")
+    if type(stages) is not list or type(held) is not list or len(stages) != len(held):
+        return expected
+    return dict(expected, stages=[
+        {key: value for key, value in one.items() if key != "phase" or "phase" in old}
+        for one, old in zip(stages, held)])
 
 
 def _without_origin(resolution):

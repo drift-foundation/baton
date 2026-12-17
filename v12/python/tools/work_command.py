@@ -45,6 +45,7 @@ from tools import command_errors
 import argparse
 import json
 import sys
+import uuid
 
 __all__ = ["main"]
 
@@ -196,6 +197,8 @@ def _mutate(taken, *, adding):
     deliberately no status check here; adding one would be this command
     inventing a rule the authority settled the other way.
     """
+    from baton_v12.authority.errors import Refusal
+
     verb = "label-work" if adding else "unlabel-work"
     # THE OPERANDS FIRST, before the store is opened at all: a malformed
     # label, two operands that are one key, or an `--request-id` too long to
@@ -215,9 +218,16 @@ def _mutate(taken, *, adding):
         performed = []
         committed = None
         for label, operation_id in acts:
-            said = (session.label_work if adding else session.unlabel_work)(
-                {"work_id": taken.work, "label": label,
-                 "operation_id": operation_id})
+            try:
+                said = (session.label_work if adding else session.unlabel_work)(
+                    {"work_id": taken.work, "label": label,
+                     "operation_id": operation_id})
+            except Refusal as refusal:
+                # 05O: A MISSING GRANT NAMES ITS FIX, never a dead end.
+                fix = _grant_fix(authority, taken, verb, wanted)
+                if fix is None:
+                    raise
+                raise Refusal(str(refusal) + "; " + fix) from None
             # THE AUTHORITY'S OWN ANSWER, minus its intermediate set. `said`
             # carries the labels AS OF THAT ACT, committed with the act and
             # replayed with it, and reporting a set observed between two acts
@@ -249,6 +259,158 @@ def _mutate(taken, *, adding):
               # carries NOW is `work labels`'s answer, as itself.
               "labels": committed})
     return 0
+
+
+def _inputs(selector):
+    """05O review R3: `(owner, problem)` from the instance's install
+    configuration: the configured owner participant or None, and None or the
+    sentence saying why the configuration could not be read."""
+    from pathlib import Path
+    from tools import instance
+
+    place = instance.layout(selector["destination"])["install_inputs"]
+    try:
+        document = json.loads(Path(place).read_bytes())
+    except (OSError, ValueError) as failure:
+        return None, ("the install configuration could not be read or is malformed: " + place + ": "
+                      + type(failure).__name__ + ": " + str(failure))
+    if not isinstance(document, dict):
+        return None, ("the install configuration could not be read or is malformed: " + place
+                      + ": it is not a JSON object")
+    owner = document.get("owner_participant")
+    if owner is not None:
+        from baton_v12.authority.errors import Refusal
+        from baton_v12.authority.identity import check_participant
+        try:
+            check_participant(owner, what="owner_participant")
+        except Refusal as refusal:
+            return None, ("the install configuration could not be read or is malformed: " + place + ": "
+                          + str(refusal))
+    return owner, None
+
+
+def _owner_of(selector):
+    """The instance's configured owner participant, or None."""
+    return _inputs(selector)[0]
+
+
+def _command(*words):
+    """One complete, shell-quoted command line of this installed command."""
+    import shlex
+    return command_errors.installed_line([shlex.join(words)])
+
+
+def _help_line():
+    return _command("job", "labels", "--help")
+
+
+RECONFIGURING = "STACK.md, section \"Reconfiguring an instance that is already installed\""
+
+
+def _installed(taken):
+    """05O: `(selector, findings)`: the installed instance whose Authority
+    this is -- the selected one, else the instance.json the store's own
+    location names (an instance keeps it at
+    `<destination>/stores/authority.sqlite3`), else the CLI's own instance --
+    and only when it records this store and this UUID. `findings` says what
+    discovery established about each candidate when none qualified."""
+    import os
+    from pathlib import Path
+    from tools import instance
+
+    if taken.selector is not None:
+        return taken.selector, []
+    candidates = [("beside the store", str(Path(taken.authority_store).absolute().parent.parent / instance.FILENAME))]
+    try:
+        candidates.append(("this command's own instance", instance.own_selector()))
+    except Exception:                                       # noqa: BLE001
+        candidates.append(("this command's own instance", None))
+    findings = []
+    for where, candidate in candidates:
+        if candidate is None:
+            findings.append(where + ": none (not an installed command)")
+            continue
+        try:
+            selector = instance.read(candidate)
+            store = instance.layout(selector["destination"])["authority_store"]
+        except Exception:                                   # noqa: BLE001
+            findings.append(where + ": no readable instance at " + candidate)
+            continue
+        if selector.get("authority_uuid") == taken.authority_uuid \
+                and os.path.realpath(store) == os.path.realpath(taken.authority_store):
+            return dict(selector, path=candidate), []
+        findings.append(where + ": " + candidate + " selects another Authority store or UUID")
+    return None, findings
+
+
+def _no_owner(selector, job):
+    """05O review R2/R3: a missing owner is an owner decision, not a scripted
+    fix; an unreadable configuration is said as itself."""
+    import shlex
+    from tools import instance
+
+    places = instance.layout(selector["destination"])
+    _, problem = _inputs(selector)
+    said = (problem + "; no owner can be determined, and no supported command repairs the configuration from here"
+            if problem else
+            "no owner is configured for this instance (" + places["install_inputs"] + " names no "
+            "owner_participant), and no supported command sets one from here")
+    return (said + "; configuring an owner is an owner decision, see " + RECONFIGURING
+            + ". Read this Job's labels meanwhile with `"
+            + shlex.join([places["command"], "job", "labels", job, "--instance", selector["path"]]) + "`")
+
+
+def _grant_fix(authority, taken, verb, wanted):
+    """05O: the runnable fix for a participant without `manage-work-labels`
+    in this Work's scope, or None when that is not why it was refused. Every
+    command is complete and shell-quoted, with this instance's own values."""
+    import shlex
+    from tools import bootstrap, instance
+
+    scope = authority.project_work(taken.work)["scope"]
+    if authority.holds_capability(taken.participant, bootstrap.LABEL_GRANT, scope=scope):
+        return None
+    job = authority.work_display_id(taken.work) or taken.work
+    selector, findings = _installed(taken)
+    if selector is None:
+        return ("neither checked selector identified the Authority store " + taken.authority_store + " with UUID "
+                + taken.authority_uuid + " (" + "; ".join(findings) + "), so no owner is known for it. "
+                "No standalone command grants " + bootstrap.LABEL_GRANT + ": an instance's owner gains it only from "
+                "that instance's own bootstrap or runtime upgrade. Read this Job's labels with `"
+                + _command("job", "labels", job, "--authority-store", taken.authority_store,
+                           "--authority-uuid", taken.authority_uuid) + "`")
+    return _owner_route(authority, selector, taken.work, verb, wanted, participant=taken.participant)
+
+
+def _owner_route(authority, selector, work, verb, wanted, *, participant):
+    """05O review R4: what the owner of `selector` can do for this Job, from
+    the owner's own grant in THIS Job's scope: retry alone when it holds
+    `manage-work-labels` there (and was not the one refused), the scoped
+    upgrade then the retry when it does not, and the read-only diagnostic
+    when no owner can be determined."""
+    import shlex
+    from tools import bootstrap, instance
+
+    scope = authority.project_work(work)["scope"]
+    job = authority.work_display_id(work) or work
+    places = instance.layout(selector["destination"])
+
+    def line(*words):
+        return shlex.join([places["command"], *words])
+
+    noun = "label" if verb == "label-work" else "unlabel"
+    retry = line("job", noun, job, "--instance", selector["path"], *[word for one in wanted for word in ("--label", one)])
+    upgrade = ("grant the owner " + bootstrap.LABEL_GRANT + " with `"
+               + line("instance", "upgrade-runtime", "--instance", selector["path"], "--distro", places["distro"])
+               + "` (on an unchanged runtime it only adds the missing label grant; the stack may keep serving), then ")
+    owner, _ = _inputs(selector)
+    if owner is None:
+        return _no_owner(selector, job)
+    held = authority.holds_capability(owner, bootstrap.LABEL_GRANT, scope=scope)
+    if participant is not None and participant == owner:
+        held = False
+    prefix = "" if participant is None or participant == owner else "this instance grants it to its owner " + owner + ": "
+    return prefix + ("" if held else upgrade) + ("retry as the owner with `" if prefix or held else "`") + retry + "`"
 
 
 def _labels(taken):
@@ -305,6 +467,62 @@ def _list(taken):
     return 0
 
 
+def _resolve(taken, *, acting):
+    """05O: the Authority from --instance or the explicit pair; for a label
+    act the participant defaults to the instance owner and the request id to
+    a fresh one (said on stderr)."""
+    from baton_v12.authority.errors import Refusal
+
+    taken.selector = None
+    if taken.instance is not None:
+        from tools import instance
+        path = instance.selector_path(taken.instance)
+        if taken.authority_store is not None or taken.authority_uuid is not None:
+            # 05O review R3: a complete read when either selection is usable.
+            try:
+                instance.read(path)
+                usable = _command("job", "labels", taken.work, "--instance", path) if getattr(taken, "work", None) else None
+            except Exception:                               # noqa: BLE001
+                usable = None
+            raise Refusal("this names the Authority twice, by --instance and by --authority-store/--authority-uuid; "
+                          "give one" + (": for example `" + usable + "`" if usable else
+                                        "; see `" + _help_line() + "`"))
+        selector = instance.read(path)
+        taken.selector = dict(selector, path=path)
+        taken.authority_store = instance.layout(selector["destination"])["authority_store"]
+        taken.authority_uuid = selector["authority_uuid"]
+    if not acting:
+        return
+    if taken.participant is None and taken.selector is None:
+        # 05O review R3: the store selects no acting participant; the instance
+        # that records it, when one does, acts as its owner.
+        found, findings = _installed(taken)
+        if found is not None:
+            with _authority(taken, writable=False) as authority:
+                work = authority.resolve_work(taken.work)
+                route = _owner_route(authority, found, work, taken.verb, _canonical(taken.label), participant=None)
+            raise Refusal("--authority-store selects no acting participant: add --participant, or act as the "
+                          "instance owner: " + route)
+        raise Refusal("--authority-store selects no acting participant and neither checked selector identified "
+                      "this store and UUID (" + "; ".join(findings) + "), so no owner can act by default: add "
+                      "--participant naming a participant granted manage-work-labels. Read this Job's labels with `"
+                      + _command("job", "labels", taken.work, "--authority-store", taken.authority_store,
+                                 "--authority-uuid", taken.authority_uuid) + "`")
+    if taken.selector is not None and taken.participant is None and _owner_of(taken.selector) is None:
+        # 05O review R2: a defaulted owner that is not configured gets the
+        # same no-owner diagnostic a named participant's refusal gets.
+        raise Refusal(_no_owner(taken.selector, taken.work))
+    if taken.selector is not None and taken.participant in (None, _owner_of(taken.selector)):
+        # 05O review R1: ACTING AS THE OWNER, named or defaulted, is the
+        # installed owner binding's act: the OS-owner check always applies.
+        from tools.manual_job import _owner_actor
+        taken.participant = _owner_actor(taken.selector, taken.selector["path"])["participant"]
+    if taken.operation_id is None:
+        taken.operation_id = str(uuid.uuid4())
+        command_errors.diagnostic("request id " + taken.operation_id + " was generated; pass --request-id "
+                                  + taken.operation_id + " to replay this exact request", file=sys.stderr)
+
+
 VERBS = {"label-work": lambda taken: _mutate(taken, adding=True),
          "unlabel-work": lambda taken: _mutate(taken, adding=False),
          "labels": _labels,
@@ -355,8 +573,12 @@ def main(argv=None):
     verbs = parser.add_subparsers(dest="verb", required=True)
 
     def store_operands(one):
-        one.add_argument("--authority-store", required=True)
-        one.add_argument("--authority-uuid", required=True)
+        # 05O: --instance names the store and its UUID (and, for a label act,
+        # the acting owner); the explicit pair still works.
+        one.add_argument("--instance", default=None, metavar="INSTANCE_JSON",
+                         help="the installed instance.json; `job label`/`job unlabel` default it to the command's own")
+        one.add_argument("--authority-store", default=None)
+        one.add_argument("--authority-uuid", default=None)
 
     def acting(one):
         """The operands every durable act takes.
@@ -369,9 +591,10 @@ def main(argv=None):
         operands it collides.
         """
         store_operands(one)
-        one.add_argument("--participant", required=True)
+        one.add_argument("--participant", default=None,
+                         help="the acting participant; with --instance it defaults to the instance owner")
         one.add_argument("--work", required=True)
-        command_errors.request_id(one, dest="operation_id", required=True)
+        command_errors.request_id(one, dest="operation_id")
         one.add_argument(
             "--label", required=True, action="append", metavar="LABEL",
             help="one plain label value, repeatable. 1 to 64 characters, "
@@ -381,6 +604,7 @@ def main(argv=None):
                  "list and any other OR-like spelling are refused, because a "
                  "label is one opaque key and nothing here takes one apart")
 
+    # 05O: ONE JOB PER CALL, several labels per call (repeat --label).
     labelling = verbs.add_parser(
         "label-work", help="add labels to one Work")
     acting(labelling)
@@ -407,9 +631,24 @@ def main(argv=None):
 
     taken = parser.parse_args(argv)
     from baton_v12.authority.errors import Refusal
+    from baton_v12.contracts import ContractRefusal
+    from tools.instance import InstanceRefusal
 
+    if taken.instance is None and (taken.authority_store is None or taken.authority_uuid is None):
+        # 05O review R3: exactly what is missing, and a runnable help line.
+        missing = ("--authority-uuid (given --authority-store " + taken.authority_store + ")"
+                   if taken.authority_store is not None else
+                   "--authority-store (given --authority-uuid " + taken.authority_uuid + ")"
+                   if taken.authority_uuid is not None else
+                   "--instance, or --authority-store with --authority-uuid")
+        parser.error("the Authority is not selected: missing " + missing + "; see `" + _help_line() + "`")
     try:
+        _resolve(taken, acting=taken.verb in ("label-work", "unlabel-work"))
         return VERBS[taken.verb](taken)
+    except ContractRefusal as refusal:
+        return _refused(refusal.message)
+    except InstanceRefusal as refusal:
+        return _refused(str(refusal))
     except Refusal as refusal:
         # THE AUTHORITY'S OWN SENTENCE, not a traceback. Every refusal this
         # command can reach is a contract answer an operator is meant to read.

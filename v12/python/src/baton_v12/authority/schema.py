@@ -23,7 +23,7 @@ creates records WHOSE it is before it records how old it is, and the open path
 checks the kind first.
 """
 
-__all__ = ["STORE_KIND", "SCHEMA_VERSION", "IN_PLACE_FROM", "SCHEMA", "SCHEMA_10", "META_STORE_KIND",
+__all__ = ["STORE_KIND", "SCHEMA_VERSION", "IN_PLACE_FROM", "SCHEMA", "SCHEMA_10", "SCHEMA_11", "META_STORE_KIND",
            "META_SCHEMA_VERSION", "META_AUTHORITY_UUID"]
 
 # The marker that makes this store recognizably ours.  It names the host, the
@@ -120,11 +120,11 @@ STORE_KIND = "baton.v12.python.authority"
 # authority. The retention consequence applies unchanged: a retained store at
 # 6 becomes unreadable by this build, is refused read-only, and is not
 # migrated; an instance is reinstalled rather than reopened.
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 # Older versions this build upgrades IN PLACE (additive tables only) through
 # `Store.upgrade_in_place`, and reads read-only until then. Every other
 # version is refused as before.
-IN_PLACE_FROM = (10,)
+IN_PLACE_FROM = (10, 11)
 
 META_STORE_KIND = "store_kind"
 META_SCHEMA_VERSION = "schema_version"
@@ -881,4 +881,28 @@ CREATE TABLE IF NOT EXISTS work_objective_revision (
     receipt TEXT NOT NULL,
     PRIMARY KEY (work_id, revision)
 );
+"""
+
+# Schema 11 exactly, for tests that stand up an older store in place.
+SCHEMA_11 = SCHEMA
+
+# SCHEMA 12 (Job 05N, owner rulings 2026-12-16): a Job's progress status,
+# append-only so every status is kept; the latest row is the current one.
+# `attested_by` is the authenticated owner who vouched for a status recorded
+# as another participant (`job progress --as`), NULL when the owner is the
+# author. 11 -> 12 adds this table and its index and nothing else; like
+# 10 -> 11 it happens only through `instance upgrade-runtime` (`IN_PLACE_FROM`,
+# `Store.upgrade_in_place`), never as a side effect of an open, and the bump
+# refuses a rollback to a runtime that does not know the table.
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS work_progress (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_id TEXT NOT NULL REFERENCES work(work_id),
+    author TEXT NOT NULL,
+    attested_by TEXT,
+    body TEXT NOT NULL,
+    operation_id TEXT NOT NULL UNIQUE,
+    recorded_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS work_progress_by_work ON work_progress (work_id, seq);
 """

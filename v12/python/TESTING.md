@@ -289,6 +289,40 @@ record paths spelled in test code (section 6) and against relocation only when
 someone runs the copy check; a test that reaches a record through a computed
 path needs declaring by hand.
 
+### Retaining native worker evidence outside the source proposal
+
+Native workers put full logs, JSON ledgers and source identities in
+`/baton/out/attachments/` and list each file in `response.json`. The manager
+seals those bytes under their SHA-256 digests, independently of the source
+proposal's ordinary 1 MiB limit. Attachment bounds still apply (1 MiB per file,
+4 MiB total); split larger logs into named parts without omitting content.
+The checkpoint's immutable writer and frozen result bind the evidence to the
+candidate. Review delivery includes the candidate identity and attachment
+manifest. Accepted-verdict and integration reads revalidate retained bytes,
+including after restart; historical verdict records are not rewritten.
+
+New or changed files under Baton's generated-evidence root `v12/python/evidence/`
+are refused on publication. Move them into response attachments and remove them
+from the candidate delta. Unchanged historical archives and deletions are
+permitted. `tools/landlock_sweep.py` follows this: in a worker its document
+defaults to `/baton/out/attachments/landlock-sweep.json`, and a host record
+under `v12/python/evidence/` needs an explicit `--output`. Any other directory named `evidence` (a project's `src/evidence/`,
+fixtures below `tests/`) is ordinary source. This path rule does not classify
+arbitrary file contents or authorize hiding logs under other names.
+`review_response.read_digest(control, checkpoint_id, digest)` retrieves only
+bytes bound to that checkpoint. Missing, changed or foreign evidence refuses:
+restore the exact digest at the recorded custody locator from backup, or select
+a fresh implementation and independent review. Never edit a retained manifest
+to make changed evidence appear valid.
+
+The focused native gate is `sh v12/python/verify-00G.sh` from the repository
+root. It uses plain `python3 -B`, two workers and individual test IDs, without
+a prepared venv or distribution build. Set `BATON_00G_SUMMARY` to an external
+JSON path to retain its accounting and before/after source identity; retain the
+console log beside it. It covers content-addressed attachment custody,
+accepted review after restart, refusal/recovery, the 205157-byte archive-only
+regression, maintained fixtures, and the unchanged ordinary proposal ceiling.
+
 ## 10. When a full run needs a selected checkpoint
 
 Routine work verifies with `test-one` and `test-group` on the groups it
@@ -1600,3 +1634,20 @@ Changed or added expectations:
 - `test_job_tui.ColumnHeader`: the TIER column, its `↑` marker, its absence without a tiered Run, and PRJ/TM titles.
 - `test_pool_apply.PoolCheckSaysTheTiers`: each worker's tier and the "no workers below tier N" note.
 - Review round 1: `test_cost_tier.Escalation` adds an unchanged candidate taking the 054 hold when the higher tier is hard-excluded (the top tier is read over the plan's eligible set), and rounds with empty findings never counting as repeats.
+
+
+### Owner ending of held direct integration (04L)
+
+`sh v12/python/verify-04L.sh` runs exact new and touched IDs using plain
+`python3 -B` and at most four workers. Affected logical groups: `tools-pure`
+and `manager-pure` (retirement owner exercised by the port). No whole group,
+slow class, live provider/engine, prepared interpreter or frozen build is used.
+The installed `attempt end-integration` scenarios use real Authority, Run,
+manager and coordinator stores with a simulated engine/provider. They prove
+credential removal, unchanged target hold evidence, replay, and recovery after
+an interruption following the Authority fence. Existing ordinary settlement
+and successful direct-integration regressions stay selected. The diagnostic
+test executes the 04I reporting tail for each ledger/drift combination.
+Set `BATON_04L_SUMMARY` to an external JSON path to retain the accounting ledger,
+environment, elapsed time, and adjacent before/after source identities; retain
+the console log beside them. Run on the final candidate and reuse the evidence.

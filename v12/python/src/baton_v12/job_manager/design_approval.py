@@ -94,7 +94,9 @@ def proposal(store, custody, job_id, assignment):
     # owner --tier always overrides it.
     if 'tier' in assignment or 'tier_reason' in assignment:
         from . import cost_tier
-        cost_tier.check_tier(assignment.get('tier'), 'a design-proposed tier')
+        # 05Q (review r2): against the tiers the active pool generation froze
+        # (this also runs inside the approval's transaction: no catalog file).
+        cost_tier.check_tier(assignment.get('tier'), 'a design-proposed tier', tiers=cost_tier.facts(store)['tiers'])
         reason = assignment.get('tier_reason')
         if type(reason) is not str or not reason.strip() or '\n' in reason or len(reason) > 200:
             refuse('a design-proposed tier carries tier_reason, one nonblank line of at most 200 characters')
@@ -156,6 +158,11 @@ def approve(store, custody, authority, request, *, actor):
             refuse('approval epoch or ruling snapshot changed before commit')
         _current_design(custody, request['design'])
         receipt = dict(operands, receipt_id=operation, recorded_at=store._now())
+        if type(request['assignment'].get('tier')) is int:
+            # 05Q (review r2): the tier scale the proposed tier means
+            # something on; under another catalog version it is ignored.
+            from . import cost_tier
+            receipt['tier_catalog_version'] = cost_tier.facts(store)['version']
         if state is None:
             connection.execute('INSERT INTO design_continuations (job_id, epoch, receipt, chains, invalidations) VALUES (?, 0, ?, ?, ?)',
                 (job_id, canonical_text(receipt), canonical_text([r['message_id'] for r in request['rulings']]), '[]'))

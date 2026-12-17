@@ -88,6 +88,8 @@ not additional mandatory containers or speculative completion phases.
 
 ## 2. System shape
 
+**Docker is the source of truth (owner ruling 2026-12-17).** Baton builds on the container engine with trust. Whatever Docker handles or can handle is delegated to it: whether a container exists and in what state (asked by its deterministic name, with Baton's labels as the ownership check), name uniqueness, resource limits (cgroups and `--storage-opt`), stop and kill timeouts, restart policy, removal and health. Baton keeps no parallel record, inference or test machinery for these facts, and does not defend against engine defects or a reconfigured endpoint; those are the engine's and the operator's concern. Baton journals only its own intent (which container it asked for, under which name, for which attempt) and reconciles against the engine's answer. Where the engine's answer cannot be applied (a foreign container holding Baton's name, a legacy start that recorded no name), the owner receives one item naming the exact command.
+
 The trusted host is Python. Provider-specific SDKs, CLIs and model adapters live
 inside worker images and may use their appropriate language. A provider's module
 layout or SDK objects MUST NOT become host protocol vocabulary.
@@ -193,6 +195,9 @@ The API accepts and durably records a valid replacement while the Scheduler is
 stopped or admission is draining. Scheduler availability is not an acceptance
 gate. Invalid authorization, closed Job, foreign Run or changed success criteria
 still refuse. Acceptance is a pending replacement, never a claim of safe dispatch.
+A `--tier` named while the active pool generation is stale is accepted once the
+configured pool has been refreshed and validates, and the successor's dispatch
+waits for that pool's activation (SCH-3c, tiers recorded under an older catalog).
 
 Authority owns the ordered selection and current selected Run. The run store
 owns the successor's frozen contract and admission journal. Reserve inert inputs
@@ -483,6 +488,36 @@ nominated Run (that Run executes the bound revision); each refusal names the
 fix (`job create` a successor and close the old Job). Nothing else in this
 section changes: Job, project, team and labels stay as captured.
 
+Owner ruling 2026-12-16 (Job 05O): labels bundle features and target releases,
+so the owner MUST be able to add and remove a Job's labels after capture. The
+configured `owner_participant` holds `manage-work-labels` (W29400) in the
+deployment scope, where capture and project creation make Jobs, whether or not
+any Job is bound; bound Jobs' scopes also carry it with the other owner grants.
+An existing instance gains that one grant, and no other, from
+`instance upgrade-runtime` (which `just deploy` runs): in the deployment scope
+and in each existing Job's own scope, only where missing, so a revoked owner
+grant stays revoked. On an unchanged runtime the command only adds the missing
+grant. `job label J` and `job unlabel J` take `--instance`, defaulting to the
+command's own like `job cancel`. Acting as the instance owner, defaulted or
+named, passes the installed-owner OS check; the explicit `--authority-store`,
+`--authority-uuid` and `--participant` operands still work. One Job per call,
+any number of `--label`. A missing grant refuses with complete, shell-quoted
+commands for that instance: `upgrade-runtime` then the retry when the owner
+lacks the grant, the owner retry alone when another participant was refused
+and the owner holds it. With no owner configured, the refusal says that
+configuring one is an owner decision (STACK.md reconfiguration) and gives a
+read-only `job labels` command; an unreadable or malformed install
+configuration is reported as such, with the same command. For a store neither
+checked selector identifies, it reports what discovery found, says no
+standalone grant repair exists, and gives `job labels` with that store and
+UUID. Every such refusal prints a complete, runnable command or says that none
+exists and prints a safe read. A half store/UUID pair or both selectors is
+refused before the instance is defaulted or anything is opened, naming what is
+wrong and printing the verb's `--help`. A configured owner name that is not a
+participant is a malformed configuration. The owner route reads the owner's
+grant in the Job's own scope: retry alone when held, upgrade then retry when
+not, the read-only diagnostic when no owner can be determined.
+
 Owner rulings 2026-12-15 (Job 015 review), refining the decision above:
 
 - Revise only while parked. Once a Run is nominated the Job's text is the
@@ -505,6 +540,12 @@ Owner rulings 2026-12-15 (Job 015 review), refining the decision above:
   write transaction after its stopped-and-settled checks and durable intent; a
   rerun finishes an interrupted upgrade. Until then the new runtime reads a
   schema-10 store read-only and refuses to write it, naming the upgrade.
+  Job 05N (2026-12-16) moves the schema from 11 to 12 the same way: the
+  progress-status table and its index arrive only through `instance
+  upgrade-runtime` (10 or 11 -> 12 in one transaction), never as a side
+  effect of an open; until then a schema-10 or -11 store is read read-only
+  (no status) and refused for writing, naming the upgrade; a runtime older
+  than 05N refuses a schema-12 store and `just deploy` names it too old.
 
 Owner decision 2026-12-04 supersedes optional nomination pins: the caller MUST
 supply a full exact Git commit at nomination. Omitted, unresolved, unavailable
@@ -1016,6 +1057,258 @@ Private scratch is runtime capacity, not a third generic artifact role. Explicit
 credential, command-exchange and private-context deliveries have separate closed
 capabilities; they are not arbitrary extra mounts selected by agent input.
 
+**ART-1a. Worker temporary space (owner 2026-12-16, Job 05J).** Every worker
+attempt of every role (implementation, review, integration, research), for its
+provider turn and every verification path alike (ordinary, declared-context,
+reviewer and managed private verification), gets a private `TMPDIR` on disk,
+never on a memory filesystem. The provider's `TMPDIR`, cache home and byte-code
+prefix are one fresh 0700 directory on the attempt's disk-backed per-attempt
+scratch (`/scratch`). The verifier's `TMPDIR` is the manager's second bind of
+the same disk at the fixed target `/scratch-verifier`: a mount point directly
+under the image's read-only, root-owned `/`, so no process sharing the worker's
+uid can rename or replace that pathname; it is proved before the provider runs,
+held by descriptor, re-proved (object and mount identity) before verification,
+and emptied of anything the provider placed there. The managed private verifier's
+`TMPDIR` is its own provisioned `/scratch`. No `TMPDIR` is inside or above a
+credential or provider-home root, and each is exported to the provider and every
+child. NOEXEC RELAXATION: `TMPDIR` permits execution, like the workspace, so a
+build may compile and run programs in its temporary directory; it stays
+`nosuid`/`nodev` where the runtime sets them. The size is the pool's
+`temp-space` setting, default 20 GiB, changed with `baton-v12-stack pool
+set-temp-space --instance I --bytes N` from the next attempt.
+
+THE GUARANTEE, STATED AS WHAT IT IS: polled, best-effort, reserved at admission;
+NOT a kernel quota (ART-5). Between two of the manager's measurements a writer
+can exceed the setting; that headroom is the reserved capacity, not a guarantee.
+A kernel-bounded volume or quota is later work.
+
+ENFORCEMENT IS THE MANAGER'S, THROUGH THE ENGINE (owner 2026-12-16: "workers
+shouldn't do killing... we ultimately don't trust it, manager must do it via
+docker"). Worker-side mechanisms are untrusted and there are none: a worker
+proves at start that its temp space was delivered, refuses if it was not, and
+then runs normally. It measures nothing, signals nothing and records nothing.
+Anything a worker can write is never the record: every reservation, every
+ending, every terminal capacity failure and every stop decision is the
+manager's, held in its Job store.
+
+- RESERVATION. The scheduler reserves an attempt's temp bytes in the same
+  transaction that reserves its stage allocation (and that publishes the
+  exclusion set the decision was made under, SCH-3b): admitted, all commit;
+  refused, the allocation and the reservation roll back together. The
+  reservation is live exactly while that allocation is (reserved or
+  recovery-required). An attempt with no allocation (judgment, analysis) is
+  reserved in the Job store before its runtime and is live until its recorded
+  release. A fresh reservation fits only if the workspace storage's free bytes
+  minus what every other live reservation still holds cover the setting;
+  otherwise admission waits.
+- MEASUREMENT. What a live reservation still holds is its bytes less what the
+  manager measures on that attempt's disk scratch. THE WHOLE SCRATCH IS
+  MEASURED, not the names in it: the scratch is bound writable into the worker,
+  so a temp root renamed, the verifier's still-mounted directory renamed, or an
+  empty directory put in a root's place would hide usage from any measurement
+  by name. The one identity a worker cannot change is the scratch directory
+  itself (its name lives in a parent the worker has no mount of), so the
+  manager pins that directory and counts everything under it; the setting
+  therefore bounds everything the attempt keeps in `/scratch`, its `TMPDIR`
+  included. The measurement follows no link: every directory is opened
+  no-follow relative to its pinned parent, a link is counted as the entry it
+  is, each inode counts once, and a file also linked from outside the scratch
+  is not credited as used. The walk is iterative with one held descriptor
+  however deep or wide the tree is; it returns to a parent by proving the
+  parent's identity, so a directory moved under it fails the measurement
+  rather than leading it elsewhere. Free space is read before and after the
+  measurements and the smaller reading is used; if the two readings still
+  disagree after measuring once more, no usage is credited. Whenever a
+  measurement is uncertain the WHOLE reservation stays held.
+- THE STOP. The manager measures each attached, not yet stopped attempt on its
+  serving read (at most one walk per attempt per 10 seconds) and at every gate.
+  Usage over the reservation is (1) recorded as the attempt's terminal row, with
+  the remedy generated from the manager's own policy, and then (2) answered by
+  ordering the exact container stopped through the engine's ordinary stop: the
+  whole runtime, every process in it. UNMEASURABLE IS NOT A WAY UNDER THE BOUND:
+  after three consecutive measurements that could not be completed the attempt
+  is failed and stopped exactly like an overage (cause: unmeasurable, no
+  command fixes it), and while its usage is unresolved nothing is started or
+  published for it. Any runtime that is not positively stopped is ordered
+  stopped, whatever its axis says (`cancel-requested` and `stopping` included),
+  and a refusal says what was actually done: confirmed stopped, ordered and not
+  yet confirmed, could not be ordered, no runtime was ever requested, or a
+  container MAY exist and was not stopped. A MISSING IDENTITY NEVER PROVES
+  ABSENCE: an attempt whose start was requested and whose runtime identity is
+  not recorded is looked up at the engine by its assignment and stopped if
+  found; only an attempt for which no runtime was ever requested has no
+  container. MEASURING AND STOPPING DEPEND ON NOTHING ELSE: the serving read
+  enforces before it validates the workspace or reconciles runtime state, the
+  stop is composed without either, and what those steps then refuse is reported
+  after the stop, never instead of it. THE ENGINE'S ANSWER IS WHAT IS HONOURED
+  AND IT IS DURABLE: the intent to stop, whether the engine accepted the order,
+  and the engine's own observation of the exact runtime stopped are journalled
+  in the Job store before and after the engine is asked, so they stand across a
+  reconciliation that is refused or unreachable and across a restart. An
+  engine-confirmed stop of the recorded runtime is cessation even while the
+  control store could not be reconciled. A gate
+  that refuses orders that stop BEFORE it refuses, so a
+  caller that never reaches the serving read (a judgment or an analysis
+  dispatches first) cannot leave the container running. A recovery observation
+  of a stale runtime stays an observation and orders nothing. The managed
+  private verifier is host-side already: the host resolves the installed
+  setting at each exec, has no default, refuses before creating an exec whose
+  storage was never prepared, and kills and confirms its own container stopped.
+- THE TERMINAL FAILURE. A temp-space failure is terminal for the attempt and is
+  a Job-store row classified `temp-space`, whose only sources are the manager's
+  own measurement against the reservation and its own failure to measure. No
+  worker text enters it. The row outlives the worker and its scratch. From it
+  alone the manager starts or restarts no runtime, publishes no command (so no
+  later provider turn), and publishes no successful ending. AN ENDING IS
+  MEASURED AFTER CESSATION: every ending driver quiesces through the engine
+  stop, and the moment that stop is confirmed (no writer left) the manager
+  measures, before the seal, the freeze, the proposal, the route and cleanup;
+  bytes written during the stop are seen. The row is asked on every entry of an
+  ending, a replay included. An answered terminal beside the row is refused and
+  the stage shows exceptional with the failure, to be settled by the ordinary
+  ending.
+- DURABLE BEFORE ACTING, AND ONE FINAL MEASUREMENT. Every enforcement fact is a
+  Job-store row written before anything acts on it and read back after a
+  restart or a replay: each unmeasurable read (the consecutive count is the
+  store's, never a process's), the read that closes such a run, the stop
+  intended, accepted and confirmed, the FINAL MEASUREMENT, and what a
+  settlement removed and left. An unmeasurable read the store cannot journal
+  fails the attempt closed at once. A decision the store cannot take at all (a
+  full disk) is left in a manager-owned marker beside the attempt homes (a
+  directory no worker has a mount of) and is written to the store before
+  anything else is decided for that attempt; the marker's existence alone is
+  enough to fail the attempt. THE FINAL MEASUREMENT is the one taken after the
+  attempt's writer positively ceased. Until it is durably recorded (or the
+  third unmeasurable read is) nothing of the attempt is published, settled,
+  removed, released or reported freed, and the evidence stays on disk: an
+  ending that refuses removes nothing. This is one gate for the live ending,
+  its replay, a restarted manager and every recovery, the answered recovery
+  that never stops a runtime itself included: each of them requires the row
+  and takes the measurement if the store has none. A ceased runtime is measured
+  exactly once more by the serving read. An attempt whose runtime was never
+  requested wrote nothing and owes no measurement. KNOWN LIMIT: an overage
+  that is gone before the manager's next measurement is not seen.
+- WRITE ORDERING (owner 2026-12-16). Every state transition is: intent
+  journalled, then the effect, then the durable outcome recorded. A WRITE THAT
+  FAILS NEVER TURNS INTO SUCCESS OR INTO A DIFFERENT REPORTED OUTCOME: the
+  prior safe state holds and the record is written again on later ticks and by
+  a restarted manager over the reopened store. SUCCESS REQUIRES A POSITIVE
+  DURABLE RECORD: a stopped attempt is within its temp space only when the
+  store holds a final measurement that says `within`; "no failure row was
+  found" lets nothing through. A final measurement that says `over`, or a
+  third unmeasurable read, fails the attempt even when its failure row and its
+  marker could not be written -- the failure is derived from that verdict on
+  every read and its row written by the first read the store accepts -- and
+  nothing is removed or released until that row exists. AN ENGINE ANSWER THAT
+  WAS RECEIVED IS PRESERVED: a stop the engine accepted is reported accepted,
+  and a runtime it observed quiescent is measured, whether or not the journal
+  could take the answer; an answer the journal could not take is kept in a
+  manager-owned marker beside the attempt homes and recorded by the first
+  later read the store accepts (if not even the marker could be written, the
+  engine is asked again). It is never reported as a refusal.
+- FAILURE SETTLEMENT. An attempt that failed on its temp space and whose
+  container is confirmed stopped always reaches a terminal cleanup state. A
+  stage's attempt is ended by its orchestrator and a bootstrap attempt by its
+  serving loop. A derived judgment or a failure analysis has neither: its only
+  driver dispatches, and a failed attempt's dispatch is refused. So the
+  manager settles it at that refusal, restartably: it journals the intent,
+  performs the existing settlement of an exact stopped runtime (which proves
+  the runtime stopped and no writer left, retires the container, returns the
+  workspace token and retains every exchange and output byte), and journals
+  the outcome once the cleanup state is terminal. A refusal or a crash part-way
+  leaves the intent; the next ask, a restarted manager's included, resumes it.
+  The settled attempt's scratch is then emptied and its reservation released
+  like any other, so a later admission is not held by it, and a later poll of
+  it names its temp-space failure instead of dispatching again.
+- RECLAMATION. NOTHING IS REMOVED EXCEPT THROUGH THE GUARDED SETTLEMENT PATH
+  below (owner 2026-12-16): there is no earlier or lighter removal, and before
+  an attempt settles nothing in its scratch is removed, by any name. The
+  manager empties an attempt's scratch only when its control
+  store records no possible writer (the runtime was never requested, or the
+  exact container was observed quiescent or destroyed). Reclamation is
+  idempotent and is reached from every ending and recovery act of the worker
+  composition (answered or refused), from a start that refused before its
+  runtime, and from a sweep run before each reservation that reclaims every
+  reservation whose allocation is released (or that never had one and is
+  confirmed stopped and settled, recorded failed to start, or settled before
+  launch), whichever path ended it.
+  `/scratch` IS DISPOSABLE AND IS EMPTIED AT SETTLEMENT (owner 2026-12-16). Nothing that must outlive the attempt is kept there: the
+  candidate, the review, the logs and every piece of evidence are declared
+  outputs, the exchange or the development line, and the manager reads nothing
+  back from a scratch (its own delivery document included). The order is fixed:
+  the final measurement is durably recorded; the attempt settles (its
+  reservation is over: its allocation is released, or an attempt without one is
+  confirmed stopped with its cleanup axis terminal, or ended before any start);
+  the manager empties the WHOLE
+  scratch, whatever its content is called, and leaves the empty directory; it
+  durably records what it removed; and it releases the reservation for exactly
+  those bytes. The emptying is one iterative walk with one held descriptor; it
+  follows no link (a link is removed as the entry it is) and crosses no mount:
+  nothing is removed while a filesystem is mounted at or below the scratch or
+  the mount table cannot be read, and a directory on another device is neither
+  entered nor removed. It runs on the serving loop's tick (at most once per 10
+  seconds) and before each reservation, so it does not wait for a later stage.
+  Before settlement a stopped attempt keeps every byte.
+  HONEST ACCOUNTING, IN THIS ORDER: the removal succeeded; the directory was
+  read back and holds NO ENTRY (an entry that occupies no bytes is still an
+  entry: "zero bytes measured" is not "empty"); and that is durably committed.
+  Only then are the bytes reported reclaimed and THE ACCOUNTING HOLD RELEASED:
+  admission keeps counting a reservation after its allocation is released,
+  after a release that left something, and after a removal whose record the
+  store could not take, until the committed record that its scratch was
+  emptied and read back empty. The release row records the bytes removed since
+  the final measurement and the bytes the manager measured still there. AN EMPTYING THAT FAILS OR
+  IS INTERRUPTED RECLAIMS NOTHING IT DID NOT REMOVE: interrupted before its
+  record, the reservation stays whole and the next sweep runs it again; failed
+  on some entry, the bytes that stayed are recorded with the reason, stay on
+  the storage and so stay counted as used disk against every later admission
+  (free space is read, not assumed), the attempt stays listed with what it
+  keeps, a stage waiting on that space is told which settled attempts hold it,
+  and the manager empties that scratch again on later ticks and after a
+  restart (the remainder is a Job-store fact), recording each pass that removed
+  something or met a different obstacle, until it reads the scratch back empty
+  and has committed that pass. No Baton command removes
+  such a remainder; status says so and names the directory to clear by hand.
+  A NEVER-STARTED attempt whose reservation no allocation will end has one exit,
+  reached from stale recovery: the existing pre-attachment fence ends its
+  assignment at the Authority so no start can commit, the existing unstarted
+  settlement proves positive never-start, and then the reservation is released.
+  Neither age nor a missing runtime id alone releases anything.
+- STATUS. A stage waiting for temp space shows `WAITING` naming the attempts it
+  waits for, with the installed policy (storage, bytes, the complete command)
+  and the actual live reservations (each at the bytes it was made with and what
+  the manager measured it using), read from the Job store, also by read-only
+  status. Space that live attempts occupy, and that ended attempts hold until
+  they are reclaimed, comes back; a shortage it covers is `WAITING`. A stage
+  whose attempt has unresolved measurements, a stop ordered and not confirmed,
+  or bytes left in its scratch after settlement says so, from the same rows.
+  EVERY REMAINDER IS LISTED, whichever attempt left it, with the ABSOLUTE PATH
+  of its scratch as the manager derives it (workspace storage, attempt id) and
+  the reason it is still there NOW: a stage's current attempt and its earlier
+  attempts under that stage; an attempt no stage owns (a judgment, an analysis)
+  under every stage that has not ended, or the last one when all have; and all
+  of them in the reason of a stage that waits for temp space.
+  Only a
+  setting the storage could not hold even then is a `DECISION`. A reader that
+  holds no installed policy says the assessment is unavailable to it. A remedy
+  comes only from manager-owned policy and is printed verbatim as its own
+  command line, apart from every sentence, or the line says that none exists;
+  never a placeholder, never worker text.
+
+Every refusal (including an invalid size or a malformed setting document) names
+the setting and either a complete command with real installed paths and a byte
+value that would be accepted, or states that no supported command fixes the
+condition. Nothing is truncated. A build, verify or review worker whose
+`/scratch`, delivery document or verifier mount is missing or invalid refuses
+before any child; there is no fallback to the 64 MiB `noexec` `/tmp`. Delivery
+proves the scratch is disk that permits exec and makes the verifier directory,
+and the runtime composer refuses a scratch delivered without it. The runtime
+`/tmp` and `/dev/shm` remain small private `noexec` tmpfs mounts for adapter
+bookkeeping only; no tool is directed there. OWNER SPLIT 2026-12-16: the runtime
+composer's refusal of any execution start with no scratch bind at all, guarded
+`TMPDIR` for integration and managed apply, and the research preflight are Job
+05R (requires 05J); 05J delivers build, verify and review workers.
+
 ### Uniform worker response — owner selection 2026-12-04
 
 Every provider role, phase, continuation, retry and outcome MUST receive the
@@ -1224,6 +1517,30 @@ DB-3 through DB-7, REC-7 and OBS-0/OBS-0a continue to apply. This extends SCH-1;
 it does not authorize live execution, deployment or authority cutover. Decision:
 [template-first creation](../../work/records/2026/10/finding-v12-development-coordination-pilot/FINDING.md#2026-10-24t003647z--template-based-job-creation-follows-accepted-retry).
 
+**SCH-1b. Workflow phase names (owner 2026-12-16).** A workflow author names
+each template phase. A template defines a distinct, nonblank display name per
+role; two phases may use the same worker role or provider, and duplicate or
+blank names, and names over 40 characters, are refused at template load
+with the fix. The TUI index progress cell shows at most 12 characters of a
+name, cut with "…"; the detail shows it whole. Registered versions
+keep their frozen bytes (SCH-2n): their names are held beside the frozen
+declarations, not inside them, and a resolution saved before names existed
+remains admissible. The selected template
+phase identity and display name are carried through execution and observation:
+status, the Run detail, the viewer and the TUI (detail and the index progress
+cell) show the template phase name
+(for design-code/2: Design, Design review, Code implementation, Code review),
+not the raw role, while the stage kind and stage id remain the persisted
+identities and command operands, unrenamed. Retries and owner-requested reruns
+keep the logical phase name and increment that phase's attempt independently.
+The owner approval gate stays its own decision line, distinct from any phase
+word. A Run's phase names come from the selection it retained at creation (a
+retry from its lineage's original), never from today's registry, so recorded
+names survive later registry changes and custom templates no longer
+registered. A Run without a recorded template phase name — admitted before
+phase names, or by plain submission — is reported honestly under its
+role-derived label, marked as such, never relabelled.
+
 **Creation on a serving instance (owner 2026-11-26).** The same ordinary
 creation command MUST work whether or not the instance's manager is serving.
 While it serves, that manager is the instance's sole owner: the command MUST
@@ -1382,15 +1699,22 @@ epoch invalidation and exactly-once continuation across the phase boundary.
 
 **SCH-3a. First assignment and continuity (owner 2026-11-30).** Assignment stickiness is per Run. JR-4 governs fresh selection on a replacement Run and carries forward review history and independence obligations. At first assignment for a Run role, consider available project workers satisfying the Run’s allowed profiles and all hard independence requirements. For review, prefer a provider different from the implementer’s. Distinct subscriptions to the same provider count as one provider for this comparison. If only same-provider reviewers are available, select one when the Run permits it. A hard cross-provider requirement waits for a qualifying reviewer. Within the highest eligible rank, select the worker least recently given a new assignment, considering never-assigned workers first. Break an exact tie by ascending stable worker ID. Continuing an existing assignment does not count as a new assignment.
 
-**SCH-3b. Ranking by worker identity (owner 2026-12-16; refines the provider comparison in SCH-3a).** Every worker profile declares an identity: vendor, model family and model. Account and worker ID come from the pool. Each attempt records that identity as configured; a provider-reported actual model is recorded when available, and otherwise the attempt is labelled unconfirmed. For a fresh review assignment, rank each eligible reviewer by its first identity attribute that differs from the reviewed candidate's author, in this order: vendor, then family, then model, then account, then worker. A reviewer differing in vendor outranks one differing only in family, and so on, so the picker mixes identities as far as the pool allows. Within a rank, SCH-3a's least-recently-assigned rule and stable tie-break apply. Hard rules are unchanged: author exclusion, exact profile eligibility, context separation, and a required cross-provider review (`--provider-diversity required` is a floor at the vendor level). A same-vendor pairing is a lower rank, not forbidden, unless such a floor applies. Stickiness for context reuse is unchanged; ranking applies only to a fresh choice. Later work, not part of this rule: a configurable floor and rank, a deliberate exploration share and a pairings report judged by escaped defects (FINDING review-pairing, Job 05C).
+**SCH-3b. Ranking by worker identity (owner 2026-12-16; refines the provider comparison in SCH-3a).** Every worker profile declares an identity: vendor, model family and model. Account and worker ID come from the pool. The model is the model at its reasoning level, `model@level` (owner 2026-12-16, Job 05Q): the same model at two levels is two identities that differ in model. Each attempt records that identity as configured; a provider-reported actual model is recorded when available, and otherwise the attempt is labelled unconfirmed. For a fresh review assignment, rank each eligible reviewer by its first identity attribute that differs from the reviewed candidate's author, in this order: vendor, then family, then model, then account, then worker. A reviewer differing in vendor outranks one differing only in family, and so on, so the picker mixes identities as far as the pool allows. Within a rank, SCH-3a's least-recently-assigned rule and stable tie-break apply. Hard rules are unchanged: author exclusion, exact profile eligibility, context separation, and a required cross-provider review (`--provider-diversity required` is a floor at the vendor level). A same-vendor pairing is a lower rank, not forbidden, unless such a floor applies. Stickiness for context reuse is unchanged; ranking applies only to a fresh choice. Later work, not part of this rule: a configurable floor and rank, a deliberate exploration share and a pairings report judged by escaped defects (FINDING review-pairing, Job 05C).
 
-**SCH-3c. Cost tier and escalation (owner 2026-12-16: "a simple gradient and see how it works").** Every worker profile has a cost tier taken from a model catalog: a versioned data file mapping each model to a tier. Adding a model or a tier is a data change, not a code change. Price sets the initial order only, as the quality gauge until measured evidence exists (owner 2026-12-16). The owner may place any model at any tier by editing the catalog, e.g. a cheap model that proves best at a task. Room is reserved for fit (owner 2026-12-16): a catalog entry may carry an optional `fitted_for` list of task kinds the model suits, and a Job may carry an optional `fit` naming its kind. Both are empty today and have no effect. When fit is defined later, the picker applies, in order: hard rules, then fit, then tier, then SCH-3b identity rank. A strong fit can select a model regardless of tier. The fields exist now so that adding fit later changes data and the picker, not the catalog or Job schema. A Job's creator names its kind at creation (`job create … --fit <name>`), and `job revise` may change it while the Job is parked. A design phase may propose a kind, as it proposes a tier. A name is a short slug. While the catalog declares no kinds, any slug is accepted and recorded. Once kinds are declared, an unknown name is refused, and the refusal lists the declared kinds. The Job detail shows the kind. Initial catalog: 1 cheap and fast (claude-haiku-5-5, GPT-6 Luna); 2 standard (claude-sonnet-5-5, GPT-6.2 Sol, GPT-6.1 Terra); 3 strong (claude-opus-5-5); 4 premium, the most capable, most expensive and slowest (claude-fable-5*, GPT-6.x Astra). A model missing from the catalog is refused when a worker is added, with the fix of adding it to the catalog. A tier reflects both token cost and latency. With subscription logins, cost means plan quota, not dollars. A Job carries a starting tier, from 1 up to the catalog's highest tier. The design phase records it with a one-line reason; a Job without a design phase gets it from its creator. The default is 1, so work starts cheap and fast and escalation catches hard work; an owner override always wins. The owner can retry a Job at a chosen tier in one command (`job replace-run J --tier N`), and a later attempt can be re-tiered without new history being rewritten. The Job index shows a TIER column (current tier, with an escalation marker when it rose), so the owner sees and steers it at a glance.
-- **Implementation:** a fresh implementation attempt uses workers of the Run's current tier. If none of that tier exists in the pool, it uses the nearest higher tier, then the nearest lower one.
+**SCH-3c. Cost tier and escalation (owner 2026-12-16: "a simple gradient and see how it works").** Every worker profile has a cost tier taken from a model catalog: a versioned data file mapping each model at a reasoning level (`model@level`, Job 05Q) to a tier. Adding a model or a tier is a data change, not a code change. Price sets the initial order only, as the quality gauge until measured evidence exists (owner 2026-12-16). The owner may place any model at any tier by editing the catalog, e.g. a cheap model that proves best at a task. Room is reserved for fit (owner 2026-12-16): a catalog entry may carry an optional `fitted_for` list of task kinds the model suits, and a Job may carry an optional `fit` naming its kind. Both are empty today and have no effect. When fit is defined later, the picker applies, in order: hard rules, then fit, then tier, then SCH-3b identity rank. A strong fit can select a model regardless of tier. The fields exist now so that adding fit later changes data and the picker, not the catalog or Job schema. A Job's creator names its kind at creation (`job create … --fit <name>`), and `job revise` may change it while the Job is parked. A design phase may propose a kind, as it proposes a tier. A name is a short slug. While the catalog declares no kinds, any slug is accepted and recorded. Once kinds are declared, an unknown name is refused, and the refusal lists the declared kinds. The Job detail shows the kind. Initial catalog (owner 2026-12-16, Job 05Q; catalog version 2): three tiers, and a tier follows the ACTUAL reasoning level a worker runs at ("it's strong because it runs at high"). 1 everyday, the start tier (Claude Sonnet at any level; Claude Opus at low or medium; GPT-6.x Astra at low, medium or high; GPT-6.x Sol and Terra at any of their levels); 2 strong (Claude Fable at low, medium or high; Opus at high or xhigh; Astra at xhigh); 3 hard (Fable at xhigh or max; Opus at max; Astra at max or ultra). "Default" is never a placement: a worker that names no level runs its model VERSION's default level, and is tiered as that `model@level` pair. So Opus 5.5 (default medium) is tier 1, while Opus 4.6, 4.8 and 5 (default high) and Opus 4.7 (default xhigh) are tier 2; no two rules overlap and none is tried "default first". Haiku and Luna are not placed: they are untiered and never chosen unless an instance overlay places them. Tier numbers are non-negative ordered integers with no fixed maximum: an overlay may add tiers above 3. Tier 0 is reserved: the release places nothing there, an overlay may define it, and it is used only when explicitly asked (a Job's `--tier 0`, a design-proposed tier 0, or an instance `start_tier` of 0), never as the nearest lower tier of a Run that asked for another. A model missing from the catalog is refused when a worker is added, with the fix of adding it to the catalog. A tier reflects both token cost and latency. With subscription logins, cost means plan quota, not dollars. A Job carries a starting tier, from 0 up to the highest tier the instance's catalog places. The design phase records it with a one-line reason; a Job without a design phase gets it from its creator. The default is the instance's start tier (owner 2026-12-16, Job 05Q): the catalog's `start_tier`, the everyday tier, which is tier 1 in the release catalog; an instance's catalog overlay may set its own `start_tier`, which must be a tier the merged catalog places. A Run starts there and escalation catches hard work. A tier below the Run's start is used only when asked: by the Job (an owner `--tier` or a design-proposed tier) or by the instance (a lower overlay `start_tier`). An owner override always wins. The owner can retry a Job at a chosen tier in one command (`job replace-run J --tier N`), and a later attempt can be re-tiered without new history being rewritten. The Job index shows a TIER column (the start tier, the current tier when it changed, an escalation marker when it rose, and the latest implementation attempt's `model@level`), so the owner sees and steers it at a glance.
+- **Implementation:** a fresh implementation attempt uses workers of the Run's current tier. If none of that tier exists in the pool, it uses the nearest higher tier, then, only when the Job asked for its tier, the nearest lower one. When no worker is at or above an unasked start tier, the Run shows DECISION with the cause and its fixes: add a worker at that tier or higher, or set a lower `start_tier` in the instance's overlay and run `pool refresh`. An untiered worker (the catalog knows its model but places its `model@level` nowhere) and an unknown one (the catalog does not know its model) are excluded: neither is ever picked for a fresh or tiered Run, a bound worker that lost its tier is re-picked, and when no eligible worker has a tier while at least one runs a model the catalog knows, the Run shows DECISION naming the overlay entries that place those pairs, the unknown workers, and the `pool refresh` command (one unknown worker never lets such a Run through untiered). A tier-0 worker is a candidate only for a Run whose own tier is 0. Two cases stay untiered and silent, with no tier choice at all: a pool generation activated before 05Q (it froze no catalog) and a Run that reserved a worker before 05C. A third is decided per eligible phase and made visible (review r3): a phase (design, implementation or review) none of whose eligible workers runs a catalogued model has nothing to tier by, so tier selection is not applied to that attempt; the attempt journals `attempt.untiered` (apart from a legacy Run, which has no record), and status, the Job detail and the TIER cell say "untiered: tier selection not applied" with the commands that end it (`pool check`, the overlay file, `pool refresh`). Such a Run is not legacy: every later phase decides again for its own eligible workers, so once a catalogued worker is eligible the phase is a fresh tier choice at the instance's start tier (a review of an untiered attempt uses reviewers at or above the start tier) and never takes an untiered worker such as Haiku or an unasked tier 0. An attempt that enters tiering after an untiered attempt of its phase is a fresh selection whatever its role is bound to (review r4): the worker bound while nothing could be tiered is not sticky, so one the overlay has since placed below the Run's tier does not keep the role. Untiered attempts stay visible when other phases or attempts of the Run recorded tiers: the status keeps them beside the tier (`untiered_attempts`, phases, workers and the fix), the TIER cell adds `+untiered`, and each such attempt's detail says tier selection was not applied. Recovery follows the same rule: the reassignment a held worker's recovery names, and `run reassign-worker` itself, take only a worker the next reservation would keep (tiered, not the reserved tier 0 unless the Run's tier is 0, and for a review at or above its floor; when that reservation re-tiers -- a pending escalation, a restart on a new catalog version, a design tier, entering tiering -- only a worker of the tier it will choose, review r4); another target is refused before it is bound.
 - **Escalation:** after two consecutive no-progress correction rounds, the next fresh implementation attempt moves one tier up. A round counts as no progress when it repeats the previous round's findings, returns an unchanged candidate, or the attempt fails without a candidate. An unchanged candidate escalates immediately, one tier up, instead of taking the correction-round hold of Job 054 (owner 2026-12-16). Only at the highest tier does it hold for the owner. At the highest tier, the correction-round allowance and owner hold apply unchanged.
-- **Review:** a fresh review assignment uses a reviewer whose tier is at least the tier of the attempt being reviewed; SCH-3b ranks within that set.
+- **Review:** a fresh review assignment uses a reviewer whose tier is at least the tier of the attempt being reviewed; SCH-3b ranks within that set. An untiered or unknown reviewer meets no floor and is never picked for a tiered Run (05Q). When the reviewed attempt's tier was recorded under another catalog version (or it has none), the two are never compared: the review's floor is the instance's start tier, so an untiered, unknown or unasked tier-0 reviewer is not picked for it either.
 - **Recording:** each attempt records its tier and why it was chosen (start, escalation or owner), and the Job records its starting and final tier.
 
 Tiers never override hard rules or the SCH-3b floor, and stickiness for context reuse is unchanged. Escalating to a new worker starts a fresh context.
+
+**SCH-3c reasoning levels and the start tier (owner 2026-12-16, Job 05Q).**
+- **A worker is a model at a reasoning level.** `pool add-worker` (and `pool compose-worker`) take an optional `--reasoning-level LEVEL` next to `--model`; `--reasoning-level` with a precomposed `--worker FILE` is refused (recompose it). The provider selection carries it as the optional member `reasoning_level` (omitted when unset, so an existing selection keeps its bytes and digest, and an unset option is not part of a request receipt's operands, so a receipt from before the option still replays), and the adapters pass it on every fresh and resumed turn: Codex `-c model_reasoning_effort="LEVEL"`, Claude `--effort LEVEL`, after the model argument. An omitted level is the provider's default level, and the worker is that pair; status and `pool check` show it as `model@level`, distinguishing a configured level from the provider's default. A level is what Baton requested: no provider confirms the level it served, so attempt detail says "not confirmed by the provider".
+- **Levels are shipped, version-specific provider facts.** The release catalog's `levels` list names, per provider and model pattern (first match), the levels the model supports and the provider's default. It is matched on the worker's provider and model, never on a family, so an overlay relabelling a family cannot grant a level; an overlay may not carry `levels`. Release facts: Codex gpt-6.3-astra and gpt-6-astra low, medium, high, xhigh, max and ultra, default medium (`codex debug models`); Claude (Claude Code `--effort`, model configuration documentation) Fable 5.2, Opus 5.5, Sonnet 5.5 and Haiku 5.5 low, medium, high, xhigh and max, default medium; Opus 4.7 the same levels, default xhigh; other Fable versions, Opus 5, Sonnet 5 and Opus 4.8 the same levels, default high; Opus 4.6 and Sonnet 4.6 low, medium, high and max (no xhigh), default high. A model with no fact takes no level. A level, and the vendor of the entries naming the worker's model and pair, are validated when a worker is composed, added, checked (`pool check`, with `--instance` or `--inputs`), activated and selected for a Job (every selected worker, whatever the Job's diversity policy), never by calling a provider. `pool compose-worker` checks the vendors against the instance's catalog before it writes its document, and `pool check --inputs` reads the overlay beside the inputs document's own `state_root`. Every refusal prints the complete command to run, operands quoted, or says plainly that none can be printed and which operand is unavailable (a precomposed `--worker` document does not record the compose-worker operands that wrote it; a design worker is not composed by `pool add-worker`; which model replaces a refused one is the owner's choice); no recovery line carries a placeholder. An unlisted explicit level is refused naming the supported levels and the complete command to rerun with one; a model with no fact refuses any level, saying to omit it, as no other fix exists in that release. The Claude flag is documented but not yet qualified against a retained exact-build help (as the service tier is), so a build lacking it fails at its first turn.
+- **A tier belongs to the pair, follows the actual level, and is never derived.** An entry `MODEL-GLOB@LEVEL-GLOB` places the pairs both globs match at its tier; an entry without `@` places the model at every level (also a level the release does not know); an entry with `"tier": null` gives a model its identity and no tier. The catalog never keys on "default": an omitted level is first resolved to the model version's default level from the release's `levels` facts and then looked up as `model@that-level`, and a pattern `MODEL@default` is refused on load, naming the level pattern or the bare model to write instead. A model version with no `levels` fact has an unknown default: only a bare pattern places it (its pair is shown as `model@default`, and the overlay entry Baton prints for it is the bare model). Tiers are never computed from a level's rank or a model's version, since an older model at its highest level may match a newer one at medium; overlay entries may therefore interleave across models (e.g. `gpt-6-astra@max` at the tier of `gpt-6.3-astra@medium`). A pair no entry places is untiered: it is accepted, never picked by tier, and `pool add-worker` and `pool check` print the overlay entry that places it and the `pool refresh` that applies it; a pool whose implementation workers include a catalogued model but no tiered one is not ready to schedule, and `pool check` prints the entries to add.
+- **The start tier.** The catalog's `start_tier` (release: 1, the everyday tier) or the instance overlay's own is where a Run starts when its Job names no tier. The effective start tier, declared by the overlay or inherited from the release, must be a tier the merged catalog places, else the catalog read is refused naming the file to correct (an overlay that re-places every pair of the release's start tier must name its own); nothing clamps or substitutes it. A lower tier is used only when a Job asks or the start tier is set lower, and the reserved tier 0 only when it is the tier asked for. The catalog version, start tier, placed tiers and the instance's selector and overlay paths are frozen in each pool generation (`catalog`), so a reservation reads no catalog file; `pool check` reports a pool with no implementation worker at or above the start tier as not ready. The Run's status carries the start tier and the `model@level` its latest implementation attempt ran; the index's TIER cell shows `START→CURRENT↑ model@level` (the arrow part only when the tier changed).
+- **Tiers recorded under an older catalog.** The tier numbers of rc.9's catalog (version 1: 1 cheap and fast .. 4 premium) mean something else on version 2. Every Run and attempt tier record carries `catalog_version`; a record without one is version 1. Status, attempt detail and history show a tier of another version as `N (catalog vV)` and the TIER cell adds `(vV)`; current-version tiers are shown with their names (1 everyday, 2 strong, 3 hard). A Run whose latest tier record is of another version restarts at the start tier of the current catalog on its next fresh implementation attempt (recorded as a start). Tiers of two versions are never compared (review r2): an owner `--tier` and a design-proposed tier are recorded with the catalog version they were named under and one of another version is an obsolete override, ignored; review-round and unchanged-candidate records carry the version too, so a no-progress streak, the "below the top tier" test of an unchanged candidate and the review floor only ever use records of the current version (a version-1 attempt's unchanged candidate takes Job 054's hold, and its review's floor is the current start tier). An owner `--tier` is validated and recorded against one scale, read before the command changes the Job: the instance's catalog, which an active pool generation normally froze exactly. The scale's identity is the configured pool generation, never the tier list alone (owner ruling, review r5): a configuration change that moves a model to another tier while version, start tier and tier list stay the same (Sonnet from tier 1 to tier 3) mints another generation and takes the same refresh validation and dispatch hold as a tier-list change. A stale active generation (activated by an earlier build, or before an overlay edit) is not an acceptance gate (JR-2; review r4): once `pool refresh` has re-derived the configured pool, the command validates that configured pool as start would (nothing is activated or written), accepts the tier against its scale and records it with the generation it waits for (`awaits_generation`); until that generation is active no Run of the Job reserves a worker -- it shows DECISION saying the stack must be restarted -- so the tier is neither applied on the stale scale nor dropped, and the receipt says so (`tier_awaits_pool_generation`). Only a configuration not yet refreshed refuses, naming the `pool refresh` command; the stack need not run for the rerun. A request that already recorded its tier replays that record before today's catalog is read (One retry identity, §15), so an overlay edit never refuses or re-tiers a completed request. Every selection filters obsolete history: the latest owner tier of the scale in force, and only the Run's tier records of that scale. An attempt's review floor and its basis (`floor`, `floor_basis`) are kept in the status document, and the start-tier fallback is said as such in current and earlier attempts. A catalog that places no model at any tier is refused on load, and a pool generation's frozen catalog must name at least one placed tier with its start tier among them. Owner and design tiers are checked against the tiers the active pool generation froze (design approval reads nothing else), and a worker of a generation activated before 05C takes its vendor from a constant, so no reservation or approval transaction reads a catalog file. The status document keeps `catalog_version`, `model` and `level_basis` for the current attempt (`attempt_tier`) and for every earlier one (`attempt_tiers`, by attempt id), and the attempt history renders each. Nothing recorded is rewritten.
 
 **SCH-3c clarifications (copilot 2026-12-16, recorded in FINDING review-pairing; the owner may override).**
 1. **Catalog.** One model catalog file maps a model to its vendor, family, tier and `fitted_for` (`v12/python/src/baton_v12/job_manager/model-catalog.json`, bundled with the release). `pool add-worker` requires `--model`. It refuses a model the catalog does not know, and the refusal names the entry to add to the instance's catalog overlay `<instance>/config/model-catalog.json` (never the release catalog). The identity is resolved from the catalog when the pool is activated and frozen in that pool generation. The provider selection document and its digest are unchanged. **Instance overlay (owner-pinned, 05C review rounds 1 and 2):** the release catalog lives inside the installed runtime, which must not be edited, so each instance may carry its own overlay at `<instance>/config/model-catalog.json` with the same schema. Its entries override or extend the release catalog by pattern (overlay entries match first): they may set tier, family, model and `fitted_for` and add new models, and its `kinds`, when present, replace the release's; it is validated on every read. **Vendor is not overridable:** vendor decides required reviewer diversity (SCH-3, §11), so the overlay may not carry `providers`, and every catalog entry (release or overlay) that resolves a worker must name the vendor the release `providers` map gives the worker's adapter provider (for an unmapped provider, the release entry's). Otherwise activation, `pool add-worker`, `pool check` and creation refuse, naming the entry to correct; a relabelled or catch-all (`"*"`) entry therefore cannot move any worker across vendors. Creation computes vendor from the release alone, so it always agrees with the identity frozen in the pool generation. An unknown-model refusal names that file and the command that applies it. **Re-minting:** because identity and tier are frozen in the pool generation, a new runtime or an overlay edit changes the pool document. `instance upgrade-runtime` (and so `just deploy`) re-derives the configured generation as an image upgrade does, and `pool refresh --instance I` does the same after an overlay edit; `pool check` reports a stale configured generation with that fix, and start's generation refusal names it.
@@ -1398,11 +1722,11 @@ Tiers never override hard rules or the SCH-3b floor, and stickiness for context 
 3. **Account.** A worker's account is its credential-source reference.
 4. **Unknown model.** A worker whose model the catalog does not know counts as the same as any author in family and model: it gets the lowest rank. Its vendor is still its provider's, so a known vendor difference still ranks first (a deliberate refinement of the literal rule, kept so a provider-only legacy pool keeps its cross-vendor preference; coordinator 2026-12-16). It has no tier, so the tier choice never picks it. `pool check` lists it.
 5. **Existing data.** Identity is derived when a pool is activated, from each worker's provider contract. Nothing persisted is rewritten. A worker of a pool generation activated before this rule has its provider's vendor and an unknown family and model, so a frozen Run's required diversity keeps its meaning.
-6. **Catalog matching.** Patterns are globs matched against `--model` with any `[...]` suffix stripped; the first match wins. Initial tiers: 1 `claude-haiku-*`, `gpt-6*-luna*`; 2 `claude-sonnet-*`, `gpt-6*-sol*`, `gpt-6*-terra*`; 3 `claude-opus-*`; 4 `claude-fable-*`, `gpt-6*-astra*`.
+6. **Catalog matching.** Patterns are globs matched against `--model` with any `[...]` suffix stripped; the first entry whose model glob matches gives identity, and the first entry placing the pair gives the tier. A pattern with `@` also matches the worker's level (05Q). A bare pattern places every level; no pattern names `default`. Initial tiers (version 2): 1 `claude-sonnet-*`, `gpt-6*-sol*`, `gpt-6*-terra*`, `claude-opus-*@low`, `@medium`, `gpt-6*-astra*@low`, `@medium`, `@high`; 2 `claude-opus-*@high`, `@xhigh`, `gpt-6*-astra*@xhigh`, `claude-fable-*@low`, `@medium`, `@high`; 3 `claude-opus-*@max`, `gpt-6*-astra*@max`, `@ultra`, `claude-fable-*@xhigh`, `@max`; untiered `claude-haiku-*`, `gpt-6*-luna*`.
 7. **Escalation and stickiness.** Escalation is an intended exception to implementation stickiness: it rebinds implementation to a worker of the new tier. A bound reviewer below the new tier is re-picked, and the re-pick is recorded. A bound reviewer at or above it stays bound for context reuse.
 8. **Design-proposed tier.** A design proposal may carry an optional `tier` and `tier_reason`, recorded when the design is approved. An owner `--tier` given at creation or replace-run always overrides it.
-9. **No cheaper workers.** A pool whose workers are all tier 4 runs every Job at tier 4 until cheaper workers are added. `pool check` says so plainly.
-10. **Escalation mechanics (coordinator 2026-12-16).** An unchanged candidate below the Run's top tier is recorded and gets one review instead of the Job 054 hold; that review's correction round opens the next implementation attempt one tier up. A round makes no progress when its changes-requested findings have the same content digest as the previous changes-requested verdict of the Run, when it returned an unchanged candidate, or when its attempt was abandoned without a candidate. "One tier up" is the next higher tier present among the Run's eligible implementation workers, and "the top tier" is the highest present; the correction-round allowance and its hold are unchanged at every tier. A Run that reserved a worker before this rule stays untiered and keeps its frozen meaning (no tier choice, no review floor). A replacement Run starts at the owner's tier, else its design's, else 1. Every record is journalled in the Job store (no schema change): the Run's tier records (start, design, escalation), each attempt's tier and why, each round's findings digest, the owner's tier and the Job's `fit`. `job create`/`job revise --tier N --fit KIND` (parked) and `job replace-run --tier N` record the owner's tier for the Job; the Job status carries `cost_tier` and `fit`, each phase its attempt tier, and the index shows TIER (blank for an untiered Run).
+9. **No workers at the start tier.** A pool with no implementation worker at the start tier runs every Job at the nearest higher tier present, and `pool check` says so plainly; a pool whose implementation workers are all below the start tier is not ready (`pool check` names the fixes), since a lower tier is used only when asked.
+10. **Escalation mechanics (coordinator 2026-12-16).** An unchanged candidate below the Run's top tier is recorded and gets one review instead of the Job 054 hold; that review's correction round opens the next implementation attempt one tier up. A round makes no progress when its changes-requested findings have the same content digest as the previous changes-requested verdict of the Run, when it returned an unchanged candidate, or when its attempt was abandoned without a candidate. "One tier up" is the next higher tier present among the Run's eligible implementation workers, and "the top tier" is the highest present; the correction-round allowance and its hold are unchanged at every tier. A Run that reserved a worker before this rule stays untiered and keeps its frozen meaning (no tier choice, no review floor). A replacement Run starts at the owner's tier, else its design's, else the instance's start tier (05Q). Every record is journalled in the Job store (no schema change): the Run's tier records (start, design, escalation), each attempt's tier and why, each round's findings digest, the owner's tier and the Job's `fit`. `job create`/`job revise --tier N --fit KIND` (parked) and `job replace-run --tier N` record the owner's tier for the Job; the Job status carries `cost_tier` and `fit`, each phase its attempt tier, and the index shows TIER (blank for an untiered Run).
 
 
 Owner selection 2026-12-02: an unpinned Run MUST freeze its registered project
@@ -1445,6 +1769,10 @@ honestly. Private retained directories are not implicit inputs for later Runs.
 Existing allocations keep their original identities and recovery obligations;
 new policy affects new admissions. After worker failure, offering the assigned role to another worker requires
 explicit owner reassignment under SCH-3a and safe resolution of the old offer or execution.
+
+**SCH-6a. Worker lock (owner 2026-12-16, Job 02Y).** The operator may lock one worker (`pool lock W --instance I --reason TEXT --request-id ID`) or every worker that delivers one account (`pool lock --account ACCOUNT ...`), for an exhausted subscription or a provider outage, and release it with `pool unlock W` / `pool unlock --account ACCOUNT` (`--instance I --request-id ID`). The lock is instance state, journalled in the instance's one Job store, so it covers every team and project of that instance (never another instance). It survives restart and replays by request id; reusing an id with other operands is refused. An account lock is recorded as an account lock: it may be taken before the account's first worker exists, a worker added later on that account is locked too, and unlocking the account leaves a worker's own lock in place. Each lock records its free-text reason, instant and authenticated owner. A locked worker gets no new admission, bound or not; its live allocations finish, and the lock receipt names each live stage with the existing `run settle-attempt` and `run reassign-worker` commands that move it off. Reassignment onto a locked worker is refused. A ready stage whose bound worker is locked, or whose every eligible worker is locked (others closed or retired), is a DECISION (05B) naming the lock and its `pool unlock` command, plus `run reassign-worker` for a bound role; it is never QUEUED or WAITING. Status, `pool check` and the TUI workers page show LOCKED with reason, time and who locked it. Status classifies a stage over the same eligible set reservation uses, including the serving deployment's exclusions: the scheduler keeps ONE current, versioned exclusion set per stage (a change, a reversal or clearing it is the next version; an unchanged set writes nothing). A reservation publishes its set inside its own writer transaction, with its admission or, for a refusal, with an observation of that refusal before the writer lock is released, so sets commit in decision order: a concurrent publisher cannot starve admission, an older refusal never overwrites a newer decision's set, and a failed publication never masks the refusal. A printed command is one act, runnable verbatim and safe to paste: the installed executable, the instance's selector, real operands, shell-quoted, and a request id derived from that act (a reassignment's from the binding's current revision, so a later move is a new id); alternatives are never joined into one line with `;` or `|`, but listed and shown one per line, and the steps one worker needs together (every lock holding it, and its closure where closure stops it; a bound role or an addressed answer needs the unlock alone) are joined with `&&`. Display never escapes a command; a viewer too narrow for it splits it only between shell words with ` \` continuations, and when even one quoted word is wider than the screen it hard-wraps the command at the screen edge, by display cells (wide characters count two, combining marks none), under a note saying it is one command whose lines join with nothing between them. An addressed answer is never offered a role reassignment. A request id reused with other operands is refused with the same requested command under a fresh id. Where no supported command exists, or the store is not inside an installed instance so none can name it, only the explanation is printed; the stage is still a DECISION with its cause. A lock is not a pool generation: unlocking recomposes and recertifies nothing. A lock never touches the broker, its token refresh or any credential. Not part of this rule (parked): automatic locking on observed exhaustion, and permanent cancellation of a subscription.
+
+**SCH-6b. Account pause for one instance (owner 2026-12-16, Job 05U).** To conserve a subscription that several instances and the copilot share, the operator may pause one broker account for one instance (`account pause ACCOUNT --instance I --request-id O`, optional `--reason TEXT`) and end the pause with `account resume ACCOUNT --instance I --request-id O`, without stopping the instance, removing or re-accounting a worker, or removing the account. The pause is that instance's scheduling state, journalled in its one Job store with the authenticated owner and instant, so it survives restart, is safe while the stack is serving, and never touches the broker root, a credential, the registry or another instance. It replays by request id; an id reused with other operands is refused with the requested command under a fresh id. Pausing a paused account and resuming an unpaused one change nothing and say so. A pause is recorded for the account, so a worker added later on it is covered. While an account is paused, no new attempt is admitted on a worker that delivers it, bound or not; attempts already running finish normally and nothing is recomposed. A pause is a WAIT, never a decision, because the account exists and one command frees it: a ready stage whose only candidates (its bound worker, its addressed reviewer, or every worker open to a first assignment) are paused shows WAITING with `account <A> is paused`, who paused it and when, and the exact `account resume` command, in status, the viewer and the TUI; it is never DECISION and never a silent QUEUED. When other candidates exist the scheduler uses them under its unchanged rules (independence, required provider diversity, tiers, SCH-3b rank), and may then legitimately wait for their capacity; that wait names each paused account with its resume beside the capacity cause, because either frees it. A worker that is both paused and locked is locked (SCH-6a decides); a stage with a merely paused candidate waits, since resuming is enough. `account list`, `account check`, `pool drain-status` and the TUI workers page show PAUSED with actor, time and the resume command; a pause is the operator's choice and is never counted as an account fault. The installed `job status J` lists, for the Job's current Runs (read from the Authority's Run selection whether or not a nomination exists, so a replacement Run is read; the nomination is never used in its place, and a selection that cannot be read is reported as UNKNOWN with the command that lists every Run, never as no wait), each phase that waits on a pause (`waiting`: the Run, WAITING, `account <A> is paused`, the resume command), and a Run whose design is approved but whose code phase waits on a pause reads WAITING, not "design approved". ACCOUNT is the broker account, not a label: a worker's credential reference may be an alias and a worker composed without a provider contract carries no pool identity, so the canonical broker accounts of each configured execution (every pool worker, the analysis worker and each judge; the broker directory its registered source lives in) are resolved outside the store and frozen in the Job store journal by the serving deployment when it composes and by every fresh pause; the pool document and its generation do not change. A mapping that cannot be resolved (no registry, an unreadable registry, an unregistered reference) refuses a fresh pause before anything is recorded, naming every such worker and reference with its own remedy. The remedy is proven or it is not a command: `account add REFERENCE` is named only where it would write exactly the missing `operator-file` reference into the one registry that worker reads (it answers already registered when the account's directory is registered under another reference, and it writes one registry); otherwise the refusal says that no supported command resolves the mapping and what to do (remove and re-add a pool worker; correct the deployment for an analyst or a judge). A worker frozen with an unresolved mapping is held by every open pause, as its own cause with its own fix. Every fresh physical attempt (ID-4) passes the pause at its own admission (owner 2026-12-16, round 3). An attempt that takes no pool reservation of its own (a recovery analysis, a derived-result judgment, and a managed integration preparation child, which runs inside its parent stage's reservation and is still its own attempt) passes one journalled admission in the same store before anything of it exists: a pause recorded first admits nothing and is a WAIT naming the resume; an admission recorded first is a running attempt that finishes. That admission binds the role, the actual worker id and the canonical broker accounts as resolved at that moment. One selection, proven per delivery (owner 2026-12-16, round 4): an attempt's canonical account selection is decided once and journalled, by that admission for an unpooled attempt and by its reservation for a pooled one (the worker's mapping frozen when the reservation was journalled; a reservation older than any frozen mapping binds its first delivery). Every delivery, pooled or not, asks the same gate again with the worker's mapping as the registry resolves it at that moment, and the credential it materializes is held to the journalled selection pair by pair, in the same registry read that selects the source (owner 2026-12-16, round 6, replacing round 5's per-reference rule). The gate binds each `(provider, reference)` pair the worker selects to the exact target its own just-validated registry read resolved: the broker account; for a plain source the real path and the device and inode of the file (which file it is, never a byte of it); or unresolved. That binding is journalled with the selection (member `bound`); a pooled attempt's selection is its reservation's and is journalled, with the binding, by the first delivery pass that validates it. The reader must then find, for the pair it is asked for, the same broker account, or the same real path and the same file by the device and inode of the descriptor it actually opened. So neither an alias re-pointed after the admission (to another account, to the account of another reference of the same worker, between a brokered and a plain source, or behind a reference name another provider also uses), nor one plain file replaced by another, nor a frozen snapshot that disagrees with the registry can deliver anything else. A pair the registry no longer names, a pair the selection never bound, an admitted plain file that is gone, and a registry that is missing or unreadable are the same change and are held, not ended. Only a pair bound as unresolved that still resolves to nothing remains the reader's ordinary refusal, by the exact pair; if it comes to resolve it is held until the selection is decided again. That second decision obeys the merge rule (owner 2026-12-17, round 7): it may only give targets to pairs the journalled binding holds as unresolved. It is made only when the pass names exactly the journalled pairs and every pair journalled with a target still has that identical target, and it journals the journalled binding with only the formerly unresolved pairs replaced; otherwise nothing is decided again and the pass is held (a binding of no pair is a binding (owner 2026-12-17, round 8): it is journalled as an empty list, never as no binding; whenever the selection journalled a binding, a later pass's binding is compared with it as a map in which a missing or empty binding names no pair, at the gate, at the second decision and at the read, so a read that finds no pair is a change of every journalled pair, is held, and never discards an admitted target such as the plain file's path and inode) with every changed pair stated, so a redirected account or a replaced plain file is never adopted together with a pair that newly resolves. Every later pass of the gate is held to the same binding, so a change the accounts as a whole do not show is one stable wait that names each changed pair, what it was admitted as and what it resolves to now. A selection journalled without a binding is never rewritten and is held to the binding of the gate's own read of that pass. A plain file the owner rewrites in place keeps its inode: that is the owner's own update and is accepted (owner 2026-12-17). No credential hold is a dead end (owner 2026-12-17, round 7; cancel is the acceptable worst case): the hold at the read and the hold at the gate, including a rotated plain file whose admitted inode is gone, a plain file that was absent when the attempt was validated, and an admitted file that vanished, each state both exits in the hold itself, in its journalled record and in the Run's WAITING view: restore the admitted target (the proven command, or the plain statement that no supported command restores it and what was admitted), or cancel the held Run and re-run the Job, as two complete commands (`job cancel J --run R --instance I --reason ...`, then `job replace-run J --instance I --expect-run R --request-id ID --reason ...`) that name the instance, the Job and the held Run and replay when pasted twice. The cancel names the Run it was printed for (owner 2026-12-17, round 8), so pasting it again after the Job was re-run answers the old Run's cancellation and never reaches the successor Run. Commands never travel inside prose (owner 2026-12-17, round 8): the journalled record and the status cause carry the exits as a structured list `exits` of `{label: restore | cancel | re-run, command, text}`, where `command` is one complete shell command or null and `text`, like the cause's `detail`, is prose with no command in it; every reader prints each command verbatim on its own line (as it prints a `fix`) and may escape only prose, so a command quoted for a selector containing an apostrophe or a space pastes and parses exactly as printed. A refusal in that read is journalled there, with what the reference resolves to now and the proof that no byte was delivered, before the hold is raised; the held attempt keeps its launch document and is asked again. Cleanup, recovery or adapter construction that reaches an attempt whose runtime never started materializes no credential at all. A journalled launch intent does not skip this: only a runtime the control store already holds, which is positive durable evidence that the delivery happened, is not asked, because nothing is delivered to it again; a crash after the intent is asked like any other delivery. A role, worker or account mapping that differs from the selection is refused before anything is prepared or delivered. The one selection that may be decided a second time is one that bound an unresolved mapping, which delivers nothing: when it resolves, it is decided once, against the pauses open then. Every refusal of this gate, a pause or a changed mapping, before or after dispatch, is an ordinary wait and never an ending. It journals proven non-delivery and a diagnostic that the Run shows as WAITING in the status document, `job status`, the viewer and the TUI with the admitted and the actual identity and its remedy: a command proven to restore the admitted mapping, or the plain statement that no supported command does and what to restore. The next ask that passes journals the clearance before it delivers, so the diagnostic ends with its cause and the attempt continues. A recovery analysis whose delivery was refused after its dispatch intent is therefore not an unknown launch: on that proof the recovery pass re-enters the same execution, and at its Job deadline it ends as the owner's `analysis-expired` item saying that nothing was delivered. A repair command's request id is fresh for each recurrence (the first id of that repair with no kept receipt), so a reference that goes missing again is never answered by replaying the receipt of its last repair; and `account add` and `account remove` re-freeze the workers' accounts in the Job store journal, so a worker held for an unresolved mapping is released by its repair without a restart. A refused admission records, in the refusal's own transaction, what the attempt waits on; while a pause still holds it and the attempt is still owed, the Run shows WAITING with `account <A> is paused` and the exact resume on the phase it belongs to (the failed phase for its analysis, the integration phase for a judgment or a preparation), in the status document, `job status`, the viewer and the TUI. That observation is derived on read from the pause journal, never from a refusal's prose, and a resume ends it with no further write. A recovery analysis still counts its queue time: at its Job deadline it ends as the owner's item, paused or not (REC-8). WAITING is decided over the eligibility reservation itself uses (deployment exclusions, a tier re-pick, an addressed answer regardless of binding and closure, locks, closure, and an underway Run during a drain), also in a Job-scoped read. A WAITING observation publishes its causes as a list, each with its own fix, and renderers show every cause with its own command. The instance selector a refusal prints is resolved before the reservation transaction opens (DB-1). Request ids are one namespace across every `account` verb: `pause` and `resume` refuse an id a file-receipt verb used, and a fresh `add`, `remove` or `refresh` refuses an id the Job store journal holds (and refuses when that store exists but cannot be read, or when its path cannot be shown absent: an inaccessible path is said apart from an absent store and is never read as one); each names the requested command under a fresh id. Two different verbs first using one id at the same instant are not serialised against each other: request ids are random UUIDs (owner ruling 2026-12-16). Only a fresh pause reads the registry, so registry damage blocks neither resume nor a replay. Not part of this rule (parked): pausing automatically on observed exhaustion, a pause that expires by itself, and one pause spanning several instances.
 
 A stopped instance may explicitly replace one configured provider worker’s image and CLI build while retaining its Runs. Match the selected image’s installed adapter and entrypoint to the provider contract. New admissions for affected stages use the selected worker profile. Existing attempts remain bound to their original generation, and an interrupted replacement is safe to retry. A reserved or recovery-required allocation on the selected worker holds replacement before any write and identifies the stage and attempt to the operator. Other workers keep their configured images.
 
@@ -2349,6 +2677,30 @@ hold is current only while its bound episodes are live), `run thread ruling R`
 spent zero allowance now holds visibly instead of only declining. See
 [operator guide](STACK.md#correction-round-holds).
 
+**Correction receives the complete review (Job 05H; owner 2026-12-16).**
+Every implementation attempt that answers a `changes-requested` verdict (a
+correction round, a restored conversation, a retry of either, and the owner's
+continue after a correction hold) receives that verdict's findings text and
+every attachment its review response listed, read-only beside the task, from
+the review attempt's sealed response custody and each bound by SHA-256 digest
+in a journalled index (`correction-attachments.json`). The prompt names each
+file, where to read it and its digest, and asks the implementer to answer every
+finding as fixed or disputed with its reason in
+`attachments/correction-answers.md`. The bounds are the uniform response
+contract's; past them delivery refuses with its fix and never truncates. A
+review whose findings cite an `attachments/...` file its response does not list
+is refused at publication with the fix the reviewer's repair turn can make.
+The attachments are journalled before the findings and before a restore's
+binding, and findings are never delivered without the index. Absence of
+attachments is legitimate only when the journal positively says the attempt's
+correction was composed before this rule (its findings delivery or restore
+binding is journalled and no attachments delivery is): that attempt keeps its
+findings-only prompt and continues across the upgrade. Every other input root
+or binding lacking the index refuses before launch, naming the exit filled in
+for its Job and Run: `job cancel J --reason <reason>` then `job replace-run J
+--expect-run R --request-id <id> --reason <reason>`, the request id derived
+from the refused attempt.
+
 **Proposal for owner decision — provider failure classification (not selected).**
 Prefer a typed faulted exchange for a positively observed provider deadline kill
 with no usable response, and for a positively identified authentication failure
@@ -2614,7 +2966,7 @@ future TUI. Their shared read model owns interpretation and freshness; readers
 do not independently collect Run activity. The selected first increment reuses
 existing schemas and sources, keeps CLI execution and existing service-health
 checks, and adds no telemetry collector or TUI. Snapshot observations at least
-15 seconds old are stale, independent of UI refresh frequency. Reads do not
+30 seconds old are stale (owner 2026-12-16; was 15), independent of UI refresh frequency. Reads do not
 refresh timestamps; publication time does not refresh old activity. Preserve
 attempt attribution, known zero versus unknown, and distinct snapshot/activity
 ages. This selects Option A, not the original full-envelope migration or later
@@ -2734,7 +3086,10 @@ the pool, or only closed/retired workers) and the commands that resolve it.
 Nothing may sit silently stuck. Creation and `job schedule` refuse a selection
 whose review no eligible worker could ever take, naming the fixes (change or
 drop `--review-profile`, add a reviewer of another provider, or
-`--provider-diversity preferred`). Busy capacity remains WAITING.
+`--provider-diversity preferred`). Busy capacity remains WAITING. A ready phase
+whose only candidates deliver an account paused for this instance (SCH-6b, Job
+05U) is WAITING too, naming `account <A> is paused` and the exact
+`account resume` command.
 
 Run headlines aggregate the published phase facts. Failure has first priority,
 then a pending owner decision (with its cause on the following line), a recorded
@@ -2818,7 +3173,34 @@ exception (`instance VERB`, `scheduler drain|resume|drain-status`).
 **One retry identity, 2026-12-15 (Job 035; owner RULINGS 2026-12-13).** Every
 owner and operator command that takes O spells it `--request-id O`, with one
 help text: a fresh UUID you generate; the same id with the same arguments
-replays the original result; the same id with different arguments refuses. The
+replays the original result; the same id with different arguments refuses.
+Replay comes before current-state validation (Job 05Q, review r4): the command
+authenticates its owner, then reads the request's own receipt, and only a
+request not yet recorded is checked against present configuration. A completed
+`job create`, `job revise` or `job replace-run` carrying `--tier` therefore
+replays with the tier it recorded even after the instance's model catalog or
+overlay changed; the same id with another `--tier` refuses.
+One request id, one complete request (owner ruling 2026-12-16, Job 05Q review
+r6; it replaces case-by-case matching). For `job create`, `job revise` and
+`job replace-run` the owner is authenticated and the id is then matched by
+the Authority, in one transaction, against the command's full canonical
+argument set: the command itself, every argument and every omitted one
+(project, title, objective, labels, tier, kind, the Job, the expected Run,
+the reason). This happens before anything is journalled and before any
+selection or state check -- the catalog or scale, the project selection,
+whether the Job is still parked, the Run selection, in the command and in
+the router that resolves J. An id bound to exactly this request returns its
+original receipt, even after the Job has moved on. An id that means another
+command or other arguments -- one added, dropped or changed, a completed
+request of another kind -- refuses, names the difference and writes nothing.
+A new id is checked against present state (only a new action is) and is bound
+to its arguments in the Authority transaction of the command's own act, so of
+two different requests racing under one id exactly one succeeds, and a
+refused new request leaves its id unused. The Job's tier and kind records are
+derived from the binding, written in one act and completed by an exact retry
+with the scale facts the binding kept. A request journalled by a build before
+bindings is matched by what that build recorded (its capture, revision or
+reservation, and its tier and kind records) and is never bound afterwards. The
 former operands `--operation`, `--operation-id` and `--request` are not aliases;
 each refuses naming `--request-id`. `run thread answer --request` keeps its
 name: it names the phase request answered, not O. A printed receipt names O
@@ -2900,10 +3282,76 @@ router takes it.
 | Source recipe `just broker-accounts login` (retired, 04S) | Interactive provider login of one broker account; ACCOUNT and I, no O (owner 2026-12-15: an interactive login is not replayed) | `account login ACCOUNT --instance I` |
 | Source recipe `just broker-accounts refresh` (retired, 04S) | Threshold refresh of the instance's accounts; I, optional accounts and O | `account refresh --instance I --request-id O` |
 | Hand edit of the registry (04S) | One registry entry; ACCOUNT, I and O | `account remove ACCOUNT --instance I --request-id O`; refused while a configured worker maps the account; the broker root is untouched |
+| None: new (05U; before it, stopping the instance, removing each worker and `account remove`) | One instance's use of one account for new attempts; ACCOUNT, I and O | `account pause ACCOUNT --instance I --request-id O` and `account resume ACCOUNT --instance I --request-id O`; journalled in the instance's Job store with actor and time; the broker root, the registry and other instances are untouched (SCH-6b) |
 | `pool add-worker --deployment D --worker W` (04S S4; the deployment.json-only admit is `pool compose-worker --admit`) | Pool growth through install-inputs and the bootstrap repeat; worker ID W, I and O | `pool add-worker W --instance I --request-id O` with the S3 defaults (`--role`, `--account`, and for the first worker `--images DIR`, `--network`, `--workspace-group`, `--verification`), or `--worker DOC` for a precomposed document; a stopped instance only |
 | Manual install-inputs edit and bootstrap repeat (STACK.md, 04S S4) | Pool shrink; worker ID W, I and O | `pool remove-worker W --instance I --request-id O`; refused while a live Run pins the worker |
 | `pool check --inputs PATH` (04S S4 adds the instance form) | Pool-change preflight and readiness; I | `pool check --instance I`; read-only: today's faults plus readiness (an implementation and a review worker, distinct participants, every mapped account registered and not needing login) |
 | (none; 04S decision 8) | Minimal valid install-inputs document | `instance bootstrap --example-inputs` |
+
+**Job progress status (owner rulings 2026-12-16, Job 05N).** A Job carries a
+progress status: one dated "what is happening now" sentence of at most 255
+characters. It is not a phase; it belongs to the Job, survives Run replacement,
+may be set in any phase (parked included) and has no scheduling effect. Longer
+text is refused, naming how many characters to cut and the complete retry
+line; it is never truncated. Every refusal of the verb names every fault and
+one complete, shell-quoted retry that fixes them all at once (a fresh request
+id, the owner as author, the text cut or replaced; a valid delegated author is
+kept), checked by the same validator as a real call before it is printed; a
+fault no retry can fix is said plainly instead. Whitespace-only text is blank.
+A value that begins with "-" (text such as `--help`) is printed joined to its
+option as one quoted word, `--text=VALUE`, so the installed parser reads it as
+the value.
+An exact retry of an accepted status returns its original receipt; author
+eligibility is checked only for a new act. Every status is kept (`job status J` lists them, oldest
+first); snapshots carry only each Job's latest. Details shows the latest in
+full, wrapped, with its author and age, and the Job's live labels on one line,
+never clipped: a narrower terminal continues it between labels, and only a
+single label longer than a whole line is hard-wrapped by character. Status and
+labels are wrapped by terminal display cells (a fullwidth character takes two),
+so what the frame holds is what is painted. Every Details line is reachable at
+any terminal size: a parked Job's Details scroll over exactly the lines they
+paint (End shows the last field), and in a Run's Details the Job information
+block (identity, objective, status, host phase, labels) scrolls on its own --
+when any of it is off screen, ↑ at the first phase enters it and ↓ past its
+end returns to the phases -- however tall the phases are. It is not a
+thread post: posts are unbounded and reach a running worker's inbox. Installed
+command: `job progress J --text TEXT --request-id O [--as P]`. The status is
+not on the list row. A MANUAL host Run's row drops only the open host phase's
+name (e.g. "implementation (host)"), which its host/phase column already says;
+the rest of its reason (the latest host note, a finished outcome, a planned
+summary) stays, and Details shows the phase next to the status. Labels (owner
+ruling 2026-12-16): the index row shows the Job's labels in a LABELS cell right
+after the title, space-separated in stored order, all or none. The cell is as
+wide as its widest content, at most a quarter of the row (at least 8 columns)
+and always wide enough for its row's whole "+N", taken from the title's width.
+The title keeps at least 2 columns (its first character and "…")
+unconditionally, with or without labels and however long the row's status is
+(a host note included); a row that then does not fit wraps. It shows the whole labels that fit with
+"+N" for the rest; when no whole label fits beside the count, "+N" counts them
+all; only a lone label wider than the cell is cut, with "…"; no labels, an
+empty cell. Search and the L filter are unchanged; Details lists them all.
+AUTHORSHIP (owner ruling 2026-12-16, option A): the act is the authenticated
+installed owner's; omitted `--as`, the owner is the author. With `--as P` the
+status is recorded with author P and attested_by the owner, and both are
+shown. A worker participant -- any participant handling a route (what install
+and the bootstrap repeat register, `pool add-worker` included) or any worker
+the instance's deployment configuration lists (`pool compose-worker --admit`
+publishes one there) -- is refused at the Authority's own mutation boundary.
+The membership is bound inside the Authority and never supplied by a caller:
+the setter takes no worker set, finds the deployment configuration by its own
+store's place in the instance, and accepts it only as a regular file owned by
+the authenticated owner account that names this Authority and this store;
+otherwise the membership is unavailable and every delegated author is refused
+(fail closed). A new delegated act holds the deployment's publication lock,
+shared, from before its transaction until after its commit, so no worker is
+admitted between the check and the record; a publisher that keeps the lock
+past a short wait gets the act refused with the same line to retry. The
+owner's own status and every exact retry need neither the membership nor the
+worker configuration: with `deployment.json` missing they still record and
+replay, and only a new delegated author is refused, saying that no retry can
+keep that author and naming the owner retry. A worker's status arrives only
+through its own output channel (slice 2, after Jobs 05K and 05J), attributed
+to the worker.
 
 Command and flag backward compatibility is **not required** (owner 2026-12-09).
 Remove old verbs/flags when the corresponding target ships; do not preserve a
@@ -2951,6 +3399,9 @@ installed commands only, and every refusal names its fix.
   `account add` and `account remove` are its only writers (SEC-6). A request's
   receipt is kept under `<destination>/config/account-requests/`; it holds the
   selection, exit code and printed lines, never credential material. The
+  `account pause` and `account resume` (SCH-6b, Job 05U) are scheduling state,
+  not registry or broker state: their receipt is the instance's Job store
+  journal, and they read and write nothing under the broker root. The
   source recipes `just broker-accounts` and `just provider-checks` are retired;
   live checks of interactive homes stay source-only
   (`python3 tools/provider_checks.py --live`).

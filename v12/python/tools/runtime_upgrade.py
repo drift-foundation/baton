@@ -375,6 +375,11 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
             if source["digest"] == installed:
                 if wanted:
                     policy.verify_completed(document, wanted, source["digest"])
+                # 05O: AN UNCHANGED RUNTIME STILL GRANTS THE OWNER ITS MISSING
+                # LABEL GRANT, so a refusal can name this command as its fix
+                # on an instance already running this runtime. A missing grant
+                # is one Authority write, safe while the stack serves.
+                bootstrap._grant_owner_labels(places, document["authority_uuid"], stream=stream)
                 print("unchanged  the instance already runs runtime "
                       + installed[:16], file=stream)
                 return 0
@@ -478,6 +483,11 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
             print("pool      generation not re-derived (" + (getattr(refusal, "message", None) or str(refusal))
                   + "); after correcting it run `" + places["command"] + " pool refresh --instance "
                   + places["instance"] + "` before starting", file=stream)
+        # 05O: THE CONFIGURED OWNER GAINS `manage-work-labels` where it is
+        # missing -- the deployment scope and every existing Work's own --
+        # and no other grant, so a revoked owner grant stays revoked.
+        # Idempotent: a rerun finds it held and writes nothing.
+        bootstrap._grant_owner_labels(places, document["authority_uuid"], stream=stream)
         current = instance.read(place)
         if current["runtime"]["digest"] != new:
             instance.publish(place, dict(current, identity=intent["to"]["identity"],

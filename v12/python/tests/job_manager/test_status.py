@@ -1137,3 +1137,252 @@ class ObservingInsideACallersBoundary(StatusCase):
         self.assertIn("'jobs-closed'", str(caught.exception))
         self.assertIn("is closed", str(caught.exception))
         self.assertIn("nothing was changed", str(caught.exception))
+
+
+class TemplatePhaseNames(StatusCase):
+    """Workflow phase naming (verify-001): the projection reports each stage's
+    phase under the SELECTED template's own display name, keeps that name
+    across retries while the attempt moves, and labels a Run without template
+    names role-derived rather than relabelling it."""
+
+    DESIGN_CODE_JOB = "job-dc2"
+
+    def design_code_submission(self, job_id="job-dc2"):
+        return self.design_code_resolution(job_id)["submission"]
+
+    def design_code_resolution(self, job_id="job-dc2"):
+        from baton_v12.job_manager import templates
+        digests = {"design": "sha256:" + "c" * 64,
+                   "implementation": "sha256:" + "a" * 64,
+                   "review": "sha256:" + "b" * 64}
+        held = templates.resolve(
+            {"schema": templates.REQUEST_SCHEMA,
+             "template": templates.DESIGN_CODE_2,
+             "task": {"job_id": job_id, "work_id": "0000000a-W1",
+                      "statement": "Design, review the design, then code."},
+             "source": {"input_digest": "sha256:" + "1" * 64,
+                        "policy_digest": "sha256:" + "2" * 64},
+             "scope": {"work": ["v12/python/src"], "tests": []},
+             "acceptance": ["The four phases carry their template names."]},
+            configuration={"schema": templates.CONFIGURATION_SCHEMA,
+                           "profiles": {kind: {"profile_name": kind + "-pool",
+                                               "profile_digest": value}
+                                        for kind, value in digests.items()}})
+        return held
+
+    def template_row(self, job_id, version, resolution=None):
+        """The creation record a real `create_template_job` leaves, written as
+        a row exactly as `test_native_handoffs.template_job` writes it, with
+        the retained resolution the Job was admitted under (by default one
+        that records no stages, and so no phase names)."""
+        import json as encoder
+
+        from baton_v12.contracts import digest
+        request = {"schema": "baton.v12.job-template-request/1"}
+        self.jobs._connection.execute(
+            "INSERT OR REPLACE INTO template_jobs (job_id, work_id, "
+            "submission_id, template_version, state, request, request_digest, "
+            "resolution_digest, resolution, task_document, "
+            "submission_signature, intended_at, created_at, incarnation, "
+            "holder) VALUES (?, ?, ?, ?, 'created', ?, ?, ?, ?, NULL, "
+            "?, ?, ?, 'jobs-3', NULL)",
+            (job_id, "0000000a-W1", "sub-" + job_id, version,
+             encoder.dumps(request), digest(request),
+             digest({"v": version}),
+             encoder.dumps(resolution if resolution is not None
+                           else {"template": version}),
+             encoder.dumps({"kind": "submit"}),
+             NOW, NOW))
+
+    def phases_of(self, document, job_id):
+        for entry in document["jobs"]:
+            if entry["job_id"] == job_id:
+                return {one["kind"]: one["phase"] for one in entry["stages"]}
+        raise AssertionError(job_id)
+
+    def test_every_stage_reports_the_selected_templates_phase_name(self):
+        from baton_v12.job_manager import templates
+        held = self.design_code_resolution()
+        submit(self.jobs, held["submission"])
+        self.template_row(self.DESIGN_CODE_JOB, templates.DESIGN_CODE_2, held)
+        document = status(self.jobs, self.acts, observed_at=NOW)
+        self.assertEqual(
+            self.phases_of(document, self.DESIGN_CODE_JOB),
+            {"design": {"name": "Design", "origin": "template"},
+             "design-review": {"name": "Design review",
+                               "origin": "template"},
+             "implementation": {"name": "Code implementation",
+                                "origin": "template"},
+             "review": {"name": "Code review", "origin": "template"}})
+        # AND THE PERSISTED IDENTIFIERS DID NOT MOVE: the stage ids still
+        # spell the Job and the kind.
+        self.assertEqual(
+            sorted(one["stage_id"] for entry in document["jobs"]
+                   for one in entry["stages"]
+                   if entry["job_id"] == self.DESIGN_CODE_JOB),
+            [self.DESIGN_CODE_JOB + "/design",
+             self.DESIGN_CODE_JOB + "/design-review",
+             self.DESIGN_CODE_JOB + "/implementation",
+             self.DESIGN_CODE_JOB + "/review"])
+
+    def test_a_job_without_a_template_version_reads_role_derived(self):
+        submit(self.jobs, submission())
+        document = status(self.jobs, self.acts, observed_at=NOW)
+        self.assertEqual(
+            self.phases_of(document, "job-a"),
+            {"implementation": {"name": "implementation", "origin": "role"},
+             "review": {"name": "review", "origin": "role"}})
+
+    def test_a_template_this_build_does_not_hold_reads_role_derived(self):
+        """A historical Job admitted under a template version a later build
+        dropped, whose retained resolution records no phase names, is
+        reported honestly, not relabelled with guessed names."""
+        submit(self.jobs, submission())
+        self.template_row("job-a", "baton.v12.job-template.custom-flow/9")
+        document = status(self.jobs, self.acts, observed_at=NOW)
+        self.assertEqual(
+            self.phases_of(document, "job-a")["implementation"],
+            {"name": "implementation", "origin": "role"})
+
+    def test_a_retry_keeps_the_phase_name_and_moves_the_attempt_alone(self):
+        from baton_v12.job_manager import templates
+        held = self.design_code_resolution()
+        submit(self.jobs, held["submission"])
+        self.template_row(self.DESIGN_CODE_JOB, templates.DESIGN_CODE_2, held)
+        sweep(self.jobs, self.acts, now=NOW)
+        design = self.DESIGN_CODE_JOB + "/design"
+        before = self.stage_of(status(self.jobs, self.acts, observed_at=NOW),
+                               design)
+        self.assertEqual(before["episode"], 1)
+        # The retry: the design attempt ends and its successor opens, exactly
+        # as a rerun or correction advances one phase.
+        live = live_of(self.jobs, design)
+        open_next(self.jobs, design,
+                  end_episode(self.jobs, live, "abandoned-after-restart", 1))
+        document = status(self.jobs, self.acts, observed_at=LATER)
+        after = self.stage_of(document, design)
+        self.assertEqual(after["episode"], 2)
+        self.assertEqual(after["phase"],
+                         {"name": "Design", "origin": "template"})
+        # THE OTHER PHASES' ATTEMPTS ARE UNTOUCHED AND THEIR NAMES UNMOVED:
+        # the attempt counts of one phase move independently.
+        held = self.stage_of(document,
+                             self.DESIGN_CODE_JOB + "/implementation")
+        self.assertEqual(held["episode"], 1)
+        self.assertEqual([one["episode"] for one in held["episodes"]], [1])
+        self.assertEqual(held["phase"],
+                         {"name": "Code implementation",
+                          "origin": "template"})
+
+    # Review 001 correction 1: THE NAMES ARE THE JOB'S OWN RECORD. Each case
+    # below would read differently if names were looked up in today's
+    # registry by template version.
+
+    def test_a_pre_change_resolution_of_a_registered_version_stays_role_derived(self):
+        """The reviewer's reproduction: a Job admitted under a STILL-REGISTERED
+        version before that version named its phases retains a resolution with
+        no `phase`, and is not relabelled from today's registry."""
+        import json as encoder
+
+        from baton_v12.job_manager import templates
+        from tests.job_manager.test_templates import configuration, request
+        held = templates.resolve(request(), configuration=configuration())
+        for one in held["stages"]:
+            del one["phase"]
+        templates.owned_resolution(held)
+        job_id = held["task"]["job_id"]
+        self.assertIn(held["template"]["version"], templates.TEMPLATES)
+        # SCH-2n: the saved resolution is still ADMITTED through the
+        # consumption contract, and the admitted Job reads role-derived.
+        submit(self.jobs, templates.submission_for_admission(held))
+        self.template_row(job_id, held["template"]["version"], held)
+        self.assertNotIn("phase", encoder.dumps(held["stages"]))
+        self.assertEqual(
+            self.phases_of(status(self.jobs, self.acts, observed_at=NOW),
+                           job_id),
+            {"implementation": {"name": "implementation", "origin": "role"},
+             "review": {"name": "review", "origin": "role"}})
+
+    def test_a_retained_named_custom_resolution_keeps_its_names(self):
+        """A custom template resolved here and NO LONGER REGISTERED: its Job's
+        retained resolution still says what each phase is called."""
+        from types import MappingProxyType
+        from unittest import mock
+
+        from baton_v12.job_manager import documents, templates
+        from tests.job_manager.test_templates import configuration, request
+        custom = {"version": "baton.v12.job-template.custom-flow/1",
+                  "terminal_policy": documents.TERMINAL_POLICIES[0],
+                  "permitted_overrides": ("execution_limits",),
+                  "roles": ({"role": "implementation",
+                             "kind": "implementation",
+                             "phase": "Dependency design revision",
+                             "depends_on": (), "consumes": (),
+                             "produces": ("proposal",)},
+                            {"role": "review", "kind": "review",
+                             "phase": "Design check",
+                             "depends_on": ("implementation",),
+                             "consumes": ("proposal",),
+                             "produces": ("findings", "logs")}),
+                  "completion": {}, "correction": {}, "failure": {}}
+        templates.check_template(custom)
+        extended = MappingProxyType({**templates.TEMPLATES,
+                                     custom["version"]:
+                                         templates._frozen(custom)})
+        with mock.patch.object(templates, "TEMPLATES", extended):
+            held = templates.resolve(request(template=custom["version"]),
+                                     configuration=configuration())
+        self.assertNotIn(custom["version"], templates.TEMPLATES)
+        job_id = held["task"]["job_id"]
+        submit(self.jobs, held["submission"])
+        self.template_row(job_id, custom["version"], held)
+        self.assertEqual(
+            self.phases_of(status(self.jobs, self.acts, observed_at=NOW),
+                           job_id),
+            {"implementation": {"name": "Dependency design revision",
+                                "origin": "template"},
+             "review": {"name": "Design check", "origin": "template"}})
+
+    def test_recorded_names_survive_a_registry_rename(self):
+        """A later build renaming a registered version's phases does not
+        rename the phases an earlier Job recorded."""
+        from types import MappingProxyType
+        from unittest import mock
+
+        from baton_v12.job_manager import templates
+        held = self.design_code_resolution()
+        submit(self.jobs, held["submission"])
+        self.template_row(self.DESIGN_CODE_JOB, templates.DESIGN_CODE_2, held)
+        renamed = dict(templates.TEMPLATES[templates.DESIGN_CODE_2])
+        renamed["roles"] = tuple(dict(role, phase="Renamed " + role["kind"])
+                                 for role in renamed["roles"])
+        with mock.patch.object(templates, "TEMPLATES", MappingProxyType(
+                {**templates.TEMPLATES, templates.DESIGN_CODE_2: renamed})):
+            document = status(self.jobs, self.acts, observed_at=NOW)
+        self.assertEqual(
+            {kind: one["name"] for kind, one in
+             self.phases_of(document, self.DESIGN_CODE_JOB).items()},
+            {"design": "Design", "design-review": "Design review",
+             "implementation": "Code implementation", "review": "Code review"})
+
+    def test_a_fresh_attempt_keeps_its_lineages_original_selection(self):
+        """A fresh attempt has no creation row of its own; it reads the
+        selection its retry lineage's original creation retained."""
+        from baton_v12.job_manager import templates
+        held = self.design_code_resolution()
+        submit(self.jobs, held["submission"])
+        self.template_row(self.DESIGN_CODE_JOB, templates.DESIGN_CODE_2, held)
+        retry = self.DESIGN_CODE_JOB + "-retry-2"
+        submit(self.jobs, self.design_code_submission(retry))
+        self.jobs._connection.execute(
+            "INSERT INTO fresh_attempts (job_id, prior_job_id, "
+            "prior_attempt_ids, work_id, submission_id, state, request, "
+            "submission_signature, intended_at, admitted_at, incarnation) "
+            "VALUES (?, ?, '[]', '0000000a-W1', ?, 'admitted', '{}', 'x', "
+            "?, ?, 'jobs-1')",
+            (retry, self.DESIGN_CODE_JOB, "sub-" + retry, NOW, NOW))
+        document = status(self.jobs, self.acts, observed_at=NOW)
+        self.assertEqual(self.phases_of(document, retry),
+                         self.phases_of(document, self.DESIGN_CODE_JOB))
+        self.assertEqual(self.phases_of(document, retry)["design-review"],
+                         {"name": "Design review", "origin": "template"})

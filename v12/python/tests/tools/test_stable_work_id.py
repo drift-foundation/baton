@@ -62,6 +62,27 @@ class StableWorkIdCase(test_connected_creation.ConnectedCreationCase):
                              "--work", work or self.compact, *extra],
                             expected=expected)
 
+    def assert_rendered_labels(self, block, labels, view, columns):
+        """05N: the row's LABELS cell, read off the rendered row at the
+        layout's column, says exactly `labels` (the Authority's): all of them
+        in stored order, or a whole-label prefix and "+N" counting every
+        other one; only a lone label may be cut, ending in "…"."""
+        _, prefix, name, _, _, _, _, width = job_tui._list_layout(view, columns)
+        self.assertGreater(width, 0, 'the view has labels, so the index has a LABELS cell')
+        at = 2 + prefix + 1 + name + 2
+        shown = block[0][at:at + width].strip()
+        if not labels:
+            self.assertEqual(shown, '', block)
+            return
+        words = shown.split(' ')
+        hidden = int(words[-1][1:]) if words[-1][:1] == '+' and words[-1][1:].isdigit() else 0
+        whole = words[:-1] if hidden else words
+        if len(labels) == 1 and shown != labels[0]:
+            self.assertTrue(shown.endswith('…') and len(shown) > 1 and labels[0].startswith(shown[:-1]), (labels, block))
+            return
+        self.assertEqual(whole, labels[:len(whole)], (labels, block))
+        self.assertEqual(len(whole) + hidden, len(labels), (labels, block))
+
     def snapshot_document(self):
         from baton_v12.job_manager.reading import read_status
         return read_status(self.owned["job_store"], authority_uuid=self.owned["authority_uuid"],
@@ -455,6 +476,31 @@ class ThreeCharacterLegacyIndex(StableWorkIdCase):
             painted = session.frame(30, columns)
             blocks, _, _ = job_tui._list_blocks(session.state, session.view, columns)
             self.assertEqual(len(blocks), len(self.captures))
+            # The fixture's labels, read from the Authority itself and not
+            # through the TUI's own `_row_labels`: every row, the nominated
+            # (archived) Job's included, shows exactly these, in stored order.
+            with Authority.open_readonly(self.owned['authority_store']) as authority:
+                expected = [list(authority.labels_of(seen.get('work_id') or record.get('work_id'))) for _, seen, record in session.view.jobs]
+            self.assertIn(['backlog'], expected)
+            self.assertTrue(any(seen_id == self.archived_job for seen_id, _, _ in session.view.jobs))
+            if columns < 80:
+                # 05N (owner 2026-12-16; review r1): the LABELS cell is paid from
+                # the title's width, so at 60 columns a row may wrap -- within
+                # the terminal, its ID first, every label still shown. Title
+                # identity and the exclusions hold over the joined block.
+                for block, (_, seen, record), labels in zip(blocks, session.view.jobs, expected):
+                    self.assertTrue(all(len(line) <= columns for line in block), block)
+                    self.assertEqual(block[0][2:5], seen['work_display'])
+                    joined = ' '.join(line.strip() for line in block)
+                    title = seen.get('work_name') or record.get('display_name')
+                    shown = block[0][6:].split('  ')[0]
+                    self.assertTrue(block[0][6:].startswith(title) or (shown.endswith('…') and len(shown) > 1 and title.startswith(shown[:-1])), block)
+                    self.assertNotIn('Historical reason', joined)
+                    self.assertNotIn(self.archived_job, joined)
+                    self.assertNotIn(record.get('work_id', self.archived_job), joined)
+                    self.assert_rendered_labels(block, labels, session.view, columns)
+                frames.append(f'AFTER {columns} columns\n' + '\n'.join(line for block in blocks for line in block))
+                continue
             self.assertTrue(all(len(block) == 1 for block in blocks))
             lines = [block[0] for block in blocks]
             self.assertEqual(len({line.index(' | ') for line in lines}), 1)
@@ -471,6 +517,8 @@ class ThreeCharacterLegacyIndex(StableWorkIdCase):
                 self.assertNotIn(self.archived_job, line)
                 self.assertNotIn(record.get('work_id', self.archived_job), line)
                 self.assertLessEqual(len(line), columns)
+            for line, labels in zip(lines, expected):
+                self.assertIn('  ' + ' '.join(labels) + '  ' if labels else '', line + '  ')
             frames.append(f'AFTER {columns} columns\n' + '\n'.join(lines))
         for old in old_receipts:
             for query in (old['display_name'], old['work_id'], assigned[old['work_id']], *([old['display_id']] if old['display_id'] else [])):
@@ -531,11 +579,20 @@ class ThreeCharacterLegacyIndex(StableWorkIdCase):
         for columns in (60, 80, 200):
             blocks, _, _ = job_tui._list_blocks(nominated.state, nominated.view, columns)
             self.assertEqual(len(blocks), len(self.captures) + 1)
-            self.assertTrue(all(len(block) == 1 for block in blocks))
-            self.assertEqual(len({block[0].index(' | ') for block in blocks}), 1)
-            for block, (_, seen, _) in zip(blocks, nominated.view.jobs):
+            if columns >= 80:  # 05N: at 60 the LABELS cell may wrap a row (above)
+                self.assertTrue(all(len(block) == 1 for block in blocks))
+                self.assertEqual(len({block[0].index(' | ') for block in blocks}), 1)
+            # 05N review r3: the labels of EVERY row at EVERY tested width, the
+            # nominated Run's row included, against the Authority's own
+            # `labels_of` -- never through the TUI's `_row_labels`.
+            with Authority.open_readonly(self.owned['authority_store']) as authority:
+                expected = [list(authority.labels_of(seen.get('work_id') or record.get('work_id'))) for _, seen, record in nominated.view.jobs]
+            self.assertEqual(expected[[key for key, _, _ in nominated.view.jobs].index(self.job)], ['backlog'])
+            for block, (_, seen, _), labels in zip(blocks, nominated.view.jobs, expected):
+                self.assertTrue(all(len(line) <= columns for line in block), block)
                 self.assertEqual(block[0][2:5], seen['work_display'])
-                self.assertNotIn(self.job, block[0])
+                self.assertNotIn(self.job, ' '.join(block))
+                self.assert_rendered_labels(block, labels, nominated.view, columns)
         self.assertEqual(nominated.view.job(self.archived_job)[1]['work_display'], assigned[self.captures[1]['work_id']])
         # Retain optional portable fixture exports for before/after evidence.
         if os.environ.get('BATON_THREE_CHAR_FIXTURE'):

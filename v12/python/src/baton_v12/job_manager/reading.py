@@ -213,6 +213,24 @@ class _Observing:
             # happened to carry.
             observe_integration=_integration_read(observed))
 
+    @property
+    def temp_space(self):
+        """05J: the INSTALLED worker temp-space policy (storage, and the
+        setting and its complete command resolved at each use), so read-only
+        status projects the real policy; None when this observation carries
+        none. A read: it reserves and writes nothing."""
+        try:
+            return getattr(self._observed, 'temp_space', None)
+        except ContractRefusal:
+            return None
+
+    @property
+    def temp_space_unassessed(self):
+        """05J: True when this reader holds no installed temp-space policy,
+        so status says the temp-space assessment is unavailable to it rather
+        than show a ready stage as an ordinary queue."""
+        return self.temp_space is None
+
     def for_snapshot(self, snapshot):
         from copy import copy
         from ..worker_manager.read_snapshot import load

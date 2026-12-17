@@ -192,6 +192,34 @@ def scheduler_active(jobs, binding):
     return jobs.operation_record(scheduler.REPLACEMENT_ACTIVE + ":" + binding["operation_id"]) is not None
 
 
+FLAGS = dict(job="the Job (J)", expect_run="--expect-run", reason="--reason", tier="--tier")
+
+
+def _earlier(jobs, request_id, reserved):
+    """`job replace-run` as a build before request bindings journalled it:
+    its reservation (the Job, the expected Run, the reason) and the owner
+    tier recorded under the request id. A reservation without a tier record
+    named no --tier."""
+    from baton_v12.job_manager import cost_tier
+    records = cost_tier.requested(jobs, request_id)
+    tier = records["tier"]
+
+    def earlier(acts):
+        if "ID" in acts:
+            return None
+        other = next((one for one in (tier, records["fit"]) if one is not None and one.get("origin") != "job replace-run"), None)
+        if other is not None:
+            return dict(verb=other.get("origin"), arguments={}, completed=True)
+        if reserved is not None:
+            return dict(verb="job replace-run", completed=True, arguments=dict(
+                job=reserved["work_id"], expect_run=reserved["predecessor"], reason=reserved["reason"],
+                tier=tier["tier"] if tier is not None else None))
+        if tier is None:
+            return None
+        return dict(verb="job replace-run", completed=False, arguments=dict(job=tier["work_id"], tier=tier["tier"]))
+    return earlier
+
+
 def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=None):
     selector = instance.read(selector_path)
     instance.verify(selector)
@@ -200,20 +228,53 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=N
     boundaries.text(reason, "replacement reason")
     if not reason.strip():
         _refuse("replace-run requires a nonblank --reason")
-    if tier is not None:
-        # 05C (SCH-3c): refused before any effect.
-        from baton_v12.job_manager import cost_tier
-        try:
-            cost_tier.check_tier(tier)
-        except ContractRefusal as refusal:
-            _refuse(refusal.message + "; nothing was replaced")
     with ExitStack() as opened:
         authority = opened.enter_context(Authority.open(places["authority_store"], expected_authority_uuid=selector["authority_uuid"]))
         jobs = opened.enter_context(JobStore.open(selector["job_store"], authority_uuid=selector["authority_uuid"], incarnation="owner-replace-run", clock=clock))
         control = opened.enter_context(ControlStore.open_readonly(selector["control_store"], incarnation="owner-replace-run", clock=clock))
+        from baton_v12.job_manager import cost_tier
+        from tools import owner_request
         work_id = authority.resolve_work(job)
         display = authority.work_display_id(work_id)
+        # Owner ruling 2026-12-16 (05Q review r6): ONE REQUEST ID, ONE
+        # COMPLETE REQUEST. The owner is authenticated above; the Authority
+        # then answers, in one transaction, what this id is -- matched on the
+        # Job, --expect-run, --reason and --tier (present or absent) --
+        # before anything is journalled and before the Run selection, the
+        # Run's liveness or today's catalog is read. An id bound to exactly
+        # this request replays (its reservation carries every operand); one
+        # that means another command or other arguments refuses and nothing
+        # is written; only a NEW replacement is checked against current
+        # state, and it is bound before its first record.
         reserved = run_replacement.receipt(jobs, request_id, run_replacement.RESERVE)
+        request = dict(request_id=request_id, verb="job replace-run", flags=FLAGS,
+                       arguments=dict(job=work_id, expect_run=expect_run, reason=reason, tier=tier),
+                       earlier=_earlier(jobs, request_id, reserved))
+        attached = None
+        try:
+            held = owner_request.matched(authority, owner, **request)
+            if held is not None and reserved is None:
+                # Review r7 (A3): THE RESERVATION IS READ AGAIN ON A MATCH. An
+                # identical request may have completed between the read above
+                # and the Authority's answer; its reservation carries the
+                # successor it elected, and that original receipt is replayed
+                # before any selection check and before a new Run is minted.
+                reserved = run_replacement.receipt(jobs, request_id, run_replacement.RESERVE)
+            if held is None and tier is not None:
+                # 05C (SCH-3c), 05Q review r3: a NEW request's tier is
+                # checked against THE ONE SCALE it is then recorded under.
+                # Review r4 (a): a stale active generation is no acceptance
+                # gate once the configured pool was refreshed (JR-2); the
+                # successor's dispatch waits for its activation.
+                from tools import pool
+                scale = cost_tier.owner_scale(jobs, selector["destination"], rerun="rerun this command (nothing was "
+                                              "replaced, so the same --request-id is still unused)",
+                                              configured=lambda: pool.configured_scale(selector["destination"], store=jobs))
+                cost_tier.check_tier(tier, tiers=scale["tiers"])
+                attached = dict(catalog_version=scale["version"],
+                                **({"awaits_generation": scale["awaits_generation"]} if scale.get("awaits_generation") else {}))
+        except ContractRefusal as refusal:
+            _refuse(refusal.message + "; nothing was replaced")
         if reserved is not None:
             # Exact replay: every operand comes back from the reservation; a
             # changed argument is refused by the reservation's own signature.
@@ -222,6 +283,8 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=N
             operands = dict(expect_revision=reserved["expect_revision"], resolution=reserved["resolution"],
                             source=reserved["source"], retained=reserved["retained"])
         else:
+            # A NEW ACTION (also a bound request that never reserved): the
+            # selection checks apply.
             runs = authority.job_runs(work_id)
             if runs["selected_job_id"] != expect_run:
                 _refuse("--expect-run " + expect_run + " is not the current Run of Job " + display
@@ -235,36 +298,59 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=N
             successor = str(uuid4())
             operands = dict(expect_revision=runs["revision"], resolution=_successor_resolution(jobs, expect_run, successor),
                             source=source, retained=retained_input(jobs, control, work_id=work_id, run=expect_run, base=source["revision"]))
+            try:
+                held, created, _ = owner_request.bound(authority, owner, **request, attached=attached)
+            except ContractRefusal as refusal:
+                _refuse(refusal.message + "; nothing was replaced")
+            # The same on a match found at the binding: an identical request
+            # bound this id while this one was being checked.
+            reserved = None if created else run_replacement.receipt(jobs, request_id, run_replacement.RESERVE)
+            if reserved is not None:
+                operands = dict(expect_revision=reserved["expect_revision"], resolution=reserved["resolution"],
+                                source=reserved["source"], retained=reserved["retained"])
         if tier is not None:
             # 05C (SCH-3c): THE OWNER'S TIER FOR THE SUCCESSOR, journalled for
             # the Job before the replacement, so the new Run starts at it (an
-            # owner tier wins over a design's). Its own request identity: a
-            # retry of this request replays it.
-            from baton_v12.job_manager import cost_tier
-            cost_tier.record_owner_tier(jobs, work_id=work_id, tier=tier, request_id=request_id, origin="job replace-run")
+            # owner tier wins over a design's). Derived from the bound
+            # request: a retry replays it, and an interrupted request keeps it.
+            cost_tier.record_asked(jobs, dict(held.get("attached") or {}, work_id=work_id, request_id=request_id,
+                                              origin="job replace-run", tier=tier, fit=None))
         binding = run_replacement.replace_run(jobs, authority, owner, operation_id=request_id, instance_id=selector["destination"],
                                               work_id=work_id, expect_run=expect_run, reason=reason, **operands)
+        waiting = cost_tier.awaited(jobs, work_id) if tier is not None else None
+        waits = waiting is not None and waiting.get("request_id") == request_id
         return dict(**({"tier": tier} if tier is not None else {}),
+                    # Review r4 (a): accepted, dispatch deferred until the
+                    # refreshed pool is the active one.
+                    **({"tier_awaits_pool_generation": waiting["awaits_generation"]} if waits else {}),
                     schema=SCHEMA, request_id=request_id, job=display, work_id=work_id, predecessor=expect_run,
                     run_id=binding["job_id"], revision=binding["selection"]["revision"],
                     original_review_base=binding["original_review_base"], retained=binding["retained"],
-                    next_action=_next_action(jobs, control, authority, binding, display))
+                    next_action=(("waiting: restart the stack (`just stop`, then `just start`, in this instance's "
+                                  "directory); its next start activates the refreshed pool generation "
+                                  + str(waiting["awaits_generation"]) + ", and the successor Run starts at tier " + str(tier)
+                                  + " once it is active") if waits
+                                 else _next_action(jobs, control, authority, binding, display)))
 
 
 def main(argv, *, clock=None, stream=None):
     from tools.job_manager import _utc_clock
     parser = command_errors.ArgumentParser(prog="manager replace-run", description=__doc__.split("\n\n")[0])
-    parser.add_argument("--instance", required=True, help="installed instance.json selector")
+    parser.add_argument("--instance", default=None,
+                        help="installed instance.json selector (default: this command's own instance)")
     parser.add_argument("--job", required=True, help="the Job: its display id (e.g. 02M) or full Work id")
     parser.add_argument("--expect-run", required=True, help="the full UUID of the Job's current Run; a stale Run refuses with no effects")
     command_errors.request_id(parser, required=True)
     parser.add_argument("--reason", required=True, help="why the Run is replaced")
     parser.add_argument("--tier", type=int, default=None,
-                        help="05C: the successor Run's starting cost tier (1 .. the model catalog's highest); "
-                             "omitted, the Job's owner tier, else a design's, else 1")
+                        help="05C: the successor Run's starting cost tier (1 everyday, 2 strong, 3 hard, or any tier the "
+                             "instance's model catalog places, 0 included); "
+                             "omitted, the Job's owner tier, else a design's, else the instance's start tier")
     args = parser.parse_args(argv)
     try:
-        result = replace(instance.selector_path(args.instance), job=args.job, expect_run=args.expect_run,
+        # 059 (owner ruling 2026-12-16): omitted, the CLI's own instance.
+        selected = args.instance if args.instance is not None else instance.own_selector()
+        result = replace(instance.selector_path(selected), job=args.job, expect_run=args.expect_run,
                          request_id=args.request_id, reason=args.reason, clock=clock or _utc_clock(), tier=args.tier)
     except Refusal as refusal:
         raise ContractRefusal("refused", "precondition", str(refusal)) from refusal

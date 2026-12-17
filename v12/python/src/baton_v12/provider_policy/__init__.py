@@ -8,6 +8,7 @@ from copy import deepcopy
 import hashlib
 import json
 import os
+import re
 
 from .codex import SUPPORTED_BUILDS as CODEX_BUILDS
 
@@ -111,6 +112,17 @@ PARTICIPATION = {("claude", version): [{"field": "modelUsage", "kind": "keys"}]
 # by the retained help and stays a qualification observation.
 SERVICE_TIERS = {("codex", version): {"fast": ["-c", 'service_tier="fast"']}
                  for version in CODEX_BUILDS}
+# 05Q (owner 2026-12-16): a worker's optional reasoning level, passed on every
+# fresh and resumed turn. Which levels a model supports is the shipped model
+# catalog's per-family table (job_manager/model-catalog.json), checked when a
+# worker is composed; this closed table only spells the argv. Codex takes the
+# config key `model_reasoning_effort` through `-c <key=value>` (TOML value;
+# levels from `codex debug models`); Claude Code takes `--effort <level>`
+# (Claude Code docs, model-config "Adjust effort level"). Neither is
+# evidenced by a retained exact-build help: a qualification observation, as
+# the service tier is. Unset is spelled by omitting it: argv is unchanged.
+REASONING_ARGUMENTS = {"codex": ["-c", 'model_reasoning_effort="{level}"'], "claude": ["--effort", "{level}"]}
+REASONING_LEVEL = re.compile(r"[a-z][a-z0-9-]{0,31}")
 
 
 class PolicyRefusal(ValueError):
@@ -208,11 +220,24 @@ def service_tier_arguments(provider, cli_build, tier):
     return list(known[tier])
 
 
+def reasoning_level_arguments(provider, level):
+    """05Q: the exact extra argv of one selected reasoning level; an unset
+    level adds nothing. The level's support is the catalog's to check."""
+    if level is None:
+        return []
+    if type(level) is not str or not REASONING_LEVEL.fullmatch(level):
+        raise PolicyRefusal("a reasoning level is a short lowercase name, e.g. medium")
+    if provider not in REASONING_ARGUMENTS:
+        raise PolicyRefusal("selected provider has no reasoning-level realization")
+    return [one.replace("{level}", level) for one in REASONING_ARGUMENTS[provider]]
+
+
 def selection(value):
     members = {"provider", "requested_model", "reported_identity", "cli_build"}
-    # `service_tier` is the one optional member. Unset is spelled by omitting
-    # it, so a selection without a tier keeps its existing bytes and digest.
-    if type(value) is not dict or not members <= set(value) <= members | {"service_tier"}:
+    # `service_tier` and `reasoning_level` (05Q) are the optional members.
+    # Unset is spelled by omitting them, so a selection without either keeps
+    # its existing bytes and digest.
+    if type(value) is not dict or not members <= set(value) <= members | {"service_tier", "reasoning_level"}:
         raise PolicyRefusal("provider selection requires provider, model, exact reported identity and CLI build")
     for key in sorted(members):
         _text(value[key], key)
@@ -222,6 +247,10 @@ def selection(value):
         if value["service_tier"] is None:
             raise PolicyRefusal("an unset service tier is omitted, not null")
         service_tier_arguments(value["provider"], value["cli_build"], value["service_tier"])
+    if "reasoning_level" in value:
+        if value["reasoning_level"] is None:
+            raise PolicyRefusal("an unset reasoning level is omitted, not null")
+        reasoning_level_arguments(value["provider"], value["reasoning_level"])
     return dict(value)
 
 
@@ -294,6 +323,11 @@ def adapter(selected, *, network, tool_policy=None, research=False, design=False
         server = {"command": "/usr/bin/python3", "args": ["-Es", "/opt/baton/research_submission.py"]}
         document["argv_policy"]["fixed"] += ["--tools", "", "--strict-mcp-config", "--mcp-config",
             json.dumps({"mcpServers": {"baton": server}}, separators=(",", ":")), "--disable-slash-commands"]
+    if "reasoning_level" in selected:
+        # 05Q: present only when selected, like the service tier below.
+        document["argv_policy"]["reasoning_level"] = {
+            "requested": selected["reasoning_level"],
+            "arguments": reasoning_level_arguments(provider, selected["reasoning_level"])}
     if "service_tier" in selected:
         # Present only when selected: the adapter digest of every existing
         # selection is unchanged, and a tiered one is a different identity.
@@ -322,6 +356,7 @@ def argv(document, selected, prompt):
         raise PolicyRefusal("provider command policy disagrees")
     rule = document["argv_policy"]
     return [rule["program"], *rule["fixed"], rule["model_argument"], selected["requested_model"],
+            *rule.get("reasoning_level", {}).get("arguments", []),
             *rule.get("service_tier", {}).get("arguments", []), prompt]
 
 
@@ -337,7 +372,8 @@ def delivery(binding, *, adapter_digest, profile_digest, tool_policy_digest,
             or digest(profile) != profile_digest or any(profile.get(key) != value for key, value in
             (("provider", selected["provider"]), ("model", selected["requested_model"]),
              ("reported_identity", selected["reported_identity"]), ("cli_build", selected["cli_build"]),
-             ("service_tier", selected.get("service_tier"))))):
+             ("service_tier", selected.get("service_tier")),
+             ("reasoning_level", selected.get("reasoning_level"))))):
         raise PolicyRefusal("selected profile identity disagrees")
     for name, value in (("authority", authority_uuid), ("Job", job_id), ("worker", worker_id), ("attempt", attempt_id)):
         if type(value) is not str or not value:

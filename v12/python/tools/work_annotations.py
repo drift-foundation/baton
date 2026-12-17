@@ -40,6 +40,100 @@ def _derived(operation_id, suffix):
     return held
 
 
+def _progress_line(places, job, text, operation_id, author=None):
+    """05N: the complete `job progress` line a refusal names as its fix. Every
+    operand is shell-quoted, so the printed line pastes as one command whatever
+    the instance path, text or author holds. A value that begins with "-"
+    (text such as `--help`) is emitted joined to its option, `--text=VALUE`,
+    as ONE quoted word: spelled apart, the installed parser reads it as an
+    option (review round 3)."""
+    import shlex
+    words = ["job", "progress", job]
+    for option, value in (("--instance", places["instance"]), ("--text", text), ("--request-id", operation_id),
+                          ("--as", author)):
+        if value is not None:
+            words += [option + "=" + value] if value.startswith("-") else [option, value]
+    return command_errors.installed_line([shlex.quote(word) for word in words])
+
+
+def _progress_owner(selector, selector_path):
+    """05N: the authenticated installed owner for a progress status.
+
+    The shared owner gate (`manual_job._owner_actor`: this account, the
+    canonical selector, owner-controlled install inputs and stores) and
+    nothing of the worker configuration: the owner's own status and an exact
+    retry must work while deployment.json is missing (review round 3). The
+    capability names no source -- a status selects none -- and no worker set:
+    the Authority binds the membership itself."""
+    from baton_v12.authority.catalog import _Owner
+    from tools.manual_job import _owner_actor
+    return _Owner(**_owner_actor(selector, selector_path), sources=())
+
+
+def _check_progress(taken, selector, places, owner):
+    """05N: refuse before any act, naming EVERY fault and one complete retry.
+
+    The faults come from the Authority's own validator (`progress_faults`),
+    the one the setter applies; an exact retry of an accepted status has none.
+    The retry fixes every fault at once -- a fresh request id, the owner as
+    author, the text cut or replaced -- and keeps what was valid (a valid
+    delegated --as stays). It is then validated by the SAME validator before
+    it is printed; one that would still be refused is never offered, and the
+    diagnostic says which fault cannot be fixed instead."""
+    import uuid
+    from baton_v12.authority import Authority
+    from baton_v12.authority.errors import Refusal
+    from baton_v12.authority.progress import MAX_CHARACTERS
+    with Authority.open_readonly(places["authority_store"], expected_authority_uuid=selector["authority_uuid"]) as authority:
+        work_id = authority.resolve_work(taken.work)
+        job = authority.work_display_id(work_id) or work_id
+        name = (authority.work_capture(work_id) or {}).get("display_name") or job
+
+        def faults(text, author, request):
+            return authority.progress_faults(owner, work=work_id, text=text, operation_id=request, author=author)
+
+        text, author, request = taken.text, taken.author, taken.operation_id
+        found = faults(text, author, request)
+        if not found:
+            return _progress_line(places, job, text, request, author)
+        said = []
+        if "request" in found:
+            said.append(found["request"] + "; the retry carries a fresh request id")
+        if "conflict" in found:
+            said.append(found["conflict"] + "; a new status needs a new request id")
+        if "author" in found:
+            # No retry can keep this author: a worker never is one, and an
+            # unreadable membership has no command here that restores it.
+            said.append(found["author"] + "; no retry can keep --as " + repr(author) + " now, so the retry records the "
+                        "status under the installed owner (it omits --as)")
+            author = None
+        if "text" in found:
+            example = "Working on " + name[:200]
+            if type(text) is str and len(text) > MAX_CHARACTERS:
+                kept = text[:MAX_CHARACTERS]
+                said.append(f"a progress status is at most {MAX_CHARACTERS} characters and this one has {len(text)}; "
+                            f"Cut {len(text[MAX_CHARACTERS:])} character{'s' if len(text[MAX_CHARACTERS:]) != 1 else ''}"
+                            + (f" (the retry keeps its first {MAX_CHARACTERS} characters)" if kept.strip() else
+                               f"; its first {MAX_CHARACTERS} characters are blank, so Say what is happening now instead"))
+                text = kept if kept.strip() else example
+            elif type(text) is str and not text.strip():
+                said.append("a progress status must be nonblank; Say what is happening now")
+                text = example
+            else:
+                said.append(found["text"] + "; the retry says what is happening now instead")
+                text = example
+        if {"request", "conflict"} & set(found):
+            request = str(uuid.uuid4())
+        elif author != taken.author or text != taken.text:
+            request = request if faults(text, author, request).get("conflict") is None else str(uuid.uuid4())
+        left = faults(text, author, request)
+        if left:
+            raise Refusal("; ".join(said) + "; nothing was recorded, and no retry can be proposed because "
+                          + "; ".join(left.values()))
+        raise Refusal("; ".join(said) + "; nothing was recorded. Retry: `"
+                      + _progress_line(places, job, text, request, author) + "`")
+
+
 def main(argv=None, *, stream=None, prog=None, verb=None):
     """`verb` is set when the CLI rename table serves `admin upgrade-display-ids`
     (01L S6a); the `work` family no longer offers that verb."""
@@ -82,6 +176,15 @@ def _work_verbs(verbs, shared):
     posting.add_argument("--thread", required=True)
     posting.add_argument("--body", required=True)
 
+    # 05N: a Job's progress status (owner rulings 2026-12-16).
+    stating = verbs.add_parser("progress", help="set the Job's progress status: one short 'what is happening now' "
+                                                "sentence, at most 255 characters; every status is kept")
+    shared(stating, acting=True)
+    stating.add_argument("--text", required=True, help="the status, at most 255 characters; never truncated")
+    stating.add_argument("--as", dest="author", default=None, metavar="PARTICIPANT",
+                         help="the participant the status is from (team.member), when not the owner; the "
+                              "authenticated owner account attests it and both are recorded")
+
     reading = verbs.add_parser("discussion", help="one Work's threads and posts, in order")
     shared(reading, acting=False)
     reading.add_argument("--thread", default=None)
@@ -103,6 +206,7 @@ def _work_verbs(verbs, shared):
 def _perform(taken, stream):
     from baton_v12.authority import Authority
     from baton_v12.authority.errors import Refusal
+    from baton_v12.authority.progress import Busy
     from tools import instance, project_catalog
 
     selector = instance.read(taken.instance)
@@ -121,7 +225,13 @@ def _perform(taken, stream):
                 else:
                     say(authority.work_tags(taken.work))
             return 0
-        owner = project_catalog._authenticate(selector, taken.instance)
+        if taken.verb == "progress":
+            # 05N: authenticated without the worker configuration, then
+            # checked whole before the store is opened for writing.
+            owner = _progress_owner(selector, taken.instance)
+            same = _check_progress(taken, selector, places, owner)
+        else:
+            owner = project_catalog._authenticate(selector, taken.instance)
         with Authority.open(places["authority_store"],
                             expected_authority_uuid=selector["authority_uuid"]) as authority:
             if taken.verb == "upgrade-display-ids":
@@ -131,6 +241,21 @@ def _perform(taken, stream):
             elif taken.verb == "open-thread":
                 say(authority.open_work_thread(owner, work=taken.work, thread=taken.thread,
                                                operation_id=taken.operation_id))
+            elif taken.verb == "progress":
+                try:
+                    said = authority.set_work_progress(owner, work=taken.work, text=taken.text, author=taken.author,
+                                                       operation_id=taken.operation_id)
+                except Busy as busy:
+                    raise Refusal(str(busy) + "; nothing was recorded. Retry when that command has finished: `"
+                                  + same + "`") from None
+                except Refusal as refusal:
+                    # Something changed between the check and the act (the
+                    # author became a worker, the id was taken): the check
+                    # again names every fault and the complete retry.
+                    _check_progress(taken, selector, places, owner)
+                    raise Refusal(str(refusal) + "; nothing was recorded, and no retry is proposed because the "
+                                  "same check finds no fault now") from None
+                say(said)
             elif taken.verb == "post":
                 say(authority.post_work_discussion(owner, work=taken.work, thread=taken.thread,
                                                    body=taken.body, operation_id=taken.operation_id))

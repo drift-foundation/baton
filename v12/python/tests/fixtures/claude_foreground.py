@@ -60,6 +60,28 @@ def main():
     claude_agent.worker_response.ROOT = str(root / 'response')
     claude_agent.worker_response.PATH = str(root / 'response/response.json')
     worker_inbox.available = lambda: False
+    # 05J: the manager-delivered disk temp space this container is given. The
+    # caller delivers it at <root>/storage/attempt-1/scratch (a link to disk
+    # storage, resolved here) with the manager's own `temp_space.deliver`;
+    # the verifier's bind is one SIMULATED mount-table line, and only that
+    # path's ancestor proof is stood down. `sys.argv[2]`, when given, OMITS
+    # one part of that delivery (`scratch`, `document` or `verifier-mount`),
+    # exactly as a manager that failed to deliver it would.
+    omitted = sys.argv[2] if len(sys.argv) > 2 else None
+    scratch = (root / 'storage').resolve() / 'attempt-1' / 'scratch'
+    verifier = scratch / '.baton-verifier-tmp'
+    if omitted == 'document':
+        (scratch / '.baton-temp-space.json').unlink()
+    claude_agent.TEMP_DISK_ROOT = str(root / 'no-scratch') if omitted == 'scratch' else str(scratch)
+    claude_agent.VERIFIER_TEMP_TARGET = str(verifier)
+    table = root / 'mountinfo'
+    table.write_text(Path('/proc/self/mountinfo').read_text()
+                     + ('' if omitted == 'verifier-mount' else
+                        '999999 1 0:999 / %s rw,relatime shared:1 - ext4 /dev/simulated rw\n' % verifier))
+    claude_agent.ClaudeAgent.MOUNTINFO = str(table)
+    proved = claude_agent.ClaudeAgent._proved_ancestors
+    claude_agent.ClaudeAgent._proved_ancestors = (
+        lambda self, place, facts: None if place == str(verifier) else proved(self, place, facts))
     calls = []
     def run(argv, **options):
         if argv[0] == 'claude':

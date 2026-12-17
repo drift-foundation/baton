@@ -80,7 +80,8 @@ CONVERTERS = {"authority_store": "tools.authority_conversion (authority-store)",
               "job_store": "tools.job_store_conversion (job-store)"}
 # Job 015: store steps the NEW runtime's `instance upgrade-runtime` performs
 # in place, so `just deploy` runs them with no separate conversion.
-IN_PLACE_STEPS = {"authority_store": ((10, 11),)}
+# 05N: and 11 -> 12 (the progress status table), the same way.
+IN_PLACE_STEPS = {"authority_store": ((10, 11), (11, 12))}
 WORKER_IMAGES = (("codex", "worker/Dockerfile.codex"), ("claude", "worker/Dockerfile.claude"))
 # 04T: what a release archive carries beside the runtime. `pool install-images`
 # builds WORKER_CONTEXT; INSTALL.md is the commit's own installation guide.

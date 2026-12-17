@@ -3,6 +3,7 @@ from tools import command_errors
 from pathlib import Path
 import argparse
 import json
+import os
 import sys
 from contextlib import ExitStack
 
@@ -13,6 +14,8 @@ from baton_v12.worker_manager import ControlStore
 from tools import instance, project_catalog
 
 COMMANDS = ("drain-admissions", "resume-admissions", "drain-status", "prepare-stop", "lossless-stop", "resume-execution", "close-worker", "reopen-worker", "retire-worker")
+# 02Y: new verbs served only under `pool`; no `manager` spelling ever existed.
+POOL_ONLY = ("lock", "unlock")
 
 
 def main(argv, *, stream=None, clock=None, prog=None, command=None):
@@ -25,13 +28,26 @@ def main(argv, *, stream=None, clock=None, prog=None, command=None):
     if command is None:
         parser.add_argument("command", choices=COMMANDS)
     else:
-        if command not in COMMANDS:
+        if command not in COMMANDS + POOL_ONLY:
             raise ValueError("no admission control verb named " + repr(command))
         parser.set_defaults(command=command)
-    if command is None or command in ("close-worker", "reopen-worker", "retire-worker"):
-        parser.add_argument("worker_id", nargs="?")
+    if command is None or command in ("close-worker", "reopen-worker", "retire-worker", "lock", "unlock"):
+        parser.add_argument("worker_id", nargs="?", metavar="W")
     else:
         parser.set_defaults(worker_id=None)
+    if command in ("lock", "unlock"):
+        # 02Y: one worker, or every worker of one account across this instance's teams.
+        parser.add_argument("--account", metavar="ACCOUNT",
+                            help="lock or unlock every worker that delivers this account, including ones added later")
+        parser.usage = ("%(prog)s [W] [--account ACCOUNT] --instance I " + ("--reason TEXT " if command == "lock" else "")
+                        + "--request-id ID")
+        parser.description = ("Name one worker W, or --account ACCOUNT for every worker of this instance that delivers "
+                              "it (all teams and projects, and workers added later). "
+                              + ("A locked worker gets no new admissions; running attempts finish. No broker or "
+                                 "credential is touched." if command == "lock" else
+                                 "Unlocking an account leaves a worker's own lock in place; nothing is recomposed."))
+    else:
+        parser.set_defaults(account=None)
     parser.add_argument("--instance", required=True)
     command_errors.request_id(parser, dest="operation_id")
     parser.add_argument("--reason")
@@ -46,6 +62,8 @@ def main(argv, *, stream=None, clock=None, prog=None, command=None):
         root = selector["destination"]
         paths = instance.layout(root)
         readonly = args.command == "drain-status"
+        if args.command in ("lock", "unlock"):
+            _lock_preflight(args)
         if not readonly and not args.operation_id:
             raise ValueError("retain an operation ID before dispatch and supply --request-id")
         owner = None if readonly else project_catalog._authenticate(selector, args.instance)
@@ -110,6 +128,23 @@ def main(argv, *, stream=None, clock=None, prog=None, command=None):
                     raise
             elif args.command == "close-worker":
                 result = admission_drain.close_worker(jobs, owner, operation_id=args.operation_id, worker_id=args.worker_id, reason=args.reason)
+            elif args.command in ("lock", "unlock"):
+                from baton_v12.job_manager import worker_lock
+                selector_text = os.path.abspath(args.instance)
+                target = dict(worker_id=args.worker_id, account=args.account, selector=selector_text)
+                try:
+                    if args.command == "lock":
+                        result = worker_lock.lock(jobs, owner, operation_id=args.operation_id, reason=args.reason, **target)
+                    else:
+                        result = worker_lock.unlock(jobs, owner, operation_id=args.operation_id, **target)
+                except ContractRefusal as refusal:
+                    if refusal.code != "operation-collision":
+                        raise
+                    # 02Y R2: a reused id with different operands is a DISTINCT act: the
+                    # same requested command with a fresh id, never a replayed one.
+                    import uuid
+                    raise ValueError("request id " + repr(args.operation_id) + " already recorded a different act; this "
+                                     + args.command + " needs its own: `" + _requested(args, str(uuid.uuid4())) + "`") from None
             elif args.command == "reopen-worker":
                 result = admission_drain.reopen_worker(jobs, owner, operation_id=args.operation_id, worker_id=args.worker_id)
             else:
@@ -122,6 +157,48 @@ def main(argv, *, stream=None, clock=None, prog=None, command=None):
     except (Refusal, ContractRefusal, OSError, ValueError, instance.InstanceRefusal) as exc:
         command_errors.diagnostic("refused: " + str(exc), file=stream)
         return 2
+
+
+def _lock_preflight(args):
+    """02Y: refusals before any store opens, each naming the pasteable command
+    with the operator's own values (shell-quoted) and a fresh request id."""
+    import shlex
+    import uuid
+    from baton_v12.job_manager import worker_lock
+    from tools.account_command import NAME
+    verb = args.command
+    if not args.operation_id and (args.worker_id is None) == (args.account is None):
+        raise ValueError("a " + verb + " is replayed by its request id: supply --request-id, and name exactly one "
+                         "worker W or one --account ACCOUNT; the forms are in `"
+                         + shlex.join([worker_lock.executable(), "pool", verb, "--help"]) + "`")
+    if (args.worker_id is None) == (args.account is None):
+        raise ValueError("name exactly one worker W or one --account ACCOUNT; the forms are in `"
+                         + shlex.join([worker_lock.executable(), "pool", verb, "--help"]) + "`")
+    if args.account is not None and not NAME.fullmatch(args.account):
+        raise ValueError(repr(args.account) + " is not an account name (claude-NAME or codex-NAME); this instance's are "
+                         "listed by `" + shlex.join([worker_lock.executable(), "account", "list", "--instance",
+                                                     os.path.abspath(args.instance)]) + "`")
+    target = [args.worker_id] if args.worker_id is not None else ["--account", args.account]
+    if verb == "unlock" and args.reason is not None:
+        raise ValueError("an unlock takes no --reason: `" + shlex.join(
+            [worker_lock.executable(), "pool", "unlock", *target, "--instance", os.path.abspath(args.instance),
+             "--request-id", args.operation_id or str(uuid.uuid4())]) + "`")
+    if verb == "lock" and not (args.reason or "").strip():
+        raise ValueError("a lock records why; give the reason as free text, e.g. `" + shlex.join(
+            [worker_lock.executable(), "pool", "lock", *target, "--instance", os.path.abspath(args.instance),
+             "--reason", "subscription exhausted", "--request-id", args.operation_id or str(uuid.uuid4())]) + "`")
+    if not args.operation_id:
+        raise ValueError("a " + verb + " is replayed by its request id; supply --request-id: rerun as `"
+                         + _requested(args, str(uuid.uuid4())) + "`")
+
+
+def _requested(args, request_id):
+    """The operator's own lock/unlock, shell-quoted, under `request_id`."""
+    import shlex
+    from baton_v12.job_manager import worker_lock
+    target = [args.worker_id] if args.worker_id is not None else ["--account", args.account]
+    return shlex.join([worker_lock.executable(), "pool", args.command, *target, "--instance", os.path.abspath(args.instance),
+                       *(["--reason", args.reason] if args.command == "lock" else []), "--request-id", request_id])
 
 
 def answer_stop_requests(jobs, control):

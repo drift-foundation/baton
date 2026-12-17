@@ -1420,7 +1420,7 @@ class OwnerPhaseStart(native.HandoffJobCase):
             self.assertNotEqual(rerun['attempt_id'], review['attempt_id'])
             self.assertEqual(len(self.engine.starts), launches)
 
-    def completed_review(self, disposition, findings=None):
+    def completed_review(self, disposition, findings=None, attachments=None):
         from baton_v12.job_manager import sweep, review_verdicts
         from baton_v12.worker_manager import attempts
         self.reconnect()
@@ -1431,7 +1431,7 @@ class OwnerPhaseStart(native.HandoffJobCase):
                                   edits={'harness.py': "print('retained checkpoint')\n"}), 0)
         self.drive(self.job, self.ops, 'review', 'waiting')
         review = episodes.live_of(self.job, 'job-a/review')['attempt_id']
-        self.finish_review(review, disposition, findings)
+        self.finish_review(review, disposition, findings, attachments)
         for _ in range(4):
             sweep(self.job, self.ops, now=fixtures.NOW)
         generation = attempts.assignment_of(self.control, review)['generation']
@@ -1440,13 +1440,13 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self.ops.close()
         return verdict
 
-    def finish_review(self, attempt, disposition, findings=None):
+    def finish_review(self, attempt, disposition, findings=None, attachments=None):
         report = dict(native.composed.TheComposedJobTraversesReviewAndAcceptance.REPORT, verdict=disposition)
         if findings is not None:
             report['findings'] = findings
         self.assertEqual(self.turn(self.control, 'review', attempt,
                                   self.mounted(self.ops, 'review', attempt),
-                                  edits={'review-report.json': json.dumps(report)}), 0)
+                                  edits={'review-report.json': json.dumps(report), **(attachments or {})}), 0)
         if disposition == 'accepted':
             self.drive(self.job, self.ops, 'review', 'completed')
         else:
@@ -1574,6 +1574,28 @@ class OwnerPhaseStart(native.HandoffJobCase):
         prompt = self.continued('continue-3', 'Keep going.', {'harness.py': "print('third')\n"})
         self.assertIn(self.FINDINGS + 'F-second: keep the phase column', prompt)
         self.assertNotIn('F-first', prompt)
+
+    def test_owner_continue_after_a_hold_is_given_the_held_review_attachments(self):
+        """Job 05H parity: the owner's continue after a correction hold is
+        given every attachment of the HELD verdict's review, digest-bound
+        beside its task and named in its prompt -- the same set a correction
+        round would have been given."""
+        from baton_v12.contracts import digest_of_bytes
+        from baton_v12.worker_manager import provider_context
+        attached = {'attachments/review.md': 'rows.py:12 -- use the Job name\n'}
+        self.completed_review('changes-requested', 'F-first: see attachments/review.md', attached)
+        prompt = self.continued('continue-1', 'Address the review findings.', {})
+        selected = episodes.live_of(self.job, 'job-a/implementation')['attempt_id']
+        delivered = provider_context.correction_attachments_of(self.control, selected)
+        self.assertEqual(delivered['verdict_id'],
+                         provider_context.correction_delivery_of(self.control, selected)['verdict_id'])
+        entry = next(one for one in delivered['attachments'] if one['name'] == 'attachments/review.md')
+        self.assertEqual(entry['digest'], digest_of_bytes(attached['attachments/review.md'].encode()))
+        inputs = self.mounted(self.ops, 'implementation', selected)['inputs']
+        with open(os.path.join(inputs, entry['path'].rsplit('/', 1)[1]), 'rb') as handle:
+            self.assertEqual(handle.read(), attached['attachments/review.md'].encode())
+        self.assertIn(self.FINDINGS + 'F-first: see attachments/review.md', prompt)
+        self.assertIn(provider_context._correction_sections(delivered['attachments']), prompt)
 
     def test_owner_continue_after_a_round_then_a_hold_is_told_the_held_findings(self):
         """Job 054b: a Run that used its one correction round and then held is

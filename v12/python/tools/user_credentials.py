@@ -151,6 +151,22 @@ class SourceRefusal(Exception):
     """
 
 
+class SelectionChanged(SourceRefusal):
+    """Job 05U (rounds 4 to 6): the registry no longer resolves a selection to
+    what the attempt was admitted with. Nothing was read.
+
+    `actual` says what it resolves to now, for the caller's durable
+    diagnostic: `{"format", "account"}` of a brokered entry, `{"format",
+    "path"}` of a plain one (with `file`, the `dev:inode` this reader opened
+    or `absent`, when it is the file itself that differs), None when the
+    registry is missing or unreadable or names no source. The message itself
+    stays opaque."""
+
+    def __init__(self, message, *, actual=None):
+        super().__init__(message)
+        self.actual = actual
+
+
 def _refuse(message):
     raise SourceRefusal(message)
 
@@ -481,7 +497,7 @@ def _whole(handle, count):
     return b"".join(chunks)
 
 
-def _proved_read(place, *, limit, what, proof_only=False):
+def _proved_read(place, *, limit, what, proof_only=False, proved=None):
     """One private file, PROVED AT THE DESCRIPTOR and read through it.
 
     `O_NOFOLLOW` so a symbolic link standing where the file should be is
@@ -524,11 +540,18 @@ def _proved_read(place, *, limit, what, proof_only=False):
     and NEITHER SUBSUMES THE FOUR RULES AROUND IT: the open refusal, and the
     type, owner and mode refusals below, are raised as themselves and are not
     `OSError`s, so they pass through these translations untouched.
+
+    Job 05U (round 6): `proved`, when given, is asked with the `fstat` OF THE
+    DESCRIPTOR THIS READ USES (or None when the file could not be opened)
+    before any byte is read, and may refuse: it is how a caller holds the
+    file read to one it validated earlier, with no second stat to disagree.
     """
     try:
         handle = os.open(place, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
                          | os.O_NONBLOCK)
     except OSError as failure:
+        if proved is not None:
+            proved(None)
         raise SourceRefusal(
             f"{what} could not be opened as an ordinary private file "
             f"({type(failure).__name__}); a final symbolic link, an absent "
@@ -541,6 +564,8 @@ def _proved_read(place, *, limit, what, proof_only=False):
                 f"{what} could not be interrogated at the descriptor this "
                 f"reader opened ({type(failure).__name__}); a file this "
                 f"reader cannot ask about is not one it proves private") from None
+        if proved is not None:
+            proved(found)
         if not stat.S_ISREG(found.st_mode):
             _refuse(f"{what} is not an ordinary file; a credential is read "
                     f"from a file this user wrote, never from a device, a "
@@ -661,7 +686,7 @@ class UserCredentialSources:
         """Explicit subscription-file selection; token behavior is unchanged."""
         return self.resolve(provider, reference, subscription_file=True)
 
-    def resolve(self, provider, reference, *, subscription_file=False):
+    def resolve(self, provider, reference, *, subscription_file=False, canonical=None):
         """The bearer for EXACTLY this provider and this reference.
 
         THE TWO OPERANDS ARE THE SELECTION. They arrive from
@@ -681,19 +706,71 @@ class UserCredentialSources:
             _refuse(f"this attempt delivers a credential for {named} and no "
                     f"{OPERAND} was named; a user's own credential source is "
                     f"granted explicitly or not at all")
-        raw = _proved_read(self.place, limit=MAX_REGISTRY_BYTES,
-                           what="the credential source registry")
-        chosen = [one for one in _registry(raw)
+        # Job 05U (round 6): `canonical`, when given, is the attempt's journalled BINDING: each
+        # `(provider, reference)` pair to the exact target the gate validated for it -- `("broker", account)`,
+        # `("plain", realpath, "dev:inode")` or `("unresolved",)`. This read is held to it pair by pair, and
+        # every difference is the selection CHANGED (`SelectionChanged`, which the caller holds and journals),
+        # never an ending: nothing is delivered. Only a pair bound as unresolved that is STILL missing is what
+        # it always was, this reader's ordinary refusal.
+        target = None if canonical is None else canonical.get((provider, reference))
+        unresolved = target == ("unresolved",)
+        try:
+            raw = _proved_read(self.place, limit=MAX_REGISTRY_BYTES,
+                               what="the credential source registry")
+            entries = _registry(raw)
+        except SourceRefusal as refusal:
+            if canonical is None or unresolved:
+                raise
+            # The registry this attempt's selection was validated against is missing or unreadable NOW.
+            raise SelectionChanged(f"{refusal}; this attempt was admitted with a source for {named} and nothing is "
+                                   f"delivered until the registry names it again", actual=None) from None
+        chosen = [one for one in entries
                   if one["provider"] == provider
                   and one["reference"] == reference]
         if not chosen:
-            _refuse(f"the credential source registry names no source for "
-                    f"{named}; an unknown selection is refused and there is "
-                    f"no fallback -- not the only entry, not a provider-only "
-                    f"match and not a default source, because every one of "
-                    f"those is this reader choosing a credential the trusted "
-                    f"profile did not name")
+            unknown = (f"the credential source registry names no source for "
+                       f"{named}; an unknown selection is refused and there is "
+                       f"no fallback -- not the only entry, not a provider-only "
+                       f"match and not a default source, because every one of "
+                       f"those is this reader choosing a credential the trusted "
+                       f"profile did not name")
+            if canonical is not None and not unresolved:
+                # The attempt holds a journalled selection that resolved this pair (or never named it), so a
+                # pair the registry no longer names is that selection CHANGED: nothing is delivered and the
+                # caller holds. Keyed by the exact pair: another provider's unresolved reference of the same
+                # name exempts nothing.
+                raise SelectionChanged(unknown, actual=None)
+            _refuse(unknown)
         # EXACTLY ONE, because `held_registry` refuses a duplicated pair.
+        proved = None
+        if canonical is not None:
+            # THE ENTRY CHOSEN HERE IS THE ONE WHOSE BYTES WOULD BE DELIVERED, so holding it to its bound target
+            # in this same read leaves no later alias and no second snapshot to disagree with what is delivered.
+            brokered = chosen[0].get("format") in credential_broker.BROKER_FORMATS
+            account = os.path.basename(os.path.dirname(chosen[0]["path"])) if brokered else None
+            actual = (dict(format=chosen[0]["format"], account=account) if brokered else
+                      dict(format=chosen[0].get("format") or "plain", path=chosen[0]["path"]))
+            now = "a broker account" if brokered else "a plain source"
+            if target is None:
+                raise SelectionChanged(f"the credential source registry resolves {named} to {now}, and the selection this "
+                                       f"attempt was admitted with binds no such pair; nothing is delivered from it", actual=actual)
+            if unresolved:
+                raise SelectionChanged(f"the credential source registry now resolves {named} to {now}, and it resolved to "
+                                       f"no source when this attempt was admitted; nothing is delivered from it", actual=actual)
+            was = "broker account" if target[0] == "broker" else "plain source"
+            if (target != ("broker", account) if brokered else
+                    target[0] != "plain" or os.path.realpath(chosen[0]["path"]) != target[1]):
+                raise SelectionChanged(f"the credential source registry now resolves {named} to {now} other than the "
+                                       f"{was} this attempt was admitted with; nothing is delivered from it", actual=actual)
+            if not brokered:
+                def proved(found):
+                    # THE FILE, not only its path: the device and inode of the descriptor this read uses.
+                    held = "absent" if found is None else f"{found.st_dev}:{found.st_ino}"
+                    if held != target[2]:
+                        raise SelectionChanged(
+                            f"the plain source {named} resolves to is " + ("absent now" if found is None else "another file now")
+                            + ", not the file this attempt was admitted with" + (" (which was absent)" if target[2] == "absent" else "")
+                            + "; nothing is delivered from it", actual=dict(actual, file=held))
         if chosen[0].get("format") in credential_broker.BROKER_FORMATS:
             # Job 03B: the broker is the account's only refresher; the worker
             # receives an access-only file and never the refresh token.
@@ -719,7 +796,7 @@ class UserCredentialSources:
                 raise SourceRefusal(f"the brokered credential for {named} is unavailable ({type(failure).__name__})") from None
         from baton_v12.provider_policy.home import MAX_SUBSCRIPTION_BYTES
         raw = _proved_read(chosen[0]["path"], limit=MAX_SUBSCRIPTION_BYTES if subscription_file else self.max_bearer,
-                           what=f"the credential source for {named}")
+                           what=f"the credential source for {named}", proved=proved)
         if chosen[0].get("format") == WORKER_OAUTH_FORMAT:
             return _worker_oauth(raw, subscription_file=subscription_file)
         if subscription_file:

@@ -6501,14 +6501,20 @@ def retire_stopped_runtime(adapter, operands, operation, *, what):
     `operands["runtime_id"]` and answers its absence and each delivery
     provider's ending, which are proved here before either caller settles.
     """
-    observed = adapter.retire_stopped(dict(operands, operation=operation))
-    if observed.get("runtime_id") != operands["runtime_id"] or observed.get("state") != "absent":
-        raise ContractRefusal("refused", "precondition", what + " exact runtime absence is unproved")
-    for provider in ("credentials", "launch"):
-        _provider_ending(observed[provider], provider)
-    if _unsettled_providers(observed):
-        raise ContractRefusal("refused", "precondition", what + " delivery teardown unresolved: " + str(_unsettled_providers(observed)))
-    return observed
+    try:
+        observed = adapter.retire_stopped(dict(operands, operation=operation))
+        if observed.get("runtime_id") != operands["runtime_id"] or observed.get("state") != "absent":
+            raise ContractRefusal("refused", "precondition", what + " exact runtime absence is unproved")
+        for provider in ("credentials", "launch"):
+            _provider_ending(observed[provider], provider)
+        if _unsettled_providers(observed):
+            raise ContractRefusal("refused", "precondition", what + " delivery teardown unresolved: " + str(_unsettled_providers(observed)))
+        return observed
+    except ContractRefusal as refused:
+        if what != "integration":
+            raise
+        from .integration_retirement import remediation
+        raise ContractRefusal(refused.category, refused.code, str(refused) + remediation(operands["attempt_id"])) from refused
 
 
 def settle_ended_attempt(store, adapter, *, attempt_id, retire_stopped=False):

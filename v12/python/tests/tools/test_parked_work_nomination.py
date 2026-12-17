@@ -348,6 +348,57 @@ class JoinedNomination(test_connected_startup.ConnectedStartupCase):
     start = NominationCase.start
     parked = NominationCase.parked
 
+    router = NominationCase.router
+    display = NominationCase.display
+
+    def test_job_status_names_the_paused_account_a_run_waits_on_and_its_exact_resume(self):
+        """05U round 2 (review item 4): the installed `job status J` shows
+        WAITING, `account <A> is paused` and the exact resume command, over a
+        really installed and serving instance. SIMULATED: only the registry
+        resolution of the fixture workers' credential references."""
+        import shlex
+        from baton_v12.job_manager import account_pause, worker_lock
+        from tests.tools import test_cli_help as cli
+        from tools import account_identities
+
+        def resolved(deployment, *, worker_id, **given):
+            producers = {one['worker_id'] for one in self.configuration()['workers'] if one['role'] == 'implementation'}
+            return dict(accounts=['claude-team' if worker_id in producers else 'codex-solo'], unresolved=[])
+
+        def status():
+            code, out, err = self.router(['job', 'status', display, '--instance', self.selector])
+            self.assertEqual(code, 0, err)
+            return json.loads(out)
+
+        with mock.patch.object(account_identities, 'of_deployment', resolved):
+            held = self.deployment()
+            self.capture_pair()
+            self.ticked(held, rounds=3)
+            receipt = self.start()
+            display = self.display(self.captures[1]['work_id'])
+            account_pause.pause(held['jobs'], self.owner, operation_id='pause-team', account='claude-team', reason='weekly limit')
+            self.adopted(held)
+            self.ticked(held, rounds=4)
+            # Nothing was started on the paused account, and the Run says why.
+            self.assertEqual(self.engine.starts, [])
+            resume = shlex.join(['baton-v12-stack', 'account', 'resume', 'claude-team', '--instance', self.selector, '--request-id',
+                                 worker_lock.request_id('account', 'resume', 'claude-team', 'pause-team')])
+            waiting, = status()['waiting']
+            self.assertEqual((waiting['state'], waiting['phase'], waiting['reason'], waiting['fixes']),
+                             ('WAITING', 'implementation', 'account claude-team is paused', [resume]))
+            self.assertEqual(waiting['stage_id'], receipt['job_id'] + '/implementation')
+            self.assertIn('account claude-team is paused (by baton.slaw at ', waiting['detail'])
+            self.assertIn(': weekly limit)', waiting['detail'])
+            self.assertEqual([(one['kind'], one['reason'], one['fix']) for one in waiting['causes']],
+                             [('account-paused', 'account claude-team is paused', resume)])
+            self.assertEqual(cli.invocation_problems(shlex.split(resume)[1:], cli.installed_leaves()), [])
+            # The printed command, run as printed through the installed router, ends the wait.
+            code, out, err = self.router(shlex.split(resume)[1:])
+            self.assertEqual(code, 0, err)
+            self.driven(held, self.job)
+            self.assertEqual(len(self.engine.starts), 1)
+            self.assertEqual(status()['waiting'], [])
+
     def test_restart_selection_runs_one_implementation_then_independent_review(self):
         from baton_v12.worker_manager import review_cycles
         from baton_v12.job_manager import scheduler

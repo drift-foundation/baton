@@ -157,6 +157,9 @@ def main():
             claude_agent.worker_response.PATH = str(Path(mounts['/baton/out']) / 'response.json')
             baton_worker.INPUT_ROOT = claude_agent.INPUT_ROOT = mounts['/input']
             baton_worker.OUTPUT_ROOT = claude_agent.OUTPUT_ROOT = mounts['/output']
+            # 05J: the attempt's /scratch and verifier mounts, as composed.
+            from tests.manager import worker_temp
+            worker_temp.emulate_mounts(mounts)
             credential = Path(os.environ['HOME']) / 'worker-credential'
             credential.mkdir(exist_ok=True)
             (credential/'claude').write_text('fixture-only')
