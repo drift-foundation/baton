@@ -201,6 +201,30 @@ of relying on "almost done." Proposed changes can be discussed during a claim;
 changing the actual allocation waits for a safe handoff so the executor is not
 working against a moving scope.
 
+## Matching model strength to the work
+
+A team can start implementation on a capable everyday setting, such as a
+model's default reasoning level or the previous generation of a strong model,
+and keep the strongest settings in reserve. Starting too low is a false
+economy: rounds spent on an underpowered implementer cost more than the model.
+Review gains most from difference: a reviewer from another vendor or model
+family, working at a high reasoning level, tends to catch what the
+implementer's own blind spots hide.
+
+Repeated non-accepting reviews are a signal to change something rather than
+resubmit the same way. When the shape of the Work is sound but corrections keep
+missing, moving the next round to a stronger implementer model or a higher
+reasoning level is often cheaper than another round. Give the new implementer
+the plan, the current candidate and every review so far, since it starts
+without the previous context. When the reviews show distinct outcomes piling
+up instead, splitting the Work (above) addresses the cause better than a
+stronger model.
+
+Strength is a property of model and reasoning level together. An older model at
+its highest level may compare with a newer one at a moderate level, so teams
+place each combination by experience rather than by version number or level
+name.
+
 ## Capability passes preserve the big picture
 
 A team investigating a new export architecture may first need to show that a
