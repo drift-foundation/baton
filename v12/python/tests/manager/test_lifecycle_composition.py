@@ -985,7 +985,9 @@ class Composition(Lifecycle):
         the attempt row derives -- so the engine's container and the store's
         row are the same event rather than two that happen to agree.
         """
-        adapter, roots, inputs = self.prepared()
+        # Job 062: keep the real worker waiting for input, so `running` below
+        # is the state and not a race against its exit on EOF.
+        adapter, roots, inputs = self.prepared(interactive=True)
         answer = request_runtime_start(self.store, adapter,
                                        attempt_id=self.attempt, inputs=inputs)
         row = self.attempt_row()

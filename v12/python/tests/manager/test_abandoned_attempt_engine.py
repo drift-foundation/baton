@@ -40,7 +40,11 @@ class AnAbandonedAttemptReallyLosesItsRunningRuntime(W.Lifecycle):
         decline to act on.
         """
         adapter, roots, inputs = self.prepared()
-        adapter = self.adapter(roots=roots, mounts=self.plan(roots))
+        # Job 062: THE CHANNEL IS HELD OPEN, because that is what keeps the
+        # reference worker up. Without it PID 1 reads EOF and exits 0 about
+        # 130 ms after it starts, and "running" below was a race against that
+        # exit which a slower engine loses every time.
+        adapter = self.adapter(roots=roots, mounts=self.plan(roots), interactive=True)
         request_runtime_start(self.store, adapter, attempt_id=self.attempt,
                               inputs=inputs)
         self.runtime_id = self.attempt_row()["runtime_id"]

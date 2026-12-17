@@ -35,7 +35,7 @@ RETENTION = "sha256:" + "7" * 64
 class ARefusedHandshakeReallyEndsItsRuntime(W.Lifecycle):
     """One container, started for real, refused for real, and removed."""
 
-    def refusing(self, version=9):
+    def refusing(self, version=9, interactive=False):
         """A real running runtime whose handshake this manager refuses.
 
         THE REFUSAL IS DERIVED, not injected: the session is opened against a
@@ -45,7 +45,7 @@ class ARefusedHandshakeReallyEndsItsRuntime(W.Lifecycle):
         """
         adapter, roots, inputs = self.prepared()
         self.roots_of_this_attempt = roots
-        adapter = self.adapter(roots=roots, mounts=self.plan(roots))
+        adapter = self.adapter(roots=roots, mounts=self.plan(roots), interactive=interactive)
         request_runtime_start(self.store, adapter, attempt_id=self.attempt,
                               inputs=inputs)
         self.runtime_id = self.attempt_row()["runtime_id"]
@@ -191,8 +191,12 @@ class ARefusedHandshakeReallyEndsItsRuntime(W.Lifecycle):
         """The refusal is DERIVED, so a version the profile accepts has no
         ending to settle -- and the container is still there to prove the
         seam refused before anything destructive."""
+        # Job 062: THE CHANNEL IS HELD OPEN, because that is what keeps the
+        # reference worker up. Without it PID 1 reads EOF and exits 0 about
+        # 130 ms after it starts, and `running` below was a race against that
+        # exit which a slower engine loses every time.
         with self.assertRaises(ContractRefusal) as caught:
-            self.refusing(version=1)
+            self.refusing(version=1, interactive=True)
         self.assertIn("negotiated wire version", str(caught.exception))
         self.assertTrue(self.present(self.runtime_id))
         self.assertEqual(self.attempt_row()["execution_runtime"], "running")
