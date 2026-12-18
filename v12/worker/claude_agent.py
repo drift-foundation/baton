@@ -5137,6 +5137,16 @@ class ClaudeAgent:
 
     _verification_temp_held = None
 
+    def close(self):
+        """Release the verifier temp pin `_verifier_temp_proved` holds.
+
+        A container's worker keeps it for its process's life and the kernel
+        drops it at exit; an in-process host of this adapter (a test harness)
+        calls this instead. Idempotent; a later turn proves the mount again."""
+        held, self._verification_temp_held = self._verification_temp_held, None
+        if held is not None:
+            os.close(held)
+
     def _verifier_temp_pinned(self, pinned, held):
         """The pinned verifier environment, its TMPDIR the proved mount."""
         if self._verification_temp_held is None:

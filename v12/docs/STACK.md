@@ -1829,11 +1829,14 @@ not rolled back after its cutover
 
 A snapshot is safe while the stack runs:
 
+Without `--output` it picks a timestamped name in `$(dirname "$INSTANCE")/snapshots`
+and prints it. The block below names one, so pasting it makes exactly one snapshot and
+verifies that one:
+
 ```sh
-"$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json"
 # Retain this absolute path for replay or verification:
-"$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json" --output "$HOME_ROOT/snapshots/2026-12-13-pre-12.0.0-rc.1"
-"$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json" --verify "$HOME_ROOT/snapshots/2026-12-13-pre-12.0.0-rc.1"
+"$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json" --output "$(dirname "$INSTANCE")/snapshots/2026-12-13-pre-12.0.0-rc.1"
+"$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json" --verify "$(dirname "$INSTANCE")/snapshots/2026-12-13-pre-12.0.0-rc.1"
 ```
 
 Snapshot uses SQLite online backup for Authority, Run (physical Job), control
@@ -1950,14 +1953,17 @@ start tier, the catalog's `start_tier` (1 in the release) unless the overlay
 `$INSTANCE/config/model-catalog.json` sets its own (a tier it places); it uses a
 lower tier only when asked. The owner names one: `job create … --tier N` or `job revise J --tier N`
 while the Job is parked, or `job replace-run J … --tier N` for a retry. A
-design phase may propose one (`tier`, `tier_reason` in its assignment). After
-two rounds whose findings repeat, or one unchanged candidate, the next
-implementation attempt moves to the next higher tier in the pool; a reviewer
+design phase may propose one (`tier`, `tier_reason` in its assignment).
+Nothing moves a Run's tier automatically, and a Run never runs on a worker
+of a higher tier: with no worker at its tier it holds DECISION naming
+`pool add-worker` and the nomination. `job status J` counts the Run's
+no-progress rounds and prints the complete commands that retry it at the
+next tier (`job cancel J --run R`, then `job replace-run J … --tier N`); a reviewer
 is always of at least the reviewed attempt's tier, and an instance with no
 such reviewer shows the Run as DECISION naming `pool add-worker`. `--fit KIND`
 records a Job's task kind (shown, not yet used). The index's TIER column shows
-a Run's start tier, `→` its current tier when that changed, `↑` when it
-escalated, and the `model@level` its latest implementation attempt ran.
+a Run's start tier, `→` its current tier when that changed, and the
+`model@level` its latest implementation attempt ran.
 
 A worker may name a reasoning level (`pool add-worker … --reasoning-level LEVEL`).
 The levels a model supports, and its default, are the release catalog's
@@ -1982,15 +1988,15 @@ every level. Haiku and Luna are untiered unless an overlay places them. An
 untiered worker, or one whose model the catalog does not know, is never
 picked while the pool has a catalogued model to tier by: `pool check` prints
 the overlay entry that places it, and a pool whose implementation workers are
-catalogued but none tiered, or none at or above the start tier, is not ready
+catalogued but none tiered, or none at the start tier, is not ready
 to schedule (a Run there holds DECISION with the same fix). A phase in which
 no eligible worker runs a catalogued model still runs, and says so: status,
 the Job detail and the TIER column show "untiered: tier selection not
 applied" with the `pool check`, overlay and `pool refresh` steps that end it;
 later phases decide again and never fall to an untiered worker or tier 0.
 `run reassign-worker` and the reassignment a recovery names take only a
-worker the Run's tier can keep; while an escalation (or any other re-tiering)
-is pending, that is a worker of the tier the next attempt moves to. Once the
+worker the Run's tier can keep; while a re-tiering (a design tier, a new
+catalog version) is pending, that is a worker of the tier the next attempt moves to. Once the
 overlay places a formerly unknown model, the phase's next attempt is a fresh
 tier choice: the worker bound while nothing could be tiered does not keep the
 role by stickiness. Earlier untiered attempts stay visible beside the Run's

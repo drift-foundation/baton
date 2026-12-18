@@ -540,12 +540,12 @@ class AttemptIdentity(unittest.TestCase):
         configured = model_catalog.identity("codex", "gpt-6.3-astra", "codex-a", "impl-max", level="max")
         self.assertTrue(job_observation.worker_identity_text(configured).startswith(
             "Worker identity: openai/astra/gpt-6.3-astra@max · account codex-a"))
-        job = {"cost_tier": {"start": 1, "start_reason": "start", "current": 3, "escalated": True, "catalog_version": 2,
+        job = {"cost_tier": {"start": 1, "start_reason": "start", "current": 3, "catalog_version": 2,
                              "model": "gpt-6.3-astra@max", "level_basis": "configured", "history": []}}
         self.assertIn("cost tier 3 hard (started at 1 everyday, start) on gpt-6.3-astra@max (configured level, not "
                       "confirmed)", job_observation.tier_summary(job))
-        self.assertEqual(job_observation.tier_cell(job), "1→3↑ gpt-6.3-astra@max")
-        steady = {"cost_tier": {"start": 1, "start_reason": "start", "current": 1, "escalated": False, "catalog_version": 2,
+        self.assertEqual(job_observation.tier_cell(job), "1→3 gpt-6.3-astra@max")
+        steady = {"cost_tier": {"start": 1, "start_reason": "start", "current": 1, "catalog_version": 2,
                                 "model": "gpt-6.3-astra@medium", "level_basis": "provider-default", "history": []}}
         self.assertEqual(job_observation.tier_cell(steady), "1 gpt-6.3-astra@medium")
         self.assertIn("(provider default level, not confirmed)", job_observation.tier_summary(steady))

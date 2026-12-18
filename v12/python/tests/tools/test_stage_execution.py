@@ -16,6 +16,7 @@ for them to drift.
 """
 
 from tests.job_manager.fixtures import admitted_submit as admitted_document
+import contextlib
 import copy
 import json
 import os
@@ -4856,10 +4857,13 @@ class ComposedOneJobCase(ServingCase):
 
             seen = launch_module.payload_of(delivered.document)
             from tests.manager import worker_temp
-            with worker_temp.bound(attempt_scratch):
-                return baton_worker.serve_exchange(
+            # 06U: the agent stands in for a container process, so its
+            # process-lifetime descriptors are released when the turn ends.
+            with worker_temp.bound(attempt_scratch), contextlib.closing(
                     claude_agent.ClaudeAgent(run=self.provider(**operands),
-                                             home=scratch),
+                                             home=scratch)) as agent:
+                return baton_worker.serve_exchange(
+                    agent,
                     seen, seen["session"],
                     delivered.exchange.command_root, delivered.exchange.event_root)
         finally:
@@ -6814,9 +6818,9 @@ class OrdinaryTerminalLifecycle(ComposedOneJobCase):
         os.mkdir(credentials, 0o700)
         self.write(os.path.join(credentials, "claude"), "not-a-credential\n")
         room = os.path.join(delivery.root, "response")
-        with patch("worker_inbox.available", return_value=False), patch.object(claude_agent, "CREDENTIAL_ROOT", credentials), patch.object(claude_agent.worker_response, "ROOT", room), patch.object(claude_agent.worker_response, "PATH", os.path.join(room, "response.json")):
+        with patch("worker_inbox.available", return_value=False), patch.object(claude_agent, "CREDENTIAL_ROOT", credentials), patch.object(claude_agent.worker_response, "ROOT", room), patch.object(claude_agent.worker_response, "PATH", os.path.join(room, "response.json")), contextlib.closing(claude_agent.ClaudeAgent(run=runner, home=agent_home)) as agent:
             return integration_entry.main(
-                agent=claude_agent.ClaudeAgent(run=runner, home=agent_home),
+                agent=agent,
                 launch_place=launch_place, assignment_root=delivery.assignment_root,
                 result_root=delivery.result_root,
                 bundle_root=os.path.join(os.path.join(self.root, "integration-bundles") if port is None else port._bundle_home, attempt_id),
@@ -7350,17 +7354,18 @@ class OrdinaryTerminalLifecycle(ComposedOneJobCase):
             self.assertEqual(shown['temp_space_failure'], failure)
             self.assertEqual((failure['classification'], failure['source'], failure['fix']), ('temp-space', 'manager-unmeasurable', None))
             # IT NEVER RUNS UNENFORCED: 05J's read needs no delivery, so it went on being measured; failed, its exact
-            # container is ordered stopped by the next serving read, and that is the only engine act on it.
-            self.tick(held)
+            # container is ordered stopped, and that is the only engine act on it. 06M: the sweep's first observation
+            # recorded the failure, so the serving read of THAT SAME TICK already ordered the stop.
             self.assertEqual([one[1] for one in self.engine.vectors[mark:] if one[1] in ('stop', 'rm', 'kill')], ['stop'])
-            self.assertEqual(len(stops()), 1)
+            self.tick(held)
+            self.assertEqual([one[1] for one in self.engine.vectors[mark:] if one[1] in ('stop', 'rm', 'kill')], ['stop'] * (2 if hasattr(held, 'stopping') else 1))
             self.assertEqual(temp_space_ledger.stop_of(held.job, attempt)['intended'], runtime_id)
             # WHILE THE FAULT STANDS every further tick returns and stops nothing
             # again; the grant stays the failed attempt's own (nothing else takes
             # the target) and nothing is published.
             for _ in range(2):
                 self.tick(held)
-            self.assertEqual(len(stops()), 3 if hasattr(held, 'stopping') else 1)  # a stop Docker did not take is ordered again on every serving read
+            self.assertEqual(len(stops()), 4 if hasattr(held, 'stopping') else 1)  # a stop Docker did not take is ordered again on every serving read
             [entry] = entries_of(deployment.integration, target)
             self.assertEqual((entry['state'], target_of(deployment.integration, target)['state']), ('leased', 'open'))
             self.assertEqual(self.states(held.job, held.composed)['integration'], 'exceptional')
@@ -7703,6 +7708,40 @@ class OrdinaryTerminalLifecycle(ComposedOneJobCase):
 
     def test_05r_the_first_refused_ending_of_an_unattached_start_with_an_unreadable_assignment_already_names_its_removal(self):
         self.unattached_start_ended_over_its_lease('OSError: [Errno 5] Input/output error', mock.Mock(side_effect=OSError(5, 'Input/output error')))
+
+    def unattached_absent_start_ended_whatever_every_read_raises(self, fault, cause):
+        """06M class 1 (review r1, C-c): EVERY READER OF THE ASSIGNMENT, the
+        reconciler's own reread (`_end_reconciled`) included, falls back to
+        the lease. The submitter died before Docker created anything; then
+        EVERY read of the attempt's published assignment raises `fault`
+        (LABELLED SIMULATION), for good. The owner's printed ending ends the
+        attempt over the coordinator's lease, its delivery recorded
+        unaccounted with the cause, and repeats to the same answer."""
+        from baton_v12.integration import runtime as delivered
+        held = self.unreturned_integration('before-create')
+        read = delivered.published_assignment
+
+        def raising(delivery, *given, **named):
+            if delivery.attempt_id == held.integration_attempt:
+                raise fault
+            return read(delivery, *given, **named)
+
+        self.enterContext(mock.patch.object(delivered, 'published_assignment', raising))
+        end = ['baton-v12-stack', 'attempt', 'end-integration', '--attempt', held.integration_attempt, '--instance', held.places['instance']]
+        answer = self.owner_runs(end)
+        ended = answer['integration_ending']
+        self.assertEqual((ended['delivery'], ended['cause']), ('unaccounted', cause))
+        self.assertEqual(answer['allocation']['allocation_state'], 'released')
+        self.assertEqual(self.owner_runs(end), answer)
+
+    def test_06m_an_unattached_start_docker_shows_absent_is_ended_while_every_assignment_read_recurses(self):
+        self.unattached_absent_start_ended_whatever_every_read_raises(RecursionError('maximum recursion depth exceeded'), 'RecursionError: maximum recursion depth exceeded')
+
+    def test_06m_an_unattached_start_docker_shows_absent_is_ended_while_every_assignment_read_fails_with_eio(self):
+        self.unattached_absent_start_ended_whatever_every_read_raises(OSError(5, 'Input/output error'), 'OSError: [Errno 5] Input/output error')
+
+    def test_06m_the_first_refused_ending_of_an_unattached_start_whose_assignment_read_recurses_already_names_its_removal(self):
+        self.unattached_start_ended_over_its_lease('RecursionError: maximum recursion depth exceeded', mock.Mock(side_effect=RecursionError('maximum recursion depth exceeded')))
 
     def test_05r_an_attempt_whose_delivery_publishes_nothing_fails_and_is_stopped(self):
         def unpublished(held):
@@ -17479,10 +17518,9 @@ class TwoBoundJobsTraverseServingAndCorrection(
         self.write(os.path.join(places["credentials"], "claude"),
                    "not-a-credential\n")
         room = os.path.join(delivery.root, "response")
-        with patch("worker_inbox.available", return_value=False), patch.object(claude_agent, "CREDENTIAL_ROOT", places["credentials"]), patch.object(claude_agent.worker_response, "ROOT", room), patch.object(claude_agent.worker_response, "PATH", os.path.join(room, "response.json")):
+        with patch("worker_inbox.available", return_value=False), patch.object(claude_agent, "CREDENTIAL_ROOT", places["credentials"]), patch.object(claude_agent.worker_response, "ROOT", room), patch.object(claude_agent.worker_response, "PATH", os.path.join(room, "response.json")), contextlib.closing(claude_agent.ClaudeAgent(run=runner, home=places["agent"])) as agent:
             return integration_entry.main(
-                agent=claude_agent.ClaudeAgent(run=runner,
-                                               home=places["agent"]),
+                agent=agent,
                 launch_place=launched.place,
                 assignment_root=delivery.assignment_root,
                 result_root=delivery.result_root,
@@ -17673,6 +17711,73 @@ class TwoBoundJobsTraverseServingAndCorrection(
             return "observing this attempt failed: OSError: [Errno 5] " + os.strerror(errno.EIO)
 
         self.one_jobs_fault(unreadable)
+
+    def test_06m_one_jobs_assignment_read_recursion_error_stays_measured_and_stopped_through_full_ticks_and_a_restart(self):
+        """06M class 1: LEASE RECOVERY DOES NOT DEPEND ON THE READER'S EXCEPTION
+        CLASS. LABELLED SIMULATION of deeply nested data: reading that one
+        attempt's published assignment raises `RecursionError`, for good. The
+        attempt is still failed on the record, measured, ordered stopped over
+        the coordinator's lease, and the second Job goes on across a restart."""
+        from baton_v12.integration import runtime as delivered
+
+        def nested(held, attempt):
+            read = delivered._namespace_read
+
+            def deep(delivery, *held_, what, **named):
+                if delivery.attempt_id == attempt and what == "the published assignment":
+                    raise RecursionError("maximum recursion depth exceeded while decoding a JSON object")
+                return read(delivery, *held_, what=what, **named)
+
+            simulated = mock.patch.object(delivered, "_namespace_read", deep)
+            simulated.start()
+            self.addCleanup(simulated.stop)
+            return "observing this attempt failed: RecursionError: maximum recursion depth exceeded while decoding a JSON object"
+
+        self.one_jobs_fault(nested)
+
+    def test_06m_a_one_off_eio_while_the_sweep_replaces_is_recorded_once_and_status_writes_nothing(self):
+        """06M class 3: THE FIRST FAULT OF EVERY SWEEP OBSERVATION IS RECORDED
+        THROUGH THE ONE BOUNDARY, not only the projection the sweep serves
+        from. LABELLED SIMULATION of a one-off kernel answer: observing that
+        one attempt raises `OSError(EIO)` exactly once, inside the sweep's
+        replacement pass (`manager._replace`), and never again. Before that,
+        a status read meeting the same one-off fault shows the failure and
+        records nothing. The sweep's fault is then the attempt's failure on
+        record, through full ticks and a restart."""
+        import errno
+        from baton_v12.job_manager import delegation, manager, projection, temp_space_ledger
+        from tests.job_manager import fixtures
+
+        def faulty(attempt, left):
+            """Observing `attempt` raises EIO while `left` holds a fault, each taking one."""
+            observe = delegation.observation_of
+
+            def eio(operations, attempt_row, *given, **named):
+                if left and attempt_row["attempt_id"] == attempt:
+                    left.pop()
+                    raise OSError(errno.EIO, os.strerror(errno.EIO))
+                return observe(operations, attempt_row, *given, **named)
+            return mock.patch.object(delegation, "observation_of", eio)
+
+        def one_off(held, attempt):
+            # STATUS IS READ-ONLY: it shows what it met and writes nothing.
+            with faulty(attempt, [1]):
+                document = projection.status(held.job, held.composed, observed_at=fixtures.NOW)
+            [stage] = [one for shown in document["jobs"] if shown["job_id"] == "job-a" for one in shown["stages"] if one["kind"] == "integration"]
+            self.assertIn("OSError: [Errno 5]", stage["temp_space_failure"]["detail"])
+            self.assertIsNone(temp_space_ledger.failure_of(held.job, attempt))
+            replace, left = manager._replace, [1]
+
+            def replacing(store, operations):
+                with faulty(attempt, left):
+                    return replace(store, operations)
+
+            simulated = mock.patch.object(manager, "_replace", replacing)
+            simulated.start()
+            self.addCleanup(simulated.stop)
+            return "observing this attempt failed: OSError: [Errno 5] " + os.strerror(errno.EIO)
+
+        self.one_jobs_fault(one_off)
 
     def test_05r_one_jobs_runtime_read_defect_fails_only_that_attempt_through_full_ticks_and_a_restart(self):
         """INJECTION POINT 3, the serving runtime read. LABELLED SIMULATION of a

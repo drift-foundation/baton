@@ -1,4 +1,4 @@
-"""05C-2 (DESIGN SCH-3c): cost tiers, a Run's tier, escalation and the review floor.
+"""05C-2 (DESIGN SCH-3c): cost tiers, a Run's tier, no automatic escalation and the review floor.
 
 Over the REAL custody provider and Job store (`test_correction_hold.HoldCase`:
 a real control store, line, writers, checkpoints and verdicts) with a real pool
@@ -73,8 +73,28 @@ class TierCase(holds.HoldCase):
                                  disposition="changes-requested", profile=self.profile, port=self.port(driver.REVIEWER))
         return {"checkpoint_id": checkpoint["checkpoint_id"], "verdict_id": verdict["verdict_id"]}
 
+    def runnable(self, commands):
+        """06K: each command is complete (no placeholder), what the installed
+        parser takes as written, and valid shell (`bash -n`)."""
+        import shlex
+        import subprocess
+        from tests.tools import test_cli_help as cli
+        self.assertTrue(commands)
+        for command in commands:
+            words = shlex.split(command)
+            self.assertEqual(words[0], "baton-v12-stack", command)
+            self.assertFalse([word for word in words if "<" in word], command)
+            self.assertEqual(cli.invocation_problems(words[1:], cli.installed_leaves()), [], command)
+            checked = subprocess.run(["bash", "-n", "-c", command], capture_output=True, text=True, timeout=30)
+            self.assertEqual((checked.returncode, checked.stderr), (0, ""), command)
+
+    def installed(self):
+        """The Job store as an installed instance's: printed commands name this selector."""
+        from baton_v12.job_manager import worker_lock
+        return unittest.mock.patch.object(worker_lock, "selector_of", lambda store: self.INSTANCE)
+
     def rejected(self, round_):
-        """The changes-requested verdict's round: noted for escalation, then corrected."""
+        """The changes-requested verdict's round: noted (no-progress count), then corrected."""
         cost_tier.note_verdict(self.jobs, self.control, job_id="job-a", verdict_id=round_["verdict_id"])
         return self.correct(round_)
 
@@ -91,7 +111,7 @@ class TheImplementationTier(TierCase):
         self.assertEqual(allocation["worker_id"], "impl-1")
         self.assertEqual((record["tier"], record["reason"], record["catalog_version"]), (1, "start", 2))
         summary = cost_tier.summary(self.jobs, "job-a")
-        self.assertEqual((summary["start"], summary["current"], summary["escalated"]), (1, 1, False))
+        self.assertEqual((summary["start"], summary["current"], summary["no_progress_rounds"]), (1, 1, 0))
         self.assertEqual(summary["history"][0]["detail"], "the instance's start tier (model catalog v2)")
 
     def test_an_instance_start_tier_is_where_its_runs_start(self):
@@ -115,10 +135,122 @@ class TheImplementationTier(TierCase):
         allocation, record = self.reserved("implementation")
         self.assertEqual((allocation["worker_id"], record["tier"], record["reason"]), ("impl-0", 0, "owner"))
 
-    def test_without_the_runs_tier_the_nearest_higher_is_used_and_never_an_unasked_lower(self):
+    def test_without_the_runs_tier_no_higher_tier_is_used_and_the_run_holds_naming_the_nomination(self):
+        """06K (owner ruling 2026-12-17): tiers 2+ only by nomination. A
+        tier-1 Run with no tier-1 worker never runs on a higher-tier one (nor
+        an unasked lower): it holds DECISION naming `pool add-worker` and the
+        owner's complete exits that nominate the nearest higher tier."""
         self.pool(worker("impl-0", "implementation", 0), worker("impl-2", "implementation", 2),
                   worker("impl-3", "implementation", 3), worker("review-3", "review", 3))
-        self.assertEqual(self.reserved("implementation")[0]["worker_id"], "impl-2")
+        stage = self.live_stage("implementation")
+        with self.installed(), self.assertRaises(ContractRefusal) as caught:
+            reserve(self.jobs, stage)
+        impossible = caught.exception.impossible
+        self.assertEqual((impossible["state"], impossible["filter"]), ("DECISION", "cost-tier"))
+        self.assertIn("the Run's cost tier is 1 and no implementation worker carrying its frozen profile (reference) is "
+                      "of tier 1 (tiers present: 0, 2, 3); a higher tier is used only when the owner nominates it",
+                      impossible["cause"])
+        self.assertIn("or nominate tier 2: cancel this Run, then re-run the Job at that tier", impossible["advice"])
+        # Review r2: SEPARATE exits, never one chained action: add a tier-1 worker (no command: the model,
+        # level, account and worker id are the owner's choice), or cancel and then re-run at tier 2.
+        self.assertEqual((impossible["fixes"], impossible["alternatives"]), ([], True))
+        exits = impossible["exits"]
+        self.assertEqual([one["label"] for one in exits], ["add-worker", "cancel", "re-run"])
+        self.assertIsNone(exits[0]["command"])
+        self.assertIn("No command is printed: which model, level, account and worker id is the owner's choice", exits[0]["text"])
+        cancel, replace = exits[1]["command"], exits[2]["command"]
+        self.assertTrue(exits[1]["text"].startswith("or cancel this Run"))
+        self.assertTrue(cancel.startswith(f"baton-v12-stack job cancel {driver.WORK_A} --run job-a --instance "))
+        self.assertIn("--expect-run job-a", replace)
+        self.assertTrue(replace.endswith("--tier 2"), replace)
+        self.runnable([cancel, replace])
+        self.assertIsNone(scheduler.role_assignment(self.jobs, "job-a", "implementation"))
+        # Every view prints each command on its own line, verbatim; no line holds two acts or an add-worker.
+        from tools import job_observation
+        with self.installed():
+            document = self.projected()
+        job = next(one for one in document["jobs"] if one["job_id"] == "job-a")
+        held = next(one for one in job["stages"] if one["stage_id"] == "job-a/implementation")
+        self.assertEqual(held["admission_impossible"]["exits"], exits)
+        view = job_observation.job_view(document, job)
+        facts = [fact for phase in view["phases"] for fact in phase["facts"]]
+        commands = [fact[len(job_observation.COMMAND_FACT):] for fact in facts if fact.startswith(job_observation.COMMAND_FACT)]
+        self.assertEqual([one for one in commands if one in (cancel, replace)], [cancel, replace, cancel, replace])
+        for fact in facts:
+            self.assertFalse("add-worker" in fact and "job cancel" in fact, fact)
+            self.assertFalse(fact.count("baton-v12-stack") > 1, fact)
+
+    def test_a_binding_above_the_runs_tier_is_dropped_and_the_run_reserves_its_own_tier(self):
+        """06K review r2: a tier-1 Run bound to a tier-2 worker by an earlier
+        build (which took the nearest higher tier) is revalidated on every
+        reservation: it waits while no tier-1 worker exists, and once one is
+        added it reserves tier 1 -- never the bound tier-2 worker."""
+        self.pool(worker("impl-2", "implementation", 2), worker("review-3", "review", 3))
+
+        def nearest_higher(want, known, lower=True):  # the base build's rule, for the inherited binding only
+            return want if want in known else min([one for one in known if one > want] or [None])
+        with unittest.mock.patch.object(cost_tier, "_nearest", nearest_higher):
+            allocation, record = self.reserved("implementation")
+        self.assertEqual((allocation["worker_id"], record["tier"], record["run_tier"]), ("impl-2", 2, 1))
+        self.reserved("review")
+        self.rejected(self.round(1, "changes-requested"))
+        self.assertEqual(scheduler.role_assignment(self.jobs, "job-a", "implementation")["worker_id"], "impl-2")
+        # The binding is above the Run's tier: dropped; with no tier-1 worker the Run waits (DECISION), never tier 2.
+        stage = self.live_stage("implementation")
+        pool = {one["worker_id"]: one for one in scheduler.active_pool_document(self.jobs)["workers"]}
+        self.assertEqual(cost_tier.fresh_choice(self.jobs, stage, [pool["impl-2"]]), set())
+        with self.assertRaises(ContractRefusal) as caught:
+            reserve(self.jobs, stage)
+        self.assertEqual((caught.exception.impossible["state"], caught.exception.impossible["filter"]), ("DECISION", "cost-tier"))
+        # A tier-1 worker is added: the Run reserves tier 1, re-picked away from the tier-2 binding.
+        self.pool(worker("impl-2", "implementation", 2), worker("impl-1", "implementation", 1),
+                  worker("review-3", "review", 3))
+        allocation, record = self.reserved("implementation")
+        self.assertEqual((allocation["worker_id"], record["tier"], record["run_tier"], record["rebound"]),
+                         ("impl-1", 1, 1, True))
+        self.assertEqual(scheduler.role_assignment(self.jobs, "job-a", "implementation")["worker_id"], "impl-1")
+
+    def test_a_historical_escalation_record_is_never_authority(self):
+        """06K review r3: an automatic `escalation` record an earlier build
+        journalled (live instances have them) is history. The Run's tier is
+        the owner's --tier (here 1): a reservation takes tier 1 or holds,
+        never the escalated tier 2; status says tier 1 and keeps the record
+        in the history."""
+        cost_tier.record_owner_tier(self.jobs, work_id=driver.WORK_A, tier=1, request_id="r-1", origin="job create")
+        self.pool(worker("impl-1", "implementation", 1), worker("impl-2", "implementation", 2),
+                  worker("review-3", "review", 3))
+        allocation, record = self.reserved("implementation")
+        self.assertEqual((allocation["worker_id"], record["tier"], record["reason"]), ("impl-1", 1, "owner"))
+        self.reserved("review")
+        first = self.round(1, "changes-requested")
+        self.rejected(first)
+        stage = self.live_stage("implementation")
+        # The base build's record of an automatic escalation to tier 2 (as its `journal` wrote it).
+        escalated = {"schema": cost_tier.SCHEMA, "kind": cost_tier.KIND_RUN, "job_id": "job-a", "work_id": driver.WORK_A,
+                     "sequence": 2, "tier": 2, "reason": "escalation", "detail": "2 consecutive no-progress rounds",
+                     "stage_id": stage["stage_id"], "since_episode": stage["episode"], "attempt_id": stage["attempt_id"],
+                     "catalog_version": 2, "recorded_at": "2026-12-16T00:00:00.000Z"}
+        cost_tier._journal(self.jobs, f"{cost_tier.KIND_RUN}:job-a:2", cost_tier.KIND_RUN,
+                           {"job_id": "job-a", "sequence": 2, "tier": 2, "reason": "escalation",
+                            "attempt_id": stage["attempt_id"]}, escalated)
+        self.assertEqual([one["reason"] for one in cost_tier.run_records(self.jobs, "job-a")], ["owner", "escalation"])
+        # ... and the role rebound to the tier-2 worker, as that build's escalation did.
+        with self.jobs._connection:
+            scheduler.bind_role(self.jobs._connection, stage, {"worker_id": "impl-2", "participant": "baton.impl-2",
+                                                               "canonical_principal": "principal:impl-2"}, self.jobs._now())
+        # The Run's tier is still the owner's 1: the plan, recovery and status read 1, the record stays history.
+        lane = [one for one in scheduler.active_pool_document(self.jobs)["workers"] if one["lane"] == "implementation"]
+        plan = cost_tier.implementation_plan(self.jobs, stage, lane, {one["worker_id"]: one for one in lane})
+        self.assertEqual((plan["tier"], plan["chosen"], plan["allowed"]), (1, 1, {"impl-1"}))
+        self.assertEqual(cost_tier.fresh_choice(self.jobs, stage, lane), {"impl-1"})
+        summary = cost_tier.summary(self.jobs, "job-a", driver.WORK_A)
+        self.assertEqual((summary["start"], summary["current"]), (1, 1))
+        self.assertEqual([one["reason"] for one in summary["history"]], ["owner", "escalation"])
+        # The reservation drops the tier-2 binding and takes tier 1, never tier 2.
+        allocation, record = self.reserved("implementation")
+        self.assertEqual((allocation["worker_id"], record["tier"], record["run_tier"], record["rebound"]),
+                         ("impl-1", 1, 1, True))
+        self.assertEqual(scheduler.role_assignment(self.jobs, "job-a", "implementation")["worker_id"], "impl-1")
 
     def test_only_lower_tiers_than_the_start_is_a_decision_naming_how_to_ask_for_one(self):
         self.pool(worker("impl-0", "implementation", 0), worker("impl-1", "implementation", 1),
@@ -128,13 +260,13 @@ class TheImplementationTier(TierCase):
             reserve(self.jobs, stage)
         impossible = caught.exception.impossible
         self.assertEqual((impossible["state"], impossible["filter"]), ("DECISION", "cost-tier"))
-        self.assertIn("starts at cost tier 2", impossible["cause"])
+        self.assertIn("the Run's cost tier is 2", impossible["cause"])
         self.assertIn("tiers present: 0, 1", impossible["cause"])
         # 05Q review r1 finding 8: the fix names this instance's own files.
         self.assertIn('"start_tier": 1 in ' + self.OVERLAY, impossible["advice"])
         self.assertIn("`baton-v12-stack pool refresh --instance " + self.INSTANCE + "`", impossible["advice"])
         self.assertNotIn("<instance", impossible["advice"])
-        self.assertTrue(impossible["fixes"][0].startswith("pool add-worker <worker-id>"))
+        self.assertEqual([one["label"] for one in impossible["exits"]], ["add-worker", "cancel"])
         self.assertIsNone(cost_tier.summary(self.jobs, "job-a"))
 
     def test_an_all_untiered_pool_is_a_decision_naming_the_entries_that_place_its_pairs(self):
@@ -226,35 +358,38 @@ class TheImplementationTier(TierCase):
     def test_recovery_never_recommends_or_binds_a_worker_the_next_reservation_would_drop(self):
         """05Q review r3: an untiered or reserved-tier alternate is neither
         the reassignment recovery names nor one `reassign` binds; the one it
-        does bind is kept by the next reservation."""
+        does bind is kept by the next reservation. 06K review r2: nor is a
+        worker above the Run's tier (tier 2 for a tier-1 Run)."""
         from baton_v12.job_manager import worker_lock
         from tests.job_manager import fixtures
         self.pool(worker("impl-1", "implementation", 1), worker("impl-0", "implementation", 0),
                   leveled("impl-haiku", "implementation", "claude-haiku-5-5", None, provider="claude"),
-                  worker("impl-2", "implementation", 2), worker("review-3", "review", 3))
+                  worker("impl-1b", "implementation", 1), worker("impl-2", "implementation", 2),
+                  worker("review-3", "review", 3))
         self.assertEqual(self.reserved("implementation")[0]["worker_id"], "impl-1")
         self.reserved("review")
         self.rejected(self.round(1, "changes-requested"))
         stage = self.live_stage("implementation")
-        self.assertEqual(worker_lock.reassign_target(self.jobs, stage, {"impl-1"}), "impl-2")
+        self.assertEqual(worker_lock.reassign_target(self.jobs, stage, {"impl-1"}), "impl-1b")
         actor = dict(participant="o", principal="p", uid=0, authority_uuid=fixtures.UUID)
-        for dropped in ("impl-0", "impl-haiku"):
+        for dropped in ("impl-0", "impl-haiku", "impl-2"):
             with self.subTest(target=dropped), self.assertRaises(ContractRefusal) as caught:
                 scheduler.reassign(self.jobs, operation_id="to-" + dropped, job_id="job-a", role="implementation",
                                    worker_id=dropped, expected_worker_id="impl-1", actor=actor)
             self.assertIn("has no cost tier this Run can use", caught.exception.message)
-            self.assertIn("choose one of: impl-1, impl-2", caught.exception.message)
+            self.assertIn("choose one of: impl-1, impl-1b", caught.exception.message)
         self.assertEqual(scheduler.role_assignment(self.jobs, "job-a", "implementation")["worker_id"], "impl-1")
-        scheduler.reassign(self.jobs, operation_id="to-impl-2", job_id="job-a", role="implementation", worker_id="impl-2",
+        scheduler.reassign(self.jobs, operation_id="to-impl-1b", job_id="job-a", role="implementation", worker_id="impl-1b",
                            expected_worker_id="impl-1", actor=actor)
         # Through the next reservation: the reassigned worker is kept.
         allocation, record = self.reserved("implementation")
-        self.assertEqual((allocation["worker_id"], record["reason"]), ("impl-2", "sticky"))
+        self.assertEqual((allocation["worker_id"], record["reason"]), ("impl-1b", "sticky"))
         # And with no qualifying alternate, recovery names none.
-        self.pool(worker("impl-2", "implementation", 2), worker("impl-0", "implementation", 0),
+        self.pool(worker("impl-1b", "implementation", 1), worker("impl-2", "implementation", 2),
+                  worker("impl-0", "implementation", 0),
                   leveled("impl-haiku", "implementation", "claude-haiku-5-5", None, provider="claude"),
                   worker("review-3", "review", 3))
-        self.assertIsNone(worker_lock.reassign_target(self.jobs, self.live_stage("implementation"), {"impl-2"}))
+        self.assertIsNone(worker_lock.reassign_target(self.jobs, self.live_stage("implementation"), {"impl-1b"}))
 
     def entered(self):
         """An untiered first round (no catalogued worker in either lane),
@@ -352,9 +487,9 @@ class TheImplementationTier(TierCase):
         self.assertEqual(self.reserved("implementation")[0]["worker_id"], "impl-1")
         self.reserved("review")
         self.rejected(self.round(1, "changes-requested"))
-        self.pool(worker("impl-1", "implementation", None), worker("impl-2", "implementation", 2),
+        self.pool(worker("impl-1", "implementation", None), worker("impl-1b", "implementation", 1),
                   worker("review-3", "review", 3))
-        self.assertEqual(self.reserved("implementation")[0]["worker_id"], "impl-2")
+        self.assertEqual(self.reserved("implementation")[0]["worker_id"], "impl-1b")
 
     def lane(self, lane):
         return [one for one in scheduler.active_pool_document(self.jobs)["workers"] if one["lane"] == lane]
@@ -373,9 +508,9 @@ class TheImplementationTier(TierCase):
         self.assertEqual((record["tier"], record["reason"], record["run_tier"]), (2, "owner", 3))
 
     def test_a_worker_whose_model_has_no_tier_is_never_picked_by_tier(self):
-        self.pool(worker("impl-unknown", "implementation", None), worker("impl-2", "implementation", 2),
+        self.pool(worker("impl-unknown", "implementation", None), worker("impl-1", "implementation", 1),
                   worker("review-3", "review", 3))
-        self.assertEqual(self.reserved("implementation")[0]["worker_id"], "impl-2")
+        self.assertEqual(self.reserved("implementation")[0]["worker_id"], "impl-1")
 
     def test_a_pool_without_tiers_and_a_run_assigned_before_05c_stay_untiered(self):
         self.pool(worker("impl-a", "implementation", None), worker("review-a", "review", None), legacy=True)
@@ -447,102 +582,87 @@ class TheReviewFloor(TierCase):
         self.assertIsNone(scheduler.admission_impossible(self.jobs, stage))
 
 
-class Escalation(TierCase):
+class NoAutomaticEscalation(TierCase):
+    """Owner ruling 2026-12-17: tiers above the start are the owner's
+    nomination only. No-progress rounds are counted and shown with the
+    owner's commands; nothing moves the tier."""
 
     def setUp(self):
         super().setUp()
         self.pool(worker("impl-1", "implementation", 1), worker("impl-3", "implementation", 3),
                   worker("review-2", "review", 2), worker("review-4", "review", 4))
 
-    def test_two_rounds_repeating_their_findings_escalate_the_next_attempt_one_tier_up(self):
+    def test_two_no_progress_rounds_keep_the_tier_and_status_names_the_nomination_commands(self):
+        from tools import job_observation
         allocation, _ = self.reserved("implementation")
         self.assertEqual(allocation["worker_id"], "impl-1")
         self.assertEqual(self.reserved("review")[0]["worker_id"], "review-2")
+        based = None
+        for number in (1, 2, 3):
+            one = self.round(number, "changes-requested", based=based)
+            self.rejected(one)
+            based = one["checkpoint_id"]
+            allocation, record = self.reserved("implementation")
+            self.assertEqual((allocation["worker_id"], record["tier"], record["reason"]), ("impl-1", 1, "sticky"))
+            self.reserved("review")
+        self.assertEqual([one["reason"] for one in cost_tier.run_records(self.jobs, "job-a")], ["start"])
+        with self.installed():
+            summary = cost_tier.summary(self.jobs, "job-a", driver.WORK_A)
+            document = self.projected()
+            from tools import work_show
+            shown = work_show._tiers(self.jobs, ["job-a"])
+        self.assertEqual((summary["start"], summary["current"], summary["no_progress_rounds"], summary["nominated_tier"]),
+                         (1, 1, 2, 2))
+        # The owner's exits are structured, each command complete: cancel THIS Run, then re-run the Job at tier 2.
+        self.assertEqual([one["label"] for one in summary["nominate"]], ["cancel", "re-run"])
+        cancel, replace = [one["command"] for one in summary["nominate"]]
+        self.assertEqual(cancel, f"baton-v12-stack job cancel {driver.WORK_A} --run job-a --instance {self.INSTANCE} "
+                                 f"--reason '2 no-progress round(s) at cost tier 1; the owner nominates tier 2'")
+        self.assertIn(f"job replace-run {driver.WORK_A} --instance {self.INSTANCE} --expect-run job-a --request-id ", replace)
+        self.assertTrue(replace.endswith(" --tier 2"), replace)
+        self.runnable([cancel, replace])
+        # `job status J` shows them for the Job's current Run.
+        self.assertEqual(shown, [dict(run="job-a", current=1, no_progress_rounds=2, nominated_tier=2,
+                                      nominate=summary["nominate"])])
+        # The TUI: the count in the summary, each command a verbatim fact of the detail that is never cut.
+        from tools import job_tui
+        said = job_observation.tier_summary({"cost_tier": summary})
+        self.assertIn("2 no-progress round(s), tier 2 only by the owner's nomination", said)
+        self.assertEqual(job_observation.tier_cell({"cost_tier": summary}), "1")
+        job = next(one for one in document["jobs"] if one["job_id"] == "job-a")
+        facts = job_observation.job_view(document, job)["phases"][0]["facts"]
+        self.assertIn(job_observation.COMMAND_FACT + cancel, facts)
+        self.assertIn(job_observation.COMMAND_FACT + replace, facts)
+        view = job_observation.job_view(document, job)
+        for columns in (200, 80):
+            block = job_tui._phase_block(view["phases"][0], True, columns)
+            for command in (cancel, replace):
+                expected = job_tui.command_lines(job_observation.COMMAND_FACT.rstrip(), command, columns, indent=6)
+                self.assertTrue(any(block[at:at + len(expected)] == expected for at in range(len(block))), (columns, block))
+        # THE OWNER'S --tier MOVES IT: the replacement Run starts at the nominated tier.
+        cost_tier.record_owner_tier(self.jobs, work_id=driver.WORK_A, tier=3, request_id="r-3", origin="job replace-run")
+        self.assertEqual(cost_tier.start_of(self.jobs, driver.WORK_A, "job-b"),
+                         {"tier": 3, "reason": "owner", "detail": "owner --tier (job replace-run)"})
+
+    def test_the_repeated_verdict_the_allowance_holds_on_is_counted(self):
+        """06K review r1: the Run held on its allowance at a repeated verdict
+        never ends that attempt; its no-progress round still counts."""
+        self.reserved("implementation")
+        self.reserved("review")
         first = self.round(1, "changes-requested")
-        self.rejected(first)
-        # Round 2: the findings repeat round 1's (one no-progress round): sticky.
-        self.assertEqual(self.reserved("implementation")[0]["worker_id"], "impl-1")
+        cost_tier.note_verdict(self.jobs, self.control, job_id="job-a", verdict_id=first["verdict_id"])
+        self.correct(first, configured=1)
+        self.reserved("implementation")
         self.reserved("review")
         second = self.round(2, "changes-requested", based=first["checkpoint_id"])
-        self.rejected(second)
-        self.assertEqual(self.reserved("implementation")[0]["worker_id"], "impl-1")
-        self.reserved("review")
-        third = self.round(3, "changes-requested", based=second["checkpoint_id"])
-        self.rejected(third)
-        # Two consecutive no-progress rounds: the next fresh attempt is at tier 3.
-        allocation, record = self.reserved("implementation")
-        self.assertEqual(allocation["worker_id"], "impl-3")
-        self.assertEqual((record["tier"], record["reason"], record["rebound"]), (3, "escalation", True))
-        self.assertEqual(scheduler.role_assignment(self.jobs, "job-a", "implementation")["worker_id"], "impl-3")
-        summary = cost_tier.summary(self.jobs, "job-a")
-        self.assertEqual((summary["start"], summary["current"], summary["escalated"]), (1, 3, True))
-        self.assertIn("2 consecutive no-progress rounds", summary["history"][-1]["detail"])
-        # The bound reviewer is below the new tier: re-picked, and recorded.
-        allocation, record = self.reserved("review")
-        self.assertEqual(allocation["worker_id"], "review-4")
-        self.assertEqual((record["reason"], record["rebound"], record["floor"]), ("re-picked", True, 3))
+        cost_tier.note_verdict(self.jobs, self.control, job_id="job-a", verdict_id=second["verdict_id"])
+        held = correction_hold.hold_exhausted(self.jobs, self.control, job_id="job-a", answered=self.answered(second),
+                                              configured=1)
+        self.assertEqual((held["used"], held["allowance"]), (1, 1))
+        summary = cost_tier.summary(self.jobs, "job-a", driver.WORK_A)
+        self.assertEqual((summary["no_progress_rounds"], summary["nominated_tier"]), (1, 2))
 
-    def test_an_unchanged_candidate_below_the_top_escalates_instead_of_holding(self):
-        self.reserved("implementation")
-        self.reserved("review")
-        first = self.round(1, "changes-requested")
-        self.rejected(first)
-        self.reserved("implementation")
-        again = self.resubmitted(2, first["checkpoint_id"], identical=True)
-        self.assertIsNone(correction_hold.hold_identical(self.jobs, self.control, job_id="job-a",
-                                                         checkpoint_id=again["checkpoint_id"]))
-        self.assertIsNone(correction_hold.current(self.jobs, "job-a"))
-        # It gets one review; that review's correction round starts the next attempt one tier up.
-        self.reserved("review")
-        self.rejected(self.review_on(2, again))
-        allocation, record = self.reserved("implementation")
-        self.assertEqual((allocation["worker_id"], record["reason"]), ("impl-3", "escalation"))
-        self.assertIn("an unchanged candidate", cost_tier.summary(self.jobs, "job-a")["history"][-1]["detail"])
-
-    def test_recovery_during_a_pending_escalation_takes_only_a_worker_of_the_tier_it_moves_to(self):
-        """05Q review r4 (owner blocker 7): while an escalation is pending
-        the next reservation re-tiers, so it narrows to the new tier and
-        rebinds whatever the role holds. Recovery names, and `reassign`
-        binds, only a worker of that tier -- through the next reservation."""
-        from baton_v12.job_manager import worker_lock
-        from tests.job_manager import fixtures
-        self.pool(worker("impl-1", "implementation", 1), worker("impl-1b", "implementation", 1),
-                  worker("impl-2", "implementation", 2), worker("impl-3", "implementation", 3),
-                  worker("review-2", "review", 2), worker("review-4", "review", 4))
-        self.assertEqual(self.reserved("implementation")[0]["worker_id"], "impl-1")
-        self.reserved("review")
-        first = self.round(1, "changes-requested")
-        self.rejected(first)
-        self.reserved("implementation")
-        again = self.resubmitted(2, first["checkpoint_id"], identical=True)
-        self.assertIsNone(correction_hold.hold_identical(self.jobs, self.control, job_id="job-a",
-                                                         checkpoint_id=again["checkpoint_id"]))
-        self.reserved("review")
-        self.rejected(self.review_on(2, again))
-        stage = self.live_stage("implementation")
-        lane = [one for one in scheduler.active_pool_document(self.jobs)["workers"] if one["lane"] == "implementation"]
-        pool = {one["worker_id"]: one for one in lane}
-        plan = cost_tier.implementation_plan(self.jobs, stage, lane, pool)
-        self.assertEqual((plan["escalated"], plan["retier"], plan["allowed"]), (True, True, {"impl-2"}))
-        self.assertEqual(cost_tier.fresh_choice(self.jobs, stage, lane), {"impl-2"})
-        self.assertEqual(worker_lock.reassign_target(self.jobs, stage, {"impl-1"}), "impl-2")
-        actor = dict(participant="o", principal="p", uid=0, authority_uuid=fixtures.UUID)
-        for off_tier in ("impl-1b", "impl-3"):
-            with self.subTest(target=off_tier), self.assertRaises(ContractRefusal) as caught:
-                scheduler.reassign(self.jobs, operation_id="to-" + off_tier, job_id="job-a", role="implementation",
-                                   worker_id=off_tier, expected_worker_id="impl-1", actor=actor)
-            self.assertIn("off the tier this Run's next attempt moves to", caught.exception.message)
-            self.assertIn("choose one of: impl-2", caught.exception.message)
-            self.assertNotIn("impl-3,", caught.exception.message)
-        self.assertEqual(scheduler.role_assignment(self.jobs, "job-a", "implementation")["worker_id"], "impl-1")
-        scheduler.reassign(self.jobs, operation_id="to-impl-2", job_id="job-a", role="implementation", worker_id="impl-2",
-                           expected_worker_id="impl-1", actor=actor)
-        # Through the next reservation: the reassigned worker is the one the escalation takes.
-        allocation, record = self.reserved("implementation")
-        self.assertEqual((allocation["worker_id"], record["tier"], record["reason"]), ("impl-2", 2, "escalation"))
-
-    def test_at_the_top_tier_an_unchanged_candidate_takes_the_054_hold(self):
-        cost_tier.record_owner_tier(self.jobs, work_id=driver.WORK_A, tier=3, request_id="r-1", origin="job create")
+    def test_an_unchanged_candidate_below_the_top_takes_the_054_hold_and_keeps_the_tier(self):
         self.reserved("implementation")
         self.reserved("review")
         first = self.round(1, "changes-requested")
@@ -552,26 +672,8 @@ class Escalation(TierCase):
         held = correction_hold.hold_identical(self.jobs, self.control, job_id="job-a",
                                               checkpoint_id=again["checkpoint_id"])
         self.assertEqual(held["reason"], correction_hold.IDENTICAL)
-
-    def test_an_unchanged_candidate_holds_when_the_higher_tier_is_hard_excluded(self):
-        """05C-2 review 1: "below the top" is over the eligible set the plan
-        uses. A tier-3 implementer excluded by a hard rule (here required
-        diversity) is unreachable, so the 054 hold applies at tier 1."""
-        self.reserved("implementation")
-        self.reserved("review")
-        first = self.round(1, "changes-requested")
-        self.rejected(first)
-        self.reserved("implementation")
-        again = self.resubmitted(2, first["checkpoint_id"], identical=True)
-        real = scheduler.provider_ranking
-
-        def excluding(store, stage, workers):
-            ranks, hard = real(store, stage, workers)
-            return ranks, set(hard) | ({"impl-3"} if stage["kind"] == "implementation" else set())
-        with unittest.mock.patch.object(scheduler, "provider_ranking", excluding):
-            held = correction_hold.hold_identical(self.jobs, self.control, job_id="job-a",
-                                                  checkpoint_id=again["checkpoint_id"])
-        self.assertEqual(held["reason"], correction_hold.IDENTICAL)
+        self.assertEqual(cost_tier.summary(self.jobs, "job-a")["current"], 1)
+        self.assertFalse(hasattr(cost_tier, "escalate_unchanged"))
 
     def test_rounds_with_empty_findings_never_count_as_repeats(self):
         """05C-2 review 1: an empty findings output cannot repeat."""
@@ -595,10 +697,9 @@ class Escalation(TierCase):
             self.reserved("review")
         records = cost_tier._records(self.jobs, cost_tier.KIND_ROUND, "job-a")
         self.assertEqual([(one["findings_digest"], one["repeats"]) for one in records], [(None, False)] * 3)
-        self.assertFalse(cost_tier.summary(self.jobs, "job-a")["escalated"])
-
-    def test_an_untiered_run_keeps_the_054_hold(self):
-        self.assertIsNone(cost_tier.escalate_unchanged(self.jobs, job_id="job-a", candidate={}))
+        summary = cost_tier.summary(self.jobs, "job-a")
+        self.assertEqual(summary["no_progress_rounds"], 0)
+        self.assertNotIn("nominate", summary)
 
 
 def leveled(worker_id, lane, model, level, provider="codex"):
@@ -622,7 +723,7 @@ class OneModelAtTwoLevels(TierCase):
                   leveled("review-max", "review", "gpt-6.3-astra", "max"),
                   leveled("review-medium", "review", "gpt-6.3-astra", "medium"))
 
-    def test_the_run_starts_on_the_default_level_and_escalates_to_max_from_its_start_tier(self):
+    def test_the_run_starts_on_the_default_level_at_its_start_tier(self):
         allocation, record = self.reserved("implementation")
         self.assertEqual((allocation["worker_id"], record["tier"], record["reason"]), ("impl-medium", 1, "start"))
         # The attempt records its frozen pair, that its level is the provider's default, and the scale.
@@ -630,21 +731,7 @@ class OneModelAtTwoLevels(TierCase):
                          ("gpt-6.3-astra@medium", "provider-default", 2))
         summary = cost_tier.summary(self.jobs, "job-a")
         self.assertEqual((summary["model"], summary["level_basis"]), ("gpt-6.3-astra@medium", "provider-default"))
-        self.reserved("review")
-        first = self.round(1, "changes-requested")
-        self.rejected(first)
-        self.reserved("implementation")
-        again = self.resubmitted(2, first["checkpoint_id"], identical=True)
-        self.assertIsNone(correction_hold.hold_identical(self.jobs, self.control, job_id="job-a",
-                                                         checkpoint_id=again["checkpoint_id"]))
-        self.reserved("review")
-        self.rejected(self.review_on(2, again))
-        allocation, record = self.reserved("implementation")
-        self.assertEqual((allocation["worker_id"], record["tier"], record["reason"]), ("impl-max", 3, "escalation"))
-        summary = cost_tier.summary(self.jobs, "job-a")
-        self.assertEqual((summary["start"], summary["current"], summary["model"], summary["level_basis"]),
-                         (1, 3, "gpt-6.3-astra@max", "configured"))
-        self.assertEqual(scheduler.worker_identity_of(self.jobs, allocation)["model"], "gpt-6.3-astra@max")
+        self.assertEqual(scheduler.worker_identity_of(self.jobs, allocation)["model"], "gpt-6.3-astra@medium")
 
     def test_the_real_projection_keeps_each_attempts_scale_pair_and_level_basis(self):
         """05Q review r2: `catalog_version`, `model` and `level_basis` reach
@@ -722,6 +809,44 @@ class TiersOfAnotherCatalogVersion(TierCase):
         plan = cost_tier.implementation_plan(self.jobs, stage, self.lane("implementation"), pool)
         self.assertEqual((plan["tier"], plan["chosen"], plan["reason"], plan["retier"]), (1, 1, "start", True))
         self.assertIn("model catalog v2 replaced v1, so the Run restarts here", plan["pending"][0]["detail"])
+
+    def test_a_restart_at_a_higher_start_tier_rebinds_and_re_picks_a_reviewer_below_the_new_floor(self):
+        """06K review r1 (coverage kept from the removed escalation): a
+        surviving re-tiering -- the Run restarting on a new catalog version
+        whose instance start tier is 3 -- rebinds implementation to a worker
+        of that tier, and the bound reviewer below the new floor is re-picked
+        (recorded); nothing ran above the Run's own tier."""
+        self.pool(worker("impl-1", "implementation", 1), worker("impl-3", "implementation", 3),
+                  worker("review-2", "review", 2), legacy=True)
+        self.assertEqual(self.reserved("implementation")[0]["worker_id"], "impl-1")
+        self.assertEqual(self.reserved("review")[0]["worker_id"], "review-2")
+        self.rejected(self.round(1, "changes-requested"))
+        self.pool(worker("impl-1", "implementation", 1), worker("impl-3", "implementation", 3),
+                  worker("review-2", "review", 2), worker("review-4", "review", 4), start_tier=3)
+        allocation, record = self.reserved("implementation")
+        self.assertEqual((allocation["worker_id"], record["tier"], record["reason"], record["rebound"]),
+                         ("impl-3", 3, "start", True))
+        self.assertEqual(scheduler.role_assignment(self.jobs, "job-a", "implementation")["worker_id"], "impl-3")
+        allocation, record = self.reserved("review")
+        self.assertEqual(allocation["worker_id"], "review-4")
+        self.assertEqual((record["reason"], record["rebound"], record["floor"]), ("re-picked", True, 3))
+
+    def test_a_nomination_compares_tiers_on_one_catalog_scale(self):
+        """06K review r1: a Run whose tier was recorded on rc.9's scale is
+        compared as the start tier it restarts at, never as a v1 number."""
+        self.pool(worker("impl-1", "implementation", 1), worker("impl-3", "implementation", 3),
+                  worker("review-4", "review", 4), legacy=True)
+        self.reserved("implementation")
+        self.reserved("review")
+        last = dict(cost_tier.run_records(self.jobs, "job-a")[-1], tier=3)
+        self.pool(worker("impl-1", "implementation", 1), worker("impl-3", "implementation", 3),
+                  worker("review-2", "review", 2), worker("review-4", "review", 4))
+        with unittest.mock.patch.object(cost_tier, "streak", lambda store, stage, since: (2, [])):
+            nominated = cost_tier._nomination(self.jobs, "job-a", driver.WORK_A, last)
+        # The v1 tier 3 is not v2's top: the Run restarts at the v2 start tier 1, so tier 2 is nominated.
+        self.assertEqual((cost_tier.version_of(last), nominated["nominated_tier"]), (1, 2))
+        self.assertEqual(nominated["nominate"][0]["label"], "nominate")  # no installed instance: said, not printed
+        self.assertIn("no command is printed", nominated["nominate"][0]["text"])
 
     def refreshed(self):
         """The same instance activated again by 05Q's build: catalog v2."""
@@ -973,9 +1098,9 @@ class TiersOfAnotherCatalogVersion(TierCase):
         self.assertIn('use a fresh --request-id (e.g. "$(uuidgen)")', caught.exception.message)
         self.assertEqual(len(cost_tier._work_records(self.jobs, cost_tier.KIND_JOB, driver.WORK_A)), 1)
 
-    def test_a_v1_unchanged_candidate_is_never_measured_against_a_v2_top(self):
-        """05Q review r2: no-progress marks and the unchanged-candidate rule
-        are of one tier scale; a v1 attempt never escalates on v2 tiers."""
+    def test_a_v1_round_is_never_counted_on_v2(self):
+        """05Q review r2: no-progress marks are of one tier scale; an
+        unchanged candidate takes Job 054's hold on either."""
         self.pool(worker("impl-1", "implementation", 1), worker("impl-3", "implementation", 3),
                   worker("review-2", "review", 2), worker("review-4", "review", 4), legacy=True)
         self.reserved("implementation")
@@ -984,22 +1109,22 @@ class TiersOfAnotherCatalogVersion(TierCase):
         self.rejected(first)
         self.reserved("implementation")
         again = self.resubmitted(2, first["checkpoint_id"], identical=True)
-        self.assertIsNone(correction_hold.hold_identical(self.jobs, self.control, job_id="job-a",
-                                                         checkpoint_id=again["checkpoint_id"]))
-        marks = cost_tier._records(self.jobs, cost_tier.KIND_UNCHANGED, "job-a")
-        self.assertEqual([one["catalog_version"] for one in marks], [1])
-        self.assertEqual(len(cost_tier._no_progress(self.jobs, "job-a")), 1)
+        held = correction_hold.hold_identical(self.jobs, self.control, job_id="job-a",
+                                              checkpoint_id=again["checkpoint_id"])
+        self.assertEqual(held["reason"], correction_hold.IDENTICAL)
         self.assertEqual([one["catalog_version"] for one in cost_tier._records(self.jobs, cost_tier.KIND_ROUND, "job-a")], [1])
-        self.refreshed()
-        self.assertEqual(cost_tier._no_progress(self.jobs, "job-a"), {})
-        self.assertIsNone(cost_tier.escalate_unchanged(self.jobs, job_id="job-a", candidate={"head": "h", "tree": "t"}))
+        repeated = dict(cost_tier._records(self.jobs, cost_tier.KIND_ROUND, "job-a")[0], repeats=True, findings_digest="d")
+        with unittest.mock.patch.object(cost_tier, "_records", lambda store, kind, job_id: [repeated]):
+            self.assertEqual(len(cost_tier._no_progress(self.jobs, "job-a")), 1)
+            self.refreshed()
+            self.assertEqual(cost_tier._no_progress(self.jobs, "job-a"), {})
 
     def test_current_tiers_are_named_and_older_ones_marked(self):
         from tools import job_observation
         self.assertEqual(job_observation.attempt_tier_text(
-            {"tier": 2, "reason": "escalation", "catalog_version": 2, "model": "claude-opus-5-5@high",
+            {"tier": 2, "reason": "owner", "catalog_version": 2, "model": "claude-opus-5-5@high",
              "level_basis": "configured"}),
-            "cost tier 2 strong (escalated) on claude-opus-5-5@high (configured level, requested; not confirmed by "
+            "cost tier 2 strong (the owner's --tier) on claude-opus-5-5@high (configured level, requested; not confirmed by "
             "the provider)")
         self.assertEqual(job_observation.attempt_tier_text({"tier": 4, "reason": "start"}),
                          "cost tier 4 (catalog v1) (the Run's starting tier)")

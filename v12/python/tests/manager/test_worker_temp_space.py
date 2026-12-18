@@ -3901,7 +3901,7 @@ class TheScratchIsEmptiedAtSettlement(Round7Case):
         composition; a composition sweeps at most once per pacing window."""
         import inspect
         from baton_v12.job_manager import manager, scheduler
-        source = inspect.getsource(manager.sweep)
+        source = inspect.getsource(manager._sweep)    # 06M: `sweep` is the tick's body under `projection.sweeping`
         self.assertLess(source.index("scheduler.reconcile_allocations(store, held)"), source.index("temp_space_tick()"))
         asked = []
         pooled = types.SimpleNamespace(workers={("g", "w1"): types.SimpleNamespace(temp_space_tick=lambda: asked.append("w1")),

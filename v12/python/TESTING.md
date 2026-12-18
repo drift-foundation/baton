@@ -1629,21 +1629,47 @@ Review round 1 additions:
 - Review round 2: `test_pool_apply.TheOverlayCannotChangeAVendor`: an overlay relabelling a model's vendor, an overlay `providers` map and an `"*"` catch-all of another vendor are each refused at add-worker, `pool check`, activation (`ContractRefusal`) and creation (`BindingRefusal`), naming the overlay; a same-vendor catch-all only re-tiers. The overlay-fix test's entry now names the worker's provider vendor.
 - `test_runtime_upgrade`: `instance upgrade-runtime` re-derives the configured pool generation.
 
-## Cost tiers and escalation (Job 05C-2)
+## Cost tiers (Job 05C-2; automatic escalation removed by Job 06K)
 
 `tests.job_manager.test_cost_tier` (`job_manager`, registered in `tools/parallel_test.py`) drives SCH-3c over the real
-custody provider and Job store with a real pool activation and real reservations: the starting tier and its
-nearest-higher/lower fallback, the owner tier, untiered pools and pre-05C Runs, the review floor (a DECISION when no
-reviewer meets it, a wait when one is busy), escalation after two repeated-findings rounds (rebinding implementation
-and re-picking a reviewer below the new tier), an unchanged candidate escalating below the top tier and holding (054)
-at it, and the design-proposed tier.
+custody provider and Job store with a real pool activation and real reservations: the starting tier, its asked-for
+nearest-lower fallback and never a higher tier (a DECISION naming `pool add-worker` and the owner's nomination), the
+owner tier, untiered pools and pre-05C Runs, the review floor (a DECISION when no reviewer meets it, a wait when one is
+busy), re-tiering on a new catalog version (rebinding implementation and re-picking a reviewer below the new floor),
+no automatic escalation (no-progress rounds counted and shown with the owner's complete nomination commands, an
+unchanged candidate taking the 054 hold at every tier), and the design-proposed tier.
 
 Changed or added expectations:
 - `test_job_capture_command`: `job create`/`job revise --tier --fit` record and validate; revise names the new operands.
 - `test_job_runs_workflow`: `job replace-run --tier` journals the owner tier for the successor.
-- `test_job_tui.ColumnHeader`: the TIER column, its `↑` marker, its absence without a tiered Run, and PRJ/TM titles.
-- `test_pool_apply.PoolCheckSaysTheTiers`: each worker's tier and the "no workers below tier N" note.
-- Review round 1: `test_cost_tier.Escalation` adds an unchanged candidate taking the 054 hold when the higher tier is hard-excluded (the top tier is read over the plan's eligible set), and rounds with empty findings never counting as repeats.
+- `test_job_tui.ColumnHeader`: the TIER column (its `↑` marker removed by 06K), its absence without a tiered Run, and PRJ/TM titles.
+- `test_pool_apply.PoolCheckSaysTheTiers`: each worker's tier; a pool with no implementation worker at the start
+  tier is not ready (06K).
+- Review round 1: rounds with empty findings never count as repeats (now in `test_cost_tier.NoAutomaticEscalation`).
+- Job 06K (owner ruling 2026-12-17, no automatic escalation): `test_cost_tier.NoAutomaticEscalation` replaces
+  `Escalation`: two no-progress rounds keep the tier; status, `job status J` (`work_show._tiers`) and the TUI detail
+  carry the count and the owner's complete nomination commands, which the test runs through the installed CLI parser
+  and `bash -n` and finds uncut in the rendered TUI phase at 200 and 80 columns; the repeated verdict the allowance
+  holds on is counted; an unchanged candidate below the top takes the 054 hold; an owner `--tier` sets the
+  replacement Run's tier. `TheImplementationTier` proves a tier-1 Run with only higher-tier workers holds DECISION
+  naming `pool add-worker` and the nomination, never running on them. `TiersOfAnotherCatalogVersion` re-tiers on a
+  new catalog version whose start tier is 3 (rebinding implementation, re-picking the reviewer below the new floor)
+  and compares a nomination on one scale; `test_account_pause.TierRebind` keeps paused-account eligibility after
+  that rebinding. Removed with the rule: the pending-escalation recovery test, the hard-excluded and top-tier
+  unchanged-candidate tests and the untiered `escalate_unchanged` test; `OneModelAtTwoLevels` and the v1 round test
+  no longer escalate; `test_job_tui`/`test_reviewer_identity` drop the `↑` marker; `test_job_control` reads the
+  two-member streak.
+- 06K review r2: the missing-tier DECISION carries separate `exits` (add-worker said without a command; cancel;
+  re-run at the nominated tier), each command its own verbatim line in every view
+  (`TheImplementationTier.test_without_the_runs_tier_no_higher_tier_is_used_and_the_run_holds_naming_the_nomination`);
+  a binding above the Run's tier is dropped on every reservation, so a waiting tier-1 Run reserves the added tier-1
+  worker, never its bound tier-2 one (`test_a_binding_above_the_runs_tier_is_dropped_and_the_run_reserves_its_own_tier`);
+  recovery refuses a tier-2 target for a tier-1 Run
+  (`test_recovery_never_recommends_or_binds_a_worker_the_next_reservation_would_drop`).
+- 06K review r3: an earlier build's automatic `escalation` Run record is history, never authority
+  (`TheImplementationTier.test_a_historical_escalation_record_is_never_authority`: owner tier 1, a base-era escalation
+  record to 2 with the role rebound to the tier-2 worker; plan, recovery and status read tier 1 and the reservation
+  takes tier 1, never 2).
 
 
 ### Owner ending of held direct integration (04L)

@@ -1494,6 +1494,7 @@ class ASelectedDeploymentComposesTheManagedPath(unittest.TestCase):
 
 
 class OneManagedPreparationCompletes(unittest.TestCase):
+    delivered_children = ()
     def test_ordinary_sweeps_retain_and_adopt_one_real_preparation(self):
         self.complete()
 
@@ -1879,9 +1880,9 @@ class OneManagedPreparationCompletes(unittest.TestCase):
         for _ in range(3):
             swept()
         self.assertGreater(len(said), before, "the restarted manager asked the admission again")
-        # The child is the one that started; one whose start was refused is named by the denial over it.
+        # The child is the one that started; one whose start was refused is named by the denial over it, or by its delivery.
         [child] = {answered["execution_attempt_id"] for answered in self.preparing} or set(
-            re.findall(r'attempt "(prepare-[0-9a-f]{64})"', " ".join(one.get("message", "") for one in said)))
+            re.findall(r'attempt "(prepare-[0-9a-f]{64})"', " ".join(one.get("message", "") for one in said))) or set(self.delivered_children)
         from baton_v12.worker_manager import attempt_start_failure_of
         self.recorded_start = attempt_start_failure_of(held.control, child)
         recorded = self.recorded_start if self.recorded_start is not None else attempt_preparation_failure_of(held.control, child)
@@ -1951,6 +1952,86 @@ class OneManagedPreparationCompletes(unittest.TestCase):
             self.assertNotIn(phase, recorded)
             self.assertFalse([one for one in said if phase in one.get("message", "")], phase)
         self.assertTrue(any("the failed start initially identified no runtime" in one["message"] for one in said), [one["message"][:160] for one in said])
+
+    def test_06m_a_repeated_parent_admission_keeps_the_none_exit_of_a_failed_start_whose_cleanup_is_unfinished(self):
+        """06M class 2: EVERY FAILED-START DENIAL GOES THROUGH `_denied_over`,
+        including a runtime identity attached and its failed-start cleanup
+        unfinished. The OCI plan really refuses the child's start (`none`: no
+        command repairs a delivery). LABELLED SIMULATION on top: the start
+        record reads as having identified a runtime, and the failed-start
+        cleanup answers unfinished. Every parent admission over it -- the next
+        sweeps and a restarted manager's, through `_delegate` -- says that same
+        recorded `none` exit and that the cleanup is unfinished."""
+        from baton_v12 import worker_manager
+        from baton_v12.worker_manager import intake, temp_space
+        from tools import single_worker
+
+        def unfinished(stack):
+            honest = single_worker._SingleWorker._temp_space
+            recorded = worker_manager.attempt_start_failure_of
+
+            def delivered(worker, attempt_id, scratch):
+                answered = honest(worker, attempt_id, scratch)
+                if attempt_id.startswith("prepare-"):
+                    os.rmdir(os.path.join(scratch, temp_space.VERIFIER_DIRECTORY))
+                return answered
+
+            def attached(control, attempt_id):
+                failure = recorded(control, attempt_id)
+                return failure if failure is None or not attempt_id.startswith("prepare-") else {**failure, "runtime_id": "runtime-simulated"}
+
+            stack.enter_context(mock.patch.object(single_worker._SingleWorker, "_temp_space", delivered))
+            stack.enter_context(mock.patch.object(worker_manager, "attempt_start_failure_of", attached))
+            stack.enter_context(mock.patch.object(intake, "authorize_failed_start_cleanup", lambda *_a, **_k: {"why": "simulated: removal unconfirmed"}))
+
+        exits, said = self.complete(undelivered=unfinished)
+        self.assertEqual([(one["label"], one["command"]) for one in exits], [("none", None)])
+        self.assertTrue(any("unfinished failed-start cleanup" in one["message"] for one in said), [one["message"][:160] for one in said])
+
+    def test_06m_a_raised_cleanup_refusal_over_an_attached_uncertain_failed_start_keeps_the_none_exit(self):
+        """06M class 2 (review r1, F6): A FAILED-START DENIAL KEEPS ITS RECORDED
+        EXITS WHETHER IT IS RETURNED OR RAISED. The OCI plan really refuses the
+        child's start (`none`). LABELLED SIMULATION on top: the start record
+        the attempt row and the journalled record read as having attached a
+        runtime id, and the runtime stays `uncertain`, so the real failed-start cleanup itself
+        RAISES (`quiescence-unknown`). Every parent admission -- the next
+        sweeps and a restarted manager's, through `_delegate` -- says the
+        recorded `none` exit, and says the runtime's state is unknown rather
+        than that no identity was attached."""
+        from baton_v12 import worker_manager
+        from baton_v12.worker_manager import intake, temp_space
+        from tools import single_worker
+
+        def uncertain(stack):
+            honest = single_worker._SingleWorker._temp_space
+            recorded, row = worker_manager.attempt_start_failure_of, intake._attempt_of
+
+            def delivered(worker, attempt_id, scratch):
+                answered = honest(worker, attempt_id, scratch)
+                if attempt_id.startswith("prepare-"):
+                    self.delivered_children.append(attempt_id)
+                    os.rmdir(os.path.join(scratch, temp_space.VERIFIER_DIRECTORY))
+                return answered
+
+            def attached(control, attempt_id):
+                failure = recorded(control, attempt_id)
+                return failure if failure is None or not attempt_id.startswith("prepare-") else {**failure, "runtime_id": "runtime-simulated"}
+
+            def attempt_of(connection, attempt_id):
+                found = row(connection, attempt_id)
+                return found if not attempt_id.startswith("prepare-") else dict(found, runtime_id="runtime-simulated", execution_runtime="uncertain")
+
+            stack.enter_context(mock.patch.object(single_worker._SingleWorker, "_temp_space", delivered))
+            stack.enter_context(mock.patch.object(worker_manager, "attempt_start_failure_of", attached))
+            stack.enter_context(mock.patch.object(intake, "_attempt_of", attempt_of))
+            # and the journalled failed-start record authorizes that attached id (its digest is all the cleanup reads of it)
+            stack.enter_context(mock.patch.object(intake, "_failed_start_record", lambda store, attempt, attempt_id: {"digest": "sha256:" + "0" * 64}))
+
+        self.delivered_children = []
+        exits, said = self.complete(undelivered=uncertain)
+        self.assertEqual([(one["label"], one["command"]) for one in exits], [("none", None)])
+        self.assertTrue(any("runtime-simulated is attached but its state is unknown" in one["message"] for one in said), [one["message"][:200] for one in said])
+        self.assertFalse(any("attached no identity" in one["message"] for one in said))
 
     POOL_WORDS = ["/opt/baton instance/distro/baton-v12-stack", "pool", "set-temp-space", "--instance", "/opt/baton instance/instance.json", "--bytes"]
 

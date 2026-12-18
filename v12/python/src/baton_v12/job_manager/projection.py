@@ -34,6 +34,8 @@ nothing produced.
 
 from ..records import read_rows
 
+import contextlib
+import contextvars
 import json
 
 from ..contracts import ContractRefusal
@@ -107,6 +109,20 @@ def replaceable(entry):
 
 # 05R round 8: what the per-attempt boundary names (`<what> failed: <cause>`).
 OBSERVING, REFRESHING = "observing this attempt", "the runtime read of this attempt"
+
+# 06M: WHETHER THE PROJECTION BEING DERIVED IS ONE OF A SWEEP'S. Every
+# observation a sweep makes -- whichever pass asks for it -- records its first
+# fault through `unserved`; any other read (status) records nothing.
+_SWEEPING = contextvars.ContextVar("baton_v12_sweeping", default=False)
+
+
+@contextlib.contextmanager
+def sweeping():
+    held = _SWEEPING.set(True)
+    try:
+        yield
+    finally:
+        _SWEEPING.reset(held)
 
 
 def _temp_space_failure(store, attempt_id):
@@ -230,8 +246,10 @@ def unserved(store, attempt_id, what, fault, *, record=False):
     gate refuses every further act of it, and every other attempt of the same
     tick is served as if nothing had happened.
 
-    RECORDED ONCE, BY THE SWEEP (`record`; the first record stands). A read
-    (a projection, status) answers the same document and writes nothing.
+    RECORDED ONCE, BY THE SWEEP (`record`; the first record stands). 06M: a
+    projection records the first fault of every observation made inside a
+    sweep (`sweeping`), whichever pass derived it; a read outside one
+    (status) answers the same document and writes nothing.
 
     NOTHING IS CONTAINED THAT IS NOT RECORDED. Answers None for an attempt
     that holds no live temp-space reservation: there is no record to fail it
@@ -248,6 +266,25 @@ def unserved(store, attempt_id, what, fault, *, record=False):
     if record:
         return temp_space_ledger.fail(store, attempt_id, "manager-unmeasurable", detail, None)
     return temp_space_ledger.failure(attempt_id, "manager-unmeasurable", detail, None)
+
+
+def observing(store, operations, attempt, job, *, writer=None):
+    """06M: THE ONE BOUNDARY OF EVERY OBSERVATION A SWEEP MAKES, whichever pass
+    asks it (the live episode, an earlier released dispatch, the launch
+    pass's check for a recorded ending). Answers (the observation, None), or
+    (None, the attempt's failure) when observing raised and THAT attempt --
+    by its own id -- holds a reservation to fail it on (`unserved`); inside
+    a sweep (`sweeping`) the first fault is recorded on `writer` (the store
+    itself, where `store` is a snapshot), and any other read records
+    nothing. A fault with nothing to record it on raises, as it always did."""
+    try:
+        return delegation.observation_of(operations, attempt, job), None
+    except Exception as fault:                               # noqa: BLE001
+        recording = (writer or store) if _SWEEPING.get() else None
+        failure = unserved(recording or store, attempt["attempt_id"], OBSERVING, fault, record=recording is not None)
+        if failure is None:
+            raise
+        return None, failure
 
 
 def _temp_space_enforcement(store, attempt_id):
@@ -1060,7 +1097,8 @@ def stage_states(store, operations, stages=None, snapshot=None):
     _observing_outside_a_boundary(store, "a stage-state derivation")
     snapshot = (snapshot if snapshot is not None
                 else materialized(store, stages))
-    store = snapshot["store"]
+    # 06M: a sweep's boundary records on the store itself; the snapshot's rows refuse every write.
+    writer, store = store, snapshot["store"]
     held = {}
     for stage_id, owned in snapshot["owned"].items():
         live = owned["episode"]
@@ -1086,16 +1124,12 @@ def stage_states(store, operations, stages=None, snapshot=None):
             observed=delegation.unobserved())
         entry = held[stage_id]
         if live is not None:
-            try:
-                entry["observed"] = delegation.observation_of(
-                    operations, owned["attempt"], publication_recovery.stage_job(store, owned["stage"], owned["job"]))
-            except Exception as fault:                       # noqa: BLE001
-                # 05R round 8: the one per-attempt boundary (`unserved`). The
-                # attempt is failed and stands unobserved; the sweep records it.
-                entry["temp_space_failure"] = unserved(store, live["attempt_id"], OBSERVING, fault)
-                if entry["temp_space_failure"] is None:
-                    raise
-                entry["unserved"] = fault
+            # 05R round 8; 06M: through the one boundary (`observing`). A failed attempt stands unobserved.
+            observed, failure = observing(store, operations, owned["attempt"], publication_recovery.stage_job(store, owned["stage"], owned["job"]), writer=writer)
+            if failure is None:
+                entry["observed"] = observed
+            else:
+                entry["temp_space_failure"] = failure
         _admit_acceptance(store, entry, live)
         if entry["cancellation"] is not None and entry["stage"]["kind"] in CANCEL_RETIRED_HOLDS \
                 and cancellation_held_ending(entry):
@@ -1121,8 +1155,12 @@ def stage_states(store, operations, stages=None, snapshot=None):
                 # keep the ordinary offer/claim collision proof below intact.
                 attempt = dict(attempt, profile_name=allocation["worker_profile_name"],
                                profile_digest=allocation["worker_profile_digest"])
-            observed = (entry["observed"] if episode == live else delegation.observation_of(
-                operations, attempt, publication_recovery.stage_job(store, owned["stage"], owned["job"])))
+            observed = entry["observed"]
+            if episode != live:
+                # 06M: the earlier attempt's own observation, through the same boundary under ITS id; failed, it is skipped.
+                observed, failure = observing(store, operations, attempt, publication_recovery.stage_job(store, owned["stage"], owned["job"]), writer=writer)
+                if failure is not None:
+                    continue
             runtime = observed.get("runtime") or {}
             if _dispatch_fenced(attempt, observed) and runtime.get("cleanup") in ("complete", "retained"):
                 reason["outstanding"] = False
@@ -1537,7 +1575,7 @@ def _attempt_tiers(store, rows, allocation):
 def _cost_tier(store, job_id, rows):
     """05C: `{"cost_tier": ..., "fit": ...}` members of one Run's status."""
     work_id = next((row["work_id"] for row in rows if row.get("work_id")), None)
-    summary = cost_tier.summary(store, job_id)
+    summary = cost_tier.summary(store, job_id, work_id)
     fit = cost_tier.fit_of(store, work_id)
     return {**({"cost_tier": summary} if summary else {}), **({"fit": fit} if fit else {})}
 
@@ -1801,7 +1839,8 @@ def status(store, operations, *, observed_at, job_ids=None):
             # owner's exact commands; absent when the Run is not held.
             **_correction_hold(snapshot, job["job_id"]),
             # 05C (SCH-3c): ADDITIVE. The Run's cost tier (start, current,
-            # escalated, history) when it is tiered, and the Job's reserved
+            # no-progress rounds and the owner's nomination commands,
+            # history) when it is tiered, and the Job's reserved
             # task kind when one is recorded.
             **_cost_tier(store, job["job_id"], snapshot["stages_by_job"][job["job_id"]]),
             # W383215: ADDITIVE, AND DERIVED. The request record and the

@@ -10,6 +10,7 @@ import contextlib
 import functools
 import io
 import json
+import shlex
 import os
 from pathlib import Path
 import unittest
@@ -23,6 +24,15 @@ from tools import account_command, bootstrap, instance, pool, pool_apply, stack,
 from tools import worker_image_install
 
 GROUP = "4242"
+
+
+from tests.tools import assert_provider_cli_guarded, install_provider_cli_guard as setUpModule  # noqa: E402,F401  06Q
+
+
+class NoLiveProviderCli(unittest.TestCase):
+    def test_every_test_here_runs_behind_refusing_provider_cli_stand_ins(self):
+        """06Q: no test in this module can reach a real `claude` or `codex` login."""
+        assert_provider_cli_guarded(self)
 
 
 class InstalledPoolCase(connected.ConnectedCreationCase):
@@ -65,7 +75,9 @@ class InstalledPoolCase(connected.ConnectedCreationCase):
         directory.mkdir(mode=0o700)
         from tools import broker_accounts
         path = directory / broker_accounts.PROVIDERS[name.split("-")[0]]["file"]
-        path.write_text(json.dumps(broker_fixtures.claude_doc(broker_fixtures.T0 + 86400)))
+        # 06Q: each provider's own shape, so the broker's login decision finds a saved login.
+        path.write_text(json.dumps(broker_fixtures.claude_doc(broker_fixtures.T0 + 86400) if name.startswith("claude-")
+                                   else broker_fixtures.codex_doc(broker_fixtures.T0 + 864000, broker_fixtures.T0 - 60)))
         path.chmod(0o600)
 
     def registered(self, name="claude-team"):
@@ -429,8 +441,9 @@ class RemoveAndCheck(InstalledPoolCase):
         Path(account.relogin).write_text("")
         code, said = self.pool("check", "--instance", self.selector)
         self.assertEqual(code, 1, said)
-        self.assertIn("account claude-team needs login", said)
-        self.assertIn(" account login claude-team --instance " + self.selector, said)
+        self.assertIn("account claude-team: LOGIN REQUIRED (refresh refused with invalid_grant); fix: `", said)
+        self.assertIn(" account login claude-team --instance " + shlex.quote(self.selector) + " --broker-root "
+                      + shlex.quote(str(self.broker)) + "`", said)
 
 
 class TheOwnerRefusalNamesItsFix(InstalledPoolCase):
@@ -742,7 +755,10 @@ class PoolCheckSaysTheTiers(InstalledPoolCase):
         place.parent.mkdir(parents=True, exist_ok=True)
         place.write_text(json.dumps(dict({"schema": model_catalog.SCHEMA}, **document)))
 
-    def test_a_pool_above_the_start_tier_says_where_every_job_starts(self):
+    def test_a_pool_only_above_the_start_tier_is_not_ready(self):
+        """06K (owner ruling 2026-12-17): a higher tier runs only by the
+        owner's nomination, so a pool with no worker at the start tier is
+        not ready; the fault names the worker to add or the start tier to set."""
         self.registered()
         code, said = self.first("--model", "claude-fable-5[1m]", "--reported-identity", "claude-fable-5")
         self.assertEqual(code, 0, said)
@@ -751,9 +767,11 @@ class PoolCheckSaysTheTiers(InstalledPoolCase):
         self.assertEqual(code, 0, said)
         code, said = self.pool("check", "--instance", self.selector)
         self.assertIn("anthropic/fable/claude-fable-5@high (provider default level) tier 2", said)
-        self.assertIn("NOTE      no implementation worker at the start tier 1: every Job that names no tier starts at "
-                      "tier 2", said)
-        self.assertIn("ready to schedule", said)
+        self.assertNotEqual(code, 0, said)
+        self.assertIn("no implementation worker is at the start tier 1 (tiers present: 2); a higher tier is used only "
+                      "when the owner nominates it", said)
+        self.assertIn('set "start_tier": 2 in ' + model_catalog.overlay_path(self.state), said)
+        self.assertNotIn("ready to schedule", said)
 
     def test_an_everyday_pool_is_ready_without_a_note(self):
         self.pair()
@@ -768,7 +786,7 @@ class PoolCheckSaysTheTiers(InstalledPoolCase):
         self.overlay({"start_tier": 2, "models": []})
         code, said = self.pool("check", "--instance", self.selector)
         self.assertNotEqual(code, 0, said)
-        self.assertIn("no implementation worker is at or above the start tier 2 (tiers present: 1)", said)
+        self.assertIn("no implementation worker is at the start tier 2 (tiers present: 1)", said)
         self.assertIn('set "start_tier": 1 in ' + model_catalog.overlay_path(self.state), said)
         self.assertIn("pool refresh --instance " + self.selector, said)
         self.assertNotIn("ready to schedule", said)
@@ -795,7 +813,7 @@ class PoolCheckSaysTheTiers(InstalledPoolCase):
                                   "fitted_for": []}]})
         code, said = self.pool("check", "--instance", self.selector)
         self.assertIn("anthropic/haiku/claude-haiku-5-5@medium (provider default level) tier 0", said)
-        self.assertIn("no implementation worker is at or above the start tier 1 (tiers present: 0)", said)
+        self.assertIn("no implementation worker is at the start tier 1 (tiers present: 0)", said)
         self.overlay({"start_tier": 0, "models": [{"pattern": "claude-haiku-*", "vendor": "anthropic", "family": "haiku",
                                                    "tier": 0, "fitted_for": []}]})
         code, said = self.pool("check", "--instance", self.selector)

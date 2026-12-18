@@ -401,12 +401,9 @@ def cancel_exit(jobs, selector, *, job_id, attempt_id, worker_id, reason=None, a
     # Job 05K: another hold of an attempt that can only be left by cancelling states its own reason.
     reason = reason or "credential mapping of worker " + str(worker_id) + " changed after admission"
     request = uuid.UUID(bytes=uuid.uuid5(uuid.NAMESPACE_URL, "baton:" + act + ":" + attempt_id).bytes, version=4)
-    said = lambda words: command_errors.installed_line([shlex.quote(str(word)) for word in words])
     # Round 8 (P3): THE CANCEL NAMES THE RUN IT WAS PRINTED FOR (`--run R`), so pasting it again after the Job was
-    # re-run cannot cancel the successor Run.
-    return dict(cancel=said(["job", "cancel", job, "--run", job_id, "--instance", selector, "--reason", reason]),
-                replace=said(["job", "replace-run", job, "--instance", selector, "--expect-run", job_id, "--request-id", request,
-                              "--reason", reason]))
+    # re-run cannot cancel the successor Run. 06K: one builder, shared with the cost tier's nomination.
+    return worker_lock.leave(selector, job=job, run=job_id, reason=reason, request=request)
 
 
 def gate(jobs, deployment, *, worker_id, role, pooled=False, bind_role=True):

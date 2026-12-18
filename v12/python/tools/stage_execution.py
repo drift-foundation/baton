@@ -3969,12 +3969,15 @@ class Integration:
         owner's ending), and ONE RULE for it. It is the assignment the
         attempt's delivery publishes. A delivery that cannot be adopted, that
         cannot be read, or that publishes no assignment is one case: the
-        grant is then the coordinator's own lease of this attempt. Answers
-        (the grant or None, why the delivery gave none or None)."""
+        grant is then the coordinator's own lease of this attempt. 06M: ANY
+        fault of that read (a refusal, an I/O error, a RecursionError over
+        deeply nested data, a defect) is that case; the fallback never
+        depends on the reader's exception class. Answers (the grant or None,
+        why the delivery gave none or None)."""
         from baton_v12.integration.queue import lease_for
         try:
             published, cause = self._published(stage)[1], "its delivery publishes no assignment"
-        except (ContractRefusal, OSError) as unread:
+        except Exception as unread:
             published, cause = None, getattr(unread, "message", None) or f"{type(unread).__name__}: {unread}"
         if published is not None:
             return published, None
@@ -4094,8 +4097,9 @@ class Integration:
         if row["cleanup"] not in ("retained", "complete"):
             try:
                 port.reconcile_start(attempt, installed=self._installed(), job_id=stage["job_id"])
-            except ContractRefusal as unasked:
-                unconfirmed(unasked.message, [one for one in _exits_of(unasked) if (one.get("command") or [None])[0] != BATON])
+            except Exception as unasked:    # 06M: whatever the fault, the refusal names the Docker commands and this ending
+                unconfirmed(getattr(unasked, "message", None) or f"{type(unasked).__name__}: {unasked}",
+                            [one for one in _exits_of(unasked) if (one.get("command") or [None])[0] != BATON])
             if attempt_runtime_of(self.deployment.control, attempt)["execution_runtime"] not in ("not-started", "quiescent", "destroyed"):
                 unconfirmed("it is still running")
         return port.end_stopped(attempt, retention_policy_digest=self.deployment.retention_policy_digest, job_id=stage["job_id"], unadopted=cause)
@@ -4282,7 +4286,6 @@ class Integration:
 
         ONE JOB-STORE READ for an attempt that did not fail; a failed one is
         answered by its port, reconstructed from the retained grant."""
-        import sqlite3
         from baton_v12.job_manager import temp_space_ledger
         try:
             if _prepares(self.deployment.given) or not stage.get("attempt_id") \
@@ -4290,7 +4293,7 @@ class Integration:
                 return None
             port = self._direct_retirement_port(stage)
             return None if port is None else port.temp_space_fenced(stage)
-        except (ContractRefusal, OSError, sqlite3.Error) as unfinished:
+        except Exception as unfinished:  # 06M: whatever the fault, the read's own answer stands
             return getattr(unfinished, "message", None) or str(unfinished) or type(unfinished).__name__
 
     def stopped_apply(self, stage):
@@ -6495,8 +6498,9 @@ class StageDeployment:
         # repeated finding and the owner's commands; nothing is re-dispatched.
         # The hold and the round exclude each other under the Job store's
         # lock, so a verdict has exactly one outcome.
-        # 05C (SCH-3c): the round is recorded for escalation -- whether its
-        # findings repeat the previous round's -- before its outcome.
+        # 05C (SCH-3c): the round is recorded -- whether its findings repeat
+        # the previous round's, a no-progress round shown to the owner --
+        # before its outcome.
         from baton_v12.job_manager import cost_tier
         cost_tier.note_verdict(self.jobs, self.control, job_id=stage["job_id"],
                                verdict_id=answered["verdict_id"])

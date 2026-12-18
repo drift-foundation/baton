@@ -91,8 +91,20 @@ class FromTheReleaseTarballToAScheduledJob(release_fixture.ReleaseTarballInstall
         self.ok(unpacked, "pool", "install-images", "--request-id", str(uuid.uuid4()), "--state", str(self.images))
         # 2. The minimal inputs document, printed by the bundle itself, and an empty-pool install of the RUNNING
         #    bundle (no --distro) with the team's repository.
+        #    06J: a first-time user without the document is told how to write one and the command to run next, by
+        #    the bundle itself (STACK.md is not shipped). The printed line, filled in, writes the document.
         inputs = self.disk / "inputs.json"
-        inputs.write_text(self.ok(unpacked, "instance", "bootstrap", "--example-inputs").stdout)
+        refused = self.baton(unpacked, "instance", "bootstrap", "--inputs", str(inputs), "--project", "team-b")
+        said = refused.stdout + refused.stderr
+        self.assertNotEqual(refused.returncode, 0, said)
+        self.assertIn("there is no input document at " + str(inputs), said)
+        self.assertNotIn("STACK.md", said)
+        self.assertIn(" instance bootstrap --inputs <inputs.json> --project <project> --repository-source <repository>`", said)
+        example = said.split("Write a minimal one: `", 1)[1].split("`", 1)[0]
+        self.assertTrue(example.endswith(" instance bootstrap --example-inputs > <inputs.json>"), example)
+        subprocess.run(["sh", "-c", example.replace("<inputs.json>", '"$1"'), "sh", str(inputs)], cwd="/", check=True,
+                       env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"}, capture_output=True, timeout=600)
+        self.assertEqual(json.loads(inputs.read_text()), json.loads(self.ok(unpacked, "instance", "bootstrap", "--example-inputs").stdout))
         done = self.ok(unpacked, "instance", "bootstrap", "--inputs", str(inputs), "--destination",
                        str(self.instances), "--project", "team-b", "--channel", "release", "--repository-source", str(self.project))
         # The starting revision is the project's HEAD, derived and said (owner 2026-12-15).

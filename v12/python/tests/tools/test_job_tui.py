@@ -4594,22 +4594,22 @@ class ColumnHeader(unittest.TestCase):
         for line in shown:
             self.assertEqual(header.index(' | '), line.index(' | '), (header, line))
 
-    def test_the_tier_column_shows_the_current_tier_and_its_escalation_marker(self):
-        """05C (SCH-3c): TIER after P/A/R; `↑` when the Run escalated; blank
+    def test_the_tier_column_shows_the_start_and_current_tier(self):
+        """05C (SCH-3c): TIER after P/A/R; START→CURRENT when the owner moved it; blank
         for an untiered Run, and no column when no Run is tiered."""
         jobs = [dict(one) for one in self.doc['jobs']]
         # 05Q: the cell leads with the start tier and names the model@level.
-        jobs[0]['cost_tier'] = {'start': 1, 'start_reason': 'start', 'current': 3, 'escalated': True, 'catalog_version': 2, 'history': [],
+        jobs[0]['cost_tier'] = {'start': 1, 'start_reason': 'start', 'current': 3, 'catalog_version': 2, 'history': [],
                                 'model': 'gpt-6.3-astra@max'}
         self.fed.next = dict(self.doc, jobs=jobs)
         read(self.session)
         painted, shown = self.shown_rows(200)
         header = painted.lines[3]
-        line = next(one for one in shown if '3↑' in one)
-        self.assertEqual(header.index('TIER'), line.index('1→3↑ gpt-6.3-astra@max'), (header, line))
+        line = next(one for one in shown if '1→3' in one)
+        self.assertEqual(header.index('TIER'), line.index('1→3 gpt-6.3-astra@max'), (header, line))
         self.assertLess(header.index('P/A/R'), header.index('TIER'))
         self.assertLess(header.index('TIER'), header.index(' M ') + 1)
-        untiered = [one for one in shown if '3↑' not in one and not one.endswith(job_tui.ABSENT)]
+        untiered = [one for one in shown if '1→3' not in one and not one.endswith(job_tui.ABSENT)]
         for one in untiered:
             self.assertEqual(one[header.index('TIER'):header.index('TIER') + 4], '    ', (header, one))
         # No tiered Run: no TIER column.
@@ -4632,7 +4632,7 @@ class ColumnHeader(unittest.TestCase):
         target = started[0]
         for stage in target['stages']:
             stage['phase'] = {'name': 'Dependency design revision', 'origin': 'template'}
-        target['cost_tier'] = {'start': 1, 'start_reason': 'start', 'current': 2, 'escalated': True, 'catalog_version': 2, 'history': []}
+        target['cost_tier'] = {'start': 1, 'start_reason': 'start', 'current': 2, 'catalog_version': 2, 'history': []}
         self.fed.next = dict(self.doc, jobs=jobs)
         read(self.session)
         progress = job_observation.run_progress(target)
@@ -4646,7 +4646,7 @@ class ColumnHeader(unittest.TestCase):
                 self.assertNotIn('impl/', line)
                 at = line.index(progress, line.index(' | '))
                 self.assertTrue(header.startswith(('P/A/R', 'PAR'), at), (header, line))
-                self.assertEqual(header.index('TIER'), line.index('1→2↑'), (header, line))
+                self.assertEqual(header.index('TIER'), line.index('1→2'), (header, line))
                 self.assertLess(header.index('P/A/R'), header.index('TIER'))
 
     def test_a_long_phase_name_does_not_shrink_the_name_column(self):

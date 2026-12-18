@@ -543,7 +543,7 @@ def held(document):
             "and cannot be derived -- " + ", ".join(sorted(absent))
             + ". These are production selections; nothing here invents one, and "
               "a fixture digest, proof task or disposable credential is not a "
-              "production selection. See v12/docs/STACK.md.")
+              "production selection." + first_inputs(existing=True))
 
     faults = []
     if not os.path.isabs(document["state_root"]):
@@ -2098,6 +2098,27 @@ def fixed_form():
     from tools import instance_name
 
     return instance_name.form(instance_name.INSTALLER_COMMAND)
+
+
+def first_inputs(existing=False):
+    """06J: what a refusal about the inputs document prints instead of pointing at STACK.md, which a release does
+    not ship: the command that writes a minimal document, then this command's fixed form. For a document that
+    exists (round 2), the example goes to a separate file, so following the line never overwrites the operator's
+    selections."""
+    from tools import command_errors, instance_name
+
+    label, line = fixed_form()
+    example = command_errors.installed_line(instance_name.INSTALLER_COMMAND.split() + ["--example-inputs"])
+    if existing:
+        return (" Write the example beside it: `" + example + " > <inputs.example.json>`, copy the missing selections "
+                "from it into your document, then run " + label + ": `" + line + "`.")
+    return (" Write a minimal one: `" + example + " > <inputs.json>`. Then run " + label + ": `" + line + "`.")
+
+
+def shown(path, keep=200):
+    """06J round 2: a path as a refusal shows it. A very long one is shortened in the middle, so the one-line
+    diagnostic bound (`command_errors.MAX_DIAGNOSTIC`) never cuts off the commands that follow it."""
+    return path if len(path) <= keep else path[:keep // 2] + "..." + path[-(keep // 2):]
 
 
 def release_repository_source(named, no_repositories):
@@ -4463,8 +4484,7 @@ def main(argv=None, *, stream=None, runner=None):
         try:
             document = json.loads(Path(taken.inputs).read_bytes())
         except FileNotFoundError:
-            raise BootstrapRefusal("there is no input document at " + taken.inputs
-                                   + ". See v12/docs/STACK.md for what it names.")
+            raise BootstrapRefusal("there is no input document at " + shown(taken.inputs) + "." + first_inputs())
         except ValueError as failure:
             raise BootstrapRefusal(taken.inputs + " is not one JSON document: "
                                    + str(failure))

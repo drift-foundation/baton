@@ -1508,6 +1508,20 @@ class TheDocumentedUpgradeStopsOnAFailedSnapshot(unittest.TestCase):
                                      ("just", "deploy acme " + self.version(block) + " root=")], page)
             self.assertRegex(asked[1][1], r"/snapshots/[0-9]{4}-[0-9]{2}-[0-9]{2}-pre-" + re.escape(self.version(block)) + r" root=\Z")
 
+    def test_the_replay_and_verification_example_names_the_projects_snapshots(self):
+        """06J: STACK.md's separate snapshot example, pasted with `$INSTANCE` as the upgrade block sets it. It used an
+        undefined `$HOME_ROOT`, which made its `--output` and `--verify` `/snapshots/...`; each is
+        `<project>/snapshots/<name>` now, the same directory the upgrade block snapshots into."""
+        at = self.installed(self.default / "acme")
+        text = (_DISTRIBUTION.parent / "docs" / "STACK.md").read_text()
+        found = [block for block in re.findall(r"```sh\n(.*?)```", text, re.S) if "replay or verification" in block]
+        self.assertEqual(len(found), 1)
+        asked = self.pasted(found[0], INSTANCE=at)
+        kept = str(self.default / "acme" / "snapshots" / "2026-12-13-pre-12.0.0-rc.1")
+        # 06J r2: one snapshot, named once; pasting the block does not also make an automatically named one.
+        self.assertEqual(asked, [(release.COMMAND, "snapshot --instance " + at + "/instance.json --output " + kept + " root="),
+                                 (release.COMMAND, "snapshot --instance " + at + "/instance.json --verify " + kept + " root=")])
+
     def test_a_failed_snapshot_or_an_absent_instance_stops_before_the_deploy(self):
         for page, block in self.blocks():
             # No such project: the check refuses, and nothing else is asked.

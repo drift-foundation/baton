@@ -197,6 +197,17 @@ class Configuration(Fixture):
         for name in stack.REQUIRED:
             self.assertIn(name, str(raised.exception))
 
+    def test_the_unconfigured_answer_prints_its_fix_not_an_unshipped_page(self):
+        """06J round 2: installed `status` without configuration reports this text. A release does not ship
+        STACK.md, so the answer names the installed command that selects the instance instead."""
+        with self.assertRaises(stack.StackRefusal) as raised:
+            stack.configured({"HOME": self.temp.name})
+        said = str(raised.exception)
+        self.assertNotIn("STACK.md", said)
+        self.assertIn("`baton-v12-stack status --instance <instance.json>`", said)
+        self.assertEqual(stack.observe(self.root, environ={"HOME": self.temp.name})["configuration"],
+                         {"state": "unconfigured", "detail": said})
+
     def test_a_missing_configuration_file_refuses_rather_than_idling(self):
         """The FINDING\'s rule: do not conceal a missing worker configuration
         behind a fake idle success."""

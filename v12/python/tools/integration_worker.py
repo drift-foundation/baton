@@ -204,17 +204,19 @@ def with_exits(refused, jobs, attempt_id, kept):
                            + temp_space_ledger.integration_exit_said(exits), exits=[*(getattr(refused, "exits", None) or ()), *exits])
 
 
-def _denied_over(control, attempt_id, message):
+def _denied_over(control, attempt_id, said):
     """05R round 8: THE ONE DENIAL OVER AN EXECUTION WHOSE START OR PREPARATION
     THE WORKER MANAGER RECORDED AS FAILED. Whichever admission meets the
     record -- the first, a replay, one after a restart, with or without a
     runtime identity on it -- the denial carries the remedy the record holds
     (`single_worker.recorded_remedy`: its `none` or `fix` exit), so the same
-    exits are said every time."""
+    exits are said every time. 06M: `said` is the denial's sentence, or a
+    refusal some owner raised over the record (a failed-start cleanup that
+    cannot proceed), which is raised as it is, with the record's exits."""
     from baton_v12.worker_manager import attempt_preparation_failure_of, attempt_start_failure_of
     from . import single_worker
     started = attempt_start_failure_of(control, attempt_id)
-    raise single_worker.recorded_remedy(ContractRefusal("policy", "denied", message),
+    raise single_worker.recorded_remedy(said if isinstance(said, ContractRefusal) else ContractRefusal("policy", "denied", said),
                                         started if started is not None else attempt_preparation_failure_of(control, attempt_id))
 
 
@@ -718,7 +720,6 @@ class IntegrationRuntimePort:
         held grant and the target REMAINS blocked. Replay-safe: an entry
         already held, refused or integrated is left as it is. Answers None,
         or one sentence saying why it could not finish this time."""
-        import sqlite3
         from baton_v12.integration import recovery
         from baton_v12.integration.queue import entries_of
         attempt_id = stage["attempt_id"]
@@ -733,7 +734,7 @@ class IntegrationRuntimePort:
             if entry is None or entry["state"] != "leased":
                 return None             # already held, or settled before this failure
             recovery.hold_interrupted(self.coordinator, self.manager, delivery, assignment)
-        except (ContractRefusal, OSError, sqlite3.Error) as unfinished:
+        except Exception as unfinished:     # 06M: whatever the fault, it is said, never raised
             return getattr(unfinished, "message", None) or str(unfinished) or type(unfinished).__name__
         return None
 
@@ -1689,8 +1690,9 @@ class IntegrationRuntimePort:
         from baton_v12.integration.queue import entries_of
         try:
             assignment = self._granted(attempt_id)
-        except ContractRefusal:
-            # 05R round 7c: a delivery that cannot be adopted is ended by the owner's own `attempt end-integration`.
+        except Exception:
+            # 05R round 7c; 06M: a delivery that cannot be adopted or read, whatever the fault, is ended by the
+            # owner's own `attempt end-integration`, over the coordinator's lease.
             return None
         if assignment is None:
             return None
@@ -1738,10 +1740,9 @@ class IntegrationRuntimePort:
         # an integrator from being measured and stopped; a refusal of THEIRS
         # is raised only after the observation below was still made.
         enforcement = None
-        import sqlite3
         try:
             self.temp_space_enforced(held)
-        except (ContractRefusal, sqlite3.Error) as failed:
+        except Exception as failed:         # 06M: whatever its class, raised only after the observation below
             enforcement = failed
         try:
             # A NEVER-STARTED ATTEMPT IS NOT RECONCILED, and this check is
@@ -2311,7 +2312,7 @@ class ManagedApplyRuntime:
         if state is not None and state["cleanup"] in ("complete", "retained"):
             return operations.conclude(stage, job)
         if view["start_failure"] is not None or view["preparation_failure"] is not None:
-            _denied(f"managed apply {stage['attempt_id']} requires its recorded failure ending; no replacement start is permitted")
+            _denied_over(self.deployment.control, stage["attempt_id"], f"managed apply {stage['attempt_id']} requires its recorded failure ending; no replacement start is permitted")
         if state is None or state["runtime_id"] is None:
             operations.launch(stage, job)
         operations.dispatch(stage, job)
@@ -2518,11 +2519,7 @@ class ManagedPreparation:
         """
         from baton_v12.job_manager.integration_capacity import (
             end_integration_execution, integration_capacity_of)
-        from baton_v12.worker_manager import (assignment_of,
-                                              attempt_runtime_of,
-                                              attempt_start_failure_of)
-        from baton_v12.worker_manager.intake import (
-            authorize_failed_start_cleanup)
+        from baton_v12.worker_manager import attempt_start_failure_of
 
         attempt = held["execution_attempt_id"]
         failure = attempt_start_failure_of(self._control, attempt)
@@ -2533,6 +2530,21 @@ class ManagedPreparation:
                       if one["execution_attempt_id"] == attempt)
         if member["state"] == "ended":
             return True
+        # 06M: EVERY REFUSAL OVER THE RECORDED FAILED START, the denials of `_ending_failed_start` and any its
+        # fence or cleanup raises (an attached runtime whose state is unknown), is said with the record's exits.
+        try:
+            self._ending_failed_start(held, attempt, failure)
+        except ContractRefusal as refused:
+            _denied_over(self._control, attempt, refused)
+        end_integration_execution(
+            self._jobs, self._control, execution_attempt_id=attempt,
+            outcome="failed", exclusion="runtime-destroyed")
+        return True
+
+    def _ending_failed_start(self, held, attempt, failure):
+        """`_failed_start`'s fence and cleanup of the recorded failed start (its steps 1 and 2)."""
+        from baton_v12.worker_manager import assignment_of, attempt_runtime_of
+        from baton_v12.worker_manager.intake import authorize_failed_start_cleanup
         if failure["runtime_id"] is None:
             current = attempt_runtime_of(self._control, attempt)
             runtime_id = current["runtime_id"]
@@ -2561,13 +2573,9 @@ class ManagedPreparation:
             attempt_id=attempt,
             retention_policy_digest=held["retention_policy_digest"])
         if attempt_runtime_of(self._control, attempt)["cleanup"] not in ("retained", "complete"):
-            _denied(f"managed preparation attempt {json.dumps(attempt)} has "
+            _denied_over(self._control, attempt, f"managed preparation attempt {json.dumps(attempt)} has "
                     f"unfinished failed-start cleanup: {cleanup.get('why', 'cleanup is pending')}; "
                     f"its membership and root remain held")
-        end_integration_execution(
-            self._jobs, self._control, execution_attempt_id=attempt,
-            outcome="failed", exclusion="runtime-destroyed")
-        return True
 
     def _over_temp_space(self, intent, held):
         """05R: END THE MEMBERSHIP OF A PREPARATION THE MANAGER FAILED ON ITS

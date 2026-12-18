@@ -385,7 +385,9 @@ def configured(environ=None):
     if missing:
         raise StackRefusal(
             "the v12 stack is not configured: set " + ", ".join(missing)
-            + ". See v12/docs/STACK.md for the one-time setup; nothing is defaulted "
+            + ", or name the installed instance, whose instance.json sets them all: `"
+            + command_errors.installed_line(command_errors.selecting(["status"], "<instance.json>"))
+            + "` (the same --instance after start, stop or monitor). Nothing is defaulted "
               "into the checkout, because runtime state belongs outside it.")
     settings = {name: environ[name] for name in REQUIRED}
     for name in (CONFIG_ENV, "BATON_V12_JOB_STORE", "BATON_V12_CONTROL_STORE"):

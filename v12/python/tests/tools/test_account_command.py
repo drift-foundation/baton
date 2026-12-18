@@ -8,6 +8,7 @@ import contextlib
 import functools
 import io
 import json
+import shlex
 import os
 from pathlib import Path
 import tempfile
@@ -22,6 +23,15 @@ from tests.tools import test_broker_accounts as fixtures
 MAIN = account_command.main
 SECRET = fixtures.SECRET
 T0 = fixtures.T0
+
+
+from tests.tools import assert_provider_cli_guarded, install_provider_cli_guard as setUpModule  # noqa: E402,F401  06Q
+
+
+class NoLiveProviderCli(unittest.TestCase):
+    def test_every_test_here_runs_behind_refusing_provider_cli_stand_ins(self):
+        """06Q: no test in this module can reach a real `claude` or `codex` login."""
+        assert_provider_cli_guarded(self)
 
 
 class AccountCase(unittest.TestCase):
@@ -122,6 +132,84 @@ class TheAccountNoun(AccountCase):
         code, out, err = self.account("add", "codex-shared", "--instance", str(self.selector), "--request-id", "r-3")
         self.assertIn("already registered", out)
 
+    def test_an_unreadable_saved_login_is_never_replaced_by_add(self):
+        """06Q: a login that cannot be read is not a lapse: `add` launches no login and
+        names the fix, an explicit `account login --force` of exactly this instance."""
+        path = self.broker_account("claude-team", fixtures.claude_doc(T0 + 86400))
+        path.write_text("{not json")
+        code, out, err = self.account("add", "claude-team", "--instance", str(self.selector), "--request-id", "r-9")
+        self.assertEqual(code, 2)
+        self.assertEqual(self.cli_calls(), [])
+        self.assertIn("claude-team: cannot read saved login: not valid JSON; fix: `baton-v12-stack account login "
+                      "claude-team --instance " + str(self.selector) + " --broker-root " + str(self.root) + " --force`", err)
+        self.assertFalse(self.registry.exists())
+        self.assertEqual(path.read_text(), "{not json")
+        # `account login` without --force does not replace it either; with --force it does.
+        code, out, err = self.account("login", "claude-team", "--instance", str(self.selector))
+        self.assertEqual((code, self.cli_calls()), (1, []))
+        self.assertIn("cannot read saved login: not valid JSON", out)
+        code, out, err = self.account("login", "claude-team", "--instance", str(self.selector), "--force")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(len(self.cli_calls()), 1)
+
+    def test_a_relogin_record_never_lets_add_replace_an_unreadable_login(self):
+        """06Q review r3 C-d: the relogin record does not bypass source readability."""
+        path = self.broker_account("claude-team", fixtures.claude_doc(T0 + 86400))
+        path.write_text("{not json")
+        Path(str(path) + ".broker-relogin").write_text("invalid_grant\n")
+        code, out, err = self.account("add", "claude-team", "--instance", str(self.selector), "--request-id", "r-13")
+        self.assertEqual((code, self.cli_calls()), (2, []))
+        self.assertIn("claude-team: cannot read saved login: not valid JSON; fix: `", err)
+        self.assertEqual(path.read_text(), "{not json")
+        self.assertFalse(self.registry.exists())
+
+    def test_a_login_that_cannot_be_inspected_is_never_replaced_by_add(self):
+        """06Q review r2 C-d: a healthy login inside an unsearchable directory is UNREADABLE;
+        `add` refuses with the modes fix and launches no login."""
+        if os.geteuid() == 0:
+            return  # root searches any directory; the decision itself is covered in test_broker_accounts
+        path = self.broker_account("claude-team", fixtures.claude_doc(T0 + 86400))
+        before = path.read_bytes()
+        os.chmod(path.parent, 0o600)
+        try:
+            code, out, err = self.account("add", "claude-team", "--instance", str(self.selector), "--request-id", "r-10")
+        finally:
+            os.chmod(path.parent, 0o700)
+        self.assertEqual(code, 2)
+        self.assertEqual(self.cli_calls(), [])
+        self.assertIn("cannot read saved login: cannot inspect " + str(path) + ": Permission denied; fix: `chmod 700 "
+                      + str(path.parent) + " && chmod 600 " + str(path) + "`", err)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(self.registry.exists())
+
+    def test_a_printed_forced_login_acts_only_on_the_root_it_was_decided_on(self):
+        """06Q review r2 C-b: the fix printed for root B, run while the environment names root A,
+        replaces B's unreadable login and never A's healthy same-named one."""
+        healthy = self.broker_account("claude-team", fixtures.claude_doc(T0 + 86400))
+        before = healthy.read_bytes()
+        other = self.tmp / "broker B"
+        (other / "claude-team").mkdir(parents=True, mode=0o700)
+        (other / "claude-team" / ".credentials.json").write_text("{not json")
+        code, out, err = self.account("add", "claude-team", "--instance", str(self.selector), "--request-id", "r-11",
+                                      "--broker-root", str(other))
+        self.assertEqual((code, self.cli_calls()), (2, []))
+        printed = err.split("fix: `", 1)[1].split("`", 1)[0]
+        argv = shlex.split(printed)
+        self.assertEqual(argv[:3], ["baton-v12-stack", "account", "login"])
+        self.assertEqual(argv[argv.index("--broker-root") + 1], str(other))
+        code, out, err = self.account(*argv[2:])  # the environment still names root A
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(len(self.cli_calls()), 1)
+        self.assertEqual(healthy.read_bytes(), before)
+        self.assertEqual(json.loads((other / "claude-team" / ".credentials.json").read_text()), fixtures.claude_doc(T0 + 86400))
+        # Once the instance's registry names root A, a fix for root B is refused, not applied to A.
+        self.assertEqual(self.account("add", "claude-team", "--instance", str(self.selector), "--request-id", "r-12")[0], 0)
+        code, out, err = self.account("login", "claude-team", "--instance", str(self.selector), "--broker-root", str(other), "--force")
+        self.assertEqual(code, 2)
+        self.assertIn("omit --broker-root", err)
+        self.assertEqual(len(self.cli_calls()), 1)
+        self.assertEqual(healthy.read_bytes(), before)
+
     def test_a_failed_login_registers_nothing_and_keeps_no_receipt(self):
         code, out, err = self.account("add", "claude-team", "--instance", str(self.selector), "--request-id", "r-4",
                                       FAIL="1")
@@ -144,9 +232,10 @@ class TheAccountNoun(AccountCase):
         Path(str(stale) + ".broker-relogin").write_text("invalid_grant\n")
         code, out, err = self.account("check", "--instance", str(self.selector))
         self.assertEqual(code, 1, err)
-        self.assertIn("[claude-good] age", out)
-        self.assertIn("[claude-stale] needs login (refresh refused with invalid_grant); fix: "
-                      "`baton-v12-stack account login claude-stale --instance " + str(self.selector) + "`", out)
+        self.assertIn("[claude-good] saved login present", out)
+        self.assertIn("[claude-stale] LOGIN REQUIRED (refresh refused with invalid_grant); fix: "
+                      "`baton-v12-stack account login claude-stale --instance " + str(self.selector)
+                      + " --broker-root " + str(self.root) + "`", out)
         self.assertIn("2 accounts, 1 need attention", out)
         code, out, err = self.account("check", "codex-elsewhere", "--instance", str(self.selector))
         self.assertEqual(code, 2)
@@ -154,8 +243,12 @@ class TheAccountNoun(AccountCase):
                       "`baton-v12-stack account add codex-elsewhere", err)
         code, out, err = self.account("list", "--instance", str(self.selector))
         self.assertEqual(code, 0, err)
-        self.assertIn("[codex-elsewhere]", out)
-        self.assertIn("registered here no", out)
+        self.assertIn("[codex-elsewhere] saved login present; registered here no", out)
+        self.assertIn("[claude-stale] LOGIN REQUIRED (refresh refused with invalid_grant); fix: "
+                      "`baton-v12-stack account login claude-stale --instance " + str(self.selector)
+                      + " --broker-root " + str(self.root) + "`; registered here yes", out)
+        for word in ("expires", "EXPIRED", "age "):
+            self.assertNotIn(word, out)
         self.assertIn("3 accounts, 2 registered here", out)
 
     def test_list_and_check_show_an_account_paused_for_this_instance_with_its_resume(self):

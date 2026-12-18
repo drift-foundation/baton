@@ -81,6 +81,21 @@ def line(selector, words, *key):
     return shlex.join([executable(), *words, "--instance", selector, "--request-id", request_id(*words, *key)])
 
 
+def leave(selector, *, job, run, reason, request, tier=None):
+    """THE OTHER EXIT OF A HELD OR STALLED RUN, shared by every printer
+    (`tools.account_identities.cancel_exit`, the cost tier's nomination):
+    `{"cancel", "replace"}`, the two complete installed commands that cancel
+    Run `run` (`job cancel J --run R`, never "the current Run") and re-run
+    Job `job` (`job replace-run J --expect-run R`, at `tier` when given), or
+    None when no instance selector names this store."""
+    if selector is None or job is None:
+        return None
+    command = lambda words: shlex.join([executable(), *[str(word) for word in words]])
+    return dict(cancel=command(["job", "cancel", job, "--run", run, "--instance", selector, "--reason", reason]),
+                replace=command(["job", "replace-run", job, "--instance", selector, "--expect-run", run, "--request-id",
+                                 request, "--reason", reason, *(["--tier", tier] if tier is not None else [])]))
+
+
 def _target_words(record):
     return [record["target"]] if record["scope"] == "worker" else ["--account", record["target"]]
 

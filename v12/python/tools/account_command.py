@@ -7,7 +7,7 @@ installed commands only. Nothing here is a second owner of anything:
   login           `broker_accounts.login_one` (empty private staging, the broker's
                   shape check, install under the broker lock);
   refresh         `broker_accounts.cmd_refresh` -> `credential_broker.access_only`;
-  timing          `provider_checks.token_times` / `render_token` (never a value);
+  saved login     `broker_accounts.Account.login_state` / `login_words` (long-term login only, never a value);
   custody         `broker_custody.custody_faults`;
   contract        `credential_broker.check_contract`;
   the registry    validated by `user_credentials.held_registry` and read through
@@ -372,7 +372,7 @@ class _Tee(io.TextIOBase):
 
 
 def cmd_list(context, args, stream, now):
-    from tools import broker_accounts, provider_checks
+    from tools import broker_accounts
 
     print("broker root: " + str(context.root) + "; registry: " + str(context.registry)
           + ("" if context.document is not None else " (none yet)"), file=stream)
@@ -385,12 +385,8 @@ def cmd_list(context, args, stream, now):
     registered = context.registered()
     paused, problem = paused_here(context)
     for account in accounts:
-        timing = provider_checks.render_token(None, provider_checks.token_times(account.provider, account.dir), now) \
-            if os.path.lexists(account.source) else []
-        reason = account.login_reason()
-        print("[" + account.name + "] " + (timing[0].removeprefix("Token: ") if timing else "credential unavailable")
+        print("[" + account.name + "] " + account.login_words(selector=context.selector)[1]
               + "; registered here " + ("yes" if account.name in registered else "no")
-              + ("; needs login: " + reason if reason else "")
               + ("; " + _paused_words(paused[account.name]) if account.name in paused else ""), file=stream)
     _paused_lines(context, paused, problem, stream, shown={one.name for one in accounts})
     if not accounts:
@@ -414,8 +410,6 @@ def _paused_lines(context, paused, problem, stream, shown=None):
 
 
 def cmd_check(context, args, stream, now):
-    from tools import provider_checks
-
     registered = context.registered()
     if not registered:
         raise AccountRefusal("no account is registered with this instance (" + str(context.registry) + "); add one with "
@@ -435,19 +429,12 @@ def cmd_check(context, args, stream, now):
     names = sorted(args.accounts or registered)
     for name in names:
         account = context.account(name)
-        reason = account.login_reason()
-        timing = provider_checks.render_token(None, provider_checks.token_times(account.provider, account.dir), now) \
-            if os.path.lexists(account.source) else []
-        if reason:
+        state, words = account.login_words(selector=context.selector)
+        if state:
             failed += 1
-            print("[" + name + "] needs login (" + reason + "); fix: "
-                  + _line("account", "login", name, "--instance", context.selector), file=stream)
-        elif not timing:
-            failed += 1
-            print("[" + name + "] credential unavailable; fix: "
-                  + _line("account", "login", name, "--instance", context.selector, "--force"), file=stream)
+            print("[" + name + "] " + words, file=stream)
         else:
-            print("[" + name + "] " + timing[0].removeprefix("Token: ")
+            print("[" + name + "] " + words
                   + ("" if account.modes_ok() else "; MODES NOT PRIVATE: fix `chmod 700 " + str(account.dir)
                      + " && chmod 600 " + account.source + "`"), file=stream)
             failed += not account.modes_ok()
@@ -466,11 +453,15 @@ def cmd_add(context, args, stream, now):
     registered = context.registered()
     _clean_or_refuse(context, "add")
     account = context.account(name)
-    reason = account.login_reason()
-    if reason:
+    # 06Q: ONE decision. A login that cannot be inspected is never replaced; only a lapse is logged in.
+    state, why = account.login_state()
+    if state not in (None, broker_accounts.REQUIRED):
+        raise AccountRefusal(name + ": cannot read saved login: " + why + "; " + account.login_fix(state, selector=context.selector)
+                             + "; then rerun the same command. Nothing was registered.")
+    if state == broker_accounts.REQUIRED:
         if not os.path.isdir(context.root):
             os.makedirs(context.root, mode=0o700, exist_ok=True)
-        print("[" + name + "] login (" + reason + "): " + account.spec["env"] + "=<staging> "
+        print("[" + name + "] login (" + why + "): " + account.spec["env"] + "=<staging> "
               + " ".join(account.spec["login"]), file=stream, flush=True)
         try:
             with contextlib.redirect_stdout(stream):
@@ -557,7 +548,8 @@ def cmd_login(context, args, stream, now):
                              + _line("account", "add", name, "--instance", context.selector, "--request-id", _fresh()))
     _clean_or_refuse(context, "login")
     with contextlib.redirect_stdout(stream):
-        return broker_accounts.cmd_login([account], SimpleNamespace(force=name if args.force else None), now)
+        return broker_accounts.cmd_login([account], SimpleNamespace(force=name if args.force else None,
+                                                                    selector=context.selector), now)
 
 
 # -- pause and resume (05U) ---------------------------------------------------
@@ -840,7 +832,7 @@ def parser():
         one = verbs.add_parser(verb, help=purpose, description=purpose,
                                usage="%(prog)s" + (" ACCOUNT" if verb in ("add", "login", "remove", *PAUSE_VERBS) else
                                                    " [ACCOUNT ...]" if verb in ("check", "refresh") else "")
-                               + " --instance I" + (" [--broker-root P]" if verb == "add" else "")
+                               + " --instance I" + (" [--broker-root P]" if verb in ("add", "login") else "")
                                + (" [--force]" if verb == "login" else "")
                                + (" [--reason TEXT]" if verb == "pause" else "")
                                + (" --request-id ID" if verb in ("add", "remove", "refresh", *PAUSE_VERBS) else ""))
@@ -849,10 +841,10 @@ def parser():
         elif verb in ("check", "refresh"):
             one.add_argument("accounts", metavar="ACCOUNT", nargs="*")
         one.add_argument("--instance", required=True, metavar="I", help="the instance's instance.json")
-        if verb == "add":
+        if verb in ("add", "login"):
             one.add_argument("--broker-root", default=None, metavar="P",
-                             help="the broker root, only when this instance has no registry yet (default: "
-                                  "$BATON_BROKER_ROOT, else ~/.config/baton/broker)")
+                             help="the broker root; when this instance has a registry it must be the root that "
+                                  "registry names (default: that root, else $BATON_BROKER_ROOT, else ~/.config/baton/broker)")
         if verb == "login":
             one.add_argument("--force", action="store_true", help="log this account in again even if it is healthy")
         if verb == "pause":

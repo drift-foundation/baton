@@ -1,4 +1,4 @@
-"""Credential checks of the Baton broker sources, timing only; opt-in live checks of interactive homes.
+"""Credential checks of the Baton broker sources, saved login only (no CLI); opt-in live checks of interactive homes.
 
 Job 043 (owner): the default is the non-interactive Baton broker credentials. With
 no configuration file the sources are discovered under
@@ -25,7 +25,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools import broker_custody, credential_broker, user_credentials  # noqa: E402
+from tools import broker_accounts, broker_custody, credential_broker, user_credentials  # noqa: E402
 
 LIMIT = 1024 * 1024
 PROMPT = 'Reply with pong. Do not use tools, inspect files, or perform any other action.'
@@ -66,7 +66,7 @@ def accounts_at(path):
         if not isinstance(entry, dict) or set(entry) - {'provider', 'label', 'home', 'mode'}:
             raise ValueError('each account needs provider, label, optional home and optional mode')
         # `timing` is for broker sources (Job 03B): the broker must stay the ONLY
-        # refresher, so no CLI is launched there -- only the token timing is read.
+        # refresher, so no CLI is launched there -- only the saved login is read.
         # Job 043: live is opt-in; an entry without a mode is `None` here and
         # becomes live only under `--live`.
         mode = entry.get('mode')
@@ -488,51 +488,21 @@ def usage_lines(provider, home, cwd, seconds, live_result=None):
     return render_usage(allowance(result, observed), observed, reason)
 
 
-def token_times(provider, home):
-    """Credential timing only (file mtime, access expiry, last refresh); never token values."""
-    path = Path(home) / ('.credentials.json' if provider == 'claude' else 'auth.json')
-    try:
-        mtime = path.stat().st_mtime
-        data = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return None
-    oauth = data.get('claudeAiOauth') if isinstance(data, dict) else None
-    expires = oauth.get('expiresAt') if isinstance(oauth, dict) else None
-    refreshed = data.get('last_refresh') if isinstance(data, dict) else None
-    return {'written': utc_time(mtime),
-            'expires': utc_time(expires / 1000) if type(expires) in (int, float) else None,
-            'refreshed': refreshed if isinstance(refreshed, str) and len(refreshed) <= 40 else None}
+def login_account(provider, home, root, instance=None):
+    """06Q: (account, broker, selector) for the broker's one long-term login decision and fix.
 
-
-def clock(seconds):
-    """Whole seconds as H:MM:SS (hours unbounded), so nobody has to subtract timestamps."""
-    seconds = int(abs(seconds))
-    return f'{seconds // 3600}:{seconds // 60 % 60:02d}:{seconds % 60:02d}'
-
-
-def epoch_of(text):
-    try:
-        return datetime.fromisoformat(text[:26].rstrip('Z').replace('Z', '') + '+00:00').timestamp()
-    except (TypeError, ValueError):
-        return None
-
-
-def render_token(before, after, now=None):
-    if after is None:
-        return []
-    now = time.time() if now is None else now
-    parts = []
-    refreshed = epoch_of(after['refreshed']) if after['refreshed'] else None
-    written = epoch_of(after['written']) if after['written'] else None
-    basis = refreshed if refreshed is not None else written
-    if basis is not None:
-        parts.append(f"age {clock(now - basis)} (since {'last refresh' if refreshed is not None else 'written'})")
-    expires = epoch_of(after['expires']) if after['expires'] else None
-    if expires is not None:
-        parts.append(f"access expires in {clock(expires - now)}" if expires > now else f"access EXPIRED {clock(now - expires)} ago")
-    if before is not None and before != after:
-        parts.append('CHANGED DURING THIS CHECK')
-    return ['Token: ' + '; '.join(parts)] if parts else []
+    `account login --instance I` acts on I's OWN broker root (the one I's registry names), so
+    it is named only when this home lies directly in that root -- never because a
+    `--credential-sources` or environment override selected another root to check."""
+    broker = in_broker(home, root)
+    own = None
+    if instance and broker:
+        try:
+            own = selected_root(instance)[0]
+        except (OSError, ValueError, user_credentials.SourceRefusal):
+            own = None
+    same = own is not None and os.path.realpath(Path(home).parent) == os.path.realpath(own)
+    return broker_accounts.Account(Path(home), provider), broker, (os.path.abspath(instance) if same else None)
 
 
 def readable_time(value):
@@ -607,7 +577,7 @@ def main(argv=None):
             return 2
         print(f'no config: discovered {len(accounts)} broker sources under {shown(root)}', flush=True)
     # Job 043: a broker source is never checked live; an entry without a mode is
-    # live only under `--live`; everything else reads token timing only.
+    # live only under `--live`; everything else reads the saved login only.
     accounts = [(provider, label, home, 'timing' if in_broker(home, root) else mode if mode is not None else ('live' if args.live else 'timing'))
                 for provider, label, home, mode in accounts]
     failed = 0
@@ -621,17 +591,16 @@ def main(argv=None):
                 kind = ('broker, timing only' if in_broker(home, root) else
                         'interactive home, timing only' if mode == 'timing' else 'interactive home, live check')
                 print(f'[{provider}/{label}] source {shown(home)} ({kind})', flush=True)
+                account, broker, selector = login_account(provider, home, root, instance)
                 if mode == 'timing':
-                    lines = render_token(None, token_times(provider, home))
-                    for line in lines or ['Token: credential unavailable']:
-                        print('  ' + line, flush=True)
-                    failed += not lines
+                    state, line = account.login_words(selector=selector, broker=broker)
+                    print('  ' + line, flush=True)
+                    failed += state is not None
                     checks += 1
                     continue
                 checks += 2
                 verdicts = []
                 live_result = None
-                before = token_times(provider, home)
                 for phase, command in zip(('login', 'live'), commands(provider)):
                     if not Path(home).is_dir():
                         verdict = 'missing-home'
@@ -643,9 +612,10 @@ def main(argv=None):
                     verdicts.append(f'{phase}: {verdict}')
                     failed += verdict != 'ok'
                 print('  ' + '; '.join(verdicts), flush=True)
+                if verdicts[0] in ('login: not-logged-in', 'login: authentication-error'):
+                    # 06Q: the provider itself says this home is not logged in.
+                    print('  ' + account.login_fix(broker_accounts.REQUIRED, broker=False), flush=True)
                 for line in usage_lines(provider, home, cwd, args.timeout, live_result):
-                    print('  ' + line, flush=True)
-                for line in render_token(before, token_times(provider, home)):
                     print('  ' + line, flush=True)
     except KeyboardInterrupt:
         print('Interrupted; current check process group stopped.', file=sys.stderr)

@@ -1128,3 +1128,74 @@ class ManualSweep(SweepCase):
 
 
 from tests.job_manager.fixtures import admitted_manual
+
+
+class EveryObservationThroughOneBoundary(SweepCase):
+
+    EARLIER = "attempt-earlier-dispatch"
+
+    def test_06m_a_one_off_eio_observing_an_earlier_released_dispatch_is_recorded_and_the_sweep_goes_on(self):
+        """06M class 3 (review r1, F1): EVERY OBSERVATION OF A SWEEP GOES
+        THROUGH THE ONE BOUNDARY UNDER ITS OWN ATTEMPT ID, not only the live
+        episode's. Job A's implementation retains a dispatch refusal of an
+        EARLIER attempt whose allocation was released and whose temp-space
+        reservation is still live (real Job-store rows). LABELLED SIMULATIONS:
+        the snapshot carries that earlier released episode, and observing it
+        raises `OSError(EIO)` once. A status read meeting the fault records
+        nothing; the sweep meeting it records that earlier attempt's failure,
+        returns, and serves Job B; a restarted store reads the same record."""
+        import errno
+        import os
+        import tempfile
+        from unittest import mock
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+
+        self.submit()
+        sweep(self.jobs, self.acts, now=NOW)
+        storage = tempfile.mkdtemp()
+        self.addCleanup(os.rmdir, storage)
+        temp_space_ledger.reserve(self.jobs, self.EARLIER, temp_space.Policy(storage, lambda: (temp_space.MIN_BYTES, None)))
+        manager._defer(self.jobs, {"stage_id": "job-a/implementation", "episode": 1, "act": "dispatch", "attempt_id": self.EARLIER},
+                       {"category": "refused", "code": "precondition", "message": "the earlier dispatch was refused"})
+        materialized = projection.materialized
+
+        def with_earlier(store, *given, **named):
+            held = materialized(store, *given, **named)
+            owned = held["owned"].get("job-a/implementation")
+            if owned is not None and owned["episode"] is not None:
+                earlier = dict(owned["episode"], attempt_id=self.EARLIER, offer_id="offer-earlier-dispatch")
+                owned["history"] = [earlier, *owned["history"]]
+                owned["released_attempts"] = {*owned["released_attempts"], self.EARLIER}
+                owned["allocations"] = [*owned["allocations"], {
+                    "assignment_id": self.EARLIER, "stage_id": "job-a/implementation", "episode": 1,
+                    "allocation_state": "released", "worker_profile_name": "earlier", "worker_profile_digest": "sha256:" + "0" * 64}]
+            return held
+
+        self.enterContext(mock.patch.object(projection, "materialized", with_earlier))
+        observe, left = self.acts.observe, []
+
+        def eio(stage):
+            if stage["attempt_id"] == self.EARLIER and left:
+                left.pop()
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return observe(stage)
+
+        self.acts.observe = eio
+        left.append(1)
+        status(self.jobs, self.acts, observed_at=LATER)
+        self.assertEqual(left, [])
+        self.assertIsNone(temp_space_ledger.failure_of(self.jobs, self.EARLIER))
+        left.append(1)
+        before = len(self.acts.calls)
+        sweep(self.jobs, self.acts, now=LATER)
+        self.assertEqual(left, [])
+        failure = temp_space_ledger.failure_of(self.jobs, self.EARLIER)
+        self.assertEqual((failure["source"], failure["detail"]),
+                         ("manager-unmeasurable", "observing this attempt failed: OSError: [Errno 5] " + os.strerror(errno.EIO)))
+        self.assertIn(("claim", "job-b/implementation"), self.acts.calls[before:])
+        self.jobs.close()
+        self.jobs = JobStore.open(self.job_path, authority_uuid=UUID, incarnation="jobs-after-restart", clock=self.clock)
+        self.addCleanup(self.jobs.close)
+        sweep(self.jobs, self.acts, now=LATER)
+        self.assertEqual(temp_space_ledger.failure_of(self.jobs, self.EARLIER), failure)

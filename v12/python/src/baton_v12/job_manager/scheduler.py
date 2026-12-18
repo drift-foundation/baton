@@ -877,6 +877,17 @@ def _emptied(store, stage, lane, generation, survivors, chosen, tiering=None):
         # 05Q (review r4): a Run waiting for its refreshed pool's activation
         # is not helped by another worker.
         fixes = [CANCEL_FIX] if (tiering or {}).get("awaits") else [_add_worker_fix(lane), CANCEL_FIX]
+        if "start_floor" in (tiering or {}) and not tiering.get("awaits") and tiering.get("untiered") is None:
+            # 06K (owner ruling 2026-12-17; review r2): NO HIGHER TIER WITHOUT
+            # NOMINATION. The Run holds with SEPARATE exits, never one chained
+            # action: add a worker of its tier, or cancel and re-run the Job at
+            # the nearest higher tier present (complete commands, in order).
+            exits = cost_tier.missing_tier_exits(store, stage, tiering, lane)
+            decision = _decision(emptied, stage_id, cause, [], advice)
+            decision.update(alternatives=True, exits=exits, message=(
+                f"stage {name_value(stage_id)} can never be admitted as frozen: {cause}. Owner decision needed: "
+                + "; ".join(one["text"] + (f": `{one['command']}`" if one["command"] else "") for one in exits)))
+            return decision
     else:
         # 05C (SCH-3b): required diversity is a floor at the VENDOR level.
         pool = {w["worker_id"]: w for w in active_pool_document(store).get("workers", [])}
@@ -925,7 +936,7 @@ def admission_impossible(store, stage, excluded=None):
         if not eligible or any(w["worker_id"] not in locks for w in eligible):
             return None
         return _locked_decision(store, stage, lane, [w["worker_id"] for w in eligible], locks, answering=True)
-    # 05C: a binding SCH-3c re-picks (an escalation, a reviewer below the
+    # 05C: a binding SCH-3c re-picks (a re-tiering, a reviewer below the
     # floor) is a first assignment among the narrowed candidates.
     binding = None if (tiering or {}).get("rebind") else role_assignment(store, stage["job_id"], kind)
     if binding:
@@ -1199,7 +1210,7 @@ def reserve(store, stage, *, excluded=None, publish_exclusions=False, temp_space
         # follows nor moves the review role binding (`_eligible_workers`
         # already selected the addressed participant).
         binding = None if answering else role_assignment(store, stage["job_id"], stage["kind"])
-        # 05C (SCH-3c, clarification 7): AN ESCALATION REBINDS implementation
+        # 05C (SCH-3c, clarification 7): A RE-TIERING REBINDS implementation
         # to a worker of the new tier, and a bound reviewer below the reviewed
         # attempt's tier is re-picked; both are recorded with the attempt.
         rebound = bool(binding) and bool((tiering or {}).get("rebind"))
@@ -2178,15 +2189,14 @@ def reassign(store, *, operation_id, job_id, role, worker_id, expected_worker_id
         # apply it. A target the reservation would re-pick (untiered, unknown
         # to the catalog, the reserved tier 0 for a Run that did not ask for
         # it, a reviewer below the floor, and -- review r4 -- a worker off the
-        # tier a re-tiering reservation such as a pending escalation will
-        # choose) is refused here, before binding.
+        # tier a re-tiering reservation will choose) is refused here, before binding.
         from . import cost_tier
         kept = cost_tier.fresh_choice(store, stage, _eligible_workers(store, stage, excluded, before_tier=True))
         if kept is not None and worker_id not in kept:
             pool_facts = cost_tier.facts(store)
             _refuse(f"reassignment target {worker_id} has no cost tier this Run can use (it is untiered, unknown to the "
                     f"model catalog, the reserved tier 0, below the reviewed attempt's tier, or off the tier this Run's "
-                    f"next attempt moves to), so the next reservation would re-pick the role; "
+                    f"next attempt re-tiers to), so the next reservation would re-pick the role; "
                     + (f"choose one of: {', '.join(sorted(kept))}" if kept else
                        "no worker of this role qualifies: " + cost_tier.no_choice_fix(store, stage, pool_facts)))
         if any(binding[key] != workers[0][key] for key in ("worker_id", "participant", "canonical_principal")):

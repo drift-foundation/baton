@@ -409,9 +409,11 @@ class ReservationEligibility(_PauseCase):
 
 
 class TierRebind(tiers.TierCase):
-    """Round 2 (review item 3): a tier escalation re-picks the implementer
-    (05C `rebind`), so the worker that could take the stage is the NEW tier's,
-    not the bound one. WAITING and reservation both follow it."""
+    """Round 2 (review item 3): a re-tiering re-picks the implementer (05C
+    `rebind`), so the worker that could take the stage is the NEW tier's, not
+    the bound one. WAITING and reservation both follow it. 06K: automatic
+    escalation is gone; the surviving re-tiering here is the Run restarting on
+    a new catalog version whose instance start tier is 3."""
 
     def setUp(self):
         super().setUp()
@@ -420,29 +422,23 @@ class TierRebind(tiers.TierCase):
         naming = mock.patch.object(worker_lock, "selector_of", lambda store: self.selector)
         naming.start()
         self.addCleanup(naming.stop)
-        workers = [tiers.worker("impl-1", "implementation", 1), tiers.worker("impl-3", "implementation", 3),
-                   tiers.worker("review-2", "review", 2), tiers.worker("review-4", "review", 4)]
-        for one, account in zip(workers, ("claude-cheap", "claude-top", "codex-two", "codex-four")):
+        self.workers = [tiers.worker("impl-1", "implementation", 1), tiers.worker("impl-3", "implementation", 3),
+                        tiers.worker("review-2", "review", 2), tiers.worker("review-4", "review", 4)]
+        for one, account in zip(self.workers, ("claude-cheap", "claude-top", "codex-two", "codex-four")):
             one["identity"] = {"vendor": "anthropic", "family": None, "model": None, "account": account, "worker": one["worker_id"]}
-        self.pool(*workers)
+        self.pool(*self.workers, legacy=True)
 
-    def escalated(self):
-        """Three rounds whose findings repeat: the next implementation attempt escalates to tier 3."""
+    def retiered(self):
+        """One corrected round on rc.9's scale, then the instance refreshed onto a catalog whose start tier is 3:
+        the next implementation attempt restarts at tier 3 and re-picks."""
         self.assertEqual(self.reserved("implementation")[0]["worker_id"], "impl-1")
         self.reserved("review")
-        first = self.round(1, "changes-requested")
-        self.rejected(first)
-        self.reserved("implementation")
-        self.reserved("review")
-        second = self.round(2, "changes-requested", based=first["checkpoint_id"])
-        self.rejected(second)
-        self.reserved("implementation")
-        self.reserved("review")
-        self.rejected(self.round(3, "changes-requested", based=second["checkpoint_id"]))
+        self.rejected(self.round(1, "changes-requested"))
+        self.pool(*self.workers, start_tier=3)
         return self.live_stage("implementation")
 
-    def test_an_escalated_run_waits_on_the_new_tiers_paused_account_not_on_its_bound_worker(self):
-        stage = self.escalated()
+    def test_a_retiered_run_waits_on_the_new_tiers_paused_account_not_on_its_bound_worker(self):
+        stage = self.retiered()
         self.assertEqual(scheduler.role_assignment(self.jobs, "job-a", "implementation")["worker_id"], "impl-1")
         # The BOUND worker's account is paused: reservation re-picks tier 3 and nothing waits.
         account_pause.pause(self.jobs, self.owner, operation_id="pause-cheap", account="claude-cheap")

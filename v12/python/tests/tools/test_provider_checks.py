@@ -1,6 +1,7 @@
 """Fake CLI checks only: never contacts a provider or reads real auth files."""
 import importlib.util
 import json
+import shlex
 import os
 from pathlib import Path
 import shutil
@@ -106,6 +107,15 @@ else:
 '''
 
 
+from tests.tools import assert_provider_cli_guarded, install_provider_cli_guard as setUpModule  # noqa: E402,F401  06Q
+
+
+class NoLiveProviderCli(unittest.TestCase):
+    def test_every_test_here_runs_behind_refusing_provider_cli_stand_ins(self):
+        """06Q: no test in this module can reach a real `claude` or `codex` login."""
+        assert_provider_cli_guarded(self)
+
+
 class ProviderChecks(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='provider-check-test-')
@@ -180,6 +190,9 @@ class ProviderChecks(unittest.TestCase):
         self.assertEqual(result.returncode,1)
         for word in ('usage-limited','not-logged-in','authentication-error','inconclusive','[claude/claude good] source ~/homes with spaces/good (interactive home, live check)\n  login: ok; live: ok'):
             self.assertIn(word,result.stdout)
+        # 06Q: the provider's own not-logged-in verdict names this home's exact login command.
+        auth=self.root/'homes with spaces'/'auth'
+        self.assertIn("login: not-logged-in; live: authentication-error\n  fix: `CLAUDE_CONFIG_DIR="+shlex.quote(str(auth))+" claude auth login`",result.stdout)
         self.assertEqual(len(self.calls()),10)
         self.assertNotIn('DO-NOT-PRINT',result.stdout+result.stderr)
 
@@ -480,23 +493,23 @@ class ProviderChecks(unittest.TestCase):
         (homes/'good'/'auth.json').write_text(json.dumps({'OPENAI_API_KEY':'sk-SECRET-KEY','tokens':{'access_token':'SECRET-ACCESS','refresh_token':'SECRET-REFRESH','id_token':'SECRET-ID','account_id':'SECRET-ACCOUNT'},'last_refresh':'2026-01-01T00:30:00.123456Z'}))
         for name in ('.credentials.json','auth.json'):os.utime(homes/'good'/name,(stamp,stamp))
 
-    def test_token_line_for_claude_and_codex_never_echoes_token_values(self):
+    def test_live_check_shows_no_access_token_timing_and_never_echoes_token_values(self):
+        """06Q: the access token's age or expiry (refreshed automatically at next
+        use) is never reported; a live check's own `login:` verdict is the login state."""
         path=self.config([('codex','good'),('claude','good')])
         self.write_credentials('good')
         result=self.invoke(path)
         self.assertEqual(result.returncode,0,result.stderr)
-        tokens=[line.strip() for line in result.stdout.splitlines() if line.strip().startswith('Token:')]
-        # Real clock: these fixtures are long past, so the age is large and the Claude token is expired.
-        self.assertEqual(len(tokens),2)
-        self.assertRegex(tokens[0],r'^Token: age \d+:[0-5]\d:[0-5]\d \(since last refresh\)$')
-        self.assertRegex(tokens[1],r'^Token: age \d+:[0-5]\d:[0-5]\d \(since written\); access EXPIRED \d+:[0-5]\d:[0-5]\d ago$')
-        self.assertNotIn('CHANGED',result.stdout)
+        # Real clock: the fixture access token is long expired, and that is not said.
+        self.assertNotIn('saved login',result.stdout)
+        for word in ('EXPIRED','expires','age ','Token:','CHANGED'):
+            self.assertNotIn(word,result.stdout)
         for secret in ('SECRET','sk-ant','sk-','refresh_token','accessToken'):
             self.assertNotIn(secret,result.stdout+result.stderr)
 
     def test_timing_only_broker_account_launches_no_cli(self):
         """Job 03B: a broker source must have exactly one refresher, so a
-        `timing` account reads token timing only and never starts a CLI."""
+        `timing` account reads the saved login only and never starts a CLI."""
         self.write_credentials('good')
         home=self.root/'homes with spaces'/'good'
         path=self.root/'timing.json'
@@ -506,15 +519,15 @@ class ProviderChecks(unittest.TestCase):
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertFalse((self.root/'calls').exists() and (self.root/'calls').read_text().strip(), 'a timing account launched a CLI')
         self.assertIn('[claude/claude broker] source ~/homes with spaces/good (interactive home, timing only)',result.stdout)
-        self.assertEqual(sum(line.strip().startswith('Token: age') for line in result.stdout.splitlines()),2)
+        self.assertEqual(sum(line.strip()=='saved login present' for line in result.stdout.splitlines()),2)
         self.assertIn('2 accounts, 2 checks, 0 failed',result.stdout)
         for secret in ('SECRET','sk-'):
             self.assertNotIn(secret,result.stdout+result.stderr)
-        # A missing broker source is a failure, not a silent pass.
+        # A missing login is a failure with the provider's own login command for this home.
         path.write_text(json.dumps({'accounts':[{'provider':'claude','label':'gone','home':str(self.root/'absent'),'mode':'timing'}]}))
         result=self.invoke(path)
         self.assertEqual(result.returncode,1)
-        self.assertIn('Token: credential unavailable',result.stdout)
+        self.assertIn("  LOGIN REQUIRED (no saved login); fix: `CLAUDE_CONFIG_DIR="+shlex.quote(str(self.root/'absent'))+" claude auth login`",result.stdout)
         # Unknown modes are refused.
         path.write_text(json.dumps({'accounts':[{'provider':'claude','label':'x','mode':'refresh'}]}))
         self.assertEqual(self.invoke(path).returncode,2)
@@ -524,8 +537,8 @@ class ProviderChecks(unittest.TestCase):
         source=Path(self.env.get('BATON_BROKER_ROOT') or self.root/'.config/baton/broker')/name
         source.mkdir(parents=True)
         for file in files:
-            (source/file).write_text(json.dumps({'claudeAiOauth':{'accessToken':'sk-ant-oat-SECRET','expiresAt':4102444800000}} if file=='.credentials.json'
-                                                else {'tokens':{'access_token':'SECRET-ACCESS'},'last_refresh':'2026-01-01T00:30:00Z'}))
+            (source/file).write_text(json.dumps({'claudeAiOauth':{'accessToken':'sk-ant-oat-SECRET','refreshToken':'sk-ant-ort-SECRET','expiresAt':4102444800000}} if file=='.credentials.json'
+                                                else {'tokens':{'access_token':'SECRET-ACCESS','refresh_token':'SECRET-REFRESH'},'last_refresh':'2026-01-01T00:30:00Z'}))
         return source
 
     def test_043_no_config_discovers_broker_sources_timing_only_with_paths(self):
@@ -543,7 +556,7 @@ class ProviderChecks(unittest.TestCase):
             self.assertEqual(out.count(line),1,out)
         self.assertIn("skipped broker source 'mystery'",out)
         self.assertNotIn('.codex',out)
-        self.assertEqual(sum(l.strip().startswith('Token: age') for l in out.splitlines()),3)
+        self.assertEqual(sum(l.strip()=='saved login present' for l in out.splitlines()),3)
         self.assertIn('3 accounts, 3 checks, 0 failed',out)
         self.assertFalse((self.root/'calls').exists(),'a broker source launched a CLI')
         for secret in ('SECRET','sk-'):self.assertNotIn(secret,out+result.stderr)
@@ -590,40 +603,93 @@ class ProviderChecks(unittest.TestCase):
         self.broker('codex-empty')
         result=self.invoke()
         self.assertEqual(result.returncode,1)
-        self.assertIn('[codex/codex-empty] source ~/.config/baton/broker/codex-empty (broker, timing only)\n  Token: credential unavailable',result.stdout)
+        self.assertIn('[codex/codex-empty] source ~/.config/baton/broker/codex-empty (broker, timing only)\n'
+                      "  LOGIN REQUIRED (no saved login); fix: `"+shlex.join([sys.executable,str((ROOT/'tools/broker_accounts.py').resolve()),
+                      '--root',str(self.root/'.config/baton/broker'),'login','codex-empty'])+"`",result.stdout)
+        # Item 2: a surviving in-flight marker is the broker's own RELOGIN verdict, not success.
+        source=self.broker('claude-marked',('.credentials.json',))
+        (source/'.credentials.json.broker-inflight').write_text('')
+        result=self.invoke()
+        self.assertEqual(result.returncode,1)
+        self.assertIn('  LOGIN REQUIRED (in-flight marker present (RELOGIN)); fix: `',result.stdout)
         self.assertFalse((self.root/'calls').exists())
 
-    def test_token_changed_during_check_is_flagged(self):
-        home=self.root/'home';home.mkdir()
-        cred=home/'.credentials.json'
-        cred.write_text(json.dumps({'claudeAiOauth':{'accessToken':'OLD-SECRET','expiresAt':1767232800000}}))
-        os.utime(cred,(1767225600,1767225600))
-        before=checks.token_times('claude',home)
-        cred.write_text(json.dumps({'claudeAiOauth':{'accessToken':'NEW-SECRET','expiresAt':1767240000000}}))
-        os.utime(cred,(1767229200,1767229200))
-        after=checks.token_times('claude',home)
-        now=1767230145  # 2026-01-01T01:15:45Z: 15m45s after the write, 2h44m15s before expiry
-        self.assertEqual(checks.render_token(before,after,now),['Token: age 0:15:45 (since written); access expires in 2:44:15; CHANGED DURING THIS CHECK'])
-        self.assertEqual(checks.render_token(after,after,now),['Token: age 0:15:45 (since written); access expires in 2:44:15'])
-        self.assertEqual(checks.render_token(after,after,1767250800),['Token: age 6:00:00 (since written); access EXPIRED 3:00:00 ago'])
-        self.assertEqual(checks.clock(3600*30+61),'30:01:01')
-        self.assertNotIn('SECRET',repr(after))
-        # A file that appears during the check is also a change.
-        self.assertIn('CHANGED DURING THIS CHECK',checks.render_token({'written':None,'expires':None,'refreshed':None},after)[0])
-
-    def test_missing_or_invalid_credentials_yield_no_token_line(self):
-        home=self.root/'home';home.mkdir()
-        self.assertIsNone(checks.token_times('claude',home))
-        self.assertIsNone(checks.token_times('codex',home))
-        self.assertEqual(checks.render_token(None,None),[])
+    def test_one_long_term_login_decision_and_one_runnable_fix(self):
+        """06Q: `Account.login_state` is the one decision; `login_fix` the one absolute, quoted command.
+        LOGIN REQUIRED only for an established lapse; an unreadable login is said with its fix."""
+        Account=checks.broker_accounts.Account
+        home=self.root/'home with space';home.mkdir()
+        claude,codex=Account(home,'claude'),Account(home,'codex')
+        self.assertEqual(claude.login_state(),('required','no saved login'))
         (home/'.credentials.json').write_text('{not json SECRET')
-        (home/'auth.json').write_text('')
-        self.assertIsNone(checks.token_times('claude',home))
-        self.assertIsNone(checks.token_times('codex',home))
-        self.assertEqual(checks.render_token(None,checks.token_times('claude',home)),[])
-        path=self.config([('codex','good'),('claude','good')])
+        (home/'auth.json').write_text(json.dumps({'tokens':{'access_token':'SECRET'}}))
+        self.assertEqual(claude.login_state(),('unreadable','not valid JSON'))
+        self.assertEqual(codex.login_state(),('required','no refresh token'))
+        self.assertEqual(codex.login_words(broker=False)[1],
+                         "LOGIN REQUIRED (no refresh token); fix: `CODEX_HOME="+shlex.quote(str(home))+" codex login --device-auth`")
+        # Unparseable broker login: replaced only on explicit --force, through this instance.
+        selector=self.root/'inst dir'/'instance.json'
+        self.assertEqual(claude.login_words(selector=selector)[1],
+                         "cannot read saved login: not valid JSON; fix: `"
+                         +shlex.join(['baton-v12-stack','account','login','home with space','--instance',str(selector),
+                                      '--broker-root',str(self.root),'--force'])+"`")
+        # A Codex API key alone is a login for an interactive home only; the broker refuses it.
+        (home/'auth.json').write_text(json.dumps({'OPENAI_API_KEY':'sk-SECRET'}))
+        self.assertEqual(codex.login_state(broker=False),(None,None))
+        self.assertEqual(codex.login_state()[0],'required')
+        self.assertIn('API key only',codex.login_state()[1])
+        # A present refresh token is present, whatever the access token's expiry.
+        (home/'.credentials.json').write_text(json.dumps({'claudeAiOauth':{'accessToken':'SECRET','refreshToken':'SECRET-R','expiresAt':1}}))
+        self.assertEqual(claude.login_words(),(None,'saved login present'))
+        if os.geteuid()!=0:
+            # Permission denied is not a lapse: its fix is the modes, never a login.
+            os.chmod(home/'.credentials.json',0)
+            state,words=claude.login_words(selector=selector)
+            self.assertEqual(state,'unreadable')
+            self.assertEqual(words,"cannot read saved login: cannot inspect "+str(home/'.credentials.json')+": Permission denied; fix: `chmod 700 "+shlex.quote(str(home))
+                             +" && chmod 600 "+shlex.quote(str(home/'.credentials.json'))+"`")
+            os.chmod(home/'.credentials.json',0o600)
+        # A recorded invalid_grant is a known lapse.
+        (home/'.credentials.json.broker-relogin').write_text('invalid_grant\n')
+        self.assertEqual(claude.login_state(),('required','refresh refused with invalid_grant'))
+        # A broker source whose name has no provider prefix is renamed first, so `login` finds it.
+        fix=Account(home,'claude').login_fix('required')
+        target=shlex.quote(str(self.root/'claude-home with space'))
+        self.assertTrue(fix.startswith('fix: `test ! -e '+target+' && test ! -L '+target+' && mv -T '+shlex.quote(str(home))+' '+target+' && '),fix)
+        self.assertNotIn('SECRET',repr([one.login_words(broker=b) for one in (claude,codex) for b in (True,False)]))
+
+    def test_a_check_naming_another_provider_than_the_prefix_is_refused_without_a_fix(self):
+        """06Q review r3: a configured codex check of broker account `claude-a` with a malformed
+        auth.json is PROVIDER MISMATCH with no command, and fails; nothing is launched."""
+        source=self.broker('claude-a',('.credentials.json',))
+        (source/'auth.json').write_text('{bad')
+        path=self.root/'mismatch.json'
+        path.write_text(json.dumps({'accounts':[{'provider':'codex','label':'x','home':str(source),'mode':'timing'}]}))
         result=self.invoke(path)
-        self.assertEqual(result.returncode,0,result.stderr)
-        self.assertNotIn('Token:',result.stdout)
+        self.assertEqual(result.returncode,1,result.stdout+result.stderr)
+        self.assertIn('  PROVIDER MISMATCH (checked as codex but claude-a is a claude account; its auth.json is not '
+                      "this account's login); no fix command: name provider claude for "+str(source),result.stdout)
+        self.assertNotIn('--force',result.stdout)
+        self.assertFalse((self.root/'calls').exists())
+
+    def test_account_login_is_named_only_for_this_instances_own_root(self):
+        """06Q: `account login --instance` resolves the name in that instance's root, so a
+        configured broker home of another root gets its own root's command instead."""
+        root=self.root/'ours';(root/'claude-x').mkdir(parents=True)
+        other=self.root/'theirs'/'claude-x';other.mkdir(parents=True)
+        (other/'.credentials.json.broker-lock').write_text('')
+        instance=self.root/'i'/'instance.json'
+        with patch.object(checks,'selected_root',return_value=(root,'named by the instance')):
+            self.assertEqual(checks.login_account('claude',root/'claude-x',root,str(instance))[1:],(True,str(instance)))
+            account,broker,selector=checks.login_account('claude',other,root,str(instance))
+        self.assertEqual((broker,selector),(True,None))
+        self.assertIn('--root '+str(other.parent)+' login claude-x',account.login_fix('required'))
+        # Review r2 C-b: `--credential-sources` selected root B to check, but the instance's OWN root is A,
+        # so `account login --instance` (which acts on A) is never named for B's account.
+        with patch.object(checks,'selected_root',return_value=(other.parent,'named by the instance')):
+            self.assertEqual(checks.login_account('claude',root/'claude-x',root,str(instance))[2],None)
+        # An instance whose root cannot be read names no instance at all.
+        with patch.object(checks,'selected_root',side_effect=ValueError('no registry')):
+            self.assertEqual(checks.login_account('claude',root/'claude-x',root,str(instance))[2],None)
 
 if __name__=='__main__':unittest.main()

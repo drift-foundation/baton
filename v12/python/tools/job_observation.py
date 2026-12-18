@@ -108,7 +108,7 @@ def worker_identity_text(identity):
 
 
 _TIER_REASONS = {"start": "the Run's starting tier", "owner": "the owner's --tier", "design": "the approved design's tier",
-                 "escalation": "escalated", "sticky": "the bound worker's tier",
+                 "sticky": "the bound worker's tier",
                  "review-floor": "at least the reviewed attempt's tier",
                  "re-picked": "re-picked: the bound reviewer was below the reviewed attempt's tier"}
 
@@ -214,8 +214,7 @@ def provider_session_text(record):
 
 
 def tier_cell(job):
-    """05C: the index's TIER cell: the Run's current tier, `↑` when it rose
-    above its start; blank for an untiered Run (before 05C, or not started),
+    """05C: the index's TIER cell: the Run's current tier; blank for an untiered Run (before 05C, or not started),
     so an index with no tiered Run has no TIER column. 05Q: led by the start
     tier, then the latest implementation attempt's model@level; `(v1)` marks
     tiers recorded on an older catalog's scale."""
@@ -228,14 +227,14 @@ def tier_cell(job):
         return "untiered" if skipped else ""
     moved = type(tier.get("start")) is int and tier["start"] != tier["current"]
     version = tier.get("catalog_version") if type(tier.get("catalog_version")) is int else 1
-    return ((str(tier["start"]) + "→" if moved else "") + str(tier["current"]) + ("↑" if tier.get("escalated") else "")
+    return ((str(tier["start"]) + "→" if moved else "") + str(tier["current"])
             + (" (v" + str(version) + ")" if version != CATALOG_VERSION else "")
             + (" " + tier["model"] if isinstance(tier.get("model"), str) else "")
             + (" +untiered" if skipped else ""))
 
 
 TIER_LEGEND = ("TIER: the Run's start cost tier (1 everyday, 2 strong, 3 hard; an instance's catalog may add higher "
-               "tiers, or the reserved tier 0, used only when asked), →its current tier when that changed, ↑ it escalated above its start, then the "
+               "tiers, or the reserved tier 0, used only when asked), →its current tier when that changed, then the "
                "model@level of its latest implementation attempt; (v1): tiers recorded on an older catalog's scale "
                "(rc.9: 1 cheap and fast .. 4 premium); untiered: tier selection not applied, no worker of the phase runs a model "
                "the catalog knows (the Job detail gives the overlay commands), +untiered when other attempts of the Run "
@@ -263,13 +262,29 @@ def tier_summary(job):
                  + ", " + str(tier.get("start_reason")) + ")"
                  + (" on " + tier["model"] + " (" + _BASIS.get(tier.get("level_basis"), "level") + ", not confirmed)"
                     if isinstance(tier.get("model"), str) else ""))
-        rises = [one for one in _rows(tier.get("history")) if one.get("reason") == "escalation"]
-        if rises:
-            said += "; escalations: " + "; ".join("to " + _scale(one.get("tier"), one.get("catalog_version")) + " after "
-                                                  + str(one.get("detail")) for one in rises)
+        if tier.get("no_progress_rounds"):
+            # Owner ruling 2026-12-17: shown, never acted on; the owner nominates a higher tier
+            # (its commands are verbatim facts of the detail: `nomination_facts`).
+            said += "; " + str(tier["no_progress_rounds"]) + " no-progress round(s)" + (
+                ", tier " + str(tier["nominated_tier"]) + " only by the owner's nomination"
+                if type(tier.get("nominated_tier")) is int else "")
     if isinstance(job.get("fit"), str):
         said += "; task kind " + job["fit"]
     return said
+
+
+def nomination_facts(job):
+    """06K (owner ruling 2026-12-17): a Run with no-progress rounds below a
+    placed higher tier: what the owner may do, then each exit's complete
+    command as its own verbatim fact (never wrapped or cut). [] otherwise."""
+    tier = _mapping(job.get("cost_tier"))
+    exits = [one for one in _rows(tier.get("nominate")) if isinstance(one.get("label"), str) and isinstance(one.get("text"), str)]
+    if not exits or type(job.get("cancellation")) is dict:
+        return []
+    return (["No progress: " + str(tier.get("no_progress_rounds")) + " round(s) at cost tier " + str(tier.get("current"))
+             + "; tiers above it run only when the owner nominates one (tier " + str(tier.get("nominated_tier")) + ")"]
+            + _exit_facts([dict(one, command=one.get("command") if isinstance(one.get("command"), str) else None)
+                           for one in exits]))
 
 
 def decision_actions(job, phases):
@@ -444,7 +459,18 @@ def decision_actions(job, phases):
             # 05B (owner 2026-12-16): a ready phase no worker can ever take as
             # frozen is an owner decision naming its cause and exits, never QUEUED.
             fixes = impossible_commands(impossible, job)
-            if not impossible.get("alternatives"):
+            exits = [one for one in _rows(impossible.get("exits")) if isinstance(one.get("text"), str)]
+            if exits:
+                # 06K review r2: SEPARATE exits, never one chained action: each command is its own verbatim
+                # action (in order), and an exit with no command is said with why none is printed.
+                for index, one in enumerate(exits, 1):
+                    step = impossible_reason(impossible) + " (exit " + str(index) + " of " + str(len(exits)) + ": " + one["text"] + ")"
+                    command = _command_text(one.get("command"))
+                    if command:
+                        add(identity, step, command, verbatim=True)
+                    else:
+                        add(identity, step, "no command is printed; the exit says why")
+            elif not impossible.get("alternatives"):
                 # 05B templates keep their placeholder spelling (a separate Job).
                 add(identity, impossible_reason(impossible), "; ".join(fixes))
             elif not fixes:
@@ -1298,7 +1324,11 @@ def _stage_line(stage, observed_at, job=None, *, fault_sentence=None):
         held["reason"] = impossible_reason(stage["admission_impossible"])
         held["facts"].append("DECISION: " + impossible_reason(stage["admission_impossible"]))
         fixes = impossible_commands(stage["admission_impossible"], job or {})
-        if not stage["admission_impossible"].get("alternatives"):
+        exits = [one for one in _rows(stage["admission_impossible"].get("exits")) if isinstance(one.get("text"), str)]
+        if exits:
+            # 06K review r2: each exit its own prose fact, then its command verbatim on its own line.
+            held["facts"].extend(_exit_facts([dict(one, command=_command_text(one.get("command"))) for one in exits]))
+        elif not stage["admission_impossible"].get("alternatives"):
             held["facts"].append("Fix: " + "; ".join(fixes))
         elif not fixes:
             held["facts"].append("Fix: no command is printed; the reason says why")
@@ -3387,6 +3417,7 @@ def job_view(document, job, *, labels=None, fault_sentence=None):
                                            COMMAND_FACT + action["command"]])
             else:
                 phases[0]["facts"].append("Pending action: " + action["phase"] + ": " + action["reason"] + "; " + action["command"])
+        phases[0]["facts"].extend(nomination_facts(job))
         # 05U: a later phase waiting on a paused account is named where detail opens, with its resume.
         for stage, phase in list(zip(_rows(job.get("stages")), phases))[1:]:
             if waits_now(stage, phase["state"]) and wait_reason(stage) and type(job.get("cancellation")) is not dict:

@@ -1073,6 +1073,31 @@ class EveryMissingInputIsNamedAtOnce(Fixture):
         self.assertIn("nothing here invents one", said)
         self.assertIn("production selection", said)
 
+    def test_an_incomplete_document_is_never_told_to_overwrite_itself(self):
+        """06J round 2: the document exists and holds the operator's selections, so the example goes to a separate
+        file; no printed command redirects into <inputs.json>."""
+        with self.assertRaises(bootstrap.BootstrapRefusal) as raised:
+            bootstrap.held({})
+        said = str(raised.exception)
+        self.assertIn(" instance bootstrap --example-inputs > <inputs.example.json>`", said)
+        self.assertNotIn("> <inputs.json>", said)
+        self.assertIn(" instance bootstrap --inputs <inputs.json> --project <project> --repository-source <repository>`", said)
+
+    def test_a_very_long_missing_path_keeps_every_recovery_command(self):
+        """06J round 2: the one-line installed diagnostic is bounded (`command_errors.MAX_DIAGNOSTIC`); the path is
+        shortened in the middle, never the commands after it."""
+        from tools import command_errors
+        long = "/" + "/".join(["d" * 200] * 15) + "/inputs.json"
+        said = io.StringIO()
+        self.assertEqual(bootstrap.main(["--inputs", long, "--project", "team"], stream=said), 2)
+        line = command_errors._line(said.getvalue().strip())
+        self.assertFalse(line.endswith("..."), line)
+        self.assertIn("/" + "d" * 99 + "...", line)
+        self.assertTrue(line.endswith("/inputs.json. Write a minimal one: `baton-v12-stack instance bootstrap --example-inputs"
+                                      " > <inputs.json>`. Then run the command, replacing <inputs.json>, <project> and "
+                                      "<repository>: `baton-v12-stack instance bootstrap --inputs <inputs.json> --project "
+                                      "<project> --repository-source <repository>`."), line)
+
     def test_a_missing_member_inside_a_worker_or_job_is_named_by_position(self):
         document = self.document()
         del document["workers"][1]["participant"]

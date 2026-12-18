@@ -222,8 +222,9 @@ its credential-source registry (`$instance_dir/config/credential-sources.json`);
 ```
 
 It prints the broker root it uses, the root's contract, and one line per account
-already there: its token timing, whether it is registered with this instance and
-whether it needs a login. "no accounts under ..." means there is no broker yet.
+already there: `saved login present`, or `LOGIN REQUIRED (<reason>)` with the exact
+`account login` command, and whether it is registered with this instance. The
+short-lived access token is refreshed automatically, so its age is not shown. "no accounts under ..." means there is no broker yet.
 
 **(a) No broker yet.** Add each account you will use. `account add` creates the
 broker root (0700), runs the provider's login once in a private staging
@@ -260,15 +261,15 @@ their worker pools together, and never log in to these accounts anywhere else.
 ```
 
 It prints the broker root and contract, any second copy of a login it finds
-(`CUSTODY`, with its path and fix) and each registered account's token timing;
+(`CUSTODY`, with its path and fix) and each registered account's saved login;
 exit status 1 names every fix.
 
 **An account whose login has lapsed.** An access token that is merely old is
 refreshed by the broker when a worker needs it, or now with
 `"$baton" account refresh --instance "$selector" --request-id "$(uuidgen)"`. An
 account the provider no longer accepts (its refresh was rejected, or a refresh
-was interrupted) is reported as `needs login` by `account list` and
-`account check`. Log it in again in place, which replaces only that account's
+was interrupted) is reported as `LOGIN REQUIRED` by `account list` and
+`account check`, each with the command below. Log it in again in place, which replaces only that account's
 login in the broker, for every instance that shares it:
 
 ```sh

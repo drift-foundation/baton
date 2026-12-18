@@ -6,7 +6,7 @@ An installed instance checks its accounts with
 tool `python3 v12/python/tools/provider_checks.py` (from the repository root),
 which checks the **non-interactive Baton broker credentials** the workers use
 (Job 043, owner ruling) and keeps the opt-in live checks of interactive homes.
-By default it reads token timing only and launches no provider CLI. The
+By default it reads the saved login only and launches no provider CLI. The
 `just provider-checks` recipe is retired (04S) and names these commands.
 
 ## Which broker root (Job 049)
@@ -45,8 +45,8 @@ A broker source must have exactly one refresher, the credential broker (Job
 03B), so **no CLI is ever launched in a broker source** -- not even when a
 configuration entry asks for `"mode": "live"`. A broker source is any home under
 the broker root, or any home holding the broker's own lock or in-flight marker
-(`*.broker-lock`, `*.broker-inflight`), whatever its root. The check prints the `Token:`
-line (age and access expiry) read from the credential file; a missing or
+(`*.broker-lock`, `*.broker-inflight`), whatever its root. The check prints the
+account's long-term [saved login](#saved-login-job-06q); a required login or an
 unreadable source counts as a failure. Credential contents are never printed.
 
 Every account section names the credential SOURCE it read, once per
@@ -56,10 +56,10 @@ credentials when it read something else:
 ```text
 no config: discovered 2 broker sources under ~/.config/baton/broker
 [codex/codex-pushcoin] source ~/.config/baton/broker/codex-pushcoin (broker, timing only)
-  Token: age 0:41:07 (since last refresh)
+  saved login present
 [claude/claude-main] source ~/.config/baton/broker/claude-main (broker, timing only)
-  Token: age 2:03:11 (since written); access expires in 5:56:49
-2 accounts, 2 checks, 0 failed/inconclusive
+  LOGIN REQUIRED (refresh refused with invalid_grant); fix: `baton-v12-stack account login claude-main --instance /srv/baton/team-a/instance.json --broker-root /srv/baton/broker`
+2 accounts, 2 checks, 1 failed/inconclusive
 ```
 
 The first line names the configuration used (`config: <path>`) or says
@@ -86,8 +86,8 @@ omitted homes mean `$HOME/.codex` / `$HOME/.claude` and do not inherit
 
 An entry's `mode` is `timing` or `live`. **Live is opt-in**: an entry runs the
 saved-login and one live request only when it says `"mode": "live"`, or when it
-names no mode and the helper runs with `--live`. Otherwise it is read for timing
-only. Live requests can consume usage and refresh the home's token; they never
+names no mode and the helper runs with `--live`. Otherwise only its saved login
+is read (the mode keeps its historical name `timing`). Live requests can consume usage and refresh the home's token; they never
 reach a broker source. A live check of a missing home fails without CLI
 execution. The selected home is passed to the provider CLI, which owns
 credential lookup; the check does not attest a person's identity.
@@ -109,10 +109,8 @@ Example presentation (illustrative, not a measured account result):
 [codex/codex-default]
   login: ok; live: usage-limited
   Weekly: 48% remaining; resets 2026-09-28 15:30:00 UTC
-  Token: credential written 2026-09-25 13:39:58 UTC; last refresh 2026-09-25T13:39:58.120394Z
 [claude/claude-default]
   login: ok; live: ok
-  Token: credential written 2026-09-25 09:12:00 UTC; access expires 2026-09-25 17:12:00 UTC
 2 accounts, 4 checks, 1 failed/inconclusive
 Report completed: 2026-09-25 13:40:02 UTC
 ```
@@ -161,19 +159,59 @@ Known credential, endpoint and alternate-backend environment overrides are
 removed from **child** environments so an inherited API key does not silently
 replace a selected saved login; parent environment is unchanged. This task
 checks saved-login accounts, not ambient API-key/Bedrock/Vertex/Foundry setups.
-Provider CLI/keychain semantics still apply. Timing mode reads only the credential file's timing fields (Codex `auth.json` `last_refresh`, Claude `.credentials.json` `expiresAt`) and never prints a token value; live mode leaves credential lookup to the provider CLI.
+Provider CLI/keychain semantics still apply. Timing mode reads only whether the credential file holds a long-term login and never prints a token value; live mode leaves credential lookup to the provider CLI.
 
-## Credential token timing
+## Saved login (Job 06Q)
 
-After each account's checks a `Token:` line reports timestamps only, never
-token values: the credential file's modification time, for Claude the access
-expiry (`<home>/.credentials.json` `claudeAiOauth.expiresAt`, milliseconds),
-and for Codex `<home>/auth.json` `last_refresh`. The file is read once before
-and once after the account's checks; when any of these values differ the line
-ends with `CHANGED DURING THIS CHECK`, meaning the CLI refreshed or rewrote the
-credential while it ran. A missing, unreadable or malformed file produces no
-line. This is local file metadata, not a provider statement of credential
-validity.
+A timing-mode account prints one line about its long-term login only, never a
+token value and never the short-lived access token, which is refreshed
+automatically at its next use. Every surface (this tool, `account list`,
+`account check`, `account add` and the broker's `status`) asks the broker's one
+lock-aware decision (`broker_accounts.Account.login_state`) and prints its one
+fix (`login_fix`):
+
+- `saved login present`: the credential file holds a refresh token (Claude
+  `claudeAiOauth.refreshToken`, Codex `tokens.refresh_token`). For an interactive
+  Codex home an `OPENAI_API_KEY` alone is also a login; a broker source is not,
+  because the broker refreshes ChatGPT tokens and refuses a source without them.
+  Whether the provider still accepts a saved refresh token is known only to the
+  provider, so nothing more is claimed.
+- `LOGIN REQUIRED (<reason>); fix: ...` only when a lapse is established: no
+  saved login, no refresh token, an API key only (broker source), a refresh
+  refused with `invalid_grant`, or an in-flight marker that outlives the broker
+  lock (an interrupted refresh may have spent the refresh token).
+- `cannot read saved login: <cause>; ...` when the login cannot be inspected (a
+  directory that cannot be searched, a file or broker lock that cannot be opened)
+  or its content cannot be parsed. That is never a lapse. Permission denied is
+  fixed by the modes (`fix: chmod 700 <dir> && chmod 600 <file>`); any other
+  inspection failure names `inspect: ls -la <dir>`; only content that was read and
+  cannot be parsed is replaced, by an explicit `--force` login of that one account.
+
+- `PROVIDER MISMATCH (...)` when the check names one provider and the account
+  directory's `claude-`/`codex-` prefix the other. No command is printed (the
+  other provider's file is not this account's login); correct the entry's
+  `provider`. It counts as failed.
+
+No printed fix ever replaces a healthy login. The one step that replaces a
+login decides again under the broker lock immediately before writing: unless
+forced for that account it replaces only a lapse found then, keeps a login that
+became healthy meanwhile, and never replaces a source it cannot read. Each fix is an absolute, quoted
+command for exactly this account in exactly the root the decision was made on. A
+broker source is logged in through the broker's staged login:
+`baton-v12-stack account login <account> --instance <instance.json> --broker-root <root>`
+(with `--force` only for unparseable content) when the instance's own registry names this root (`account login` refuses a
+`--broker-root` that is not the instance's root), otherwise
+`<python> <absolute>/tools/broker_accounts.py --root <root> login <account>` (forced:
+`... login <account> --force <account>`).
+A forced login replaces only the one account it names. A source whose directory
+has no `claude-`/`codex-` prefix is renamed first, so `login` can find it, and
+only to a name that is not taken; when that name is an existing account no
+command is printed, only why. An interactive home gets the provider's own login with its
+config: `CLAUDE_CONFIG_DIR=<home> claude auth login` or
+`CODEX_HOME=<home> codex login --device-auth`. Both non-present answers count as
+failed. A live check's own `login:` result is its login state; when that says
+`not-logged-in` or `authentication-error`, a `fix:` line names the home's login
+command.
 
 ## Remaining allowance and reset times
 

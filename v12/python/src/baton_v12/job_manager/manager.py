@@ -105,6 +105,13 @@ def reconcile(store, operations, *, now):
 
 
 def sweep(store, operations, *, now, recovered=None, attach=False):
+    """06M: every observation of the tick records its first fault through the
+    one per-attempt boundary (`projection.sweeping`, `projection.unserved`)."""
+    with projection.sweeping():
+        return _sweep(store, operations, now=now, recovered=recovered, attach=attach)
+
+
+def _sweep(store, operations, *, now, recovered, attach):
     """One tick: observe, replace, adopt, then derive and delegate.
 
     THE ADOPTION PASS COMES BEFORE DERIVATION AND COVERS EVERY ACT, not only
@@ -185,12 +192,6 @@ def sweep(store, operations, *, now, recovered=None, attach=False):
     observed += _observe(store, operations, attach=settled)
     refreshed = _refresh(store, operations)
     held = projection.stage_states(store, operations)
-    for entry in held.values():
-        # 05R round 8: THE ONE PER-ATTEMPT BOUNDARY (`projection.unserved`).
-        # What an attempt's observation raised failed that attempt alone; it
-        # is recorded here, once, and every other stage of `held` is served.
-        if entry.get("unserved") is not None:
-            projection.unserved(store, entry["attempt"]["attempt_id"], projection.OBSERVING, entry["unserved"], record=True)
     scheduler.reconcile_allocations(store, held)
     # 05J (DESIGN ART-1a): a settled attempt's scratch is emptied, and an
     # emptying that failed is retried, on the tick -- after the allocations
@@ -843,7 +844,7 @@ def _launch(store, operations, held):
                 answer = operations.launch(attempt, job)
         except ContractRefusal as refusal:
             detail = _reason(refusal)
-            observed = _recorded_failure(operations, attempt, job)
+            observed = _recorded_failure(store, operations, attempt, job)
             if observed:
                 detail = _remedied(detail, observed)
                 # THE CANONICAL ENDING EXISTS, so this stage is over and the
@@ -892,7 +893,7 @@ def _launch(store, operations, held):
             # ONLY A FAULT THE MANAGER PROVED IT RECORDED IS CONTAINED. A
             # programming error has no such record, and turning one into a
             # per-stage outcome would bury it as a transient condition.
-            observed = _recorded_failure(operations, attempt, job)
+            observed = _recorded_failure(store, operations, attempt, job)
             if not observed:
                 raise
             _log_preparation_refusal(stage_id, attempt, observed["preparation_failure"])
@@ -1429,7 +1430,7 @@ def _order_evidence(answer):
     return held
 
 
-def _recorded_failure(operations, attempt, job):
+def _recorded_failure(store, operations, attempt, job):
     """Did the Worker Manager durably record that THIS attempt will not run?
 
     Answers the bound observation that proved it (truthy), or None.
@@ -1444,8 +1445,16 @@ def _recorded_failure(operations, attempt, job):
     unreadable or colliding failure record is an integrity problem in its own
     right, and `observation_of` raises it rather than letting this pass
     conclude that nothing was recorded.
+
+    06M: ASKED THROUGH THE SWEEP'S ONE OBSERVATION BOUNDARY
+    (`projection.observing`). A fault of it on an attempt that holds a
+    reservation fails THAT attempt on the record, and that failure is the
+    ending this answers (it names no start or preparation record); one
+    with nothing to record it on still raises.
     """
-    observed = delegation.observation_of(operations, attempt, job)
+    observed, failure = projection.observing(store, operations, attempt, job)
+    if failure is not None:
+        return {"start_failure": None, "preparation_failure": None, "temp_space_failure": failure}
     return (observed if observed["start_failure"] is not None
             or observed["preparation_failure"] is not None else None)
 

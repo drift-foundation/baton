@@ -165,9 +165,7 @@ def record(store, custody, *, job_id, reason, verdict_id, checkpoint_id,
 def rounds_counted_against_allowance(store, job_id):
     """05C-2: THE ONE PLACE deciding which correction rounds count against
     the allowance once cost tiers exist (owner decision A/B/C pending).
-    Current rule: every round of the Run counts, at every tier -- the
-    allowance is unchanged by escalation. A per-tier rule would count only
-    the rounds since the Run's latest escalation record here."""
+    Current rule: every round of the Run counts, at every tier."""
     from . import job_control
     return job_control.rounds_used_in(store._connection, job_id)
 
@@ -246,13 +244,6 @@ def hold_identical(store, custody, *, job_id, checkpoint_id, configured=None):
     if found is None:
         return None
     verdict, candidate = found
-    # 05C (SCH-3c): BELOW THE RUN'S TOP TIER AN UNCHANGED CANDIDATE ESCALATES
-    # instead of holding: it is recorded, gets one review, and the correction
-    # round that review opens starts the next attempt one tier up. Only an
-    # untiered Run, or one already at its top tier, holds here.
-    from . import cost_tier
-    if cost_tier.escalate_unchanged(store, job_id=job_id, candidate=candidate) is not None:
-        return None
     allowance = job_control.correction_allowance_in(store._connection,
                                                     job_id, configured)
     return record(store, custody, job_id=job_id, reason=IDENTICAL,

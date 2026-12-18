@@ -427,6 +427,17 @@ class TheLayoutSelectionIsIndependentOfTheContextMode(unittest.TestCase):
 
 
 class SingleWorkerCase(unittest.TestCase):
+    def _release_manager_instance(self):
+        """06U: the preflight's guard is a PROCESS-lifetime hold that a real
+        manager drops at exit; this in-process case drops it at its end,
+        every holder counted, so a long run does not keep one per case."""
+        from baton_v12.worker_manager import workspaces
+        try:
+            while (guard := workspaces.held_manager_instance(self.storage)) is not None:
+                guard.release()
+        except ContractRefusal:
+            pass                       # storage already gone: nothing held
+
     def setUp(self):
         # W71917: A DISK-BACKED ROOT, because the boundary this composition
         # now crosses refuses a workspace on a memory filesystem. On a host
@@ -441,6 +452,7 @@ class SingleWorkerCase(unittest.TestCase):
         self.storage = os.path.join(self.root, "storage")
         os.makedirs(self.source)
         os.makedirs(self.storage)
+        self.addCleanup(self._release_manager_instance)
         with open(os.path.join(self.source, "worker-task.txt"), "w",
                   encoding="utf-8") as writing:
             writing.write("write one bounded proposal\n")

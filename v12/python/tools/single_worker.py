@@ -2782,20 +2782,23 @@ class _SingleWorker:
         `paced` is the serving loop's read, which asks on every tick: the
         tree walk is then made at most once per `TEMP_SPACE_MEASURE_SECONDS`
         for an attempt. Every gate measures unpaced.
+
+        06M: A RECORDED FAILURE NEVER STOPS THE MEASUREMENT. The attempt is
+        measured until its writer ceases whether or not it already failed;
+        the first failure stays the answer.
         """
         from baton_v12.job_manager import temp_space_ledger
         owner = self._temp_owner()
         if owner is None:
             return None
         found = owner.failure(attempt_id)
-        if found is not None:
-            return found
         held = owner.reservation(attempt_id)
         if held is None:
-            return None
+            return found
         if owner.strikes(attempt_id) < temp_space_ledger.UNMEASURED_LIMIT and paced and not owner.due(attempt_id):
-            return None
-        return self._temp_space_read(owner, attempt_id, held, self._temp_space_ceased(attempt_id))
+            return found
+        judged = self._temp_space_read(owner, attempt_id, held, self._temp_space_ceased(attempt_id))
+        return found or judged
 
     def _temp_space_final(self, attempt_id, *, paced=False):
         """05J round 7: THE FINAL MEASUREMENT of an attempt whose writer has
@@ -3162,14 +3165,13 @@ class _SingleWorker:
         owner = self._temp_owner()
         if owner is None or owner.reservation(attempt_id) is None:
             return
-        failed = owner.failure(attempt_id)
+        owner.failure(attempt_id)       # a decision kept for the store is written first
         owner.stop(attempt_id)          # an engine answer kept for the store is recorded here
         if self._temp_space_ceased(attempt_id) is not None:
             self._temp_space_final(attempt_id, paced=True)
             return
-        if failed is None:
-            failed = self._temp_space_judged(attempt_id, paced=True)
-        if failed is not None:
+        # 06M: measured (paced) and, failed, stopped, each whatever the failure record says.
+        if self._temp_space_judged(attempt_id, paced=True) is not None:
             self._temp_space_stopped(attempt_id)
 
     def _temp_space_ending_adapter(self, adapter, attempt_id):
@@ -4374,10 +4376,9 @@ class _SingleWorker:
         # the observation below was still made.
         enforcement = None
         if enforce:
-            import sqlite3
             try:
                 self._temp_space_enforced(attempt_id)
-            except (ContractRefusal, sqlite3.Error) as failed:
+            except Exception as failed:     # 06M: whatever its class, raised only after the observation below
                 enforcement = failed
             state = attempt_runtime_of(self.control, attempt_id)
         answered = self._refreshed_runtime(attempt_id, state)

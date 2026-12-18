@@ -9,6 +9,8 @@ import json
 import fcntl
 import os
 from pathlib import Path
+import shlex
+import sys
 import tempfile
 import threading
 import time
@@ -44,6 +46,15 @@ def codex_doc(exp, refreshed):
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(refreshed))
     return {"tokens": {"access_token": jwt({"exp": int(exp)}), "refresh_token": SECRET + "-r",
                        "id_token": jwt({"exp": int(exp)}), "account_id": "acct"}, "last_refresh": stamp}
+
+
+from tests.tools import assert_provider_cli_guarded, install_provider_cli_guard as setUpModule  # noqa: E402,F401  06Q
+
+
+class NoLiveProviderCli(unittest.TestCase):
+    def test_every_test_here_runs_behind_refusing_provider_cli_stand_ins(self):
+        """06Q: no test in this module can reach a real `claude` or `codex` login."""
+        assert_provider_cli_guarded(self)
 
 
 class FakeRefresher:
@@ -111,10 +122,14 @@ class BrokerAccountsTest(unittest.TestCase):
         self.assertEqual(self.cli_calls(), [])
         self.assertIn("(3 accounts)", text)
         self.assertIn("[claude-a]", text)
-        self.assertIn("access expires in", text)
-        self.assertIn("since last refresh", text)
-        self.assertIn("marker no; modes ok yes", text)
-        self.assertIn("[claude-missing] credential unavailable; marker no; modes ok no; needs login: source missing", text)
+        # 06Q: the long-term login only; the access token's age and expiry are never shown.
+        self.assertIn("[claude-a] saved login present; marker no; modes ok yes", text)
+        self.assertIn("[codex-b] saved login present; marker no; modes ok yes", text)
+        for word in ("expires", "EXPIRED", "age ", "refresh"):
+            self.assertNotIn(word, text)
+        self.assertIn("[claude-missing] LOGIN REQUIRED (no saved login); fix: `" + shlex.join(
+            [sys.executable, str(Path(broker_accounts.__file__).resolve()), "--root", str(self.root), "login", "claude-missing"])
+            + "`; marker no; modes ok no", text)
         self.assertNotIn("other-dir", text)
 
     def test_refresh_touches_only_expired_account(self):
@@ -158,7 +173,8 @@ class BrokerAccountsTest(unittest.TestCase):
         self.assertIn("[claude-marked] skipped: needs login", text)
         self.assertTrue(os.path.exists(str(rejected) + ".broker-relogin"))
         code, text = self.run_tool("status")
-        self.assertIn("needs login: refresh refused with invalid_grant", text)
+        self.assertIn("[codex-rejected] LOGIN REQUIRED (refresh refused with invalid_grant); fix: `", text)
+        self.assertIn("[claude-marked] LOGIN REQUIRED (in-flight marker present (RELOGIN)); fix: `", text)
 
     def login_env(self, provider, document):
         path = self.tmp / f"newdoc-{provider}-{len(list(self.tmp.iterdir()))}"
@@ -232,7 +248,118 @@ class BrokerAccountsTest(unittest.TestCase):
         code, text = self.run_tool("login", "--force", "claude-h", env=self.login_env("claude", self.new_claude()))
         self.assertEqual(code, 0, text)
         self.assertEqual(len(self.cli_calls()), 1)
-        self.assertIn("[claude-other] healthy", text)
+        # 06Q: a forced login selects exactly the account it names.
+        self.assertNotIn("claude-other", text.split("\n", 2)[2])
+
+    def test_a_forced_login_never_selects_another_account_needing_login(self):
+        """06Q review r2 item 2: `login --force A` used to log in every account needing it."""
+        self.account("claude-a", {"not": "a login"})
+        (self.root / "codex-b").mkdir(mode=0o700)
+        code, text = self.run_tool("login", "--force", "claude-a", env=self.login_env("claude", self.new_claude()))
+        self.assertEqual(code, 0, text)
+        self.assertEqual(len(self.cli_calls()), 1)
+        self.assertIn("[claude-a] logged in", text)
+        self.assertNotIn("codex-b", text)
+        self.assertFalse((self.root / "codex-b" / "auth.json").exists())
+
+    def test_a_login_that_cannot_be_inspected_is_never_a_lapse(self):
+        """06Q review r2 item 4 and lock concern: an unsearchable directory or an unopenable lock is
+        UNREADABLE with a modes fix or an inspection, never LOGIN REQUIRED or a login command."""
+        source = self.account("claude-a", claude_doc(T0 + 86400))
+        account = broker_accounts.Account(self.root / "claude-a")
+        if os.geteuid() != 0:
+            os.chmod(self.root / "claude-a", 0o600)
+            try:
+                state, words = account.login_words()
+            finally:
+                os.chmod(self.root / "claude-a", 0o700)
+            self.assertEqual(state, broker_accounts.UNREADABLE)
+            self.assertEqual(words, "cannot read saved login: cannot inspect " + str(source) + ": Permission denied; fix: `chmod 700 "
+                             + str(self.root / "claude-a") + " && chmod 600 " + str(source) + "`")
+            code, text = self.run_tool("login")
+            self.assertEqual(self.cli_calls(), [])
+        Path(str(source) + ".broker-inflight").touch()
+        os.mkdir(str(source) + ".broker-lock")
+        state, words = account.login_words()
+        self.assertEqual(state, broker_accounts.UNREADABLE)
+        self.assertIn("cannot inspect " + str(source) + ".broker-lock: Is a directory; inspect: `ls -la " + str(self.root / "claude-a") + "`", words)
+        self.assertNotIn("login", words.split(";", 1)[1])
+
+    def test_a_relogin_record_never_bypasses_an_unreadable_source(self):
+        """06Q review r3 C-d: an unparseable source with a relogin record is UNREADABLE, so a
+        plain `login` launches nothing and leaves it; only `--force` of that account replaces it."""
+        source = self.account("claude-a")
+        Path(source).joinpath(".credentials.json").write_text("{not json")
+        Path(str(source / ".credentials.json") + ".broker-relogin").write_text("invalid_grant\n")
+        self.assertEqual(broker_accounts.Account(source).login_state(), (broker_accounts.UNREADABLE, "not valid JSON"))
+        code, text = self.run_tool("login", env=self.login_env("claude", self.new_claude()))
+        self.assertEqual((code, self.cli_calls()), (1, []))
+        self.assertIn("[claude-a] cannot read saved login: not valid JSON; fix: `", text)
+        self.assertEqual((source / ".credentials.json").read_text(), "{not json")
+        code, text = self.run_tool("login", "claude-a", "--force", "claude-a", env=self.login_env("claude", self.new_claude()))
+        self.assertEqual(code, 0, text)
+        self.assertEqual(json.loads((source / ".credentials.json").read_text()), self.new_claude())
+
+    def test_the_replacement_itself_keeps_a_login_that_became_healthy_meanwhile(self):
+        """06Q review r3: eligibility is decided again under the broker lock right before writing,
+        so a login completed concurrently (here, during the interactive login) is kept."""
+        directory = self.account("claude-a")
+        account = broker_accounts.Account(directory)
+        self.assertEqual(account.login_state()[0], broker_accounts.REQUIRED)
+        healthy = claude_doc(T0 + 86400)
+
+        def concurrent_login(argv, env):
+            (Path(env["CLAUDE_CONFIG_DIR"]) / ".credentials.json").write_text(json.dumps(self.new_claude()))
+            (directory / ".credentials.json").write_text(json.dumps(healthy))  # the other login landed
+            return 0
+
+        out = io.StringIO()
+        with mock.patch("subprocess.call", concurrent_login), contextlib.redirect_stdout(out):
+            self.assertFalse(broker_accounts.login_one(account))
+        self.assertIn("not installed: it now holds a healthy login, which was kept", out.getvalue())
+        self.assertEqual(json.loads((directory / ".credentials.json").read_text()), healthy)
+        # Unforced, an unreadable source is never replaced either; forced, even a healthy one is.
+        def login_only(argv, env):
+            (Path(env["CLAUDE_CONFIG_DIR"]) / ".credentials.json").write_text(json.dumps(self.new_claude()))
+            return 0
+
+        (directory / ".credentials.json").write_text("{not json")
+        with mock.patch("subprocess.call", login_only), contextlib.redirect_stdout(out):
+            self.assertFalse(broker_accounts.login_one(account))
+        self.assertEqual((directory / ".credentials.json").read_text(), "{not json")
+        (directory / ".credentials.json").write_text(json.dumps(healthy))
+        with mock.patch("subprocess.call", login_only), contextlib.redirect_stdout(out):
+            self.assertTrue(broker_accounts.login_one(account, force=True))
+        self.assertEqual(json.loads((directory / ".credentials.json").read_text()), self.new_claude())
+
+    def test_a_provider_that_disagrees_with_the_prefix_is_refused_without_a_fix(self):
+        """06Q review r3: a codex check of `claude-a` never yields a command, and its login is never replaced."""
+        directory = self.account("claude-a", claude_doc(T0 + 86400)).parent
+        (directory / "auth.json").write_text("{bad")
+        before = (directory / ".credentials.json").read_bytes()
+        account = broker_accounts.Account(directory, "codex")
+        state, words = account.login_words()
+        self.assertEqual(state, broker_accounts.MISMATCH)
+        self.assertTrue(words.startswith("PROVIDER MISMATCH (checked as codex but claude-a is a claude account"), words)
+        self.assertIn("no fix command: name provider claude for " + str(directory), words)
+        self.assertNotIn("`", words)
+        self.assertNotIn("`", account.login_fix(broker_accounts.REQUIRED, broker=False))
+        with mock.patch("subprocess.call", side_effect=AssertionError("launched")), contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(broker_accounts.login_one(account, force=True))
+        self.assertEqual((directory / ".credentials.json").read_bytes(), before)
+
+    def test_a_rename_fix_never_lands_on_an_existing_account(self):
+        """06Q review r2 concern: an unprefixed source is renamed only to an unused name."""
+        self.account("claude-a", claude_doc(T0 + 86400))
+        (self.root / "a").mkdir(mode=0o700)
+        words = broker_accounts.Account(self.root / "a", "claude").login_words()[1]
+        self.assertTrue(words.startswith("LOGIN REQUIRED (no saved login); no fix command: renaming " + str(self.root / "a")
+                                         + " to " + str(self.root / "claude-a") + " would land on the existing account claude-a"), words)
+        self.assertNotIn("mv ", words)
+        (self.root / "b").mkdir(mode=0o700)
+        words = broker_accounts.Account(self.root / "b", "claude").login_words()[1]
+        self.assertIn("fix: `test ! -e " + str(self.root / "claude-b") + " && test ! -L " + str(self.root / "claude-b")
+                      + " && mv -T " + str(self.root / "b") + " " + str(self.root / "claude-b") + " && ", words)
 
     def test_env_root_honoured_and_roots_independent(self):
         other = self.tmp / "other-root"

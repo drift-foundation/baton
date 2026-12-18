@@ -611,9 +611,9 @@ def _identity_text(worker, notes, instance, catalog, faults):
 def _tier_note(workers, catalog, instance=None):
     """05C (SCH-3c, clarification 9), 05Q: the pool's tiers against the start
     tier. Returns `(notes, faults)`: a pool whose implementation workers are
-    all untiered, or all below an unasked start tier, is not ready (every
-    fresh Run would hold DECISION); one without workers at the start tier
-    runs every Job at the nearest higher tier present."""
+    all untiered, or none of which is at the start tier, is not ready (every
+    fresh Run would hold DECISION): 06K, a higher tier is used only when the
+    owner nominates it, a lower one only when asked."""
     from baton_v12.job_manager import model_catalog
     tiers, untiered, entries, unknown = {}, {}, {}, {}
     for worker in workers:
@@ -652,16 +652,15 @@ def _tier_note(workers, catalog, instance=None):
                          + " (create it if absent, with \"schema\": \"" + model_catalog.SCHEMA + "\"), each with the tier "
                          "you choose, then run " + refresh if entries.get("implementation") else
                          "add the overlay entry each unknown-model NOTE above names to " + overlay + ", then run " + refresh))
-    elif implementation and max(implementation) < start:
-        faults.append("no implementation worker is at or above the start tier %d (tiers present: %s), and a lower tier is "
-                      "used only when asked, so every fresh Run whose Job names no tier holds DECISION; add an "
-                      "implementation worker the catalog places at tier %d or higher, or set \"start_tier\": %d in %s and "
-                      "run %s" % (start, ", ".join(map(str, implementation)), start, max(implementation), overlay, refresh))
     elif implementation and start not in implementation:
-        notes.append("no implementation worker at the start tier %d: every Job that names no tier starts at tier %d, "
-                     "the nearest higher present" % (start, min(one for one in implementation if one > start)))
+        nearest = max([one for one in implementation if one < start] or [min(implementation)])
+        faults.append("no implementation worker is at the start tier %d (tiers present: %s); a higher tier is used only "
+                      "when the owner nominates it and a lower one only when asked, so every fresh Run whose Job names no "
+                      "tier holds DECISION; add an implementation worker the catalog places at tier %d, or set "
+                      "\"start_tier\": %d in %s and run %s"
+                      % (start, ", ".join(map(str, implementation)), start, nearest, overlay, refresh))
     below = [one for one in implementation if one < start]
-    if below and max(implementation) >= start:
+    if below and start in implementation:
         notes.append("implementation workers at tiers below the start tier %d (%s) are used only when a Job or the "
                      "instance's start tier asks" % (start, ", ".join(map(str, below))))
     return notes, faults
@@ -736,10 +735,10 @@ def check_instance(selector, *, stream):
         for slot, mapped in sorted((worker["deployment"].get("credential_profile") or {}).items()):
             name = mapped.get("reference")
             if mapped.get("provider") != "operator-file" or name in registered:
-                reason = accounts.account(name).login_reason() if name in registered else None
-                if reason:
-                    faults.append("worker " + worker["worker_id"] + "'s account " + name + " needs login (" + reason
-                                  + "); fix: " + _line("account", "login", name, "--instance", instance.selector))
+                state, words = accounts.account(name).login_words(selector=instance.selector) if name in registered else (None, "")
+                if state:
+                    # 06Q: the broker's one login decision and its one runnable fix.
+                    faults.append("worker " + worker["worker_id"] + "'s account " + name + ": " + words)
                 continue
             faults.append("worker " + worker["worker_id"] + " delivers account " + str(name) + ", which is not "
                           "registered with this instance; fix: " + _line(

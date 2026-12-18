@@ -5,9 +5,11 @@ named `claude-*` or `codex-*`; the prefix names the provider. The root defaults
 to ~/.config/baton/broker and is overridden by BATON_BROKER_ROOT or --root, so
 several instances on different roots never share anything.
 
-  status   timing only: age, expiry (Claude) or last refresh (Codex), whether
-           the broker's in-flight marker is present and whether modes are
-           private. Launches no CLI and refreshes nothing.
+  status   the long-term saved login only (present, or why a login is
+           required; never the short-lived access token, which the broker
+           refreshes at delivery), whether the broker's in-flight marker is
+           present and whether modes are private. Launches no CLI and
+           refreshes nothing.
   refresh  refreshes ONLY accounts whose access token would not outlive the
            broker's delivery threshold, through `credential_broker.access_only`
            itself: the same lock, in-flight marker and atomic 0600 write-back.
@@ -25,6 +27,7 @@ No output names a token value. See docs/BROKER-ACCOUNTS.md.
 
 import argparse
 import fcntl
+import json
 import os
 from pathlib import Path
 import stat
@@ -39,7 +42,6 @@ import urllib.request
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools import broker_custody, credential_broker  # noqa: E402
-from tools.provider_checks import render_token, token_times  # noqa: E402
 from tools.user_credentials import MIN_WORKER_VALIDITY_SECONDS  # noqa: E402
 
 ROOT_ENV = "BATON_BROKER_ROOT"
@@ -60,37 +62,152 @@ PROVIDERS = {
 }
 
 
+# 06Q: the long-term login decision's two non-present answers.
+REQUIRED = "required"
+UNREADABLE = "unreadable"
+# 06Q round 4: the check names one provider and the account directory's prefix another.
+MISMATCH = "mismatch"
+
+
+def _present(path):
+    """06Q: whether `path` exists; an inspection failure other than absence raises."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 class Account:
-    def __init__(self, directory):
-        self.dir = directory
-        self.name = directory.name
-        self.provider = self.name.split("-", 1)[0]
+    def __init__(self, directory, provider=None):
+        self.dir = Path(directory)
+        self.name = self.dir.name
+        prefix = self.name.split("-", 1)[0] if "-" in self.name else None
+        self.provider = provider or prefix
+        # A `claude-x` directory checked as codex (or the reverse) is never decided or fixed:
+        # its other provider's file is not this account's login (06Q round 4).
+        self.mismatch = prefix if prefix in PROVIDERS and prefix != self.provider else None
         self.spec = PROVIDERS[self.provider]
-        self.source = str(directory / self.spec["file"])
+        self.source = str(self.dir / self.spec["file"])
         self.marker = self.source + ".broker-inflight"
         # Our own record of a definite invalid_grant refusal (the broker clears its marker on any 4xx).
         self.relogin = self.source + ".broker-relogin"
 
+    def login_state(self, broker=True, *, locked=False):
+        """06Q: THE long-term login decision every surface asks: (None, None) when a login is
+        saved; (REQUIRED, why) only when a lapse is established; (UNREADABLE, cause) when the
+        login cannot be inspected or parsed -- a directory that cannot be searched, a file or
+        lock that cannot be opened -- which is never taken for a lapse, and which no in-flight
+        marker or relogin record bypasses: the source is read first. `self.failure` keeps
+        what made it UNREADABLE, for `login_fix`. `locked`: the caller holds the broker lock
+        exclusively (`login_one`), so a marker present now has outlived every holder.
+        (MISMATCH, why): the check named another provider than the directory's prefix.
+
+        The short-lived access token is refreshed at delivery and never consulted. Whether a
+        saved refresh token is still accepted is known only to the provider, so it is not
+        guessed; a surviving in-flight marker and a recorded invalid_grant are known.
+        A Codex API key alone is a login for an interactive home only: the broker refreshes
+        ChatGPT tokens and refuses a source without them (`credential_broker._Codex.tokens`)."""
+        self.failure = None
+        if self.mismatch:
+            return MISMATCH, ("checked as " + self.provider + " but " + self.name + " is a " + self.mismatch
+                              + " account; its " + self.spec["file"] + " is not this account's login")
+        try:
+            if not _present(self.source):
+                return REQUIRED, "no saved login"
+            with open(self.source, encoding="utf-8") as handle:
+                data = json.load(handle)
+            if _present(self.marker) and (locked or self._marker_survives_lock()):
+                return REQUIRED, "in-flight marker present (RELOGIN)"
+            if _present(self.relogin):
+                return REQUIRED, "refresh refused with invalid_grant"
+        except OSError as failure:
+            self.failure = failure
+            return UNREADABLE, "cannot inspect " + (failure.filename or self.source) + ": " + (failure.strerror or type(failure).__name__)
+        except ValueError as failure:
+            self.failure = failure
+            return UNREADABLE, "not valid JSON"
+        if not isinstance(data, dict):
+            self.failure = ValueError("not a JSON object")
+            return UNREADABLE, "not a JSON object"
+        holder = data.get("claudeAiOauth" if self.provider == "claude" else "tokens")
+        token = holder.get("refreshToken" if self.provider == "claude" else "refresh_token") if isinstance(holder, dict) else None
+        if isinstance(token, str) and token:
+            return None, None
+        if self.provider == "codex" and isinstance(data.get("OPENAI_API_KEY"), str) and data["OPENAI_API_KEY"]:
+            return (REQUIRED, "API key only; the broker needs a ChatGPT login with a refresh token") if broker else (None, None)
+        return REQUIRED, "no refresh token"
+
     def login_reason(self):
-        if not os.path.lexists(self.source):
-            return "source missing"
-        if os.path.lexists(self.marker) and self._marker_survives_lock():
-            return "in-flight marker present (RELOGIN)"
-        if os.path.lexists(self.relogin):
-            return "refresh refused with invalid_grant"
-        return None
+        """Why a login is required, only when a lapse is established (see `login_state`)."""
+        state, why = self.login_state()
+        return why if state == REQUIRED else None
+
+    def login_fix(self, state, *, selector=None, broker=True):
+        """06Q: THE fix for `state`, labelled: "fix: `...`", "inspect: `...`" or "no fix command: why".
+
+        NO PRINTED FIX EVER REPLACES A HEALTHY LOGIN. A login that could not be inspected
+        is fixed by its modes (or inspected), never by a login; only content that was read
+        and cannot be parsed is replaced, by an explicit `--force` naming exactly this one
+        account in exactly this account's root (the root this decision was made on). A
+        broker account is logged in through the broker's staged login, never the bare
+        provider CLI in the source: `account login --instance I --broker-root R` (refused
+        unless I's root is R), otherwise this module with `--root R`. An interactive home
+        gets the provider's own login with this home's config."""
+        import shlex
+        if state == MISMATCH or self.mismatch:
+            return ("no fix command: name provider " + self.mismatch + " for " + os.path.abspath(self.dir)
+                    + " in the check's configuration, then check again")
+        failure = getattr(self, "failure", None)
+        if state == UNREADABLE and isinstance(failure, PermissionError):
+            if (failure.filename or "").endswith(".broker-lock"):
+                files = [failure.filename]
+            else:
+                files = [self.source]
+            return ("fix: `chmod 700 " + shlex.quote(os.path.abspath(self.dir)) + " && chmod 600 "
+                    + " ".join(shlex.quote(os.path.abspath(one)) for one in files) + "`")
+        if state == UNREADABLE and isinstance(failure, OSError):
+            return "inspect: `ls -la " + shlex.quote(os.path.abspath(self.dir)) + "`"
+        force = state == UNREADABLE
+        if not broker:
+            return "fix: `" + self.spec["env"] + "=" + shlex.quote(os.path.abspath(self.dir)) + " " + shlex.join(self.spec["login"]) + "`"
+        root = os.path.abspath(self.dir.parent)
+        if selector is not None:
+            from tools import command_errors
+            return "fix: `" + shlex.join(command_errors.installed_argv(
+                ["account", "login", self.name, "--instance", str(selector), "--broker-root", root, *(["--force"] if force else [])])) + "`"
+        name, rename = self.name, ""
+        if name.split("-", 1)[0] not in PROVIDERS or "-" not in name:
+            # `login` finds accounts by their provider prefix only; never rename onto an existing one.
+            name = self.provider + "-" + name
+            target = os.path.join(root, name)
+            if os.path.lexists(target):
+                return ("no fix command: renaming " + os.path.abspath(self.dir) + " to " + target + " would land on "
+                        "the existing account " + name + "; rename it to an unused " + self.provider + "-<label> "
+                        "under " + root + " yourself, then check again")
+            rename = ("test ! -e " + shlex.quote(target) + " && test ! -L " + shlex.quote(target) + " && mv -T "
+                      + shlex.quote(os.path.abspath(self.dir)) + " " + shlex.quote(target) + " && ")
+        return "fix: `" + rename + shlex.join([sys.executable, os.path.abspath(__file__), "--root", root, "login", name,
+                                               *(["--force", name] if force else [])]) + "`"
+
+    def login_words(self, *, selector=None, broker=True):
+        """06Q: (state, the one status text every surface prints for this account's long-term login)."""
+        state, why = self.login_state(broker)
+        if state is None:
+            return None, "saved login present"
+        head = ("LOGIN REQUIRED (" + why + ")" if state == REQUIRED else "PROVIDER MISMATCH (" + why + ")"
+                if state == MISMATCH else "cannot read saved login: " + why)
+        return state, head + "; " + self.login_fix(state, selector=selector, broker=broker)
 
     def _marker_survives_lock(self):
         """A marker seen without the broker lock may belong to a refresh still in progress
         (another instance holds the lock). Wait for that lock, then look again: only a
-        marker that outlives its holder means the grant may have been spent (RELOGIN)."""
-        try:
-            lock = os.open(self.source + ".broker-lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        except OSError:
-            return True
+        marker that outlives its holder means the grant may have been spent (RELOGIN).
+        A lock that cannot be opened proves nothing: its OSError reaches the caller (06Q)."""
+        lock = os.open(self.source + ".broker-lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
             fcntl.flock(lock, fcntl.LOCK_SH)
-            return os.path.lexists(self.marker)
+            return _present(self.marker)
         finally:
             os.close(lock)
 
@@ -135,10 +252,8 @@ def yes(flag):
 
 def cmd_status(accounts, args, now):
     for account in accounts:
-        lines = render_token(None, token_times(account.provider, account.dir), now) if os.path.lexists(account.source) else []
-        timing = lines[0].removeprefix("Token: ") if lines else "credential unavailable"
-        print(f"[{account.name}] {timing}; marker {yes(os.path.lexists(account.marker))}; "
-              f"modes ok {yes(account.modes_ok())}" + (f"; needs login: {account.login_reason()}" if account.login_reason() else ""))
+        print(f"[{account.name}] {account.login_words()[1]}"
+              + f"; marker {yes(os.path.lexists(account.marker))}; modes ok {yes(account.modes_ok())}")
     return 0
 
 
@@ -206,12 +321,23 @@ def old_refresh_token(account, shape):
         return None
 
 
-def login_one(account):
+def login_one(account, *, force=False):
     """Log in into an EMPTY private staging directory, validate, then install under the broker lock.
 
     The CLI never sees the old source (whose refresh token may be spent), and a
     login that leaves nothing new behind changes nothing: markers stay.
+
+    06Q round 4: THIS is the one place a login is replaced, so the rule that no fix replaces
+    a healthy login is enforced HERE, under the broker lock, immediately before writing:
+    eligibility is decided again from scratch. Without `force` (an explicit `--force` of
+    exactly this account) the source is replaced only when that decision is REQUIRED; a
+    login that became healthy meanwhile (a concurrent login) is kept, and a source that
+    cannot be read is never replaced. Even forced, a source that cannot be inspected or
+    whose provider disagrees with the account is refused.
     """
+    if account.mismatch:
+        print(f"[{account.name}] not logged in: {account.login_words()[1]}")
+        return False
     os.makedirs(account.dir, mode=0o700, exist_ok=True)
     os.chmod(account.dir, 0o700)
     shape = credential_broker._SHAPES[account.spec["format"]]
@@ -239,6 +365,11 @@ def login_one(account):
         lock = os.open(account.source + ".broker-lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            state, why = account.login_state(locked=True)
+            if (state != REQUIRED and not force) or isinstance(account.failure, OSError) or state == MISMATCH:
+                said = "it now holds a healthy login, which was kept" if state is None else "its login is not replaced: " + why
+                print(f"[{account.name}] not installed: {said}; markers kept")
+                return False
             if new_token == old_refresh_token(account, shape):
                 print(f"[{account.name}] the login carries the old refresh token; markers kept")
                 return False
@@ -264,14 +395,26 @@ def cmd_login(accounts, args, now):
     if args.force and args.force not in {one.name for one in accounts}:
         print(f"unknown account: {args.force}", file=sys.stderr)
         return 2
+    if args.force:
+        # 06Q: a forced login replaces exactly the one account it names, never any other.
+        accounts = [one for one in accounts if one.name == args.force]
     failed = done = 0
     for account in accounts:
-        reason = "forced" if account.name == args.force else account.login_reason()
-        if not reason:
+        state, why = (None, None) if account.name == args.force else account.login_state()
+        if account.name == args.force:
+            reason = "forced"
+        elif state not in (None, REQUIRED):
+            # 06Q: a login that cannot be read, or another provider's, is never replaced unasked.
+            print(f"[{account.name}] {account.login_words(selector=getattr(args, 'selector', None))[1]}")
+            failed += 1
+            continue
+        elif state is None:
             print(f"[{account.name}] healthy: no login needed")
             continue
+        else:
+            reason = why
         print(f"[{account.name}] login ({reason}): {account.spec['env']}=<staging> {' '.join(account.spec['login'])}", flush=True)
-        if login_one(account):
+        if login_one(account, force=account.name == args.force):
             done += 1
         else:
             failed += 1

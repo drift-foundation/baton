@@ -1084,6 +1084,29 @@ class TheWholeIntegrationRunsThroughThisPort(PortCase):
         self.assert_exits(restarted.exception)
         self.assertEqual(len([one for one in self.engine_calls if one[1] == "run"]), 1)
 
+    def test_06m_a_recorded_failure_never_stops_measurement_while_docker_reports_running(self):
+        """06M class 1 (review r1, C-c): MEASURE AND STOP ARE INDEPENDENT OF THE
+        FAILURE RECORD. The attempt is failed by its observation (the sweep's
+        boundary record); LABELLED SIMULATION of the engine: Docker accepts
+        every stop and the container keeps running. Every due serving read --
+        and a restarted manager's -- measures it AND orders it stopped again,
+        until cessation (DESIGN THE STOP: paced measurement of each attached,
+        not yet stopped attempt)."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+        from tools import single_worker
+        self._unpaced()
+        held, _answer = self.started()
+        temp_space_ledger.fail(self.world.jobs, ATTEMPT, "manager-unmeasurable", "observing this attempt failed: OSError: [Errno 5] Input/output error", None)
+        stops, measured, usage = [], [], temp_space.attempt_usage
+        self.enterContext(mock.patch.object(single_worker.TempSpaceEnforcement, "_temp_space_stopped", lambda worker, attempt_id: stops.append(attempt_id)))
+        self.enterContext(mock.patch.object(temp_space, "attempt_usage", lambda storage, attempt_id: measured.append(attempt_id) or usage(storage, attempt_id)))
+        for _ in range(4):
+            held.temp_space_enforced(ATTEMPT)
+        self.port().temp_space_enforced(ATTEMPT)
+        self.assertEqual((len(stops), len(measured)), (5, 5))
+        self.assertEqual(temp_space_ledger.failure_of(self.world.jobs, ATTEMPT)["source"], "manager-unmeasurable")
+
     def test_05r_every_exit_of_an_installed_instance_is_the_complete_command_naming_it(self):
         """Round 3 (G3; review r2 concern): the printed exit names the
         SELECTED instance on every refusal that carries it -- the gate, the

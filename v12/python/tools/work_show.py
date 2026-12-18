@@ -58,6 +58,21 @@ def _waiting(jobs, job_ids):
     return found
 
 
+def _tiers(jobs, job_ids):
+    """06K (owner ruling 2026-12-17): [{run, current, no_progress_rounds, nominated_tier?, nominate?}] of these
+    Runs, from the status document's `cost_tier`: the no-progress count and, below a placed higher tier, the
+    owner's structured exits (`{label, command, text}`, each command complete) that nominate it."""
+    from baton_v12.job_manager import Unobserved, status
+    try:
+        document = status(jobs, Unobserved(), observed_at=jobs._now(), job_ids=list(job_ids))
+    except Exception as failure:                              # noqa: BLE001
+        return [dict(state="UNKNOWN", reason="this Job's Run status could not be read: " + str(getattr(failure, "message", failure)))]
+    keep = ("current", "no_progress_rounds", "nominated_tier", "nominate")
+    return [dict(run=job["job_id"], **{key: job["cost_tier"][key] for key in keep if key in job["cost_tier"]})
+            for job in document.get("jobs", ()) if job.get("job_id") in job_ids and type(job.get("cost_tier")) is dict
+            and "no_progress_rounds" in job["cost_tier"]]
+
+
 def main(argv):
     """Installed read-only capture/selection recovery view; no backlog polling."""
     from baton_v12.authority import Authority
@@ -106,6 +121,7 @@ def main(argv):
             # store has not created yet has no phase that could wait.
             admitted = [run for run in current if creation.created_job_of(jobs, run) is not None]
             result["waiting"] = _waiting(jobs, admitted) if admitted else []
+            result["cost_tier"] = _tiers(jobs, admitted) if admitted else []
     if unread is not None:
         result["waiting"] = _selection_unknown(args.instance, unread)
     if nomination is None:

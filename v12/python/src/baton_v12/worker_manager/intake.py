@@ -2489,11 +2489,14 @@ def authorize_failed_start_cleanup(store, port, adapter, *, attempt_id,
     # reconciliation could not establish what exists -- so this is the case,
     # not an edge of it.
     if attempt["execution_runtime"] == "uncertain":
+        # 06M: an attached identity whose state is unknown is not an absent identity, and is not said as one.
         raise ContractRefusal(
             "runtime-observation", "quiescence-unknown",
             f"attempt {name_value(attempt_id)} execution runtime is uncertain; "
-            f"the failed start attached no identity this manager can name, so "
-            f"there is nothing to remove and nothing to prove absent")
+            + (f"the failed start attached no identity this manager can name, so "
+               f"there is nothing to remove and nothing to prove absent" if attempt["runtime_id"] is None else
+               f"runtime {attempt['runtime_id']} is attached but its state is unknown, so it is neither "
+               f"removed nor proved absent until its state is known"))
     if attempt["runtime_id"] is None and \
             attempt["execution_runtime"] != "destroyed":
         raise ContractRefusal(

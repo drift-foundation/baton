@@ -1,4 +1,4 @@
-"""05C-2 (DESIGN SCH-3c): cost tiers, a Run's tier and its escalation.
+"""05C-2 (DESIGN SCH-3c): cost tiers and a Run's tier.
 
 A worker's cost tier comes from the model catalog and is frozen in its pool
 generation (`cost_tier`); a model the catalog does not know has no tier and is
@@ -11,7 +11,7 @@ operations journal, so no table and no schema version changes:
   * `job.fit` -- a Job's reserved task kind (`--fit`). Inert: nothing reads it
     but the Job detail.
   * `run.cost-tier` -- one Run's tier: its start (owner, design or the
-    instance's start tier, 05Q), a design approval's proposal and each escalation, journalled by the
+    instance's start tier, 05Q) and a design approval's proposal, journalled by the
     implementation reservation that applies it. A Run with none is UNTIERED:
     it reserved a worker before 05C, and it keeps that frozen meaning.
   * `attempt.cost-tier` -- each attempt's tier and why it was chosen,
@@ -19,24 +19,21 @@ operations journal, so no table and no schema version changes:
   * `run.review-round` -- one per changes-requested verdict of a tiered Run:
     the reviewed implementation attempt and whether its findings repeat the
     previous round's (same findings content digest).
-  * `run.unchanged-candidate` -- an implementation attempt of a tiered Run
-    below its top tier that resubmitted the rejected candidate.
 
-THE RULES (SCH-3c and its clarifications 7 and 10). A fresh implementation
-attempt uses workers of the Run's tier, else the nearest higher tier present
-among its eligible workers, else -- only when the Job asked for its tier (05Q)
--- the nearest lower. A Run whose Job names no tier starts at the instance's
-start tier, the catalog's everyday tier unless its overlay sets another. A round makes no progress
-when its findings repeat the previous round's, it returned an unchanged
-candidate, or its attempt ended without a candidate (an abandoned attempt that
-the sweep replaces). After two consecutive no-progress rounds the next fresh
-implementation attempt moves one tier up -- to the next higher tier present --
-and an unchanged candidate escalates immediately: it gets one review, and the
-correction round that review opens starts the next attempt one tier up. At the
-highest tier present nothing escalates and Job 054's allowance and hold apply
-unchanged. Escalation rebinds implementation to a worker of the new tier; a
-fresh review uses a reviewer of at least the reviewed attempt's tier, and a
-bound reviewer below it is re-picked (recorded), one at or above stays bound.
+THE RULES (SCH-3c). A fresh implementation attempt uses workers of the Run's
+tier, else -- only when the Job asked for its tier (05Q) -- the nearest lower,
+NEVER A HIGHER ONE: with none, the Run holds DECISION naming `pool add-worker`
+and the owner's nomination. A Run whose
+Job names no tier starts at the instance's start tier, the catalog's everyday
+tier unless its overlay sets another. NOTHING MOVES A RUN'S TIER
+AUTOMATICALLY (owner ruling 2026-12-17): tiers above the start are the
+owner's nomination (`job revise --tier` while parked, `job replace-run
+--tier`). A round makes no progress when its findings repeat the previous
+round's or its attempt ended without a candidate; the trailing count is shown
+in status with the owner's nomination commands, and Job 054's allowance and
+hold apply unchanged. A fresh review uses a reviewer of at least the reviewed
+attempt's tier, and a bound reviewer below it is re-picked (recorded), one at
+or above stays bound.
 """
 
 import json
@@ -52,7 +49,6 @@ KIND_FIT = "job.fit"
 KIND_RUN = "run.cost-tier"
 KIND_ATTEMPT = "attempt.cost-tier"
 KIND_ROUND = "run.review-round"
-KIND_UNCHANGED = "run.unchanged-candidate"
 # 05Q (review r3): one attempt of a phase none of whose eligible workers ran a
 # model the catalog knows: TIER SELECTION WAS NOT APPLIED to it. Journalled
 # per attempt, so such a Run is told apart from a legacy one (reserved before
@@ -61,10 +57,9 @@ KIND_COMPAT = "attempt.untiered"
 UNTIERED_TEXT = "untiered: tier selection not applied"
 SCHEMA = "baton.v12.cost-tier/1"
 DEFAULT_TIER = 1  # the start tier of a generation that froze none (05Q: see `facts`)
-NO_PROGRESS_ROUNDS = 2
 PRODUCER_KINDS = ("design", "implementation")
 REVIEW_KINDS = ("design-review", "review")
-REASONS = ("start", "owner", "design", "escalation")
+REASONS = ("start", "owner", "design")
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 
 
@@ -132,7 +127,7 @@ def current(store, record):
     """05Q (review r2): whether a tier record means anything now: it was
     recorded under the tier scale in force (`recording_scale`: the active
     generation's). An owner tier, a design tier, a review round or an
-    unchanged-candidate mark of another catalog version is obsolete and
+    of another catalog version is obsolete and
     ignored, never compared."""
     return record is not None and version_of(record) == recording_scale(store)["version"]
 
@@ -477,6 +472,15 @@ def run_records(store, job_id):
     return _records(store, KIND_RUN, job_id)
 
 
+def authorized(records):
+    """06K review r3 (owner ruling 2026-12-17): the Run tier records that
+    AUTHORIZE a tier -- its start (the owner's --tier, the approved design's,
+    or the instance start tier) and a design tier. An automatic `escalation`
+    record written by an earlier build is history, never authority: it is
+    shown in the Run's history and never read as its tier."""
+    return [one for one in records if one.get("reason") != "escalation"]
+
+
 def tiered(store, job_id):
     return bool(run_records(store, job_id))
 
@@ -511,33 +515,27 @@ def _entering(store, stage):
 
 
 def _compat(pool, eligible):
-    return {"compat": True, "tier": None, "chosen": None, "known": [], "escalated": False, "retier": False,
+    return {"compat": True, "tier": None, "chosen": None, "known": [], "retier": False,
             "reason": "untiered", "allowed": {w["worker_id"] for w in eligible}, "pending": [],
             "unknown": sorted(w["worker_id"] for w in eligible)}
 
 
 def _no_progress(store, job_id):
-    """{implementation attempt id: (immediate, why)} for no-progress rounds."""
-    marks, version = {}, facts(store)["version"]
-    for one in _records(store, KIND_ROUND, job_id):
-        if one.get("repeats") and version_of(one) == version:
-            marks[one["attempt_id"]] = (False, f"attempt {one['attempt_id']}'s review repeated the previous "
-                                                f"round's findings ({one['findings_digest']})")
-    for one in _records(store, KIND_UNCHANGED, job_id):
-        if version_of(one) != version:
-            continue  # 05Q: marked against another tier scale's top
-        marks[one["attempt_id"]] = (True, f"attempt {one['attempt_id']} returned the rejected candidate unchanged "
-                                          f"(head {one['head']})")
-    return marks
+    """{implementation attempt id: why} for rounds whose findings repeated."""
+    version = facts(store)["version"]
+    return {one["attempt_id"]: f"attempt {one['attempt_id']}'s review repeated the previous round's findings "
+                               f"({one['findings_digest']})"
+            for one in _records(store, KIND_ROUND, job_id) if one.get("repeats") and version_of(one) == version}
 
 
 def streak(store, stage, since_episode):
-    """`(count, immediate, why)`: the trailing no-progress attempts of this
-    stage among its ended episodes numbered `since_episode` and later."""
+    """`(count, why)`: the trailing no-progress attempts of this stage among
+    its ended episodes numbered `since_episode` and later. Shown, never acted
+    on: only the owner moves a Run's tier."""
     from . import documents, episodes
     failed = tuple(documents.REPLACEABLE_ENDINGS) + tuple(documents.EXCLUSION_ENDINGS)
     marks = _no_progress(store, stage["job_id"])
-    count, immediate, why = 0, False, []
+    count, why = 0, []
     replacing = False
     for one in episodes.episodes_of(store, stage["stage_id"]):
         # Job 05K (DESIGN section 9; review r4 F1): a discarded resume is not
@@ -547,29 +545,30 @@ def streak(store, stage, since_episode):
         # successor that produced a candidate is progress and resets it,
         # like any other attempt).
         successor, replacing = replacing, one["ended_state"] in documents.RESUME_ENDINGS
-        if one["episode"] < since_episode or one["ended_state"] is None:
+        # 06K: a live attempt whose review repeated counts too -- the Run is
+        # held on its allowance at exactly that verdict, so it never ends.
+        if one["episode"] < since_episode or (one["ended_state"] is None and one["attempt_id"] not in marks):
             continue
         if replacing or (successor and (one["attempt_id"] in marks or one["ended_state"] in failed)):
             continue
         if one["attempt_id"] in marks:
-            now, said = marks[one["attempt_id"]]
-            count, immediate, why = count + 1, immediate or now, why + [said]
+            count, why = count + 1, why + [marks[one["attempt_id"]]]
         elif one["ended_state"] in failed:
             count, why = count + 1, why + [f"attempt {one['attempt_id']} ended without a candidate ({one['ended_state']})"]
         else:
-            count, immediate, why = 0, False, []
-    return count, immediate, why
+            count, why = 0, []
+    return count, why
 
 
 def _nearest(want, known, lower=True):
-    """The tier present nearest `want`: itself, else the nearest higher,
-    else (only when `lower`: the Job asked for its tier) the nearest lower;
-    None when none qualifies (05Q: never below an unasked start tier)."""
+    """The tier present nearest `want`: itself, else (only when `lower`: the
+    Job asked for its tier) the nearest lower; None when none qualifies (05Q:
+    never below an unasked start tier). NEVER A HIGHER TIER (owner ruling
+    2026-12-17): a tier above the Run's is the owner's nomination."""
     if want in known:
         return want
-    higher = [tier for tier in known if tier > want]
     below = [tier for tier in known if tier < want]
-    return min(higher) if higher else (max(below) if lower and below else None)
+    return max(below) if lower and below else None
 
 
 def implementation_plan(store, stage, eligible, pool):
@@ -578,12 +577,12 @@ def implementation_plan(store, stage, eligible, pool):
     None when the Run is untiered (it reserved a worker before 05C) or no
     eligible worker has a known tier. Otherwise: `tier` (the Run's tier after
     this attempt), `chosen` (the tier this attempt uses), `allowed` (worker ids
-    of that tier), `escalated` (this attempt escalates) and `pending` (the
-    Run records the reservation journals). A read.
+    of that tier) and `pending` (the Run records the reservation journals).
+    A read.
     """
     job_id = stage["job_id"]
     known = sorted({tier for tier in (worker_tier(pool.get(w["worker_id"])) for w in eligible) if tier is not None})
-    records = run_records(store, job_id)
+    records = authorized(run_records(store, job_id))
     # A Run that reserved a worker before 05C keeps its frozen untiered meaning.
     # (One whose earlier attempts journalled `attempt.untiered` is not
     # legacy: each of its phases decides again -- review r3.)
@@ -596,7 +595,7 @@ def implementation_plan(store, stage, eligible, pool):
     if waiting is not None:
         # Review r4 (a): DISPATCH IS DEFERRED until the refreshed pool the
         # owner's tier was recorded for is the active one.
-        return {"tier": waiting["tier"], "chosen": None, "known": known, "escalated": False, "retier": True,
+        return {"tier": waiting["tier"], "chosen": None, "known": known, "retier": True,
                 "reason": "owner", "allowed": set(), "pending": [], "awaits": waiting}
     if not known:
         # A pool generation activated before 05Q froze no catalog (its
@@ -616,7 +615,7 @@ def implementation_plan(store, stage, eligible, pool):
         # are unknown to the catalog (r2: one unknown identity no longer
         # lets the Run through untiered).
         held = [(w["worker_id"], (pool.get(w["worker_id"]) or {}).get("identity") or {}) for w in eligible]
-        return {"tier": None, "chosen": None, "known": [], "escalated": False, "retier": True, "reason": "start",
+        return {"tier": None, "chosen": None, "known": [], "retier": True, "reason": "start",
                 "allowed": set(), "pending": [],
                 "untiered": sorted({(one["model"], one.get("vendor"), one.get("family")) for _, one in held if one.get("model")}),
                 "unknown": sorted(worker_id for worker_id, one in held if not one.get("model"))}
@@ -659,19 +658,11 @@ def implementation_plan(store, stage, eligible, pool):
     usable = [one for one in known if one != 0 or tier == 0]
     chosen = _nearest(tier, usable, lower=asked)
     if chosen is None:
-        return {"tier": tier, "chosen": None, "known": known, "escalated": False, "retier": True,
+        return {"tier": tier, "chosen": None, "known": known, "retier": True,
                 "reason": pending[-1]["reason"] if pending else records[-1]["reason"], "allowed": set(),
                 "pending": pending, "start_floor": tier}
-    count, immediate, why = streak(store, stage, since)
-    escalated = False
-    if (immediate or count >= NO_PROGRESS_ROUNDS) and any(one > chosen for one in known):
-        chosen = min(one for one in known if one > chosen)
-        tier, escalated = chosen, True
-        pending.append({"tier": tier, "reason": "escalation",
-                        "detail": ("an unchanged candidate" if immediate else
-                                   f"{count} consecutive no-progress rounds") + ": " + "; ".join(why)})
     reason = pending[-1]["reason"] if pending else (records[-1]["reason"] if records else "start")
-    return {"tier": tier, "chosen": chosen, "known": known, "escalated": escalated, "retier": escalated or retier,
+    return {"tier": tier, "chosen": chosen, "known": known, "retier": retier,
             "reason": reason, "asked": asked,
             "allowed": {w["worker_id"] for w in eligible if worker_tier(pool.get(w["worker_id"])) == chosen},
             "pending": pending}
@@ -702,8 +693,8 @@ def review_floor(store, stage):
 def narrow(store, stage, eligible, *, fresh=False):
     """`(eligible, tiering)`: the candidates SCH-3c leaves and what decided it.
 
-    Implementation: a first assignment or an escalation narrows to the chosen
-    tier (`rebind` on escalation); a bound worker otherwise keeps the role
+    Implementation: a first assignment or a re-tiering narrows to the chosen
+    tier (`rebind` when re-tiering); a bound worker otherwise keeps the role
     (stickiness), whatever its tier. Review: candidates of at least the floor;
     a bound reviewer below it is re-picked (`rebind`). `tiering` is None when
     tiers do not apply to this stage. `fresh` (review r3): the candidates a
@@ -728,6 +719,11 @@ def narrow(store, stage, eligible, *, fresh=False):
         # re-picked like any other.
         bound = worker_tier(pool.get(binding["worker_id"])) if binding is not None else None
         pickable = not frozen_catalog(store) or (bound is not None and (bound != 0 or plan["tier"] == 0))
+        # 06K review r2: and never above the Run's authorized tier (owner ruling
+        # 2026-12-17: tiers above it only by nomination). A binding inherited from
+        # a build that escalated or took a higher tier is dropped here, on every
+        # reservation, and the role is re-picked at the authorized tier (or waits).
+        pickable = pickable and (bound is None or plan["tier"] is None or bound <= plan["tier"])
         if binding is not None and not plan["retier"] and pickable:
             return eligible, dict(plan, sticky=True, rebind=False)
         return [w for w in eligible if w["worker_id"] in plan["allowed"]], dict(plan, sticky=False, rebind=binding is not None)
@@ -773,13 +769,14 @@ def fresh_choice(store, stage, eligible):
         if plan["chosen"] is None:
             return set()
         if plan["retier"]:
-            # Review r4: the next reservation RE-TIERS (a pending escalation,
-            # a restart on a new scale, a design tier, entering tiering): it
+            # Review r4: the next reservation RE-TIERS (a restart on a new
+            # scale, a design tier, entering tiering): it
             # narrows to `allowed` and rebinds whatever the role holds, so
             # only a worker of the tier it will choose is kept.
             return set(plan["allowed"])
         tiers = {w["worker_id"]: worker_tier(pool.get(w["worker_id"])) for w in eligible}
-        return {worker_id for worker_id, tier in tiers.items() if tier is not None and (tier != 0 or plan["tier"] == 0)}
+        return {worker_id for worker_id, tier in tiers.items()
+                if tier is not None and (tier != 0 or plan["tier"] == 0) and tier <= plan["tier"]}
     narrowed, tiering = narrow(store, stage, eligible, fresh=True)
     return None if tiering is None else {w["worker_id"] for w in narrowed}
 
@@ -808,7 +805,7 @@ def untiered_fix(scale):
 
 def empty_cause(stage, tiering, lane, profiles):
     """05B's DECISION cause and advice when no reviewer meets the floor, or
-    (05Q) no implementation worker is at or above the Run's start tier, or
+    (05Q, 06K) no implementation worker is at the Run's tier, or
     every eligible worker's model@level is untiered. Each fix is a runnable
     command for this instance (its frozen paths), or says none exists."""
     frozen = tiering.get("catalog") or {}
@@ -852,12 +849,14 @@ def empty_cause(stage, tiering, lane, profiles):
         start = tiering["start_floor"]
         known = tiering.get("known") or []
         present = ", ".join(str(one) for one in known) or "none known"
-        lower = max([one for one in known if one < start] or [start])
-        return (f"the Run starts at cost tier {start} and no {lane} worker carrying its frozen profile ({profiles}) is of "
-                f"tier {start} or higher (tiers present: {present}); a lower tier is used only when asked",
-                f"add a {lane} worker whose --model and --reasoning-level the model catalog places at tier {start} or "
-                f"higher; or ask for a lower start tier: set \"start_tier\": {lower} in {overlay} and run {refresh}; "
-                f"or cancel")
+        higher = [one for one in known if one > start]
+        nearest = max([one for one in known if one < start] or higher or [start])
+        return (f"the Run's cost tier is {start} and no {lane} worker carrying its frozen profile ({profiles}) is of "
+                f"tier {start} (tiers present: {present}); a higher tier is used only when the owner nominates it, a "
+                f"lower one only when asked",
+                f"add a {lane} worker whose --model and --reasoning-level the model catalog places at tier {start}"
+                + (f"; or nominate tier {min(higher)}: cancel this Run, then re-run the Job at that tier" if higher else "")
+                + f"; or set \"start_tier\": {nearest} in {overlay} and run {refresh}; or cancel")
     floor = tiering["floor"]
     present = ", ".join(str(one) for one in tiering.get("present") or []) or "none known"
     other = tiering.get("other_scale")
@@ -986,62 +985,16 @@ def note_verdict(store, custody, *, job_id, verdict_id):
                      "catalog_version": version, "recorded_at": store._now()})
 
 
-def top_of(store, stage):
-    """The highest known tier the Run's next implementation attempt can
-    actually reach: over the same eligible set `implementation_plan` chooses
-    among (every hard rule applied, before the tier), so "below the top"
-    means a higher tier is reachable (05C-2 review 1). None when none is."""
-    from .scheduler import hard_eligible
-    pool = _pool(store)
-    try:
-        eligible = hard_eligible(store, stage)
-    except ContractRefusal:
-        return None
-    known = [tier for tier in (worker_tier(pool.get(w["worker_id"])) for w in eligible) if tier is not None]
-    return max(known) if known else None
-
-
-def escalate_unchanged(store, *, job_id, candidate):
-    """An unchanged candidate below the Run's top tier: recorded, and the
-    caller skips Job 054's hold (the candidate gets one review; the next
-    attempt escalates). Returns the record, or None when the hold applies --
-    the Run is untiered, or its attempt already runs at the top tier."""
-    if not tiered(store, job_id):
-        return None
-    stage, live = _live_implementation(store, job_id)
-    if live is None:
-        return None
-    tier = None
-    for row in _run_allocations(store, job_id, ("implementation",)):
-        if row["assignment_id"] == live["attempt_id"]:
-            tier = _allocation_tier(store, row)
-    held = attempt_record(store, live["attempt_id"])
-    if held is not None and not current(store, held):
-        # 05Q (review r2): the attempt's tier was recorded under another
-        # catalog version; it is never compared with this scale's top, so
-        # nothing escalates and Job 054's hold applies.
-        return None
-    from .episodes import attempting
-    top = top_of(store, attempting(stage, live))
-    if tier is None or top is None or tier >= top:
-        return None
-    return _journal(store, f"{KIND_UNCHANGED}:{job_id}:{live['attempt_id']}", KIND_UNCHANGED,
-                    {"job_id": job_id, "attempt_id": live["attempt_id"]},
-                    {"schema": SCHEMA, "kind": KIND_UNCHANGED, "job_id": job_id, "attempt_id": live["attempt_id"],
-                     "tier": tier, "top": top, "catalog_version": facts(store)["version"],
-                     "head": candidate.get("head"), "tree": candidate.get("tree"),
-                     "checkpoint_id": candidate.get("checkpoint_id"), "recorded_at": store._now()})
-
-
 # -- reading it back -------------------------------------------------------------
 
 def summary(store, job_id, work_id=None):
-    """The Run's tier for status (start, current, escalated, history), or None.
+    """The Run's tier for status (start, current, no-progress rounds and the
+    owner's nomination commands, history), or None.
 
     05Q: every tier is read with the catalog version (tier scale) it was
     recorded under: `catalog_version` is the current tier's, `scale` the
     active generation's, and a record without one is rc.9's (version 1).
-    Start and escalation are of the current scale's records only. `model`
+    Start is of the current scale's records only. `model`
     and `level_basis` are the latest IMPLEMENTATION attempt's frozen
     model@level and whether its level was configured or the provider's
     default; neither is confirmed by the provider."""
@@ -1057,6 +1010,7 @@ def summary(store, job_id, work_id=None):
                  "fix": untiered_fix(facts(store))} if skipped else {})
     if not records:
         return dict(untiered, catalog_version=skipped[-1]["catalog_version"]) if skipped else None
+    history, records = records, authorized(records) or records
     version = version_of(records[-1])
     segment = []
     for one in reversed(records):
@@ -1070,12 +1024,79 @@ def summary(store, job_id, work_id=None):
         from . import scheduler
         model = (scheduler.worker_identity_of(store, rows[-1]) or {}).get("model")
     return {"start": segment[0]["tier"], "start_reason": segment[0]["reason"], "current": records[-1]["tier"],
-            "escalated": records[-1]["tier"] > segment[0]["tier"], "catalog_version": version,
-            "scale": facts(store)["version"], **untiered,
+            "catalog_version": version, "scale": facts(store)["version"], **untiered,
+            **_nomination(store, job_id, work_id, records[-1]),
             **({"model": model} if model else {}),
             **({"level_basis": held["level_basis"]} if model and (held or {}).get("level_basis") else {}),
             "history": [dict({key: one[key] for key in ("sequence", "tier", "reason", "detail", "attempt_id")},
-                             catalog_version=version_of(one)) for one in records]}
+                             catalog_version=version_of(one)) for one in history]}
+
+
+def nomination_exits(store, *, job_id, work_id, tier, why):
+    """Owner ruling 2026-12-17: the owner's exits that run this Job at
+    `tier`, structured (`{"label", "command", "text"}`): cancel this Run,
+    then re-run the Job at that tier -- the two complete installed commands
+    of the shared builder (`worker_lock.leave`), or one exit saying why no
+    command can be printed."""
+    import uuid
+    from . import worker_lock
+    request = uuid.UUID(bytes=uuid.uuid5(uuid.NAMESPACE_URL, f"baton:06K:nominate:{job_id}:{tier}").bytes, version=4)
+    leave = worker_lock.leave(worker_lock.selector_of(store), job=work_id, run=job_id, reason=why, request=request, tier=tier)
+    if leave is None:
+        return [{"label": "nominate", "command": None,
+                 "text": f"cancel this Run, then re-run the Job with --tier {tier} ({worker_lock.NO_SELECTOR})"}]
+    return [{"label": "cancel", "command": leave["cancel"], "text": "cancel this Run with this command"},
+            {"label": "re-run", "command": leave["replace"],
+             "text": f"then, once the Run has ended, re-run the Job at cost tier {tier} with this command"}]
+
+
+def missing_tier_exits(store, stage, tiering, lane):
+    """06K review r2: the SEPARATE exits of a Run holding because no worker of
+    its tier exists -- never one chained shell action. Either add a worker of
+    that tier (no command is printed: which model, level, account and worker
+    id is the owner's choice), or cancel this Run and re-run the Job at the
+    nearest higher tier present (the owner's nomination; two complete
+    commands, run in order), or -- no higher tier placed -- cancel it."""
+    from . import worker_lock
+    start = tiering["start_floor"]
+    higher = [one for one in tiering.get("known") or () if one > start]
+    add = {"label": "add-worker", "command": None,
+           "text": f"add a {lane} worker whose --model and --reasoning-level the model catalog places at tier {start} "
+                   f"(pool add-worker); the Run is then admitted at tier {start}. No command is printed: which model, "
+                   f"level, account and worker id is the owner's choice"}
+    if higher:
+        return [add] + [dict(one, text="or " + one["text"] if one["label"] in ("cancel", "nominate") else one["text"])
+                        for one in nomination_exits(store, job_id=stage["job_id"], work_id=stage.get("work_id"),
+                                                    tier=min(higher), why=f"no {lane} worker at cost tier {start}; the "
+                                                                          f"owner nominates tier {min(higher)}")]
+    why = f"no {lane} worker at cost tier {start}"
+    leave = worker_lock.leave(worker_lock.selector_of(store), job=stage.get("work_id"), run=stage["job_id"], reason=why,
+                              request=worker_lock.request_id("06K", stage["job_id"]))
+    return [add, {"label": "cancel", "command": leave["cancel"] if leave else None,
+                  "text": "or cancel this Run" + (" with this command" if leave else f" ({worker_lock.NO_SELECTOR})")}]
+
+
+def _nomination(store, job_id, work_id, last):
+    """Owner ruling 2026-12-17: the Run's trailing no-progress rounds and,
+    when there are any and the catalog places a higher tier, the owner's
+    exits that nominate it. Nothing here moves the tier. Tiers are compared
+    on one scale: a Run whose tier was recorded under another catalog
+    version restarts at the start tier, so that is what is compared."""
+    stage = next((dict(row) for row in read_rows(store._connection, "stages", equal=(("job_id", job_id),))
+                  if row["kind"] == "implementation"), None)
+    if stage is None:
+        return {}
+    since = last["since_episode"] if last.get("stage_id") == stage["stage_id"] else 1
+    count, _ = streak(store, stage, since)
+    scale = facts(store)
+    base = last["tier"] if version_of(last) == scale["version"] else scale["start_tier"]
+    higher = [one for one in scale["tiers"] if one > base]
+    if not count or not higher:
+        return {"no_progress_rounds": count}
+    tier = min(higher)
+    why = f"{count} no-progress round(s) at cost tier {base}; the owner nominates tier {tier}"
+    return {"no_progress_rounds": count, "nominated_tier": tier,
+            "nominate": nomination_exits(store, job_id=job_id, work_id=work_id, tier=tier, why=why)}
 
 
 def attempt_text(record):
@@ -1083,7 +1104,7 @@ def attempt_text(record):
     if not record:
         return None
     why = {"start": "the Run's starting tier", "owner": "the owner's --tier", "design": "the approved design's tier",
-           "escalation": "escalated", "sticky": "the bound worker's tier", "review-floor": "at least the reviewed attempt's tier",
+           "sticky": "the bound worker's tier", "review-floor": "at least the reviewed attempt's tier",
            "re-picked": "re-picked: the bound reviewer was below the reviewed attempt's tier"}.get(record.get("reason"), record.get("reason"))
     return f"Cost tier {record.get('tier')} ({why})"
 

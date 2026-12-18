@@ -1171,7 +1171,7 @@ class TheResumeAllowance(ControlCase):
         # Not a correction round, and not a no-progress attempt.
         self.assertEqual(job_control.rounds_used_in(self.jobs._connection, "job-a"), 0)
         self.assertEqual(cost_tier.streak(self.jobs, {"job_id": "job-a", "stage_id": "job-a/implementation"}, 1),
-                         (0, False, []))
+                         (0, []))
 
     def test_a_discarded_resume_neither_grows_nor_resets_a_streak(self):
         from baton_v12.job_manager import cost_tier

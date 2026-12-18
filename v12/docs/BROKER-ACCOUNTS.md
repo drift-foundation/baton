@@ -7,10 +7,10 @@ and says so. No output carries credential contents.
 
 | Command | Does |
 | --- | --- |
-| `baton-v12-stack account list --instance I` | Every account in the instance's broker root: timing, needs-login, registered here. Read-only. |
-| `baton-v12-stack account check --instance I` | Contract, custody guard and timing of the instance's registered accounts; exit 1 names each fix. Read-only. |
-| `baton-v12-stack account add ACCOUNT --instance I --request-id O` | Logs the account in only when the root lacks it or it needs login, then registers it (the registry's one writer). |
-| `baton-v12-stack account login ACCOUNT --instance I` | The `login` subcommand below, for one account; `--force` re-logs a healthy one. No `--request-id`. |
+| `baton-v12-stack account list --instance I` | Every account in the instance's broker root: saved login present or LOGIN REQUIRED with its fix, registered here. Read-only. |
+| `baton-v12-stack account check --instance I` | Contract, custody guard and saved login of the instance's registered accounts; exit 1 names each fix. Read-only. |
+| `baton-v12-stack account add ACCOUNT --instance I --request-id O` | Logs the account in only when the root lacks it or its login has lapsed, then registers it (the registry's one writer); a saved login that cannot be read is refused with its fix, never replaced. |
+| `baton-v12-stack account login ACCOUNT --instance I` | The `login` subcommand below, for one account; `--force` re-logs a healthy one. An optional `--broker-root P` must be the instance's root (printed fixes name it, so they act only on the root they were decided on). No `--request-id`. |
 | `baton-v12-stack account refresh --instance I --request-id O` | The `refresh` subcommand below, for the instance's registered accounts. |
 | `baton-v12-stack account remove ACCOUNT --instance I --request-id O` | Drops the registry entry; refused while a worker delivers the account; the root is untouched. |
 | `baton-v12-stack account pause ACCOUNT --instance I --request-id O` | Stops this instance admitting new attempts on the account's workers; running attempts finish. The root and other instances are untouched. |
@@ -70,10 +70,14 @@ accounts, `account list` runs `status` for every account in the root, and
 
 - `check`: the root's contract and the custody guard only. Exit 1 when a second
   copy is found (each `CUSTODY` line names its path and fix), 0 otherwise.
-- `status`: per account, the token age, access expiry (Claude) or last refresh
-  (Codex), whether `<source>.broker-inflight` is present, and whether modes are
-  private (directory 0700, source 0600, owned by you). Timing only: no CLI is
-  launched and nothing is refreshed. Accounts needing login are named.
+- `status`: per account, the long-term saved login (`saved login present`,
+  `LOGIN REQUIRED (<reason>)` when no login, no refresh token, a refused
+  refresh or an interrupted one establishes a lapse, or `cannot read saved
+  login: <cause>` (permission denied: fixed by the modes; unparseable: only an
+  explicit `login --force` replaces it), each with its exact fix), whether `<source>.broker-inflight` is present, and whether modes
+  are private (directory 0700, source 0600, owned by you). The short-lived access
+  token is refreshed at delivery, so its age and expiry are not shown (06Q). No
+  CLI is launched and nothing is refreshed.
 - `refresh`: refreshes only accounts whose access token would not outlive the
   broker's delivery threshold (`MIN_WORKER_VALIDITY_SECONDS` +
   `MIN_REFRESH_MARGIN_SECONDS`), through `credential_broker.access_only` itself:
@@ -83,9 +87,12 @@ accounts, `account list` runs `status` for every account in the root, and
   `--claude-endpoint`, `--claude-client-id`, `--codex-endpoint`,
   `--codex-client-id`. A 4xx answer whose body says `invalid_grant` is recorded
   as `<source>.broker-relogin`.
-- `login`: only for accounts that need it: source missing, in-flight marker
-  present, or a recorded `invalid_grant`. `--force ACCOUNT` re-logs one healthy
-  account. It sets the account directory to 0700 and runs exactly
+- `login`: only for accounts whose login has lapsed: no saved login, no refresh
+  token, a surviving in-flight marker, or a recorded `invalid_grant`. A login that
+  cannot be inspected or read is reported with its fix and never replaced unasked.
+  The install step decides again under the broker lock just before writing, so a
+  login that became healthy meanwhile is kept.
+  `--force ACCOUNT` re-logs exactly that one account and selects no other. It sets the account directory to 0700 and runs exactly
   `CLAUDE_CONFIG_DIR=<staging> claude auth login` or
   `CODEX_HOME=<staging> codex login --device-auth` on your terminal, where
   `<staging>` is a fresh, empty 0700 directory under the root. The CLI never sees
