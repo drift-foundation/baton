@@ -2301,6 +2301,24 @@ class AllPhasesCompleteShowsOnlyItsOwnVerdict(unittest.TestCase):
             self.assertNotIn("DONE", text)
         self.assertEqual(doc, before, "interpretation must be pure")
 
+    def test_07A_the_READY_FOR_INTEGRATION_reason_names_the_candidate_bytes_command_with_the_jobs_display_id(self):
+        doc = self.snapshot(dict(self.VERDICT))
+        job = doc["jobs"][0]
+        work = job["stages"][0].get("work_id")
+        if work is None:
+            work = "9f4c835e-W12"
+            for stage in job["stages"]:
+                stage["work_id"] = work
+        reason = model.job_view(doc, job)["headline_reason"]
+        self.assertIn("`baton-v12-stack job candidate " + work + " --diff <file>`", reason)
+        doc["works"] = [dict(work_id=work, display_id="0AB")]
+        reason = model.job_view(doc, job)["headline_reason"]
+        self.assertIn("`baton-v12-stack job candidate 0AB --diff <file>`", reason)
+        self.assertTrue(reason.endswith("record the target commit once it is integrated."), reason)
+        for stage in job["stages"]:
+            stage.pop("work_id", None)
+        self.assertIn("job candidate J --diff <file>", model.job_view(doc, job)["headline_reason"])
+
     def test_an_accepted_verdict_whose_candidate_is_NOT_IMPORTABLE_falls_back_to_ALL_PHASES_COMPLETE(self):
         for importable in (False, None, "yes"):
             with self.subTest(importable=importable):

@@ -17,6 +17,8 @@ from .store import job_signature
 KIND = "job.integration-recorded"
 DECLINE_KIND = "job.integration-declined"
 MAX_REASON_CHARACTERS = 1000
+# The refusal when every phase finished without an accepted, importable verdict (07A reads it).
+NO_ACCEPTED = "has no accepted verdict on its retained, importable candidate"
 
 
 def operation_of(job_id):
@@ -69,7 +71,7 @@ def accepted_candidate(store, job_id, operations, control):
         from baton_v12.worker_manager import review_response
         review_response.retained_for_checkpoint(control, verdict["checkpoint_id"])
     if verdict is None or verdict["disposition"] != "accepted" or verdict["importable"] is not True:
-        _refuse(f"Job {job_id} has no accepted verdict on its retained, importable candidate")
+        _refuse(f"Job {job_id} {NO_ACCEPTED}")
     return phases, verdict
 
 

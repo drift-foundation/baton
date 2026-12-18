@@ -4,6 +4,7 @@ The installer fixture supplies an inert runtime; no provider or engine runs.
 Capture, nomination and mark-done are the real owner operations.
 """
 import io
+import re
 import os
 import unittest
 import json
@@ -674,8 +675,9 @@ class JobFinish(JobArchiveCase):
         self.assertEqual((answer["result"], answer["archived"]), ("already closed", True))
         self.assert_archived()
 
-    def candidate(self, subject):
-        """A Run with an accepted candidate (simulated readers) and its bytes landed on main."""
+    def candidate(self, subject, rename=False):
+        """A Run with an accepted candidate (simulated readers) and its bytes landed on main.
+        07A: `rename` also moves a file in the candidate, so Git's default diff detects a rename."""
         import shutil
         from unittest import mock
         from baton_v12.checkpoint_profiles import GIT_PROFILE
@@ -687,14 +689,22 @@ class JobFinish(JobArchiveCase):
         line = Path(self.root, "line")
         shutil.rmtree(line, ignore_errors=True)
         self.git(self.source, "clone", "-q", str(self.source), str(line))
+        paths = ["reviewed.txt"]
+        if rename:
+            Path(line, "moved-from.txt").write_text("".join("line %d of a file the candidate renames\n" % at for at in range(200)))
+            self.git(line, "add", "-A")
+            self.git(line, "commit", "-qm", "before the candidate")
+            paths = ["moved-from.txt", "moved-to.txt", "reviewed.txt"]
         base = self.git(line, "rev-parse", "HEAD")
+        if rename:
+            self.git(line, "mv", "moved-from.txt", "moved-to.txt")
         Path(line, "reviewed.txt").write_text("reviewed bytes\n")
         self.git(line, "add", "-A")
         self.git(line, "commit", "-qm", "candidate")
         head = self.git(line, "rev-parse", "HEAD")
         self.git(line, "update-ref", "refs/checkpoints/reviewed", head)
         tree = self.git(line, "rev-parse", "HEAD^{tree}")
-        evidence = {"base": base, "head": head, "tree": tree, "paths": ["reviewed.txt"], "path_set_digest": digest(["reviewed.txt"]),
+        evidence = {"base": base, "head": head, "tree": tree, "paths": paths, "path_set_digest": digest(paths),
                     "profile": GIT_PROFILE, "reference": "refs/checkpoints/reviewed"}
         eligible = {"line_id": "line-a", "checkpoint_id": "checkpoint-a", "verdict_id": "verdict-a",
                     "checkpoint_digest": "sha256:retained", "evidence": evidence}
@@ -719,6 +729,220 @@ class JobFinish(JobArchiveCase):
 
     def job_id(self):
         return self.job
+
+    # 07A: `job candidate J --diff FILE` -- the accepted candidate's exact bytes, read-only.
+    def out_dir(self):
+        import tempfile
+        place = tempfile.mkdtemp(prefix="v12-07A-out-")
+        self.addCleanup(__import__("shutil").rmtree, place, True)
+        return Path(place)
+
+    def candidate_refused(self, target, *needles):
+        code, out, err = self.cmd("candidate", "--diff", str(target))
+        self.assertEqual((code, out), (2, ""), err)
+        for needle in ("nothing was written",) + needles:
+            self.assertIn(needle, err)
+        self.assertFalse(os.path.lexists(target))
+        return err
+
+    def assert_replace_fix(self, err):
+        """The complete recovery, in order: cancel, confirm shutdown, replace with a request id."""
+        cancel = "baton-v12-stack job cancel " + self.display(1) + " --run " + self.job + " --instance " + self.selector + " --reason REASON"
+        confirm = "baton-v12-stack job cancel-status " + self.display(1) + " --run " + self.job + " --instance " + self.selector
+        replace = "baton-v12-stack job replace-run " + self.display(1) + " --instance " + self.selector + " --expect-run " + self.job + " --request-id "
+        at = [err.index(one) for one in (cancel, confirm, replace)]
+        self.assertEqual(at, sorted(at), err)
+        self.assertRegex(err, re.escape(replace) + r"[0-9a-f-]{36} --reason REASON")
+        self.assertNotIn("READY FOR INTEGRATION", err)
+
+    def test_candidate_writes_exactly_gits_default_binary_diff_even_for_a_rename_new_file_mode_0600(self):
+        import hashlib
+        import stat
+        import subprocess
+        head, _ = self.candidate(None, rename=True)
+        line = Path(self.root, "line")
+        base = self.git(line, "rev-parse", head + "^")
+        refs = self.git(line, "for-each-ref")
+        target = self.out_dir() / "candidate.diff"
+        code, out, err = self.cmd("candidate", "--diff", str(target), "--json")
+        self.assertEqual(code, 0, err)
+        answer = json.loads(out)
+        expected = subprocess.run(["git", "-C", str(line), "diff", "--binary", base, head], check=True, capture_output=True,
+                                  env=dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")).stdout
+        self.assertIn(b"rename from moved-from.txt", expected)
+        self.assertEqual(target.read_bytes(), expected)
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+        self.assertEqual(answer["sha256"], hashlib.sha256(expected).hexdigest())
+        self.assertEqual((answer["base"], answer["head"], answer["paths"], answer["run"], answer["job"]),
+                         (base, head, ["moved-from.txt", "moved-to.txt", "reviewed.txt"], self.job, self.display(1)))
+        self.assertEqual((answer["author"], answer["trailers"]), ("Fixture <f@example.invalid>", []))
+        self.assertNotIn("bundle", answer)
+        self.assertEqual(self.git(line, "for-each-ref"), refs)
+        self.assertEqual([one.name for one in target.parent.iterdir()], ["candidate.diff"])
+        # The default output is labelled lines carrying the same facts.
+        again = target.parent / "again.diff"
+        code, out, err = self.cmd("candidate", "--diff", str(again))
+        self.assertEqual(code, 0, err)
+        for fact in ("base:     " + base, "head:     " + head, "author:   Fixture <f@example.invalid>", "  moved-to.txt",
+                     "sha256:   " + answer["sha256"]):
+            self.assertIn(fact, out.splitlines())
+        self.assertEqual(again.read_bytes(), expected)
+
+    def test_candidate_refuses_an_existing_file_and_a_file_inside_the_instance_writing_nothing(self):
+        self.candidate(None)
+        existing = self.out_dir() / "kept.diff"
+        existing.write_bytes(b"the owner's own bytes")
+        code, out, err = self.cmd("candidate", "--diff", str(existing))
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("choose a new file or remove " + str(existing), err)
+        self.assertEqual(existing.read_bytes(), b"the owner's own bytes")
+        inside = Path(self.selector).parent / "candidate.diff"
+        self.candidate_refused(inside, "is inside the instance directory")
+
+    def test_candidate_without_an_accepted_candidate_refuses_naming_what_to_wait_for(self):
+        self.start()
+        err = self.candidate_refused(self.out_dir() / "none.diff", "has no accepted candidate yet", "READY FOR INTEGRATION",
+                                     "baton-v12-stack job status " + self.display(1) + " --instance " + self.selector)
+        self.assertNotIn("replace-run", err)
+
+    def test_a_finished_run_whose_line_record_is_gone_refuses_with_the_replace_fix_not_a_wait(self):
+        from unittest import mock
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import job_integration
+        self.candidate(None)
+        missing = ContractRefusal("refused", "precondition", "Job " + self.job + " " + job_integration.NO_ACCEPTED)
+        with mock.patch.object(job_integration, "accepted_candidate", side_effect=missing):
+            err = self.candidate_refused(self.out_dir() / "x.diff", "finished without an accepted, importable candidate")
+        self.assert_replace_fix(err)
+
+    def test_an_accepted_candidate_whose_line_record_is_gone_refuses_with_the_replace_fix(self):
+        from unittest import mock
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.worker_manager import review_cycles
+        self.candidate(None)
+        with mock.patch.object(review_cycles, "integration_checkpoint",
+                               side_effect=ContractRefusal("refused", "precondition", "no development line 'line-a'")):
+            err = self.candidate_refused(self.out_dir() / "x.diff", "has no line record line-a holding it (no development line 'line-a')")
+        self.assert_replace_fix(err)
+
+    def assert_none_exit(self, err):
+        """Round 3: no safe recovery -- a structured none-exit (no command), never replace-run."""
+        from tools import job_observation
+        self.assertIn("\nNone: no supported command recovers this safely: ", "\n" + err)
+        self.assertNotIn(job_observation.COMMAND_FACT, err)
+        self.assertNotIn("replace-run", err)
+
+    def test_a_symlinked_or_gitless_line_repository_refuses_with_a_none_exit_and_never_discovers(self):
+        import shutil
+        from tools import job_finish
+        self.candidate(None)
+        line = Path(self.root, "line")
+        moved = Path(self.root, "line-real")
+        shutil.move(str(line), str(moved))
+        os.symlink(str(moved), str(line))
+        err = self.candidate_refused(self.out_dir() / "link.diff", "cannot be read from its line repository", "not a directory of its own")
+        self.assert_none_exit(err)
+        os.unlink(line)
+        shutil.move(str(moved), str(line))
+        # Without its own .git, host Git must not discover an enclosing repository.
+        if not Path(self.root, ".git").exists():
+            self.git(self.root, "init", "-q")
+        shutil.move(str(line / ".git"), str(Path(self.root, "line.git-aside")))
+        err = self.candidate_refused(self.out_dir() / "gitless.diff", "has no .git directory of its own")
+        self.assert_none_exit(err)
+        # The exits as data: one exit, its command None.
+        self.assertEqual([one["command"] for one in [job_finish._candidate_refusal("x", job_finish._no_recovery("y")).exits][0]], [None])
+
+    def test_a_deleted_line_repository_refuses_with_the_replace_fix(self):
+        import shutil
+        self.candidate(None)
+        shutil.rmtree(Path(self.root, "line"))
+        err = self.candidate_refused(self.out_dir() / "gone.diff", "cannot be read from its line repository", "is missing")
+        self.assert_replace_fix(err)
+
+    def test_the_callers_cwd_gitattributes_and_config_do_not_change_the_exported_bytes(self):
+        import subprocess
+        head, _ = self.candidate(None, rename=True)
+        line = Path(self.root, "line")
+        expected = subprocess.run(["git", "-C", str(line), "diff", "--binary", head + "^", head], check=True, capture_output=True,
+                                  env=dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")).stdout
+        self.assertIn(b"+reviewed bytes", expected)
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        # A caller cwd that marks everything binary, then one that names a textconv driver its own config defines.
+        for attributes, textconv in (("* -diff\n", None), ("* diff=evil\n", "tr a-z A-Z")):
+            with self.subTest(attributes=attributes):
+                caller = self.out_dir()
+                self.git(caller, "init", "-q")
+                Path(caller, ".gitattributes").write_text(attributes)
+                if textconv:
+                    self.git(caller, "config", "diff.evil.textconv", textconv)
+                os.chdir(caller)
+                target = self.out_dir() / "candidate.diff"
+                code, out, err = self.cmd("candidate", "--diff", str(target))
+                self.assertEqual(code, 0, err)
+                self.assertEqual(target.read_bytes(), expected)
+
+    def test_the_output_directory_swapped_for_a_link_into_the_instance_while_reading_is_refused(self):
+        from unittest import mock
+        from tools import job_finish
+        self.candidate(None)
+        parent = self.out_dir() / "out"
+        parent.mkdir()
+        aside = parent.parent / "out-aside"
+        home = Path(os.path.realpath(Path(self.selector).parent))
+        real = job_finish._line_git
+        swapped = []
+
+        def swap_then_read(*args, **kwargs):
+            if not swapped:
+                os.rename(parent, aside)
+                os.symlink(str(home), str(parent))
+                swapped.append(True)
+            return real(*args, **kwargs)
+        with mock.patch.object(job_finish, "_line_git", side_effect=swap_then_read):
+            err = self.candidate_refused(parent / "candidate.diff", "changed while the candidate was read")
+        self.assertFalse((home / "candidate.diff").exists())
+        self.assertEqual(list(aside.iterdir()), [])
+
+    def test_a_missing_or_unwritable_output_directory_refuses_naming_the_fix(self):
+        self.candidate(None)
+        missing = self.out_dir() / "not" / "yet"
+        err = self.candidate_refused(missing / "candidate.diff", "cannot be opened", "create it or choose a writable one",
+                                     "mkdir -p -- " + str(missing))
+        self.assertFalse(missing.exists())
+        if os.geteuid() != 0:
+            locked = self.out_dir() / "locked"
+            locked.mkdir()
+            locked.chmod(0o500)
+            self.addCleanup(locked.chmod, 0o700)
+            self.candidate_refused(locked / "candidate.diff", "is not writable; choose a writable one")
+
+    def test_job_status_json_names_ready_for_integration_and_the_candidate_command(self):
+        from unittest import mock
+        from baton_v12.job_manager import reading
+        from tests.job_manager.test_job_integration import verdict
+        self.candidate(None)
+        real = reading.read_status
+
+        def accepted(*args, **kwargs):
+            # Simulated as the readers above are: every phase finished and the review's verdict published.
+            document = real(*args, **kwargs)
+            for job in document["jobs"]:
+                job["work_dependencies"] = dict(job.get("work_dependencies") or {}, open=True, state="prerequisites complete")
+                for stage in job["stages"]:
+                    stage["gates"] = [dict(gate, open=True, state="completed") for gate in stage.get("gates") or ()]
+                    stage["state"] = "completed"
+                    stage["attempt_id"] = stage.get("attempt_id") or "attempt-" + stage["kind"]
+                    if stage["kind"] == "review":
+                        stage["review_verdict"] = verdict(attempt_id=stage["attempt_id"], importable=True)
+            return document
+        with mock.patch.object(reading, "read_status", side_effect=accepted):
+            code, out, err = self.stack("job", "status", self.display(1), "--instance", self.selector)
+        self.assertEqual(code, 0, err)
+        runs = json.loads(out)["runs"]
+        self.assertEqual([(one["run"], one["headline"]) for one in runs], [(self.job, "READY FOR INTEGRATION")])
+        self.assertIn("`baton-v12-stack job candidate " + self.display(1) + " --diff <file>`", runs[0]["reason"])
 
     def test_an_accepted_candidate_not_found_on_main_refuses_naming_commit(self):
         self.candidate(None)

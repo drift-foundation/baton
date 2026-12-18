@@ -19,7 +19,7 @@ and `attempt logs|diagnostics`. The second step (S6b) put every Job verb on
 `job VERB J`, where J is the Job's display ID (or full `<8 hex>-W<n>` ID) as
 the first operand: `job list|status|label|unlabel|labels|tag|untag|tags|discussion`,
 `job thread open|post`, `job prerequisite add|remove`, `job prerequisites|dependents`,
-`job record bind|read|cite|verify`, `job decisions|approve|reject|integrated|satisfied-elsewhere|close`,
+`job record bind|read|cite|verify`, `job decisions|candidate|approve|reject|integrated|satisfied-elsewhere|close`,
 `job create [--schedule]|revise|submit|schedule`, and the Run verbs that act on the Job's
 current Run: `job mark-done|cancel|cancel-status|take-manual-control|record-integration|decline-integration`.
 A Run UUID is never accepted where J goes; the refusal names the Job that owns
@@ -178,6 +178,31 @@ Job still has open; only a Run with live worker stages blocks it:
 
 ```sh
 baton-v12-stack job archive <J>
+```
+
+A Job READY FOR INTEGRATION has an accepted candidate; status, the TUI and
+`job status <J>` (its `runs` member) name the command that hands over its bytes.
+`job candidate <J> --diff <file>` is read-only: it finds the candidate from the
+Job's records (the accepted review verdict and the line repository its
+checkpoint record names, opened only as Baton's own line repository), creates
+`<file>` new with mode 0600 holding exactly `git diff --binary <base> <head>`
+(Git's defaults), and prints the base, head, author, trailers, the changed
+paths (checked against the retained path set) and the file's sha256; `--json`
+prints one document instead. Git runs with its working directory and work tree
+pinned to the line repository, so nothing in the caller's directory changes the
+bytes. It refuses, writing nothing, when `<file>` already exists (choose a new
+file or remove it), when its directory is missing or not writable (create it or
+choose a writable one), lies inside the instance directory, or changes while
+the candidate is read; while the Run has no accepted candidate yet (it names
+`job status <J>`); when the Run finished without one, or its line record or line
+repository is gone (it names `job cancel`, `job cancel-status` and
+`job replace-run`, in that order); and, naming no command, when the line
+repository is a symbolic link, has no `.git` of its own or no longer holds the
+recorded candidate, since a replacement Run would reopen it.
+Its instance defaults to the command's own installed instance.
+
+```sh
+baton-v12-stack job candidate <J> --diff /tmp/candidate.diff
 ```
 
 The owner's usual command once a fix is committed on main is `job finish`,

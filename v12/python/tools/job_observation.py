@@ -512,7 +512,7 @@ def decision_actions(job, phases):
 ANALYSIS_FAILED = "failure reason unknown (analysis failed: %s)"
 
 
-def _job_headline(job, phases):
+def _job_headline(job, phases, display=None):
     if job.get("successful_done"):
         return "DONE", "owner marked successful"
     superseded = _mapping(job.get("superseded"))
@@ -709,8 +709,10 @@ def _job_headline(job, phases):
             # M386422: the exact current, retained and importable candidate
             # has its matching accepted verdict, and every higher-priority
             # hold was answered above.
+            # 07A: the command that writes the candidate's exact bytes is named here.
             return READY_FOR_INTEGRATION, ("Accepted candidate " + _status_text(verdict.get("head_object")) + " on "
-                                           + _status_text(verdict["checkpoint_id"]) + "; record the target commit once it is integrated.")
+                                           + _status_text(verdict["checkpoint_id"]) + "; write its diff with `"
+                                           + candidate_command(display) + "`; record the target commit once it is integrated.")
         if verdict is not None and verdict.get("retained_evidence_fault"):
             # 00G: this Job's retained response evidence is damaged; the
             # candidate is not importable until it is restored or replaced.
@@ -733,6 +735,18 @@ def _job_headline(job, phases):
 
 ALL_PHASES_COMPLETE = "ALL PHASES COMPLETE"
 READY_FOR_INTEGRATION = "READY FOR INTEGRATION"
+
+
+def job_display(document, job):
+    """The Job's display ID (else its full ID) for a Run row, from the snapshot's Jobs; None when unknown."""
+    work = next((stage.get("work_id") for stage in _rows(_mapping(job).get("stages")) if type(stage.get("work_id")) is str), None)
+    held = next((one for one in _rows(_mapping(document).get("works")) if one.get("work_id") == work), None) if work else None
+    return (held or {}).get("display_id") or work
+
+
+def candidate_command(display):
+    """07A: the read-only owner command that writes a READY FOR INTEGRATION candidate's exact diff."""
+    return "baton-v12-stack job candidate " + (_status_text(display) if display else "J") + " --diff <file>"
 DONE = "DONE"
 
 
@@ -3407,7 +3421,7 @@ def job_view(document, job, *, labels=None, fault_sentence=None):
     count = sum(phase["attempt_count"] for phase in phases if phase["state"] in _STATUS_STAGE_STATES and phase["state"] not in TERMINAL_STATES)
     if _mapping(job.get("cancellation")).get("shutdown") == "complete":
         count = 0
-    headline, reason = _job_headline(job, phases)
+    headline, reason = _job_headline(job, phases, display=job_display(document, job))
     actions = decision_actions(job, phases)
     if phases:
         for action in actions:

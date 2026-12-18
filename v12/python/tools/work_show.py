@@ -73,6 +73,26 @@ def _tiers(jobs, job_ids):
             and "no_progress_rounds" in job["cost_tier"]]
 
 
+def _headlines(selected, places, job_ids, clock):
+    """07A: [{run, headline, reason}] of these Runs, from the read status and the TUI use
+    (`read_status` and `job_observation.job_view`), so a READY FOR INTEGRATION Run names
+    `job candidate J --diff <file>` here exactly as it does there."""
+    from baton_v12.job_manager.reading import read_status
+    from tools import job_observation
+    try:
+        document = read_status(selected["job_store"], authority_uuid=selected["authority_uuid"], incarnation="work-show-status",
+                               clock=clock, control_store=selected["control_store"], authority_store=places["authority_store"],
+                               job_ids=list(job_ids))
+    except Exception as failure:                              # noqa: BLE001
+        return [dict(headline="UNKNOWN", reason="this Job's Run status could not be read: " + str(getattr(failure, "message", failure)))]
+    found = []
+    for job in document.get("jobs", ()):
+        if job.get("job_id") in job_ids:
+            seen = job_observation.job_view(document, job)
+            found.append(dict(run=job["job_id"], headline=seen["headline"], reason=seen["headline_reason"]))
+    return found
+
+
 def main(argv):
     """Installed read-only capture/selection recovery view; no backlog polling."""
     from baton_v12.authority import Authority
@@ -106,8 +126,10 @@ def main(argv):
             current, unread = [], str(getattr(failure, "message", None) or failure) or type(failure).__name__
     nomination = result["nomination"]
     if nomination is not None or current:
+        instant = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        clock = lambda: instant                              # noqa: E731 -- one instant for the whole read
         with JobStore.open_readonly(selected["job_store"], authority_uuid=selected["authority_uuid"],
-                                   incarnation="work-show", clock=lambda: datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")) as jobs:
+                                   incarnation="work-show", clock=clock) as jobs:
             if nomination is not None:
                 job_id = nomination["selection"]["job_id"]
                 result["retained_request"] = creation_requests.retained_request(jobs, job_id)
@@ -122,6 +144,7 @@ def main(argv):
             admitted = [run for run in current if creation.created_job_of(jobs, run) is not None]
             result["waiting"] = _waiting(jobs, admitted) if admitted else []
             result["cost_tier"] = _tiers(jobs, admitted) if admitted else []
+        result["runs"] = _headlines(selected, places, admitted, clock) if admitted else []
     if unread is not None:
         result["waiting"] = _selection_unknown(args.instance, unread)
     if nomination is None:

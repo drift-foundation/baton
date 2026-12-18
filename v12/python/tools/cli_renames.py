@@ -198,6 +198,10 @@ _JOB = tuple(Rename(old, new, purpose, handler, extra, slot, "--work" if slot el
            "tools.job_finish:restore", (), "pin", "--job"),
     Rename(("disposition", "pending"), ("job", "decisions"), "What owner act is due on one Job, agreeing with its status.",
            "tools.job_finish:decisions", (), "pin", "--work", (("--authority-store", None), ("--authority-uuid", None))),
+    # 07A: the accepted candidate's exact bytes, read-only. A new verb.
+    Rename((), ("job", "candidate"),
+           "Write the accepted candidate's exact diff to a file (--diff FILE); print its base, head, author, trailers, paths and sha256.",
+           "tools.job_finish:candidate", (), "pin"),
 )
 # Old spellings whose `--job` named the JOB (not a Run).
 JOB_VALUED = {("manager", "archive-work"), ("manager", "restore-work")}

@@ -1,10 +1,14 @@
-"""`job finish J`, `job archive J`, `job restore J` and `job decisions J`:
-the Job ID is the whole command (059, owner ruling 2026-12-16).
+"""`job finish J`, `job archive J`, `job restore J`, `job decisions J` and
+`job candidate J --diff FILE`: the Job ID is the whole command (059, owner
+ruling 2026-12-16; 07A).
 
     job finish J     record the Job's outcome from what is on main, then archive it
     job archive J    hide a Job with a terminal outcome, and its Runs (ends its host Runs)
     job restore J    bring an archived Job and its Runs back
     job decisions J  what owner act is due on the Job, agreeing with status
+    job candidate J --diff FILE
+                     write the accepted candidate's `git diff --binary base head`
+                     to FILE; print base, head, author, trailers, paths, sha256
 
 Defaults: the instance is the command's own instance (--instance overrides);
 the participant is the installed owner binding; a request id is generated and
@@ -36,7 +40,7 @@ import uuid
 
 from tools import cli_renames, command_errors
 
-VERBS = ("finish", "archive", "restore", "decisions")
+VERBS = ("finish", "archive", "restore", "decisions", "candidate")
 _TRAILER = re.compile(r"\(([^()]*)\)\s*$")
 _FULL = re.compile(r"(?<![0-9a-f])([0-9a-f]{40}|[0-9a-f]{64})(?![0-9a-f])")
 _SHORT = re.compile(r"(?<![0-9A-Za-z])([0-9a-f]{7,39})(?![0-9A-Za-z])")
@@ -58,7 +62,7 @@ def _refuse(message):
 def parser_for(verb):
     parser = command_errors.ArgumentParser(prog=cli_renames.spelled(["job", verb]), description=_DESCRIPTIONS[verb])
     parser.add_argument("--instance", default=None, help="instance.json selector (default: this command's own instance)")
-    if verb != "decisions":
+    if verb not in ("decisions", "candidate"):
         command_errors.request_id(parser, dest="operation_id")
         parser.add_argument("--json", action="store_true", help="print the JSON receipt instead of one human line")
     if verb == "finish":
@@ -73,6 +77,11 @@ def parser_for(verb):
         parser.add_argument("--rationale", default=None, help="why the Job closes (default: composed from the commit)")
     if verb == "decisions":
         parser.add_argument("--participant", default=None, help="also report which owner acts this participant holds")
+    if verb == "candidate":
+        parser.add_argument("--diff", required=True, metavar="FILE",
+                            help="a NEW file outside the instance directory to receive `git diff --binary base head` of "
+                                 "the accepted candidate (mode 0600; an existing file is refused)")
+        parser.add_argument("--json", action="store_true", help="print one JSON document instead of labelled lines")
     return parser
 
 
@@ -81,6 +90,7 @@ _DESCRIPTIONS = {
     "archive": "Hide a Job with a terminal outcome, and all its Runs; ends its MANUAL host Runs. Restore brings them back.",
     "restore": "Bring an archived Job and all its Runs back to the default view; reopens nothing.",
     "decisions": "What owner act is due on one Job, agreeing with its status.",
+    "candidate": "Write the accepted candidate's exact diff to a file (read-only); print its base, head, author, trailers, paths and sha256.",
 }
 
 
@@ -620,13 +630,261 @@ def decisions(pin, rest, *, authority, selector, clock=None):
             elif verdict is not None:
                 answer["owner_action"] = disposition_command.INTEGRATION_DUE
                 answer["due"] = ("Run " + run + " has accepted candidate " + verdict["head_object"] + " (status: READY FOR "
-                                 "INTEGRATION); commit it on main, then `" + cli_renames.spelled(["job", "finish", job])
+                                 "INTEGRATION); write its diff with `" + cli_renames.spelled(["job", "candidate", job, "--diff", "<file>"])
+                                 + "`, commit it on main, then `" + cli_renames.spelled(["job", "finish", job])
                                  + "` records the integration and archives the Job")
     print(json.dumps(answer, indent=2, sort_keys=True))
     return 0
 
 
+# -- candidate ----------------------------------------------------------------
+
+def _candidate_refusal(message, exits):
+    """A usage refusal (exit 2) carrying its fix commands as data (`{label, command, text, fill?}`;
+    a `None` command is a none-exit), printed whole under it. Nothing has been written."""
+    from baton_v12.worker_manager.integration_retirement import _exit
+    refusal = command_errors.CommandRefusal(message + "; nothing was written")
+    refusal.exits = [_exit(*one) for one in exits]
+    return refusal
+
+
+def _replace_exits(job, run, instance):
+    """The supported recovery when the candidate's bytes are gone, in order: cancel the Run, confirm
+    its shutdown, then replace it (a fresh Run from the Job's original base, 06O rule D)."""
+    return [("Cancel", [cli_renames.COMMAND, "job", "cancel", job, "--run", run, *instance, "--reason", "REASON"],
+             "first, cancel the Run whose candidate is gone", ["REASON"]),
+            ("Confirm", [cli_renames.COMMAND, "job", "cancel-status", job, "--run", run, *instance],
+             "then wait until this reports shutdown complete"),
+            ("Replace", [cli_renames.COMMAND, "job", "replace-run", job, *instance, "--expect-run", run,
+                         "--request-id", str(uuid.uuid4()), "--reason", "REASON"],
+             "then run the Job again from its original base for a fresh candidate", ["REASON"])]
+
+
+def _no_recovery(why):
+    """A structured none-exit: no supported command recovers this safely (a replacement Run would
+    reopen the same rejected line repository)."""
+    return [("None", None, "no supported command recovers this safely: " + why + "; report it as a line custody fault")]
+
+
+def _line_repository(line_path):
+    """`(work tree, git dir, None, None)` for Baton's own line repository (06O `checkpoint_profiles._own`),
+    or `(None, None, why, recoverable)`. Only an ABSENT repository is recoverable (a replacement Run
+    starts fresh, 06O rule D); a symbolic link, a non-directory or a repository without its own `.git`
+    directory is refused unrecoverable, and host Git never discovers an enclosing repository."""
+    import os
+    from baton_v12 import checkpoint_profiles
+    from baton_v12.worker_manager import review_cycles
+    try:
+        repository = checkpoint_profiles._own(review_cycles.line_git(line_path))
+    except Exception as refused:                              # noqa: BLE001 -- 06O rule D: no Baton-made repository
+        return None, None, str(refused).split(". Fix:", 1)[0], True
+    if type(repository) is not str or not os.path.lexists(repository):
+        return None, None, "the line repository " + str(repository) + " is missing", True
+    if os.path.islink(repository) or not os.path.isdir(repository):
+        return None, None, "the line repository " + repository + " is not a directory of its own", False
+    git_dir = os.path.join(repository, ".git")
+    if os.path.islink(git_dir) or not os.path.isdir(git_dir):
+        return None, None, "the line repository " + repository + " has no .git directory of its own", False
+    return repository, git_dir, None, None
+
+
+def _line_git(repository, git_dir, *argv):
+    """THE ONE RUNNER for every host Git read this command makes (07A round 3): 06O's fixed host
+    environment plus an explicit GIT_DIR and GIT_WORK_TREE, run with cwd at the verified line
+    repository, so no caller file (cwd, .gitattributes, config) can influence the bytes. Stdout
+    bytes, or None on failure."""
+    from baton_v12 import host_git
+    environment = host_git.environment(GIT_DIR=git_dir, GIT_WORK_TREE=repository, GIT_OPTIONAL_LOCKS="0",
+                                       GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
+    done = subprocess.run(["git", "--no-replace-objects", *argv], cwd=repository, env=environment, capture_output=True, timeout=120)
+    return done.stdout if done.returncode == 0 else None
+
+
+def _output_directory(parent):
+    """Open `parent` once, component by component with O_DIRECTORY|O_NOFOLLOW from `/`; its fd and the
+    real path the kernel reports for that fd, or (None, OSError)."""
+    import os
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in [one for one in parent.split(os.sep) if one]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd, os.readlink("/proc/self/fd/" + str(fd))
+    except OSError as failure:
+        os.close(fd)
+        return None, failure
+
+
+def _inside(home, place):
+    import os
+    return os.path.commonpath([home, place]) == home
+
+
+def _write_new(directory, name, data):
+    """Create `name` new in the open directory (O_CREAT|O_EXCL|O_NOFOLLOW, mode 0600) holding `data`."""
+    import os
+    descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(descriptor, "wb") as out:
+            out.write(data)
+    except BaseException:
+        os.unlink(name, dir_fd=directory)
+        raise
+
+
+def candidate(pin, rest, *, authority, selector, clock=None):
+    """`job candidate J --diff FILE`: the accepted candidate's exact bytes (07A).
+
+    Read-only. The candidate is the one status shows READY FOR INTEGRATION
+    (`run_state`); its line repository is the one its retained checkpoint
+    record names (`review_cycles.integration_checkpoint` / `line_of`), opened
+    only as 06O opens it -- never a directory search -- and read only through
+    `_line_git`. FILE's directory is opened once, checked outside the instance
+    by its descriptor, and FILE is created new relative to it, mode 0600;
+    every refusal writes nothing."""
+    import os
+    args = parser_for("candidate").parse_args(rest)
+    directory, held = _open_output(args, pin, selector)
+    try:
+        return _candidate(pin, selector, args, directory, held, clock)
+    finally:
+        os.close(directory)
+
+
+def _open_output(args, pin, selector):
+    """The output directory's fd and its real path, refused (naming the fix) when missing, unwritable,
+    inside the instance, or when FILE already exists."""
+    import os
+    job = pin.display_id or pin.work_id
+    instance = ["--instance", selector["path"]]
+    again = [cli_renames.COMMAND, "job", "candidate", job, *instance, "--diff", "FILE"]
+    name = os.path.basename(args.diff)
+    parent = os.path.realpath(os.path.dirname(os.path.abspath(args.diff)))
+    home = os.path.realpath(selector["destination"])
+    if not name or name in (".", ".."):
+        raise _candidate_refusal("--diff " + args.diff + " names a directory, not a file", [("New file", again, "writes the diff to a new file", ["FILE"])])
+    directory, held = _output_directory(parent)
+    if directory is None:
+        raise _candidate_refusal("the directory " + parent + " for --diff cannot be opened (" + (held.strerror or str(held)) + "); create it or choose "
+                                 "a writable one", [("Create", ["mkdir", "-p", "--", parent], "creates the directory, then rerun this command"),
+                                                    ("Elsewhere", again, "writes the diff to a new file in a writable directory", ["FILE"])])
+    try:
+        if _inside(home, held):
+            raise _candidate_refusal("--diff " + args.diff + " is inside the instance directory " + home + "; name a file outside it",
+                                     [("Outside", again, "writes the diff outside the instance", ["FILE"])])
+        if not os.access(held, os.W_OK):
+            raise _candidate_refusal("the directory " + held + " for --diff is not writable; choose a writable one",
+                                     [("Elsewhere", again, "writes the diff to a new file in a writable directory", ["FILE"])])
+        try:
+            os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            target = os.path.join(held, name)
+            raise _candidate_refusal("--diff " + target + " already exists; choose a new file or remove " + target,
+                                     [("New file", again, "writes the diff to a new file", ["FILE"])])
+    except BaseException:
+        os.close(directory)
+        raise
+    return directory, held
+
+
+def _candidate(pin, selector, args, directory, held_directory, clock):
+    import hashlib
+    import os
+    from baton_v12.contracts import ContractRefusal
+    from baton_v12.job_manager import job_integration
+    from baton_v12.worker_manager import ControlStore, review_cycles
+    from tools import job_command
+    clock = clock or _clock()
+    job = pin.display_id or pin.work_id
+    instance = ["--instance", selector["path"]]
+    again = [cli_renames.COMMAND, "job", "candidate", job, *instance, "--diff", "FILE"]
+    name = os.path.basename(args.diff)
+    target = os.path.join(held_directory, name)
+    status = ("Wait", [cli_renames.COMMAND, "job", "status", job, *instance],
+              "shows READY FOR INTEGRATION once the review accepts a candidate; rerun this command then")
+    runs = job_command.runs_of(pin, selector, clock=clock)
+    run = pin.selected_run or (runs["stage"][0] if len(runs["stage"]) == 1 else None)
+    if run is None or run not in runs["stage"]:
+        raise _candidate_refusal("Job " + job + " has no selected scheduled Run (" + str(len(runs["stage"])) + " scheduled Runs), so it has "
+                                 "no Baton candidate", [("None", None, "no command produces a candidate for a Job without a selected "
+                                                         "scheduled Run; a host fix is finished with `job finish`")])
+    verdict, why, _disposition = run_state(selector, run, clock)
+    if verdict is None and job_integration.NO_ACCEPTED in why:
+        # Every phase finished, yet no accepted, importable verdict holds (a missing line record reads the
+        # same): nothing will make one appear, so waiting is no fix.
+        raise _candidate_refusal("Job " + job + "'s Run " + run + " finished without an accepted, importable candidate (" + why + ")",
+                                 _replace_exits(job, run, instance))
+    if verdict is None:
+        raise _candidate_refusal("Job " + job + "'s Run " + run + " has no accepted candidate yet (" + why + "); wait until `"
+                                 + cli_renames.spelled(["job", "status", job]) + "` shows READY FOR INTEGRATION", [status])
+    head, base = verdict["head_object"], verdict["base_object"]
+    with ControlStore.open_readonly(selector["control_store"], incarnation="job-candidate-reader", clock=clock) as control:
+        try:
+            eligible = review_cycles.integration_checkpoint(control, verdict["line_id"])
+            line = review_cycles.line_of(control, verdict["line_id"])
+        except ContractRefusal as refusal:
+            eligible, line, why = None, None, refusal.message
+        else:
+            why = "its line has no accepted checkpoint eligible for integration"
+    evidence = (eligible or {}).get("evidence") or {}
+    if eligible is None or eligible.get("checkpoint_id") != verdict["checkpoint_id"] or evidence.get("head") != head or evidence.get("base") != base:
+        raise _candidate_refusal("Job " + job + "'s accepted candidate " + head + " has no line record " + verdict["line_id"] + " holding it ("
+                                 + why + "), so its bytes cannot be read", _replace_exits(job, run, instance))
+    repository, git_dir, why, recoverable = _line_repository(line["line_path"])
+    if repository is None:
+        raise _candidate_refusal("Job " + job + "'s accepted candidate " + head + " cannot be read from its line repository (" + why + ")",
+                                 _replace_exits(job, run, instance) if recoverable else _no_recovery(why))
+    held = _line_git(repository, git_dir, "rev-parse", "--verify", "--quiet", evidence["reference"])
+    tree = _line_git(repository, git_dir, "rev-parse", "--verify", "--quiet", head + "^{tree}") if held else None
+    if held is None or held.decode().strip() != head or tree is None or tree.decode().strip() != verdict["tree_object"]:
+        why = "reference " + evidence["reference"] + " or the reviewed tree is not held as recorded in " + repository
+        raise _candidate_refusal("Job " + job + "'s accepted candidate " + head + " cannot be read from its line repository (" + why + ")",
+                                 _no_recovery(why))
+    names = _line_git(repository, git_dir, "diff", "--name-only", "-z", "--no-renames", base, head)
+    diff = _line_git(repository, git_dir, "diff", "--binary", base, head)
+    shown = _line_git(repository, git_dir, "show", "-s", "--format=%an <%ae>%x00%(trailers:only,unfold)", head)
+    paths = sorted(one.decode("utf-8", "surrogateescape") for one in (names or b"").split(b"\0") if one)
+    if diff is None or shown is None or paths != sorted(evidence.get("paths") or []):
+        why = "the path set or commit in " + repository + " does not match the retained record"
+        raise _candidate_refusal("Job " + job + "'s accepted candidate " + head + " cannot be read as recorded (" + why + ")", _no_recovery(why))
+    # The directory was opened before Git ran; its path must still name that same directory, outside the instance.
+    home = os.path.realpath(selector["destination"])
+    try:
+        now = os.stat(os.path.dirname(os.path.abspath(args.diff)))
+    except OSError:
+        now = None
+    opened = os.fstat(directory)
+    if now is None or (now.st_dev, now.st_ino) != (opened.st_dev, opened.st_ino) or _inside(home, os.readlink("/proc/self/fd/" + str(directory))):
+        raise _candidate_refusal("the directory of --diff " + args.diff + " changed while the candidate was read", [
+            ("Again", again, "writes the diff to a new file in a directory nobody else is changing", ["FILE"])])
+    try:
+        _write_new(directory, name, diff)
+    except FileExistsError:
+        raise _candidate_refusal("--diff " + target + " already exists; choose a new file or remove " + target,
+                                 [("New file", again, "writes the diff to a new file", ["FILE"])]) from None
+    except PermissionError:
+        raise _candidate_refusal("the directory " + held_directory + " for --diff is not writable; choose a writable one",
+                                 [("Elsewhere", again, "writes the diff to a new file in a writable directory", ["FILE"])]) from None
+    author, _, trailers = shown.decode("utf-8", "replace").partition("\0")
+    answer = dict(job=job, run=run, checkpoint=verdict["checkpoint_id"], line=verdict["line_id"], base=base, head=head,
+                  author=author.strip(), trailers=[one for one in trailers.splitlines() if one.strip()], paths=paths,
+                  diff=target, sha256=hashlib.sha256(diff).hexdigest(), bytes=len(diff))
+    if args.json:
+        print(json.dumps(answer, sort_keys=True))
+        return 0
+    lines = ["Job " + job + " Run " + run + ": accepted candidate on " + answer["checkpoint"],
+             "base:     " + base, "head:     " + head, "author:   " + answer["author"]]
+    lines += ["trailer:  " + one for one in answer["trailers"]]
+    lines += ["paths:    " + str(len(paths))] + ["  " + one for one in paths]
+    lines += ["diff:     " + target + " (" + str(answer["bytes"]) + " bytes, mode 0600)", "sha256:   " + answer["sha256"]]
+    print("\n".join(lines))
+    return 0
+
+
 def main(argv=None):
-    """`job finish|archive|restore|decisions J ...` through the installed router."""
+    """`job finish|archive|restore|decisions|candidate J ...` through the installed router."""
     from tools import stack_command
     return stack_command.cli(["job", *(sys.argv[1:] if argv is None else argv)])
