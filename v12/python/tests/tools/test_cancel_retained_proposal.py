@@ -41,12 +41,6 @@ class RetainedProposalCancellation(unittest.TestCase):
         scenario(case, safety=True)
 
 
-    def test_incomplete_bundle_sealed_before_cancellation_holds_across_restart(self):
-        case = providers.CodexToClaude()
-        self.addCleanup(case.doCleanups)
-        case.setUp()
-        scenario(case, incomplete=True)
-
 
 class HeldUnableWriterOwnership(unittest.TestCase):
     """Work 03U round 3: a writer is left to the held-unable cancellation ONLY
@@ -155,7 +149,7 @@ class ProviderTimeoutConclusion(unittest.TestCase):
             self.assertIsNone(review_driver._held_before_ending(control, attempt, writer_id=held["writer_id"], retention_policy_digest=policy))
 
 
-def scenario(self, *, safety=False, incomplete=False, shallow=False, owner_settled=False, interrupted_settlement=False, after_settlement=None, after_destroyed=None):
+def scenario(self, *, safety=False, shallow=False, owner_settled=False, interrupted_settlement=False, after_settlement=None, after_destroyed=None):
     from baton_v12.job_manager import cancellation, ending, scheduler, status, JobStore
     from baton_v12.worker_manager import frozen_output_of, intake, review_cycles, attempts, tokens, ControlStore
     from tools import stage_execution
@@ -199,18 +193,6 @@ def scenario(self, *, safety=False, incomplete=False, shallow=False, owner_settl
             return run(argv, **opts)
         return invoke
 
-    if incomplete:
-        import claude_agent
-        publish = claude_agent.ClaudeAgent._publish_line
-
-        def publish_incomplete(agent, proposal, *args, **kwargs):
-            publish(agent, proposal, *args, **kwargs)
-            bundle = Path(proposal, claude_agent.BUNDLE)
-            header, separator, pack = bundle.read_bytes().partition(b"\n\n")
-            self.assertTrue(pack.startswith(b"PACK"))
-            bundle.write_bytes(header + separator + pack[:12])
-
-        self.enterContext(mock.patch.object(claude_agent.ClaudeAgent, "_publish_line", publish_incomplete))
     with mock.patch.object(self, "provider", failing_provider):
         self.turn(control, "implementation", attempt, self.mounted(composed, "implementation", attempt))
     sweep(job, composed, now=fixtures.NOW)
@@ -233,8 +215,11 @@ def scenario(self, *, safety=False, incomplete=False, shallow=False, owner_settl
     from baton_v12.worker_manager import manifests
     manifest = manifests.load_manifest(control, frozen["manifest_digest"], "resultManifest")
     proposal = next(o for o in manifest["outputs"] if o["type"] == "git-change-proposal")
-    claim = proposal["result_metadata"]["baton.git-proposal/1"]
-    self.assertNotEqual(claim["head"], review_cycles.checkpoint_of(control, verdict["checkpoint_id"])["head_object"])
+    # 06R (FILE-6): the timed-out turn's files are Baton's commit, which is not
+    # the reviewed checkpoint's head.
+    from baton_v12.job_manager.failure_analysis import baton_line_repository
+    baton_head = self.vcs("-C", baton_line_repository(control, attempt)[1], "rev-parse", "HEAD").strip()
+    self.assertNotEqual(baton_head, review_cycles.checkpoint_of(control, verdict["checkpoint_id"])["head_object"])
     artifact_bytes = {a["custody_locator"]: {str(p.relative_to(a["custody_locator"][7:])): p.read_bytes()
         for p in Path(a["custody_locator"][7:]).rglob("*") if p.is_file()} for a in receipt["artifacts"]}
     result = json.loads((Path(proposal["artifact"]["locator"][7:]) / "result.json").read_bytes())
@@ -324,7 +309,7 @@ def scenario(self, *, safety=False, incomplete=False, shallow=False, owner_settl
         self.assertEqual(scheduler.allocation_of(job, attempt)["allocation_state"], "released")
         line = review_cycles.line_of(control, verdict["line_id"])
         self.assertEqual(line["current_checkpoint_id"], verdict["checkpoint_id"])
-        self.assertEqual(self.worker_of(composed, "implementation").stage.deployment.profile.head_of(line["line_path"]), claim["head"])
+        self.assertEqual(self.worker_of(composed, "implementation").stage.deployment.profile.head_of(line["line_path"]), baton_head)
         from baton_v12.integration import driver
         self.assertIsNone(driver.publication_for_attempt(control, attempt_id=attempt))
         from tools import job_observation
@@ -356,16 +341,6 @@ def scenario(self, *, safety=False, incomplete=False, shallow=False, owner_settl
         self.assertEqual(cancel_status()["targets"][0]["state"], "ending-in-progress")
         restart()
     uncertain = False
-    if incomplete:
-        for _ in range(2):
-            report = sweep(job, composed, now=fixtures.NOW)
-            self.assertIn("retained proposal unpack", str(report["spoken"]))
-            self.assertEqual(review_cycles.writer_of(control, writer)["state"], "active")
-            self.assertEqual(scheduler.allocation_of(job, attempt)["allocation_state"], "reserved")
-            self.assertFalse(tokens.token_of(control, domain, gen)["returned"])
-            self.assertIsNone(ending.settlement_of(job, alloc["stage_id"], alloc["episode"]))
-            restart()
-        return
     if safety:
         from baton_v12.job_manager import review_driver
         from baton_v12.worker_manager import answered_recovery
@@ -439,41 +414,22 @@ def scenario(self, *, safety=False, incomplete=False, shallow=False, owner_settl
             return value
         with mock.patch.object(review_driver, "intake_receipt_of", side_effect=wrong_custody):
             refused("custody receipt does not identify")
-        transport = Path(proposal["artifact"]["locator"][7:]) / claim["transport"]
-        original_bytes = transport.read_bytes()
-        mode = transport.stat().st_mode & 0o777
-        transport.chmod(mode | 0o200)
-        transport.write_bytes(original_bytes + b"damaged")
-        refused("custody bytes differ")
-        transport.write_bytes(original_bytes)
-        transport.chmod(mode)
         envelope = root / "output.json"
         original_envelope = envelope.read_bytes()
         envelope.write_bytes(b"{}")
         refused("schema")
         envelope.write_bytes(original_envelope)
-        self.vcs("-C", str(root), "commit", "--allow-empty", "-m", "unrecorded later head")
-        refused("differs from its retained proposal head")
-        self.vcs("-C", str(root), "reset", "--hard", claim["head"])
         # Change the format claim at the read boundary; the independently retained seal refuses it.
         original_load = review_driver.load_manifest
-        for changes, message in (({"head": "0" * 40}, "custody result differs"), ({"base": "0" * 40}, "base differs"),
-                                 ({"transport": "absent.bundle"}, "measured nothing there"), ({"extra": "unowned"}, "also carries extra")):
+        # 06R: the claim's legacy base/head/transport are never read, so only
+        # an undeclared member is refused.
+        for changes, message in (({"extra": "unowned"}, "also carries extra"),):
             altered = copy.deepcopy(manifest)
             next(o for o in altered["outputs"] if o["type"] == "git-change-proposal")["result_metadata"]["baton.git-proposal/1"].update(changes)
             def altered_load(store, key, kind):
                 return altered if key == frozen["manifest_digest"] else original_load(store, key, kind)
             with self.subTest(claim=changes), mock.patch.object(review_driver, "load_manifest", side_effect=altered_load):
                 refused(message)
-        profile = self.worker_of(composed, "implementation").stage.deployment.profile
-        wrong_bundle = str(Path(self.root, "wrong.bundle"))
-        entry = review_cycles.checkpoint_of(control, verdict["checkpoint_id"])["head_object"]
-        self.vcs("-C", str(root), "update-ref", "refs/heads/fixture-wrong", entry)
-        self.vcs("-C", str(root), "bundle", "create", wrong_bundle, claim["base"] + "..refs/heads/fixture-wrong")
-        self.vcs("-C", str(root), "update-ref", "-d", "refs/heads/fixture-wrong")
-        from baton_v12.source_profiles import ProfileRefusal
-        with self.assertRaisesRegex(ProfileRefusal, "bundle does not name"):
-            profile.verify_retained_proposal(str(root), wrong_bundle, base=claim["base"], entry=entry, head=claim["head"])
         restart()
     from baton_v12.contracts import ContractRefusal
     interrupted = ContractRefusal("unavailable", "transport", "simulated interruption before token return")

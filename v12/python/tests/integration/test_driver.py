@@ -993,8 +993,9 @@ class ProducerCase(unittest.TestCase):
                         "tree_digest": digest(entries)}
         self.artifact["content_digest"] = self.content["tree_digest"]
         self.artifact["bytes"] = self.content["total_bytes"]
-        self.claim = {"base": PRIVATE_BASE, "head": PRIVATE_HEAD,
-                      "transport": TRANSPORT, "recap": RECAP}
+        self.claim = {"recap": RECAP}
+        # 06R: Baton's commit, which the ending hands in; never the claim's.
+        self.candidate = {"base": PRIVATE_BASE, "head": PRIVATE_HEAD}
         self.publisher = LinePublisher(PRIVATE_BASE)
         # W112029: what this producer OBSERVED and what the deployment
         # REQUIRES, defaulted to agreement so a case that is about something
@@ -1038,7 +1039,8 @@ class ProducerCase(unittest.TestCase):
                     "participant": self.assignment["participant"],
                     "generation": self.assignment["generation"]})):
             return driver.retain_proposal(self.store, self.publisher,
-                                          attempt_id="attempt-1")
+                                          attempt_id="attempt-1",
+                                          candidate=self.candidate)
 
     def retained(self):
         return load_manifest(self.store, self.produced(), "proposalManifest")
@@ -1200,24 +1202,35 @@ class TheProducerRefusesWhatItCannotAccountFor(ProducerCase):
     def test_an_extra_or_missing_claim_member_refuses(self):
         for metadata in (dict(self.claim, artifact_id="attempt-1:proposal"),
                          {name: value for name, value in self.claim.items()
-                          if name != "head"}):
+                          if name != "recap"}):
             with self.subTest(members=sorted(metadata)):
                 self.retain(outputs=[dict(self.result["outputs"][0],
                                           result_metadata={CLAIM: metadata})])
                 self.refuses()
 
     def test_a_malformed_object_name_refuses(self):
+        """06R: the names checked are Baton's candidate, handed in."""
         for spelling in (PRIVATE_HEAD[:39], PRIVATE_HEAD.upper(),
                          PRIVATE_HEAD + "0", "", "z" * 40):
             with self.subTest(head=spelling):
-                self.claim = dict(self.claim, head=spelling)
+                self.candidate = dict(self.candidate, head=spelling)
                 self.retain()
                 self.refuses()
 
-    def test_a_transport_the_manager_did_not_measure_refuses(self):
-        self.claim = dict(self.claim, transport="elsewhere.bundle")
+    def test_a_workers_legacy_objects_are_never_read(self):
+        """06R (FILE-6): an older worker's base, head and transport are
+        opaque; the proposal names Baton's commit."""
+        self.claim = dict(self.claim, base="9" * 40, head="8" * 40,
+                          transport="elsewhere.bundle")
         self.retain()
-        self.assertIn("measured nothing there", self.refuses().message)
+        retained = self.retained()
+        self.assertEqual(retained["proposal_head"]["hex"], PRIVATE_HEAD)
+        self.assertEqual(retained["source_base"]["hex"], PRIVATE_BASE)
+
+    def test_a_candidate_that_is_the_base_refuses(self):
+        self.candidate = dict(self.candidate, head=PRIVATE_BASE)
+        self.retain()
+        self.assertIn("changed nothing", self.refuses().message)
 
     def test_target_drift_no_longer_blocks_the_offer(self):
         """Owner 2026-09-20T14:57:48Z (W202663): the drift refusal this
@@ -1235,7 +1248,7 @@ class TheProducerRefusesWhatItCannotAccountFor(ProducerCase):
     def test_a_head_and_target_in_different_namespaces_refuse(self):
         """A sha1 name under a sha256 repository is a different object, not a
         shorter digest."""
-        self.claim = dict(self.claim, head="c3" * 32)
+        self.candidate = dict(self.candidate, head="c3" * 32)
         self.retain()
         self.assertIn("different object namespaces", self.refuses().message)
 
@@ -1268,7 +1281,8 @@ class TheProducerRefusesWhatItCannotAccountFor(ProducerCase):
                 assignment_of=mock.DEFAULT):
             with self.assertRaises(ContractRefusal):
                 driver.retain_proposal(self.store, self.publisher,
-                                       attempt_id="attempt-1")
+                                       attempt_id="attempt-1",
+                                       candidate=self.candidate)
         self.assertEqual(self.manifests(), 0)
 
 
@@ -1369,11 +1383,12 @@ class TheAdmissionNeedsActualOrdinaryTestEvidence(ProducerCase):
         caught = self.refused(self.evidence)
         self.assertIn(ORDINARY, caught.message)
 
-    def test_an_observation_over_another_candidate_refuses(self):
+    def test_an_observations_legacy_head_is_never_read(self):
+        """06R (FILE-6): an older worker's observed objects are opaque; the
+        candidate is Baton's checkpoint, so they neither admit nor refuse."""
         self.observed = {"head": "f" * 40}
         self.retain()
-        caught = self.refused(self.evidence)
-        self.assertIn("another candidate", caught.message)
+        self.assertEqual(self.evidence()["observation"]["head"], "f" * 40)
 
     def test_a_checkpoint_naming_another_head_refuses(self):
         self.accepted["evidence"]["head"] = "e" * 40
@@ -1736,8 +1751,8 @@ class TheReaderConsumesTheOwnersActualAnswer(unittest.TestCase):
         self.assertNotIn("head", held)
         evidence = world.evidence()
         self.assertEqual(evidence["observation"], world.observation)
-        self.assertEqual(evidence["observation"]["head"], held["evidence"]["head"])
-        self.assertEqual(evidence["observation"]["base"], held["evidence"]["base"])
+        # 06R: the candidate is Baton's checkpoint, never an observed head.
+        self.assertEqual(world.owner.observed["head"], held["evidence"]["head"])
 
 
 class TheREALAuthorityPublicationReplaysAndSURVIVESARestart(unittest.TestCase):
@@ -1862,12 +1877,15 @@ class _OrdinaryAdmissionWorld:
         case.addCleanup(owner.doCleanups)
         self.owner = owner
         def line_base():
+            # 06R: the worker makes no commit; Baton's commit of its files is
+            # simulated in the fixture line (`baton_commit`) before review.
+            head = worker.baton_commit()
             owner.container = tempfile.mkdtemp(prefix="ordinary-admission-", dir=owner.root)
             owner.reviewed_source = os.path.join(owner.container, "input", "source")
             shutil.copytree(worker.outputs, owner.reviewed_source)
             owner.review_output = os.path.join(owner.container, "output")
             os.makedirs(owner.review_output)
-            owner.observed = {"base": worker.base, "head": worker.git("rev-parse", "HEAD").strip(),
+            owner.observed = {"base": worker.base, "head": head,
                               "tree": worker.git("rev-parse", "HEAD^{tree}").strip()}
             owner.profile = lifecycle.RealLineProfile(owner.observed)
             return worker.base
@@ -1945,7 +1963,8 @@ class _OrdinaryAdmissionWorld:
             self.before_cleanup = self.execution_roots()
             self.cleanup = authorize_cleanup(self.manager, self.port, self.adapter, attempt_id="public-writer", retention_policy_digest=self.policy)
             return
-        self.proposal_manifest = driver.retain_proposal(self.manager, self.publisher, attempt_id="public-writer")
+        self.proposal_manifest = driver.retain_proposal(self.manager, self.publisher, attempt_id="public-writer",
+                                                        candidate={"base": owner.observed["base"], "head": owner.observed["head"]})
         self.published = driver.publish_candidate(self.manager, self.publisher, attempt_id="public-writer", proposal_manifest_digest=self.proposal_manifest)
         self.proposal_id = self.published["proposal_id"]
         checkpoint = freeze_checkpoint(self.manager, writer_id=self.writer["writer_id"], generation=1, profile=owner.profile, port=self.port)
@@ -1963,7 +1982,7 @@ class _OrdinaryAdmissionWorld:
         self.review = {"checkpoint_id": checkpoint["checkpoint_id"], "attachment": attachment, "attempt_id": "public-review",
                        "port": port, "adapter": adapter, "terminal": terminal, "measured": measured}
         self.ended = owner.end(self.review)
-        case.assertEqual(self.ended["outcome"], "accepted")
+        case.assertEqual(self.ended["outcome"], "accepted", self.ended)
         self.jobs = JobStore.open(os.path.join(owner.root, "ordinary-jobs.sqlite3"), authority_uuid=owner.AUTHORITY, incarnation="jobs-ordinary", clock=owner.clock)
         case.addCleanup(self.jobs.close)
         submission = lifecycle.one_work_submission("ordinary-admission")
@@ -2020,8 +2039,9 @@ class _OrdinaryAdmissionWorld:
             case.assertEqual(directory_manifest(str(place))["tree_digest"], artifact["content_digest"])
             report = json.loads((place / "result.json").read_text())
             case.assertEqual(None if report["verification"] is None else report["verification"]["status"], self.observation["status"])
-            case.assertEqual(report["base"], self.observation["base"])
-            case.assertEqual(report["head"], self.observation["head"])
+            # 06R: the worker names no head; Baton's commit is the candidate.
+            case.assertNotIn("head", report)
+            case.assertNotIn("head", self.observation)
         case.assertEqual(attempt_runtime_of(self.manager, "public-writer")["execution_runtime"], "destroyed")
         # Completion preserves execution roots independently of retained intake
         # copies. Prove both their identity and contents survive the crossing.
@@ -2093,8 +2113,8 @@ class TheOrdinaryCommandTraversesPublicAdmission(unittest.TestCase):
         verification = next(one for one in receipts if one["kind"] == "verification")
         self.assertTrue(verification["receipt_id"].startswith("integration-driver.ordinary-tests-verification-receipt:"))
         self.assertEqual(verification["disposition"], "passed")
-        self.assertEqual(verification["candidate_digest"], world.observation["head"])
-        self.assertEqual(verification["target"], world.observation["base"])
+        self.assertEqual(verification["candidate_digest"], world.owner.observed["head"])
+        self.assertEqual(verification["target"], world.owner.observed["base"])
         self.assertTrue(calls[0][1]["operation_id"].startswith("integration-driver.ordinary-tests-verification-operation:"))
         self.assertEqual({one["kind"]: one["actor"] for one in receipts},
                          {"verification": "baton.verify", "review": "baton.review", "approval": "baton.approve"})

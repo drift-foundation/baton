@@ -37,6 +37,8 @@ def main():
     origins = {}
     heads = {}
     blobs = {}
+    fetched = {}
+    pins = {}
     def git(argv, **kwargs):
         record('simulated-git', list(argv))
         argv = list(argv)
@@ -66,9 +68,33 @@ def main():
             settings[name] = value
             args = args[2:]
         command = args[0]
+        # 06O: Baton fills a line workspace from its own line repository
+        # (init, fetch, checkout --detach). Simulated as a copy of that
+        # repository's files and simulated head.
+        if command == 'init':
+            (Path(repository) / '.git/info').mkdir(parents=True, exist_ok=True)
+            return dict(returncode=0, stdout='', stderr='')
+        if command == 'fetch' and '--no-write-fetch-head' in args:
+            fetched[repository] = args[-2]
+            return dict(returncode=0, stdout='', stderr='')
+        if command == 'checkout' and repository in fetched:
+            source = fetched.pop(repository)
+            for entry in Path(source).iterdir():
+                if entry.name != '.git':
+                    (shutil.copytree if entry.is_dir() else shutil.copy2)(entry, Path(repository) / entry.name)
+            heads[repository] = heads.get(source, 'a'*40)
+            blobs[repository] = (Path(repository) / 'subject.py').read_bytes()
+            return dict(returncode=0, stdout='', stderr='')
         current = (Path(repository) / 'subject.py').read_bytes()
         head = heads.get(repository, 'a'*40)
         output = ''
+        if command == 'rev-parse' and args[-1].startswith('refs/baton/turns/'):
+            # 06O rule C: a turn's pinned head, kept by `update-ref` below.
+            pinned = pins.get((repository, args[-1].split('^')[0]))
+            return dict(returncode=0 if pinned else 1, stdout=(pinned + '\n') if pinned else '', stderr='')
+        if command == 'update-ref' and args[1].startswith('refs/baton/turns/'):
+            pins[(repository, args[1])] = args[2]
+            return dict(returncode=0, stdout='', stderr='')
         if command == 'rev-parse':
             expression = args[-1]
             output = ('c'*40 if expression.endswith('^{tree}') else 'a'*40 if expression == 'HEAD^' else head) + '\n'
@@ -232,6 +258,12 @@ def main():
             record('admission-source-commit', argv)
             commit = kwargs['input'].strip()
             return subprocess.CompletedProcess(argv, 0, commit + (' commit\n' if commit == 'a' * 40 else ' missing\n'), '')
+        if argv[:1] == ['git'] and argv[-2:] == ['--verify', 'HEAD^{commit}'] and '-C' in argv:
+            # 06O rule D: `failure_analysis.baton_candidate` reads the head of
+            # Baton's line repository; answered from the same simulated heads.
+            repository = argv[argv.index('-C') + 1]
+            record('simulated-git', list(argv))
+            return subprocess.CompletedProcess(argv, 0, heads.get(repository, 'a' * 40) + '\n', '')
         return real_run(argv, **kwargs)
     subprocess.run = admission_git
     single_worker._engine_run = external

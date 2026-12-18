@@ -466,6 +466,31 @@ class TheTransportsPrerequisitesAreRequiredNotAssumed(OperatorViewCase):
         os.makedirs(place, exist_ok=True)
         return place
 
+    def derived(self, task, *, objects=None, runner=None):
+        """06O rule D: a worker's own head and bundle are never a candidate
+        source in `_derived_in_view`; the transport resolution these cases
+        pin is the one `operator_view` still performs over BATON's bundle
+        (`private_verifier_source`). The retained `objects.bundle` stands in
+        for that bundle here, handed over as the operand Baton passes."""
+        from baton_v12 import verification_context
+        record = self.record
+        observation = dict(verification_context.held_observation(
+            {"changed": record.get("candidate_changed"), "removed": record.get("candidate_removed")}),
+            head=record.get("head"), entry_head=record.get("entry_head"))
+        sealed = dogfood_operator.read_seal(os.path.dirname(self.seal_root))[0] if self.seal_root else {}
+        bundle = os.path.join(self.proposal, "objects.bundle")
+        root = tempfile.mkdtemp(prefix="dogfood-view-", dir=self.home)
+        try:
+            dogfood_operator.operator_view(
+                root, task=task, sealed=sealed, seal_root=self.seal_root, observation=observation,
+                candidate=None, objects=objects, transport=bundle if os.path.isfile(bundle) else None,
+                runner=runner)
+        except verification_context.ContextRefusal as refusal:
+            return {"operator_evidence": {"context": refusal.document(), "command": contract.NOT_RUN}}
+        finally:
+            dogfood_operator.discard_view(root)
+        return {"operator_evidence": {"context": contract.ready(), "command": None}}
+
     def refused_with(self, *, failing=(), objects=None):
         self.retained_line()
         answered = self.derived(self.line_task(),
@@ -573,6 +598,20 @@ class TheTransportsPrerequisitesAreRequiredNotAssumed(OperatorViewCase):
                          contract.MATERIALIZATION)
         self.assertEqual(evidence["context"]["detail"],
                          contract.TRANSPORT_DETAIL)
+
+    def test_a_retained_worker_bundle_is_never_verified_by_the_operator(self):
+        """06O rule D: with no retained candidate tree, the operator refuses
+        with the cancel/re-run fix and asks Git nothing about the worker's
+        own head or `objects.bundle`."""
+        self.retained_line()
+        runner = self.repository(places=self.places)
+        with self.assertRaises(dogfood_operator._Lost) as caught:
+            dogfood_operator._derived_in_view(
+                self.proposal, os.path.join(self.proposal, "candidate"), self.line_task(),
+                seal_root=self.seal_root, objects=self.objects_root(), runner=runner)
+        self.assertIn("baton-v12-stack job cancel", str(caught.exception))
+        self.assertIn("baton-v12-stack job replace-run", str(caught.exception))
+        self.assertEqual(self.asked, [])
 
     def test_no_repository_capability_at_all_is_an_operational_refusal(self):
         self.retained_line()

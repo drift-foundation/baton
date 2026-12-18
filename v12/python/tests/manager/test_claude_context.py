@@ -1235,9 +1235,19 @@ class ManagedSessionResume(ServingContextCase):
             manifest = load_manifest(held.control, frozen["manifest_digest"], "resultManifest")
             proposal = next(one for one in manifest["outputs"] if one["name"] == "proposal")
             self.assertEqual(proposal["status"], "present")
-            claim = proposal["result_metadata"][claude_agent.CLAIM_NAMESPACE]
-            self.assertEqual(claim["base"], self.base)
-            proposals.append(claim["head"])
+            self.assertIn(claude_agent.CLAIM_NAMESPACE, proposal["result_metadata"])
+            # 06R/06O (FILE-6): the worker's claim names no base or head; each
+            # turn's head is Baton's capture, pinned per attempt in Baton's
+            # line repository, over the line's declared base.
+            import subprocess
+            from baton_v12.worker_manager import attempts as _attempts
+            writer = review_cycles.writer_for_attempt(held.control, attempt_id=attempt, generation=_attempts.assignment_of(held.control, attempt)["generation"])
+            line = review_cycles.line_of(held.control, writer["line_id"])
+            self.assertEqual(line["declared_base"], self.base)
+            pinned = subprocess.run(["git", "-C", review_cycles.line_git(line["line_path"]), "rev-parse", "--verify", "refs/baton/turns/" + attempt],
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(pinned.returncode, 0, pinned.stderr)
+            proposals.append(pinned.stdout.strip())
         self.assertNotEqual(*proposals)
         self.assertNotEqual(report["generation_digests"][0], report["generation_digests"][1])
         context.retire_context(held.control, evidence["context_id"])

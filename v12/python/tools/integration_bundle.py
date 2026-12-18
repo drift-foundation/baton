@@ -79,7 +79,7 @@ from baton_v12.worker_manager.output import frozen_output_of
 from baton_v12.worker_manager.review_cycles import (audit_checkpoint,
                                                     checkpoint_of,
                                                     integration_checkpoint,
-                                                    line_of, review_of,
+                                                    line_git, line_of, review_of,
                                                     verdict_of, writer_of)
 from baton_v12.worker_manager.manifests import load_manifest
 from baton_v12.worker_manager.source_boundary import nominate_source
@@ -1302,8 +1302,12 @@ def compose_bundle(destination, *, manager, jobs, authority,
     # is on disk now, so a line path re-pointed between the manager's record
     # and this read refuses instead of being cloned into a bundle.
     line = resolved["line"]
-    repository = _repository(line["line_path"], "the private line repository")
-    proved = _custody(repository, line)
+    workspace = _repository(line["line_path"], "the private line repository")
+    proved = _custody(workspace, line)
+    # 06O: the checkpoint's objects are read from Baton's own line repository
+    # beside the recorded workspace; host Git never opens the worker's.
+    repository = line_git(line["line_path"])
+    owned = os.lstat(repository)
 
     # THE EXTRACTION IS BOUND TO ONE DIRECTORY, AND THE ACCOUNT IS RESOLVED
     # AGAIN AFTER IT. These are two different questions and the correction
@@ -1331,7 +1335,7 @@ def compose_bundle(destination, *, manager, jobs, authority,
         # the nomination answered about a name and this answers about the
         # descriptor every later read goes through, so a swap between the two
         # acts refuses here rather than being read from.
-        if (opened.st_dev, opened.st_ino) != (proved.device, proved.inode):
+        if (opened.st_dev, opened.st_ino) != (owned.st_dev, owned.st_ino):
             _drifted("the directory this producer opened is not the one it "
                      "nominated")
         table = reviewed_path_table(runner, directory, evidence)
@@ -1344,7 +1348,7 @@ def compose_bundle(destination, *, manager, jobs, authority,
         if again[name] != resolved[name]:
             _drifted(f"the accepted {name} changed while this bundle was "
                      f"being extracted")
-    after = _custody(repository, again["line"])
+    after = _custody(workspace, again["line"])
     if (after.device, after.inode) != (proved.device, proved.inode):
         _drifted(f"the private line at {name_value(repository)} was replaced "
                  f"while this bundle was being extracted")

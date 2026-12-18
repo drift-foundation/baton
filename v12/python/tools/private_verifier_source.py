@@ -18,7 +18,7 @@ from baton_v12.source_profiles import checkout
 from baton_v12.worker_manager import private_verifier as contract
 from baton_v12.worker_manager.store import manager_signature, replayed_as_signed
 from baton_v12.worker_manager.workspaces import directory_manifest
-from baton_v12.job_manager import retained_verification
+from baton_v12.job_manager import failure_analysis, retained_verification
 from tools import dogfood_operator
 
 
@@ -174,6 +174,8 @@ class GitSource:
             contract.refuse("retained source requires one frozen candidate")
         output = outputs[0]
         claim = output["result_metadata"]["baton.git-proposal/1"]
+        # 06R (DESIGN FILE-6): Baton's line base and commit, never the claim's.
+        objects = failure_analysis.baton_candidate(self.control, attempt, None, claim)
         if (wanted["identity"]["purpose"] != "retained-recovery"
                 or wanted["identity"]["attempt"] == attempt
                 or any(wanted["identity"][k] != original["identity"][k] for k in ("authority", "work", "generation", "line", "checkpoint", "task_digest", "input_digest", "producer_attempt"))
@@ -181,9 +183,9 @@ class GitSource:
                 or manifest["input_manifest_digest"] != wanted["identity"]["input_digest"]
                 or manifest["result_id"] != frozen["result_id"]
                 or wanted["source"]["seal"] != frozen["manifest_digest"]
-                or task["declared_base"] != claim["base"]
+                or task["declared_base"] != objects["base"]
                 or task["source_profile"] not in ("git", "git-line")
-                or any(wanted["source"][k] != claim[k] or candidate[k] != claim[k] for k in ("base", "head"))
+                or any(wanted["source"][k] != objects[k] or candidate[k] != objects[k] for k in ("base", "head"))
                 or wanted["source"]["manifest_digest"] != output["artifact"]["content_digest"]
                 or candidate["content_digest"] != output["artifact"]["content_digest"]):
             contract.refuse("retained source differs from the frozen producer and admission", "digest")
@@ -192,10 +194,23 @@ class GitSource:
         if wanted["command"]["cwd"] != "candidate" or wanted["command"]["import_roots"]:
             contract.refuse("legacy retained Git verification requires the candidate root and no import roots")
         context = {"working_directory": "candidate", "candidate_destination": "candidate",
-            "candidate": {"profile": "git", "declared_base": claim["base"], "pins": []},
+            "candidate": {"profile": "git", "declared_base": objects["base"], "pins": []},
             "import_roots": [], "required_paths": [], "inputs": []}
         admitted["request"] = wanted
         return self._prepare(attempt, held, admitted, recovery_context=context)
+
+    def _baton_bundle(self, attempt, base, head, into, run):
+        """06R: a bundle of Baton's commit `head` over `base`, made by Baton
+        from its own line repository (never a worker's)."""
+        from baton_v12.checkpoint_profiles import closed_vector
+        _line, repository = failure_analysis.baton_line_repository(self.control, attempt)
+        current = run(closed_vector(repository, "rev-parse", "--verify", "HEAD^{commit}"), capture_output=True, text=True)
+        if current.returncode or current.stdout.strip() != head:
+            contract.refuse("Baton's line has moved past the candidate commit; inspect the Run again", "digest")
+        made = run(closed_vector(repository, "bundle", "create", into, "HEAD", "^" + base), capture_output=True, text=True)
+        if made.returncode:
+            contract.refuse("Baton could not bundle its candidate commit from its line repository")
+        return into
 
     def _prepare(self, attempt, held, admitted, *, recovery_context=None):
         admitted_request = contract.request(admitted["request"])
@@ -212,10 +227,13 @@ class GitSource:
             verification_context.held(task, sealed=admitted["sealed"], pinned=admitted["pinned"], pairing=dogfood_operator._task_pairing)
         output = held["output"]
         claim = output["result_metadata"]["baton.git-proposal/1"]
-        if recovery_context is None and any(claim[k] != held["pending"][k] for k in ("base", "head")):
+        # 06R (DESIGN FILE-6): Baton's line base and commit, never the claim's.
+        objects = failure_analysis.baton_candidate(self.control, attempt, None, claim)
+        base, head = objects["base"], objects["head"]
+        if recovery_context is None and any(objects[k] != held["pending"][k] for k in ("base", "head")):
             contract.refuse("sealed candidate claim differs from pending verification", "digest")
         artifact, measured = output["artifact"], output["content_manifest"]
-        candidate = {"base": claim["base"], "head": claim["head"], "transport": claim["transport"],
+        candidate = {"base": base, "head": head, "transport": objects["transport"],
             "artifact_id": artifact["artifact_id"], "content_digest": artifact["content_digest"],
             "tree_digest": measured["tree_digest"], "entry_count": measured["entry_count"], "locator": artifact["locator"]}
         retained_verification.candidate_source_profile(candidate)
@@ -263,7 +281,7 @@ class GitSource:
                                        env=env, capture_output=True, text=True, timeout=max(0.001, deadline - time.monotonic()))
                     if resolved.returncode:
                         contract.refuse("candidate tree could not be resolved")
-                    if self.run(["git", "--git-dir", metadata, "merge-base", "--is-ancestor", claim["base"], claim["head"]],
+                    if self.run(["git", "--git-dir", metadata, "merge-base", "--is-ancestor", base, head],
                                 env=env, capture_output=True, text=True, timeout=max(0.001, deadline - time.monotonic())).returncode:
                         contract.refuse("candidate head does not descend from the declared base")
                     tree.append(resolved.stdout.strip())
@@ -275,12 +293,14 @@ class GitSource:
             record_path = os.path.join(place, "result.json")
             with open(record_path, "rb") as reading:
                 record = json.loads(reading.read(1 << 20))
-            if record.get("head") != claim["head"] or record.get("base") != claim["base"]:
-                contract.refuse("sealed proposal differs from its candidate claim", "digest")
-            transport = os.path.join(place, contract._relative(claim["transport"]))
+            # 06R/06O rule D: always Baton's own bundle of its commit, from
+            # Baton's line repository (`baton_candidate` refused a line with no
+            # Baton capture); the worker's record names no objects to check.
+            record = dict(record, entry_head=None)
+            transport = self._baton_bundle(attempt, base, head, os.path.join(root, "baton-candidate.bundle"), run)
             if recovery_context is None:
                 observation = verification_context.held_observation({"changed": record.get("candidate_changed"), "removed": record.get("candidate_removed")})
-                observation = dict(observation, head=claim["head"], entry_head=record.get("entry_head"))
+                observation = dict(observation, head=head, entry_head=record.get("entry_head"))
                 dogfood_operator.operator_view(view, task=task, sealed=admitted["sealed"], seal_root=admitted["seal_root"],
                     observation=observation, objects=admitted["objects"], transport=transport, runner=run)
             else:
@@ -288,13 +308,13 @@ class GitSource:
                 # the exact head tree prove the complete source, including
                 # removals and executable modes; do not invent /3 observations.
                 dogfood_operator._view_resolved(os.path.join(view, "candidate"), context=context,
-                    observation={"head": claim["head"], "entry_head": record.get("entry_head")},
+                    observation={"head": head, "entry_head": record.get("entry_head")},
                     objects=admitted["objects"], transport=transport, runner=run)
             if len(tree) != 1:
                 contract.refuse("verifier source driver resolved no unique Git tree")
             manifest = directory_manifest(view)
             wanted = contract.request(admitted["request"])
-            wanted["source"].update(seal=held["frozen"]["manifest_digest"], base=claim["base"], head=claim["head"], tree=tree[0],
+            wanted["source"].update(seal=held["frozen"]["manifest_digest"], base=base, head=head, tree=tree[0],
                 manifest_digest=artifact["content_digest"], context_digest=digest(context))
             self._measure_environment(wanted, view, context)
             if wanted["command"]["cwd"] != context["working_directory"] or wanted["command"]["import_roots"] != context["import_roots"]:

@@ -96,6 +96,13 @@ class HostComposition(unittest.TestCase):
         mock.patch("baton_v12.job_manager.retained_verification._custody_place", return_value=(str(self.root / "proposal"), "fixture")).start()
         mock.patch("tools.private_verifier_storage.os.statvfs", return_value=SimpleNamespace(f_flag=os.ST_NODEV | os.ST_NOSUID)).start()
         mock.patch("tools.private_verifier_storage.source_boundary.check_disk_backed").start()
+        # SIMULATED (06O rule D): this fixture's producer has no development
+        # line, so Baton's capture of its commit and Baton's own bundle of it
+        # are stood in for by the fixture's repository and bundle.
+        mock.patch("baton_v12.job_manager.failure_analysis.baton_candidate",
+                   return_value={"base": self.base, "head": self.head, "transport": None}).start()
+        mock.patch("tools.private_verifier_source.GitSource._baton_bundle",
+                   return_value=str(self.root / "proposal/objects.bundle")).start()
 
     def git(self, *args):
         result = subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, text=True, timeout=30)

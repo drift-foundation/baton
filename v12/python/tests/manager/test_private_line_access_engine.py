@@ -12,7 +12,7 @@ import subprocess
 import unittest
 import uuid
 
-from baton_v12.checkpoint_profiles import GitCheckpointProfile
+from baton_v12.checkpoint_profiles import COMMITTER, GitCheckpointProfile, line_repository
 from baton_v12.worker_manager import create_line, launch, oci
 from baton_v12.worker_manager.source_boundary import nominate_source
 from . import scratch_fixture  # 05R: an execution start delivers its attempt scratch
@@ -283,11 +283,24 @@ print(json.dumps({'uid':os.getuid(),'gid':os.getgid(),'groups':os.getgroups()}))
         self.assertEqual(Path(source, "tracked").read_text(), "initial\n")
         self.assertEqual((os.stat(line["path"]).st_dev, os.stat(line["path"]).st_ino),
                          (before.st_dev, before.st_ino))
-        self.assertNotEqual(self.command(["git", "-C", line["path"], "rev-parse", "HEAD"]), base)
+        # 06O (DESIGN FILE-3/FILE-4): the runtime's own commit stays in its
+        # workspace; Baton's line repository is untouched until Baton captures.
+        self.assertEqual(self.head_of(line_repository(line["path"])), base)
 
     def head_of(self, place, revision="HEAD"):
         """One revision resolved in the private line, read-only."""
         return self.command(["git", "-C", place, "rev-parse", revision])
+
+    def is_batons_commit(self, line_path, head, *, tracked):
+        """06O (FILE-3/FILE-4): `head` is Baton's commit in Baton's line
+        repository -- Baton the committer, never the runtime's identity --
+        carrying the runtime's files; and the checkout was refilled from it."""
+        baton = line_repository(line_path)
+        self.assertEqual(self.head_of(baton), head)
+        self.assertEqual(self.command(["git", "-C", baton, "log", "-1", "--format=%cn%n%an", head]).splitlines()[0], COMMITTER[0])
+        self.assertNotEqual(self.command(["git", "-C", baton, "log", "-1", "--format=%an", head]), "fixture")
+        self.assertEqual(self.command(["git", "-C", baton, "show", head + ":tracked"]) + "\n", tracked)
+        self.assertEqual(self.head_of(line_path), head)
 
     def test_the_composed_ending_consumes_reviews_and_corrects_one_line(self):
         """W105706's remaining proof, over the tree a real runtime just wrote.
@@ -306,7 +319,7 @@ print(json.dumps({'uid':os.getuid(),'gid':os.getgid(),'groups':os.getgroups()}))
         held = self.composed_writer()
         fixture, line, writer = held["fixture"], held["line"], held["writer"]
         adapter, before = held["adapter"], held["before"]
-        runtime_head = self.head_of(line["path"])
+        runtime_head = self.head_of(line["path"])   # the runtime's own commit
         self.assertEqual(Path(line["path"], "nested/new").stat().st_uid,
                             os.geteuid())
 
@@ -334,14 +347,16 @@ print(json.dumps({'uid':os.getuid(),'gid':os.getgid(),'groups':os.getgroups()}))
             Path(line["path"], "nested/new").stat().st_mode & 0o7777, 0o664)
         self.assertEqual(os.stat(line["path"]).st_mode & 0o7777, 0o2775)
 
-        # THE CHECKPOINT IS FROZEN OVER THE RUNTIME'S OWN COMMIT.
+        # THE CHECKPOINT IS FROZEN OVER BATON'S COMMIT OF THE RUNTIME'S FILES
+        # (06O): not the runtime's own commit, which is never imported.
         checkpoint = fixture.freeze(writer, 1)
         evidence = checkpoint["evidence"]
-        self.assertEqual(evidence["head"], runtime_head)
+        self.assertNotEqual(evidence["head"], runtime_head)
+        self.is_batons_commit(line["path"], evidence["head"], tracked="initial\nruntime\n")
         self.assertEqual(evidence["base"], held["base"])
         self.assertIn("nested/new", evidence["paths"])
-        self.assertEqual(self.head_of(line["path"], evidence["reference"]),
-                         runtime_head)
+        self.assertEqual(self.head_of(line_repository(line["path"]), evidence["reference"]),
+                         evidence["head"])
 
         # THE REVIEWER GETS ORDINARY ROOTS, NOT THE LINE. Its output is its own
         # attempt workspace; the checkpoint stays the evidence it examines.
@@ -369,10 +384,12 @@ print(json.dumps({'uid':os.getuid(),'gid':os.getgid(),'groups':os.getgroups()}))
         self.assertEqual(again.st_mode & 0o7777, 0o2775)
         self.assertEqual(Path(line["path"], "tracked").read_text(),
                          "initial\nruntime\n")
-        self.assertEqual(self.head_of(line["path"]), runtime_head)
-        # AND REVISION ONE STAYS RESOLVABLE after the line is handed on.
-        self.assertEqual(self.head_of(line["path"], evidence["reference"]),
-                         runtime_head)
+        # 06O (FILE-5): the correction starts from Baton's commit, refilled.
+        self.assertEqual(self.head_of(line["path"]), evidence["head"])
+        # AND REVISION ONE STAYS RESOLVABLE (in Baton's line repository) after
+        # the line is handed on.
+        self.assertEqual(self.head_of(line_repository(line["path"]), evidence["reference"]),
+                         evidence["head"])
 
     # -- the two remaining runtime stages ------------------------------------
 
@@ -425,9 +442,11 @@ print(json.dumps({'uid':os.getuid(),'gid':os.getgid(),'groups':os.getgroups(),
         """
         held = self.composed_writer()
         fixture, line, writer = held["fixture"], held["line"], held["writer"]
-        runtime_head = self.head_of(line["path"])
         fixture.complete("writer-attempt-1")
         checkpoint = fixture.freeze(writer, 1)
+        # 06O: the line now holds Baton's commit of the runtime's files.
+        frozen_head = checkpoint["evidence"]["head"]
+        self.is_batons_commit(line["path"], frozen_head, tracked="initial\nruntime\n")
 
         from baton_v12.worker_manager import review_boundary, workspaces
         review = fixture.review(checkpoint["checkpoint_id"], 1)
@@ -457,7 +476,8 @@ print(json.dumps({'uid':os.getuid(),'gid':os.getgid(),'groups':os.getgroups(),
                          "initial\nruntime\n")
         self.assertFalse(Path(line["path"], "reviewer-new").exists())
         self.assertEqual(os.stat(line["path"]).st_mode & 0o7777, 0o2775)
-        self.assertEqual(self.head_of(line["path"]), runtime_head)
+        self.assertEqual(self.head_of(line["path"]), frozen_head)
+        self.assertEqual(self.head_of(line_repository(line["path"])), frozen_head)
 
     def test_a_correction_runtime_advances_the_same_line(self):
         """The correction half: one private history, not a second checkout.
@@ -470,10 +490,13 @@ print(json.dumps({'uid':os.getuid(),'gid':os.getgid(),'groups':os.getgroups(),
         held = self.composed_writer()
         fixture, line, writer = held["fixture"], held["line"], held["writer"]
         before = held["before"]
-        first_head = self.head_of(line["path"])
         fixture.complete("writer-attempt-1")
         checkpoint = fixture.freeze(writer, 1)
         reference = checkpoint["evidence"]["reference"]
+        # 06O: the first round's head is Baton's commit, and the checkout the
+        # correction finds was refilled from it.
+        first_head = checkpoint["evidence"]["head"]
+        self.is_batons_commit(line["path"], first_head, tracked="initial\nruntime\n")
 
         from baton_v12.worker_manager import (review_boundary, workspaces,
                                               writer_boundary)
@@ -500,7 +523,8 @@ print(json.dumps({'uid':os.getuid(),'gid':os.getgid(),'groups':os.getgroups(),
             boundary=delivered["boundary"], program=self.CORRECTION_PROGRAM)
         self.assertIn(fixture.group.gid, facts["groups"])
 
-        # IT FOUND THE FIRST RUNTIME'S WORK and continued it.
+        # IT FOUND THE FIRST RUNTIME'S WORK (as Baton's refilled commit) and
+        # continued it; its own commit is data in its workspace.
         self.assertEqual(Path(line["path"], "tracked").read_text(),
                          "initial\nruntime\ncorrection\n")
         self.assertEqual(facts["head"], self.head_of(line["path"]))
@@ -523,15 +547,18 @@ print(json.dumps({'uid':os.getuid(),'gid':os.getgid(),'groups':os.getgroups(),
             os.path.join(os.path.dirname(line["path"]), "custody",
                          "writer-attempt-2"))
 
-        # THE SECOND CHECKPOINT IS FROZEN OVER THE SECOND RUNTIME'S COMMIT.
+        # THE SECOND CHECKPOINT IS FROZEN OVER BATON'S COMMIT OF THE SECOND
+        # RUNTIME'S FILES, on top of Baton's first commit.
         corrected = fixture.freeze(second, 2)
         evidence = corrected["evidence"]
-        self.assertEqual(evidence["head"], facts["head"])
+        self.assertNotEqual(evidence["head"], facts["head"])
+        self.is_batons_commit(line["path"], evidence["head"], tracked="initial\nruntime\ncorrection\n")
+        self.assertEqual(self.head_of(line_repository(line["path"]), evidence["head"] + "~1"), first_head)
         self.assertEqual(evidence["base"], held["base"])
         self.assertIn("tracked", evidence["paths"])
         self.assertNotEqual(evidence["reference"], reference)
-        self.assertEqual(self.head_of(line["path"], evidence["reference"]),
-                         facts["head"])
+        self.assertEqual(self.head_of(line_repository(line["path"]), evidence["reference"]),
+                         evidence["head"])
 
         # AND THE REVIEWED CHECKPOINT IS STILL AUDIT EVIDENCE, asked through
         # the API that owns that question rather than by resolving a ref.
@@ -541,7 +568,7 @@ print(json.dumps({'uid':os.getuid(),'gid':os.getgid(),'groups':os.getgroups(),
                                    fixture.profile)
         self.assertEqual(audited["head"], first_head)
         self.assertEqual(audited["reference"], reference)
-        self.assertEqual(self.head_of(line["path"], reference), first_head)
+        self.assertEqual(self.head_of(line_repository(line["path"]), reference), first_head)
         self.assertEqual((os.stat(line["path"]).st_dev,
                           os.stat(line["path"]).st_ino),
                          (before.st_dev, before.st_ino))

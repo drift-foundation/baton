@@ -3045,6 +3045,8 @@ class TheShippedOwnersRunOnABootstrappedInstance(_InstalledFixture):
     write_output = checkpoint1.PublicationCase.write_output
 
     def setUp(self):
+        from tests.job_manager.fixtures import simulate_baton_capture
+        simulate_baton_capture(self)
         from unittest import mock
 
         from baton_v12.job_manager import JobStore, submit
@@ -4123,6 +4125,8 @@ class OneInstalledPublisherServesRecoveriesOnTwoWorks(_InstalledFixture):
     # -- the instance ---------------------------------------------------------
 
     def setUp(self):
+        from tests.job_manager.fixtures import simulate_baton_capture
+        simulate_baton_capture(self)
         import io
         import pathlib
 
@@ -5733,12 +5737,11 @@ class APooledProducersFailedOutputIsReadThroughItsLine(_ComposedProducerCase):
                          f"{line['line_device']}:{line['line_inode']}")
         self.assertEqual(held["root"], os.path.join(
             line["line_path"], role_contract.CANDIDATE_OUTPUT))
-        # THE DECLARED OUTPUT DIRECTORY AND NOTHING BESIDE IT: four files, no
-        # source tree and no repository.
+        # THE DECLARED OUTPUT DIRECTORY AND NOTHING BESIDE IT: three files, no
+        # source tree, no repository and (06R) no worker bundle.
         self.assertEqual(
             [one["path"] for one in held["manifest"]["entries"]],
-            ["change.patch", "objects.bundle", "result.json",
-             "verification.txt"])
+            ["change.patch", "result.json", "verification.txt"])
         self.assertGreater(held["manifest"]["total_bytes"], 1048576)
         self.assertEqual(held["manifest"],
                          owner.directory_manifest(held["root"]))
@@ -5781,7 +5784,7 @@ class APooledProducersFailedOutputIsReadThroughItsLine(_ComposedProducerCase):
             clock=lambda: self.now, stream=said)
         self.assertEqual(code, 0, said.getvalue())
         read = json.loads(said.getvalue())
-        self.assertEqual(read["output"]["entry_count"], 4)
+        self.assertEqual(read["output"]["entry_count"], 3)  # 06R: no worker bundle
         self.assertTrue(read["output"]["exceeded"])
         self.assertTrue(read["output"]["fits_corrective"])
         self.assertFalse(read["output"]["completion_envelope"])
@@ -7313,7 +7316,7 @@ class TheConnectedRecoveryFromARealPooledProducer(
         read = self.inspected(job_id)
         self.assertTrue(read["eligible"], read["holds"])
         self.assertEqual(read["holds"], [])
-        self.assertEqual(read["output"]["entry_count"], 4)
+        self.assertEqual(read["output"]["entry_count"], 3)  # 06R: no worker bundle
         self.assertEqual(read["producer"]["argv"], ["python3", "harness.py"])
         self.assertEqual(read["producer"]["base"], self.base)
         # THE REAL GIT CONSUMER READ THE BASE FROM THE LINE'S RECORDED SOURCE
@@ -7363,13 +7366,12 @@ class TheConnectedRecoveryFromARealPooledProducer(
         self.assertEqual((ready["outcome"], ready["custody"],
                           ready["handed_off"], ready["review"]),
                          ("published", True, True, "runnable"))
-        # THE PUBLISHED PROPOSAL IS THE PRODUCER'S OWN FOUR FILES, at the
-        # declared path and not nested beneath it, byte for byte.
+        # THE PUBLISHED PROPOSAL IS THE PRODUCER'S OWN THREE FILES (06R: no
+        # worker bundle), at the declared path and not nested, byte for byte.
         published = os.path.join(home, "workspace",
                                  role_contract.CANDIDATE_OUTPUT)
         self.assertEqual(sorted(os.listdir(published)),
-                         ["change.patch", "objects.bundle", "result.json",
-                          "verification.txt"])
+                         ["change.patch", "result.json", "verification.txt"])
         self.assertEqual(owner.directory_manifest(published)["tree_digest"],
                          read["output"]["tree_digest"])
         result = publication_execution.result_of(self.jobs, recovery)
@@ -7427,8 +7429,10 @@ class TheConnectedRecoveryFromARealPooledProducer(
 
         deployment = self.worker_of(self.operations,
                                     "review").stage.deployment
+        from baton_v12.worker_manager import review_cycles
+        # 06R: the candidate is Baton's commit, in Baton's line repository.
         head = subprocess.run(
-            ["git", "-C", self.line_facts()[1]["line_path"], "rev-parse",
+            ["git", "-C", review_cycles.line_git(self.line_facts()[1]["line_path"]), "rev-parse",
              "HEAD"], env=self.environment(), check=True,
             stdout=subprocess.PIPE).stdout.decode().strip()
         operands = {
@@ -7658,7 +7662,9 @@ class TheConnectedRecoveryFromARealPooledProducer(
                     self.assertEqual(caught.exception.code, code)
                 self.unrecovered()
         # THE LINE MOVED AFTER THE APPROVAL: an uncommitted change, then a
-        # commit the approved candidate does not name.
+        # commit the approved candidate does not name -- in Baton's line
+        # repository, which is the line (06O); the workspace is never read.
+        line_path = review_cycles.line_git(line_path)
         self.write(os.path.join(line_path, "late.txt"), "late\n")
         with self.assertRaises(ContractRefusal) as caught:
             freeze(self.control, **operands)

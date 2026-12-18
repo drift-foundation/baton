@@ -512,8 +512,8 @@ MANAGED_LINE_RESULT_SCHEMA = "baton.dogfood-proposal/4"
 # the manager's measurements and identities, and a worker that minted one would
 # be certifying its own output.
 CLAIM_NAMESPACE = "baton.git-proposal/1"
-CLAIM_MEMBERS = ("base", "head", "transport", "recap")
-MAX_TRANSPORT = 128
+# 06R (DESIGN FILE-6): the worker names no objects; Baton commits its files.
+CLAIM_MEMBERS = ("recap",)
 
 # W112029: THE ORDINARY-TEST OBSERVATION, and it is an OBSERVATION rather than
 # a verdict. Under owner ruling M111752 this milestone's verification is the
@@ -534,8 +534,7 @@ MAX_TRANSPORT = 128
 # a MODEL wrote -- the status is this adapter's own read of a child's exit,
 # never a flag a provider was asked to set.
 ORDINARY_TESTS_NAMESPACE = "baton.git-ordinary-tests/1"
-ORDINARY_TESTS_MEMBERS = ("argv", "base", "head", "status", "task_digest",
-                          "task_id")
+ORDINARY_TESTS_MEMBERS = ("argv", "status", "task_digest", "task_id")
 
 # -- W110772: the review turn ------------------------------------------------
 #
@@ -2755,7 +2754,7 @@ class ClaudeAgent:
                 if self._git(candidate, "ls-files", "-z", "--", *sorted(reserved),
                              what="reserved output inspection").stdout:
                     raise TaskRefusal("the provider tracked a reserved output path")
-                written, measured, removed, collection = self._line_delta(
+                written, measured, removed, collection, inventory = self._line_delta(
                     candidate, what, entry=entry)
                 # Delivery is cumulative from the declared base. A same-Job
                 # continuation may only verify commits retained before entry.
@@ -2847,7 +2846,8 @@ class ClaudeAgent:
             # contents the patch never described. What is proved here is the
             # measurement itself.
             if line:
-                self._line_revalidated(candidate, measured, removed, what)
+                self._line_revalidated(candidate, measured, removed, what,
+                                       entry=entry, inventory=inventory)
             else:
                 _revalidated(candidate, written, measured, what=what,
                              skip=walk_skip)
@@ -2862,22 +2862,15 @@ class ClaudeAgent:
                 why = (f"the provider yielded a {requested['kind']} to "
                        f"{handoff_context['recipient']}")
             if line:
-                # THE COMMIT HAPPENS WHATEVER THE DISPOSITION IS, and that is
-                # deliberate. The manager freezes an immutable checkpoint over
-                # this line after every ending, and its profile refuses a dirty
-                # worktree -- so a turn that produced changes and declined to
-                # commit them would leave the line unfreezable and the Work
-                # stuck. What the disposition decides is whether anything is
-                # PUBLISHED, not whether the private history is honest.
+                # 06R (DESIGN FILE-3/FILE-6): THIS WORKER MAKES NO COMMIT AND NO
+                # BUNDLE. Its result is the files in the workspace; once the
+                # runtime has stopped the manager copies them into Baton's own
+                # repository and Baton commits them. What is reported here is
+                # only what changed, cumulatively from the declared base.
                 if self._revision(candidate, "HEAD", "verified head") != provider_head:
                     raise TaskRefusal("verification changed the provider's selected HEAD")
-                head = provider_head
-                if self._pending(candidate):
-                    head = self._commit(candidate, task, provider_head)
-                self._identical(candidate, entry, head, measured, removed=removed)
-                changed = self._changed(candidate, plan["base"], head)
-                if not changed:
-                    head = None
+                changed = self._worktree_changed(candidate, plan["base"], written) if patch else []
+                head = None
                 record = {"schema": LINE_RESULT_SCHEMA,
                                       "task_id": task["task_id"],
                                       "disposition": disposition,
@@ -2890,8 +2883,6 @@ class ClaudeAgent:
                                       "changed_paths": changed,
                                       "base": plan["base"],
                                       "entry_head": entry,
-                                      "provider_head": provider_head,
-                                      "head": head,
                                       "provider": {
                                           "status": provider["status"],
                                           "failure_reason":
@@ -2913,7 +2904,7 @@ class ClaudeAgent:
                     record["candidate_changed"] = list(observation["changed"])
                     record["candidate_removed"] = list(observation["removed"])
                     record["verification"] = {"state": "pending", "argv": list(task["verification"])}
-                self._publish_line(proposal, candidate, plan["base"], head,
+                self._publish_line(proposal, candidate, plan["base"],
                                    verification, result=record)
             else:
                 head, changed = None, sorted(patch)
@@ -2970,7 +2961,7 @@ class ClaudeAgent:
                 _discarded(handoff_room, HANDOFF_CONTINUATION)
             document = (self._request_document(
                 requested, candidate=candidate, room=handoff_room,
-                head=head if head is not None else entry,
+                head=entry,
                 recipient=handoff_context["recipient"])
                         if requested is not None else _final_document())
             handoff_answer = [_handoff_answer(handoff_output, handoff_room,
@@ -2986,9 +2977,9 @@ class ClaudeAgent:
                              # published nothing carries neither: there is no
                              # candidate for either to be about.
                              "result_metadata": (
-                                 {**_claim(plan["base"], head, recap),
-                                  **(_pending_tests(task, task_bytes, plan["base"], head) if managed_verification else _ordinary_tests(task, task_bytes, verification, plan["base"], head))}
-                                 if head is not None else {})}]
+                                 {**_claim(recap),
+                                  **(_pending_tests(task, task_bytes, plan["base"], None) if managed_verification else _ordinary_tests(task, task_bytes, verification))}
+                                 if line and changed else {})}]
                            + handoff_answer + receipt_output + _absent(absent),
                 "recap": recap}
 
@@ -3663,212 +3654,6 @@ class ClaudeAgent:
                               reason_code=fault_detail.ENTRY_NOT_ANCESTOR)
         return head
 
-    def _commit(self, repository, task, provider_head):
-        """Commit remaining candidate files without changing the provider's commits."""
-        self._git(repository, "add", "--all", "--", ".", what="candidate "
-                  "staging")
-        if self._git(repository, "diff", "--cached", "--quiet", "--", what="staged leftovers",
-                     allow=(0, 1)).returncode == 0:
-            return provider_head
-        self._git(repository,
-                  "-c", f"user.name={COMMIT_NAME}",
-                  "-c", f"user.email={COMMIT_EMAIL}",
-                  "commit", "--no-gpg-sign", "--allow-empty-message",
-                  "--message", f"baton candidate: {task['task_id']}",
-                  what="candidate commit")
-        head = self._revision(repository, "HEAD", "committed head")
-        if self._revision(repository, "HEAD^", "committed parent") != provider_head:
-            raise TaskRefusal(
-                "the commit this turn authored does not continue the head it "
-                "was admitted at")
-        return head
-
-    def _identical(self, repository, entry, head, measured, removed=None):
-        """The COMMITTED change and the MEASURED change, proved to be one.
-
-        W105575 review 2026-09-07. An empty status is a cleanliness gate and
-        not this proof: a clean filter makes the committed blob differ from the
-        bytes on disk while every status stays quiet, so the equality has to be
-        taken over the objects themselves.
-
-        AND IT IS PROVED IN BOTH DIRECTIONS. W105575 candidate review
-        2026-09-07 found the hole that one direction leaves: a path Git IGNORES
-        is not staged, does not appear in any status, and never enters the
-        change set -- so a candidate whose verification passed BECAUSE that
-        file was on disk committed a tree without it, and a recipient resolving
-        the published head received something that was never verified. Reading
-        the committed change and checking only its members against the measured
-        tree cannot see that, because the missing path is in neither.
-
-        So the equality that is actually taken is the one that matters to a
-        recipient: THE COMMITTED TREE, RESTRICTED TO CANDIDATE MATERIAL, IS THE
-        MEASURED TREE. The measured side comes from a filesystem walk that
-        knows nothing about Git and cannot be talked out of seeing a file; an
-        unrepresentable candidate is REFUSED rather than published, because the
-        alternative is this adapter overriding a repository's own rules about
-        what belongs in it.
-
-        THREE MORE THINGS, AND A DELETION IS THE ONE WITH NO BLOB. Added and
-        modified paths are compared byte for byte against what this adapter
-        measured; a deleted path is proved ABSENT from that measurement, which
-        is the only equality a removal has. Anything else Git can report --
-        a type change, a rename, a submodule -- is refused rather than
-        interpreted, because this adapter publishes an account of regular
-        candidate bytes and nothing else.
-
-        AND A TRANSFORMING FILTER IS REFUSED OUTRIGHT. `check-attr` is asked
-        about exactly the paths in this change: an attribute that rewrites
-        content on the way into the object store breaks the equivalence
-        between what was verified and what was committed, and no comparison
-        performed afterwards can restore it.
-        """
-        if self._pending(repository):
-            raise TaskRefusal(
-                "the private line is still not clean after its own commit; "
-                "the worktree, the index and the new commit have to be one "
-                "tree before anything is published")
-        changed = _statuses(self._git(
-            repository, "diff", "--name-status", "-z", "--no-renames",
-            entry, head, what="committed change").stdout)
-        for mark, relative in changed:
-            if mark not in ("A", "M", "D"):
-                raise TaskRefusal(
-                    f"the commit carries a {mark!r} change at {relative}, "
-                    f"which is not an added, modified or deleted regular path")
-            _under(relative)
-        _filterless(self._git(
-            repository, "check-attr", "-z", "filter", "--",
-            *[relative for _mark, relative in changed],
-            what="candidate attribute inventory").stdout if changed else "")
-        for mark, relative in changed:
-            if mark == "D":
-                if relative in measured:
-                    raise TaskRefusal(
-                        f"the commit deletes {relative} and this adapter "
-                        f"measured bytes there; the account and the commit "
-                        f"disagree about what the candidate contains")
-                continue
-            if relative not in measured:
-                raise TaskRefusal(
-                    f"the commit carries {relative} and this adapter measured "
-                    f"nothing there; every committed byte is one this turn "
-                    f"walked, bounded and read")
-        if removed is None:
-            self._representable(repository, head, measured)
-        else:
-            # W202663 D10: THE DELTA-SCOPED HALF OF THE SAME CONTRACT. The
-            # published head's whole tree is the pinned baseline plus this
-            # turn's change, so representability is proved over the change
-            # -- both directions on both sets, the ignored-addition refusal
-            # exactly where it always was -- and the committed MODE of every
-            # measured path is proved regular from the tree itself, because
-            # `_identical_bytes`' blob-kind proof cannot tell a file from a
-            # link.
-            self._representable_delta(changed, measured, removed)
-            self._measured_modes(repository, head, measured)
-        self._identical_bytes(repository, head, measured)
-        return changed
-
-    def _identical_bytes(self, repository, head, measured):
-        """EVERY measured path's bytes against its committed blob, not only
-        the ones Git said had changed.
-
-        W105575 correction review 2026-09-07, and this is the third time one
-        version of the same mistake has been caught, which is the reason the
-        comparison finally does not consult Git's opinion at all. Equal PATH
-        SETS still permit different BYTES: an index entry marked
-        assume-unchanged makes a real edit invisible to status and to every
-        diff, so the file is in both accounts, is absent from the reported
-        change, and its committed blob is the ORIGINAL while the verification
-        that passed read the new one. A recipient resolving the published head
-        then receives something nobody verified.
-
-        The lesson is the one the previous two rounds also taught and I kept
-        re-learning too narrowly: a proof that asks Git WHICH paths matter
-        inherits every reason Git might answer wrongly. So the subject here is
-        the whole measured tree, one path at a time, and the only thing Git is
-        asked for is the bytes it stored.
-
-        ONE BATCH RATHER THAN ONE PROCESS PER FILE, bounded by the same ceiling
-        `_checked_tree` already applies to the candidate. `-Z` so a path
-        carrying any byte at all is still one request.
-        """
-        if not measured:
-            return
-        order = sorted(measured)
-        request = b"".join(f"{head}:{one}".encode("utf-8") + b"\x00"
-                           for one in order)
-        raw = self._git(repository, "cat-file", "--batch", "-Z",
-                        what="committed blob inventory", binary=True,
-                        stdin=request).stdout
-        offset = 0
-        for relative in order:
-            oid, kind, size, offset = _batch_header(raw, offset, relative)
-            body = raw[offset:offset + size]
-            if len(body) != size:
-                raise TaskRefusal(
-                    f"the committed blob for {relative} ended early")
-            offset += size
-            if raw[offset:offset + 1] not in (b"\n", b"\x00"):
-                raise TaskRefusal(
-                    f"the committed blob for {relative} is not delimited")
-            offset += 1
-            if kind != "blob":
-                raise TaskRefusal(
-                    f"the committed tree holds a {kind} at {relative}; this "
-                    f"adapter publishes an account of regular candidate files")
-            if _bytes_digest(body) != measured[relative]:
-                raise TaskRefusal(
-                    f"the bytes committed at {relative} are not the bytes "
-                    f"this adapter measured and verified there; the object "
-                    f"is {oid}")
-        if offset != len(raw):
-            raise TaskRefusal(
-                "the committed blob inventory carries more records than this "
-                "turn asked for")
-
-    def _representable(self, repository, head, measured):
-        """The committed tree and the measured tree, path for path.
-
-        THE MEASURED SIDE IS THE INDEPENDENT ONE. It came from `_checked_tree`
-        walking the filesystem, which is why this comparison can catch what
-        Git's own reported change set cannot: an ignored addition is invisible
-        to status, to staging and to every diff, and is sitting in the walk.
-
-        `ls-tree -r` RATHER THAN A DIFF, for the same reason. A diff answers
-        what CHANGED between two commits and this question is about what the
-        published tree CONTAINS -- and the file that went missing never changed
-        anything, because it was never in either commit.
-
-        THE MODE IS CHECKED HERE TOO, and it is the committed half of the walk's
-        own type boundary: `_checked_tree` refuses a link or a device in the
-        worktree, and a gitlink or a symlink entry in the tree is the same
-        refusal on the side a recipient actually resolves.
-        """
-        committed = {}
-        for mode, relative in _tree_entries(self._git(
-                repository, "ls-tree", "-r", "-z", head,
-                what="committed tree inventory").stdout):
-            if mode not in TREE_FILE_MODES:
-                raise TaskRefusal(
-                    f"the committed tree carries a {mode} entry at "
-                    f"{relative}; this adapter publishes an account of regular "
-                    f"candidate files and nothing else")
-            committed[relative] = mode
-        missing = sorted(set(measured) - set(committed))
-        if missing:
-            raise TaskRefusal(
-                f"the candidate carries {missing[0]} and the commit does not; "
-                f"a path this repository ignores is still material the turn "
-                f"was measured and verified over, and a proposal whose own "
-                f"head cannot carry it is not one this adapter will publish")
-        extra = sorted(set(committed) - set(measured))
-        if extra:
-            raise TaskRefusal(
-                f"the commit carries {extra[0]} and the candidate does not; "
-                f"the published tree and the tree this turn measured are one "
-                f"tree or this account is not about what was verified")
-
     def _line_status(self, repository, *, ignored=False):
         """One status listing, parsed closed, as the collection inventory.
 
@@ -3921,12 +3706,9 @@ class ClaudeAgent:
 
           * a REGULAR FILE: measured through the anchored no-follow read,
             with the payload ceilings applied to exactly this changed set;
-          * a LINK: refused. A committed link the turn left alone never
-            appears in this inventory, so a listed link is authored,
-            retargeted or replacing -- and a delivered link is how a
-            recipient's checkout reaches credential and external files.
-            This is the retained no-follow/external-file protection, and
-            it is the only per-entry veto left;
+          * a LINK: carried, never followed (06O rule B). Its target text
+            is recorded so verification cannot retarget it unnoticed; Baton
+            copies it no-follow at capture and commits it as a link;
           * a SPECIAL FILE: excluded and DISCLOSED, never read -- Git
             cannot deliver it and a fifo would block the reader;
           * ABSENT: a deletion, collected as its own set.
@@ -3940,6 +3722,7 @@ class ClaudeAgent:
         measured = {}
         removed = []
         specials = []
+        links = {}
         payload_entries, payload_bytes = 0, 0
         # Compare tracked paths with the admitted tree, including committed
         # edits. Git diff omits untracked files; status supplies those.
@@ -3957,11 +3740,8 @@ class ClaudeAgent:
                 removed.append(relative)
                 continue
             if stat.S_ISLNK(held.st_mode):
-                raise TaskRefusal(
-                    f"{what} carries a link at {relative} among its "
-                    f"changes; this adapter neither authors nor alters "
-                    f"links, and a delivered link is how a recipient "
-                    f"reaches credential and external files")
+                links[relative] = os.readlink(place)
+                continue
             if not stat.S_ISREG(held.st_mode):
                 specials.append(relative)
                 continue
@@ -3985,18 +3765,19 @@ class ClaudeAgent:
                         "delivered proposal; whether the verification "
                         "relied on any of them is the integrator's "
                         "question, disclosed rather than adjudicated here"}
-        return sorted(measured), measured, sorted(removed), disclosure
+        return (sorted(set(measured) | set(links)), measured, sorted(removed),
+                disclosure, {"paths": frozenset(paths), "links": links})
 
-    def _line_revalidated(self, candidate, measured, removed, what):
+    def _line_revalidated(self, candidate, measured, removed, what, *,
+                          entry, inventory):
         """The collected delta, PROVED UNCHANGED, after provider code ran.
 
         The same protection `_revalidated` gives the copy profile, over
         the collected set: every measured path still carries its measured
-        bytes and every collected deletion is still a deletion. What
-        verification ADDED is decided at the commit, exactly as before:
-        unignored, it reaches the committed change and `_identical`
-        refuses it by name; ignored, it is never staged, never delivered,
-        and joins the disclosure's subject matter.
+        bytes and every collected deletion is still a deletion, and the
+        inventory is taken again: a path verification added or deleted is
+        refused by name (06O rule F); an ignored one is never captured and
+        joins the disclosure's subject matter.
         """
         for relative, digest in measured.items():
             if _bytes_digest(_read_under(candidate, relative, what)) \
@@ -4013,81 +3794,45 @@ class ClaudeAgent:
                     f"{what}'s deletion of {relative} was undone after its "
                     f"own verification command ran; the account and the "
                     f"tree disagree about what this turn removed")
-
-    def _representable_delta(self, changed, measured, removed):
-        """The committed change and the measured change are ONE change.
-
-        The delta-scoped half of `_representable`'s contract, both
-        directions on both sets. The ignored-addition protection lands
-        exactly where it always did: a measured path Git quietly declines
-        to stage is missing from the committed change, and the refusal
-        names it rather than publishing a head that cannot carry it.
-        """
-        touched = {relative for mark, relative in changed
-                   if mark in ("A", "M")}
-        deletions = {relative for mark, relative in changed if mark == "D"}
-        missing = sorted(set(measured) - touched)
-        if missing:
-            # NOT an ignored-file veto: an ignored path never enters the
-            # inventory, so a measured path the commit cannot carry means
-            # the delivered change set and the verified one diverged --
-            # an embedded repository, an attribute, an index state this
-            # adapter did not compose. Delivered and verified are one set
-            # or nothing is delivered.
+        for relative, target in inventory["links"].items():
+            place = os.path.join(candidate, relative)
+            if not os.path.islink(place) or os.readlink(place) != target:
+                raise TaskRefusal(
+                    f"{what} changed the link at {relative} after its own "
+                    f"verification command ran; the account and the tree "
+                    f"disagree about it")
+        # 06O rule F: THE INVENTORY IS TAKEN AGAIN. Baton commits the
+        # workspace as it is, so a path verification deleted or added that
+        # the measurement never saw would reach Baton's commit unaccounted.
+        now = set(_paths(self._git(candidate, "diff", "--no-renames", "--name-only",
+                                   "-z", entry, "--", what="turn range").stdout))
+        now.update(path for marks, path in self._line_status(candidate) if marks == "??")
+        for relative in sorted(now - inventory["paths"]):
+            if not os.path.lexists(os.path.join(candidate, relative)):
+                raise TaskRefusal(
+                    f"{what}'s verification deleted {relative}; the account "
+                    f"and the tree disagree about the removal of {relative}, "
+                    f"which this turn never measured")
             raise TaskRefusal(
-                f"the commit does not carry {missing[0]}, which this turn "
-                f"measured and verified; the delivered changes and the "
-                f"verified ones are one set or this account is not about "
-                f"what was verified")
-        extra = sorted(touched - set(measured))
-        if extra:
-            raise TaskRefusal(
-                f"the commit carries {extra[0]} and this adapter measured "
-                f"nothing there; every committed byte is one this turn "
-                f"walked, bounded and read")
-        if deletions != set(removed):
-            first = sorted(deletions.symmetric_difference(removed))[0]
-            raise TaskRefusal(
-                f"the commit and this adapter's inventory disagree about "
-                f"the removal of {first}; the published deletions and the "
-                f"measured ones are one set or this account is not about "
-                f"what was verified")
+                f"{what}'s verification added {relative} after the turn was "
+                f"measured; the account and the tree disagree about it")
 
-    def _measured_modes(self, repository, head, measured):
-        """Every measured path's COMMITTED mode is a regular file's.
+    def _worktree_changed(self, repository, base, written):
+        """The paths this turn's files change, CUMULATIVELY from the base.
 
-        `_identical_bytes` proves the object KIND is a blob, and a
-        symlink's target is a blob too -- so the mode is asked of the tree
-        itself, in bounded batches over exactly the measured set, which is
-        the committed half of the walk's own type boundary scoped to what
-        this turn actually publishes.
+        From the worktree rather than from a commit (06R): tracked changes
+        against the base plus the new regular files the collector measured.
         """
-        order = sorted(measured)
-        for start in range(0, len(order), 500):
-            for mode, relative in _tree_entries(self._git(
-                    repository, "ls-tree", "-z", head, "--",
-                    *order[start:start + 500],
-                    what="published mode inventory").stdout):
-                if mode not in TREE_FILE_MODES:
-                    raise TaskRefusal(
-                        f"the committed tree carries a {mode} entry at "
-                        f"{relative}; this adapter publishes an account of "
-                        f"regular candidate files and nothing else")
-
-    def _changed(self, repository, base, head):
-        """The paths this proposal changes, CUMULATIVELY from the base.
-
-        FROM THE BASE AND NOT FROM THE ENTRY HEAD, because a proposal is
-        offered against the canonical target rather than against the previous
-        correction round. On the first turn the two ranges are the same; on
-        every later one this is the whole of what the reviewer and the
-        integrator are being asked to take.
-        """
-        if head is None:
-            return []
+        # New measured files are marked intent-to-add in this worker's own
+        # index, so the reader's patch shows them like any other change.
+        new = [path for marks, path in self._line_status(repository)
+               if marks == "??" and path in written]
+        if new:
+            self._git(repository, "add", "--intent-to-add", "--", *new,
+                      what="new candidate files")
         return sorted(_paths(self._git(
-            repository, "diff", "--name-only", "-z", "--no-renames",
-            f"{base}..{head}", what="proposed path inventory").stdout))
+            repository, "diff", "--name-only", "-z", "--no-renames", base, "--",
+            what="proposed path inventory").stdout))
 
     def _line_has_candidate(self, repository, base, written):
         """A nonempty base-to-worktree delta, including measured new files.
@@ -4102,58 +3847,29 @@ class ClaudeAgent:
             path in written for marks, path in self._line_status(repository)
             if marks == "??"))
 
-    def _publish_line(self, proposal, repository, base, head, verification,
+    def _publish_line(self, proposal, repository, base, verification,
                       result):
-        """The declared tree for a prepared line: a patch, a transcript, a
-        record, and the objects.
+        """The declared tree for a prepared line: a patch, a transcript and a
+        record.
 
-        NO CANDIDATE TREE. That is the whole difference from `_publish`, and it
-        is a removal rather than a substitution: the candidate is a commit on a
-        durable private line now, so a copy of its files beside it would be a
-        second account of the same bytes for somebody to have to reconcile.
-
-        THE BUNDLE IS CREATED LAST AND ONLY WHEN THERE IS A HEAD, AND A STALE
-        ONE IS REMOVED FIRST. A turn with no change relative to the declared
-        base has no candidate to carry. A retained candidate is bundled again
-        even when this turn added no commit.
-
-        W105575 candidate review 2026-09-07: on a persistent line the declared
-        output directory SURVIVES the turn that wrote it, so an empty proposal
-        left the previous attempt's bundle sitting byte-for-byte inside this
-        turn's declared output -- objects for a head this turn does not claim,
-        collected and sealed as though it did. The three text members are
-        rewritten unconditionally and so were never exposed to this; the bundle
-        is the one member whose absence is meaningful, so its absence is made
-        rather than assumed.
-
-        ONLY THIS WORKER'S OWN MEMBER IS REMOVED, by exact name and through a
-        descriptor. Whatever else a previous attempt or another party left in
-        the workspace is not this adapter's to clean up, and sealed custody and
-        retained checkpoint refs are emphatically not.
-
-        `HEAD` RATHER THAN THE OBJECT NAME in the range. A bundle carries the
-        references it was asked for, and a raw object name is not a reference;
-        the commit was taken immediately above, so `HEAD` is that exact object
-        and is also a name the recipient can resolve.
+        06R (DESIGN FILE-6): NO OBJECTS. The candidate is Baton's commit of the
+        workspace files, made by the manager after the runtime stops, so this
+        worker publishes no bundle and names no head. The patch is the
+        worktree's own delta from the declared base, for the reader.
         """
-        _source_evidence_paths(relative for relative in self._changed(repository, base, head)
+        _source_evidence_paths(relative for relative in result["changed_paths"]
                                if os.path.lexists(os.path.join(repository, relative)))
         _made(proposal)
         _discarded(proposal, BUNDLE)
         _written(os.path.join(proposal, PATCH),
-                 self._git(repository, "diff", "--no-renames",
-                           f"{base}..{head}",
-                           what="proposed patch").stdout if head else "")
+                 self._git(repository, "diff", "--no-renames", base, "--",
+                           what="proposed patch").stdout
+                 if result["changed_paths"] else "")
         _written(os.path.join(proposal, VERIFICATION),
                  verification["text"] if verification is not None
                  else "no verification was attempted\n")
         _written(os.path.join(proposal, RESULT),
                  json.dumps(result, indent=1, sort_keys=True) + "\n")
-        if head is not None:
-            self._git(repository, "bundle", "create", "--quiet",
-                      os.path.join(proposal, BUNDLE), f"{base}..HEAD",
-                      what="object transport")
-            os.chmod(os.path.join(proposal, BUNDLE), FILE_MODE)
 
     def _scratch(self):
         """One bounded private directory under the tmpfs, mode 0700.
@@ -8023,56 +7739,36 @@ def _pending_tests(task, task_bytes, base, head):
         "state": "pending"}}
 
 
-def _ordinary_tests(task, task_bytes, verification, base, head):
+def _ordinary_tests(task, task_bytes, verification):
     """The actual ordinary-test observation this turn produced.
 
     W112029. EVERY MEMBER IS ALREADY TRUE OF THIS TURN and none of it is new
     work: the argv is the frozen task's own, the status is what this adapter
-    read from the child it already ran, the digest names the exact bytes it
-    read that task from, and the two objects are the ones the proposal claim
-    already carries.
+    read from the child it already ran, and the digest names the exact bytes
+    it read that task from. 06R: it names no objects; the files it ran over
+    are the ones Baton commits.
 
     UNRUN IS EXPLICITLY NULL RATHER THAN ABSENT OR ZERO. `_verify` is skipped
     when the provider failed or produced no patch, and a timeout or a failed
     start answers `None` too. All three are "this command did not produce a
     status", and a consumer that must refuse on anything but an actual zero
-    needs to see the difference between that and a status it can compare. A
-    missing member would make the same statement by omission, which is the one
-    shape a closed reader cannot tell from a producer that forgot.
+    needs to see the difference between that and a status it can compare.
     """
     return {ORDINARY_TESTS_NAMESPACE: {
         "task_id": task["task_id"],
         "task_digest": _task_digest(task_bytes),
         "argv": list(task["verification"]),
-        "status": None if verification is None else verification["status"],
-        "base": base, "head": head}}
+        "status": None if verification is None else verification["status"]}}
 
 
-def _claim(base, head, recap):
-    """The worker-owned proposal claim, and every member is this turn's own.
+def _claim(recap):
+    """The worker-owned proposal claim: what this turn did, in words.
 
-    FOUR FACTS AND NO FIFTH. What this turn was built on, what it produced,
-    where its objects are inside its own declared output, and what it did in
-    words. The manager's measurements and identities are deliberately absent:
-    a worker that named an artifact id, a content digest or a custody locator
-    would be certifying its own output, and the composer that reads this
-    refuses exactly that.
-
-    THE BASE IS THE IMMUTABLE ONE. On a correction round this is still the
-    revision the proposal is offered against, not the head the turn started
-    from -- the publication driver requires the proposal's source base to be
-    the canonical target, and the entry head is not that.
-
-    PLAIN HEX rather than an algorithm-and-name pair: the width IS the
-    namespace, and the party that composes the manifest derives it by the same
-    rule the profile package already fixes.
+    06R (DESIGN FILE-6): ONE MEMBER. The base and head a proposal names are
+    Baton's commit of this turn's files, made by the manager after the runtime
+    stops; a worker names no object and ships no bundle.
     """
-    transport = _under(BUNDLE, what="the object transport")
-    if len(transport) > MAX_TRANSPORT:
-        raise TaskRefusal("the object transport's name is not bounded")
-    return {CLAIM_NAMESPACE: {"base": base, "head": head,
-                              "transport": transport,
-                              "recap": recap[:MAX_RECAP]}}
+    return {CLAIM_NAMESPACE: {"recap": recap[:MAX_RECAP]}}
 
 
 # W376586: THE TYPED REFUSAL THIS WORKLOAD RAISES, bound to the SHARED class
@@ -9470,15 +9166,13 @@ MAX_VIEW_BYTES = 512 * 1024 * 1024
 def _copy_view_tree(candidate, into, *, skip=None):
     """The candidate's own bytes, into a view this adapter owns.
 
-    REGULAR FILES AND DIRECTORIES ONLY, AND A LINK REFUSES. A copied link is
-    how a view reaches outside itself -- at the credential mount, at the
-    retained proposal, at anything else this uid can read -- and the adapter
-    already refuses a link among the turn's own changes for that reason. The
-    refusal is widened to the whole copied view here, which is a REAL
-    LIMITATION and is recorded as one: a candidate carrying a committed link
-    anywhere cannot be verified under `/3` until a declared handling for it is
-    selected. Silently skipping it was rejected: a view that quietly lacks a
-    path the command may read is a view nobody can reason about.
+    06O rule B (DESIGN FILE-3): THE VIEW TREATS ENTRIES EXACTLY AS BATON'S
+    CAPTURE DOES. Regular files are copied; a link is copied AS A LINK, never
+    followed (its target text, which is what Baton commits as mode 120000);
+    a special file (FIFO, socket, device) is skipped, as capture skips it. A
+    copied link is not followed by this copy, so it reaches nothing here; what
+    the verification command does with it runs under the same sandbox as the
+    turn that made it.
     """
     if not os.path.isdir(candidate):
         raise TaskRefusal(f"there is no candidate tree at {candidate}")
@@ -9488,30 +9182,36 @@ def _copy_view_tree(candidate, into, *, skip=None):
         if skip is not None:
             for name in [one for one in directories if one in skip]:
                 directories.remove(name)
-        for name in directories:
-            if os.path.islink(os.path.join(base, name)):
-                raise TaskRefusal(
-                    f"{what} carries a link at "
-                    f"{os.path.relpath(os.path.join(base, name), candidate)}")
+        for name in list(directories):
+            full = os.path.join(base, name)
+            landing = os.path.join(into, os.path.relpath(full, candidate))
             entries += 1
             _view_bounded(entries, total, what)
-            os.makedirs(os.path.join(
-                into, os.path.relpath(os.path.join(base, name), candidate)),
-                exist_ok=True)
+            if os.path.islink(full):
+                os.makedirs(os.path.dirname(landing), exist_ok=True)
+                os.symlink(os.readlink(full), landing)
+                copied += 1
+                directories.remove(name)
+                continue
+            os.makedirs(landing, exist_ok=True)
         for name in files:
             full = os.path.join(base, name)
-            if os.path.islink(full) or not os.path.isfile(full):
-                raise TaskRefusal(
-                    f"{what} carries a non-regular entry at "
-                    f"{os.path.relpath(full, candidate)}")
+            held = os.lstat(full)
             entries += 1
-            copied += 1
-            total += os.path.getsize(full)
             _view_bounded(entries, total, what)
-            landing = os.path.join(into,
-                                   os.path.relpath(full, candidate))
+            landing = os.path.join(into, os.path.relpath(full, candidate))
+            if stat.S_ISLNK(held.st_mode):
+                os.makedirs(os.path.dirname(landing), exist_ok=True)
+                os.symlink(os.readlink(full), landing)
+                copied += 1
+                continue
+            if not stat.S_ISREG(held.st_mode):
+                continue
+            copied += 1
+            total += held.st_size
+            _view_bounded(entries, total, what)
             os.makedirs(os.path.dirname(landing), exist_ok=True)
-            shutil.copyfile(full, landing)
+            shutil.copyfile(full, landing, follow_symlinks=False)
     if not copied:
         raise TaskRefusal(f"the candidate at {candidate} is empty")
     return copied

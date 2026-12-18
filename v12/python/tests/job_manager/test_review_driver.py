@@ -49,6 +49,17 @@ WRITER = "baton.impl"
 REVIEWER = "baton.review"
 
 
+
+
+def _fixture_candidate(control, attempt_id):
+    """The base and head this fixture's frozen result was built to carry."""
+    from baton_v12.worker_manager import frozen_output_of, load_manifest
+    frozen = frozen_output_of(control, attempt_id)
+    result = load_manifest(control, frozen["manifest_digest"], "resultManifest")
+    [claim] = [one["result_metadata"][integration_driver.CLAIM_NAMESPACE] for one in result["outputs"]
+               if integration_driver.CLAIM_NAMESPACE in one.get("result_metadata", {})]
+    return {"base": claim["base"], "head": claim["head"]}
+
 class Port:
     """The authority-bound fence session, answering exactly what it is asked.
 
@@ -83,9 +94,43 @@ class Profile:
         # are: another line's revision 1 never erases this line's.
         self.by_reference = {}
 
+    @classmethod
+    def simulating(cls, case):
+        """SIMULATED Baton capture for a composed case that has no line repository.
+
+        06O rule D: the real ending publishes only Baton's own commit, which
+        this double cannot make. The candidate is the head the fixture's frozen
+        result was built to carry (else the next checkpoint's head); the real
+        capture is driven by test_stage_execution's ordinary ending.
+        """
+        from baton_v12.job_manager import review_driver
+        real = review_driver._baton_candidate
+        profile = cls()
+
+        def simulated(control, seam, line_id, attempt_id=None):
+            answer = real(control, seam, line_id, attempt_id)
+            if answer or attempt_id is None:
+                return answer
+            try:
+                return {"candidate": _fixture_candidate(control, attempt_id)}
+            except (ValueError, KeyError, TypeError, ContractRefusal):
+                line = review_driver.review_cycles.line_of(control, line_id)
+                return {"candidate": {"base": line["declared_base"], "head": f"{(profile.current_revision or 0) + 1:040x}"}}
+        patcher = mock.patch.object(review_driver, "_baton_candidate", simulated)
+        patcher.start()
+        case.addCleanup(patcher.stop)
+        profile.baton_line = True
+        return profile
+
     def materialize(self, source, repository, declared_base):
         if not os.path.exists(repository):
             os.mkdir(repository)
+        if getattr(self, "baton_line", False):
+            # SIMULATED: the directory Baton's line repository occupies, so a
+            # replacement can nominate it; this double never runs Git in it.
+            from baton_v12.checkpoint_profiles import is_line_workspace, line_repository
+            if is_line_workspace(repository):
+                os.makedirs(line_repository(repository), exist_ok=True)
         return {"profile": self.name, "base": declared_base,
                 "head": declared_base}
 
@@ -3409,9 +3454,15 @@ class _RealPublication:
         self.retained = {}
 
     def publish(self, *, attempt_id, result_id, manifest_digest, artifacts,
-                proposal):
+                proposal, candidate=None):
+        # 06R: a real Git profile hands the ending Baton's commit; this case's
+        # profile double has no line repository, so the fixture's own claimed
+        # objects stand in for that commit.
+        if candidate is None:
+            candidate = _fixture_candidate(self.case.control, attempt_id)
         held = integration_driver.retain_proposal(
-            self.case.control, self.publisher, attempt_id=attempt_id)
+            self.case.control, self.publisher, attempt_id=attempt_id,
+            candidate=candidate)
         self.retained[attempt_id] = held
         answered = integration_driver.publish_candidate(
             self.case.control, self.publisher, attempt_id=attempt_id,
@@ -3625,9 +3676,34 @@ class TheImplementationResumeReadsRealCommittedCustody(ReviewResultCase):
         service = private_verifier.Service(self.control, resources=ports, engine=ports, custody=ports)
         return service, effects
 
+    def baton_captured(self):
+        """SIMULATED: this fixture's line has no Baton line repository, which
+        06O rule D refuses for verification. The managed-verifier cases are
+        about verification, so Baton's capture of the observed commit is
+        simulated at its one reader, `failure_analysis.baton_candidate`."""
+        from baton_v12.job_manager import failure_analysis
+        patcher = mock.patch.object(failure_analysis, "baton_candidate", lambda *args, **kwargs: {
+            "base": self.observed["base"], "head": self.observed["head"], "transport": None})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_line_without_batons_capture_is_refused_for_verification(self):
+        """06O rule D: a line with no Baton line repository (pre-06O, or its
+        repository missing) is never verified from the worker's claim; the
+        refusal names the cancel and re-run commands, and nothing launches."""
+        service, effects = self.managed_service(0)
+        with self.assertRaises(ContractRefusal) as caught:
+            self.implemented(managed_status=0, verifier=service)
+        message = caught.exception.message
+        self.assertIn("no Baton-made line repository", message)
+        self.assertIn("baton-v12-stack job cancel", message)
+        self.assertIn("baton-v12-stack job replace-run", message)
+        self.assertEqual(effects.count("launch"), 0)
+
     def test_managed_failure_releases_without_publication_and_replays_unchanged_producer(self):
         from baton_v12.worker_manager import private_verifier
         from baton_v12.job_manager import failure_analysis, managed_verifier_failure
+        self.baton_captured()
         service, effects = self.managed_service(7)
         held = self.implemented(managed_status=7, verifier=service)
         ended = held["ended"]
@@ -3655,6 +3731,7 @@ class TheImplementationResumeReadsRealCommittedCustody(ReviewResultCase):
 
     def test_managed_pass_publishes_one_checkpoint_for_independent_review(self):
         from baton_v12.worker_manager import private_verifier
+        self.baton_captured()
         service, effects = self.managed_service(0)
         held = self.implemented(managed_status=0, verifier=service)
         self.assertIsNotNone(held["ended"]["published"])

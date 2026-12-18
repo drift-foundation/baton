@@ -12897,6 +12897,9 @@ class EveryProbeProvesItArrived(BoundaryCase):
                 creating(run_id=RUN_PROBE, retained_input={"head": "", "tree": "b" * 40}),
             (at("create_line", "retained_input.tree"), "a line's retained Run tree"):
                 creating(run_id=RUN_PROBE, retained_input={"head": "a" * 40, "tree": ""}),
+            # 06O: the line path a caller maps to Baton's own repository.
+            (at("line_git", "place"), "a development line path"):
+                lambda: review_cycles.line_git(SURROGATE),
             (at("line_identity", "authority_uuid"), "a line's authority UUID"):
                 lambda: review_cycles.line_identity(SURROGATE, WORK),
             (at("line_identity", "work_id"), "a line's Work identity"):

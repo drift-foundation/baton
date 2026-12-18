@@ -1292,6 +1292,20 @@ def _within(child, parent):
         return False
 
 
+def line_git(place):
+    """The repository host Git may open for a line path: Baton's own (06O).
+
+    A line's `line_path` is the worker's mounted workspace and is never opened
+    by host Git; its checkpoints live in Baton's line repository beside it.
+    `None` (a row with no line path) answers `None`.
+    """
+    from ..checkpoint_profiles import is_line_workspace, line_repository
+    if place is None:
+        return None
+    place = boundaries.text(place, "a development line path")
+    return line_repository(place) if is_line_workspace(place) else place
+
+
 def _line_place(storage, line_id, source):
     boundaries.text(storage, "the manager's workspace storage")
     if not os.path.isabs(storage) or os.path.realpath(storage) != storage:
@@ -2164,6 +2178,12 @@ def grant_writer(store, *, line_id, attempt_id, generation, worker_id, profile,
     else:
         raise ContractRefusal("refused", "precondition",
                               f"line state {line['state']!r} does not admit a writer")
+    # 06R (DESIGN FILE-2): EVERY TURN STARTS FROM BATON'S COMMIT. Whatever an
+    # earlier turn, a recovery or a retained failure left in the workspace,
+    # the writer is handed exactly the files of Baton's current line head.
+    deliver = getattr(profile, "deliver", None)
+    if deliver is not None and line_git(line["line_path"]) != line["line_path"]:
+        deliver(line["line_path"])
     # THE RELOCATED PROOF, OUTSIDE THE TRANSACTION -- and after the replay above,
     # so a grant that already committed does not repeat it. `act` below compares
     # this pin and touches no file.
@@ -2953,6 +2973,23 @@ def _freeze_checkpoint(store, *, writer_id, generation, profile, port, _recovery
     # object identity and nothing else -- which is also what keeps the
     # preparing/frozen replay paths working exactly as they did.
     line = _consumable_line(store, line["line_id"])
+    # 06O (DESIGN "Worker results are files"): the writer is fenced and its
+    # runtime positively stopped, so the workspace is DATA. A file-capturing
+    # profile copies it into Baton's own line repository and commits the turn
+    # there; every Git act below runs on that repository and never on the
+    # worker's. A profile without file capture (a test double) skips it.
+    capture = getattr(profile, "capture", None)
+    if capture is not None:
+        # 06O rule C: the writer's turn, pinned and attributed -- an ending
+        # that already captured it answers the same head here.
+        from ..checkpoint_profiles import attributed, current_attribution
+        from .model_attribution import recorded_turn_attribution
+        turn = writer.get("runtime_attempt_id")
+        held = current_attribution()
+        if held is None and turn is not None:
+            held = recorded_turn_attribution(store, turn)
+        with attributed(held):
+            capture(line["line_path"], turn=turn)
     evidence = profile.freeze(line["line_path"], line_id=line["line_id"],
                               revision=revision,
                               declared_base=line["declared_base"])
@@ -2970,6 +3007,11 @@ def _freeze_checkpoint(store, *, writer_id, generation, profile, port, _recovery
     if _recovery is not None and any(evidence[key] != _recovery["candidate"][key] for key in ("base", "head")):
         raise ContractRefusal("integrity", "digest", "recovered checkpoint differs from the approved retained candidate")
     profile.validate(line["line_path"], evidence, current=True)
+    # 06O: review and correction turns start from Baton's candidate commit:
+    # the workspace is refilled from it (files plus a fresh Baton-made .git).
+    deliver = getattr(profile, "deliver", None)
+    if deliver is not None:
+        deliver(line["line_path"])
     checkpoint_digest = digest(evidence)
     operands = {"writer_id": writer_id, "generation": generation,
                 "checkpoint_id": checkpoint_id, "evidence": evidence,

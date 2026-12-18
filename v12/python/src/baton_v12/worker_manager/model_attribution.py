@@ -54,6 +54,40 @@ def selection_of(control, attempt):
     return _read(control, "provider.selection", attempt)
 
 
+def turn_attribution(selection, *, job, run):
+    """06O: who a captured turn is by, from Baton's records and nothing else.
+
+    Baton-Job is the Work, Baton-Run the Run; vendor, the official vendor
+    model id and the level come from the provider selection and the release
+    catalog. No worker name, no account."""
+    from ..job_manager import model_catalog
+    selection = selection or {}
+    provider, requested = selection.get("provider"), selection.get("requested_model")
+    try:
+        vendor = model_catalog.release_vendor(provider, requested)
+        level = model_catalog.actual_level(provider, requested, selection.get("reasoning_level"))
+    except model_catalog.CatalogRefusal:
+        vendor, level = None, selection.get("reasoning_level")
+    return {"job": job, "run": run, "vendor": vendor,
+            "model": model_catalog.model_name(requested), "level": level}
+
+
+def recorded_turn_attribution(control, attempt):
+    """06O rule C: `turn_attribution` from this attempt's records alone -- the
+    provider selection recorded before its runtime start, its Work, its Run --
+    plus the worker's recap from the result Baton sealed, quoted in the
+    message. A member is unknown only when those records lack it: an attempt
+    with no recorded provider selection (one from before selection records, or
+    one that ended before its runtime start was requested), or a model the
+    release catalog does not place (vendor and level)."""
+    from ..job_manager.failure_analysis import turn_recap
+    delivery = (selection_of(control, attempt) or {}).get("delivery") or {}
+    row = attempts._attempt_row(control, attempt) or {}
+    held = turn_attribution((delivery.get("contract") or {}).get("selection"), job=row.get("work_id"),
+                            run=(delivery.get("home_identity") or {}).get("job_id"))
+    return dict(held, summary=turn_recap(control, attempt))
+
+
 def assessment_of(control, attempt):
     return _accepted(control, _read(control, "provider.attribution", attempt))
 

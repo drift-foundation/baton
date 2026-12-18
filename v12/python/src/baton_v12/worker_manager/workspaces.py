@@ -2066,7 +2066,8 @@ def _prove_line_consumable(place, pinned):
     manager cannot read is EVIDENCE, and the operator's decision -- the
     accepted stable modes are `0664`, `02775` and `0775` -- is not this
     function's to make on their behalf. It walks no-follow at every component,
-    counts a symlink without following it, and refuses a special file, so the
+    counts a symlink without following it, and counts and skips a special
+    file without opening it (06O: capture skips it too), so the
     proof cannot be redirected into another tree by anything the worker left
     behind.
 
@@ -2101,8 +2102,9 @@ def _prove_line_consumable(place, pinned):
                         code="limit")
             return
         if not stat.S_ISDIR(found.st_mode):
-            _denied(f"the development line carries a special file at "
-                    f"{name_value(relative)}")
+            # 06O rule B: a special file is counted and skipped -- capture
+            # skips it too (DESIGN FILE-3) -- never refused here.
+            return
         if relative.count("/") > MAX_DEPTH:
             _refuse("the development line exceeds the depth ceiling",
                     code="limit")
@@ -2116,6 +2118,18 @@ def _prove_line_consumable(place, pinned):
                      "and nothing is repaired")
         for name in names:
             below = f"{relative}/{name}" if relative else name
+            # 06O rule B: a special file (FIFO, socket, device) is never
+            # opened -- opening one can block or act -- only counted and
+            # skipped, as capture skips it.
+            try:
+                kind = os.lstat(name, dir_fd=descriptor).st_mode
+            except OSError:
+                kind = None
+            if kind is not None and not (stat.S_ISREG(kind) or stat.S_ISDIR(kind) or stat.S_ISLNK(kind)):
+                count += 1
+                if count > MAX_ENTRIES:
+                    _refuse("the development line exceeds the filesystem ceiling", code="limit")
+                continue
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             try:
                 child = os.open(name, flags, dir_fd=descriptor)
@@ -2157,7 +2171,7 @@ def _prove_line_consumable(place, pinned):
             #
             # NOTHING ELSE CHANGES. The open is still `O_NOFOLLOW` at every
             # component, the root is still pinned, a symlink is still counted
-            # and never followed, a special file is still refused, and no mode
+            # and never followed, a special file is skipped unopened, and no mode
             # is touched anywhere in here.
             held.append(child)
             try:
@@ -5545,13 +5559,16 @@ def _recorded_line_source(line):
     correspondence that then has no base to read. `verified` is False with
     the reason, and the Git-aware consumer holds on it.
     """
-    from . import custody
+    from . import custody, review_cycles
 
     place = line["source_path"]
     recorded = f"{line['source_device']}:{line['source_inode']}"
+    # 06R (DESIGN FILE-6): the candidate is Baton's commit, in Baton's own
+    # line repository beside the workspace; the worker ships no objects.
     answer = {"path": place, "identity": recorded,
               "declared_base": line["declared_base"], "verified": False,
-              "why": None}
+              "why": None,
+              "line_repository": review_cycles.line_git(line["line_path"])}
     if type(place) is not str or not os.path.isabs(place) \
             or os.path.realpath(place) != place:
         return dict(answer, why="the line's recorded source is not one "

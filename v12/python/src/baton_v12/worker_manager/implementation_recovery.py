@@ -176,7 +176,7 @@ def prepare(store, *, selection, failure, authorization, profile, adapter, reten
         profile.validate(line['line_path'], checkpoint['evidence'])
     candidate = failure['candidate']
     selected = selection['candidate']
-    if selected is not None and any(selected[k] != candidate[k] for k in ('base', 'head')):
+    if selected is not None and selected['base'] != line['declared_base']:
         refuse('Start candidate differs from the sealed failed input')
     if selected is not None and selected['attempt_id'] != original:
         refuse('Start candidate belongs to another producer')
@@ -193,9 +193,10 @@ def prepare(store, *, selection, failure, authorization, profile, adapter, reten
     # its exact correspondence, including all objects in an isolated repository.
     from ..job_manager.review_driver import _unable_proposal_head
     entry = checkpoint['evidence']['head'] if checkpoint else line['declared_base']
+    # 06R (FILE-6): the failed input is Baton's commit of that turn's files.
     head = _unable_proposal_head(store, adapter, profile, original, manifest, receipt['artifacts'], line, entry)
-    if head != candidate['head'] or candidate['base'] != line['declared_base']:
-        refuse('failed input does not match the sealed candidate')
+    if selected is not None and selected['head'] != head:
+        refuse('Start candidate differs from the sealed failed input')
     scope = authorization['scope_paths']
     if scope is not None:
         profile.validate_recovery_scope(line['line_path'], entry=entry, head=head, scope=scope)

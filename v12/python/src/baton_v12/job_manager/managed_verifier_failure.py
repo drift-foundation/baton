@@ -29,10 +29,9 @@ def classified(control, attempt_id, *, declaration=None):
             or any(rows[0][k] != artifact.get(k) for k in ("artifact_id", "content_digest", "locator"))):
         private_verifier.refuse("managed failure candidate differs from measured custody", "digest")
     claim = boundaries.document(output["result_metadata"].get(failure_analysis.CANDIDATE_CLAIM),
-                                "managed failure candidate", required=failure_analysis.CLAIM_MEMBERS)
+                                "managed failure candidate", required=failure_analysis.CLAIM_MEMBERS,
+                                optional=failure_analysis.LEGACY_MEMBERS)
     pending, wanted, seen = held["pending"], binding["request"], binding["result"]
-    if any(claim[k] != pending[k] for k in ("base", "head")):
-        private_verifier.refuse("managed failure candidate differs from pending producer", "digest")
     if (wanted["identity"]["authority"] != fixed["authority_uuid"]
             or wanted["identity"]["work"] != fixed["work_id"]
             or wanted["identity"]["generation"] != fixed["generation"]):
@@ -50,8 +49,9 @@ def classified(control, attempt_id, *, declaration=None):
             "manifest_digest": frozen["manifest_digest"], "frozen_at": frozen["frozen_at"],
             "disposition": "completed", "declared_ending": ending if known else None,
             "input_manifest_digest": manifest["input_manifest_digest"],
-            "candidate": {"output": output["name"], "base": claim["base"], "head": claim["head"],
-                "transport": claim["transport"], "artifact_id": artifact["artifact_id"],
+            "candidate": {"output": output["name"],
+                **failure_analysis.baton_candidate(control, attempt_id, fixed["generation"], claim),
+                "artifact_id": artifact["artifact_id"],
                 "content_digest": artifact["content_digest"], "tree_digest": content["tree_digest"],
                 "entry_count": content["entry_count"], "locator": artifact["locator"]},
             "verification": {"schema": private_verifier.FAILURE_SCHEMA, "binding_digest": digest(binding),

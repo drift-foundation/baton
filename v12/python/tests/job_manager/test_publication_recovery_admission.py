@@ -365,6 +365,8 @@ class PublicationCase(unittest.TestCase):
 
     def setUp(self):
         from baton_v12.authority import Authority
+        from tests.job_manager.fixtures import simulate_baton_capture
+        simulate_baton_capture(self)
 
         self._root = tempfile.TemporaryDirectory(
             prefix="v12-publication-", dir=disk_roots.disk_backed_root())

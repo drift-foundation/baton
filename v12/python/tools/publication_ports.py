@@ -217,8 +217,9 @@ def runner_for(engine=None):
 
     def run(argv, input=None):
         import subprocess
+        from baton_v12 import host_git
 
-        held = subprocess.run(list(argv), capture_output=True, text=True,
+        held = subprocess.run(list(argv), capture_output=True, text=True, env=host_git.environment_for(argv),
                               input=input if input is not None else "",
                               timeout=COMMAND_SECONDS)
         return {"returncode": held.returncode, "stdout": held.stdout,
@@ -282,6 +283,11 @@ class SourceCorrespondence:
         root = request["root"]
         named = [one for one in request["entries"]
                  if os.path.basename(one) == BUNDLE_ENTRY]
+        baton = (request.get("base_source") or {}).get("line_repository")
+        if baton is not None:
+            # 06R (DESIGN FILE-6): the candidate is Baton's own commit, read
+            # from Baton's line repository; no worker bundle is opened.
+            return self._baton_correspondence(request, baton)
         if len(named) != 1:
             raise ContractRefusal(
                 "refused", "precondition",
@@ -334,14 +340,55 @@ class SourceCorrespondence:
                 repository, request["candidate"]))
         finally:
             shutil.rmtree(place, ignore_errors=True)
+        self.asked.append(dict(request))
+        return self._answer(base, candidate, before, after, vectors)
+
+    def _baton_correspondence(self, request, line_repository):
+        """06R: base and candidate both from Baton's own line repository."""
+        _base_origin_of(request, None)
+        head = _baton_line_head(self._engine, line_repository)
+        if request.get("candidate") not in (None, head):
+            raise ContractRefusal("refused", "precondition",
+                                  f"Baton's line now names commit {head}, not the selected candidate "
+                                  f"{request['candidate']}; inspect the publication recovery again and "
+                                  f"decide on the commit it shows")
+        place = tempfile.mkdtemp(prefix="publication-correspondence-", dir=self._scratch)
+        repository = os.path.join(place, "objects.git")
+        vectors = []
+        try:
+            for vector in (bare_repository_vector(repository),
+                           git_profile.import_vector(repository, line_repository, request["base"]),
+                           git_profile.import_vector(repository, line_repository, head)):
+                vectors.append(vector)
+                held = self._engine(tuple(vector))
+                if type(held) is not dict or held.get("returncode") != 0:
+                    raise ContractRefusal("refused", "precondition",
+                                          "Baton's line repository does not hold the base and its commit")
+            base = self._profile.held(repository, request["base"], "the declared base")
+            candidate = self._profile.held(repository, head, "Baton's candidate commit")
+            before, after = self._profile.corresponding_content(repository, request["base"], head)
+        finally:
+            shutil.rmtree(place, ignore_errors=True)
+        self.asked.append(dict(request))
+        return self._answer(base, candidate, before, after, vectors)
+
+    @staticmethod
+    def _answer(base, candidate, before, after, vectors):
         changed = sorted(set(before) ^ set(after)
                          | {path for path in set(before) & set(after)
                             if before[path] != after[path]})
-        self.asked.append(dict(request))
         return {"base": base["commit"], "candidate": candidate["commit"],
                 "base_tree": base["tree"], "candidate_tree": candidate["tree"],
                 "changed_paths": changed,
                 "vectors": [list(one) for one in vectors]}
+
+
+def _baton_line_head(engine, repository):
+    held = engine(("git", "-C", repository, "rev-parse", "--verify", "HEAD^{commit}"))
+    if type(held) is not dict or held.get("returncode") != 0:
+        raise ContractRefusal("refused", "precondition",
+                              "Baton's line repository has no commit to correspond")
+    return held["stdout"].strip()
 
 
 def _base_origin_of(request, bundle):
@@ -364,7 +411,7 @@ def _base_origin_of(request, bundle):
     if source is None:
         return bundle
     members = ("path", "identity", "declared_base", "verified", "why")
-    if type(source) is not dict or sorted(source) != sorted(members):
+    if type(source) is not dict or sorted(set(source) - {"line_repository"}) != sorted(members):
         raise ContractRefusal(
             "integrity", "schema",
             f"the line's recorded source is exactly {', '.join(members)}")

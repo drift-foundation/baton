@@ -2679,7 +2679,16 @@ class LineCase(AdapterCase):
         finally:
             baton_worker.OUTPUT_ROOT = held
 
+    def baton_commit(self):
+        """06R (DESIGN FILE-3/FILE-4): the commit BATON makes after the runtime
+        stops, simulated in the line itself. The worker makes none."""
+        if self.git("status", "--porcelain", "--untracked-files=all").strip():
+            self.git("add", "--all")
+            self.git("commit", "-q", "--no-verify", "--message", "baton turn")
+        return self.git("rev-parse", "HEAD").strip()
+
     def frozen(self, revision):
+        self.baton_commit()
         return self.profile.freeze(self.outputs, line_id="line-w105575",
                                    revision=revision, declared_base=self.base)
 
@@ -2688,28 +2697,21 @@ class LineCase(AdapterCase):
             claude_agent.CLAIM_NAMESPACE]
 
 
-class ThePreparedLineTurnCommitsAndDeclaresItsObjects(LineCase):
+class ThePreparedLineTurnDeclaresItsFiles(LineCase):
 
-    def test_one_worker_commit_continues_the_admitted_entry_head(self):
+    def test_the_worker_makes_no_commit_and_claims_only_its_recap(self):
+        """06R (DESIGN FILE-6): the result is the files; Baton commits them."""
         answered = self.worked(edits={"harness.py": "print('now covered')\n"})
         self.assertEqual(answered["disposition"], "completed")
-        claim = self.claim(answered)
-        self.assertEqual(sorted(claim), sorted(claude_agent.CLAIM_MEMBERS))
-        # THE BASE IS THE IMMUTABLE ONE and the head is this turn's commit.
-        self.assertEqual(claim["base"], self.base)
-        self.assertEqual(claim["head"], self.git("rev-parse", "HEAD").strip())
-        self.assertNotEqual(claim["head"], self.base)
-        # EXACTLY ONE COMMIT, and its parent is where the turn was admitted.
-        self.assertEqual(self.git("rev-parse", "HEAD^").strip(), self.base)
-        self.assertEqual(
-            self.git("rev-list", "--count", f"{self.base}..HEAD").strip(), "1")
+        self.assertEqual(sorted(self.claim(answered)), ["recap"])
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.base)
+        self.assertEqual(self.git("status", "--porcelain").strip(), "M harness.py")
 
     def test_the_declared_output_carries_objects_and_no_candidate_tree(self):
         self.worked(edits={"harness.py": "print('now covered')\n"})
         self.assertEqual(sorted(os.listdir(self.proposal())),
-                         ["change.patch", "objects.bundle", "result.json",
-                          "verification.txt"])
-        # THE CANDIDATE IS A COMMIT NOW. A copy of its files beside it would be
+                         ["change.patch", "result.json", "verification.txt"])
+        # 06R: NO OBJECTS. Baton commits the files; the worker ships no bundle. A copy of its files beside it would be
         # a second account of the same bytes for somebody to reconcile.
         self.assertFalse(os.path.exists(self.proposal("candidate")))
         self.assertEqual(self.result()["schema"],
@@ -2726,7 +2728,7 @@ class ThePreparedLineTurnCommitsAndDeclaresItsObjects(LineCase):
         self.assertEqual(envelope["outputs"][0]["result_metadata"],
                          answered["outputs"][0]["result_metadata"])
         evidence = self.frozen(1)
-        self.assertEqual(evidence["head"], self.claim(answered)["head"])
+        self.assertEqual(evidence["head"], self.git("rev-parse", "HEAD").strip())
         self.assertEqual(evidence["base"], self.base)
         self.assertEqual(evidence["paths"], ["harness.py"])
         self.assertEqual(self.git("rev-parse", evidence["reference"]).strip(),
@@ -2789,7 +2791,7 @@ class ThePreparedLineTurnCommitsAndDeclaresItsObjects(LineCase):
                                    seconds=self.SELECTED_SECONDS))
         self.assertEqual(answered["disposition"], "unable")
         self.assertEqual(self.result()["base"], self.base)
-        self.assertIsNone(self.result()["head"])
+        self.assertNotIn("head", self.result())
         self.assertEqual(self.result()["disposition"], "provider-failed")
         self.assertEqual(self.result()["provider"]["seconds_bound"],
                          self.SELECTED_SECONDS)
@@ -2806,6 +2808,7 @@ class ThePreparedLineTurnCommitsAndDeclaresItsObjects(LineCase):
         self.assertEqual(claude_agent.COMPLETION_STAGING,
                          baton_worker.OUTPUT_MANIFEST + ".publishing")
         self.worked(edits={"harness.py": "print('now covered')\n"})
+        self.baton_commit()
         self.completed(self.worked(edits={"harness.py": "print('again')\n"}))
         with open(os.path.join(self.outputs, ".git", "info", "exclude"),
                   encoding="utf-8") as handle:
@@ -2825,9 +2828,8 @@ class ThePreparedLineTurnCommitsAndDeclaresItsObjects(LineCase):
         self.assertEqual(self.result()["changed_paths"], ["harness.py"])
         self.frozen(1)
 
-    def test_the_commit_runs_no_hook_at_all(self):
-        """`--no-verify` would leave `prepare-commit-msg` running, so the
-        guarantee is the hook PATH rather than the flag."""
+    def test_the_worker_commits_nothing_and_runs_no_commit_hook(self):
+        """06R: the worker makes no commit at all, so no commit hook runs."""
         hooks = os.path.join(self.outputs, ".git", "hooks")
         os.makedirs(hooks, exist_ok=True)
         marker = os.path.join(self.home, "hook-ran")
@@ -2836,11 +2838,8 @@ class ThePreparedLineTurnCommitsAndDeclaresItsObjects(LineCase):
         os.chmod(os.path.join(hooks, "prepare-commit-msg"), 0o755)
         self.worked(edits={"harness.py": "print('now covered')\n"})
         self.assertFalse(os.path.exists(marker),
-                         "a repository hook ran during the worker's commit")
-        commits = [argv for argv in self.git_calls if "commit" in argv]
-        self.assertEqual(len(commits), 1)
-        self.assertIn(f"core.hooksPath={claude_agent.NO_HOOKS}", commits[0])
-        self.assertIn("--no-gpg-sign", commits[0])
+                         "a repository hook ran during the worker's turn")
+        self.assertEqual([argv for argv in self.git_calls if "commit" in argv], [])
 
     def test_every_worker_vector_carries_its_ownership_override(self):
         """The runtime is uid 65532 and the line is the manager's."""
@@ -2866,335 +2865,6 @@ class ThePreparedLineTurnCommitsAndDeclaresItsObjects(LineCase):
         self.assertTrue(self.git_calls)
         for argv in self.git_calls:
             self.assertIn(f"core.hooksPath={claude_agent.NO_HOOKS}", argv)
-
-
-class TheCommittedChangeIsTheMeasuredChange(LineCase):
-
-    def test_a_deletion_is_proved_by_absence_and_not_by_a_blob(self):
-        def run(argv, **options):
-            if argv[0] == claude_agent.PROVIDER_PROGRAM:
-                self.submit_proposal()
-                os.unlink(os.path.join(options["cwd"], "preflight.py"))
-                self.write(os.path.join(options["cwd"], "harness.py"),
-                           "print('now covered')\n")
-                return subprocess.CompletedProcess(argv, 0, None, None)
-            if argv[0] == "git":
-                self.git_calls.append(list(argv))
-                return subprocess.run(list(argv), env=self.environment(),
-                                      **options)
-            return subprocess.CompletedProcess(argv, 0, None, None)
-
-        answered = ClaudeAgent(run=run, home=self.scratch).work(
-            {"contract": "the frozen task"}, list(DECLARED))
-        self.completed(answered)
-        self.assertEqual(self.result()["changed_paths"],
-                         ["harness.py", "preflight.py"])
-        self.assertEqual(
-            self.git("cat-file", "-t",
-                     f"{self.claim(answered)['head']}^{{tree}}").strip(),
-            "tree")
-        self.assertFalse(os.path.exists(
-            os.path.join(self.outputs, "preflight.py")))
-        self.frozen(1)
-
-    def test_a_transforming_filter_refuses_before_anything_is_published(self):
-        """A clean filter makes the committed blob differ from the bytes this
-        adapter verified, and no later comparison can tell them apart."""
-        self.git("config", "filter.shout.clean", "tr a-z A-Z")
-        self.write(os.path.join(self.outputs, ".gitattributes"),
-                   "harness.py filter=shout\n")
-        self.git("add", "--all")
-        self.git("commit", "-q", "--message", "attributes")
-        self.base = self.git("rev-parse", "HEAD").strip()
-        self.task(dict(LINE_TASK, declared_base=self.base))
-        with self.assertRaises(TaskRefusal) as caught:
-            self.worked(edits={"harness.py": "print('now covered')\n"})
-        self.assertIn("filter", str(caught.exception))
-
-    def test_the_bytes_committed_are_the_bytes_that_were_measured(self):
-        answered = self.worked(edits={"harness.py": "print('now covered')\n"})
-        head = self.claim(answered)["head"]
-        self.assertEqual(self.git("cat-file", "blob", f"{head}:harness.py"),
-                         "print('now covered')\n")
-
-    def test_an_ignored_dependency_publishes_and_is_disclosed(self):
-        """Owner 2026-09-21T12:47:17Z superseded the veto this case held.
-
-        The turn verifies BECAUSE the ignored file is on disk, and the
-        published head cannot carry it. The old regime refused outright;
-        the owner is the integrator now, so the turn PUBLISHES the changes
-        it can deliver and DISCLOSES what the collection excluded -- whether
-        the verification relied on it is the integrator's question, put in
-        the record rather than adjudicated by the adapter."""
-        answered = self.worked(edits={
-            ".gitignore": "ignored-data.txt\n",
-            "ignored-data.txt": "needed\n",
-            "harness.py": "print('reads the data')\n"})
-        self.assertEqual(answered["disposition"], "completed")
-        record = self.result()
-        self.assertEqual(record["collection"]["excluded_ignored"],
-                         ["ignored-data.txt"])
-        self.assertIn("verification ran", record["collection"]["note"])
-        head = self.claim(answered)["head"]
-        delivered = self.git("diff", "--name-only",
-                             f"{self.base}..{head}").split()
-        self.assertNotIn("ignored-data.txt", delivered)
-        self.assertIn("harness.py", delivered)
-        self.assertIn(".gitignore", delivered)
-
-    def test_an_edit_status_cannot_see_is_still_held_to_its_bytes(self):
-        """Equal path sets still permit different bytes.
-
-        `assume-unchanged` is an index flag, not a history mutation: the entry
-        is clean, the edit is invisible to status and to every diff, and the
-        path is in BOTH accounts. So a comparison over the reported change set
-        never reaches it, the committed blob stays the original, and the
-        verification that passed read the new bytes. The comparison that
-        catches it asks Git only for what it stored.
-        """
-        self.git("update-index", "--assume-unchanged", "preflight.py")
-        answered = self.worked(edits={"preflight.py": "verified payload\n",
-                                      "harness.py": "print('reads preflight')\n"})
-        # OWNER 2026-09-21T12:47:17Z RETIRED the whole-tree guarantee this
-        # case once asserted, by name: the collection is status-based, so an
-        # index-hidden edit is neither measured nor delivered. What survives
-        # -- and is asserted -- is the narrow integrity the ruling keeps:
-        # every DELIVERED change carries exactly the verified bytes, and the
-        # hidden edit is provably absent from the published head rather than
-        # smuggled into it.
-        self.assertEqual(answered["disposition"], "completed")
-        head = self.claim(answered)["head"]
-        delivered = self.git("diff", "--name-only",
-                             f"{self.base}..{head}").split()
-        self.assertEqual(delivered, ["harness.py"])
-        self.assertEqual(
-            self.git("show", f"{head}:preflight.py"),
-            "def _observed_readable():\n    return True\n")
-
-    def test_every_measured_path_is_compared_and_not_only_the_changed_ones(
-            self):
-        """The unchanged files are in the comparison too, which is what makes
-        it independent of what Git reported."""
-        answered = self.worked(edits={"harness.py": "print('now covered')\n"})
-        head = self.claim(answered)["head"]
-        self.assertEqual(self.result()["changed_paths"], ["harness.py"])
-        # `preflight.py` never appears in the change set and its bytes were
-        # still held against the commit.
-        self.assertEqual(
-            self.git("cat-file", "blob", f"{head}:preflight.py"),
-            "def _observed_readable():\n    return True\n")
-        self.assertEqual(
-            [argv for argv in self.git_calls if "--batch" in argv][0][-3:],
-            ["cat-file", "--batch", "-Z"])
-
-    def test_the_committed_tree_is_the_measured_tree_in_both_directions(self):
-        answered = self.worked(edits={"harness.py": "print('now covered')\n",
-                                      "added.py": "print('new')\n"})
-        head = self.claim(answered)["head"]
-        committed = sorted(
-            one for one in
-            self.git("ls-tree", "-r", "--name-only", head).splitlines() if one)
-        self.assertEqual(committed, ["added.py", "harness.py",
-                                     "preflight.py"])
-        # THE RESERVED NAMES ARE IN NEITHER ACCOUNT, whoever wrote them.
-        self.completed(answered)
-        self.assertNotIn("output.json", committed)
-        self.assertNotIn("proposal", committed)
-
-
-class TheSamePrivateHistorySurvivesACorrectionRound(LineCase):
-
-    def test_two_turns_advance_one_line_against_an_unchanged_base(self):
-        first = self.worked(edits={"harness.py": "print('round one')\n"})
-        self.completed(first)
-        one = self.frozen(1)
-        second = self.worked(edits={"harness.py": "print('round two')\n"})
-        self.completed(second)
-        two = self.frozen(2)
-        # THE ENTRY HEAD MOVED AND THE BASE DID NOT, which is the whole reason
-        # the two are separate facts.
-        self.assertEqual(self.claim(first)["base"], self.base)
-        self.assertEqual(self.claim(second)["base"], self.base)
-        self.assertNotEqual(one["head"], two["head"])
-        self.assertEqual(self.git("rev-parse", f"{two['head']}^").strip(),
-                         one["head"])
-        self.assertEqual(two["base"], self.base)
-        # AND REVISION ONE IS STILL RESOLVABLE after the line advanced.
-        self.assertEqual(self.git("rev-parse", one["reference"]).strip(),
-                         one["head"])
-
-    def test_the_second_rounds_proposal_is_still_offered_against_the_base(self):
-        self.completed(self.worked(edits={"harness.py": "print('one')\n"}))
-        self.frozen(1)
-        self.completed(self.worked(edits={"extra.py": "print('two')\n"}))
-        # CUMULATIVE, because a proposal is taken against the canonical target
-        # rather than against the previous correction round.
-        self.assertEqual(self.result()["changed_paths"],
-                         ["extra.py", "harness.py"])
-
-
-class TheDeclaredObjectsResolveForAStrangerHoldingOnlyTheBase(LineCase):
-
-    def recipient(self, name):
-        place = os.path.join(self.home, name)
-        self.git("clone", "-q", "--no-hardlinks", "--no-local", self.origin,
-                 place, at=None)
-        return place
-
-    def test_the_bundle_resolves_the_head_without_the_producers_objects(self):
-        answered = self.worked(edits={"harness.py": "print('now covered')\n"})
-        self.completed(answered)
-        head = self.claim(answered)["head"]
-        bundle = self.proposal(self.claim(answered)["transport"])
-        place = self.recipient("recipient")
-        # IT HOLDS THE BASE AND NOTHING OF THIS TURN'S.
-        self.git("cat-file", "-e", self.base, at=place)
-        missing = subprocess.run(["git", "-C", place, "cat-file", "-e", head],
-                                 capture_output=True, env=self.environment())
-        self.assertNotEqual(missing.returncode, 0)
-        self.git("bundle", "verify", bundle, at=place)
-        self.git("fetch", "-q", bundle, "HEAD:refs/heads/incoming", at=place)
-        self.assertEqual(self.git("rev-parse", "incoming", at=place).strip(),
-                         head)
-        self.assertEqual(
-            self.git("cat-file", "blob", f"{head}:harness.py", at=place),
-            "print('now covered')\n")
-
-    def test_the_second_rounds_bundle_carries_the_cumulative_range(self):
-        self.completed(self.worked(edits={"harness.py": "print('one')\n"}))
-        self.frozen(1)
-        second = self.worked(edits={"extra.py": "print('two')\n"})
-        self.completed(second)
-        head = self.claim(second)["head"]
-        place = self.recipient("late-recipient")
-        self.git("bundle", "verify",
-                 self.proposal(self.claim(second)["transport"]), at=place)
-        self.git("fetch", "-q", self.proposal(self.claim(second)["transport"]),
-                 "HEAD:refs/heads/incoming", at=place)
-        self.assertEqual(self.git("rev-parse", "incoming", at=place).strip(),
-                         head)
-        # BOTH ROUNDS' OBJECTS, from a recipient that never saw round one.
-        self.assertEqual(
-            self.git("cat-file", "blob", f"{head}:harness.py", at=place),
-            "print('one')\n")
-
-
-class AgentGitHistory(LineCase):
-    def turn(self, edit):
-        logs = pathlib.Path(self.home, "attempt-evidence")
-        logs.mkdir()
-        self.logs = logs
-        normal = self.runner()
-        def run(argv, **opts):
-            if argv[0] == claude_agent.PROVIDER_PROGRAM:
-                edit()
-                self.submit_proposal()
-                return subprocess.CompletedProcess(argv, 0, None, None)
-            return normal(argv, **opts)
-        with mock.patch.dict(os.environ, {claude_agent.ROOM_VARIABLE: str(logs)}):
-            return ClaudeAgent(run=run, home=self.scratch).work({"contract": "task"}, list(DECLARED))
-
-    def save(self, name):
-        self.write(os.path.join(self.outputs, name), name)
-        self.git("add", "--", name)
-        self.git("commit", "-qm", "agent " + name)
-        return self.git("rev-parse", "HEAD").strip()
-
-    def test_single_detached_commit_verbatim(self):
-        commits = []
-        result = self.turn(lambda: commits.append(self.save("one")))
-        self.assertEqual(self.claim(result)["head"], commits[0])
-        self.assertEqual(self.git("show", "-s", "--format=%an %s", commits[0]).strip(), "Baton Test agent one")
-
-    def test_side_branch_tag_reflog_and_merge(self):
-        tips = {}
-        def edit():
-            self.git("switch", "-qc", "chosen")
-            self.save("one")
-            self.git("switch", "-qc", "merged")
-            tips["merged"] = self.save("two")
-            self.git("switch", "-q", "chosen")
-            self.save("three")
-            self.git("merge", "--no-ff", "-qm", "agent merge", "merged")
-            tips["selected"] = self.git("rev-parse", "HEAD").strip()
-            self.git("switch", "-qc", "side")
-            tips["side"] = self.save("not-selected")
-            self.git("tag", "-am", "tag message", "milestone")
-            self.git("switch", "-q", "chosen")
-            tips["reflog"] = self.save("abandoned-edit")
-            self.git("reset", "--hard", tips["selected"])
-        answer = self.turn(edit)
-        self.assertEqual(self.claim(answer)["head"], tips["selected"])
-        self.assertEqual(self.result()["changed_paths"], ["one", "three", "two"])
-        status = json.loads((self.logs / "history.json").read_bytes())
-        self.assertEqual(status, {"history.bundle": "complete", "reflog.txt": "complete"})
-        bare = os.path.join(self.home, "restored.git")
-        self.git("init", "--bare", bare, at=None)
-        names = self.git("bundle", "unbundle", str(self.logs / "history.bundle"), at=bare)
-        self.assertIn(tips["side"] + " refs/heads/side", names)
-        self.assertIn("refs/tags/milestone", names)
-        self.assertEqual(self.git("cat-file", "-t", tips["reflog"], at=bare).strip(), "commit")
-        self.assertIn(tips["reflog"], (self.logs / "reflog.txt").read_text())
-
-    def test_worker_only_commits_leftovers(self):
-        tips = []
-        def edit():
-            tips.append(self.save("one"))
-            tips.append(self.save("two"))
-            self.write(os.path.join(self.outputs, "leftover"), "three")
-        answer = self.turn(edit)
-        self.assertEqual(self.result()["provider_head"], tips[-1])
-        self.assertEqual(self.git("rev-parse", "HEAD^").strip(), tips[-1])
-        self.assertEqual(self.git("show", "-s", "--format=%an", self.claim(answer)["head"]).strip(), claude_agent.COMMIT_NAME)
-
-    def test_no_edits_no_commit(self):
-        self.turn(lambda: None)
-        self.assertIsNone(self.result()["head"])
-        self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.base)
-        self.assertTrue((self.logs / "history.bundle").is_file())
-
-    def test_retained_two_commits_without_a_new_commit_are_delivered(self):
-        tips = [self.save("one"), self.save("two")]
-        answer = self.turn(lambda: None)
-        self.assertEqual(answer["disposition"], "completed")
-        self.assertEqual(self.claim(answer)["head"], tips[-1])
-        self.assertEqual(self.result()["entry_head"], tips[-1])
-        self.assertEqual(self.result()["provider_head"], tips[-1])
-        self.assertEqual(self.result()["changed_paths"], ["one", "two"])
-        self.assertEqual(self.result()["verification"]["status"], 0)
-        self.assertEqual(self.git("rev-parse", "HEAD").strip(), tips[-1])
-
-    def test_retained_history_with_base_tree_is_no_candidate(self):
-        self.save("one")
-        self.git("revert", "--no-edit", "HEAD")
-        self.turn(lambda: None)
-        self.assertEqual(self.result()["disposition"], "no-candidate")
-        self.assertIsNone(self.result()["head"])
-        self.assertFalse(os.path.exists(self.proposal("objects.bundle")))
-
-    def test_turn_reverting_retained_change_to_base_is_no_candidate(self):
-        self.save("one")
-        self.turn(lambda: self.git("revert", "--no-edit", "HEAD"))
-        self.assertEqual(self.result()["disposition"], "no-candidate")
-        self.assertIsNone(self.result()["head"])
-        self.assertFalse(os.path.exists(self.proposal("objects.bundle")))
-
-    def test_rewritten_head_refuses_and_retains_history(self):
-        def edit():
-            self.git("switch", "--orphan", "replacement")
-            self.save("other")
-        with self.assertRaises(TaskRefusal) as raised:
-            self.turn(edit)
-        self.assertEqual(raised.exception.reason_code, "entry-not-ancestor")
-        self.assertTrue((self.logs / "history.bundle").is_file())
-        self.assertIn("replacement", (self.logs / "reflog.txt").read_text())
-
-    def test_truncated_bundle_is_not_advertised_as_complete(self):
-        with mock.patch.object(claude_agent, "HISTORY_BUNDLE_BYTES", 32):
-            self.turn(lambda: self.save("one"))
-        self.assertFalse((self.logs / "history.bundle").exists())
-        self.assertEqual((self.logs / "history.bundle.partial").stat().st_size, 32)
-        self.assertEqual(json.loads((self.logs / "history.json").read_bytes())["history.bundle"], "truncated")
 
 
 class ThePreparedLineRefusesWhatItCannotAccountFor(LineCase):
@@ -3231,35 +2901,35 @@ class ThePreparedLineRefusesWhatItCannotAccountFor(LineCase):
             agent.work({"contract": "the frozen task"}, declared)
         self.assertIn("not an ignore pattern", str(caught.exception))
 
-    def test_a_no_op_correction_republishes_the_retained_candidate(self):
+    def test_a_no_op_correction_still_proposes_the_retained_candidate(self):
+        """06R: a correction that changes nothing still proposes, cumulatively
+        from the base; Baton's commit stays the previous one."""
         first = self.worked(edits={"harness.py": "print('first')\n"})
         self.completed(first)
-        self.frozen(1)
-        # Stale transport must be replaced, even when the selected tip stays.
+        head = self.frozen(1)["head"]
         self.write(self.proposal("objects.bundle"), "stale bundle")
         second = self.worked(edits={})
         self.assertEqual(second["disposition"], "completed")
-        self.assertEqual(self.claim(second)["head"], self.claim(first)["head"])
-        self.assertEqual(self.result()["entry_head"], self.result()["head"])
+        self.assertEqual(sorted(self.claim(second)), ["recap"])
+        self.assertEqual(self.result()["changed_paths"], ["harness.py"])
+        self.assertEqual(self.result()["entry_head"], head)
         self.assertEqual(self.result()["verification"]["status"], 0)
-        recipient = os.path.join(self.home, "continuation-recipient")
-        self.git("clone", "-q", "--no-hardlinks", "--no-local", self.origin, recipient, at=None)
-        self.git("bundle", "verify", self.proposal("objects.bundle"), at=recipient)
-        self.git("fetch", "-q", self.proposal("objects.bundle"), "HEAD", at=recipient)
-        self.assertEqual(self.git("rev-parse", "FETCH_HEAD", at=recipient).strip(), self.claim(first)["head"])
+        self.assertFalse(os.path.exists(self.proposal("objects.bundle")))
         self.completed(second)
-        self.assertEqual(self.frozen(2)["head"], self.claim(first)["head"])
+        self.assertEqual(self.frozen(2)["head"], head)
 
-    def test_a_later_turns_bundle_replaces_the_earlier_one(self):
+    def test_a_correction_that_restores_the_base_is_no_candidate(self):
+        """06O rule F (restored from the base suite's revert cases): candidacy
+        is the cumulative worktree delta from the declared base, so a turn that
+        puts the retained change back to the base proposes nothing."""
+        original = self.git("show", f"{self.base}:harness.py")
         first = self.worked(edits={"harness.py": "print('first')\n"})
         self.completed(first)
         self.frozen(1)
-        with open(self.proposal("objects.bundle"), "rb") as handle:
-            earlier = handle.read()
-        second = self.worked(edits={"extra.py": "print('second')\n"})
-        with open(self.proposal("objects.bundle"), "rb") as handle:
-            self.assertNotEqual(handle.read(), earlier)
-        self.assertEqual(self.result()["head"], self.claim(second)["head"])
+        second = self.worked(edits={"harness.py": original})
+        self.assertEqual(second["disposition"], "unable")
+        self.assertEqual(self.result()["disposition"], "no-candidate")
+        self.assertEqual(self.result()["changed_paths"], [])
 
     def test_an_unchanged_line_commits_nothing_and_claims_nothing(self):
         answered = self.worked(edits={})
@@ -3267,7 +2937,7 @@ class ThePreparedLineRefusesWhatItCannotAccountFor(LineCase):
         self.assertEqual(set(answered["outputs"][0]["result_metadata"]), {claude_agent.worker_response.SCHEMA})
         self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.base)
         self.assertEqual(self.result()["changed_paths"], [])
-        self.assertIsNone(self.result()["head"])
+        self.assertNotIn("head", self.result())
         self.assertFalse(os.path.exists(self.proposal("objects.bundle")))
         self.completed(answered)
         self.frozen(1)
@@ -3292,19 +2962,6 @@ class ThePreparedLineRefusesWhatItCannotAccountFor(LineCase):
         self.assertIn("its own directory", str(caught.exception))
         self.assertFalse(os.path.exists(
             os.path.join(elsewhere, "info", "exclude")))
-
-    def test_the_commit_identity_comes_from_the_argv_and_nowhere_else(self):
-        """The container has no Git configuration and this environment has no
-        identity, so a commit that happened at all proves where it came from."""
-        answered = self.worked(edits={"harness.py": "print('now covered')\n"})
-        head = self.claim(answered)["head"]
-        self.assertEqual(
-            self.git("show", "-s", "--format=%an <%ae>", head).strip(),
-            f"{claude_agent.COMMIT_NAME} <{claude_agent.COMMIT_EMAIL}>")
-        self.assertEqual(
-            self.git("show", "-s", "--format=%s", head).strip(),
-            f"baton candidate: {LINE_TASK['task_id']}")
-
 
 if __name__ == "__main__":
     unittest.main()
@@ -3919,9 +3576,6 @@ class TheOrdinaryTestObservationIsTheActualOne(LineCase):
         self.assertEqual(held["status"], 0)
         self.assertEqual(held["task_id"], LINE_TASK["task_id"])
         self.assertEqual(held["argv"], list(LINE_TASK["verification"]))
-        self.assertEqual(held["base"], self.base)
-        self.assertEqual(held["head"],
-                         self.claim(answered)["head"])
 
     def test_a_failing_command_keeps_its_nonzero_status(self):
         """Failed stays failed: this adapter reports what `wait` answered and
@@ -3960,7 +3614,7 @@ class TheOrdinaryTestObservationIsTheActualOne(LineCase):
                 self.assertIsNot(value, False)
 
     def test_the_proposal_claim_beside_it_is_unchanged(self):
-        """The existing four-field namespace keeps exactly its members: this
+        """The claim keeps exactly its members (06R: the recap alone): this
         adds a second observation rather than widening the first."""
         answered = self.worked(edits={"harness.py": "print('edited')\n"})
         self.assertEqual(sorted(self.claim(answered)),
@@ -4453,46 +4107,46 @@ class TheLineDeltaKeepsEveryProviderRule(LineDeltaCase):
         record = self.result()
         self.assertEqual(record["collection"]["excluded_ignored"],
                          ["unrelated-cache.txt"])
-        head = self.claim(answered)["head"]
+        head = self.baton_commit()
         delivered = self.git("diff", "--name-only",
                              f"{self.base}..{head}").split()
         self.assertEqual(sorted(delivered), [".gitignore", "harness.py"])
 
-    def test_a_provider_authored_link_still_refuses(self):
-        with self.assertRaises(TaskRefusal) as caught:
-            self.worked(act=lambda cwd: os.symlink(
-                "/run/baton/credentials/claude",
-                os.path.join(cwd, "exfil-link")))
-        self.assertIn("neither authors nor alters links",
-                      str(caught.exception))
-        self.assertFalse(os.path.exists(self.proposal("objects.bundle")))
+    def test_a_provider_authored_link_is_carried_as_a_link(self):
+        """06O rule B: no ending step refuses a link; it is carried as link
+        text (never followed) and Baton commits it as a link (120000)."""
+        answered = self.worked(edits={"harness.py": "print('beside a link')\n"},
+                               act=lambda cwd: os.symlink(
+                                   "/run/baton/credentials/claude",
+                                   os.path.join(cwd, "exfil-link")))
+        self.assertEqual(answered["disposition"], "completed")
+        self.assertIn("exfil-link", self.result()["changed_paths"])
+        head = self.baton_commit()
+        self.assertEqual(self.git("ls-tree", "--format=%(objectmode)", head,
+                                  "exfil-link").strip(), "120000")
 
-    def test_a_retargeted_baseline_link_still_refuses(self):
+    def test_a_retargeted_baseline_link_is_carried(self):
         def retarget(cwd):
             place = os.path.join(cwd, "committed-file-link")
             os.unlink(place)
             os.symlink("preflight.py", place)
 
-        with self.assertRaises(TaskRefusal) as caught:
-            self.worked(act=retarget)
-        self.assertIn("link at committed-file-link among its changes",
-                      str(caught.exception))
+        answered = self.worked(act=retarget)
+        self.assertEqual(answered["disposition"], "completed")
+        self.assertIn("committed-file-link", self.result()["changed_paths"])
 
-    def test_a_link_replaced_by_a_file_still_refuses(self):
-        """A type change is refused rather than interpreted -- the
-        pre-existing `_identical` rule, which is where a link-to-file
-        replacement now lands: the worktree entry is an ordinary file, so
-        collection measures it, and the committed change then carries 'T',
-        which is not an added, modified or deleted regular path."""
-        def replace(cwd):
-            place = os.path.join(cwd, "committed-file-link")
-            os.unlink(place)
-            self.write(place, "now a file\n")
+    def test_a_verification_time_retarget_still_refuses(self):
+        def retarget(cwd):
+            place = os.path.join(cwd, "fresh-link")
+            if os.path.islink(place):
+                os.unlink(place)
+                os.symlink("elsewhere", place)
 
         with self.assertRaises(TaskRefusal) as caught:
-            self.worked(act=replace)
-        self.assertIn("'T' change at committed-file-link",
-                      str(caught.exception))
+            self.worked(edits={"harness.py": "print('measured')\n"},
+                        act=lambda cwd: os.symlink("harness.py", os.path.join(cwd, "fresh-link")),
+                        verify_act=retarget)
+        self.assertIn("changed the link at fresh-link", str(caught.exception))
 
     def test_a_special_file_is_no_veto_and_is_never_delivered(self):
         """Owner 12:47:17Z: an unrelated special file is not a collection
@@ -4504,7 +4158,8 @@ class TheLineDeltaKeepsEveryProviderRule(LineDeltaCase):
             edits={"harness.py": "print('beside a pipe')\n"},
             act=lambda cwd: os.mkfifo(os.path.join(cwd, "pipe")))
         self.assertEqual(answered["disposition"], "completed")
-        head = self.claim(answered)["head"]
+        os.remove(os.path.join(self.outputs, "pipe"))  # Baton skips specials (FILE-3)
+        head = self.baton_commit()
         self.assertEqual(
             self.git("diff", "--name-only", f"{self.base}..{head}").split(),
             ["harness.py"])
@@ -4515,9 +4170,8 @@ class TheLineDeltaKeepsEveryProviderRule(LineDeltaCase):
         answered = self.worked(act=lambda cwd: os.chmod(
             os.path.join(cwd, "harness.py"), 0o755))
         self.assertEqual(answered["disposition"], "completed")
-        claim = self.claim(answered)
         self.assertEqual(
-            self.git("ls-tree", "--format=%(objectmode)", claim["head"],
+            self.git("ls-tree", "--format=%(objectmode)", self.baton_commit(),
                      "harness.py").strip(), "100755")
 
     def test_a_baseline_deletion_is_published_as_a_deletion(self):
@@ -4525,7 +4179,7 @@ class TheLineDeltaKeepsEveryProviderRule(LineDeltaCase):
                                act=lambda cwd: os.remove(
                                    os.path.join(cwd, "records", "kept.txt")))
         self.assertEqual(answered["disposition"], "completed")
-        head = self.claim(answered)["head"]
+        head = self.baton_commit()
         status = self.git("diff", "--name-status", f"{self.base}..{head}")
         self.assertIn("D\trecords/kept.txt", status)
 
@@ -4541,11 +4195,58 @@ class TheLineDeltaKeepsEveryProviderRule(LineDeltaCase):
                       str(caught.exception))
 
     def test_a_verification_time_deletion_still_refuses(self):
+        """06O rule F (restored from the base suite): verification deleting
+        an UNCHANGED tracked file is caught, since Baton commits the
+        workspace as it is."""
         with self.assertRaises(TaskRefusal) as caught:
             self.worked(edits={"harness.py": "print('measured')\n"},
                         verify_act=lambda cwd: os.remove(
                             os.path.join(cwd, "records", "kept.txt")))
         self.assertIn("disagree about the removal", str(caught.exception))
+
+    def test_a_verification_time_addition_still_refuses(self):
+        with self.assertRaises(TaskRefusal) as caught:
+            self.worked(edits={"harness.py": "print('measured')\n"},
+                        verify_act=lambda cwd: self.write(
+                            os.path.join(cwd, "stray.txt"), "late\n"))
+        self.assertIn("added stray.txt after the turn was measured",
+                      str(caught.exception))
+
+
+
+class TheGitLineVerificationViewCarriesWhatCaptureCarries(LineDeltaCase):
+    """06O rule B (DESIGN FILE-3) on the `/3` Git-line path: the view the
+    declared verification runs in is materialized the way Baton's capture
+    treats the same files -- a FIFO skipped, a link copied as a link -- so a
+    turn that leaves both still runs its verification."""
+
+    def test_a_fifo_and_a_link_in_the_result_still_run_verification(self):
+        from tests.manager import verification_fixtures as fixtures
+        import verification_context as contract
+        pin = fixtures.digest_of(fixtures.REPOSITORY / fixtures.VECTORS)
+        landing = os.path.join(self.outputs, fixtures.VECTORS)
+        os.makedirs(os.path.dirname(landing), exist_ok=True)
+        shutil.copyfile(fixtures.REPOSITORY / fixtures.VECTORS, landing)
+        self.git("add", "--all")
+        self.git("commit", "-q", "--no-verify", "--message", "pinned vectors")
+        base = self.git("rev-parse", "HEAD").strip()
+        fixtures.gate_seal(self.inputs, pin_digest=pin)
+        context = fixtures.gate_context(profile="git-line", base=base, pin_digest=pin)
+        context.update(working_directory="candidate", import_roots=[], required_paths=["harness.py"])
+        self.task(fixtures.gate_task(profile="git-line", base=base, pin_digest=pin, context=context,
+                                     argv=["python3", "harness.py"]))
+
+        def leave(cwd):
+            os.mkfifo(os.path.join(cwd, "pipe"))
+            os.symlink("harness.py", os.path.join(cwd, "fresh-link"))
+        answered = self.worked(edits={"harness.py": "import os\n"
+                                      "assert os.path.islink('fresh-link'), 'link not carried'\n"
+                                      "assert not os.path.exists('pipe'), 'special copied'\n"},
+                               act=leave)
+        record = self.result()
+        self.assertEqual(record["context"], contract.ready(), record)
+        self.assertEqual(record["command"], contract.PASSED, record)
+        self.assertEqual(answered["disposition"], "completed", answered)
 
 
 class TheLineDeltaAdmitsTheRealRepositoryShape(LineDeltaCase):
@@ -4587,9 +4288,8 @@ class TheLineDeltaAdmitsTheRealRepositoryShape(LineDeltaCase):
             "v12/tools/pool.py": "print('the candidate')\n",
             "v12/tests/test_pool.py": "print('its tests')\n"})
         self.assertEqual(answered["disposition"], "completed")
-        claim = self.claim(answered)
-        self.assertEqual(claim["base"], self.base)
-        head = claim["head"]
+        self.assertEqual(self.result()["base"], self.base)
+        head = self.baton_commit()
         status = self.git("diff", "--name-only", f"{self.base}..{head}")
         self.assertEqual(sorted(status.split()),
                          ["v12/tests/test_pool.py", "v12/tools/pool.py"])
@@ -4598,7 +4298,7 @@ class TheLineDeltaAdmitsTheRealRepositoryShape(LineDeltaCase):
         self.assertEqual(
             self.git("ls-tree", "--format=%(objectmode)", head,
                      "committed-file-link").strip(), "120000")
-        self.assertTrue(os.path.exists(self.proposal("objects.bundle")))
+        self.assertFalse(os.path.exists(self.proposal("objects.bundle")))
         # AND THE VERIFICATION REALLY RAN: the second child in the calls.
         self.assertEqual(len([argv for argv, _options in self.calls
                               if argv[0] != claude_agent.PROVIDER_PROGRAM]),
@@ -4608,7 +4308,7 @@ class TheLineDeltaAdmitsTheRealRepositoryShape(LineDeltaCase):
         answered = self.worked(edits={
             "bulk/d00/f0000.txt": "edited baseline member\n"})
         self.assertEqual(answered["disposition"], "completed")
-        head = self.claim(answered)["head"]
+        head = self.baton_commit()
         self.assertEqual(
             self.git("diff", "--name-only",
                      f"{self.base}..{head}").split(),
@@ -5903,8 +5603,10 @@ class ClaudeImplementationCapacity(unittest.TestCase):
             task_document=template["task_document"],
             record_path="work/records/2026/08/finding-v12-work-tags/findings/finding-v12-work-label-protocol-cli",
             checkout=case.checkout, verifier_layout=template["verifier_layout"],
-            provider_selection=dict(provider="claude", requested_model="claude-fable-5",
-                                    reported_identity="claude-fable-5", cli_build="2.1.247"))
+            # 06K: a Run starts at the catalog's start tier (1) and never rises
+            # without an owner nomination, so the added worker is tier 1.
+            provider_selection=dict(provider="claude", requested_model="claude-sonnet-5",
+                                    reported_identity="claude-sonnet-5", cli_build="2.1.247"))
         path = os.path.join(case.state, "deployment.json")
         answer = pool.compose(path, into=os.path.join(case.root, "claude-worker.json"), stream=io.StringIO(), **selection)
         self.assertEqual(case.configuration(), before)

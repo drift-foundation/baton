@@ -44,7 +44,7 @@ from baton_v12.integration.queue import (_settlement, entries_of,
 from baton_v12.integration.reconciliation import (
     managed_result_of, publication_of, record_publication_effect,
     record_publication_intent)
-from baton_v12.worker_manager import boundaries
+from baton_v12.worker_manager import boundaries, review_cycles
 from baton_v12.worker_manager.attempts import attempt_runtime_of
 
 __all__ = ["PLACEMENT_SCHEMA", "PUBLISHED_MEMBERS", "STOPPED",
@@ -318,7 +318,19 @@ def managed_storage(deployment, job_id, repository, target):
     """Prove the private object store and target are separate from the line."""
     profile = deployment.reconciliation_profile
     line = deployment.line_for(job_id)
-    protected = {place for place in (line["line_path"], line["source_path"]) if place is not None and os.path.exists(place)}
+    # 06O: host Git opens Baton's line repository, never the worker's checkout.
+    protected = {place for place in (review_cycles.line_git(line["line_path"]), line["source_path"]) if place is not None and os.path.exists(place)}
+    # 06O rule A: physical isolation is proved from the file system alone
+    # before any Git opens the target or the private store.
+    from baton_v12 import host_git
+    producer = (("the producer's checkout", line["line_path"]),
+                ("the producer's development line", review_cycles.line_git(line["line_path"])),
+                ("the producer's protected source", line["source_path"]))
+    fix = " Fix: configure a managed private store and target of their own, then retry the managed apply"
+    if host_git.shared_storage(repository, producer + (("the target", target),)) is not None:
+        _denied("managed private storage overlaps a target or protected source." + fix)
+    if host_git.shared_storage(target, producer) is not None:
+        _denied("the managed target shares storage with the producer's checkout, line or source." + fix)
     target_identity = profile.storage(target)
     private = os.path.realpath(repository)
     for place in protected | {target}:

@@ -78,8 +78,15 @@ PROPOSAL_OUTPUT = "git-change-proposal"
 # the accepted producer instead -- a worker that named an artifact id, a
 # content digest or an assignment reference would be certifying its own output,
 # and an extra member is refused rather than ignored.
+#
+# 06R (DESIGN FILE-6, SEC-7): THE CLAIM IS NOW ONE MEMBER, the recap. The base
+# and head a proposal names are Baton's own -- the line's declared base and the
+# commit Baton made from the workspace files -- and the worker makes no commit
+# and no bundle. A claim from an older worker may still carry `base`, `head`
+# and `transport`; they are tolerated as opaque legacy members and never read.
 CLAIM_NAMESPACE = "baton.git-proposal/1"
-CLAIM_MEMBERS = ("base", "head", "recap", "transport")
+CLAIM_MEMBERS = ("recap",)
+LEGACY_CLAIM_MEMBERS = ("base", "head", "transport")
 
 # `implementation_recap` and the transport locator's own frozen ceilings.
 MAX_RECAP = 16000
@@ -214,47 +221,34 @@ def _object_name(value, what):
 
 
 def _claim_of(output):
-    """The worker's own proposal facts, adopted and never extended.
+    """The worker's own words about its turn, adopted and never extended.
 
     ADOPTED AS A CLOSED DOCUMENT. An extra member is refused rather than
     ignored, because the members this producer would be tempted to accept are
     exactly the ones it must compose itself -- an artifact id, a content
-    digest, an assignment reference. A worker that supplied one of those would
-    be certifying the manager's measurement of its own output.
-
-    THE TRANSPORT IS BOUND TO THE MEASUREMENT. A worker names where its objects
-    sit inside its declared output; whether anything is there is the manager's
-    content manifest to say. Checking the name against that measured entry list
-    is what keeps the locator from being a claim about bytes nobody weighed.
+    digest, an assignment reference, and since 06R the base and head too:
+    those are Baton's commit (FILE-6), never what a worker says it made.
+    Legacy `base`/`head`/`transport` members are accepted as opaque and
+    never read.
     """
     metadata = output["result_metadata"]
     if type(metadata) is not dict or CLAIM_NAMESPACE not in metadata:
         _refuse(f"the frozen proposal output carries no "
-                f"{name_value(CLAIM_NAMESPACE)} claim; the proposal head and "
-                f"the base it was built on are the worker's own facts and "
-                f"this producer will not invent them")
+                f"{name_value(CLAIM_NAMESPACE)} claim; what the turn did is "
+                f"the worker's own words and this producer will not invent "
+                f"them")
     claim = boundaries.document(metadata[CLAIM_NAMESPACE],
                                 "a worker proposal claim",
-                                required=CLAIM_MEMBERS)
+                                required=CLAIM_MEMBERS,
+                                optional=LEGACY_CLAIM_MEMBERS)
     boundaries.text(claim["recap"], "the worker's implementation recap")
     if len(claim["recap"]) > MAX_RECAP:
         _refuse(f"the worker's implementation recap is wider than "
                 f"{MAX_RECAP} characters")
-    transport = claim["transport"]
-    boundaries.text(transport, "the worker's object transport")
-    if len(transport) > MAX_TRANSPORT:
-        _refuse(f"the worker's object transport name is wider than "
-                f"{MAX_TRANSPORT} characters")
-    measured = output["content_manifest"]["entries"]
-    entries = {entry["path"] for entry in measured}
-    if transport not in entries:
-        _refuse(f"the worker names its object transport at "
-                f"{name_value(transport)} and the frozen content manifest "
-                f"measured nothing there")
-    return claim
+    return {"recap": claim["recap"]}
 
 
-def retain_proposal(manager, publisher, *, attempt_id):
+def retain_proposal(manager, publisher, *, attempt_id, candidate):
     """Compose, validate and retain ONE proposal manifest; answer its digest.
 
     W103874, and the seam it fills is `publish_candidate`'s: that operation
@@ -263,8 +257,9 @@ def retain_proposal(manager, publisher, *, attempt_id):
     exact frozen result and nowhere else.
 
     THE TWO HALVES ARE COMPOSED BY THE PARTY THAT OWNS EACH. The worker-owned
-    half -- the base it built on, the head it made, where its objects are, and
-    what it did -- arrives opaquely through `result_metadata` and is ADOPTED.
+    half is only what it did, in words; it arrives opaquely through
+    `result_metadata` and is ADOPTED. The base and head are Baton's commit
+    (06R, FILE-6) and arrive as `candidate` from the ending that made it.
     Every other member is read back here from its accepted producer: the fixed
     assignment, the frozen result summary and its retained manifest, that
     result's retained input manifest, the manager's own measurement of the
@@ -290,6 +285,11 @@ def retain_proposal(manager, publisher, *, attempt_id):
                           "the Worker Manager store")
     boundaries.identity(attempt_id, "an implementation attempt id")
     _capability(publisher, "canonical_target", "the publisher session")
+    # 06R (FILE-6): `candidate` IS BATON'S COMMIT -- the line's declared base
+    # and the head Baton committed from the stopped workspace's files -- handed
+    # in by the ending that captured it. Nothing the worker says names it.
+    held = boundaries.document(candidate, "Baton's candidate commit",
+                               required=("base", "head"))
     frozen = frozen_output_of(manager, attempt_id)
     if frozen is None or frozen["disposition"] != "completed":
         _refuse(f"attempt {name_value(attempt_id)} has no completed frozen "
@@ -307,8 +307,12 @@ def retain_proposal(manager, publisher, *, attempt_id):
                 "different results")
     output = _one_output(result)
     claim = _claim_of(output)
-    source_base = _object_name(claim["base"], "the worker's declared base")
-    proposal_head = _object_name(claim["head"], "the worker's proposal head")
+    source_base = _object_name(held["base"], "the line's declared base")
+    proposal_head = _object_name(held["head"], "Baton's candidate commit")
+    if proposal_head == source_base:
+        _refuse("Baton's commit of this turn's files is the declared base "
+                "itself; a turn that changed nothing has no candidate to "
+                "propose", category="refused", code="precondition")
     # THE PROPOSAL'S TARGET IS THE REVISION IT WAS BUILT FROM -- its own
     # declared base. Owner 2026-09-20T14:57:48Z (W202663, the
     # generic-reference ruling): a worker's base is OPAQUE reference
@@ -823,8 +827,10 @@ def _receipt(session, kind, basis, prefix=None, **members):
 # there so a later reader cannot mistake one for the other.
 
 ORDINARY_TESTS_NAMESPACE = "baton.git-ordinary-tests/1"
-ORDINARY_TESTS_MEMBERS = ("argv", "base", "head", "status", "task_digest",
-                          "task_id")
+ORDINARY_TESTS_MEMBERS = ("argv", "status", "task_digest", "task_id")
+# 06R: an observation is about this attempt's files, which Baton committed;
+# an older worker's `base`/`head` members are tolerated and never read.
+LEGACY_TESTS_MEMBERS = ("base", "head")
 
 # WHAT A DEPLOYMENT SUPPLIES AS ITS REQUIREMENT, and every member of it is a
 # SELECTION rather than an answer. There is no `status` here and there never
@@ -897,11 +903,10 @@ def _observation_of(output):
                 code="precondition")
     held = boundaries.document(metadata[ORDINARY_TESTS_NAMESPACE],
                                "a worker ordinary-test observation",
-                               required=ORDINARY_TESTS_MEMBERS)
+                               required=ORDINARY_TESTS_MEMBERS,
+                               optional=LEGACY_TESTS_MEMBERS)
     boundaries.identity(held["task_id"], "an observed task id")
     boundaries.text(held["task_digest"], "an observed task digest")
-    for member in ("base", "head"):
-        boundaries.text(held[member], f"an observed {member} object")
     argv = held["argv"]
     if type(argv) is not list or not argv \
             or not all(type(one) is str and one for one in argv):
@@ -986,7 +991,7 @@ def ordinary_test_evidence(manager, authority, *, line_id, proposal_id):
         _refuse("the published proposal and the frozen result name different "
                 "input or policy identities")
     output = _one_output(result)
-    claim = _claim_of(output)
+    _claim_of(output)
     from ..worker_manager import private_verifier
     managed = None
     if private_verifier.PENDING_NAMESPACE in output["result_metadata"]:
@@ -997,22 +1002,10 @@ def ordinary_test_evidence(manager, authority, *, line_id, proposal_id):
         if (wanted["source"]["seal"] != frozen["manifest_digest"]
                 or wanted["identity"]["input_digest"] != result["input_manifest_digest"]
                 or wanted["identity"]["task_digest"] != observed["task_digest"]
-                or wanted["command"]["argv"] != observed["argv"]
-                or any(wanted["source"][k] != observed[k] for k in ("base", "head"))):
+                or wanted["command"]["argv"] != observed["argv"]):
             _refuse("managed verification does not bind this producer candidate")
     else:
         observed = _observation_of(output)
-    for member in ("base", "head"):
-        if observed[member] != claim[member]:
-            _refuse(f"the ordinary-test observation says it ran over {member} "
-                    f"{name_value(observed[member])} and the proposal claim "
-                    f"names {name_value(claim[member])}; an observation about "
-                    f"another candidate is not this one's evidence")
-    if _object_name(claim["head"],
-                    "the worker's proposal head")["hex"] \
-            != proposal["candidate_digest"]:
-        _refuse("the proposal claim's head and the published candidate digest "
-                "disagree")
     # THE CHECKPOINT'S OBJECTS LIVE IN ITS `evidence`, which is the shape
     # `integration_checkpoint` actually answers. Review 2026-09-07T18-00-22Z
     # [P1]: this read a top-level `head`, so the reader raised `KeyError` the
@@ -1030,27 +1023,21 @@ def ordinary_test_evidence(manager, authority, *, line_id, proposal_id):
                     f"{member}; a receipt is written about objects this "
                     f"manager can name", category="refused",
                     code="precondition")
-    if evidence["head"] != claim["head"]:
+    # 06R (FILE-6): BATON'S CHECKPOINT IS THE ONLY ACCOUNT OF THE CANDIDATE.
+    # The published proposal must name exactly the commit Baton froze and the
+    # base it froze it over; the worker's words name neither.
+    if evidence["head"] != proposal["candidate_digest"]:
         _refuse(f"the accepted checkpoint records head "
-                f"{name_value(evidence['head'])} and the producer's proposal "
-                f"claims {name_value(claim['head'])}")
-    # AND THE REVISION THIS CANDIDATE WAS BUILT ON. Review [P1]: the proposal's
-    # target was never compared with the base the worker says it built from, so
-    # a proposal offered against another revision was receipted. The three
-    # accounts of that one fact -- the proposal's target, the worker's claimed
-    # base and the observation's own -- are compared here rather than at the
-    # canonical-target boundary, which runs after the receipts.
-    if proposal["target"] != claim["base"]:
+                f"{name_value(evidence['head'])} and the published proposal "
+                f"names {name_value(proposal['candidate_digest'])}")
+    if proposal["target"] != evidence["base"]:
         _refuse(f"the published proposal is offered against target "
-                f"{name_value(proposal['target'])} and its producer built on "
-                f"{name_value(claim['base'])}; a receipt is written about the "
-                f"revision the candidate was made from", category="refused",
-                code="precondition")
-    if evidence["base"] != claim["base"]:
-        _refuse(f"the accepted checkpoint records base "
-                f"{name_value(evidence['base'])} and the producer built on "
-                f"{name_value(claim['base'])}", category="refused",
-                code="precondition")
+                f"{name_value(proposal['target'])} and the accepted "
+                f"checkpoint was built on {name_value(evidence['base'])}; a "
+                f"receipt is written about the revision the candidate was "
+                f"made from", category="refused", code="precondition")
+    if managed is not None and any(managed["request"]["source"][k] != evidence[k] for k in ("base", "head")):
+        _refuse("managed verification ran over another commit than Baton's accepted checkpoint")
     return {"attempt_id": producer, "checkpoint_id": accepted["checkpoint_id"],
             "assignment_ref": fixed,
             "input_manifest_digest": result["input_manifest_digest"],

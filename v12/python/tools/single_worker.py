@@ -4887,6 +4887,7 @@ class _SingleWorker:
                 intake.retain_removal_terminal(self.control, attempt_id=attempt, observation=exchange.observation(launched.exchange))
             settled = intake.settle_ended_attempt(self.control, adapter, attempt_id=attempt, retire_stopped=retire_stopped)
             _settle_session(self.control, attempt)
+            self._captured_turn(attempt)
             # Job 04C: THE CREDENTIAL ENDS WITH THE SETTLEMENT, on both branches.
             # The non-retiring branch settles a runtime already proved destroyed
             # and composed no credential ending, so owner Start and a cancelled
@@ -4899,6 +4900,16 @@ class _SingleWorker:
         finally:
             self._released()
             workspaces.release_adopted_workspace(roots)
+
+    def _captured_turn(self, attempt_id):
+        """06R (DESIGN FILE-3/FILE-4): after this ending Docker has answered
+        the runtime gone, so the turn's files become Baton's commit."""
+        from tools import stage_execution
+        profile = getattr(getattr(self.stage, "deployment", None), "profile", None)
+        if profile is not None:
+            stage_execution.capture_stopped_turn(
+                self.control, profile, attempt_id,
+                message="Files of a stopped turn retained by settlement")
 
     @_temp_space_ending
     def abandon_attempt(self, *, attempt_id, reason, stage, seconds=None,
@@ -4924,6 +4935,7 @@ class _SingleWorker:
                 seconds=seconds, reclaim=reclaim)
             _settle_session(self.control, attempt_id)
             self._credential_converged(attempt_id)
+            self._captured_turn(attempt_id)
             return answered
         finally:
             for roots in opened:

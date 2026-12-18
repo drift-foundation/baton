@@ -444,8 +444,13 @@ if TRIGGER_ENDING not in failure_cause.DECLARED_ENDINGS:  # pragma: no cover
 # tree, and the contract refuses to resolve that by picking a half.
 CANDIDATE_CLAIM = "baton.git-proposal/1"
 ORDINARY_TESTS = "baton.git-ordinary-tests/1"
-CLAIM_MEMBERS = ("base", "head", "transport", "recap")
-TESTS_MEMBERS = ("argv", "base", "head", "status", "task_digest", "task_id")
+# 06R (DESIGN FILE-6): the worker names no objects. The candidate's commit is
+# Baton's capture of the failed turn's files, read from Baton's line repository
+# when the input is recovered; an older worker's `base`/`head`/`transport` are
+# tolerated and never read.
+CLAIM_MEMBERS = ("recap",)
+TESTS_MEMBERS = ("argv", "status", "task_digest", "task_id")
+LEGACY_MEMBERS = ("base", "head", "transport")
 
 # The manager disposition a verification-failed turn freezes. `claude_agent`
 # maps every ending but `candidate` and `yielded` to `unable`, so this is the
@@ -578,21 +583,12 @@ def _candidate(frozen, result, attempt_id):
                 category="integrity", code="schema")
     claim = boundaries.document(metadata[CANDIDATE_CLAIM],
                                 "a worker candidate claim",
-                                required=CLAIM_MEMBERS)
+                                required=CLAIM_MEMBERS, optional=LEGACY_MEMBERS)
     observed = boundaries.document(metadata[ORDINARY_TESTS],
                                    "a worker ordinary-test observation",
-                                   required=TESTS_MEMBERS)
-    for member in ("base", "head", "transport"):
-        boundaries.text(claim[member], f"a claimed candidate {member}")
+                                   required=TESTS_MEMBERS, optional=LEGACY_MEMBERS[:2])
     boundaries.identity(observed["task_id"], "an observed task id")
     boundaries.text(observed["task_digest"], "an observed task digest")
-    for member in ("base", "head"):
-        if observed[member] != claim[member]:
-            _refuse(f"the candidate claim names {member} "
-                    f"{name_value(claim[member])} and its own ordinary-test "
-                    f"observation names {name_value(observed[member])}; two "
-                    f"accounts of one candidate are not resolved by picking "
-                    f"a half", category="ambiguous", code="collection")
     return output, claim, observed
 
 
@@ -718,6 +714,77 @@ def _cessation(composed):
     return held
 
 
+def no_capture_refusal(control, attempt_id):
+    """06O rule D: a line without Baton's capture is never consumed; the exits
+    cancel the Run and re-run the Job (installed spellings, `job_archive.STEPS`)."""
+    from .job_archive import step
+    row = attempts._attempt_row(control, attempt_id) if attempt_id is not None else None
+    job = (row or {}).get("work_id") or "JOB"
+    _refuse(f"attempt {name_value(attempt_id)} has no Baton-made line repository (a line from before "
+            f"Baton captured each turn, or its repository is missing), so nothing it produced is "
+            f"verified, integrated or published. Fix: cancel the Run with "
+            f"{step('cancel', job=job, run='RUN')}, then re-run the Job with "
+            f"{step('replace', job=job, run='RUN')}, which starts the new Run fresh from the Job's original "
+            f"base (RUN is shown by {step('view', job=job)})")
+
+
+def turn_recap(control, attempt_id):
+    """06O rule C: the worker's recap of its turn, from the frozen result Baton
+    sealed (the candidate claim's `recap`), or None when nothing was frozen or
+    no output carries one. Quoted in Baton's commit message, never a trailer."""
+    from ..worker_manager.manifests import load_manifest
+    frozen = frozen_output_of(control, attempt_id)
+    if frozen is None:
+        return None
+    manifest = load_manifest(control, frozen["manifest_digest"], "resultManifest")
+    for output in manifest["outputs"]:
+        claim = (output.get("result_metadata") or {}).get(CANDIDATE_CLAIM)
+        if type(claim) is dict and type(claim.get("recap")) is str:
+            return claim["recap"]
+    return None
+
+
+def baton_line_repository(control, attempt_id, generation=None):
+    """06R: `(line, Baton's line repository)` of the attempt's writer, or
+    `(line, None)` when the attempt wrote no Baton-made line."""
+    import os
+    from ..worker_manager import review_cycles
+    if attempts._attempt_row(control, attempt_id) is None:
+        return None, None
+    if generation is None:
+        generation = review_cycles._attempt(control, attempt_id)["assignment_generation"]
+    writer = review_cycles.writer_for_attempt(control, attempt_id=attempt_id, generation=generation)
+    line = review_cycles.line_of(control, writer["line_id"]) if writer is not None else None
+    repository = review_cycles.line_git(line["line_path"]) if line is not None else None
+    return line, (None if line is None or repository == line["line_path"]
+                  or not os.path.isdir(repository) else repository)
+
+
+def baton_candidate(control, attempt_id, generation, claim=None):
+    """06R (DESIGN FILE-6): a failed turn's candidate objects are Baton's.
+
+    The base is the line's declared base and the head is Baton's commit of the
+    turn's files (captured when the runtime stopped), read from Baton's own
+    line repository; `transport` None means "Baton's commit" (git profile).
+    06O rule D: a line Baton did not capture (pre-06O, or its repository is
+    missing) is REFUSED with the cancel/re-run exits; the worker's own claim
+    (`claim`, kept for call compatibility) is never consulted.
+    """
+    import subprocess
+    from .. import host_git
+    line, repository = baton_line_repository(control, attempt_id, generation)
+    if repository is None:
+        no_capture_refusal(control, attempt_id)
+    found = subprocess.run(["git", "-c", "core.hooksPath=/dev/null/hooks", "-C", repository,
+                            "rev-parse", "--verify", "HEAD^{commit}"],
+                           capture_output=True, text=True, check=False, env=host_git.environment())
+    if found.returncode != 0:
+        _refuse(f"Baton's line repository for attempt {name_value(attempt_id)} names no commit: "
+                f"{found.stderr.strip()[:200]}",
+                category="integrity", code="schema")
+    return {"base": line["declared_base"], "head": found.stdout.strip(), "transport": None}
+
+
 def classified_failure(control, attempt_id, *, declaration=None):
     """WHAT ONE TERMINAL ENDING WAS, and whether it is this trigger at all.
 
@@ -755,8 +822,7 @@ def classified_failure(control, attempt_id, *, declaration=None):
             "declared_ending": TRIGGER_ENDING,
             "input_manifest_digest": result["input_manifest_digest"],
             "candidate": {"output": output["name"],
-                          "base": claim["base"], "head": claim["head"],
-                          "transport": claim["transport"],
+                          **baton_candidate(control, attempt_id, fixed["generation"], claim),
                           "artifact_id": output["artifact"]["artifact_id"],
                           "content_digest":
                               output["artifact"]["content_digest"],

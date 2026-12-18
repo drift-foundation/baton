@@ -767,7 +767,7 @@ class TheReusableInstanceServesDefinedJobs(ConnectedCreationCase):
         # the line is materialized without version control, so dispatch is
         # proved up to the engine boundary and no git process runs.
         from tests.job_manager.test_review_driver import Profile
-        self.profile_seam = Profile()
+        self.profile_seam = Profile.simulating(self)
         document = self.document(workers=[], jobs=[],
                                  line_declared_base=self.BASE,
                                  canonical_target_id=self.BASE,

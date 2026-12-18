@@ -248,8 +248,10 @@ def verified(control, adapter, profile, request, terminal, writer, line):
             if not isinstance(handoff, dict) or handoff.get("kind") != "final-submission":
                 refuse("recovery requires an ordinary final submission")
     proposals = [o["result_metadata"]["baton.git-proposal/1"] for o in outputs if "baton.git-proposal/1" in o["result_metadata"]]
-    if len(proposals) != 1 or not isinstance(proposals[0], dict) or proposals[0].get("head") != request["head"] or proposals[0].get("base") != line["declared_base"]:
-        refuse("retained proposal does not identify the selected head and line base")
+    # 06R (FILE-6): the head is Baton's commit, read above from Baton's own
+    # repository; the worker's proposal output only has to be the one claim.
+    if len(proposals) != 1 or not isinstance(proposals[0], dict):
+        refuse("recovery requires exactly one retained proposal claim")
     expected = {o["name"]: (o["status"], o["content_manifest"]) for o in outputs}
     control.transact(KIND + ":" + attempt, KIND, manager_signature(KIND, request), lambda connection: request)
     token = _active.set(WriterProof(control, attempt, expected, measured, request["head"]))

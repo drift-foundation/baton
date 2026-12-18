@@ -1925,6 +1925,98 @@ operation with exact resource and retention authority. It is not required for
 Run completion, and no automatic maintenance container is selected for it.
 A digest by itself is not a recovery backup.
 
+### Worker results are files — owner design 2026-12-17 (Job 06O)
+
+Owner: "we cannot have host git trust anything it peeks at, other gits"; "it's
+possible that future workers won't even use git - it doesn't matter". Approved
+design: `PROPOSAL-worker-results-are-files-2026-12-17.md` with its addenda.
+
+**FILE-1. Two directories per development line.** A line home holds the
+worker's mounted workspace (`checkout`, the line path every record names) and
+Baton's own line repository (`baton-line`), which is never mounted and which
+no worker ever writes. Every host Git act on a line — materialization,
+checkpoint freeze and validation, restoration, recovery retention, review and
+integration reads — runs on Baton's repository.
+
+**FILE-2. Input.** Before every turn (each writer grant) Baton fills the workspace with the files of
+the line's current Baton commit (the declared base, or the current candidate)
+plus a fresh Baton-made `.git` holding that commit, for workers that use Git.
+Baton never reads that `.git` back. A worker that never uses Git works the
+same way.
+
+**FILE-3. Output is the workspace files.** After Docker says the runtime has
+stopped, the manager copies the workspace into Baton's repository: regular
+files with their executable bit; symlinks as links, never followed; every
+`.git` entry at any depth is skipped and the top-level one is kept as an
+opaque tarball for evidence, never opened; devices, FIFOs and sockets are
+skipped. How the worker produced its files does not matter, and its own
+commits are not imported. No earlier ending step refuses what capture skips or
+copies: special files and changed links never end a turn (owner rule B,
+2026-12-18). Every other materialization of a turn's files, including the
+`/3` Git-line verification view, treats them the same way: specials skipped,
+links copied as links, never followed (review 06O r2 item B).
+
+**FILE-4. Baton makes the commit.** Under Baton's fixed configuration (no
+system or global config, hooks off, no filters or drivers defined) Baton
+stages everything and commits one commit per turn on the line's current
+commit. Author is the official vendor model, e.g. `claude-opus-5-5
+(Anthropic)`; Committer is Baton. The message carries the trailers
+`Baton-Job`, `Baton-Run`, `Model-Vendor`, `Model` and `Model-Level`, all from
+Baton's records and never from worker output. No worker name and no account
+appear; both stay in Baton's records. A worker summary, where one is given,
+appears only as quoted data. A turn that changed nothing commits nothing.
+Every commit Baton writes for a turn — the ordinary ending, a settlement or
+abandonment, a stopped-turn settlement, historical recovery and owner Start
+retention — takes the same Author and trailers from the attempt's records (its
+recorded provider selection, Work and Run) and quotes the worker's sealed
+recap. A member is `unknown` only when those records lack it: an attempt with
+no recorded provider selection, or a model the release catalog does not place
+(owner rule C, 2026-12-18). A turn is captured once: its head is pinned per
+attempt in Baton's repository, and every later capture of that attempt
+(settlement, unable retention, failed-input recovery, owner Start) answers the
+pinned head without reading the workspace again, so a later edit never becomes
+its input or a second commit (review 06O r2 item C).
+
+**FILE-5. Review and correction start from Baton's commit.** After a
+checkpoint freezes, the workspace is refilled from Baton's candidate commit,
+and an abandoned correction is restored the same way. Untracked and ignored
+files (build output, virtual environments, caches) do not carry over to the
+next turn (owner acceptance 2026-12-17). A refill is crash-safe: it is marked
+beside Baton's repository until complete, and a capture that finds the mark
+finishes the refill from Baton's commit and commits nothing, so a partial
+workspace is never recaptured (owner rule E, 2026-12-18).
+
+**FILE-6. Baton's commit is the only head (Job 06R, folded into 06O).** The
+worker makes no commit and no bundle; its proposal claim is its recap alone and
+its ordinary-test observation names no objects. Baton captures the files once
+Docker says the runtime stopped — at every implementation ending whatever the
+disposition, and at a settlement removal or abandonment that ended the attempt
+another way — so the line head after any turn is that turn's Baton commit.
+Publication (`retain_proposal`), verification/review/approval receipts,
+unable-turn retention, failed-input and owner Start recovery, publication-fault
+correspondence and preparation objects all name Baton's line base and Baton's
+commit, read from Baton's records or Baton's own repository; a base, head or
+transport a worker reports is never read (older workers' members are tolerated
+as opaque). Managed verification, retained-failure candidates and the Run
+outcome take the same base and commit; managed verification gets a bundle
+that Baton makes from its own repository. No host Git fetches from a worker
+repository. A line with no Baton line repository (created before 06O on an
+upgraded instance, or whose repository is missing) is refused for new
+verification, integration and publication, never served from worker-claimed
+objects or transport; the refusal names the fix: cancel the Run and re-run the
+Job (owner rule D, 2026-12-18). `job replace-run` never carries a kept
+checkpoint from such a line: the new Run starts fresh from the Job's original
+base, its reservation records no retained input, and every ancestor lookup
+applies the same rule, so a later replacement cannot resurrect it (review 06O
+r2 item 1).
+
+**FILE-7. Reviewed-by.** When a review accepts a candidate, Baton attaches a
+Git note (`refs/notes/commits`) to that commit in Baton's line repository:
+`Reviewed-by: Model-Vendor=<vendor>, Model=<official model id>,
+Model-Level=<level>`, from the reviewer's records only. The commit itself is
+unchanged, so every recorded head stays valid. Direct integration with a
+writable target mount is removed separately (Job 06P).
+
 ## 9. Context reuse and correction continuity
 
 **CTX-1.** Provider conversation, process, container, attempt and writable workspace
@@ -2826,10 +2918,9 @@ settlement retries once the engine answers.
 
 The deliberate retry MUST serve every phase the Start contract serves, with
 partial work preserved and no automatic restart. An implementation retry on a
-dirty private line retains the interrupted writer's tracked and untracked
-partial edits as the line's own commit — authored by the recovery and labelled
-as an interruption, never as the worker's answer — and freezes that exact
-head. A design-review retry accepts a reviewer that ended before launch or
+dirty private line captures the interrupted writer's workspace files into
+Baton's line repository as one Baton commit labelled as an interruption, never
+as the worker's answer (FILE-3/FILE-4), and freezes that exact head. A design-review retry accepts a reviewer that ended before launch or
 one that launched and settled; both are the same positive cessation. A Start
 naming an unknown phase MUST refuse actionably without opening an attempt.
 The former design-phase refusal is superseded by the same-Run retry ruling below:
@@ -3405,6 +3496,21 @@ the whole amended document with the registry's own validator before an atomic
 `0600` publish, and names only paths, modes and public endpoint identities.
 No `account` command prints, copies or persists credential contents; timing,
 custody and login go through the existing broker, custody and login owners.
+
+**SEC-7.** (owner design 2026-12-17, Job 06O.) Host Git only ever opens
+repositories Baton created and no worker ever wrote. Anything a worker wrote,
+its `.git` included, is data: Baton copies it without following links, keeps
+it as opaque evidence, or deletes it, and never opens it with Git or anything
+else that reads settings out of it (FILE-1..FILE-7). Owner repositories named
+by the owner (`--repository`, release, `job finish`) remain trusted. Every
+host Git runs with Baton's one fixed environment (`baton_v12.host_git`): no
+system or global configuration, a HOME and XDG directory no worker can have
+written, no terminal prompt (owner rule A, 2026-12-18). Before host Git
+opens an integration workspace, managed private store or target, Baton proves
+from the file system alone that it is physically distinct from every producer
+checkout, Baton line repository, protected source and target (real path and
+device/inode of it and its ancestors, so no alias, symlink or nesting); a
+failure refuses before the first Git call (review 06O r2 item A).
 
 ## 14. Limits, clocks and resource accounting
 
@@ -4729,6 +4835,11 @@ insufficient. Resume preserves identities, clocks and uncertain-effect holds.
 A different instance cannot claim readiness without validated transfer evidence.
 
 ### Private Git history on a development turn
+
+SUPERSEDED 2026-12-17 by "Worker results are files" (FILE-1..FILE-7, SEC-7,
+Job 06O): a worker's own commits are no longer preserved as commits, only
+inside the opaque `.git` tarball; the candidate is Baton's per-turn commit.
+The text below is history.
 
 The candidate preserves the commits the agent made on its private line, with
 their original identities, parents, authors and messages. The checked-out HEAD

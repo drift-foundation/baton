@@ -35,7 +35,7 @@ from baton_v12.job_manager import review_driver
 from tools import integration_worker, single_worker, stage_execution
 
 from tests.job_manager.fixtures import NOW, UUID, WORK_A
-from tests.job_manager.test_review_driver import DriverCase, REVIEWER, WRITER
+from tests.job_manager.test_review_driver import DriverCase, REVIEWER, WRITER, _fixture_candidate
 
 from .test_single_worker import SingleWorkerCase
 from tests.tools.test_command_refusals import installed  # 01L S6: old argv -> new spelling
@@ -624,7 +624,7 @@ class ThePublicationSeamIsTwoAcceptedOperations(StageCase):
     def seam(self, retained="sha256:" + "a" * 64, answer=None):
         asked = []
 
-        def retain(control, publisher, *, attempt_id):
+        def retain(control, publisher, *, attempt_id, candidate=None):
             asked.append(("retain", control, publisher, attempt_id))
             return retained
 
@@ -651,7 +651,7 @@ class ThePublicationSeamIsTwoAcceptedOperations(StageCase):
         answer = seam.publish(attempt_id="attempt-1", result_id="result-1",
                               manifest_digest="sha256:" + "b" * 64,
                               artifacts=["artifact-1"],
-                              proposal={"target": "revision-1"})
+                              proposal={"target": "revision-1"}, candidate=None)
         self.assertEqual(answer, {"published": True})
         self.assertEqual(
             asked,
@@ -664,7 +664,7 @@ class ThePublicationSeamIsTwoAcceptedOperations(StageCase):
         seam.publish(attempt_id="attempt-1", result_id="result-1",
                      manifest_digest="sha256:" + "b" * 64,
                      artifacts=["artifact-1"],
-                     proposal={"target": "revision-1"})
+                     proposal={"target": "revision-1"}, candidate=None)
         self.assertEqual(seam.published, [{
             "attempt_id": "attempt-1", "result_id": "result-1",
             "manifest_digest": "sha256:" + "b" * 64,
@@ -674,7 +674,7 @@ class ThePublicationSeamIsTwoAcceptedOperations(StageCase):
     def test_a_producer_refusal_stops_before_the_authority_is_asked(self):
         asked, seam = self.published()
 
-        def refusing(control, publisher, *, attempt_id):
+        def refusing(control, publisher, *, attempt_id, candidate=None):
             asked.append(("retain", attempt_id))
             raise ContractRefusal("refused", "precondition",
                                   "no frozen result")
@@ -683,7 +683,7 @@ class ThePublicationSeamIsTwoAcceptedOperations(StageCase):
         with self.assertRaises(ContractRefusal):
             seam.publish(attempt_id="attempt-1", result_id="result-1",
                          manifest_digest="sha256:" + "b" * 64,
-                         artifacts=[], proposal={})
+                         artifacts=[], proposal={}, candidate=None)
         self.assertEqual([one[0] for one in asked], ["retain"])
         self.assertEqual(seam.published, [])
 
@@ -882,7 +882,8 @@ class ComposedLifecycleCase(DriverCase):
         answer = self.seam.publish(
             attempt_id=writer_attempt, result_id=document["result_id"],
             manifest_digest=result_digest, artifacts=[],
-            proposal={"target": self.publisher.target})
+            proposal={"target": self.publisher.target},
+            candidate=_fixture_candidate(self.control, writer_attempt))
         self.retained[writer_attempt] = \
             self.seam.published[-1]["proposal_manifest_digest"]
 
@@ -1038,7 +1039,8 @@ class TheFAILEDReviewEndingReadsRetainedFactsOverRealStores(
         self.seam.publish(
             attempt_id=writer_attempt, result_id=document["result_id"],
             manifest_digest=result_digest, artifacts=[],
-            proposal={"target": self.publisher.target})
+            proposal={"target": self.publisher.target},
+            candidate=_fixture_candidate(self.control, writer_attempt))
         checkpoint = freeze_checkpoint(
             self.control, writer_id=writer["writer_id"], generation=number,
             profile=self.profile, port=self.port(WRITER))
@@ -1608,7 +1610,8 @@ class TheFocusedChecksItemFourNames(ComposedLifecycleCase):
         first = self.seam.publish(
             attempt_id=writer_attempt, result_id=document["result_id"],
             manifest_digest=result_digest, artifacts=[],
-            proposal={"target": self.publisher.target})
+            proposal={"target": self.publisher.target},
+            candidate=_fixture_candidate(self.control, writer_attempt))
         held = self.control._connection.execute(
             "SELECT COUNT(*) FROM manifests WHERE schema = ?",
             ("baton.worker-manifest/proposal",)).fetchone()[0]
@@ -1619,7 +1622,8 @@ class TheFocusedChecksItemFourNames(ComposedLifecycleCase):
         second = again.publish(
             attempt_id=writer_attempt, result_id=document["result_id"],
             manifest_digest=result_digest, artifacts=[],
-            proposal={"target": self.publisher.target})
+            proposal={"target": self.publisher.target},
+            candidate=_fixture_candidate(self.control, writer_attempt))
 
         self.assertEqual(second, first)
         self.assertEqual(again.published[0]["proposal_manifest_digest"],
@@ -2377,7 +2381,7 @@ class ThePublicationSeamIsTwoAcceptedOperations(StageCase):
     def seam(self, retained="sha256:" + "a" * 64, answer=None):
         asked = []
 
-        def retain(control, publisher, *, attempt_id):
+        def retain(control, publisher, *, attempt_id, candidate=None):
             asked.append(("retain", control, publisher, attempt_id))
             return retained
 
@@ -2404,7 +2408,7 @@ class ThePublicationSeamIsTwoAcceptedOperations(StageCase):
         answer = seam.publish(attempt_id="attempt-1", result_id="result-1",
                               manifest_digest="sha256:" + "b" * 64,
                               artifacts=["artifact-1"],
-                              proposal={"target": "revision-1"})
+                              proposal={"target": "revision-1"}, candidate=None)
         self.assertEqual(answer, {"published": True})
         self.assertEqual(
             asked,
@@ -2417,7 +2421,7 @@ class ThePublicationSeamIsTwoAcceptedOperations(StageCase):
         seam.publish(attempt_id="attempt-1", result_id="result-1",
                      manifest_digest="sha256:" + "b" * 64,
                      artifacts=["artifact-1"],
-                     proposal={"target": "revision-1"})
+                     proposal={"target": "revision-1"}, candidate=None)
         self.assertEqual(seam.published, [{
             "attempt_id": "attempt-1", "result_id": "result-1",
             "manifest_digest": "sha256:" + "b" * 64,
@@ -2427,7 +2431,7 @@ class ThePublicationSeamIsTwoAcceptedOperations(StageCase):
     def test_a_producer_refusal_stops_before_the_authority_is_asked(self):
         asked, seam = self.published()
 
-        def refusing(control, publisher, *, attempt_id):
+        def refusing(control, publisher, *, attempt_id, candidate=None):
             asked.append(("retain", attempt_id))
             raise ContractRefusal("refused", "precondition",
                                   "no frozen result")
@@ -2436,7 +2440,7 @@ class ThePublicationSeamIsTwoAcceptedOperations(StageCase):
         with self.assertRaises(ContractRefusal):
             seam.publish(attempt_id="attempt-1", result_id="result-1",
                          manifest_digest="sha256:" + "b" * 64,
-                         artifacts=[], proposal={})
+                         artifacts=[], proposal={}, candidate=None)
         self.assertEqual([one[0] for one in asked], ["retain"])
         self.assertEqual(seam.published, [])
 
@@ -2635,7 +2639,8 @@ class ComposedLifecycleCase(DriverCase):
         answer = self.seam.publish(
             attempt_id=writer_attempt, result_id=document["result_id"],
             manifest_digest=result_digest, artifacts=[],
-            proposal={"target": self.publisher.target})
+            proposal={"target": self.publisher.target},
+            candidate=_fixture_candidate(self.control, writer_attempt))
         self.retained[writer_attempt] = \
             self.seam.published[-1]["proposal_manifest_digest"]
 
@@ -2777,7 +2782,8 @@ class TheFocusedChecksItemFourNames(ComposedLifecycleCase):
         first = self.seam.publish(
             attempt_id=writer_attempt, result_id=document["result_id"],
             manifest_digest=result_digest, artifacts=[],
-            proposal={"target": self.publisher.target})
+            proposal={"target": self.publisher.target},
+            candidate=_fixture_candidate(self.control, writer_attempt))
         held = self.control._connection.execute(
             "SELECT COUNT(*) FROM manifests WHERE schema = ?",
             ("baton.worker-manifest/proposal",)).fetchone()[0]
@@ -2788,7 +2794,8 @@ class TheFocusedChecksItemFourNames(ComposedLifecycleCase):
         second = again.publish(
             attempt_id=writer_attempt, result_id=document["result_id"],
             manifest_digest=result_digest, artifacts=[],
-            proposal={"target": self.publisher.target})
+            proposal={"target": self.publisher.target},
+            candidate=_fixture_candidate(self.control, writer_attempt))
 
         self.assertEqual(second, first)
         self.assertEqual(again.published[0]["proposal_manifest_digest"],
@@ -5434,12 +5441,11 @@ class TheComposedImplementationHalfRunsOnOrdinaryTicks(ComposedOneJobCase):
             len([one for one in self.engine.starts
                  if "--entrypoint" not in one]), 1)
 
-    def test_the_real_worker_committed_the_line_and_claimed_its_objects(self):
+    def test_the_real_worker_claims_only_its_recap(self):
         """The producer is the actual workload, so its claim is its own.
 
-        `retain_proposal` reads exactly this claim out of the frozen result, and
-        a deployment that composed one would be asserting what the result is
-        supposed to prove.
+        06R: the claim is the recap alone; the objects are Baton's commit, so
+        the worker names no base, head or transport.
         """
         import claude_agent
         from baton_v12.worker_manager import frozen_output_of, load_manifest
@@ -5452,9 +5458,7 @@ class TheComposedImplementationHalfRunsOnOrdinaryTicks(ComposedOneJobCase):
                       if one["status"] == "present"]
         self.assertEqual(produced["name"], "proposal")
         claim = produced["result_metadata"][claude_agent.CLAIM_NAMESPACE]
-        self.assertEqual(claim["base"], self.base)
-        self.assertNotEqual(claim["head"], self.base)
-        self.assertEqual(claim["transport"], "objects.bundle")
+        self.assertEqual(sorted(claim), ["recap"])
         # AND THE OTHER STAGE'S HALF IS ABSENT RATHER THAN INVENTED, which is
         # the shared-Job declaration set working.
         self.assertEqual(sorted(one["name"] for one in sealed["outputs"]
@@ -6094,6 +6098,77 @@ class TheComposedJobTraversesReviewAndAcceptance(ComposedOneJobCase):
         self.assertEqual(concluded["detail"]["verdict"], "accepted")
         self.assertEqual(self.states(held.job, held.composed)["review"],
                          "completed")
+
+    def test_a_full_turn_proposes_batons_commit_and_acceptance_notes_its_reviewer(self):
+        """06O/06R over the fake engine: turn -> Baton commit -> review -> accepted.
+
+        The proposal names Baton's commit of the turn's files (never a worker
+        head), that commit carries Baton's trailers, and the accepted verdict
+        leaves a Reviewed-by note on it.
+        """
+        import glob
+        import subprocess
+
+        retained = []
+        real = stage_execution.retain_proposal
+
+        def spy(*arguments, **operands):
+            retained.append(operands["candidate"])
+            return real(*arguments, **operands)
+
+        with mock.patch.object(stage_execution, "retain_proposal", spy):
+            held = self.reviewed()
+            report = self.tick(held)
+        [concluded] = [one for one in report["spoken"] if one["stage_id"] == "job-a/review"]
+        self.assertEqual(concluded["detail"]["verdict"], "accepted")
+        [repository] = glob.glob(os.path.join(self.root, "**", ".baton-review-lines", "*", "baton-line"),
+                                 recursive=True)
+
+        def git(*argv):
+            return subprocess.run(["git", "-C", repository, *argv], check=True,
+                                  capture_output=True, text=True).stdout
+
+        head = git("rev-parse", "HEAD").strip()
+        [candidate] = retained
+        self.assertEqual(candidate, {"base": self.base, "head": head})
+        self.assertEqual(git("show", "HEAD:harness.py"), "print('the corrected harness')\n")
+        message = git("log", "-1", "--format=%B")
+        for trailer in ("Baton-Job: ", "Baton-Run: ", "Model-Vendor: ", "Model: ", "Model-Level: "):
+            self.assertIn(trailer, message)
+        # 06O rule C: the worker's sealed recap reaches the quoting helper.
+        self.assertIn("Worker summary (quoted, as reported):\n> candidate: ", message)
+        self.assertEqual(git("log", "-1", "--format=%cn"), "Baton\n")
+        note = git("notes", "show", head)
+        self.assertTrue(note.startswith("Reviewed-by: Model-Vendor="), note)
+        self.assertIn(", Model=", note)
+        self.assertIn(", Model-Level=", note)
+
+    def test_a_fifo_and_a_link_pass_the_real_ordinary_ending(self):
+        """06O rule B over the REAL ordinary ending (worker turn, the oci
+        adapter's consumability walk, Baton's capture): the provider leaves a
+        FIFO and authors a symlink; nothing refuses, the FIFO is skipped and
+        the link is committed as a link."""
+        import glob
+        import subprocess
+
+        original = self.write_provider_response
+
+        def leaving(cwd, edits):
+            original(cwd, edits)
+            if edits and "harness.py" in edits:
+                os.mkfifo(os.path.join(cwd, "pipe"))
+                os.symlink("harness.py", os.path.join(cwd, "harness-link"))
+
+        with mock.patch.object(self, "write_provider_response", leaving):
+            held = self.implemented()
+        self.assertEqual(self.states(held.job, held.composed)["implementation"], "completed")
+        [repository] = glob.glob(os.path.join(self.root, "**", ".baton-review-lines", "*", "baton-line"),
+                                 recursive=True)
+        tree = subprocess.run(["git", "-C", repository, "ls-tree", "HEAD"], check=True,
+                              capture_output=True, text=True).stdout
+        self.assertIn("120000 blob", [line.split("\t")[0][:11] for line in tree.splitlines()
+                                       if line.endswith("\tharness-link")][0])
+        self.assertNotIn("\tpipe\n", tree)
 
     def test_the_accepted_review_hands_off_and_the_integrator_claims(self):
         """The second handoff, and the stage it makes eligible."""
@@ -19351,6 +19426,84 @@ class TwoBoundJobsTraverseServingAndCorrection(
         # NO RESULT WAS COMPOSED EITHER: the guard runs before `prepare_result`.
         self.assertEqual([tuple(row) for row in deployment.integration._connection.execute(
             "SELECT result_id FROM integration_results ORDER BY result_id")], results_before)
+
+    def test_a_workspace_aliasing_the_producer_checkout_is_refused_before_any_git(self):
+        """06O rule A: physical isolation is proved before the first Git.
+
+        The integration workspace is configured as a symlink alias of the
+        producer's checkout (the worker's mounted workspace). It is refused
+        from the file system alone: no Git process ever names the alias or the
+        checkout behind it, not even the storage reader.
+        """
+        import subprocess as _subprocess
+        held = self.integrating()
+        self.drive_job(held.job, held.composed, "job-a", "integration",
+                       "completed", ticks=4)
+        deployment = self.deployment_of(held.composed)
+        checkout = deployment.line_for("job-b")["line_path"]
+        alias = os.path.join(self.root, "workspace-that-is-the-checkout")
+        if not os.path.exists(alias):
+            os.symlink(checkout, alias)
+        deployment.given["integration_workspace"] = alias
+        real_run, opened = _subprocess.run, []
+
+        def counted(argv, *args, **kwargs):
+            words = [str(one) for one in (argv if isinstance(argv, (list, tuple)) else [argv])]
+            places = words + [str(kwargs.get("cwd") or "")]
+            if any("git" in os.path.basename(one) for one in words[:3]) and any(
+                    alias in one or os.path.realpath(checkout) in one for one in places):
+                opened.append(words)
+            return real_run(argv, *args, **kwargs)
+        refused = []
+        with mock.patch("subprocess.run", counted):
+            for _ in range(8):
+                refused = self.refused_rows(self.tick(held), "job-b/integration")
+                if refused:
+                    break
+        self.assertTrue(refused, "the aliased workspace was never refused")
+        [detail] = [one["detail"] for one in refused]
+        self.assertEqual((detail["category"], detail["code"]), ("refused", "capability"))
+        self.assertIn("shares storage with", detail["message"])
+        self.assertIn("integration_workspace", detail["message"])
+        self.assertEqual(opened, [], "host Git opened the aliased checkout before isolation refused")
+
+    def test_a_target_aliasing_the_producer_checkout_is_refused_before_any_git(self):
+        """06O rule A, the target side: with a separate integration workspace,
+        an `integration_target` configured as a symlink alias of the producer's
+        checkout is refused from the file system alone; no Git process ever
+        names the alias or the checkout behind it."""
+        import subprocess as _subprocess
+        held = self.integrating()
+        self.drive_job(held.job, held.composed, "job-a", "integration",
+                       "completed", ticks=4)
+        deployment = self.deployment_of(held.composed)
+        checkout = deployment.line_for("job-b")["line_path"]
+        alias = os.path.join(self.root, "target-that-is-the-checkout")
+        if not os.path.exists(alias):
+            os.symlink(checkout, alias)
+        self.assertNotEqual(os.path.realpath(deployment.given["integration_workspace"]), os.path.realpath(checkout))
+        deployment.given["integration_target"] = alias
+        real_run, opened = _subprocess.run, []
+
+        def counted(argv, *args, **kwargs):
+            words = [str(one) for one in (argv if isinstance(argv, (list, tuple)) else [argv])]
+            places = words + [str(kwargs.get("cwd") or "")]
+            if any("git" in os.path.basename(one) for one in words[:3]) and any(
+                    alias in one or os.path.realpath(checkout) in one for one in places):
+                opened.append(words)
+            return real_run(argv, *args, **kwargs)
+        refused = []
+        with mock.patch("subprocess.run", counted):
+            for _ in range(8):
+                refused = self.refused_rows(self.tick(held), "job-b/integration")
+                if refused:
+                    break
+        self.assertTrue(refused, "the aliased target was never refused")
+        [detail] = [one["detail"] for one in refused]
+        self.assertEqual((detail["category"], detail["code"]), ("refused", "capability"))
+        self.assertIn("integration_target", detail["message"])
+        self.assertIn("the producer's checkout", detail["message"])
+        self.assertEqual(opened, [], "host Git opened the aliased checkout before isolation refused")
 
     def test_a_workspace_that_is_the_target_is_the_same_repository(self):
         """The alias no-write control for the pre-write isolation guard: the

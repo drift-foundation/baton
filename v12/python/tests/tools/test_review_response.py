@@ -455,14 +455,16 @@ class SourceEvidenceBoundary(unittest.TestCase):
             git('commit', '--quiet', '-m', 'candidate')
             head = git('rev-parse', 'HEAD')
             proposal = root / (kind + '-proposal')
+            # 06R: the worker publishes its files' patch against the base and
+            # makes no bundle; Baton commits the files after the turn.
             if kind == 'archive':
                 with self.assertRaisesRegex(claude_agent.TaskRefusal, '1 MiB'):
-                    agent._publish_line(str(proposal), str(repository), base, head, None, {})
+                    agent._publish_line(str(proposal), str(repository), base, None, {'changed_paths': [relative]})
                 self.assertFalse(proposal.exists())
             else:
-                agent._publish_line(str(proposal), str(repository), base, head, None, {})
+                agent._publish_line(str(proposal), str(repository), base, None, {'changed_paths': [relative]})
                 self.assertIn(relative, (proposal / 'change.patch').read_text())
-                self.assertTrue((proposal / 'objects.bundle').is_file())
+                self.assertFalse((proposal / 'objects.bundle').exists())
         # Removing an old archive is allowed; existing untouched archives are
         # not part of either changed-path list.
         claude_agent._source_evidence_paths(['tests/fixtures/evidence/archive.json'])

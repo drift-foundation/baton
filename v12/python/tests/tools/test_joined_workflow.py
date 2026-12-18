@@ -122,7 +122,7 @@ class JoinedWorkflowCase(ServingCase):
         from baton_v12.authority import Authority
         from tests.job_manager.test_review_driver import Profile
 
-        self.profile_seam = Profile()
+        self.profile_seam = Profile.simulating(self)
         self.no_version_control()
         self.produced = []
         authority = Authority.open(

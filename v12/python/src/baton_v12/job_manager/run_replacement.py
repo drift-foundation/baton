@@ -219,8 +219,8 @@ def _verify_source(source):
     # A source selection names a local exact commit, never a ref, replacement
     # object, ambient repository override or an implicit network fetch. These
     # reads happen before reservation and outside either owner's transaction.
-    environment = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
-    environment.update(GIT_OPTIONAL_LOCKS='0', GIT_NO_REPLACE_OBJECTS='1', GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='')
+    from .. import host_git
+    environment = host_git.environment(GIT_OPTIONAL_LOCKS='0', GIT_NO_REPLACE_OBJECTS='1', GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='')
     try:
         root = subprocess.run(['git', '-C', source['source'], 'rev-parse', '--show-prefix'],
                               env=environment, capture_output=True, text=True, timeout=30)

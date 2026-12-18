@@ -291,6 +291,36 @@ def _prove_isolation(profile, manager, workspace, target_source, line_id):
                          ("the producer's protected source", "source_path")):
         if line.get(member):
             protected.append((what, line[member]))
+    # 06O rule A: PHYSICAL isolation first, from the file system alone, so no
+    # Git opens a workspace that is, contains or sits inside any protected
+    # place (or the line's Baton repository), under any name.
+    from ..checkpoint_profiles import is_line_workspace, line_repository
+    from .. import host_git
+    shared = host_git.shared_storage(workspace["path"], protected + [
+        ("the producer's development line", line_repository(path))
+        for _what, path in protected if is_line_workspace(path)])
+    if shared is not None and shared[0] == "a symbolic link":
+        _refuse(f"the private workspace {name_value(workspace['path'])} "
+                f"is a symbolic link, so it is the same repository as "
+                f"whatever it names; aliased storage is the same storage",
+                category="integrity", code="path")
+    if shared is not None:
+        _refuse(f"the private workspace {name_value(workspace['path'])} "
+                f"is the same repository as {shared[0]} "
+                f"({name_value(shared[1])}) or shares its storage; aliased "
+                f"storage is the same storage", category="integrity", code="path")
+    # And the target, the other configured path Git opens here: never the
+    # producer's checkout or Baton's line repository (the owner's protected
+    # source may be the target itself).
+    producer = [(what, path) for what, path in protected[1:] if what == "the producer's development line"] + [
+        ("the producer's development line", line_repository(path))
+        for _what, path in protected[1:] if is_line_workspace(path)]
+    shared = host_git.shared_storage(target_source["path"], producer)
+    if shared is not None:
+        _refuse(f"the dedicated target {name_value(target_source['path'])} "
+                f"is the same repository as {shared[0]} "
+                f"({name_value(shared[1])}) or shares its storage; host Git "
+                f"never opens a producer's storage", category="integrity", code="path")
     mine = _repository_identity(profile, workspace["path"],
                                 "the private workspace")
     if mine is None:
@@ -301,7 +331,11 @@ def _prove_isolation(profile, manager, workspace, target_source, line_id):
                 category="integrity", code="path")
     here = _directory_identity(workspace["path"])
     for what, path in protected:
-        if _repository_identity(profile, path, what) == mine:
+        # 06O: a line's mounted workspace is never opened by host Git; its
+        # repository identity is Baton's line repository beside it, while the
+        # directory identity below still compares the workspace path itself.
+        repository = line_repository(path) if is_line_workspace(path) else path
+        if _repository_identity(profile, repository, what) == mine:
             _refuse(f"the private workspace {name_value(workspace['path'])} "
                     f"is the same repository as {what} "
                     f"({name_value(path)}); an integration result is composed "

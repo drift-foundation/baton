@@ -3329,6 +3329,13 @@ def _derived_in_view(proposal, candidate, task, *, seal_root, objects, runner):
     except verification_context.MalformedOutcome as failed:
         raise _Lost(f"{result} publishes no usable candidate observation "
                     f"({failed})") from failed
+    if not os.path.isdir(candidate):
+        # 06O rule D: only the retained candidate tree is verified here; a
+        # worker's own head and object bundle are never a candidate source.
+        from baton_v12.job_manager.job_archive import step
+        raise _Lost(f"{proposal} retains no candidate tree, and a worker-reported head or bundle is never "
+                    f"verified. Fix: cancel the Run with {step('cancel', job='JOB', run='RUN')}, then "
+                    f"re-run the Job with {step('replace', job='JOB', run='RUN')}")
     observation = dict(observation)
     observation["head"] = record.get("head")
     observation["entry_head"] = record.get("entry_head")
@@ -3348,10 +3355,7 @@ def _derived_in_view(proposal, candidate, task, *, seal_root, objects, runner):
             operator_view(
                 root, task=task, sealed=sealed, seal_root=seal_root,
                 observation=observation,
-                candidate=candidate if os.path.isdir(candidate) else None,
-                objects=objects,
-                transport=(os.path.join(proposal, "objects.bundle")
-                           if not os.path.isdir(candidate) else None),
+                candidate=candidate, objects=objects, transport=None,
                 runner=runner)
         except verification_context.ContextRefusal as refusal:
             outcome = refusal.document()
@@ -3386,9 +3390,7 @@ def _derived_in_view(proposal, candidate, task, *, seal_root, objects, runner):
         task=task, task_bytes=_json.dumps(task, sort_keys=True).encode(),
         result=record, result_bytes=raw, observation=observation,
         measured=measured, inputs=inputs,
-        transport=("objects.bundle" if not os.path.isdir(candidate)
-                   else None),
-        context=outcome, command=verdict, exit_status=status)
+        transport=None, context=outcome, command=verdict, exit_status=status)
     return {"changed_paths": sorted(one["path"] for one in measured),
             "verification_argv": list(task["verification"]),
             # A REFUSED CONTEXT IS NOT A PASS, and the ending decides the

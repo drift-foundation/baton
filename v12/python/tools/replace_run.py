@@ -93,6 +93,29 @@ def live_reason(jobs, control, authority, *, work_id, run):
 
 
 def retained_input(jobs, control, *, work_id, run, base):
+    """06O rule D / item 1: only a checkpoint on a Baton-made line is carried.
+
+    A kept checkpoint on a line made before Baton captured each turn (no
+    Baton repository) is never input: the successor starts FRESH from the
+    Job's original base, its reservation records no retained input, and
+    every ancestor lookup passes through here, so a later replacement can
+    never resurrect that checkpoint."""
+    found = _retained_input(jobs, control, work_id=work_id, run=run, base=base)
+    return found if found is None or untrusted(control, found) is None else None
+
+
+def untrusted(control, retained):
+    """The line path holding `retained` when that line is not Baton-made,
+    else None."""
+    from baton_v12.checkpoint_profiles import baton_made
+    row = control._connection.execute(
+        "SELECT l.line_path FROM review_lines l JOIN line_writers w ON w.line_id=l.line_id WHERE w.runtime_attempt_id=?",
+        (retained["producing_attempt"],)).fetchone()
+    # A producer whose line row is gone is left to the existing refusals.
+    return None if row is None or baton_made(row["line_path"]) else row["line_path"]
+
+
+def _retained_input(jobs, control, *, work_id, run, base):
     """The predecessor line's current frozen checkpoint, as attributed input.
 
     The Worker Manager's own attestation decides: the line of `run` (its Run
@@ -248,7 +271,7 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=N
         request = dict(request_id=request_id, verb="job replace-run", flags=FLAGS,
                        arguments=dict(job=work_id, expect_run=expect_run, reason=reason, tier=tier),
                        earlier=_earlier(jobs, request_id, reserved))
-        attached = None
+        attached, dropped = None, None
         try:
             held = owner_request.matched(authority, owner, **request)
             if held is not None and reserved is None:
@@ -296,8 +319,10 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=N
                 _refuse(accepted["refusals"][0])
             runs, source = accepted["runs"], accepted["source"]
             successor = str(uuid4())
+            kept = _retained_input(jobs, control, work_id=work_id, run=expect_run, base=source["revision"])
+            dropped = None if kept is None else untrusted(control, kept)
             operands = dict(expect_revision=runs["revision"], resolution=_successor_resolution(accepted["resolution"], successor),
-                            source=source, retained=retained_input(jobs, control, work_id=work_id, run=expect_run, base=source["revision"]))
+                            source=source, retained=None if dropped is not None else kept)
             try:
                 held, created, _ = owner_request.bound(authority, owner, **request, attached=attached)
             except ContractRefusal as refusal:
@@ -320,6 +345,10 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=N
         waiting = cost_tier.awaited(jobs, work_id) if tier is not None else None
         waits = waiting is not None and waiting.get("request_id") == request_id
         return dict(**({"tier": tier} if tier is not None else {}),
+                    # 06O item 1: the decision, said where the owner reads it.
+                    **({"fresh_start": "the kept checkpoint " + kept["head"] + " of Run " + expect_run + " is on a line made "
+                        "before Baton captured each turn, so it is not carried; the new Run starts from the Job's original "
+                        "base"} if dropped is not None else {}),
                     # Review r4 (a): accepted, dispatch deferred until the
                     # refreshed pool is the active one.
                     **({"tier_awaits_pool_generation": waiting["awaits_generation"]} if waits else {}),

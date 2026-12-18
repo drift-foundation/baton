@@ -3042,11 +3042,13 @@ class TheManagerProvesItCanReadTheLineItConsumes(unittest.TestCase):
         with self.assertRaises(ContractRefusal):
             workspaces._prove_line_consumable(aliased, self.pin())
 
-    def test_a_special_file_in_the_line_refuses(self):
+    def test_a_special_file_in_the_line_is_counted_and_skipped(self):
+        """06O rule B: capture skips special files, so the consumability
+        proof counts one without opening it (a FIFO would block) and never
+        refuses the ending over it."""
+        before = self.prove()["entries"]
         os.mkfifo(os.path.join(self.line, "pipe"))
-        with self.assertRaises(ContractRefusal) as caught:
-            self.prove()
-        self.assertIn("special file", caught.exception.message)
+        self.assertEqual(self.prove()["entries"], before + 1)
 
     def test_the_walk_is_bounded_by_this_managers_own_ceiling(self):
         with mock.patch.object(workspaces, "MAX_ENTRIES", 2):

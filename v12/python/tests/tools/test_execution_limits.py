@@ -2091,7 +2091,11 @@ class TheComposedHostVerificationUsesTheJobsCeiling(unittest.TestCase):
 
         # A DISPOSAL THAT REMOVES NOTHING, injected where `_no_status` makes
         # it, and lifted before anything else in this case runs.
-        with patch.object(shutil, "rmtree", lambda *a, **named: None):
+        # 06O: only the disposal (`rmtree(..., ignore_errors=True)` in
+        # `_no_status`) removes nothing; Baton's own refill of a line
+        # workspace still empties it, as it must before a turn.
+        real_rmtree = shutil.rmtree
+        with patch.object(shutil, "rmtree", lambda path, *a, **named: None if named.get("ignore_errors") else real_rmtree(path, *a, **named)):
             held, deployment, result_id = self._blocked_result()
         self.assertEqual(
             reconciliation.result_of(deployment.integration,
@@ -2133,7 +2137,11 @@ class TheComposedHostVerificationUsesTheJobsCeiling(unittest.TestCase):
         from baton_v12.contracts import ContractRefusal
         from tools import stage_execution
 
-        with patch.object(shutil, "rmtree", lambda *a, **named: None):
+        # 06O: only the disposal (`rmtree(..., ignore_errors=True)` in
+        # `_no_status`) removes nothing; Baton's own refill of a line
+        # workspace still empties it, as it must before a turn.
+        real_rmtree = shutil.rmtree
+        with patch.object(shutil, "rmtree", lambda path, *a, **named: None if named.get("ignore_errors") else real_rmtree(path, *a, **named)):
             held, deployment, _result_id = self._blocked_result()
             surviving = stage_execution._host_scratch(deployment)
             self.assertEqual(len(surviving), 1, surviving)

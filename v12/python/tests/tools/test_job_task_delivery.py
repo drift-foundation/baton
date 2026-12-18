@@ -766,7 +766,7 @@ class PoolDeliveryCase(DeliveryCase):
         super().setUp()
         from tests.job_manager.test_review_driver import Port, Profile
 
-        self.profile_seam = Profile()
+        self.profile_seam = Profile.simulating(self)
         self.ports = {}
         self.lines = {}
         self.no_version_control()
@@ -2109,7 +2109,7 @@ class TheCreatedJobRunsThroughThePoolServingLoop(ServingCase):
         super().setUp()
         from tests.job_manager.test_review_driver import Profile
 
-        self.profile_seam = Profile()
+        self.profile_seam = Profile.simulating(self)
         self.no_version_control()
 
     no_version_control = PoolDeliveryCase.no_version_control
@@ -2411,7 +2411,7 @@ class TwoCreatedJobsRunThroughOnePoolServingLoop(ServingCase):
         from baton_v12.authority import Authority
         from tests.job_manager.test_review_driver import Profile
 
-        self.profile_seam = Profile()
+        self.profile_seam = Profile.simulating(self)
         self.no_version_control()
         self.second_source = os.path.join(self.root, "source-b")
         os.makedirs(self.second_source)
@@ -2745,7 +2745,7 @@ class TheReviewStageRunsThroughThePoolServingLoop(ServingCase):
         from baton_v12.authority import Authority
         from tests.job_manager.test_review_driver import Profile
 
-        self.profile_seam = Profile()
+        self.profile_seam = Profile.simulating(self)
         self.no_version_control()
         # THE CANONICAL TARGET THE PUBLICATION BINDS TO. `ComposedOneJobCase`
         # sets this to its real base commit; here it is the line's declared

@@ -544,7 +544,22 @@ def remove(selector_path, *, job_id, attempt_id, digest_given, reason, phase=Non
                   "abandonment": {name: (abandoned or {}).get(name) for name in ("outcome", "cleanup", "disposition")} if type(abandoned) is dict else None}
         if not removed:
             return result
+        _captured(configuration, control, attempt_id)
         return jobs.transact(operation, REMOVAL_KIND, job_signature(REMOVAL_KIND, operands), lambda _: result)
+
+
+def _captured(configuration, control, attempt_id):
+    """06R (DESIGN FILE-3/FILE-4): Docker has answered that this attempt's
+    runtime is gone, so a development turn's files become Baton's commit now,
+    exactly as an ordinary ending's do; an ending that faulted before it could
+    run never captured them. No line writer, or a turn that changed nothing,
+    commits nothing. Replays capture again and commit nothing."""
+    return stage_execution.capture_stopped_turn(
+        control, stage_execution._profile_of(configuration, None), attempt_id,
+        message=SETTLED_TURN)
+
+
+SETTLED_TURN = "Files of a stopped turn retained by settlement"
 
 
 def execute(command, selector_path, *, document=None, job_id=None, stage_id=None,

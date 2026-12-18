@@ -97,7 +97,7 @@ class ConnectedStartupCase(_connected.ConnectedCreationCase):
         super().setUp()
         from tests.job_manager.test_review_driver import Profile
 
-        self.profile_seam = Profile()
+        self.profile_seam = Profile.simulating(self)
         self.no_version_control()
         self.produced = []
         self._judging = None

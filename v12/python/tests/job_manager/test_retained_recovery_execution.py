@@ -1822,6 +1822,8 @@ class TheJoinedAcceptanceRunsTheShippedOwnersOnABootstrappedInstance(
         return self.instants[-1]
 
     def setUp(self):
+        from tests.job_manager.fixtures import simulate_baton_capture
+        simulate_baton_capture(self)
         from baton_v12.worker_manager import ControlStore
         from baton_v12.job_manager import submit
         from tests.job_manager.fixtures import job, stage
@@ -2856,7 +2858,9 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
             clock=lambda: self.now, checkout=self.checkout)
         self.addCleanup(operations.close)
         if drift:
-            subprocess.run(["git", "-C", line["line_path"], "checkout", "--detach", self.base],
+            from baton_v12.worker_manager import review_cycles
+            # 06O: the line is Baton's line repository; the workspace is never read.
+            subprocess.run(["git", "-C", review_cycles.line_git(line["line_path"]), "checkout", "--detach", self.base],
                            env=self.environment(), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         ran = CountingRun()
         operations.recovery_verification.runner._run = ran
@@ -3025,8 +3029,16 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
         reports = [sweep(jobs, operations, now=self.now) for _ in range(8)]
         if drift:
             refusals = [one for report in reports for one in report["started"] if one["outcome"] == "refused"]
-            self.assertTrue(refusals, reports)
-            self.assertEqual(refusals[0]["detail"]["code"], "digest")
+            # 06R: the retained candidate is Baton's commit, re-read when it
+            # is materialized, so a moved line is refused there (digest) and
+            # never materialized -- or, as before, at the review start.
+            if refusals:
+                self.assertEqual(refusals[0]["detail"]["code"], "digest")
+            else:
+                self.assertIsNone(retained_verification.materialization_of(jobs, recovery_job))
+                with self.assertRaises(ContractRefusal) as caught:
+                    retained_verification.materialize(jobs, operations.recovery_verification, decision_id="D1")
+                self.assertEqual(caught.exception.code, "digest")
             self.assertEqual(self.examined, 0)
             self.assertEqual(len([one for one in self.engine.starts if "--entrypoint" not in one]), 1)
             self.assertEqual(frozen_output_of(control, attempt), frozen)

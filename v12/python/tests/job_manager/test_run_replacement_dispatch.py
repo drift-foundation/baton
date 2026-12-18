@@ -1364,6 +1364,42 @@ class ReplaceRunCommand(TestCase):
         self.assertEqual(again['original_review_base'], answer['original_review_base'])
         case.driven(held, again['run_id'])
 
+    def test_06O_a_pre_06O_kept_checkpoint_is_replaced_fresh_and_never_resurrected(self):
+        """06O item 1: a kept checkpoint on a line made before Baton captured
+        each turn (SIMULATED by removing that line's Baton repository) is
+        refused with the cancel and replace-run commands; the printed
+        replace-run starts the new Run fresh from the Job's original base;
+        and a further replacement never carries that checkpoint again."""
+        import shutil
+        from baton_v12.checkpoint_profiles import line_repository
+        from baton_v12.job_manager import cancellation
+        case, held, first, answer = self.replaced_with_retained_input()
+        deployment = held['composed'].deployment
+        shutil.rmtree(line_repository(deployment.line_for(case.job)['line_path']))
+        case.ticked(held, rounds=3)
+        self.assertEqual(case.states(held, answer['run_id'])['implementation'], 'exceptional')
+        with self.assertRaises(ContractRefusal) as raised:
+            deployment.line_for(answer['run_id'])
+        message = raised.exception.message
+        self.assertIn('made before Baton captured each turn', message)
+        self.assertIn('job cancel ' + first['work_id'] + ' --run ' + answer['run_id'], message)
+        self.assertIn('job replace-run ' + first['work_id'] + ' --instance <instance.json> --expect-run ' + answer['run_id'], message)
+        self.assertIn("fresh from the Job's original base", message)
+        cancellation.request(held['jobs'], job_id=answer['run_id'], reason='Owner cancels the refused replacement')
+        case.ticked(held, rounds=3)
+        again = self.command(case, expect_run=answer['run_id'])
+        self.assertIsNone(again['retained'])
+        self.assertIn('fresh_start', again)
+        self.assertEqual(again['original_review_base'], answer['original_review_base'])
+        # The fresh Run launches and runs; it then ends `unable`, so a
+        # further replacement walks the lineage again.
+        self.assertIsNone(self.unable_successor(case, held, again['run_id']))
+        line = deployment.line_for(again['run_id'])
+        self.assertEqual(line['declared_base'], answer['original_review_base'])
+        self.assertIsNone(line['current_checkpoint_id'])
+        third = self.command(case, expect_run=again['run_id'])
+        self.assertIsNone(third['retained'], 'a later replacement resurrected the pre-06O checkpoint')
+
     def unable_successor(self, case, held, run, *, reviewed=False):
         """Drive Run `run`'s implementation to `unable`; `reviewed` first
         freezes a newer checkpoint that review returns with changes requested."""
@@ -1418,7 +1454,7 @@ class ReplaceRunCommand(TestCase):
         case, held, first, answer = self.replaced_with_retained_input()
         case.profile_seam.head_of = lambda path: case.profile_seam.held[case.profile_seam.current_revision]['head']
         self.unable_successor(case, held, answer['run_id'])
-        with mock.patch.object(replace_run, 'retained_input', return_value=None):
+        with mock.patch.object(replace_run, '_retained_input', return_value=None):
             dropped = self.command(case, expect_run=answer['run_id'])
         self.assertIsNone(dropped['retained'])
         self.unable_successor(case, held, dropped['run_id'])
@@ -1434,7 +1470,7 @@ class ReplaceRunCommand(TestCase):
         case, held, first, answer = self.replaced_with_retained_input()
         case.profile_seam.head_of = lambda path: case.profile_seam.held[case.profile_seam.current_revision]['head']
         self.unable_successor(case, held, answer['run_id'])
-        with mock.patch.object(replace_run, 'retained_input', return_value=None):
+        with mock.patch.object(replace_run, '_retained_input', return_value=None):
             dropped = self.command(case, expect_run=answer['run_id'])
         self.assertIsNone(dropped['retained'])
         seam = case.profile_seam

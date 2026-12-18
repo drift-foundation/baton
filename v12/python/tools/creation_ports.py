@@ -813,8 +813,8 @@ class ProjectAdmission:
             raise ContractRefusal("refused", "precondition", "nomination requires an exact Git commit: " + str(exc)) from exc
         # Repository/environment overrides and replacement objects cannot change
         # which registered source and object this read authenticates.
-        environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-        environment.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+        from baton_v12 import host_git
+        environment = host_git.environment(GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
         try:
             root = subprocess.run(["git", "-C", self.source, "rev-parse", "--show-prefix"],
                                   env=environment, capture_output=True, text=True, timeout=30)

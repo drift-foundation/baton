@@ -823,3 +823,31 @@ def acceptance_fixture(case, jobs_count=50):
     completed("implementation")
     completed("review")
     return documents
+
+
+def simulate_baton_capture(case):
+    """SIMULATED (06O rule D): Baton's capture of a fixture attempt that has
+    no real development line.
+
+    These fixtures build failed or published attempts without a line writer,
+    so Baton never captured a commit for them, and `baton_candidate` now
+    refuses such an attempt (its refusal has its own tests). Their subject is
+    analysis, recovery or publication, not capture, so -- only where no Baton
+    line repository exists -- this stands in for Baton's record of the commit
+    at the one reader: the base and head the
+    fixture's candidate names, with no worker transport. Never product code.
+    """
+    from unittest import mock
+    from baton_v12.job_manager import failure_analysis
+
+    real = failure_analysis.baton_candidate
+
+    def captured(control, attempt_id, generation, claim=None):
+        if failure_analysis.baton_line_repository(control, attempt_id, generation)[1] is not None:
+            return real(control, attempt_id, generation, claim)
+        claim = claim or {}
+        return {"base": claim.get("base"), "head": claim.get("head"), "transport": None}
+
+    patcher = mock.patch.object(failure_analysis, "baton_candidate", captured)
+    patcher.start()
+    case.addCleanup(patcher.stop)

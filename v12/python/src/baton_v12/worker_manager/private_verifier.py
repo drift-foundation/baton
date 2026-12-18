@@ -462,6 +462,12 @@ def pending_output(control, attempt_id):
     pending = _closed(matches[0]["result_metadata"][PENDING_NAMESPACE], PENDING_MEMBERS, "pending verification")
     if pending["state"] != "pending" or "baton.git-ordinary-tests/1" in matches[0]["result_metadata"]:
         refuse("pending verification cannot claim a historical producer result")
+    # 06R (DESIGN FILE-6): the candidate is Baton's line base and commit; a
+    # worker-reported base or head is never read; a line without Baton's
+    # capture is refused with its cancel/re-run exits (06O rule D).
+    from ..job_manager.failure_analysis import baton_candidate
+    objects = baton_candidate(control, attempt_id, fixed["generation"], pending)
+    pending = dict(pending, base=objects["base"], head=objects["head"])
     return {"frozen": frozen, "manifest": manifest, "output": matches[0], "pending": pending}
 
 

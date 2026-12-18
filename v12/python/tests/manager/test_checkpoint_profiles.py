@@ -208,25 +208,18 @@ class RestoringOneCheckoutToItsRetainedCheckpoint(unittest.TestCase):
         with open(place, "w", encoding="utf-8") as handle:
             handle.write(body)
 
-    def test_interrupted_retention_preserves_edits_deletion_and_replays_without_hooks(self):
+    def test_interrupted_retention_refuses_a_checkout_baton_did_not_make(self):
+        """06O rule A: a pre-06O checkout is worker-written; host Git never
+        commits there. The refusal names the cancel and re-run commands; the
+        line-workspace retention is a capture (test_review_cycles,
+        test_owner_phase_start dirty retry)."""
         prior = self.git('rev-parse', 'HEAD').strip()
         self.write('kept.txt', 'staged partial work\n')
-        self.git('add', 'kept.txt')
-        self.write('kept.txt', 'newer unstaged partial work\n')
-        self.write('notes.txt', 'unfinished notes\n')
-        os.unlink(os.path.join(self.repository, '.gitignore'))
-        hook = os.path.join(self.repository, '.git', 'hooks', 'post-commit')
-        self.write('.git/hooks/post-commit', '#!/bin/sh\nprintf unsafe > hook-ran\n')
-        os.chmod(hook, 0o700)
-        message = 'Baton interruption: original-attempt; partial progress only'
-        retained = self.profile.retain_interrupted(self.repository, message=message)
-        self.assertEqual(self.git('rev-parse', 'HEAD^').strip(), prior)
-        self.assertEqual(self.git('show', 'HEAD:kept.txt'), 'newer unstaged partial work\n')
-        self.assertEqual(self.git('show', 'HEAD:notes.txt'), 'unfinished notes\n')
-        self.assertNotIn('.gitignore', self.git('ls-tree', '--name-only', 'HEAD').splitlines())
-        self.assertFalse(os.path.exists(os.path.join(self.repository, 'hook-ran')))
-        self.assertEqual(self.git('log', '-1', '--format=%s').strip(), message)
-        self.assertEqual(self.profile.retain_interrupted(self.repository, message=message), retained)
+        with self.assertRaises(ProfileRefusal) as caught:
+            self.profile.retain_interrupted(self.repository, message='Baton interruption: x')
+        self.assertIn('baton-v12-stack job cancel', str(caught.exception))
+        self.assertIn('baton-v12-stack job replace-run', str(caught.exception))
+        self.assertEqual(self.git('rev-parse', 'HEAD').strip(), prior)
 
     def dirty(self):
         """The three kinds of scratch an abandoned worker really leaves."""
@@ -879,3 +872,43 @@ class RecoveryIgnoredOutput(unittest.TestCase):
         self.assertEqual(self.validate(), self.evidence)
         self.assertFalse((self.repo / other).exists())
         self.assertFalse((self.repo / self.cache).exists())
+
+
+class HostGitRunsWithBatonsFixedEnvironment(unittest.TestCase):
+    """06O rule A (SEC-7): a `.gitconfig` in the inherited HOME, or in a
+    directory a worker wrote, never configures host Git."""
+
+    def test_a_planted_home_gitconfig_never_reaches_host_git(self):
+        from unittest import mock
+        from baton_v12 import host_git
+        with tempfile.TemporaryDirectory() as home:
+            with open(os.path.join(home, ".gitconfig"), "w") as handle:
+                handle.write("[user]\n\tname = planted\n[core]\n\thooksPath = /tmp/planted\n")
+            with mock.patch.dict(os.environ, {"HOME": home, "XDG_CONFIG_HOME": home}):
+                env = host_git.environment()
+                for key in ("user.name", "core.hooksPath"):
+                    asked = subprocess.run(["git", "config", "--get", key], env=env, cwd=home,
+                                           capture_output=True, text=True)
+                    self.assertEqual((asked.returncode, asked.stdout), (1, ""), key)
+        self.assertEqual(env["HOME"], "/dev/null")
+        self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
+
+    def test_only_git_argv_is_given_the_fixed_environment(self):
+        from baton_v12 import host_git
+        self.assertIsNotNone(host_git.environment_for(("git", "-C", "/x", "status")))
+        self.assertIsNotNone(host_git.environment_for(("env", "GIT_CONFIG_NOSYSTEM=1", "git", "status")))
+        self.assertIsNone(host_git.environment_for(("python3", "-m", "pytest")))
+
+    def test_a_line_without_batons_repository_is_refused_with_its_fix(self):
+        """06O rule D: a pre-06O line (no `baton-line`) is never opened by host
+        Git through its worker checkout; every profile act refuses with the
+        cancel and re-run commands."""
+        with tempfile.TemporaryDirectory() as root:
+            workspace = os.path.join(os.path.realpath(root), ".baton-review-lines", "line-1", "checkout")
+            os.makedirs(workspace)
+            subprocess.run(["git", "init", "-q", workspace], check=True)
+            profile = GitCheckpointProfile(lambda argv: self.fail(f"host Git ran: {argv}"))
+            with self.assertRaises(ProfileRefusal) as caught:
+                profile.head_of(workspace)
+        self.assertIn("baton-v12-stack job cancel", str(caught.exception))
+        self.assertIn("baton-v12-stack job replace-run", str(caught.exception))

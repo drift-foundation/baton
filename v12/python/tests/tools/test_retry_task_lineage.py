@@ -101,7 +101,7 @@ class RetryLineageCase(ServingCase):
         super().setUp()
         from tests.job_manager.test_review_driver import Profile
 
-        self.profile_seam = Profile()
+        self.profile_seam = Profile.simulating(self)
         self.no_version_control()
         # THE STAND-IN PORTS ANSWER FOR THIS CASE'S OWN DISPOSABLE INSTANCE.
         # `fresh_attempt._one_instance` refuses ports that answer for another

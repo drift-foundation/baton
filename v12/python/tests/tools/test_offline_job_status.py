@@ -1007,7 +1007,8 @@ class DecisionCommandAdmission(unittest.TestCase):
             generation=attempts.assignment_of(self.case.control, attempt)['generation'])
         line = review_cycles.line_of(self.case.control, writer['line_id'])
         import subprocess
-        head = subprocess.check_output(['git', '-C', line['line_path'], 'rev-parse', 'HEAD'], text=True).strip()
+        # 06O: the retained head is Baton's commit, in Baton's line repository.
+        head = subprocess.check_output(['git', '-C', review_cycles.line_git(line['line_path']), 'rev-parse', 'HEAD'], text=True).strip()
         self.operands = {'<retained-head>': head}
         [action] = self.view()['next_actions']
         self.assertIn('recover-answered', action['command'])

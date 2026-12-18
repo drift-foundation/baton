@@ -91,7 +91,7 @@ class TheReleasedLineCase(ServingCase):
         from tests.job_manager.test_review_driver import Profile
 
         ServingCase.setUp(self)
-        self.profile_seam = Profile()
+        self.profile_seam = Profile.simulating(self)
         self.no_version_control()
         held = retry_fixtures.CURRENT.get("identity")
         retry_fixtures.CURRENT["identity"] = self.identity_for()

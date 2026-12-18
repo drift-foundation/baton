@@ -307,8 +307,10 @@ def candidate_source_profile(candidate, *, what="a retained candidate"):
                                          "content_digest", "tree_digest",
                                          "entry_count", "locator"))
     transport = held["transport"]
-    boundaries.text(transport, f"{what}'s transport")
-    profile = (checkout.GIT_PROFILE if transport.endswith(_BUNDLE_SUFFIX)
+    # 06R (FILE-6): no transport is Baton's own commit, a git candidate.
+    if transport is not None:
+        boundaries.text(transport, f"{what}'s transport")
+    profile = (checkout.GIT_PROFILE if transport is None or transport.endswith(_BUNDLE_SUFFIX)
                else checkout.GENERIC_PROFILE)
     if profile == checkout.GENERIC_PROFILE:
         # A GENERIC CANDIDATE DECLARES NO BASE, which is the pairing the

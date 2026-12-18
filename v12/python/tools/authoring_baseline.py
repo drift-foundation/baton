@@ -112,8 +112,25 @@ ORDINARY_TESTS_NAMESPACE = "baton.git-ordinary-tests/1"
 # an observation missing `task_id` is exactly the shape the first reader
 # admitted, and a document carrying a member this program does not read is one
 # whose producer is not the producer this program knows.
-ORDINARY_TESTS_MEMBERS = ("argv", "base", "head", "status", "task_digest",
-                          "task_id")
+ORDINARY_TESTS_MEMBERS = ("argv", "status", "task_digest", "task_id")
+# 06R (DESIGN FILE-6): an older producer also named `base`/`head`; tolerated,
+# compared only when present, and never the candidate's objects.
+LEGACY_TESTS_MEMBERS = ORDINARY_TESTS_MEMBERS + ("base", "head")
+
+
+def _baton_objects(control, attempt, claim):
+    """06R: the candidate's base and head are Baton's line base and commit,
+    read from Baton's records -- the published proposal names them -- and
+    otherwise from Baton's line repository (unreadable to a sandboxed
+    author, whose read then refuses)."""
+    from baton_v12.integration import driver
+    from baton_v12.job_manager.failure_analysis import baton_candidate
+    from baton_v12.worker_manager import load_manifest
+    published = driver.publication_for_attempt(control, attempt_id=attempt)
+    if published is not None:
+        proposal = load_manifest(control, published["proposal_manifest_digest"], "proposalManifest")
+        return {"base": proposal["source_base"]["hex"], "head": proposal["proposal_head"]["hex"], "transport": None}
+    return baton_candidate(control, attempt, None, claim if isinstance(claim, dict) else {})
 
 # The declared output an implementation turn's candidate lives in.
 PROPOSAL_OUTPUT = "proposal"
@@ -1961,8 +1978,9 @@ def _proposals(control, implementation, packet, shortfalls):
             proposal = next(one for one in manifest["outputs"]
                             if one["name"] == "proposal")
             claim = proposal["result_metadata"][CLAIM_NAMESPACE]
-            held = {"attempt_id": attempt, "base": claim["base"],
-                    "head": claim["head"], "transport": claim["transport"]}
+            held = {"attempt_id": attempt, **_baton_objects(control, attempt, claim)}
+            if not isinstance(held["base"], str) or not isinstance(held["head"], str):
+                raise KeyError("base")
         except (ContractRefusal, KeyError, StopIteration, TypeError) as why:
             shortfalls.append(f"attempt {attempt} reported 'completed' and "
                               f"retained no readable proposal: "
@@ -2155,15 +2173,16 @@ def _candidates(control, implementation, packet, shortfalls, *, inspect=None,
                     content_digest=reference.get("content_digest"),
                     bytes=reference.get("bytes"))
         claim = (sealed.get("result_metadata") or {}).get(CLAIM_NAMESPACE)
+        objects = _baton_objects(control, attempt, claim) if isinstance(claim, dict) else {}
         if not isinstance(claim, dict) or not all(
-                isinstance(claim.get(one), str) and claim.get(one)
-                for one in ("base", "head", "transport")):
+                isinstance(objects.get(one), str) and objects.get(one)
+                for one in ("base", "head")):
             refused(f"the sealed candidate carries no readable "
                     f"{CLAIM_NAMESPACE} claim, so what it was built on is "
                     f"unstated")
             continue
-        held.update(base=claim["base"], head=claim["head"],
-                    transport=claim["transport"])
+        held.update(objects)
+        claim = dict(claim, base=objects["base"], head=objects["head"])
         # THE TURN'S OWN OBSERVATION, read from the OUTPUT the producer puts it
         # on and bound to THE TASK THIS TURN ACTUALLY RAN -- see
         # `_candidate_verification`.
@@ -2345,14 +2364,14 @@ def _candidate_verification(sealed, *, claim=None, task=None):
     # a member it binds by -- or carrying one this program does not know --
     # is not that producer's document.
     if not isinstance(observed, dict) \
-            or sorted(observed) != sorted(ORDINARY_TESTS_MEMBERS):
+            or sorted(observed) not in (sorted(ORDINARY_TESTS_MEMBERS), sorted(LEGACY_TESTS_MEMBERS)):
         return VERIFICATION_UNREPORTED
     # THE CANDIDATE. An observation of another base or head is an observation
     # of something else, and an absent claim is nothing to associate it with.
     if not isinstance(claim, dict):
         return VERIFICATION_UNREPORTED
     for name in ("base", "head"):
-        if observed[name] != claim.get(name):
+        if name in observed and observed[name] != claim.get(name):
             return VERIFICATION_UNREPORTED
     # AND THE TASK THE TURN WAS ACTUALLY BOUND TO, all three members exactly.
     if not isinstance(task, dict):
@@ -2699,7 +2718,7 @@ def line_attribution(control, *, attempt_id, generation, head, base):
                 f"{attempt_id} generation {generation}, so there is no "
                 f"repository to attribute its proposal in")
     line = review_cycles.line_of(control, writer["line_id"])
-    place = line["line_path"]
+    place = review_cycles.line_git(line["line_path"])
     if not os.path.isdir(place):
         _refuse(f"the durable line at {place!r} is not a directory this "
                 f"process can read")

@@ -191,8 +191,8 @@ def source_of(authority, work_id):
 def _git(repository, *argv):
     """One read-only Git read: no optional locks, no ambient GIT_* overrides."""
     import os
-    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    environment["GIT_OPTIONAL_LOCKS"] = "0"
+    from baton_v12 import host_git
+    environment = host_git.environment(GIT_OPTIONAL_LOCKS="0")
     done = subprocess.run(["git", "-C", repository, *argv], capture_output=True, text=True, env=environment)
     return done.stdout.strip() if done.returncode == 0 else None
 
@@ -318,8 +318,9 @@ def full_commit(repository, value):
 
 
 def on_branch(repository, commit, reference):
+    from baton_v12 import host_git
     return subprocess.run(["git", "-C", repository, "merge-base", "--is-ancestor", commit, reference],
-                          capture_output=True).returncode == 0
+                          capture_output=True, env=host_git.environment()).returncode == 0
 
 
 def host_commits(selector, host_runs, clock):

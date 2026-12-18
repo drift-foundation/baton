@@ -43,7 +43,13 @@ from tests.tools.test_command_refusals import installed  # 01L S6: old argv -> n
 
 
 def _git(case, root, path, *args):
-    """Read one disposable repository with no ambient Git configuration."""
+    """Read one disposable repository with no ambient Git configuration.
+
+    06O: a line's history is Baton's line repository; a history read on the
+    mounted workspace is answered there (worker-side commands stay put)."""
+    if args and args[0] in ('rev-parse', 'show', 'log', 'cat-file') and '--is-shallow-repository' not in args:
+        from baton_v12.worker_manager import review_cycles
+        path = review_cycles.line_git(str(path))
     done = subprocess.run(
         ['git', '-C', str(path), *args], capture_output=True, text=True,
         timeout=30, env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
@@ -145,10 +151,9 @@ class SameJobRetry(unittest.TestCase):
         line = review_cycles.line_of(c.control, writer['line_id'])
         self.assertEqual((line['state'], writer['state']),
                          ('writing', 'active'))
-        retained = self.git(line['line_path'], 'rev-parse', 'HEAD')
-        self.assertEqual(self.git(line['line_path'], 'rev-parse', 'HEAD^'),
-                         c.base)
-        self.assertNotEqual(retained, c.base)
+        # 06O: nothing becomes Baton's commit while the runtime may still
+        # write; the retained commit is made once its cessation is settled.
+        self.assertEqual(self.git(line['line_path'], 'rev-parse', 'HEAD'), c.base)
         self.assertIsNone(frozen_output_of(c.control, original))
         body = 'Resume the retained 008 candidate and finish the task.'
 
@@ -195,6 +200,9 @@ class SameJobRetry(unittest.TestCase):
         # line's declared base never moves.
         line = review_cycles.line_of(c.control, writer['line_id'])
         self.assertEqual(line['declared_base'], c.base)
+        retained = self.git(line['line_path'], 'rev-parse', 'HEAD')
+        self.assertEqual(self.git(line['line_path'], 'rev-parse', retained + '^'), c.base)
+        self.assertNotEqual(retained, c.base)
         checkpoint = review_cycles.checkpoint_of(
             c.control, line['current_checkpoint_id'])
         self.assertEqual(checkpoint['evidence']['head'], retained)
@@ -446,9 +454,8 @@ class DesignRetry(design_fixture.DedicatedDesignCase):
             held.control, attempt_id=held.attempt_id, generation=generation)
         line = review_cycles.line_of(held.control, writer['line_id'])
         self.assertEqual((line['state'], writer['state']), ('writing', 'active'))
-        draft = self.git(line['line_path'], 'rev-parse', 'HEAD')
-        self.assertEqual(self.git(line['line_path'], 'rev-parse', 'HEAD^'),
-                         self.base)
+        # 06O: nothing becomes Baton's commit while the designer may write.
+        self.assertEqual(self.git(line['line_path'], 'rev-parse', 'HEAD'), self.base)
 
         def retry(operation='retry-design'):
             stream = io.StringIO()
@@ -489,6 +496,8 @@ class DesignRetry(design_fixture.DedicatedDesignCase):
         # ruling and discussion survive the retry untouched.
         line = review_cycles.line_of(held.control, writer['line_id'])
         self.assertEqual(line['declared_base'], self.base)
+        draft = self.git(line['line_path'], 'rev-parse', 'HEAD')
+        self.assertEqual(self.git(line['line_path'], 'rev-parse', draft + '^'), self.base)
         checkpoint = review_cycles.checkpoint_of(
             held.control, line['current_checkpoint_id'])
         self.assertEqual(checkpoint['evidence']['head'], draft)
@@ -591,10 +600,13 @@ class ShallowUnableRetry(unittest.TestCase):
             old, producer, line = c.failed_after_checkpoint()
         path = Path(line['line_path'])
         git = lambda *args: _git(self, c.root, path, *args)
-        self.assertEqual(git('rev-parse', '--is-shallow-repository'), str(shallow).lower())
+        # 06R (FILE-6): the failed turn's files are Baton's commit; the
+        # agent's own (possibly shallow) commit is never read or kept.
         failed_head = git('rev-parse', 'HEAD')
-        self.assertEqual(agent_heads, [failed_head])
-        self.assertEqual(git('show', '-s', '--format=%an', failed_head), 'Simulated agent')
+        self.assertEqual(len(agent_heads), 1)
+        self.assertNotEqual(agent_heads, [failed_head])
+        self.assertNotEqual(git('show', '-s', '--format=%an', failed_head), 'Simulated agent')
+        self.assertEqual(git('show', failed_head + ':harness.py'), failed_program.rstrip('\n'))
         checkpoint = review_cycles.checkpoint_of(c.control, old['checkpoint_id'])
         self.assertEqual(git('rev-parse', 'HEAD^'), checkpoint['head_object'])
         self.assertNotEqual(checkpoint['head_object'], c.base)
@@ -678,14 +690,11 @@ class ShallowUnableRetry(unittest.TestCase):
         self.assertEqual(review_cycles.checkpoint_of(c.control, old['checkpoint_id']), checkpoint)
         self.assertEqual(len(submission.job_rows(c.job)), 1)
 
-    def test_failed_verification_with_154_ignored_paths_resumes_retained_head(self):
-        self.retry(False, ignored=True)
-
-    def test_pending_ignored_output_start_replays_same_operation_after_restart(self):
-        self.retry(True, ignored=True, pending=True)
-
-    def test_unknown_ignored_output_refuses_by_name_then_exact_start_replays(self):
-        self.retry(False, ignored=True, unknown=True)
+    # 06O/06R: the three ignored-residue variants (154 ignored paths, a
+    # pending Start over unaccounted ignored output, an unknown ignored file
+    # refused by name) tested residue accounting in the worker's own `.git`.
+    # Host Git never reads it now and untracked/ignored files do not carry
+    # over (DESIGN FILE-5), so those variants were removed.
 
     def test_owner_start_resumes_shallow_unable_proposal(self):
         self.retry(True)
@@ -733,11 +742,15 @@ class ContinuationDelivery(unittest.TestCase):
             sweep(c.job, c.ops, now=fixtures.NOW)
         frozen = frozen_output_of(c.control, original)
         self.assertEqual(frozen['disposition'], 'unable')
+        # 06R (FILE-6): the agent's two commits are not kept; Baton commits the
+        # unable turn's files once, on the base.
+        baton_head = git('rev-parse', 'HEAD')
         if retained:
-            self.assertEqual(git('rev-parse', heads[0] + '^'), c.base)
-            self.assertEqual(git('rev-parse', heads[1] + '^'), heads[0])
+            self.assertNotIn(baton_head, heads)
+            self.assertEqual(git('rev-parse', baton_head + '^'), c.base)
         else:
-            heads.append(c.base)
+            self.assertEqual(baton_head, c.base)
+        heads.append(baton_head)
         c.ops.close()
         selected = c.select(operation='continue-00E-verification')
         self.assertEqual(c.select(operation='continue-00E-verification'), selected)
@@ -750,10 +763,9 @@ class ContinuationDelivery(unittest.TestCase):
         self.assertEqual(c.turn(c.control, 'implementation', successor,
                                c.mounted(c.ops, 'implementation', successor)), 0)
         result = json.loads((path / 'proposal' / 'result.json').read_text())
+        self.assertFalse((path / 'proposal' / 'objects.bundle').exists())
         if not retained:
             self.assertEqual(result['disposition'], 'no-candidate')
-            self.assertIsNone(result['head'])
-            self.assertFalse((path / 'proposal' / 'objects.bundle').exists())
             for _ in range(12):
                 sweep(c.job, c.ops, now=fixtures.NOW)
             self.assertEqual(frozen_output_of(c.control, successor)['disposition'], 'unable')
@@ -761,9 +773,7 @@ class ContinuationDelivery(unittest.TestCase):
             self.assertNotIn(review['attempt_id'], c.worker_of(c.ops, 'review').stage._prepared)
             return
         self.assertEqual(result['disposition'], 'candidate')
-        self.assertEqual(result['entry_head'], heads[-1])
-        self.assertEqual(result['provider_head'], heads[-1])
-        self.assertEqual(result['head'], heads[-1])
+        self.assertNotIn('head', result)
         self.assertEqual(result['base'], c.base)
         self.assertEqual(result['verification']['status'], 0)
         c.drive(c.job, c.ops, 'review', 'waiting')

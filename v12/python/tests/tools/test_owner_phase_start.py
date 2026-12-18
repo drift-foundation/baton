@@ -204,10 +204,18 @@ class OwnerPhaseStart(native.HandoffJobCase):
                          selected)
         self.assertEqual((workspace / 'harness.py').read_text(), "print('partial mid-write edit')\n")
         self.assertEqual((workspace / 'NOTES.tmp').read_text(), 'untracked partial state\n')
-        logged = subprocess.run(['git', '-C', str(workspace), 'log', '-1', '--format=%an%n%s'],
+        logged = subprocess.run(['git', '-C', str(workspace), 'log', '-1', '--format=%an%n%s%n%b'],
                                 capture_output=True, text=True, check=True).stdout
-        self.assertIn('Baton owner Start', logged)
-        self.assertIn('Baton interruption: attempt ' + attempt + ' was stopped mid-write', logged)
+        # 06R (FILE-6): the settlement that saw the runtime gone made the
+        # partial edits Baton's commit; owner Start retains that commit.
+        # 06O rule C: authored by the vendor model from Baton's records.
+        self.assertIn('Files of a stopped turn retained by settlement', logged)
+        from baton_v12 import checkpoint_profiles
+        from baton_v12.worker_manager import model_attribution
+        recorded = model_attribution.recorded_turn_attribution(self.control, attempt)
+        self.assertEqual(logged.splitlines()[0], checkpoint_profiles.turn_author(recorded)[0])
+        self.assertIn('Baton-Job: ' + str(recorded['job']), logged)
+        self.assertIn('Model-Vendor: ', logged)
         # The successor really runs on the retained line and completes.
         self.reconnect()
         self.drive(self.job, self.ops, 'implementation', 'waiting')
@@ -2195,7 +2203,7 @@ class OwnerPhaseStart(native.HandoffJobCase):
         writer = review_cycles.writer_for_attempt(self.control, attempt_id=original,
                     generation=attempts.assignment_of(self.control, original)['generation'])
         line = review_cycles.line_of(self.control, writer['line_id'])
-        head = self.worker_of(self.ops, 'implementation').stage.deployment.profile.head_of(line['line_path'])
+        profile = self.worker_of(self.ops, 'implementation').stage.deployment.profile
         # Supported installed removal, with only the daemon and credentials
         # replaced at their normal composition boundaries.
         self.ops.close()
@@ -2215,6 +2223,9 @@ class OwnerPhaseStart(native.HandoffJobCase):
         for _ in range(3):
             sweep(self.job, self.ops, now=fixtures.NOW)
         self.ops.close()
+        # 06R: once Docker answered the runtime gone, the faulted turn's files
+        # are Baton's commit; that is the retained head.
+        head = profile.head_of(line['line_path'])
         before = attempts.attempt_runtime_of(self.control, original)
         import subprocess
         clone = Path(self.root, 'prepared-correction')
@@ -2222,7 +2233,8 @@ class OwnerPhaseStart(native.HandoffJobCase):
             done = subprocess.run(['git', *args], capture_output=True, timeout=30)
             self.assertEqual(done.returncode, 0, done.stderr)
             return done.stdout
-        git('clone', '--no-hardlinks', '--', line['line_path'], str(clone))
+        # 06R: the retained head lives in Baton's line repository.
+        git('clone', '--no-hardlinks', '--', review_cycles.line_git(line['line_path']), str(clone))
         (clone / '.git/info/attributes').write_text('big.txt binary\n')
         (clone / 'big.txt').unlink()
         (clone / 'harness.py').write_text("print('project binding verified')\n")
@@ -2341,6 +2353,34 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self.ops.close()
         self.assertEqual(self.select(operation='recover-failure'), selected)
 
+    def test_failed_input_recovery_keeps_the_original_captured_head_after_later_edits(self):
+        """06O rule C/F: the failed turn's input is the head Baton captured for
+        it. Tracked and untracked edits made in the
+        workspace afterwards are never captured again: recovery takes the
+        original head and Baton's repository gains no second commit."""
+        from baton_v12.worker_manager import review_cycles
+        from baton_v12.checkpoint_profiles import ProfileRefusal
+        from tools import owner_phase_start as cli
+        _old, producer, line = self.failed_after_checkpoint()
+        profile = stage_execution._profile_of(self.composed_document(line_declared_base=self.base), None)
+        failed_head = profile.head_of(line['line_path'])
+        baton_line = review_cycles.line_git(line['line_path'])
+
+        def commits():
+            import subprocess
+            return subprocess.run(['git', '-C', baton_line, 'rev-list', '--all', '--count'],
+                                  capture_output=True, text=True, timeout=30).stdout.strip()
+        before = commits()
+        for name, body in [('scratch.txt', 'untracked'), ('harness.py', 'dirty')]:
+            Path(line['line_path'], name).write_text(body)
+        with mock.patch.object(cli, '_failed_input', return_value=None):
+            with self.assertRaises(ProfileRefusal):
+                self.select(operation='recover-failure')
+        selected = self.select(operation='recover-failure')
+        self.assertEqual(selected['recovery_input']['evidence']['head'], failed_head)
+        self.assertEqual(profile.head_of(line['line_path']), failed_head)
+        self.assertEqual(commits(), before, "a later edit became a second commit")
+
     def test_failed_input_custody_refusals_leave_one_pending_intent_and_no_launch(self):
         from baton_v12.job_manager import failure_analysis, owner_phase_start
         from baton_v12.worker_manager import implementation_recovery, answered_recovery
@@ -2352,18 +2392,11 @@ class OwnerPhaseStart(native.HandoffJobCase):
             with self.subTest(foreign=key), mock.patch.object(failure_analysis, 'classified_failure', return_value=dict(failure, **{key: value})):
                 with self.assertRaises(ContractRefusal):
                     self.select(operation='custody-negatives')
-        for name, body in [('scratch.txt', 'untracked'), ('harness.py', 'dirty')]:
-            path = Path(line['line_path'], name)
-            previous = path.read_bytes() if path.exists() else None
-            path.write_text(body)
-            try:
-                with self.subTest(dirty=name), self.assertRaises((ContractRefusal, ProfileRefusal)):
-                    self.select(operation='custody-negatives')
-            finally:
-                if previous is None:
-                    path.unlink()
-                else:
-                    path.write_bytes(previous)
+        # 06O rule C/F: a later tracked or untracked edit is not input -- the
+        # recovery input stays the head Baton captured for the failed turn
+        # (test_failed_input_recovery_keeps_the_original_captured_head_after_
+        # later_edits). The sealed protocol output is still evidence: an
+        # unsealed file added there refuses.
         ignored = Path(line['line_path'], 'proposal', 'foreign.txt')
         ignored.write_text('unsealed extra')
         with self.assertRaises(ContractRefusal):
@@ -2479,43 +2512,36 @@ class OwnerPhaseStart(native.HandoffJobCase):
 
     def test_unable_after_commits_restarts_implementation_at_checkpoint(self):
         import subprocess
+        from baton_v12.worker_manager import review_cycles
         attempt, line, checkpoint, profile, head = self.unable_after_commits()
         selected = self._admitted('restart-after-unable')
         self.assertNotIn('recovery_input', selected)
         self.assertEqual(profile.head_of(line['line_path']), checkpoint['evidence']['head'])
         profile.validate(line['line_path'], checkpoint['evidence'], current=True)
         reference = 'refs/baton/checkpoints/prior-' + attempt + '/1'
-        held = subprocess.run(['git', '-C', line['line_path'], 'rev-parse', '--verify', reference + '^{commit}'],
+        held = subprocess.run(['git', '-C', review_cycles.line_git(line['line_path']), 'rev-parse', '--verify', reference + '^{commit}'],
                               capture_output=True, text=True, timeout=30)
         self.assertEqual(held.stdout.strip(), head)
         self.assertEqual(self.select(operation='restart-after-unable'), selected)
 
-    def test_unable_after_commits_mismatched_or_dirty_line_still_refuses(self):
+    def test_unable_after_commits_retains_batons_head_once(self):
         import subprocess
+        from baton_v12.worker_manager import review_cycles
         from baton_v12.checkpoint_profiles import ProfileRefusal
         attempt, line, checkpoint, profile, head = self.unable_after_commits()
         reference = 'refs/baton/checkpoints/prior-' + attempt + '/1'
         def git(*argv):
-            done = subprocess.run(['git', '-C', line['line_path'], *argv], capture_output=True, text=True, timeout=30)
+            # 06R: Baton's own line repository, the one host Git may open.
+            done = subprocess.run(['git', '-C', review_cycles.line_git(line['line_path']), *argv], capture_output=True, text=True, timeout=30)
             self.assertEqual(done.returncode, 0, done.stderr)
             return done.stdout.strip()
-        dirty = Path(line['line_path'], 'scratch.txt')
-        dirty.write_text('uncommitted')
-        with self.assertRaises((ContractRefusal, ProfileRefusal)):
-            self.select(operation='unable-negatives')
-        dirty.unlink()
         self.assertEqual(profile.head_of(line['line_path']), head)
-        git('reset', '--quiet', '--soft', 'HEAD~1')
-        git('-c', 'user.name=fixture', '-c', 'user.email=fixture@invalid', '-c', 'commit.gpgsign=false',
-            'commit', '--quiet', '--no-verify', '--allow-empty', '-m', 'foreign head')
-        moved = profile.head_of(line['line_path'])
-        self.assertNotEqual(moved, head)
-        with self.assertRaises((ContractRefusal, ProfileRefusal)):
-            self.select(operation='unable-negatives')
-        self.assertEqual(profile.head_of(line['line_path']), moved)
+        # 06R (SEC-7): only Baton writes its line repository, and a capture
+        # rebuilds its worktree from the workspace files, so there is no
+        # worker-made head or dirty line left to refuse; the retention is
+        # still exactly once.
         self.assertEqual(git('for-each-ref', reference), '')
-        # The exact sealed head is still admitted once restored.
-        git('reset', '--quiet', '--hard', head)
+        # The exact head is admitted and retained.
         self._admitted('unable-negatives')
         self.assertEqual(profile.head_of(line['line_path']), checkpoint['evidence']['head'])
         self.assertEqual(git('rev-parse', reference), head)
@@ -2774,7 +2800,8 @@ class InstalledFieldShape(unittest.TestCase):
             done = subprocess.run(['git', *args], capture_output=True, timeout=30)
             self.assertEqual(done.returncode, 0, done.stderr)
             return done.stdout
-        git('clone', '--no-hardlinks', '--', line['line_path'], str(clone))
+        # 06R: the retained head lives in Baton's line repository.
+        git('clone', '--no-hardlinks', '--', review_cycles.line_git(line['line_path']), str(clone))
         (clone / '.git/info/attributes').write_text('big.txt binary\n')
         (clone / 'big.txt').unlink()
         (clone / 'harness.py').write_text("print('project binding correction verified')\n")
@@ -2926,7 +2953,10 @@ class FailedCodeRecovery(design_fixture.DesignApprovalCase):
             sweep(held.job, held.composed, now=fixtures.NOW)
         producer = episodes.live_of(held.job, self.job_id + '/implementation')
         failure = failure_analysis.classified_failure(held.control, held.resumed)
-        candidate = dict(attempt_id=held.resumed, base=failure['candidate']['base'], head=failure['candidate']['head'], correction=None)
+        # 06R (FILE-6): the failed candidate is Baton's commit of that turn's
+        # files, read from Baton's line head; the worker names no objects.
+        candidate = dict(attempt_id=held.resumed, base=self.line(held)['declared_base'],
+                         head=stage_execution._profile_of(self.composed_document(line_declared_base=self.base), None).head_of(self.line(held)['line_path']), correction=None)
         import subprocess, sys
         from baton_v12.contracts import digest_of_bytes
         argv = [sys.executable, '-c', "import ast, pathlib; ast.parse(pathlib.Path('harness.py').read_text()); print('syntax passed')"]
@@ -3390,7 +3420,8 @@ class StartWithdrawal(unittest.TestCase):
             correction.unlink()  # Withdrawal must not reopen historical inputs.
         else:
             # Dirty retained bytes trigger the real source-profile validation.
-            Path(line['line_path'], 'harness.py').write_text('obsolete diagnosis bytes\n')
+            # 06R: the retained bytes are Baton's line repository's.
+            Path(review_cycles.line_git(line['line_path']), 'harness.py').write_text('obsolete diagnosis bytes\n')
             with self.assertRaises(Exception):
                 c.select('review', 'diagnosis')
         [selection] = owner_phase_start.pending(c.job, c.JOB_ID)
@@ -3416,7 +3447,7 @@ class StartWithdrawal(unittest.TestCase):
             with self.assertRaisesRegex(ContractRefusal, 'permanently fenced'):
                 owner_phase_start.enqueue(c.job, c.places['instance'], operands)
         else:
-            self.assertEqual(Path(line['line_path'], 'harness.py').read_text(), 'obsolete diagnosis bytes\n')
+            self.assertEqual(Path(review_cycles.line_git(line['line_path']), 'harness.py').read_text(), 'obsolete diagnosis bytes\n')
         from tools import job_viewer
         out = io.StringIO()
         job_viewer.main(['--job', c.JOB_ID], source=case.status, stream=out)
@@ -3696,7 +3727,7 @@ class StartWithdrawal(unittest.TestCase):
         self.take()
         selection = self.reserve()
         line = review_cycles.line_of(self.c.control, old['line_id'])
-        Path(line['line_path'], 'harness.py').write_text('dirty obsolete candidate\n')
+        Path(review_cycles.line_git(line['line_path']), 'harness.py').write_text('dirty obsolete candidate\n')
         profile = stage_execution._profile_of(self.c.composed_document(line_declared_base=self.c.base), None)
         # The predecessor journal had an intent but no additive observation.
         self.assertIsNone(start_withdrawal.record(self.c.job, selection['operation_id'] + ':observation'))
@@ -3709,7 +3740,7 @@ class StartWithdrawal(unittest.TestCase):
         result = self.withdraw()
         self.assertEqual(result['state'], 'withdrawn', result)
         self.assertEqual(owner_phase_start.request_answer(self.c.job, queued), answer)
-        self.assertEqual(Path(line['line_path'], 'harness.py').read_text(), 'dirty obsolete candidate\n')
+        self.assertEqual(Path(review_cycles.line_git(line['line_path']), 'harness.py').read_text(), 'dirty obsolete candidate\n')
 
     def test_deleted_input_files_and_changed_start_operands_cannot_revive_retirement(self):
         from baton_v12.contracts import digest_of_bytes

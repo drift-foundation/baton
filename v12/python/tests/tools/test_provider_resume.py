@@ -608,28 +608,18 @@ class HeldRestore(ClaudeRefusedResumeIsDiscarded):
         return held, second
 
 
-class ClaudeDamagingResumeIsHeld(HeldRestore):
-    """The resume destroys the workspace it was given -- its repository
-    included -- and fails. That workspace is the Job's line, exactly as it
-    is for ANY attempt (design K): the retained checkpoint went with the
-    repository, so the restore refuses for good and the owner's exit is the
-    one every unrecoverable line has."""
+class ClaudeDamagingResumeIsHeld(ClaudeRefusedResumeIsDiscarded):
+    """The resume destroys the workspace it was given -- its `.git`
+    included -- and fails. Batch D (06O merged with 05K): the retained
+    checkpoint is in Baton's own line repository (DESIGN FILE-1), which is
+    never mounted, so it did not go with the workspace. The failed resume is
+    discarded like any other: the line is refilled from Baton's checkpoint and
+    one fresh successor runs. (Before 06O the checkpoint lived in the
+    workspace's own repository and this restore refused for good; the
+    owner's cancel exit on a held restore is covered by
+    `ClaudeUnreadableLeftoverIsRestoredOnceRemovable`.)"""
 
     behaviour = "damage"
-
-    def test_a_destroyed_repository_holds_with_working_exits_and_opens_no_successor(self):
-        from baton_v12.job_manager import cancellation
-        from tests.job_manager import fixtures
-        held, second = self.held_restore()
-        # THE EXIT WORKS: the cancellation ends the Run, with no successor
-        # and no restore behind it.
-        cancellation.request(held.job, job_id="job-a", reason="the line of a discarded resume could not be restored")
-        for _ in range(6):
-            last = self.tick(held)
-        report = cancellation.report(held.job, "job-a", now=fixtures.NOW, observed_of=lambda entry: (
-            cancellation.observed_from(held.control, entry["attempt"]["attempt_id"])))
-        self.assertEqual(report["shutdown"], "complete", (report, last))
-        self.assertEqual(self.implementations(held), [held.attempt_id, second])
 
 
 class ClaudeUnreadableLeftoverIsRestoredOnceRemovable(HeldRestore):
@@ -663,6 +653,75 @@ class ClaudeUnreadableLeftoverIsRestoredOnceRemovable(HeldRestore):
             "a restored line has no hold left to leave")
         self.assert_discarded(held, second, third, roots)
         self.finish(held, second, third, roots)
+
+    def test_a_held_restore_holds_with_working_exits_and_opens_no_successor(self):
+        """The owner's exit from a held restore works (moved here from
+        `ClaudeDamagingResumeIsHeld` in batch D: under 06O that line is
+        restorable): the cancellation ends the Run, with no successor and no
+        restore behind it."""
+        from baton_v12.job_manager import cancellation
+        from tests.job_manager import fixtures
+        held, second = self.held_restore()
+        cancellation.request(held.job, job_id="job-a", reason="the line of a discarded resume could not be restored")
+        for _ in range(6):
+            last = self.tick(held)
+        report = cancellation.report(held.job, "job-a", now=fixtures.NOW, observed_of=lambda entry: (
+            cancellation.observed_from(held.control, entry["attempt"]["attempt_id"])))
+        self.assertEqual(report["shutdown"], "complete", (report, last))
+        self.assertEqual(self.implementations(held), [held.attempt_id, second])
+
+    def test_a_retried_capture_archives_the_workers_git_once(self):
+        """Batch D review r1 item K: every held tick asks the capture of the
+        discarded turn again; its worker `.git` evidence is archived ONCE for
+        the attempt and every retry reuses it."""
+        from baton_v12.checkpoint_profiles import WORKER_GIT_EVIDENCE, line_repository
+        held, second = self.held_restore()
+        evidence = os.path.join(os.path.dirname(line_repository(self.line)), WORKER_GIT_EVIDENCE)
+        archived = sorted(os.listdir(evidence))
+        for _ in range(4):
+            self.tick(held)
+        self.assertEqual(sorted(os.listdir(evidence)), archived)
+        self.assertEqual([name for name in os.listdir(evidence) if second in name or name.endswith(".partial")],
+                         ["turn-" + second + ".tar"])
+
+
+class ClaudeDeeplyNestedLeftoverHoldsWithABoundedCause(HeldRestore):
+    """Batch D review r1 item 4. The failed resume leaves a directory chain
+    nested so deep that its copy into Baton's repository names a path longer
+    than any refusal may be (ENAMETOOLONG). The hold quotes that cause
+    SHORTENED, stays within the refusal bound and keeps its structured
+    exits, and the owner's cancel exit still ends the Run."""
+
+    def junk(self, cwd):
+        super().junk(cwd)
+        handle = os.open(cwd, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for depth in range(17):
+                name = f"{depth:02d}-" + "n" * 240
+                os.mkdir(name, dir_fd=handle)
+                inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=handle)
+                os.close(handle)
+                handle = inner
+        finally:
+            os.close(handle)
+
+    def test_a_long_cause_is_shortened_and_the_exits_still_work(self):
+        from baton_v12.contracts.errors import MESSAGE_LIMIT
+        from baton_v12.job_manager import cancellation
+        from tests.job_manager import fixtures
+        held, second = self.held_restore()
+        [said] = [one for one in self.tick(held)["spoken"] if one["attempt_id"] == second]
+        message = said["detail"]["message"]
+        self.assertLessEqual(len(message), MESSAGE_LIMIT)
+        self.assertIn("characters ...]", message)
+        self.assertIn("so no fresh attempt is started", message)
+        cancellation.request(held.job, job_id="job-a", reason="the line of a discarded resume could not be restored")
+        for _ in range(6):
+            last = self.tick(held)
+        report = cancellation.report(held.job, "job-a", now=fixtures.NOW, observed_of=lambda entry: (
+            cancellation.observed_from(held.control, entry["attempt"]["attempt_id"])))
+        self.assertEqual(report["shutdown"], "complete", (report, last))
+        self.assertEqual(self.implementations(held), [held.attempt_id, second])
 
 
 class ClaudeResumeWhoseRepairDiesIsDiscarded(ClaudeRefusedResumeIsDiscarded):
@@ -928,6 +987,52 @@ class CrashBoundaries(Dying, ClaudeRefusedResumeIsDiscarded):
         self.assertNotIn("probe-junk.txt", os.listdir(self.line))
         decision = session_continuity.decision_of(held.control, third)
         self.assertEqual((decision["mode"], decision["from_attempt"]), ("fresh", second))
+
+    def test_a_restore_interrupted_mid_refill_is_finished_only_behind_its_settlement(self):
+        """Batch D review r1 item 10 (06O x 05K). The manager dies inside the
+        restoration's refill: Baton's repository is back on the checkpoint, the
+        workspace is half emptied and the refill marker stands. While the
+        settlement cannot prove the earlier execution stopped (SIMULATED: it
+        refuses as for a still-running launch), every tick holds and NOTHING
+        empties or rewrites the workspace -- not the replayed abandonment's
+        capture, not the restore. Once the settlement can answer, the restore
+        finishes and one fresh successor runs."""
+        from baton_v12.checkpoint_profiles import REFILLING, line_repository
+        held, second = self.failed()
+        profile = self.profile_of(held)
+        fired = self.die_once(profile, "_run", when=lambda argv, what, **named: what == "fresh workspace commit")
+        still_running = ContractRefusal("refused", "precondition", "a recorded restoration launch is still running")
+        settling = mock.patch.object(review_cycles, "settle_restoration_execution", side_effect=still_running)
+        settling.start()
+        self.addCleanup(settling.stop)
+        for _ in range(8):
+            if self.ticks(held, 1):
+                break
+        self.assertEqual((fired, self.restores(held)), ([True], 0))
+        marker = os.path.join(os.path.dirname(line_repository(self.line)), REFILLING)
+        self.assertTrue(os.path.lexists(marker))
+
+        def snapshot():
+            found = {}
+            for root, directories, files in os.walk(self.line):
+                for name in directories + files:
+                    place = os.path.join(root, name)
+                    status = os.lstat(place)
+                    found[os.path.relpath(place, self.line)] = (status.st_ino, status.st_mtime_ns, status.st_size)
+            return found
+
+        before = snapshot()
+        for _ in range(4):
+            self.tick(held)
+        self.assertEqual(snapshot(), before)
+        settling.stop()
+        self.assertTrue(os.path.lexists(marker))
+        self.assertEqual(self.restores(held), 0)
+        third, roots = self.next_attempt(held, [held.attempt_id, second])
+        self.assertFalse(os.path.lexists(marker))
+        self.assertEqual(self.restores(held), 1)
+        self.assert_discarded(held, second, third, roots)
+        self.finish(held, second, third, roots)
 
 
 class ManagerProcessDeath(CrashBoundaries):

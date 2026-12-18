@@ -166,6 +166,8 @@ class AnalysisCase(driver.ReviewResultCase):
     def setUp(self):
         super().setUp()
         self.jobs.close()
+        from tests.job_manager.fixtures import simulate_baton_capture
+        simulate_baton_capture(self)
         self.jobs = JobStore.open(
             os.path.join(self.root, "analysis-jobs.sqlite3"),
             authority_uuid=self.AUTHORITY, incarnation="jobs-analysis-1",
@@ -724,16 +726,6 @@ class TheTriggerIsRefusedExplicitlyAndNeverSilentlyUsed(AnalysisCase):
             "WHERE runtime_attempt_id = ?", (failed["attempt_id"],))
         self.assertIn("disagree about the frozen candidate",
                       str(self.refusal(self.classify, failed)))
-
-    def test_a_claim_and_its_own_observation_must_agree_on_the_candidate(self):
-        failed = self.failed_attempt(
-            observation={"argv": ["true"], "base": driver.BASE,
-                         "head": "0" * 40, "status": 1,
-                         "task_digest": "sha256:" + "7" * 64,
-                         "task_id": "w385623-fixture-1"})
-        held = self.refusal(self.classify, failed)
-        self.assertEqual(held.category, "ambiguous")
-        self.assertIn("not resolved by picking a half", str(held))
 
     def test_a_candidate_carrying_no_ordinary_test_observation_is_refused(self):
         attempt_id = "writer-attempt-7"
@@ -2490,16 +2482,17 @@ class OnlyASettledProducerFailureIsObserved(ProductionCase):
     def test_an_invalid_retained_candidate_is_reported_and_never_used(self):
         """REC-8: reported, and not recovery input."""
         failed = self.settled()
-        self.repointed(failed, head="0" * 40)
+        # 06R: a claim names its recap only; an undeclared member is invalid.
+        self.repointed(failed, smuggled="0" * 40)
         report = self.tick()
         self.assertEqual(self.analysed(report), [("observe", "refused",
-                                                  "ambiguous")])
+                                                  "integrity")])
         self.assertEqual(failure_analysis.failures_of(self.jobs), {})
         self.assertEqual(self.analyst.orders, [])
         # AND IT IS REPORTED AGAIN rather than forgotten, because the pass is
         # level-triggered and the cause has not been disposed of.
         self.assertEqual(self.analysed(self.tick(LATER)),
-                         [("observe", "refused", "ambiguous")])
+                         [("observe", "refused", "integrity")])
 
 
 class OneEndingIsOneAnalysisHoweverManyTicksRun(ProductionCase):
@@ -3003,12 +2996,13 @@ class TheTickReportIsAClosedDocumentAndNotProse(ProductionCase):
     def test_a_contained_refusal_travels_as_its_typed_pair_only(self):
         """Never a refusal's prose, which is composed from worker bytes."""
         failed = self.settled()
-        self.repointed(failed, head="0" * 40)
+        # 06R: a claim names its recap only; an undeclared member is invalid.
+        self.repointed(failed, smuggled="0" * 40)
         held = self.tick()["analysed"]
         self.assertEqual(len(held), 1)
         self.assertEqual(sorted(held[0]["detail"]), ["category", "code"])
         self.assertEqual(held[0]["detail"],
-                         {"category": "ambiguous", "code": "collection"})
+                         {"category": "integrity", "code": "schema"})
 
     def test_the_trigger_stage_kind_is_the_producers(self):
         self.assertEqual(failure_analysis.TRIGGER_STAGE_KIND,

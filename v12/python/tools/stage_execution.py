@@ -49,7 +49,7 @@ from types import SimpleNamespace
 
 from baton_v12.records import read_rows
 from baton_v12.worker_manager import source_boundary
-from baton_v12 import checkpoint_profiles
+from baton_v12 import checkpoint_profiles, host_git
 from baton_v12.authority import MAX_SAFE_INTEGER, Authority, Refusal
 from baton_v12.contracts import ContractRefusal, MESSAGE_LIMIT, digest, job_input_identity
 from baton_v12.contracts.manifest import names_job_input
@@ -1397,9 +1397,9 @@ class Publication:
         self.published = []
 
     def publish(self, *, attempt_id, result_id, manifest_digest, artifacts,
-                proposal):
+                proposal, candidate):
         retained = retain_proposal(self.control, self.publisher,
-                                   attempt_id=attempt_id)
+                                   attempt_id=attempt_id, candidate=candidate)
         answer = publish_candidate(self.control, self.publisher,
                                    attempt_id=attempt_id,
                                    proposal_manifest_digest=retained)
@@ -1873,10 +1873,13 @@ class StageComposition:
             try:
                 worker.abandon_attempt(attempt_id=attempt_id, reason=held["declaration"], stage=stage)
                 restored = self._line_restored(attempt_id, generation)
-            except (ContractRefusal, checkpoint_profiles.ProfileRefusal) as refused:
+            except (ContractRefusal, checkpoint_profiles.ProfileRefusal, OSError) as refused:
                 # A profile's own refusal (the reset or its validation failed)
                 # is a condition of this recovery like the manager's are: the
-                # same sentence, the same retry, the same exit.
+                # same sentence, the same retry, the same exit. Batch D (06O x
+                # 05K): so is a file-system fault of 06O's capture of the
+                # discarded turn inside `abandon_attempt` (an unreadable
+                # leftover), which is retried until it can be read.
                 contract = isinstance(refused, ContractRefusal)
                 from baton_v12.job_manager import account_pause, worker_lock
                 leave = account_identities.cancel_exit(
@@ -1888,7 +1891,7 @@ class StageComposition:
                 raise ContractRefusal(
                     refused.category if contract else "refused", refused.code if contract else "precondition",
                     f"{held['declaration']}: attempt {attempt_id!r} is not yet ended and its line is not "
-                    f"yet restored, so no fresh attempt is started ({refused.message if contract else refused}). "
+                    f"yet restored, so no fresh attempt is started ({_held_cause(refused)}). "
                     f"Nothing to run: the manager retries this on every tick. To stop instead, "
                     + (account_pause.leave_said(leave) if leave.get("cancel") else self.correction_exit_for(stage)),
                     durable=contract and refused.durable) from None
@@ -2365,6 +2368,11 @@ class StageComposition:
         state = attempt_runtime_of(self.deployment.control, attempt_id)
         if (state or {}).get("execution_runtime") != "destroyed" and not self.cancelled_unable(stage, intent["disposition"]):
             return None
+        if self.role in ("implementation", "design") and (state or {}).get("execution_runtime") == "destroyed":
+            # 06R (FILE-6): Docker says the runtime is gone, so the turn's files
+            # become Baton's commit now; the owner's retained head names it.
+            capture_stopped_turn(self.deployment.control, self.deployment.profile, attempt_id,
+                                               message="Files of an answered turn whose runtime was lost")
         # THE WORKER'S OWN ENVELOPE, AS RECORDED. `_correlated` compares this
         # against the manifest the manager validated over the bytes it read,
         # so a recorded digest that does not describe the frozen result
@@ -2483,6 +2491,8 @@ class StageComposition:
             ending.settle_ending(deployment.jobs, stage, assignment=assignment, evidence=self._evidence(retired, None, discharge))
             return retired
         if self.role in ("implementation", "design"):
+          # 06O: the turn's Baton commit is attributed from Baton's records.
+          with checkpoint_profiles.attributed(turn_attribution(worker.given, assignment, stage)):
             # Job 05K round 11: an ending stopped at a proved resume's
             # attribution judgement names the owner's exits (`resume_unjudged`).
             answered = self.naming_unjudged(stage, lambda: review_driver.end_implementation(
@@ -2565,20 +2575,23 @@ class StageComposition:
             # deciding the review. `_no_verdict` refused honestly and made the
             # composed review stage unreachable; supplying one would have been
             # worse.
-            answered = review_driver.end_review_from_result(
-                deployment.control, worker.port, context["adapter"],
-                attachment_id=prepared["attachment_id"],
-                disposition=context["disposition"],
-                terminal=context["terminal"],
-                profile=deployment.profile,
-                retention_disposition=deployment.retention_disposition,
-                retention_policy_digest=deployment.retention_policy_digest,
-                recovery_digest=(None if self.recovery_document_for(stage) is None else
-                                 json.loads(self.recovery_document_for(stage))["handoff_digest"]),
-                reviewer_verification=self.reviewer_verification_for(stage),
-                # W275774: and the reviewer's own governed workspace, for the same
-                # reason the producer's is returned above.
-                govern=tokens.workspace_governance())
+            # 06R: an accepted verdict's Reviewed-by note names this reviewer
+            # from Baton's records (FILE-7).
+            with checkpoint_profiles.attributed(turn_attribution(worker.given, assignment, stage)):
+                answered = review_driver.end_review_from_result(
+                    deployment.control, worker.port, context["adapter"],
+                    attachment_id=prepared["attachment_id"],
+                    disposition=context["disposition"],
+                    terminal=context["terminal"],
+                    profile=deployment.profile,
+                    retention_disposition=deployment.retention_disposition,
+                    retention_policy_digest=deployment.retention_policy_digest,
+                    recovery_digest=(None if self.recovery_document_for(stage) is None else
+                                     json.loads(self.recovery_document_for(stage))["handoff_digest"]),
+                    reviewer_verification=self.reviewer_verification_for(stage),
+                    # W275774: and the reviewer's own governed workspace, for the same
+                    # reason the producer's is returned above.
+                    govern=tokens.workspace_governance())
         if answered.get("uncertainty") is not None:
             from baton_v12.job_manager import review_uncertainty
             routing = deployment.authority.native_routing()
@@ -4178,6 +4191,9 @@ class Integration:
         target_id = result["canonical_target_id"]
         profile = deployment.reconciliation_profile
         target = deployment._place("integration_target")["path"]
+        # 06O rule A: proved again here, before this step's first Git on the
+        # target (`profile.revision`), as the prepare step proved it.
+        integration_placement.managed_storage(deployment, job["job_id"], repository, target)
         reference = deployment.given["integration_target_reference"]
         granted = queue.lease_of(deployment.integration, lease_id)
         if granted is None:
@@ -4528,8 +4544,8 @@ class Integration:
                     "integration_target")["path"],
                 "reference": deployment.given[
                     "integration_target_reference"],
-                "source": review_cycles.line_of(
-                    control, line["line_id"])["line_path"]
+                "source": review_cycles.line_git(review_cycles.line_of(
+                    control, line["line_id"])["line_path"])
                 or review_cycles.line_of(
                     control, line["line_id"])["source_path"]}
         operands["finalize"] = finalize
@@ -4659,7 +4675,42 @@ class Integration:
         # symlink or a linked worktree answers the identity it shares rather
         # than the path it was named by. P's later check is unchanged and still
         # runs; this one exists so nothing is written before it.
-        line_place = line_row["line_path"] or line_row["source_path"]
+        # 06O: the producer's line is BATON'S line repository, never the
+        # worker's mounted checkout -- host Git opens only what Baton wrote.
+        line_place = review_cycles.line_git(line_row["line_path"]) or line_row["source_path"]
+        # 06O rule A: PHYSICAL isolation first, from the file system alone, so
+        # no Git -- not even the storage reader below -- opens a workspace that
+        # is, contains or sits inside the target, the producer's checkout or
+        # Baton's line repository, under any name.
+        shared = host_git.shared_storage(workspace["path"], (
+            ("the dedicated target", target_source["path"]),
+            ("the producer's checkout", line_row["line_path"]),
+            ("the producer's development line", line_place),
+            ("the producer's protected source", line_row["source_path"])))
+        if shared is not None:
+            _refuse(f"the configured integration workspace "
+                    f"{workspace['path']!r} is the same repository as, or "
+                    f"shares storage with, {shared[0]} ({shared[1]!r}); a "
+                    f"reconciled result is composed in storage the integration "
+                    f"role owns, and nothing is fetched into shared storage. "
+                    f"Fix: point integration_workspace at a directory of its "
+                    f"own in the deployment configuration and restart",
+                    category="refused", code="capability")
+        # The same proof for the TARGET, the other configured path host Git
+        # opens here (`profile.storage(target)` below): it may not be, contain
+        # or sit inside the producer's checkout or Baton's line repository.
+        # (The owner's protected source may be the target itself.)
+        shared = host_git.shared_storage(target_source["path"], (
+            ("the producer's checkout", line_row["line_path"]),
+            ("the producer's development line", review_cycles.line_git(line_row["line_path"]))))
+        if shared is not None:
+            _refuse(f"the configured integration target "
+                    f"{target_source['path']!r} is the same repository as, or "
+                    f"shares storage with, {shared[0]} ({shared[1]!r}); host "
+                    f"Git never opens a producer's storage. Fix: point "
+                    f"integration_target at the owner's own target repository "
+                    f"in the deployment configuration and restart",
+                    category="refused", code="capability")
         mine = profile.storage(workspace["path"])
         # TWO ARE REQUIRED AND ONE IS OPTIONAL, and review 2026-09-10T15:26:50Z
         # is why that distinction is written out. A blanket `except: continue`
@@ -5530,6 +5581,17 @@ class StageDeployment:
                 if prior_line['declared_base'] != reserved['original_review_base']:
                     _refuse('retained input changed its original review base')
                 review_cycles._validate_line_object(prior_line)
+                if not checkpoint_profiles.baton_made(prior_line['line_path']):
+                    # 06O item 1: a kept checkpoint on a line made before Baton
+                    # captured each turn is never carried. The fix is a fresh
+                    # replacement, which `job replace-run` now makes for such a
+                    # Run: it starts from the Job's original base.
+                    _refuse(f"the kept checkpoint of Run {job_id} is on a line made before Baton captured each "
+                            f"turn, so it is never carried forward; cancel the Run with `job cancel "
+                            f"{binding['job_work_id']} --run {job_id} --instance <instance.json> --reason <reason>`, "
+                            f"then run `job replace-run {binding['job_work_id']} --instance <instance.json> "
+                            f"--expect-run {job_id} --request-id <new-uuid> --reason <reason>`, which starts the "
+                            f"new Run fresh from the Job's original base", category="refused", code="precondition")
                 # 03I: the retained input is the predecessor line's frozen
                 # checkpoint, not its mutable HEAD. A released producer may
                 # leave unverified commits past that checkpoint (an `unable`
@@ -5555,7 +5617,7 @@ class StageDeployment:
                     _refuse(f"retained replacement input checkpoint no longer verifies ({refused}); once its reference "
                             f"is restored, retry with `run start-phase {job_id} --instance <instance.json> "
                             f"--phase {phase} --request-id <new-uuid> --body <answer>`")
-                source = source_boundary.nominate_source(prior_line['line_path'])
+                source = source_boundary.nominate_source(review_cycles.line_git(prior_line['line_path']))
                 base = reserved['original_review_base']
         created = review_cycles.create_line(
             self.control, source=source, declared_base=base,
@@ -5726,10 +5788,11 @@ class StageDeployment:
         import subprocess as _subprocess
 
         def runner(argv, *, directory):
+            from baton_v12 import host_git
             answer = _subprocess.run(
                 list(argv), cwd=f"/proc/self/fd/{directory}",
                 pass_fds=(directory,), capture_output=True,
-                timeout=GIT_SECONDS)
+                timeout=GIT_SECONDS, env=host_git.environment_for(argv))
             return {"returncode": answer.returncode,
                     "stdout": answer.stdout, "stderr": answer.stderr}
 
@@ -7854,7 +7917,11 @@ def _profile_of(given, checkpoint_profile):
         # on a detach refusal and touches nothing otherwise. No other locator
         # is accepted here, which is the custody rule pinned with the operand.
         profile = checkpoint_profiles.GitCheckpointProfile(
-            _git_run, supplement=given.get("integration_target"))
+            _git_run, supplement=given.get("integration_target"),
+            # 06O: every configured worker's declared output paths are its
+            # protocol output in a line workspace and never candidate files.
+            reserved=sorted({one["path"] for worker in given["workers"]
+                             for one in (worker["deployment"].get("input_manifest") or {}).get("outputs", ())}))
     if getattr(profile, "name", None) != given["checkpoint_profile"]:
         _refuse(f"the composed checkpoint profile is named "
                 f"{getattr(profile, 'name', None)!r} and this deployment is "
@@ -7867,8 +7934,9 @@ def _git_run(argv, *, input=None):
     """The production Git runner, in the closed shape the profile requires."""
     import subprocess
 
+    from baton_v12 import host_git
     answer = subprocess.run(list(argv), input=input, capture_output=True, check=False,
-                            timeout=GIT_SECONDS)
+                            timeout=GIT_SECONDS, env=host_git.environment_for(argv))
     return {"returncode": answer.returncode,
             "stdout": answer.stdout.decode("utf-8", "replace"),
             "stderr": answer.stderr.decode("utf-8", "replace")}
@@ -7992,6 +8060,24 @@ _GATE = ["/bin/sh", "-c",
          "baton-gated-launch"]
 
 
+# Batch D (06O x 05K): the bound on the cause a held restoration quotes. A
+# file-system error names its path, which a worker chose and may nest without
+# limit; the refusal around it must stay under `MESSAGE_LIMIT` with its exits.
+_HELD_CAUSE_LIMIT = 600
+
+
+def _held_cause(refused):
+    """The cause of a held restoration as its refusal quotes it, bounded:
+    an over-long text keeps its start and its end (for a path: the error and
+    the last components) and says it was shortened."""
+    text = refused.message if isinstance(refused, ContractRefusal) else (
+        f"{type(refused).__name__}: {refused}" if isinstance(refused, OSError) else str(refused))
+    if len(text) <= _HELD_CAUSE_LIMIT:
+        return text
+    keep = (_HELD_CAUSE_LIMIT - 40) // 2
+    return text[:keep] + f" [... {len(text) - 2 * keep} characters ...] " + text[-keep:]
+
+
 def restoration_launcher(record):
     """A Git runner whose external work is ACCOUNTED FOR BEFORE IT EXISTS.
 
@@ -8063,9 +8149,12 @@ def restoration_launcher(record):
                 "read its own PID namespace and boot identity, so a recorded process "
                 "number could never be compared against the domain that issued it")
         record("intent", {"gate": review_cycles.GATED_LAUNCH})
+        # Batch D (06O rule A): a restoration's Git runs with Baton's fixed Git
+        # environment, as `_git_run` does -- no system, global or HOME config.
+        from baton_v12 import host_git
         child = subprocess.Popen(_GATE + list(argv), stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 start_new_session=True)
+                                 start_new_session=True, env=host_git.environment_for(argv))
         try:
             record("group", {"group": os.getpgid(child.pid),
                              "leader": child.pid,
@@ -8287,8 +8376,9 @@ def _export_run(argv, *, directory):
     """
     import subprocess
 
+    from baton_v12 import host_git
     answer = subprocess.run(list(argv), cwd=directory, capture_output=True,
-                            check=False, timeout=GIT_SECONDS)
+                            check=False, timeout=GIT_SECONDS, env=host_git.environment_for(argv))
     return {"returncode": answer.returncode, "stdout": answer.stdout,
             "stderr": answer.stderr}
 
@@ -9332,7 +9422,7 @@ class PreparationResolver:
         from baton_v12.contracts import digest_of_bytes
 
         answer = _export_run(["git", "show", accepted["evidence"]["head"] + ":harness.py"],
-                             directory=line["line_path"] or line["source_path"])
+                             directory=review_cycles.line_git(line["line_path"]) or line["source_path"])
         if answer["returncode"] != 0:
             _refuse("the accepted candidate has no preparation harness.py", category="refused", code="precondition")
         return digest_of_bytes(answer["stdout"])
@@ -9449,7 +9539,7 @@ class PreparationResolver:
                 place, request=self.request(orchestration_id, accepted, line,
                                             job_id, required, stage, job),
                 runner=_export_run,
-                repository=line["line_path"] or line["source_path"])
+                repository=review_cycles.line_git(line["line_path"]) or line["source_path"])
         else:
             published = {"request": held,
                          "input_digest": held["input_digest"]}
@@ -9969,6 +10059,40 @@ def worker_identity(worker, catalog=None, destination=None):
                                       destination=destination,
                                       role=worker.get("role"), account=references[0] if len(references) == 1 else None,
                                       reported=selection.get("reported_identity")))
+
+
+def capture_stopped_turn(store, profile, attempt_id, *, message):
+    """06R (DESIGN FILE-3/FILE-4): an attempt whose runtime Docker answered
+    gone, by an ending other than the ordinary one, has its development turn's
+    files committed by Baton -- as the ordinary ending does for its own, with
+    the same vendor-model Author and Model-* trailers
+    (`model_attribution.recorded_turn_attribution`).
+    No line writer, a non-line path or a turn that changed nothing commits
+    nothing; a replay captures again and commits nothing."""
+    from baton_v12.worker_manager import review_cycles
+    capture = getattr(profile, "capture", None)
+    attempt = review_cycles._attempt(store, attempt_id)
+    writer = review_cycles.writer_for_attempt(store, attempt_id=attempt_id, generation=attempt["assignment_generation"])
+    if capture is None or writer is None:
+        return None
+    line = review_cycles.line_of(store, writer["line_id"])
+    repository = review_cycles.line_git(line["line_path"])
+    if repository == line["line_path"] or not os.path.isdir(repository):
+        # Not a Baton-made line, or one whose materialization never finished.
+        return None
+    from baton_v12.worker_manager import model_attribution
+    with checkpoint_profiles.attributed(model_attribution.recorded_turn_attribution(store, attempt_id)):
+        return capture(line["line_path"], message=message, turn=attempt_id)
+
+
+def turn_attribution(given, assignment, stage):
+    """06O: who a captured turn is by, from Baton's records and nothing else
+    (`model_attribution.turn_attribution`): this worker's configured provider
+    selection, the Work this Run serves and the Run."""
+    from baton_v12.worker_manager import model_attribution
+    return model_attribution.turn_attribution(
+        ((given or {}).get("provider_contract") or {}).get("selection"),
+        job=((assignment or {}).get("work_ref") or {}).get("work_id"), run=(stage or {}).get("job_id"))
 
 
 def worker_cost_tier(worker, catalog=None):

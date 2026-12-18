@@ -755,23 +755,32 @@ class TheDurableOutcomesAreSafeAndClosed(ViewCase):
 
 
 class TheViewCopierKeepsItsDiscipline(unittest.TestCase):
-    """The copier's own rules, asked directly: no link, no special file, and a
-    ceiling that is the VIEW's rather than the staged source's."""
+    """The copier's own rules, asked directly: links as links, no special
+    file, and a ceiling that is the VIEW's rather than the staged source's."""
 
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="v12-w321776-copy-")
         self.addCleanup(shutil.rmtree, self.home, True)
 
-    def test_a_link_in_the_candidate_refuses(self):
+    def test_a_link_is_copied_as_a_link_and_a_special_file_is_skipped(self):
+        """06O rule B (DESIGN FILE-3): the view treats entries as Baton's
+        capture does -- a link is copied as its own text, never followed, and
+        a FIFO is skipped."""
         candidate = os.path.join(self.home, "candidate")
-        os.makedirs(candidate)
+        os.makedirs(os.path.join(candidate, "records"))
         with open(os.path.join(candidate, "real.py"), "w",
                   encoding="utf-8") as writing:
             writing.write("# real\n")
         os.symlink("/etc/passwd", os.path.join(candidate, "escape"))
-        with self.assertRaises(TaskRefusal):
-            claude_agent._copy_view_tree(candidate,
-                                         os.path.join(self.home, "view"))
+        os.symlink("records", os.path.join(candidate, "dir-link"))
+        os.mkfifo(os.path.join(candidate, "pipe"))
+        view = os.path.join(self.home, "view")
+        claude_agent._copy_view_tree(candidate, view)
+        self.assertEqual(os.readlink(os.path.join(view, "escape")), "/etc/passwd")
+        self.assertEqual(os.readlink(os.path.join(view, "dir-link")), "records")
+        self.assertFalse(os.path.lexists(os.path.join(view, "pipe")))
+        with open(os.path.join(view, "real.py"), encoding="utf-8") as reading:
+            self.assertEqual(reading.read(), "# real\n")
 
     def test_the_ceiling_is_the_views_own_and_is_larger(self):
         self.assertGreater(claude_agent.MAX_VIEW_ENTRIES,

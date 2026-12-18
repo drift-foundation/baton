@@ -32,8 +32,8 @@ def _git(repository, *argv):
     `GIT_NO_REPLACE_OBJECTS`. Every inherited `GIT_*` variable is dropped first,
     so no ambient directory, index or object-store override reaches the read.
     """
-    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    environment.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
+    from .. import host_git
+    environment = host_git.environment(GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
     done = subprocess.run(["git", "--no-replace-objects", "-C", repository, *argv], env=environment,
                           capture_output=True, text=True, timeout=60)
     return done.stdout.strip() if done.returncode == 0 else None
@@ -90,7 +90,7 @@ class GitProofAdapter:
         if any(evidence[key] != verdict[field] for key, field in (("base", "base_object"), ("head", "head_object"), ("tree", "tree_object"))):
             _refuse("retained evidence differs from the accepted candidate")
         line = review_cycles.line_of(self.control, verdict["line_id"])
-        source = line["line_path"]
+        source = review_cycles.line_git(line["line_path"])
         from ..checkpoint_profiles import GIT_PROFILE
         if evidence["profile"] != GIT_PROFILE:
             _refuse("the Git adapter requires retained Git evidence")
@@ -314,8 +314,8 @@ def _raw(repository, kind, oid):
     import hashlib
     if not isinstance(oid, str) or not _OBJECT.fullmatch(oid):
         _refuse("invalid immutable object identity")
-    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    environment.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
+    from .. import host_git
+    environment = host_git.environment(GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
     result = subprocess.run(["git", "--no-replace-objects", "-C", repository, "cat-file", kind, oid],
                             env=environment, capture_output=True, timeout=60)
     data = result.stdout

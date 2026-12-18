@@ -725,11 +725,7 @@ def _unable_proposal_head(control, adapter, profile, attempt_id, manifest, artif
     claims = [one for one in manifest["outputs"] if driver.CLAIM_NAMESPACE in one.get("result_metadata", {})]
     if claims != [output]:
         _refuse("unable result must carry exactly one proposal claim on its proposal output")
-    claim = driver._claim_of(output)
-    driver._object_name(claim["base"], "unable proposal base")
-    driver._object_name(claim["head"], "unable proposal head")
-    if claim["base"] != line["declared_base"]:
-        _refuse("unable proposal base differs from its original line")
+    driver._claim_of(output)
     envelope, measured = sealing._completion_envelope(adapter.assignment_roots, adapter.declared_outputs,
         attempts._fixed_assignment(attempts._require_attempt(control, attempt_id)), "unable")
     if envelope is None or measured != manifest["completion_manifest_digest"]:
@@ -756,9 +752,15 @@ def _unable_proposal_head(control, adapter, profile, attempt_id, manifest, artif
             bytes=measured["total_bytes"], custody_locator="file://" + place))
     if sorted(expected_artifacts, key=lambda a: a["artifact_id"]) != sorted(artifacts, key=lambda a: a["artifact_id"]):
         _refuse("unable custody receipt does not identify the exact retained outputs")
-    verify = boundaries.capability(getattr(profile, "verify_retained_proposal", None), "retained unable proposal verification")
-    return verify(line["line_path"], os.path.join(custody, output["name"], claim["transport"]),
-        base=claim["base"], entry=entry, head=claim["head"])
+    # 06R (FILE-6): THE RETAINED HEAD IS BATON'S COMMIT of the stopped
+    # workspace's files, never a worker bundle or a head the worker names.
+    capture = boundaries.capability(getattr(profile, "capture", None), "Baton's capture of the unable turn's files")
+    # 06O rule C: pinned to the attempt -- the head captured first is the one
+    # every later reader (recovery included) gets, authored from its records.
+    from ..checkpoint_profiles import attributed
+    from ..worker_manager.model_attribution import recorded_turn_attribution
+    with attributed(recorded_turn_attribution(control, attempt_id)):
+        return capture(line["line_path"], turn=attempt_id)
 
 
 def retire_held_unable(control, port, adapter, *, attempt_id, terminal, writer_id, generation,
@@ -1006,6 +1008,12 @@ def end_implementation(control, port, adapter, publication, *, attempt_id,
                                   generation=generation)
     frozen = request_freeze(control, port, adapter, attempt_id=attempt_id,
                             disposition=disposition)
+    # 06R (DESIGN FILE-3/FILE-4): THE STOPPED TURN'S FILES BECOME BATON'S
+    # COMMIT NOW, whatever the disposition, right after the result is sealed so
+    # the worker's recap is quoted in it (06O rule C). An ending that refuses
+    # before this point leaves its files to the settlement that ends the
+    # attempt, which captures them the same way. A replay commits nothing.
+    captured = _baton_candidate(control, profile, writer["line_id"], attempt_id)
     _correlated(control, frozen, terminal, attempt_id)
     receipt, held, decided = _collected(
         control, port, adapter, attempt_id=attempt_id,
@@ -1045,6 +1053,12 @@ def end_implementation(control, port, adapter, publication, *, attempt_id,
     # deterministic operation and commits nothing a second time.
     requested = None
     if yielding:
+        # 06R (FILE-6): the request names Baton's commit of the yielding
+        # turn's files, never a head the worker says it stopped at.
+        if captured:
+            held_handoff = classified["handoff"]
+            classified = {**classified, "handoff": {**held_handoff, "checkpoint": {
+                **held_handoff["checkpoint"], "reference": captured["candidate"]["head"]}}}
         requested = handoff.request(attempt_id=attempt_id, handoff=classified)
     # STEP SEVEN, AND IT IS OWED ONLY BY A RESULT THAT HAS A CANDIDATE. The
     # producer assignment is live until the next line runs, and this module
@@ -1065,7 +1079,7 @@ def end_implementation(control, port, adapter, publication, *, attempt_id,
             attempt_id=attempt_id, result_id=frozen["result_id"],
             manifest_digest=frozen["manifest_digest"],
             artifacts=sorted(one["artifact_id"] for one in held),
-            proposal=proposal)
+            proposal=proposal, **captured)
     # STEP EIGHT. This ends the assignment, which is why nothing above may
     # follow it -- and WHICH ending it is depends on the disposition, for the
     # same reason the publication above does.
@@ -1191,6 +1205,28 @@ def native_handoffs_yield_outcome():
     from . import native_handoffs
 
     return native_handoffs.YIELD_OUTCOME
+
+
+def _baton_candidate(control, profile, line_id, attempt_id=None):
+    """06R (DESIGN FILE-6): the commit a proposal names is Baton's own.
+
+    The runtime is stopped, so the workspace files are captured into Baton's
+    line repository now, before publication, and that head over the line's
+    declared base is the candidate. The checkpoint freeze that follows captures
+    again and finds nothing new, so both name one commit; a resumed ending
+    captures again and commits nothing. A profile without `capture` (a test
+    double with no line repository) hands the seam nothing.
+    """
+    capture = getattr(profile, "capture", None)
+    line = review_cycles.line_of(control, line_id)
+    if capture is None or review_cycles.line_git(line["line_path"]) == line["line_path"]:
+        return {}
+    from ..checkpoint_profiles import attributed, current_attribution
+    from .failure_analysis import turn_recap
+    recap = turn_recap(control, attempt_id) if attempt_id is not None else None
+    with attributed(dict(current_attribution() or {}, summary=recap)):
+        head = capture(line["line_path"], turn=attempt_id)
+    return {"candidate": {"base": line["declared_base"], "head": head}}
 
 
 def native_handoffs_cross_bound(classified, checkpoint):
@@ -2208,6 +2244,12 @@ def _ended_review(control, port, adapter, *, attachment_id, disposition,
         recorded = review_cycles.record_verdict(
             control, attachment_id=attachment_id, disposition=verdict,
             profile=profile, port=port)
+        if verdict == "accepted" and hasattr(profile, "reviewed"):
+            # 06R FILE-7: the accepted Baton commit carries its reviewer.
+            noted = review_cycles.line_of(control, attachment["line_id"])
+            if review_cycles.line_git(noted["line_path"]) != noted["line_path"]:
+                profile.reviewed(noted["line_path"], review_cycles.checkpoint_of(
+                    control, attachment["checkpoint_id"])["evidence"]["head"])
     except ContractRefusal as refusal:
         # STALE, AMBIGUOUS OR UNREADABLE EVIDENCE IS THE HELD OUTCOME, which is
         # what this function's contract says and what it used to do only for

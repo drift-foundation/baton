@@ -137,21 +137,8 @@ class ProjectSourceScaling(test_connected_startup.ConnectedStartupCase):
                 checkout = agent._checkout(task, self.source)
                 self.assertEqual(checkout['base'], self.BASE)
                 self.assertEqual(agent._observed(observed['workspace'], task)['base'], self.BASE)
-        # Exercise the adapter's real object transport against that task base.
-        workspace = Path(observed['workspace'])
-        (workspace / 'change.txt').write_text('candidate change\n')
-        self.git('-C', workspace, 'add', 'change.txt')
-        self.git('-C', workspace, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-                 'commit', '-m', 'candidate')
-        head = self.git('-C', workspace, 'rev-parse', 'HEAD')
-        proposal = Path(self.root, 'proposal')
-        agent._publish_line(str(proposal), str(workspace), checkout['base'], head, None,
-                            dict(base=checkout['base'], head=head))
-        self.assertEqual(json.loads((proposal / claude_agent.RESULT).read_text())['base'], self.BASE)
-        verified = subprocess.run(['git', '-C', str(workspace), 'bundle', 'verify', str(proposal / claude_agent.BUNDLE)],
-                                  capture_output=True, text=True, timeout=20)
-        self.assertEqual(verified.returncode, 0, verified.stderr)
-        self.assertIn(self.BASE, verified.stdout + verified.stderr)
+        # 06R (DESIGN FILE-6): the worker publishes no objects, so the old
+        # worker-bundle transport check against this base is gone.
         self.adopted(held)
         self.assertEqual(self.answered(**operands), receipt)
         self.assertEqual(single_worker.job_task_reader(held['jobs'])(job_id=job_id), frozen)
@@ -228,8 +215,11 @@ class ProjectSourceScaling(test_connected_startup.ConnectedStartupCase):
             line = held['composed'].deployment.line_for(job)
             self.assertEqual(line['source_path'], self.source)
             self.assertEqual(line['declared_base'], self.BASE)
-            self.assertEqual(self.git('-C', line['line_path'], 'rev-parse', 'HEAD'), self.BASE)
-            self.assertEqual(self.git('-C', line['line_path'], 'remote', 'get-url', 'origin'), self.source)
+            # 06O: the clone of the source is Baton's line repository; the
+            # workspace holds only a fresh checkout of its commit.
+            from baton_v12.checkpoint_profiles import line_repository
+            self.assertEqual(self.git('-C', line_repository(line['line_path']), 'rev-parse', 'HEAD'), self.BASE)
+            self.assertEqual(self.git('-C', line_repository(line['line_path']), 'remote', 'get-url', 'origin'), self.source)
             self.assertEqual((Path(line['line_path']) / 'project.txt').read_text(), 'original project\n')
             self.assertEqual(creation.project_binding_of(held['jobs'], job)['project_uuid'], self.creation_project)
             observations.append(dict(job_id=job, work_id=receipt['work_id'], worker_id=allocation['worker_id'],

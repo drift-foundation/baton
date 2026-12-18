@@ -3286,3 +3286,330 @@ class AnAbandonedCorrectionIsRestoredToItsRetainedCheckpoint(ReviewCycles):
                                 generation=2)
         self.assertEqual(self.abandonment_port().calls, calls)
         self.assertEqual(len(self.profile.restore_calls), restores)
+
+
+def _git_answer(argv):
+    import subprocess
+    done = subprocess.run(list(argv), capture_output=True, timeout=120, check=False)
+    return {"returncode": done.returncode,
+            "stdout": done.stdout.decode("utf-8", "replace"),
+            "stderr": done.stderr.decode("utf-8", "replace")}
+
+
+def _read_git(place, *argv):
+    """The TEST's own read of a repository Baton made (never the product's)."""
+    import subprocess
+    return subprocess.run(["git", "-c", "safe.directory=*", "-C", place, *argv],
+                          capture_output=True, text=True, timeout=60,
+                          check=True).stdout
+
+
+ATTRIBUTION = {"job": "W-06O", "run": "run-06O", "vendor": "Anthropic",
+               "model": "claude-opus-5-5", "level": "high"}
+
+
+class WorkerResultsAreFiles(unittest.TestCase):
+    """06O (DESIGN FILE-1..FILE-5, SEC-7), manager level with the real Git profile.
+
+    A real control store, a real line created through `create_line`, a real
+    `GitCheckpointProfile` and real Git; the worker's turn is SIMULATED as the
+    writes a stopped container leaves in the workspace (no engine, no model).
+    """
+
+    setUp_fixture = ReviewCycles.setUp
+    tearDown = ReviewCycles.tearDown
+    attempt = ReviewCycles.attempt
+    port = ReviewCycles.port
+    complete = ReviewCycles.complete
+    writer = ReviewCycles.writer
+    freeze = ReviewCycles.freeze
+    review = ReviewCycles.review
+    verdict = ReviewCycles.verdict
+
+    def setUp(self):
+        from baton_v12.checkpoint_profiles import GitCheckpointProfile
+        self.setUp_fixture()
+        _read_git(self.source, "init", "--quiet", "-b", "main")
+        with open(os.path.join(self.source, "README"), "w") as handle:
+            handle.write("base\n")
+        with open(os.path.join(self.source, ".gitignore"), "w") as handle:
+            handle.write("build/\n")
+        _read_git(self.source, "add", "--all")
+        _read_git(self.source, "-c", "user.name=Owner", "-c", "user.email=owner@example.invalid",
+                  "commit", "--quiet", "--no-gpg-sign", "-m", "base")
+        self.base = _read_git(self.source, "rev-parse", "HEAD").strip()
+        self.profile = GitCheckpointProfile(_git_answer, reserved=("handoff",))
+        # Anything that runs a planted hook, fsmonitor or redirected gitdir
+        # leaves this marker; nothing on the host may create it.
+        self.marker = os.path.join(self.temporary.name, "host-effect")
+        self.victim = os.path.join(self.temporary.name, "victim")
+
+    def line(self):
+        return create_line(self.store, source=nominate_source(self.source),
+                           declared_base=self.base, profile=self.profile,
+                           authority_uuid=AUTHORITY, work_id=WORK)
+
+    def baton(self, line):
+        from baton_v12.checkpoint_profiles import line_repository
+        return line_repository(line["path"])
+
+    def write(self, workspace, relative, text, mode=0o644):
+        place = os.path.join(workspace, relative)
+        os.makedirs(os.path.dirname(place), exist_ok=True)
+        with open(place, "w") as handle:
+            handle.write(text)
+        os.chmod(place, mode)
+
+    def plant(self, workspace):
+        """A hostile worker's `.git`: hooks, fsmonitor, filters, alternates."""
+        script = os.path.join(self.temporary.name, "planted.sh")
+        with open(script, "w") as handle:
+            handle.write(f"#!/bin/sh\ntouch {self.marker}\n")
+        os.chmod(script, 0o755)
+        git = os.path.join(workspace, ".git")
+        for hook in ("pre-commit", "post-commit", "post-checkout", "reference-transaction",
+                     "post-index-change"):
+            os.makedirs(os.path.join(git, "hooks"), exist_ok=True)
+            os.symlink(script, os.path.join(git, "hooks", hook))
+        with open(os.path.join(git, "config"), "a") as handle:
+            handle.write(f"[core]\n\tfsmonitor = {script}\n\thooksPath = {git}/hooks\n"
+                         f"[filter \"evil\"]\n\tclean = {script}\n\tsmudge = {script}\n")
+        os.makedirs(os.path.join(git, "objects", "info"), exist_ok=True)
+        with open(os.path.join(git, "objects", "info", "alternates"), "w") as handle:
+            handle.write(self.victim + "\n")
+        self.write(workspace, ".gitattributes", "* filter=evil\n")
+
+    def test_a_turn_becomes_one_attributed_baton_commit_and_review_starts_from_it(self):
+        line = self.line()
+        workspace, baton = line["path"], self.baton(line)
+        # FILE-2: the workspace is the base's files plus a fresh .git holding it.
+        self.assertEqual(_read_git(workspace, "rev-parse", "HEAD").strip(), self.base)
+        self.assertEqual(_read_git(workspace, "remote").strip(), "")
+        self.assertNotEqual(os.path.dirname(baton), workspace)
+        writer = self.writer(line["line_id"], 1)
+        self.write(workspace, "README", "changed\n")
+        self.write(workspace, "tool.sh", "#!/bin/sh\n", 0o755)
+        self.write(workspace, "build/out.o", "ignored\n")
+        os.symlink("/etc/passwd", os.path.join(workspace, "passwd-link"))
+        os.mkfifo(os.path.join(workspace, "pipe"))
+        # The worker protocol's own outputs are never candidate files.
+        self.write(workspace, "output.json", "{}\n")
+        self.write(workspace, "handoff/handoff.json", "{}\n")
+        self.write(workspace, "result-attempt/x", "manager root\n")
+        self.plant(workspace)
+        with review_cycles_attributed(ATTRIBUTION):
+            checkpoint = self.freeze(writer, 1)
+        head = checkpoint["evidence"]["head"]
+        self.assertEqual(_read_git(baton, "rev-parse", "HEAD").strip(), head)
+        self.assertEqual(_read_git(baton, "rev-parse", "HEAD^").strip(), self.base)
+        self.assertEqual(_read_git(baton, "log", "-1", "--format=%an|%cn").strip(),
+                         "claude-opus-5-5 (Anthropic)|Baton")
+        trailers = _read_git(baton, "log", "-1", "--format=%(trailers:only,unfold)").strip().splitlines()
+        self.assertEqual(trailers, ["Baton-Job: W-06O", "Baton-Run: run-06O",
+                                    "Model-Vendor: Anthropic", "Model: claude-opus-5-5",
+                                    "Model-Level: high"])
+        tree = dict((line.split("\t")[1], line.split()[0]) for line in
+                    _read_git(baton, "ls-tree", "-r", "HEAD").splitlines())
+        self.assertEqual(tree["tool.sh"], "100755")
+        self.assertEqual(tree["passwd-link"], "120000")
+        self.assertNotIn("pipe", tree)
+        self.assertNotIn("build/out.o", tree)
+        self.assertFalse(any(path.startswith(".git/") for path in tree))
+        self.assertEqual(sorted(checkpoint["evidence"]["paths"]),
+                         [".gitattributes", "README", "passwd-link", "tool.sh"])
+        # FILE-3: the worker's .git is opaque evidence, never opened.
+        evidence = os.listdir(os.path.join(os.path.dirname(baton), "worker-git"))
+        self.assertEqual([name.endswith(".tar") for name in evidence], [True])
+        self.assertFalse(os.path.exists(self.marker))
+        # FILE-5: the workspace now holds Baton's candidate, and nothing else.
+        self.assertEqual(_read_git(workspace, "rev-parse", "HEAD").strip(), head)
+        self.assertFalse(os.path.lexists(os.path.join(workspace, "pipe")))
+        self.assertFalse(os.path.lexists(os.path.join(workspace, "build")))
+        with open(os.path.join(workspace, ".git", "config")) as handle:
+            self.assertNotIn("fsmonitor", handle.read())
+        self.assertFalse(os.path.exists(self.marker))
+
+    def test_a_crash_mid_refill_refills_from_batons_commit_and_never_recaptures(self):
+        """06O rule E: the freeze commits the turn, then its refill of the
+        workspace is interrupted (emptied, fresh `.git`, no checkout). The
+        retry finishes the refill from Baton's commit and commits nothing:
+        the turn's file survives and no deletion reaches Baton's line."""
+        line = self.line()
+        workspace, baton = line["path"], self.baton(line)
+        writer = self.writer(line["line_id"], 1)
+        self.write(workspace, "README", "changed\n")
+        self.write(workspace, "added.txt", "added\n")
+        real = self.profile._run
+
+        def crashing(argv, what, **operands):
+            if what == "fresh workspace commit":
+                raise RuntimeError("simulated crash mid-refill")
+            return real(argv, what, **operands)
+
+        with review_cycles_attributed(ATTRIBUTION):
+            with mock.patch.object(self.profile, "_run", crashing):
+                with self.assertRaises(RuntimeError):
+                    self.freeze(writer, 1)
+            committed = _read_git(baton, "rev-parse", "HEAD").strip()
+            self.assertFalse(os.path.lexists(os.path.join(workspace, "README")))
+            checkpoint = self.freeze(writer, 1)
+        self.assertEqual(checkpoint["evidence"]["head"], committed)
+        self.assertEqual(_read_git(baton, "rev-parse", "HEAD^").strip(), self.base)
+        self.assertEqual(sorted(checkpoint["evidence"]["paths"]), ["README", "added.txt"])
+        with open(os.path.join(workspace, "README")) as handle:
+            self.assertEqual(handle.read(), "changed\n")
+        self.assertEqual(_read_git(workspace, "rev-parse", "HEAD").strip(), committed)
+        self.assertFalse(os.path.lexists(os.path.join(os.path.dirname(baton), "refilling")))
+
+    def test_a_settled_turn_is_authored_from_the_attempts_records_with_its_recap(self):
+        """06O rule C: a capture outside the ordinary ending (settlement,
+        recovery, owner Start) takes Author and Model-* trailers from the
+        attempt's recorded provider selection and quotes the sealed recap.
+        SIMULATED: the two record readers answer a recorded selection and a
+        sealed recap (this fixture starts no provider runtime)."""
+        from baton_v12.job_manager import failure_analysis
+        from baton_v12.worker_manager import model_attribution
+        line = self.line()
+        workspace, baton = line["path"], self.baton(line)
+        self.write(workspace, "README", "settled\n")
+        delivery = {"contract": {"selection": {"provider": "claude", "requested_model": "claude-opus-5-5",
+                                               "reasoning_level": "high"}},
+                    "home_identity": {"job_id": "run-settled"}}
+        with mock.patch.object(model_attribution, "selection_of", return_value={"delivery": delivery}), \
+                mock.patch.object(failure_analysis, "turn_recap", return_value="completed: fixed the README"):
+            recorded = model_attribution.recorded_turn_attribution(self.store, "attempt-settled")
+        self.assertEqual((recorded["model"], recorded["level"], recorded["run"]),
+                         ("claude-opus-5-5", "high", "run-settled"))
+        with review_cycles_attributed(recorded):
+            head = self.profile.capture(workspace, message="Files of a stopped turn retained by settlement")
+        message = _read_git(baton, "log", "-1", "--format=%an|%cn%n%B")
+        self.assertTrue(message.startswith("claude-opus-5-5 ("), message)
+        self.assertIn("|Baton\n", message)
+        self.assertIn("> completed: fixed the README", message)
+        self.assertIn("Model: claude-opus-5-5", message)
+        self.assertIn("Model-Level: high", message)
+        self.assertIn("Baton-Run: run-settled", message)
+        self.assertNotIn("Model-Vendor: unknown", message)
+        self.assertEqual(_read_git(baton, "rev-parse", "HEAD").strip(), head)
+
+    def test_a_gitfile_redirect_in_the_workspace_has_no_host_effect(self):
+        line = self.line()
+        workspace = line["path"]
+        os.mkdir(self.victim)
+        _read_git(self.victim, "init", "--quiet")
+        before = sorted(os.listdir(os.path.join(self.victim, ".git")))
+        writer = self.writer(line["line_id"], 1)
+        from baton_v12.checkpoint_profiles import _remove_tree
+        _remove_tree(os.path.join(workspace, ".git"))
+        with open(os.path.join(workspace, ".git"), "w") as handle:
+            handle.write(f"gitdir: {self.victim}/.git\n")
+        self.write(workspace, "new.txt", "new\n")
+        with review_cycles_attributed(ATTRIBUTION):
+            checkpoint = self.freeze(writer, 1)
+        self.assertEqual(checkpoint["evidence"]["paths"], ["new.txt"])
+        # The redirected gitdir gained nothing: no index, no objects, no refs.
+        self.assertEqual(sorted(os.listdir(os.path.join(self.victim, ".git"))), before)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.victim, ".git", "objects"))),
+                         ["info", "pack"])
+        # And the workspace was refilled with a fresh Baton-made `.git`.
+        self.assertTrue(os.path.isdir(os.path.join(workspace, ".git")))
+        self.assertEqual(_read_git(workspace, "rev-parse", "HEAD").strip(),
+                         checkpoint["evidence"]["head"])
+
+    def test_a_worker_that_uses_no_git_works_and_its_correction_starts_from_baton(self):
+        line = self.line()
+        workspace, baton = line["path"], self.baton(line)
+        writer = self.writer(line["line_id"], 1)
+        from baton_v12.checkpoint_profiles import _remove_tree
+        _remove_tree(os.path.join(workspace, ".git"))
+        self.write(workspace, "plain.txt", "no git here\n")
+        with review_cycles_attributed(ATTRIBUTION):
+            first = self.freeze(writer, 1)
+        self.assertEqual(first["evidence"]["paths"], ["plain.txt"])
+        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(baton), "worker-git")))
+        review = self.review(first["checkpoint_id"], 1)
+        self.verdict(review, 1, "changes-requested")
+        correction = self.writer(line["line_id"], 2, first["checkpoint_id"])
+        # The correction turn starts from Baton's candidate commit.
+        self.assertEqual(_read_git(workspace, "rev-parse", "HEAD").strip(),
+                         first["evidence"]["head"])
+        self.write(workspace, "plain.txt", "corrected\n")
+        with review_cycles_attributed(dict(ATTRIBUTION, run="run-06O-2")):
+            second = self.freeze(correction, 2)
+        self.assertEqual(_read_git(baton, "rev-parse", second["evidence"]["head"] + "^").strip(),
+                         first["evidence"]["head"])
+        self.assertIn("Baton-Run: run-06O-2", _read_git(baton, "log", "-1", "--format=%B"))
+        self.assertEqual(_read_git(workspace, "show", "HEAD:plain.txt"), "corrected\n")
+
+    def test_an_unchanged_turn_commits_nothing(self):
+        line = self.line()
+        writer = self.writer(line["line_id"], 1)
+        checkpoint = self.freeze(writer, 1)
+        self.assertEqual(checkpoint["evidence"]["head"], self.base)
+        self.assertEqual(checkpoint["evidence"]["paths"], [])
+
+    def abandoned_turn(self):
+        """A frozen checkpoint, then an abandoned turn's leftovers on the line:
+        an edit, a new file, the protocol envelope and a result root."""
+        line = self.line()
+        workspace = line["path"]
+        writer = self.writer(line["line_id"], 1)
+        self.write(workspace, "README", "reviewed\n")
+        with review_cycles_attributed(ATTRIBUTION):
+            checkpoint = self.freeze(writer, 1)
+        self.write(workspace, "README", "abandoned\n")
+        self.write(workspace, "junk.txt", "junk\n")
+        self.write(workspace, "output.json", "{}\n")
+        self.write(workspace, "result-attempt/x", "manager root\n")
+        return workspace, checkpoint
+
+    def test_a_restoration_runs_every_command_through_its_launcher(self):
+        """Batch D review r1 item 9: the whole restoration of a line, the refill
+        of its workspace (init, fetch, checkout) included, goes through the
+        restoration's launcher; the profile's own runner runs NOTHING, so no
+        command of it is unjournalled."""
+        from tools.stage_execution import restoration_launcher
+        workspace, checkpoint = self.abandoned_turn()
+        unjournalled, record = [], []
+        honest = self.profile._runner
+        self.profile._runner = lambda argv: (unjournalled.append(argv), honest(argv))[1]
+        answered = self.profile.restore_checkpoint(
+            workspace, checkpoint["evidence"], runner=restoration_launcher(lambda kind, value: record.append(kind)))
+        self.assertEqual(answered, checkpoint["evidence"])
+        self.assertEqual(unjournalled, [])
+        launched = record.count("intent")
+        self.assertEqual(record.count("group"), launched)
+        # validation, reset, clean, the proof, and the refill's own commands
+        self.assertGreaterEqual(launched, 10)
+        with open(os.path.join(workspace, "README")) as handle:
+            self.assertEqual(handle.read(), "reviewed\n")
+        self.assertEqual(sorted(name for name in os.listdir(workspace) if name != ".git"), [".gitignore", "README"])
+        self.assertFalse(os.path.lexists(os.path.join(os.path.dirname(self.baton({"path": workspace})), "refilling")))
+
+    def test_a_restorations_git_inherits_no_configuration(self):
+        """Batch D review r1 item 8 (06O rule A): the restoration launcher runs
+        Git with Baton's fixed environment. A global configuration and HOME of
+        the manager's own environment are never read: a planted fsmonitor never
+        runs and a planted value is never seen."""
+        from tools.stage_execution import restoration_launcher
+        workspace, checkpoint = self.abandoned_turn()
+        home = os.path.join(self.temporary.name, "home")
+        os.makedirs(home)
+        script = os.path.join(self.temporary.name, "inherited.sh")
+        with open(script, "w") as handle:
+            handle.write(f"#!/bin/sh\ntouch {self.marker}\n")
+        os.chmod(script, 0o755)
+        planted = os.path.join(home, ".gitconfig")
+        with open(planted, "w") as handle:
+            handle.write(f"[baton]\n\tprobe = inherited\n[core]\n\tfsmonitor = {script}\n")
+        with mock.patch.dict(os.environ, {"HOME": home, "GIT_CONFIG_GLOBAL": planted, "XDG_CONFIG_HOME": home}):
+            probe = restoration_launcher(lambda kind, value: None)(("git", "config", "--global", "--get", "baton.probe"))
+            self.assertEqual((probe["returncode"], probe["stdout"]), (1, ""))
+            self.profile.restore_checkpoint(workspace, checkpoint["evidence"],
+                                            runner=restoration_launcher(lambda kind, value: None))
+        self.assertFalse(os.path.lexists(self.marker))
+
+
+def review_cycles_attributed(attribution):
+    from baton_v12.checkpoint_profiles import attributed
+    return attributed(attribution)

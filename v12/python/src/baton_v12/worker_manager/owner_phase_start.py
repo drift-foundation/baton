@@ -138,16 +138,25 @@ def _retain_unverified_prior(store, line, checkpoint, selection, profile, retent
     claims = [one for one in manifest['outputs'] if driver.CLAIM_NAMESPACE in one.get('result_metadata', {})]
     if len(claims) != 1:
         return None
-    claim = driver._claim_of(claims[0])
-    if claim['base'] != line['declared_base']:
-        return None
+    driver._claim_of(claims[0])
     # Positive runtime absence of the producer before any write to its line.
     review_cycles._recovery_exclusion(store, original, retention_policy_digest, 'unverified prior work')
-    retained = profile.retain_unverified_head(line['line_path'], identity='prior-' + original, head=claim['head'],
+    # 06R (FILE-6): the prior work is Baton's commit of the stopped
+    # workspace's files, never the head the worker's claim names.
+    # 06O rule C: authored by the vendor model, from the attempt's records.
+    capture = getattr(profile, 'capture', None)
+    if capture is not None:
+        from ..checkpoint_profiles import attributed
+        from .model_attribution import recorded_turn_attribution
+        with attributed(recorded_turn_attribution(store, original)):
+            head = capture(line['line_path'], message='Unverified prior work retained by owner Start', turn=original)
+    else:
+        head = profile.head_of(line['line_path'])
+    retained = profile.retain_unverified_head(line['line_path'], identity='prior-' + original, head=head,
                                               checkpoint=checkpoint['evidence'])
     if retained is None:
         return None
-    return dict(attempt_id=original, head=claim['head'], base=claim['base'], reference=retained, restored='checkpoint restored with clean -fdx; ignored files removed',
+    return dict(attempt_id=original, head=head, base=line['declared_base'], reference=retained, restored='checkpoint restored with clean -fdx; ignored files removed',
                 verified=False, eligibility='non-verified-prior-work')
 
 
@@ -196,9 +205,12 @@ def prepare(store, *, selection, profile, retention_policy_digest, recovery=None
             # recoverable work; retain them as the line's own interruption
             # commit -- recorded as an interruption, never as the worker's
             # answer -- and freeze that exact head.
-            head = profile.retain_interrupted(line['line_path'], message=(
-                'Baton interruption: attempt ' + original + ' was stopped mid-write; '
-                'partial edits retained by owner Start ' + selection['operation_id']))
+            from ..checkpoint_profiles import attributed
+            from .model_attribution import recorded_turn_attribution
+            with attributed(recorded_turn_attribution(store, original)):
+                head = profile.retain_interrupted(line['line_path'], message=(
+                    'Baton interruption: attempt ' + original + ' was stopped mid-write; '
+                    'partial edits retained by owner Start ' + selection['operation_id']), turn=original)
             candidate = dict(attempt_id=original, base=line['declared_base'], head=head)
         else:
             original = candidate['attempt_id']

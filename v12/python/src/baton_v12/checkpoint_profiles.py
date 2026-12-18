@@ -8,9 +8,28 @@ evidence.  A deployment supplies the command runner; the manager sees only
 The first checkout is the one materialization of a development line.  Later
 correction rounds reuse it.  A checkpoint is a retained ref to the exact commit
 and tree, not a copy of the worktree and not the mutable checkout pathname.
+
+06O, owner design 2026-12-17 (DESIGN "Worker results are files"): HOST GIT
+ONLY EVER OPENS REPOSITORIES BATON CREATED AND NO WORKER EVER WROTE. A
+development line has two directories under its 0700 line home: the mounted
+workspace (`checkout`, the line path every record names) and Baton's own line
+repository (`baton-line`), which is never mounted. Every Git act of this
+profile on a line runs on Baton's repository. Before a turn Baton fills the
+workspace with the commit's files plus a fresh Baton-made `.git` holding that
+commit (`deliver`), and never reads that `.git` back. After Docker says the
+runtime stopped Baton copies the workspace files into its own repository
+without following links, keeps the worker's `.git` only as an opaque tarball,
+and commits one commit attributed to the vendor model (`capture`).
 """
 
+import contextlib
+import contextvars
+import fnmatch
 import os
+import re
+import shutil
+import stat
+import tarfile
 import tempfile
 
 from .contracts import digest
@@ -18,9 +37,243 @@ from .source_profiles.checkout import (GIT_PROFILE, ProfileRefusal,
                                        check_declared_base, clone_vector,
                                        detach_vector, verify_vector)
 
-__all__ = ["GitCheckpointProfile", "checkpoint_ref", "clean_vector",
-           "diff_vector", "reset_vector", "status_vector", "tree_vector",
+__all__ = ["GitCheckpointProfile", "attributed", "checkpoint_ref",
+           "clean_vector", "copy_result", "diff_vector", "is_line_workspace",
+           "line_repository", "reset_vector", "status_vector", "tree_vector",
            "update_ref_vector"]
+
+# The review-line layout (`review_cycles.LINE_HOME`/`_line_place`): a line's
+# workspace is `<storage>/.baton-review-lines/<line id>/checkout`.
+LINE_HOME = ".baton-review-lines"
+LINE_CHECKOUT = "checkout"
+# Baton's own repository beside it, in the same 0700 line home. Never mounted.
+LINE_REPOSITORY = "baton-line"
+# The worker's `.git` from each captured turn, as opaque tarballs.
+WORKER_GIT_EVIDENCE = "worker-git"
+# 06O rule E: present beside Baton's repository while a refill of the
+# workspace is in progress. A capture that finds it finishes the refill from
+# Baton's commit and records nothing from a half-emptied workspace.
+REFILLING = "refilling"
+# Batch D: the marker's second line when the refill is a restoration's.
+RESTORING = "restore"
+
+
+def _restoring(marker):
+    """Whether the refill marker `marker` is a restoration's (batch D)."""
+    try:
+        with open(marker, encoding="utf-8") as note:
+            return RESTORING in note.read().split()
+    except OSError:
+        # Unreadable: treated as a restoration, which leaves the workspace
+        # alone; its owner rewrites the marker when it finishes.
+        return True
+COMMITTER = ("Baton", "baton@baton.invalid")
+
+# The worker protocol's own names in a workspace, never candidate content:
+# the completion envelope, its staging name and the manager's result roots
+# (`claude_agent._reserved`). The attempt's declared output paths join them.
+PROTOCOL_RESERVED = ("output.json", "output.json.publishing", "result-*")
+
+_ATTRIBUTION = contextvars.ContextVar("baton_turn_attribution", default=None)
+
+
+def is_line_workspace(place):
+    """Whether `place` is a development line's mounted workspace."""
+    return (type(place) is str and os.path.basename(place) == LINE_CHECKOUT
+            and os.path.basename(os.path.dirname(os.path.dirname(place))) == LINE_HOME)
+
+
+def line_repository(workspace):
+    """Baton's own repository for the line whose workspace is `workspace`."""
+    if not is_line_workspace(workspace):
+        raise ProfileRefusal("only a development line's workspace has a Baton line repository")
+    return os.path.join(os.path.dirname(workspace), LINE_REPOSITORY)
+
+
+def baton_made(place):
+    """Whether line path `place` has Baton's own repository (06O): a line
+    made before Baton captured each turn has none, and nothing on it is
+    trusted as a candidate."""
+    return type(place) is str and is_line_workspace(place) and os.path.isdir(line_repository(place))
+
+
+def _own(place):
+    """The repository host Git may open for `place`: Baton's, for a line.
+
+    06O rule D: a line whose Baton repository does not exist (created before
+    Baton captured each turn, or removed) is refused with its fix; host Git
+    never falls back to the worker's checkout."""
+    if not is_line_workspace(place):
+        return place
+    repository = line_repository(place)
+    if not os.path.isdir(repository):
+        from .job_manager.job_archive import step
+        raise ProfileRefusal(
+            "this line has no Baton-made repository (it predates Baton capturing each turn, or the "
+            "repository is missing), so nothing on it is verified, integrated or published. Fix: cancel "
+            "the Run with " + step("cancel", job="JOB", run="RUN") + ", then re-run the Job with "
+            + step("replace", job="JOB", run="RUN") + ", which starts the new Run fresh from the Job's original base")
+    return repository
+
+
+@contextlib.contextmanager
+def attributed(attribution):
+    """Name, from Baton's own records, whom the turns captured here are by.
+
+    `attribution` is `{"job", "run", "vendor", "model", "level"}` (any may be
+    None) and never comes from a worker's output. No worker name and no
+    account: those stay in Baton's records.
+    """
+    token = _ATTRIBUTION.set(dict(attribution) if attribution else None)
+    try:
+        yield
+    finally:
+        _ATTRIBUTION.reset(token)
+
+
+# Baton's fixed configuration, carried IN THE ARGV so every command still goes
+# through the deployment's injected runner: no system or global config, so a
+# filter, driver or hook a worker's `.gitattributes` names is defined nowhere.
+_CLOSED_ENVIRONMENT = ("env", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.devnull,
+                       "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+_CLOSED = ("-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
+           "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false",
+           "-c", "gc.auto=0", "-c", "maintenance.auto=false",
+           "-c", "advice.detachedHead=false")
+
+
+def _turn_ref(turn):
+    """`refs/baton/turns/<attempt id>`: where a turn's captured head is pinned."""
+    if type(turn) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", turn) or ".." in turn \
+            or turn.endswith((".lock", ".")):
+        raise ProfileRefusal("a turn pin names one attempt id")
+    return "refs/baton/turns/" + turn
+
+
+def closed_vector(repository, *argv):
+    """One Git command on a repository Baton made, under Baton's fixed config."""
+    return [*_CLOSED_ENVIRONMENT, "git", *_CLOSED, "-C", repository, *argv]
+
+
+def _remove_tree(place):
+    """Remove one directory tree without following links, even read-only ones."""
+    os.chmod(place, stat.S_IMODE(os.lstat(place).st_mode) | stat.S_IRWXU)
+    for root, directories, _files in os.walk(place, followlinks=False):
+        for name in directories:
+            child = os.path.join(root, name)
+            found = os.lstat(child)
+            if stat.S_ISDIR(found.st_mode):
+                os.chmod(child, stat.S_IMODE(found.st_mode) | stat.S_IRWXU)
+    shutil.rmtree(place)
+
+
+def _empty(directory, keep=()):
+    """Remove every entry of `directory` except `keep` (names or patterns)."""
+    for name in os.listdir(directory):
+        if any(fnmatch.fnmatchcase(name, one) for one in keep):
+            continue
+        place = os.path.join(directory, name)
+        if stat.S_ISDIR(os.lstat(place).st_mode):
+            _remove_tree(place)
+        else:
+            os.unlink(place)
+
+
+def copy_result(source, destination, *, reserved=()):
+    """Copy a stopped worker's workspace into `destination`, as data.
+
+    Regular files with their executable bit; symlinks as links, never
+    followed; directories recursively through no-follow descriptors. Every
+    `.git` entry, at any depth, is skipped (a nested one would make host Git
+    open it as an embedded repository), and so is anything that is not a
+    regular file, link or directory. The worker protocol's reserved outputs
+    (`PROTOCOL_RESERVED` at the root, plus `reserved` relative paths) are not
+    candidate files and are skipped. Answers the skipped special paths.
+    """
+    skipped = []
+    exact = set(reserved)
+
+    def walk(handle, into, prefix):
+        for name in sorted(os.listdir(handle)):
+            if name == ".git" or prefix + name in exact or (
+                    not prefix and any(fnmatch.fnmatchcase(name, one) for one in PROTOCOL_RESERVED)):
+                continue
+            found = os.stat(name, dir_fd=handle, follow_symlinks=False)
+            target = os.path.join(into, name)
+            if stat.S_ISLNK(found.st_mode):
+                os.symlink(os.readlink(name, dir_fd=handle), target)
+            elif stat.S_ISREG(found.st_mode):
+                descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=handle)
+                try:
+                    opened = os.fstat(descriptor)
+                    if not stat.S_ISREG(opened.st_mode) or opened.st_ino != found.st_ino:
+                        raise ProfileRefusal(f"the worker's file {prefix + name!r} changed while it was copied")
+                    mode = 0o755 if found.st_mode & 0o111 else 0o644
+                    written = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+                    with os.fdopen(written, "wb") as out, os.fdopen(os.dup(descriptor), "rb") as given:
+                        shutil.copyfileobj(given, out)
+                finally:
+                    os.close(descriptor)
+            elif stat.S_ISDIR(found.st_mode):
+                os.mkdir(target, 0o755)
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=handle)
+                try:
+                    walk(child, target, prefix + name + "/")
+                finally:
+                    os.close(child)
+            else:
+                skipped.append(prefix + name)
+
+    root = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        walk(root, destination, "")
+    finally:
+        os.close(root)
+    return skipped
+
+
+def _relative_path(value):
+    if type(value) is not str or not value or value.startswith("/") or ".." in value.split("/"):
+        raise ProfileRefusal("a reserved output path is a relative path inside the workspace")
+    return value.rstrip("/")
+
+
+def _token(value):
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", str(value)).strip("-.") or "unknown"
+
+
+def current_attribution():
+    """The attribution `attributed` currently holds, or None."""
+    return _ATTRIBUTION.get()
+
+
+def turn_message(attribution, *, subject=None):
+    """The commit message for one captured turn, from Baton's records only.
+
+    The worker's own summary, when given, is quoted data and never a trailer.
+    """
+    held = attribution or {}
+    model = held.get("model") or "unknown"
+    lines = [subject or f"Run {held.get('run') or 'unknown'} turn by {model}", ""]
+    summary = held.get("summary")
+    if type(summary) is str and summary.strip():
+        lines += ["Worker summary (quoted, as reported):"]
+        lines += ["> " + one for one in summary.strip().splitlines()[:40]] + [""]
+    for trailer, member in (("Baton-Job", "job"), ("Baton-Run", "run"),
+                            ("Model-Vendor", "vendor"), ("Model", "model"),
+                            ("Model-Level", "level")):
+        lines.append(f"{trailer}: {_token(held.get(member) or 'unknown')}")
+    return "\n".join(lines) + "\n"
+
+
+def turn_author(attribution):
+    """`<model> (<Vendor>)`, the official vendor model; never a worker name."""
+    held = attribution or {}
+    model, vendor = held.get("model"), held.get("vendor")
+    if not model:
+        return ("unattributed model", "unattributed@models.baton.invalid")
+    name = f"{model} ({vendor})" if vendor else str(model)
+    return (name, f"{_token(model)}@{_token(vendor or 'unknown').lower()}.models.baton.invalid")
 
 
 def _path(place, what):
@@ -219,10 +472,13 @@ class GitCheckpointProfile:
 
     name = GIT_PROFILE
 
-    def __init__(self, runner, *, supplement=None):
+    def __init__(self, runner, *, supplement=None, reserved=()):
         if not callable(runner):
             raise ProfileRefusal("a Git checkpoint profile needs a command runner")
         self._runner = runner
+        # 06O: the deployment's declared output paths. They are the worker
+        # protocol's own output in a line workspace, never candidate files.
+        self._reserved = tuple(sorted({_relative_path(one) for one in reserved}))
         # THE SUPPLEMENT IS PROFILE CONFIGURATION, NOT LINE IDENTITY. W202663
         # owner212383/review212486: the approved direct-target finalization
         # delivers an accepted candidate into the deployment's DEDICATED
@@ -318,6 +574,193 @@ class GitCheckpointProfile:
                 "line still has tracked or untracked worktree changes")
 
     def materialize(self, source, repository, declared_base):
+        """Materialize a repository; for a line, Baton's own plus the workspace.
+
+        06O: a line's checkout is the worker's mounted workspace. Baton's line
+        repository beside it is cloned and placed on the declared base exactly
+        as a checkout used to be, and the workspace is then filled from it
+        (`deliver`). Any other repository is materialized as before.
+        """
+        if not is_line_workspace(repository):
+            return self._materialized(source, repository, declared_base)
+        workspace = _path(repository, "a development line workspace")
+        answer = self._materialized(source, line_repository(workspace), declared_base)
+        if not os.path.lexists(workspace):
+            os.mkdir(workspace, 0o755)
+        self.deliver(workspace)
+        return answer
+
+    def deliver(self, workspace, *, restore=False, runner=None):
+        """Fill a line's workspace with Baton's current commit, as files.
+
+        `restore=True` (the refill of a restoration; batch D merge of 06O with
+        05K): the worker protocol's own outputs are emptied too, so a restored
+        line carries nothing the abandoned turn left, as the earlier
+        `clean -fdx` restore did; every command goes through the
+        restoration's own `runner` (its launcher), so the whole restoration is
+        journalled; and the refill marker names it a restoration, which only
+        the restoration's owner finishes (`capture` leaves it alone).
+
+        The workspace is emptied (it is reached only after its runtime has
+        stopped, or before the first one starts), keeps its directory object,
+        and receives the commit's files plus a fresh `.git` that Baton makes
+        and that holds the commit. Nothing of what was there is read, and the
+        new `.git` is never read back.
+        """
+        workspace = _path(workspace, "a development line workspace")
+        repository = line_repository(workspace)
+        if os.path.islink(workspace) or not os.path.isdir(workspace):
+            raise ProfileRefusal("a line workspace is a directory of its own")
+        self._clean(repository, runner=runner)
+        head = self._head(repository, runner=runner)
+        marker = os.path.join(os.path.dirname(repository), REFILLING)
+        # Written whole or not at all (a sibling then a rename), so a reader
+        # never meets a marker whose kind it cannot tell.
+        partial = marker + ".partial"
+        with open(partial, "w", encoding="utf-8") as note:
+            note.write(head + "\n" + (RESTORING + "\n" if restore else ""))
+            note.flush()
+            os.fsync(note.fileno())
+        os.replace(partial, marker)
+        # The worker protocol's own outputs (completion envelope, result roots,
+        # declared outputs) are not candidate files and stay where the sealed
+        # account and recovery read them, as they did in a persistent line.
+        _empty(workspace, keep=() if restore else PROTOCOL_RESERVED + tuple(one.split("/")[0] for one in self._reserved))
+        self._run(closed_vector(workspace, "init", "--quiet"), "fresh workspace repository", runner=runner)
+        self._run(closed_vector(workspace, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+                                repository, head), "fresh workspace commit", runner=runner)
+        self._run(closed_vector(workspace, "checkout", "--quiet", "--detach", head),
+                  "fresh workspace checkout", runner=runner)
+        os.unlink(marker)
+        return head
+
+    def capture(self, workspace, *, message=None, turn=None):
+        """Commit a stopped worker's workspace files in Baton's repository.
+
+        06O rule C: `turn` (an attempt id) PINS the capture. The first capture
+        of that attempt records its head as `refs/baton/turns/<turn>` in
+        Baton's repository; every later capture of the same attempt
+        (settlement, unable retention, failed-input recovery) answers that
+        head and never reads the workspace again, so an edit made after the
+        turn was captured can never become its input or a second commit.
+
+        Called only after Docker says the runtime stopped. The worker's `.git`
+        (if any) is kept as an opaque tarball and never opened; its files are
+        copied without following links (`copy_result`) into Baton's worktree,
+        and Baton commits one commit with its fixed config: Author is the
+        vendor model (`attributed`), Committer is Baton, the trailers come from
+        Baton's records. A turn that changed nothing commits nothing. Answers
+        the head.
+        """
+        workspace = _path(workspace, "a development line workspace")
+        repository = line_repository(workspace)
+        if os.path.islink(workspace) or not os.path.isdir(workspace):
+            raise ProfileRefusal("a line workspace is a directory of its own")
+        attribution = _ATTRIBUTION.get()
+        marker = os.path.join(os.path.dirname(repository), REFILLING)
+        if os.path.lexists(marker):
+            pinned = self._turn_head(repository, turn)
+            if _restoring(marker):
+                # Batch D (06O x 05K): AN INTERRUPTED RESTORATION is finished
+                # only by its owner (`restore_abandoned_correction`), under its
+                # exclusion and after settlement proved the earlier execution
+                # stopped. A capture neither reads nor rewrites the workspace
+                # and commits nothing.
+                return pinned if pinned is not None else self._head(repository)
+            # 06O rule E: an interrupted refill. The workspace is part Baton's
+            # commit and part emptied, never a turn's files: finish the refill
+            # from Baton's commit and commit nothing.
+            head = self.deliver(workspace)
+            return pinned if pinned is not None else head
+        pinned = self._turn_head(repository, turn)
+        if pinned is not None:
+            return pinned
+        head = self._captured(workspace, repository, attribution, message, turn)
+        if turn is not None:
+            self._run(closed_vector(repository, "update-ref", _turn_ref(turn), head), "turn pin")
+        return head
+
+    def _turn_head(self, repository, turn):
+        """The head pinned for attempt `turn`, or None (no turn, or not yet)."""
+        if turn is None:
+            return None
+        found = self._runner(tuple(closed_vector(repository, "rev-parse", "--verify", "--quiet",
+                                                 _turn_ref(turn) + "^{commit}")))
+        if type(found) is not dict or found.get("returncode") not in (0, 1):
+            raise ProfileRefusal("Baton's turn pin could not be read")
+        return check_declared_base(found["stdout"].strip()) if found["returncode"] == 0 else None
+
+    def _captured(self, workspace, repository, attribution, message, turn=None):
+        before = self._head(repository)
+        worker_git = os.path.join(workspace, ".git")
+        evidence = os.path.join(os.path.dirname(repository), WORKER_GIT_EVIDENCE)
+        # Batch D (06O x 05K): ONE ARCHIVE PER ATTEMPT. A capture of a turn
+        # that is retried (a held restoration asks again every tick) reuses the
+        # archive -- or the gap note -- its first try left.
+        name = None if turn is None else f"turn-{_turn_ref(turn).rsplit('/', 1)[1]}.tar"
+        kept = name is not None and any(os.path.lexists(os.path.join(evidence, one))
+                                        for one in (name, name + ".incomplete"))
+        if os.path.lexists(worker_git) and not kept:
+            os.makedirs(evidence, 0o700, exist_ok=True)
+            if name is None:
+                name = f"{before}-{digest(attribution or {})[7:23]}.tar"
+                # Evidence is never overwritten: a repeated capture keeps both.
+                count = 1
+                while os.path.lexists(os.path.join(evidence, name)):
+                    count += 1
+                    name = f"{before}-{digest(attribution or {})[7:23]}-{count}.tar"
+            handle, scratch = tempfile.mkstemp(dir=evidence, suffix=".partial")
+            os.close(handle)
+            try:
+                with tarfile.open(scratch, "w") as archive:
+                    archive.add(worker_git, arcname=".git", recursive=True)
+                os.replace(scratch, os.path.join(evidence, name))
+            except OSError as failure:
+                # Evidence is kept when it can be read; an unreadable worker
+                # `.git` never blocks the turn's files. The gap is recorded.
+                os.unlink(scratch)
+                with open(os.path.join(evidence, name + ".incomplete"), "w") as note:
+                    note.write(f"the worker's .git could not be archived: {type(failure).__name__}\n")
+        _empty(repository, keep=(".git",))
+        copy_result(workspace, repository, reserved=self._reserved)
+        self._run(closed_vector(repository, "add", "--all"), "turn staging")
+        changed = self._runner(tuple(closed_vector(repository, "diff", "--cached", "--quiet")))
+        if type(changed) is not dict or changed.get("returncode") not in (0, 1):
+            raise ProfileRefusal("Baton's turn change check did not answer changed or unchanged")
+        if changed["returncode"] == 0:
+            self._clean(repository)
+            return before
+        author = turn_author(attribution)
+        handle, message_file = tempfile.mkstemp(dir=os.path.dirname(repository), suffix=".message")
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                stream.write(turn_message(attribution, subject=message))
+            self._run(closed_vector(repository, "-c", "user.name=" + COMMITTER[0],
+                                    "-c", "user.email=" + COMMITTER[1], "commit", "--quiet",
+                                    "--no-verify", "--author", f"{author[0]} <{author[1]}>",
+                                    "--file", message_file), "turn commit")
+        finally:
+            os.unlink(message_file)
+        self._clean(repository)
+        return self._head(repository)
+
+    def reviewed(self, workspace, head):
+        """Note on Baton's commit `head` who accepted it (FILE-7).
+
+        A Git note (`refs/notes/commits`) in Baton's line repository, so the
+        commit and every recorded head stay as they are. The reviewer comes
+        from `attributed` (Baton's records); re-noting replaces the note.
+        """
+        repository = line_repository(_path(workspace, "a development line workspace"))
+        held = _ATTRIBUTION.get() or {}
+        note = "Reviewed-by: " + ", ".join(
+            f"{trailer}={_token(held.get(member) or 'unknown')}"
+            for trailer, member in (("Model-Vendor", "vendor"), ("Model", "model"), ("Model-Level", "level")))
+        self._run(closed_vector(repository, "-c", "user.name=" + COMMITTER[0], "-c", "user.email=" + COMMITTER[1],
+                                "notes", "add", "--force", "--message", note, head), "review note")
+        return note
+
+    def _materialized(self, source, repository, declared_base):
         source = _path(source, "a nominated source")
         repository = _path(repository, "a private line repository")
         base = check_declared_base(declared_base)
@@ -439,11 +882,11 @@ class GitCheckpointProfile:
         it revokes a writer, and `freeze` retains a reference as it answers.
         This runs the same two reads `freeze` starts with and writes nothing.
         """
-        repository = _path(repository, "a private line repository")
+        repository = _own(_path(repository, "a private line repository"))
         self._clean(repository)
         return self._head(repository)
 
-    def retain_interrupted(self, repository, *, message):
+    def retain_interrupted(self, repository, *, message, turn=None):
         """Commit an interrupted writer's partial worktree edits, then answer HEAD.
 
         Owner ruling 2026-12-07 (owner attempt control): recoverable work is
@@ -459,18 +902,17 @@ class GitCheckpointProfile:
         repository = _path(repository, "a private line repository")
         if type(message) is not str or not message.strip():
             raise ProfileRefusal("an interruption retention needs its own message")
-        if self._run(status_vector(repository), "interrupted-worktree check") != "":
-            self._run(["git", "-C", repository, "-c", "core.hooksPath=" + os.devnull, "add", "--all"],
-                      "interrupted-edit staging")
-            self._run(["git", "-C", repository,
-                       "-c", "core.hooksPath=" + os.devnull,
-                       "-c", "user.name=Baton owner Start",
-                       "-c", "user.email=owner-start@baton.invalid",
-                       "-c", "commit.gpgsign=false",
-                       "commit", "--no-verify", "--quiet", "--message", message],
-                      "interrupted-edit retention")
-            self._clean(repository)
-        return self._head(repository)
+        if not is_line_workspace(repository):
+            # 06O rule A: host Git never commits in a worker-written checkout.
+            from .job_manager.job_archive import step
+            raise ProfileRefusal(
+                "this line has no Baton-made repository (it predates Baton capturing each turn), so its "
+                "interrupted edits cannot be retained. Fix: cancel the Run with "
+                + step("cancel", job="JOB", run="RUN") + ", then re-run the Job with "
+                + step("replace", job="JOB", run="RUN") + ", which starts the new Run fresh from the Job's original base")
+        # 06O: the interrupted worker's files are captured like any turn's,
+        # attributed by the caller (`attributed`) from Baton's records.
+        return self.capture(repository, message=message.strip().splitlines()[0], turn=turn)
 
     def retain_unverified_head(self, repository, *, identity, head, checkpoint):
         """02R: keep a released producer's unverified committed head, then restore the checkpoint.
@@ -483,29 +925,32 @@ class GitCheckpointProfile:
         removed. Answers the reference, or
         None when the line is neither shape, leaving it untouched.
         """
-        repository = _path(repository, "a private line repository")
+        workspace = _path(repository, "a private line repository")
+        repository = _own(workspace)
         head = check_declared_base(head)
         reference = checkpoint_ref(identity, 1)
         self.validate(repository, checkpoint)
         existing = self._run(["git", "-C", repository, "for-each-ref", "--format=%(objectname)", reference],
                              "unverified prior retention read").strip()
-        if existing and existing != head:
-            raise ProfileRefusal("unverified prior retention already names another head")
         # head_of refuses a dirty line: cleanliness is enforced here.
         current = self.head_of(repository)
         if current == checkpoint["head"]:
             return reference if existing else None
+        if existing and existing != head:
+            raise ProfileRefusal("unverified prior retention already names another head")
         if current != head:
             return None
         self._run(["git", "-C", repository, "merge-base", "--is-ancestor", checkpoint["head"], head],
                   "unverified prior ancestry")
         self._run(update_ref_vector(repository, reference, head), "unverified prior retention")
         self._restored_checkpoint(repository, checkpoint)
+        if repository != workspace:
+            self.deliver(workspace)
         return reference
 
     def verify_retained_proposal(self, repository, transport, *, base, entry, head):
         """Read a failed turn's transport correspondence, without importing or accepting it."""
-        repository = _path(repository, "a private line repository")
+        repository = _own(_path(repository, "a private line repository"))
         transport = _path(transport, "a retained proposal bundle")
         for value in (base, entry, head):
             check_declared_base(value)
@@ -538,8 +983,25 @@ class GitCheckpointProfile:
 
     def validate_recovery_input(self, repository, evidence, *, residue=None):
         from .contracts import digest_of_bytes
-        import stat
+        workspace = repository
+        repository = _own(repository)
         self.validate(repository, evidence, current=True)
+        if repository != workspace:
+            # 06R (FILE-1/SEC-7): Baton's own repository holds only what Baton
+            # committed, so there is no ignored output to account for there;
+            # the sealed protocol outputs are plain files in the workspace and
+            # are held to their digests without Git.
+            for relative, expected in (residue or {}).items():
+                place = os.path.join(workspace, relative)
+                if os.path.realpath(place) != place:
+                    raise ProfileRefusal('recovered protocol output path changed')
+                descriptor = os.open(place, os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(descriptor, 'rb') as source:
+                    if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                        raise ProfileRefusal('recovered protocol output is not a regular file')
+                    if digest_of_bytes(source.read()) != expected:
+                        raise ProfileRefusal('recovered protocol output changed')
+            return evidence
         ignored = self._run(['git', '-C', repository, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z'], 'ignored recovery input').split('\0')
         # Sealed exchange outputs are accounted by their exact manifest paths
         # and digests, never by a blanket handoff/ or proposal/ exemption.
@@ -580,11 +1042,14 @@ class GitCheckpointProfile:
         return evidence
 
     def validate_recovery_scope(self, repository, *, entry, head, scope):
+        repository = _own(repository)
         paths = filter(None, self._run(diff_vector(repository, entry, head), 'recovery scope').split('\0'))
         if any(not any(path == root or path.startswith(root + '/') for root in scope) for path in paths):
             raise ProfileRefusal('failed producer changed paths outside the admitted implementation scope')
 
     def retain_recovery_input(self, repository, *, identity, base, head, residue=None):
+        workspace = repository
+        repository = _own(repository)
         if self.head_of(repository) != head:
             raise ProfileRefusal('recovery input differs from its sealed head')
         reference = checkpoint_ref('input-' + identity, 1)
@@ -594,10 +1059,10 @@ class GitCheckpointProfile:
         if existing and existing != head:
             raise ProfileRefusal('recovery retention already names another head')
         evidence = self.freeze(repository, line_id='input-' + identity, revision=1, declared_base=base)
-        return self.validate_recovery_input(repository, evidence, residue=residue)
+        return self.validate_recovery_input(workspace, evidence, residue=residue)
 
     def freeze(self, repository, *, line_id, revision, declared_base):
-        repository = _path(repository, "a private line repository")
+        repository = _own(_path(repository, "a private line repository"))
         base = check_declared_base(declared_base)
         self._clean(repository)
         head = self._head(repository)
@@ -640,8 +1105,15 @@ class GitCheckpointProfile:
 
         ONLY THIS ACT IS ROUTED. The runner reaches the reset and the scratch removal --
         the commands that write the checkout -- and no other act of this profile sees it.
+        Batch D (06O x 05K): for a line, the refill of the workspace from Baton's
+        repository is part of this act, so its commands take the same runner.
         """
-        return self._restored_checkpoint(repository, evidence, runner=runner)
+        restored = self._restored_checkpoint(_own(repository), evidence, runner=runner)
+        if is_line_workspace(repository):
+            # 06O: Baton's repository is back on the checkpoint; the workspace
+            # is refilled from it, so nothing the worker left carries over.
+            self.deliver(repository, restore=True, runner=runner)
+        return restored
 
     def _restored_checkpoint(self, repository, evidence, *, runner=None):
         """Discard this private checkout's scratch back to a retained
@@ -716,7 +1188,7 @@ class GitCheckpointProfile:
         # account; reading them through the constructor runner would leave them
         # unaccounted while the act beside them was accounted. `runner=None` keeps the
         # constructor runner, so every existing caller is unchanged.
-        repository = _path(repository, "a private line repository")
+        repository = _own(_path(repository, "a private line repository"))
         if type(evidence) is not dict or set(evidence) != {
                 "profile", "base", "head", "tree", "paths",
                 "path_set_digest", "reference"}:

@@ -1189,10 +1189,15 @@ class ProducerCase(unittest.TestCase):
         from baton_v12.worker_manager.review_cycles import line_of
 
         self.line = line_of(self.world.manager, self.world.line_id)
+        # 06O: checkpoint objects are read from Baton's line repository beside
+        # the workspace; this fixture's double profile materializes none, so
+        # the directory the seam answers for is made here.
+        from baton_v12.worker_manager.review_cycles import line_git
+        os.makedirs(line_git(self.line["line_path"]), exist_ok=True)
         self.objects = Objects(
             os.path.join(self.world.owner.root, "seam"),
-            self.line["line_path"])
-        self.objects.bind(self.line["line_path"])
+            line_git(self.line["line_path"]))
+        self.objects.bind(line_git(self.line["line_path"]))
         self.addCleanup(self.objects.release)
         self.objects.revision(held["base"], BASE_TREE)
         self.objects.revision(held["head"], held["tree"])
@@ -1561,7 +1566,10 @@ class TheExtractionIsBoundToOneDirectory(ProducerCase):
         """Swap the name for exactly one runner call, then put it back."""
         import shutil
 
-        place = self.line["line_path"]
+        # 06O: reads are bound to Baton's line repository, so that is the name
+        # swapped here.
+        from baton_v12.worker_manager.review_cycles import line_git
+        place = line_git(self.line["line_path"])
         parked = place + "-parked"
         shutil.move(place, parked)
         os.mkdir(place)
@@ -1570,10 +1578,11 @@ class TheExtractionIsBoundToOneDirectory(ProducerCase):
         shutil.move(parked, place)
 
     def test_a_transient_swap_does_not_redirect_a_single_read(self):
-        before = os.stat(self.line["line_path"])
+        from baton_v12.worker_manager.review_cycles import line_git
+        before = os.stat(line_git(self.line["line_path"]))
         self.objects.on_first = self.transient
         answer = self.compose()
-        after = os.stat(self.line["line_path"])
+        after = os.stat(line_git(self.line["line_path"]))
         self.assertTrue(os.path.samestat(before, after))
         self.assertNotEqual((self.substitute.st_dev, self.substitute.st_ino),
                             (before.st_dev, before.st_ino))

@@ -14,7 +14,7 @@ from baton_v12.authority import Authority, claim_signature
 from baton_v12.contracts import digest, digest_of_bytes
 from baton_v12.job_manager import JobStore, episodes, owner_phase_start as owner, start_withdrawal, submission
 from baton_v12.worker_manager import AuthorityPort, ControlStore, claimed_offers_for
-from baton_v12.worker_manager import owner_phase_start as custody
+from baton_v12.worker_manager import owner_phase_start as custody, review_cycles
 from tools import instance, single_worker, stack, stage_execution, stopped_settlement
 from tools.fresh_attempt_ports import InstanceOwnership
 from tools.manual_job import _owner_actor
@@ -71,7 +71,7 @@ def _inputs(candidate, evidence, line):
                     owner.refuse('prepared correction is unsafe, ambiguous or does not apply to the selected Git head')
                 return done.stdout
             clone = str(Path(root, 'candidate'))
-            git('clone', '--no-hardlinks', '--no-checkout', '--', line['line_path'], clone)
+            git('clone', '--no-hardlinks', '--no-checkout', '--', review_cycles.line_git(line["line_path"]), clone)
             git('-C', clone, 'checkout', '--detach', candidate['head'])
             git('-C', clone, 'merge-base', '--is-ancestor', candidate['base'], candidate['head'])
             git('-C', clone, 'apply', '--index', '--check', '--', input=correction['text'].encode())

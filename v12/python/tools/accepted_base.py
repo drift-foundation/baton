@@ -77,8 +77,9 @@ def _now():
 
 
 def _ran(*argv, allowed=(0,)):
+    from baton_v12 import host_git
     answer = subprocess.run(list(argv), capture_output=True, text=True,
-                            timeout=300)
+                            timeout=300, env=host_git.environment_for(argv))
     if answer.returncode not in allowed:
         raise Refused(f"{' '.join(argv[:3])}... exited "
                       f"{answer.returncode}: {answer.stderr.strip()[:400]}")

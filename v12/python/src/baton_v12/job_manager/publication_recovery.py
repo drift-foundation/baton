@@ -881,7 +881,7 @@ def _shape(output, *, declaration, holds):
                                 <= constraints["max_entries"])}
 
 
-def _producer_evidence(output, failed, task, declaration, *, holds):
+def _producer_evidence(control, output, failed, task, declaration, *, holds):
     """THE ADAPTER'S OWN ACCOUNT, QUALIFIED -- AND IT IS NOT ACCEPTANCE.
 
     REC-9 states the qualification clause by clause and every one of them is a
@@ -958,8 +958,11 @@ def _producer_evidence(output, failed, task, declaration, *, holds):
                      "the producer's own verification command")
     except ContractRefusal as refusal:
         return _held(holds, refusal)
-    base = document.get("base")
-    head = document.get("head")
+    # 06R (DESIGN FILE-6): Baton's line base and Baton's commit of the turn;
+    # only a line Baton did not create (pre-06O) keeps the producer's claim.
+    from .failure_analysis import baton_candidate
+    held = baton_candidate(control, failed["attempt_id"], None, document)
+    base, head = held["base"], held["head"]
     for name, value in (("base", base), ("head", head)):
         if type(value) is not str or not value:
             _hold(holds, "integrity", "schema",
@@ -1297,7 +1300,7 @@ def inspect(jobs, control, *, job_id, stage_id, episode, host, exclusion,
     shape = (None if output is None
              else _shape(output, declaration=declaration, holds=holds))
     producer = (None if output is None
-                else _producer_evidence(output, failed, task, declaration,
+                else _producer_evidence(control, output, failed, task, declaration,
                                         holds=holds))
     if producer is not None:
         try:
