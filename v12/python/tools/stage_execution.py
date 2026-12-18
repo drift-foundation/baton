@@ -4124,7 +4124,17 @@ class Integration:
             result = reconciliation.publish_managed_result(deployment.integration, deployment.control, deployment.jobs,
                                                            deployment.sessions["integrator"], managed_result_id=result_id, attempt_id=stage["attempt_id"])
         if result["state"] == "published":
-            deployment.judge_managed_result(result_id, repository)
+            try:
+                deployment.judge_managed_result(result_id, repository)
+            except ContractRefusal:
+                # 06L (owner 2026-12-17: no exceptions): A MANAGED RESULT WHOSE
+                # JUDGING IS GIVEN UP IS HELD, exactly as a direct one is, from
+                # the same read its observation and status make.
+                given_up = judgment_given_up(deployment.given, deployment.control, result_id, deployment.jobs)
+                if given_up is None:
+                    raise
+                return {"outcome": "held", "entry": None, "assignment": None,
+                        "observed": {"reason": JUDGMENT_FAILED % given_up}}
             result = reconciliation.record_managed_evidence(deployment.integration, deployment.authority,
                                                             deployment.sessions["verification"], deployment.sessions["review"], deployment.sessions["approval"],
                                                             managed_result_id=result_id)
@@ -5168,6 +5178,12 @@ class Integration:
         if entry is not None and entry["state"] == "held":
             document["state"] = "held"
             return account
+        if held["state"] == "published":
+            # 06L: a managed result whose judging is given up is held, and says why.
+            given_up = judgment_given_up(deployment.given, deployment.control, result_id, deployment.jobs)
+            if given_up is not None:
+                document["state"], document["judgment_failed"] = "held", JUDGMENT_FAILED % given_up
+                return account
         operations = deployment._integration_operations
         if isinstance(operations, _PerJobIntegration):
             operations = operations._serving(stage)
@@ -5898,11 +5914,19 @@ class StageDeployment:
             try:
                 if not stat.S_ISREG(os.fstat(descriptor).st_mode):
                     _refuse("the retained judgment dispatch is not a regular file")
-                if os.read(descriptor, len(document) + 1) != document:
-                    _refuse("the derived judgment dispatch changed, including its policy generation",
-                            category="refused", code="precondition")
+                changed = os.read(descriptor, len(document) + 1) != document
             finally:
                 os.close(descriptor)
+            if changed:
+                # 06L (owner 2026-12-17): A CHANGED DISPATCH STARTS NO JUDGE AND
+                # ADOPTS NO REPORT, BUT IT DOES NOT LEAVE A STARTED JUDGE BEHIND.
+                # Every judge the retained dispatch started is driven by its own
+                # execution first (a stopped one settled, never commanded again),
+                # so one that stopped without a valid success is given up through
+                # the one funnel (`judgment_given_up` reads the retained dispatch).
+                self._drive_started_judges(result_id, configured, dispatch, os.path.join(home, "source"))
+                _refuse("the derived judgment dispatch changed, including its policy generation",
+                        category="refused", code="precondition")
         else:
             with os.fdopen(descriptor, "wb") as stream:
                 stream.write(document)
@@ -5974,8 +5998,7 @@ class StageDeployment:
             os.rename(pending, source)
         answers = {}
         def unsettled(execution):
-            state = attempt_runtime_of(self.control, execution.intent["attempt_id"])
-            return state is not None and state["runtime_id"] is not None and state["cleanup"] not in ("complete", "retained")
+            return _still_running(attempt_runtime_of(self.control, execution.intent["attempt_id"]), self.control, execution.intent["attempt_id"])
 
         for kind, one in configured.items():
             execution = self._judge(result_id, kind, one, subject, source)
@@ -6018,6 +6041,22 @@ class StageDeployment:
                 self.sessions[kind].approve(dict(operands, approval_id=evidence_id, disposition="approved",
                                                  policy_generation=subject["policy_generation"]))
         return answers
+
+    def _drive_started_judges(self, result_id, configured, dispatch, source):
+        """06L: poll every judge of the RETAINED dispatch that has a runtime,
+        each to its own ending; a refusal is that judge's own (the funnel
+        reads its records). A judge that never started is not started."""
+        retained = self._dispatched_subject(dispatch)
+        if retained is None or retained.get("result_id") != result_id:
+            return
+        for kind, one in configured.items():
+            execution = self._judge(result_id, kind, one, retained, source)
+            state = attempt_runtime_of(self.control, execution.intent["attempt_id"])
+            if _still_running(state, self.control, execution.intent["attempt_id"]):
+                try:
+                    execution.poll()
+                except ContractRefusal:
+                    pass
 
     def _judge(self, result_id, kind, one, subject, source):
         """ONE configured judge's execution over one dispatched subject,
@@ -6800,7 +6839,7 @@ class StageExecution:
         deployment, analysis = self.deployment, self.recovery_analysis
         control = getattr(deployment, "control", None) or getattr(analysis, "control", None)
         cause = single_worker.failure_cause
-        found, kept, wanted = {}, {}, set()
+        found, kept, wanted, started, stopped_acts = {}, {}, set(), set(), []
         try:
             jobs = self.pooled.store
             # Unreleased with no allocation; AND every ending this recovery
@@ -6808,6 +6847,11 @@ class StageExecution:
             # (05J's settlement releases a settled attempt's bytes itself).
             asked = {attempt_id for attempt_id, _held, allocation in temp_space_ledger.unreleased(jobs) if allocation is None}
             asked |= set(temp_space_ledger.unstarted_owed(jobs))
+            # 06L round 3: and every stopped runtime whose cleanup a pass could
+            # not settle yet -- retried on every pass, whatever became of its
+            # reservation (released at the stop).
+            owed = temp_space_ledger.cleanup_owed(jobs)
+            asked |= set(owed)
             listed = temp_space_ledger.unstarted(jobs)
         except Exception as failure:                       # noqa: BLE001 -- no attempt can be named, and nothing journalled
             return [{"attempt_id": None, "outcome": "refused", "why": "the temp-space ledger could not be read: " + cause(failure)}]
@@ -6818,7 +6862,8 @@ class StageExecution:
             try:
                 state = attempt_runtime_of(control, attempt_id)
                 unstarted = state is not None and state["runtime_id"] is None \
-                    and state["execution_runtime"] in ("not-started", "cancel-requested", "destroyed")
+                    and state["execution_runtime"] in ("not-started", "cancel-requested", "destroyed") \
+                    and not _unconfirmed_cancel(control, attempt_id, state)
             except Exception as failure:                   # noqa: BLE001 -- this attempt's own cause
                 kept[attempt_id] = "the control store could not say whether it ever started: " + cause(failure)
                 continue
@@ -6826,6 +6871,49 @@ class StageExecution:
                 kept[attempt_id] = "the control store holds no record of it, so whether it ever started is unknown"
             elif unstarted:
                 wanted.add(attempt_id)
+            elif _still_running(state, control, attempt_id) or (state["runtime_id"] is not None and state["cleanup"] not in single_worker.ENDED_CLEANUP):
+                started.add(attempt_id)
+            elif attempt_id in owed:
+                # Its cleanup settled since (its own poll, an owner command): the report is cleared.
+                try:
+                    temp_space_ledger.cleanup_refused(jobs, attempt_id, None)
+                except Exception:                          # noqa: BLE001 -- still listed; the next pass clears it
+                    pass
+        # 06L (owner 2026-12-17): A STARTED ONE WHOSE DRIVER IS OVER (its Job
+        # fenced, its failure delivered) is asked of Docker here, since nobody
+        # polls it any more: once Docker shows it stopped or gone the record
+        # says so -- which is what releases its reservation (the sweep) and
+        # what the one funnel reads -- and its cleanup is driven by the
+        # existing settlement of a stopped runtime. A runtime still running
+        # is left as it is, and nothing is ever commanded.
+        for prefix, owner in (("judgment-", deployment and deployment.fenced_judgments),
+                              ("analysis-", analysis and analysis.delivered_analyses)):
+            asked = {one for one in started if one.startswith(prefix)}
+            try:
+                over = owner(asked)[0] if asked and owner is not None else {}
+            except Exception:                              # noqa: BLE001 -- asked again on the next pass
+                over = {}
+            for attempt_id, (execution, _reason) in sorted(over.items()):
+                try:
+                    execution.operations.refresh_runtime(execution.intent)
+                    state = attempt_runtime_of(control, attempt_id)
+                    if state["execution_runtime"] in ("quiescent", "destroyed") and state["runtime_id"] is not None \
+                            and state["cleanup"] not in single_worker.ENDED_CLEANUP:
+                        execution.operations.settle_ended_attempt(stage=execution.intent, retire_stopped=True)
+                except Exception as failure:               # noqa: BLE001 -- its cleanup is reported, never waited for
+                    why = "its cleanup is not settled yet: " + cause(failure)
+                    stopped_acts.append({"attempt_id": attempt_id, "outcome": "refused", "why": why})
+                    # 06L round 3: THE REPORT IS KEPT, and it is what the next pass retries.
+                    try:
+                        temp_space_ledger.cleanup_refused(jobs, attempt_id, why)
+                    except Exception:                      # noqa: BLE001 -- the store cannot take it now; the next pass asks again
+                        pass
+                    continue
+                if attempt_id in owed:
+                    try:
+                        temp_space_ledger.cleanup_refused(jobs, attempt_id, None)
+                    except Exception:                      # noqa: BLE001 -- still listed; the next pass clears it
+                        pass
         for prefix, owner in (("judgment-", deployment and deployment.fenced_judgments),
                               ("analysis-", analysis and analysis.delivered_analyses)):
             asked = {one for one in wanted if one.startswith(prefix)}
@@ -6877,7 +6965,7 @@ class StageExecution:
         for attempt_id, why in kept.items():
             journalled(attempt_id, why)
             acts.append({"attempt_id": attempt_id, "outcome": "refused", "why": why})
-        return sorted(acts, key=lambda one: one["attempt_id"])
+        return sorted(acts + stopped_acts, key=lambda one: one["attempt_id"])
 
     def __getattr__(self, name):
         # THE POOLED SURFACE IS STILL THE SURFACE for everything a stage does
@@ -10689,36 +10777,23 @@ class AnalysisExecution:
                     operations.claim(intent)
         view = operations.observe(intent)
         state = view["runtime"]
-        if state is not None and state["cleanup"] in ("complete", "retained"):
+        if state is not None and state["cleanup"] in single_worker.ENDED_CLEANUP:
             # 05J round 8: an analysis the manager ended on its temp space
             # says so here, as its dispatch did before it was settled.
             operations.temp_space_failure_refused(intent)
             return None
-        if view["start_failure"] is not None \
-                or view["preparation_failure"] is not None:
-            _refuse("the declared analysis worker failed preparation or start",
-                    category="refused", code="precondition")
-        if state is None or state["runtime_id"] is None:
-            if getattr(self, "admission_gate", None) is not None:
-                # 05U round 3 (U2): nothing is delivered under an identity other than the admitted one.
-                self.admission_gate()
-            operations.launch(intent, self.input)
-        operations.dispatch(intent, self.input)
-        operations.refresh_runtime(intent)
-        terminal = (operations.observe(intent)["exchange"] or {}).get(
-            "terminal")
-        if terminal is None:
-            return None
-        # THE ENDING IS PERFORMED WHATEVER THE TERMINAL SAYS, and that is the
-        # difference from a judgment. A judgment that did not answer its
-        # command is refused, because there is no verdict to adopt. An
-        # analysis that failed, was cancelled or stopped mid-turn is one of
-        # this contract's FINITE ENDINGS: the ending is what freezes and takes
-        # custody of whatever partial material exists, and the recovery pass
-        # reads that frozen disposition and delivers the owner item it names.
-        # Refusing here would discard exactly the partial evidence the owner
-        # is owed.
-        operations.conclude(intent, self.input)
+        # 06L (owner 2026-12-17): THE SAME ENDING AS A JUDGMENT'S. An answered
+        # analysis is concluded (an `unable` or `cancelled` one freezes what
+        # it wrote); every other ending is settled once Docker shows its
+        # runtime stopped or gone, and the recovery pass's one funnel
+        # (`failure_analysis.given_up`) reads the settled records.
+        def launch():
+            if state is None or state["runtime_id"] is None:
+                if getattr(self, "admission_gate", None) is not None:
+                    # 05U round 3 (U2): nothing is delivered under an identity other than the admitted one.
+                    self.admission_gate()
+                operations.launch(intent, self.input)
+        single_worker.unphased_ending(operations, intent, self.input, "the declared analysis worker", launch=launch)
         return None
 
 
@@ -10986,6 +11061,32 @@ class StageObservation:
                 return Integration(context).observe(stage)
 
 
+def _unconfirmed_cancel(control, attempt_id, state):
+    """06L round 5: `attempts._unconfirmed_cancel` -- an ID-less
+    `cancel-requested` with a submitted start and no recorded Docker
+    confirmation that every label match is stopped or gone. Asked of the
+    store only for that shape."""
+    if state is None or state["runtime_id"] is not None or state["execution_runtime"] != "cancel-requested":
+        return False
+    from baton_v12.worker_manager import attempts
+    return attempts._unconfirmed_cancel(control, attempt_id)
+
+
+def _still_running(state, control, attempt_id):
+    """06L: whether a judge's runtime may still be running -- it has one, and
+    Docker has not been seen to stop or remove it; or (round 3) its start
+    was submitted and no container is identified yet (`start-requested` or
+    `uncertain` with no id: Docker may have started it); or (round 5) it is
+    an ID-less `cancel-requested` without Docker's recorded confirmation
+    that every label match is stopped or gone -- never proof by itself.
+    Only its own poll resolves these, from Docker. Its cleanup axis is not
+    asked: a stopped judge with a pending or failed cleanup holds nothing up."""
+    if state is None or state["execution_runtime"] in ("quiescent", "destroyed"):
+        return False
+    return (state["runtime_id"] is not None or state["execution_runtime"] in ("start-requested", "uncertain")
+            or _unconfirmed_cancel(control, attempt_id, state))
+
+
 def judgment_given_up(given, control, result_id, jobs=None):
     """05S round 7 (owner 2026-12-17): WHY THIS RESULT'S JUDGING IS GIVEN UP,
     or None while it is not. READ ONLY, and from records alone, so the
@@ -10995,10 +11096,10 @@ def judgment_given_up(given, control, result_id, jobs=None):
     ended in anything but a valid success once its runtime had ceased
     (`single_worker.judgment_failure`: refused, nothing frozen, frozen but
     not completed, no valid report). Nothing is given up while another judge
-    of the result still has a runtime whose ending is not settled: that one
+    of the result still has a runtime Docker has not shown stopped: that one
     is polled to its ending first (`judge_result`), so no runtime is left with
-    nobody to end it. A dispatch or a record that cannot be read gives
-    nothing up."""
+    nobody to end it (06L: its cleanup is not waited for). A dispatch or a
+    record that cannot be read gives nothing up."""
     try:
         # The reader keeps no state of its own: the class is all it reads.
         subject = StageDeployment._dispatched_subject(StageDeployment, os.path.join(given["state_root"], "result-judgments", digest(result_id)[7:], "subject.json"))
@@ -11015,7 +11116,7 @@ def judgment_given_up(given, control, result_id, jobs=None):
         return None
     for kind, (_one, attempt_id) in judges.items():
         state = attempt_runtime_of(control, attempt_id)
-        if causes[kind] is None and state is not None and state["runtime_id"] is not None and state["cleanup"] not in ("complete", "retained"):
+        if causes[kind] is None and _still_running(state, control, attempt_id):
             return None
     return f"the {failed[0]} judge: {causes[failed[0]]}"
 

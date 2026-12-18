@@ -2112,6 +2112,14 @@ class TheJoinedAcceptanceRunsTheShippedOwnersOnABootstrappedInstance(
                          metadata={failure_analysis.REPORT_SCHEMA: report},
                          place=place),
                      content=content, place=place)
+        # 06L round 4, SIMULATED: the intake the real ending seals once its
+        # digest check passed, without which no report is ever delivered.
+        result_id, manifest_digest = self.control._connection.execute(
+            "SELECT result_id, manifest_digest FROM outputs WHERE runtime_attempt_id = ?", (analysis_id,)).fetchone()
+        self.control._connection.execute(
+            "INSERT INTO intakes (runtime_attempt_id, receipt_digest, result_id, manifest_digest, custody, why, recoverable, "
+            "collect_operation_id, intake_operation_id, sealed_at) VALUES (?, ?, ?, ?, 'accepted', 'simulated', 0, ?, ?, ?)",
+            (analysis_id, "sha256:" + "5" * 64, result_id, manifest_digest, "collect-" + analysis_id, "intake-" + analysis_id, NOW))
         failure_analysis.admit_dispatch(self.jobs, self.control, key=key,
                                         analysis_attempt_id=analysis_id,
                                         now=NOW)

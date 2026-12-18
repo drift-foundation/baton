@@ -225,9 +225,11 @@ def view_of(snapshot, project=None, archive="visible"):
 
 
 def label_view(view, expression):
+    # 06Z: the Job's own labels, whatever row represents it (its backlog row,
+    # its current worker Run or its open host Run) -- the labels the row shows.
     terms = expression.split()
     def matches(one):
-        labels = one[2].get('labels', [])
+        labels = _row_labels(one[1], one[2])
         return all((term[1:] not in labels if term.startswith('-') else term.lstrip('+') in labels) for term in terms)
     return dataclasses.replace(view, jobs=tuple(one for one in view.jobs if matches(one))) if terms else view
 
@@ -877,9 +879,9 @@ NAME_KEPT = 2
 
 
 def _row_labels(seen, record):
-    """The Job's live labels in stored order: the record's own (what the L
-    filter matches), else its Job's when the row is a Run."""
-    labels = record.get("labels") or seen.get("work_labels") or ()
+    """The Job's live labels in stored order (what the L filter matches): its
+    Job's when the row is a Run of a known Job, else the record's own."""
+    labels = seen["work_labels"] if "work_labels" in seen else (record.get("labels") or ())
     return [one for one in labels if isinstance(one, str) and one] if isinstance(labels, (list, tuple)) else []
 
 

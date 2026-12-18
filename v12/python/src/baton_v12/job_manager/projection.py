@@ -1956,6 +1956,13 @@ def status(store, operations, *, observed_at, job_ids=None):
         **({"temp_space_unstarted": unstarted} if unstarted else {}))
 
 
+# 06L: the owner-item outcomes whose reason a FAILED Run shows. A given-up
+# analysis is delivered `analysis-failed`; an `analysis-cancelled` item an
+# earlier build delivered for a result frozen `cancelled` (its Job not
+# cancelled) carries the same kind of reason and is shown the same way.
+GIVEN_UP_OUTCOMES = ("analysis-failed", "analysis-cancelled")
+
+
 def _decision_records(store, job_id):
     """Display-only operands from canonical owner journals, in the status read view.
 
@@ -1983,7 +1990,7 @@ def _decision_records(store, job_id):
                                 # where its Run's failure is shown (`item`: the owner
                                 # item's outcome and its reason), present only then.
                                 **({"item": {"outcome": item["outcome"], "why": item["why"]}}
-                                   if item is not None and item["outcome"] == "analysis-failed" else {})))
+                                   if item is not None and item["outcome"] in GIVEN_UP_OUTCOMES else {})))
     latest_publication = {}
     for record in main_thread._records(store, publication_recovery.DECISION_KIND, job_id):
         latest_publication[record["attempt_id"]] = record

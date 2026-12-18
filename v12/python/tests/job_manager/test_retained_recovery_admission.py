@@ -1969,6 +1969,47 @@ class AnAnalysisAttemptThatFailsIsGivenUpAndItsRunKeepsItsOrdinaryExits(Recovery
 
     # -- 05S round 7: ONE FUNNEL, every ending that is not a valid success ------
 
+    def test_a_start_failure_with_an_attached_runtime_is_asked_of_docker_every_tick_until_it_stops(self):
+        """06L round 3 (review r2 item 1): A RECORDED START OR PREPARATION
+        FAILURE WITH AN ATTACHED RUNTIME is no conclusion: the container may
+        still run. Each tick drives the attempt's own execution, which asks
+        Docker first, and nothing is given up while Docker shows it running;
+        the tick after Docker shows it stopped gives it up with the recorded
+        cause. (SIMULATED behind the seam: the execution's Docker refresh,
+        which moves the record to `quiescent` once `docker["stopped"]`.)"""
+        from baton_v12.worker_manager import attempts
+        orders, docker = [], {"stopped": False}
+        case = self
+
+        def launch(*, attempt_id, document, intent):
+            orders.append(attempt_id)
+            if len(orders) == 1:
+                case.attempt(attempt_id, 9, stage_a.ANALYST, "analysis-principal-production")
+                case.control._connection.execute(
+                    "UPDATE attempts SET execution_runtime = 'running', runtime_id = 'runtime-1' WHERE runtime_attempt_id = ?", (attempt_id,))
+                attempts.refuse_runtime_preparation(case.control, attempt_id=attempt_id,
+                                                    refusal=ContractRefusal("integrity", "path", case.CAUSE))
+            elif docker["stopped"]:
+                case.control._connection.execute(
+                    "UPDATE attempts SET execution_runtime = 'quiescent' WHERE runtime_attempt_id = ?", (attempt_id,))
+            raise ContractRefusal("refused", "precondition", "the declared analysis worker failed preparation or start; "
+                                  "its runtime is not confirmed stopped yet")
+        self.acts.recovery_analysis.launch = launch
+        self.settled()
+        self.tick(NOW)
+        key = self.only_key()
+        attempt_id = failure_analysis.analysis_attempt_id(key)
+        for _ in range(2):
+            self.tick(LATER)
+            self.assertIsNone(failure_analysis.owner_item_of(self.jobs, key), "nothing is given up while Docker shows it running")
+        self.assertEqual(len(orders), 3, "Docker is asked at every tick")
+        docker["stopped"] = True
+        self.assertEqual(self.analysed(self.tick(LATER)), [("deliver", "delivered", "analysis-failed")])
+        self.assertEqual(failure_analysis.owner_item_of(self.jobs, key)["why"], self.CAUSE)
+        ordered = len(orders)
+        self.tick(LATER)
+        self.assertEqual(len(orders), ordered, "a given-up attempt is never ordered again")
+
     def given_up_as(self, launch, cause, *, outcome="analysis-failed"):
         """Drive the real recovery tick over `launch` (the analyst's turn,
         SIMULATED behind the seam) and prove the ONE outcome every shape has:
@@ -1991,7 +2032,7 @@ class AnAnalysisAttemptThatFailsIsGivenUpAndItsRunKeepsItsOrdinaryExits(Recovery
         for store in (self.jobs, again):
             self.assertEqual(self.analysed(self.tick(LATER, store=store)), [])
             _document, job, view = self.shown(store)
-            if outcome == "analysis-failed":
+            if outcome in ("analysis-failed", "analysis-cancelled"):
                 # (The view escapes what is not plain ASCII, as it does every recorded text.)
                 self.assertEqual((view["headline"], view["headline_reason"]),
                                  ("FAILED", "failure reason unknown (analysis failed: " + job_observation._status_text(item["why"]) + ")"))
@@ -2009,6 +2050,117 @@ class AnAnalysisAttemptThatFailsIsGivenUpAndItsRunKeepsItsOrdinaryExits(Recovery
         _key, _attempt, item = self.given_up_as(stage_a.ReplayAnalyst(self, disposition="unable"), "it froze its result unable")
         self.assertEqual([one["name"] for one in item["partials"]], ["analysis", "partial"], "what it wrote is preserved")
 
+    # -- 06L table rows (`tests.tools.test_stage_execution`, the one table) ---
+
+    def a_job_cancelled_after_its_analysis_stopped_is_delivered_cancelled(self):
+        """06L (review r1 item 3): THE JOB'S FENCE IS READ FIRST. The analysis
+        stopped and froze its result (`unable`: no valid success), and the
+        owner cancelled the Job before the next tick delivered it. It is
+        delivered `analysis-cancelled`, never `analysis-failed`, and the Run
+        never says its analysis failed -- through a restart."""
+        self.acts.recovery_analysis.launch = analyst = stage_a.ReplayAnalyst(self, disposition="unable")
+        self.settled()
+        self.tick(NOW)
+        key = self.only_key()
+        self.assertIsNotNone(failure_analysis.given_up(self.control, failure_analysis.analysis_attempt_id(key)), "it stopped without a valid success")
+        self.cancel()
+        self.assertEqual(self.analysed(self.tick(LATER)), [("deliver", "delivered", "analysis-cancelled")])
+        item = failure_analysis.owner_item_of(self.jobs, key)
+        self.assertIn("was cancelled", item["why"])
+        ordered = len(analyst.orders)
+        again = self.reopened("restarted-manager")
+        for store in (self.jobs, again):
+            self.assertEqual(self.analysed(self.tick(LATER, store=store)), [])
+            _document, job, view = self.shown(store)
+            self.assertNotIn("analysis failed", view["headline_reason"])
+            record, = job["owner_decisions"]
+            self.assertEqual(record["item"], {"outcome": "analysis-cancelled", "why": item["why"]})
+        self.assertEqual(len(analyst.orders), ordered)
+
+    def test_an_analysis_that_froze_cancelled_while_its_job_was_not_is_given_up_and_shows_why(self):
+        """06L (05S review r7 concern): FROZEN `cancelled`, the owning Job
+        still uncancelled. It was delivered `analysis-cancelled` and its Run
+        read FAILED with an empty reason; it is given up like every other
+        ending that is no valid success, and the Run says why -- through a
+        restart (`given_up_as`)."""
+        self.given_up_as(stage_a.ReplayAnalyst(self, disposition="cancelled"), "it froze its result cancelled")
+
+    def test_an_analysis_cancelled_item_an_earlier_build_delivered_for_an_uncancelled_job_shows_its_reason(self):
+        """06L (review r1 concern): AN UPGRADE KEEPS THE REASON. An earlier
+        build delivered a result frozen `cancelled` as `analysis-cancelled`
+        although its Job was not cancelled, and the Run read FAILED with an
+        empty reason. That journalled item is never rewritten; the status read
+        shows its reason as it shows an `analysis-failed` one -- through a
+        restart (`given_up_as`). (SIMULATED: the earlier build's delivery word,
+        by renaming the outcome this build delivers.)"""
+        real = failure_analysis._delivering_endpoint
+
+        def earlier_build(store, seam, key, *, outcome, why, now):
+            return real(store, seam, key, outcome="analysis-cancelled" if outcome == "analysis-failed" else outcome, why=why, now=now)
+        with mock.patch.object(failure_analysis, "_delivering_endpoint", earlier_build):
+            self.given_up_as(stage_a.ReplayAnalyst(self, disposition="cancelled"), "it froze its result cancelled", outcome="analysis-cancelled")
+
+    def test_an_unverified_completed_analysis_never_delivers_a_report(self):
+        """06L round 3 (review r2 item 2, FALSE SUCCESS): a result frozen
+        `completed`, with a well-formed report, whose digest check is not on
+        record -- the manager crashed after the freeze, or the fallback
+        settlement refused before it retained the answered terminal -- is
+        never delivered `reported`. Validity is decided by the digest check
+        alone, and unverified is no valid success. (SIMULATED: the ending
+        that stopped after its freeze -- no sealed intake, no retained
+        terminal; the replayed drive reaches nothing more.)"""
+        _key, attempt_id, item = self.given_up_as(stage_a.ReplayAnalyst(self, verified=False), lambda attempt_id: (
+            "its completed result is no valid success: it is unverified -- no comparison of its worker's completion manifest "
+            "with the one this manager validated (" + str(failure_analysis.load_manifest(
+                self.control, failure_analysis.frozen_output_of(self.control, attempt_id)["manifest_digest"], "resultManifest")
+                .get("completion_manifest_digest")) + ") is on record"))
+        self.assertIsNone(failure_analysis.report_of(self.jobs, self.only_key()))
+
+    def test_the_exported_delivery_itself_never_writes_reported_for_an_unverified_or_mismatched_result(self):
+        """06L round 4 (review r3 item 2): THE CHOKE POINT. `deliver_analysis`,
+        called directly, re-reads the digest check immediately before it
+        journals a report: an unverified or digest-mismatched completed result
+        is never journalled `reported` -- it is given up, `analysis-failed`
+        with that cause, and no report is recorded. A verified one is
+        delivered as the report. (SIMULATED: the analyst's turn and its sealed
+        intake, behind the seam; the retained terminal, for the mismatch.)"""
+        from baton_v12.worker_manager import intake
+        mismatch = {"ending": "answered", "manifest_digest": "sha256:" + "e" * 64}
+        for shape, verified, terminal, outcome in (("unverified", False, None, "analysis-failed"),
+                                                  ("mismatched", True, mismatch, "analysis-failed"),
+                                                  ("verified", True, None, "reported")):
+            with self.subTest(shape):
+                self.setUp()
+                try:
+                    analyst = stage_a.ReplayAnalyst(self, verified=verified)
+                    self.acts.recovery_analysis.launch = analyst
+                    self.settled()
+                    self.tick(NOW)
+                    key = self.only_key()
+                    self.assertIsNone(failure_analysis.owner_item_of(self.jobs, key), "dispatched; nothing delivered yet")
+                    with mock.patch.object(intake, "removal_terminal_of", lambda control, attempt_id: terminal):
+                        held = failure_analysis.deliver_analysis(self.jobs, self.control, key=key, destination=stage_a.OWNER, now=LATER)
+                    item = failure_analysis.owner_item_of(self.jobs, key)
+                    self.assertEqual((held["owner_item"]["outcome"], item["outcome"]), (outcome, outcome))
+                    if outcome == "reported":
+                        self.assertIsNotNone(failure_analysis.report_of(self.jobs, key))
+                    else:
+                        self.assertIsNone(failure_analysis.report_of(self.jobs, key), "no report is journalled")
+                        self.assertTrue(item["why"].startswith("its completed result is no valid success: "), item["why"])
+                        self.assertIn("unverified" if shape == "unverified" else "answered completion manifest sha256:" + "e" * 64, item["why"])
+                finally:
+                    self.doCleanups()
+
+    def test_a_retained_terminal_that_names_another_manifest_never_delivers_a_report(self):
+        """...and one whose retained answered terminal names ANOTHER completion
+        manifest is given up with both digests, though its intake is absent
+        and its report well-formed (SIMULATED: the retained terminal)."""
+        from baton_v12.worker_manager import intake
+        with mock.patch.object(intake, "removal_terminal_of", lambda control, attempt_id: {"ending": "answered", "manifest_digest": "sha256:" + "e" * 64}):
+            _key, _attempt, item = self.given_up_as(stage_a.ReplayAnalyst(self, verified=False), lambda attempt_id: failure_analysis.given_up(
+                self.control, attempt_id))
+        self.assertIn("its worker answered completion manifest sha256:" + "e" * 64, item["why"])
+
     def test_an_analysis_that_completed_with_no_report_is_given_up_instead_of_refused_for_ever(self):
         """COMPLETED, REPORT MISSING (review r6 item 3: this was refused on
         every recovery pass, leaving the failure `analysis-dispatched` and the
@@ -2021,7 +2173,7 @@ class AnAnalysisAttemptThatFailsIsGivenUpAndItsRunKeepsItsOrdinaryExits(Recovery
                     document["failure_key"], failure_analysis.input_digest(document))) if one["name"] != failure_analysis.ANALYSIS_OUTPUT]
             return analyst(attempt_id=attempt_id, document=document, intent=intent)
         launch.orders = analyst.orders
-        self.given_up_as(launch, "its report is missing or malformed: the frozen analysis result carries 0 outputs named 'analysis'; "
+        self.given_up_as(launch, "its completed result is no valid success: the frozen analysis result carries 0 outputs named 'analysis'; "
                                  "a report is read from exactly one")
 
     def test_an_analysis_that_completed_with_a_malformed_report_is_given_up_instead_of_refused_for_ever(self):
@@ -2031,41 +2183,38 @@ class AnAnalysisAttemptThatFailsIsGivenUpAndItsRunKeepsItsOrdinaryExits(Recovery
                                                 lambda attempt_id: failure_analysis.given_up(
                                                     self.control, attempt_id, lambda frozen: failure_analysis._valid_report(
                                                         self.control, self.only_key(), failure_analysis.intent_of(self.jobs, self.only_key()), attempt_id)))
-        self.assertTrue(item["why"].startswith("its report is missing or malformed: "), item["why"])
+        self.assertTrue(item["why"].startswith("its completed result is no valid success: "), item["why"])
 
     def test_a_report_about_other_evidence_is_no_valid_success(self):
         other = stage_a.analysis_report("sha256:" + "7" * 64, "sha256:" + "8" * 64)
         _key, _attempt, item = self.given_up_as(stage_a.ReplayAnalyst(self, report=other), lambda attempt_id: failure_analysis.owner_item_of(
             self.jobs, self.only_key())["why"])
-        self.assertTrue(item["why"].startswith("its report is missing or malformed: the report names failure 'sha256:7777"), item["why"])
+        self.assertTrue(item["why"].startswith("its completed result is no valid success: the report names failure 'sha256:7777"), item["why"])
 
-    def test_nothing_is_given_up_over_an_ending_that_is_not_settled_and_the_execution_is_re_entered(self):
-        """ONCE THE RUNTIME HAS CEASED AND ITS ENDING IS SETTLED, not before:
-        a frozen result whose attempt's cleanup is still pending is an ending
-        somebody is still replaying. It is neither delivered nor given up;
-        the pass re-enters the execution (which replays its own ending), and
-        the tick after that ending is settled gives it up."""
+    def test_an_ending_whose_cleanup_is_not_settled_is_given_up_at_once_and_never_ordered_again(self):
+        """06L (owner 2026-12-17), CLEANUP NEVER GATES THE GIVE-UP: a stopped
+        analysis that froze no valid success is delivered `analysis-failed`
+        on the tick that sees it, while its cleanup is still `pending`; the
+        concluded attempt is never ordered again (this replaced the 05S test
+        that held it until the cleanup axis was terminal)."""
         analyst = stage_a.ReplayAnalyst(self, report={"schema": "not-an-analysis-report"})
-        settled = []
 
         def launch(*, attempt_id, document, intent):
             analyst(attempt_id=attempt_id, document=document, intent=intent)
-            # SIMULATED: the ending replayed to its end by a later re-entry.
-            self.control._connection.execute("UPDATE attempts SET cleanup = ? WHERE runtime_attempt_id = ?",
-                                             ("complete" if settled else "pending", attempt_id))
+            # SIMULATED: a cleanup that is still pending after the stop.
+            self.control._connection.execute("UPDATE attempts SET cleanup = 'pending' WHERE runtime_attempt_id = ?", (attempt_id,))
         self.acts.recovery_analysis.launch = launch
         self.settled()
         self.tick(NOW)
         key = self.only_key()
         attempt_id = failure_analysis.analysis_attempt_id(key)
-        for _ in range(2):
-            self.assertEqual(self.analysed(self.tick(LATER)), [("deliver", "held", "launched")])
-            self.assertIsNone(failure_analysis.given_up(self.control, attempt_id, lambda frozen: 1 / 0))
-            self.assertIsNone(failure_analysis.owner_item_of(self.jobs, key))
-        settled.append(True)
-        self.assertEqual(self.analysed(self.tick(LATER)), [("deliver", "held", "launched")], "the re-entry that settles it")
+        ordered = len(analyst.orders)
         self.assertEqual(self.analysed(self.tick(LATER)), [("deliver", "delivered", "analysis-failed")])
-        self.assertEqual(len(analyst.orders), 4)
+        from baton_v12.worker_manager import attempts
+        self.assertEqual(attempts.attempt_runtime_of(self.control, attempt_id)["cleanup"], "pending")
+        self.assertTrue(failure_analysis.owner_item_of(self.jobs, key)["why"].startswith("its completed result is no valid success: "))
+        self.assertEqual(self.analysed(self.tick(LATER)), [])
+        self.assertEqual(len(analyst.orders), ordered, "a concluded attempt is never ordered again")
 
     def test_the_one_funnel_gives_up_every_ending_but_a_valid_success_and_only_once_the_runtime_has_ceased(self):
         """`failure_analysis.given_up`, shape by shape, over the control
@@ -2084,11 +2233,27 @@ class AnAnalysisAttemptThatFailsIsGivenUpAndItsRunKeepsItsOrdinaryExits(Recovery
                 for axis, cause in (("not-started", said), ("start-requested", None), ("running", None), ("uncertain", None), ("quiescent", said), ("destroyed", said)):
                     axes(execution_runtime=axis, runtime_id=None if axis == "not-started" else "runtime-1")
                     self.assertEqual(asked(), cause, (read.__name__, axis))
-        # NOTHING FROZEN: only once the runtime ceased AND its ending is settled.
+        # 06L round 5: AN ID-LESS `cancel-requested` IS NO PROOF OF CESSATION BY
+        # ITSELF. With its start journalled it waits until Docker's confirmation
+        # that every label match is stopped or gone is journalled; a
+        # cancellation with no submitted start ran nothing. (SIMULATED: the
+        # operation journal's answers.)
+        start = attempts._start_operation_id(attempts._require_attempt(self.control, attempt_id))
+        journalled = set()
+        with mock.patch.object(attempts, "attempt_start_failure_of", lambda control, asked_id: {"failure": {"message": "two match"}}), \
+                mock.patch.object(self.control, "operation_record", lambda operation: {} if operation in journalled else None):
+            axes(execution_runtime="cancel-requested", runtime_id=None)
+            self.assertEqual(asked(), "two match", "no start was ever submitted: nothing could run")
+            journalled.add(start)
+            self.assertIsNone(asked(), "a submitted start: a label match may still run")
+            journalled.add(attempts._ambiguous_stopped_id(start))
+            self.assertEqual(asked(), "two match", "Docker showed every match stopped or gone")
+        axes(runtime_id="runtime-1")
+        # NOTHING FROZEN: once the runtime ceased, WHATEVER ITS CLEANUP (06L).
         for axis in ("start-requested", "running", "uncertain", "quiescent", "destroyed"):
-            for cleanup in ("pending", "blocked-on-intake", "complete", "retained"):
+            for cleanup in ("pending", "blocked-on-intake", "complete", "retained", "failed"):
                 axes(execution_runtime=axis, cleanup=cleanup)
-                over = axis in ("quiescent", "destroyed") and cleanup in ("complete", "retained")
+                over = axis in ("quiescent", "destroyed")
                 self.assertEqual(asked(), "its runtime ended and froze no result" if over else None, (axis, cleanup))
         # ...with the exchange's own ending when the settlement retained it, and
         # the manager's temp-space verdict when the Job store holds one.
@@ -2103,12 +2268,20 @@ class AnAnalysisAttemptThatFailsIsGivenUpAndItsRunKeepsItsOrdinaryExits(Recovery
         for disposition in ("unable", "plan-rejected", "cancelled", "completed"):
             self.control._connection.execute("DELETE FROM outputs WHERE runtime_attempt_id = ?", (attempt_id,))
             self._frozen(attempt_id, disposition=disposition, outputs=[], participant=stage_a.ANALYST, generation=9, result_id="result-" + disposition)
-            for cleanup in ("pending", "complete"):
+            if disposition == "completed":
+                # 06L round 3: UNVERIFIED IS NO VALID SUCCESS -- until the digest
+                # check's proof (here the sealed intake) is on record.
+                axes(execution_runtime="quiescent", cleanup="pending")
+                self.assertTrue(asked().startswith("its completed result is no valid success: it is unverified"), asked())
+                self.assertEqual(asked(refuses), "its completed result is no valid success: the report is not a report")
+                self.control._connection.execute("DELETE FROM intakes WHERE runtime_attempt_id = ?", (attempt_id,))
+                self.sealed(attempt_id)
+            for cleanup in ("pending", "failed", "complete"):
                 axes(execution_runtime="quiescent", cleanup=cleanup)
-                settled = cleanup == "complete"
+                settled = True  # 06L: the cleanup axis decides nothing
                 self.assertEqual(asked(), "it froze its result " + disposition if settled and disposition != "completed" else None, (disposition, cleanup))
                 self.assertEqual(asked(refuses), ("it froze its result " + disposition if disposition != "completed" else
-                                                  "its report is missing or malformed: the report is not a report") if settled else None)
+                                                  "its completed result is no valid success: the report is not a report") if settled else None)
                 self.assertEqual(asked(lambda frozen: frozen), "it froze its result " + disposition if settled and disposition != "completed" else None)
 
     def test_a_cause_longer_than_the_owner_items_bound_is_cut_and_says_where_the_whole_of_it_is(self):

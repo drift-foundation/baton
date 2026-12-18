@@ -1405,39 +1405,107 @@ status all read its answer, so they agree. It gives up, naming the cause:
   on its temp space);
 - **frozen, not completed**: the result was frozen `unable`, `plan-rejected` or
   `cancelled`;
-- **completed with a missing or malformed report**: the frozen result carries no
-  valid analysis report about the same failure evidence, or no closed verdict about
-  the dispatched candidate in accepted custody.
+- **completed with no valid result**: the frozen result carries no valid analysis
+  report about the same failure evidence, or no closed verdict about the dispatched
+  candidate in accepted custody (a judgment whose ending refused after its freeze,
+  or whose model attribution is held, has none).
 
 A valid success is the only other ending: a valid analysis report, or a valid
 verdict (one that does not accept the result is still a valid success of the
-attempt, and is not given up). Except for the refused shape, nothing is given up
-until Docker has shown the attempt's runtime stopped or gone and the attempt's
-ending is settled. Until then the attempt is asked again, and that is a wait, never
-a failure; nothing is inferred from age or from one refused tick. An analysis is
-concluded whatever its exchange says. A judge that did not answer has nothing to
-conclude, so once Docker shows its runtime stopped the manager ends it with the
-existing settlement of a stopped runtime. A completed judgment held for its model
-attribution is not given up: it waits for the owner's acceptance, as every held
-result does.
+attempt, and is not given up). Validity is decided by the digest check alone
+(Job 06L round 3). The worker's answered completion manifest must be the one the
+manager validated. The proof is on record either as the retained answered terminal or
+as the attempt's sealed intake, which the ending writes only after that comparison
+passed. A retained terminal that names another manifest is no valid success, and the
+cause names both digests. A completed result with neither proof is unverified, and
+unverified is no valid success: a crash after the freeze, or a fallback settlement
+that refused before it retained the terminal, is never delivered as a report. The
+rule is enforced where the report is written: the delivery reads the digest check again
+immediately before it journals a report and its owner item. An unverified or
+mismatched result is given up there (`analysis-failed` with that cause), whoever
+calls it. A frozen
+completed result that is not verified yet is driven once more, so its replayed
+ending can make the comparison.
+
+**The give-up rule (owner 2026-12-17, Job 06L).** Whether a stopped analysis or
+judgment attempt is given up depends only on two facts. Docker has shown its runtime
+stopped or gone (for the refused shape: no runtime was started, or it has ceased),
+and the attempt has no valid success. Nothing else blocks or postpones the
+give-up. That includes the cleanup axis (`pending`, `blocked-on-intake`, `failed`),
+a change of policy generation, a manager restart after launch teardown, and whether
+the judge is managed. A runtime Docker has not shown stopped is a wait, never a
+failure. Nothing is inferred from age or from one refused tick. Whoever acts on the
+answer drives the attempt first in the same pass. A restarted manager refreshes the
+runtime from Docker before it dispatches anything. It concludes an answered attempt
+and never commands a stopped one. A concluded attempt (frozen and verified or not
+completed, or a recorded preparation or start failure with no runtime that could
+still run) is never ordered again. A recorded start or preparation failure whose
+runtime is attached and not shown stopped is driven, and so asked of Docker, on every
+tick until Docker shows it stopped.
+
+A start that names no container (`start-requested` with no runtime identity, for
+example when its submitter died before it recorded the start's return) may have a
+running container. It is never skipped, never
+started a second time, and no sibling's failure ends its judging while it may run.
+Its next refresh resolves it from Docker first. A container carrying its labels is
+attached and then driven like any other. Otherwise Docker is asked about the start's
+deterministic container name, and only Docker's own answer that no such container
+exists records that the start started nothing, with that cause. More than one
+container carrying its exact labels means a runtime may still run. Every match is
+stopped through the engine, and nothing is recorded until Docker shows each of them
+stopped or gone. Only then is the ambiguity recorded, with the matches named as its
+start failure, Docker's confirmation journalled, and the attempt given up. Any other
+answer records nothing, and the next refresh asks again. Every path that resolves
+several matches goes through this loop, whether it is a restart, a fresh start whose
+label listing found matches, or a failed preparation. An ID-less `cancel-requested`
+whose start was submitted is never proof of cessation by itself. It may run until
+that confirmation is journalled, and its refresh orders every label match stopped.
+A single match left for it is stopped too, not attached. A cancellation with no
+submitted start ran nothing. While a match runs, the wait names the matches and the
+`docker rm -f` that removes them. Nothing ends a judgment or its integration while
+any of its judges may still run.
+
+Cleanup is driven and reported separately. The attempt's own poll settles a stopped
+runtime with the existing settlement of a stopped runtime. The temp-space tick
+refreshes and settles the stopped attempts it holds reservations for. A cleanup that
+fails or has not settled is reported as `its cleanup is not settled yet: <cause>`
+and retried. When the temp-space tick meets such a refusal for an attempt whose
+driver is over, it journals the refusal as that attempt's current report. It retries
+the attempt on every pass, whatever became of its reservation, and clears the report
+once the cleanup has settled. It never gates the give-up or the release of the temp space
+reservation. For a stopped attempt without an allocation, only a judgment or failure analysis may proceed from a durable final measurement to scratch reclamation and reservation release without waiting for terminal cleanup. There is no
+exception: a completed judgment held for its model attribution is given up too,
+because no owner acceptance exists for a judge.
 
 A given-up attempt has ended and its temp space reservation is released. No
 command is composed, promised or journalled for it, and nothing is read to compose
 one. The Run it is about shows FAILED with the cause `failure reason unknown
 (analysis failed: <cause>)`, or `failure reason unknown (judgment failed: the
 <kind> judge: <cause>)` for a judgment. Its exits are the ones every FAILED Run
-already has, built from the Run's own Job and never from the attempt's Work, which
-is the analyst's or the judge's. For an analysis, the recovery tick delivers the
-finite ending `analysis-failed` at once, without waiting for a deadline and without
-refusing again (a result frozen `cancelled` is the existing `analysis-cancelled`
-ending), and the owner's recovery decision on that failure (`recovery-item`,
-`recovery-decide`) admits the successor Run. For a judgment, no further judge of
-the same result is started, every judge that has a runtime is polled to its own
-settled ending, and then the integration that asked is held and its observation
-carries the cause. That Run is one whose integration was attempted, so `job
-replace-run` refuses it like any such Run (Job 06A). A managed integration's
-judgments are not given up this way yet: a failed one is refused again at each
-tick, as before.
+already has. They are built from the Run's own Job and never from the attempt's
+Work, which is the analyst's or the judge's.
+
+For an analysis, the recovery tick reads the Job's own fence first. A Job cancelled
+or expired at any point before delivery is delivered `analysis-cancelled` or
+`analysis-expired`, whatever its analysis did. Otherwise the tick drives the
+analysis and delivers `analysis-failed` at once for a given-up one. It does not
+wait for a deadline or for cleanup, and it does not refuse again. A result frozen
+`cancelled` under an uncancelled Job is included, and the cause says so. A valid
+frozen report is delivered. Only then does the analysis's own deadline apply. The
+owner's recovery decision on that failure (`recovery-item`, `recovery-decide`)
+admits the successor Run. An `analysis-cancelled` item delivered before this rule
+for an uncancelled Job is still shown with its reason, as a given-up decision.
+
+For a judgment, no further judge of the same result is started. A policy-generation
+change that alters the retained dispatch first drives every judge of the retained
+result that has a runtime, so a stopped one is settled and given up rather than
+stranded. Every judge that has a runtime is polled to its own ending. Then the
+integration that asked is held, and its observation carries the cause. That Run is
+one whose integration was attempted, so `job replace-run` refuses it like any such
+Run (Job 06A). A managed integration consumes the give-up the same way. Its judges
+are polled by the same execution, the integration is held with the cause instead
+of being refused again at each tick, and its Run shows FAILED with the judgment's
+cause.
 
 Status shows journalled exits only while the refusal they were journalled for is
 the failure its attempt recorded: the attempt is its stage's current one, the

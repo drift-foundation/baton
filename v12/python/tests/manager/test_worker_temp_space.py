@@ -340,6 +340,9 @@ class Engine:
 
     def __init__(self, runtime):
         self.runtime, self.ids, self.stops, self.after_stop, self.down = runtime, {}, [], None, False
+        # `cleanups`: an attempt's cleanup axis where it is not the default
+        # (`destroyed` complete, anything else pending).
+        self.cleanups = {}
         # `accepts`: the engine accepts a stop order; `observes`: what it
         # answers the runtime is after one (None: what `runtime` records).
         self.accepts, self.observes = True, None
@@ -348,7 +351,7 @@ class Engine:
         if attempt not in self.runtime:
             return None
         return {"execution_runtime": self.runtime[attempt][0], "runtime_id": self.ids.get(attempt),
-                "cleanup": "complete" if self.runtime[attempt][0] == "destroyed" else "pending"}
+                "cleanup": self.cleanups.get(attempt, "complete" if self.runtime[attempt][0] == "destroyed" else "pending")}
 
     def stop(self, request):
         """The engine's answer in the real adapter's shape (`OciAdapter.
@@ -382,9 +385,6 @@ def composition(storage, owner, runtime, engine=None):
                                  _TEMP_FAILURE_REASON=getattr(single_worker._SingleWorker, "_TEMP_FAILURE_REASON", None),
                                  _TEMP_UNSTARTED_NO_FIX=getattr(single_worker._SingleWorker, "_TEMP_UNSTARTED_NO_FIX", None),
                                  _temp_runtime=lambda attempt: runtime.get(attempt, (None, False)),
-                                 # Round 7b: an attempt with no allocation is SETTLED (its cleanup
-                                 # axis terminal) unless a test names it in `runtime["unsettled"]`.
-                                 _temp_settled=lambda attempt: attempt not in runtime.get("unsettled", ()),
                                  _adapter=lambda *_operands, **_named: engine)
     for name in ("_temp_space", "_temp_space_reclaimed", "_temp_space_settled", "_temp_space_swept", "_temp_space_remainder", "_temp_space_ticked",
                  "_temp_space_judged", "_temp_space_gate", "_temp_space_enforced", "_temp_space_stopped",
@@ -741,6 +741,10 @@ class TheManagerReservesDeliversAndReclaims(unittest.TestCase):
         # Its runtime is confirmed stopped: the bytes go and, having no
         # allocation, its reservation ends with the recorded release.
         runtime["attempt-1"] = ("quiescent", False)
+        # rc.11 batch C: its ending has settled (SIMULATED: the control record's terminal
+        # cleanup); a pending cleanup is `test_a_stopped_research_attempt_waits_for_its_cleanup`.
+        self.enterContext(mock.patch.object(single_worker, "attempt_runtime_of",
+                                            lambda _control, _attempt: {"runtime_id": None, "cleanup": "complete"}))
         # (Round 7: nothing goes before its final measurement is journalled.)
         self.assertIsNone(single_worker._SingleWorker._temp_space_reclaimed(research, "attempt-1"))
         self.assertTrue(single_worker._SingleWorker._temp_space_settled(research, "attempt-1"))
@@ -3859,12 +3863,13 @@ class TheScratchIsEmptiedAtSettlement(Round7Case):
         self.assertGreaterEqual(released["retained"], MIB // 16)
         self.assertIn("aaa-locked (this manager may not enter it)", released["why"])
 
-    def test_an_attempt_with_no_allocation_is_emptied_when_its_cleanup_axis_is_terminal_not_at_its_stop(self):
-        """A judgment or an analysis has no scheduler allocation. Its
-        settlement is its cleanup axis turning terminal (SIMULATED here; the
-        bootstrap ending test reads the real control record): stopped but
-        still ending, it keeps its reservation and everything it left under
-        its own names; settled, it is emptied and released."""
+    def test_an_attempt_with_no_allocation_is_emptied_at_its_stop_whatever_its_cleanup_axis_says(self):
+        """06L (owner 2026-12-17: cleanup never gates the reservation
+        release; this was 05J round 7b's "emptied when its cleanup axis is
+        terminal"). A judgment or an analysis has no scheduler allocation.
+        Running, it keeps everything; stopped, it is measured, and once that
+        final measurement is durable it is emptied and released, though its
+        cleanup is still pending (SIMULATED: the runtime record)."""
         worker = self.manager
         with self.free(64 * MIB):
             scratch = self.policy.scratch_of("judgment-1")
@@ -3873,27 +3878,113 @@ class TheScratchIsEmptiedAtSettlement(Round7Case):
         os.makedirs(os.path.join(scratch, "kept-by-the-worker"))
         with open(os.path.join(scratch, "kept-by-the-worker", "object.o"), "wb") as written:
             written.write(os.urandom(MIB // 8))
-        self.runtime["judgment-1"] = ("quiescent", False)
-        self.runtime["unsettled"] = {"judgment-1"}
+        self.runtime["judgment-1"] = ("running", False)
         self.assertEqual(worker._temp_space_swept(), [])
-        self.assertIsNotNone(self.ledger.final_of(self.jobs, "judgment-1"), "its final measurement is taken")
         self.assertTrue(os.path.exists(os.path.join(scratch, "kept-by-the-worker", "object.o")))
-        self.assertIsNone(self.owner.released("judgment-1"))
         self.assertIn("judgment-1", [one[0] for one in self.ledger.live(self.jobs._connection)])
-        self.runtime["unsettled"] = set()
+        self.runtime["judgment-1"] = ("quiescent", False)
         self.assertEqual(worker._temp_space_swept(), ["judgment-1"])
+        self.assertIsNotNone(self.ledger.final_of(self.jobs, "judgment-1"), "its final measurement is taken first")
         self.assertEqual(os.listdir(scratch), [])
         released = self.owner.released("judgment-1")
         self.assertEqual((released["reclaimed"], released["retained"]), (True, 0))
         self.assertEqual(released["removed"], self.ledger.final_of(self.jobs, "judgment-1")["total"])
-        # The real answer is the control store's cleanup axis.
-        import inspect
-        source = inspect.getsource(self.single_worker._SingleWorker._temp_settled)
-        self.assertIn('state.get("cleanup") in self._TEMP_SETTLED', source)
-        self.assertEqual(self.single_worker._SingleWorker._TEMP_SETTLED, ("complete", "retained", "failed"))
-        from baton_v12.worker_manager import attempts
-        self.assertEqual(sorted(value for value, following in attempts.TRANSITIONS["cleanup"].items() if not following),
-                         sorted(self.single_worker._SingleWorker._TEMP_SETTLED))
+        self.assertFalse(hasattr(self.single_worker._SingleWorker, "_temp_settled"), "no per-worker cleanup gate is consulted")
+
+    # rc.11 batch C (merge review r1): the owning attempt decides, whichever caller sweeps.
+    MIXED_EARLY = ("judgment-mixed", "analysis-" + "a" * 64)
+    # A direct integrator (`episodes`: `attempt-`), a managed preparation child
+    # (`integration_worker`: `prepare-`), and (merge review r2) an ATTACHED managed
+    # child whose start failure was recorded after its runtime attached, its runtime
+    # `destroyed` with its cleanup unfinished (`intake` W6636).
+    MIXED_KEPT = ("attempt-" + "1" * 64, "prepare-" + "2" * 64, "prepare-" + "5" * 64)
+    ATTACHED_FAILED = "prepare-" + "5" * 64
+
+    def _mixed_ledger(self):
+        """A judgment, a failure analysis, a direct integrator, a managed
+        preparation child and an attached failed-start managed child, none
+        holding an allocation: ALL RESERVED (running) BEFORE ANY IS MARKED
+        STOPPED, so no reservation's own sweep sees another stopped; then each
+        stopped with its bytes written and its cleanup still pending
+        (SIMULATED: the runtime record, `Engine.state`)."""
+        scratches = {}
+        for attempt in self.MIXED_EARLY + self.MIXED_KEPT:
+            with self.free(64 * MIB):
+                scratch = self.policy.scratch_of(attempt)
+                os.makedirs(scratch, 0o700)
+                self.manager._temp_space(attempt, scratch)
+            with open(os.path.join(scratch, "evidence.o"), "wb") as written:
+                written.write(os.urandom(MIB // 16))
+            scratches[attempt] = scratch
+            self.runtime[attempt] = ("running", False)
+        for attempt in self.MIXED_EARLY + self.MIXED_KEPT:
+            self.runtime[attempt] = ("quiescent", False)
+        self.engine.ids[self.ATTACHED_FAILED] = "rt-attached-child"
+        self.runtime[self.ATTACHED_FAILED] = ("destroyed", True)       # a recorded start failure: `_temp_runtime`
+        self.engine.cleanups[self.ATTACHED_FAILED] = "pending"
+        for attempt in self.MIXED_EARLY + self.MIXED_KEPT:
+            self.assertEqual(self.engine.state(None, attempt)["cleanup"], "pending")
+        return scratches
+
+    def _only_judgment_and_analysis_released(self, sweeper):
+        scratches = self._mixed_ledger()
+        self.single_worker._TEMP_SPACE_MEASURED.clear()
+        live = [one[0] for one in self.ledger.live(self.jobs._connection)]
+        for attempt in self.MIXED_EARLY + self.MIXED_KEPT:
+            self.assertIn(attempt, live, f"{attempt} is live immediately before the sweep under test")
+            self.assertIsNone(self.owner.released(attempt), attempt)
+        late = "attempt-" + "3" * 64
+        with self.free(64 * MIB):
+            scratch = self.policy.scratch_of(late)
+            os.makedirs(scratch, 0o700)
+            sweeper._temp_space(late, scratch)          # the pre-reservation sweep of this caller
+        for attempt in self.MIXED_EARLY:
+            self.assertIsNotNone(self.ledger.final_of(self.jobs, attempt), attempt)
+            self.assertIsNotNone(self.owner.released(attempt), f"{attempt} is released before its cleanup")
+            self.assertIs(self.owner.released(attempt)["reclaimed"], True, attempt)
+            self.assertEqual(os.listdir(scratches[attempt]), [], attempt)
+        for attempt in self.MIXED_KEPT:
+            self.assertIsNone(self.owner.released(attempt), attempt)
+            self.assertTrue(os.path.isfile(os.path.join(scratches[attempt], "evidence.o")), attempt)
+            self.assertIn(attempt, [one[0] for one in self.ledger.live(self.jobs._connection)])
+        # Once their cleanup is terminal, the same sweep releases them too.
+        for attempt in self.MIXED_KEPT:
+            self.runtime[attempt] = ("destroyed", attempt == self.ATTACHED_FAILED)
+            self.engine.cleanups[attempt] = "complete"
+        self.single_worker._TEMP_SPACE_MEASURED.clear()
+        self.assertEqual(sorted(sweeper._temp_space_swept()), sorted(self.MIXED_KEPT))
+
+    def test_a_stopped_research_attempt_waits_for_its_cleanup(self):
+        """rc.11 batch C (merge review r2): a research attempt (no allocation,
+        no judgment or analysis) is measured at its stop and keeps every byte
+        while its cleanup is pending; it is released once that is terminal."""
+        attempt = "attempt-" + "4" * 64
+        with self.free(64 * MIB):
+            scratch = self.policy.scratch_of(attempt)
+            os.makedirs(scratch, 0o700)
+            self.manager._temp_space(attempt, scratch)
+        with open(os.path.join(scratch, "evidence.o"), "wb") as written:
+            written.write(os.urandom(MIB // 16))
+        self.runtime[attempt] = ("quiescent", False)
+        self.assertEqual(self.manager._temp_space_swept(), [])
+        self.assertIsNotNone(self.ledger.final_of(self.jobs, attempt), "its final measurement is taken")
+        self.assertTrue(os.path.isfile(os.path.join(scratch, "evidence.o")), "every byte stays")
+        self.assertIsNone(self.owner.released(attempt))
+        self.engine.cleanups[attempt] = "complete"
+        self.single_worker._TEMP_SPACE_MEASURED.clear()
+        self.assertEqual(self.manager._temp_space_swept(), [attempt])
+        self.assertEqual(os.listdir(scratch), [])
+
+    def test_the_ordinary_workers_sweep_releases_only_a_stopped_judgment_and_analysis_before_cleanup(self):
+        self._only_judgment_and_analysis_released(self.manager)
+
+    def test_the_integration_ports_sweep_releases_only_a_stopped_judgment_and_analysis_before_cleanup(self):
+        """05R's `TempSpaceEnforcement` (the direct integration port's
+        composition, `integration_worker._temp_enforcement`) over the same
+        Job store: the same owning-attempt rule, not the port's."""
+        enforced = self.single_worker.TempSpaceEnforcement(None, self.storage, lambda: self.owner, lambda _attempt: self.engine)
+        enforced._temp_runtime = lambda attempt: self.runtime.get(attempt, (None, False))
+        self._only_judgment_and_analysis_released(enforced)
 
     def test_the_serving_tick_empties_without_waiting_for_a_later_reservation(self):
         """`manager.sweep` asks `temp_space_tick` on every tick, after the
@@ -4449,7 +4540,6 @@ class AFailedStoppedJudgmentReachesTerminalCleanup(Round8Case):
         """This composition serves a judgment, whose runtime is `state`."""
         manager.judgment_document = b'{"kind":"review"}'
         self.runtime[self.JUDGE] = (state, False)
-        self.runtime["unsettled"] = {self.JUDGE}
         self.engine.ids[self.JUDGE] = "rt-j"
 
         def settle_ended_attempt(*, stage, retire_stopped=False):
@@ -4460,7 +4550,6 @@ class AFailedStoppedJudgmentReachesTerminalCleanup(Round8Case):
             if self.ending_refuses:
                 raise self.refusal("refused", "precondition", "settlement cannot exclude custody writers")
             self.runtime[attempt_id] = ("destroyed", False)       # cleanup terminal (`Engine.state`)
-            self.runtime["unsettled"].discard(attempt_id)
         manager.settle_ended_attempt = settle_ended_attempt
         return manager
 
@@ -4510,8 +4599,11 @@ class AFailedStoppedJudgmentReachesTerminalCleanup(Round8Case):
         self.assertEqual(settlement["intended"]["attempt_id"], self.JUDGE)
         self.assertIsNone(settlement["settled"])
         self.assertEqual(self.ledger.final_of(self.jobs, self.JUDGE)["outcome"], "over")
-        self.assertTrue(os.path.isfile(os.path.join(self.judge_scratch, "big.o")), "not settled: nothing is removed")
-        self.assertIn((self.JUDGE, self.limit), self.held())
+        # 06L (owner 2026-12-17): CLEANUP NEVER GATES THE RELEASE. Docker has
+        # shown it stopped, so its scratch is emptied and its reservation
+        # released although its settlement is still owed (and repeated below).
+        self.assertEqual(os.listdir(self.judge_scratch), [], "stopped: emptied whatever its settlement")
+        self.assertNotIn(self.JUDGE, [attempt for attempt, _bytes in self.held()])
         # A RESTARTED MANAGER, the next poll: it resumes from the journal and
         # the control record, ends the attempt, empties it and releases it.
         again = self.judging(self.restarted("running"), "quiescent")
@@ -4585,8 +4677,16 @@ class AFailedStoppedJudgmentReachesTerminalCleanup(Round8Case):
         self.assertIn("measure=False, stage=stage)", inspect.getsource(worker._ending))
         for poll in (self.single_worker.JudgmentExecution.poll, stage_execution.AnalysisExecution.poll):
             source = inspect.getsource(poll)
-            self.assertLess(source.index("operations.temp_space_failure_refused(intent)"),
-                            source.index("operations.dispatch(intent, self.input)"))
+            # 06L: both polls dispatch inside the one shared ending, and name
+            # the failure of an attempt whose cleanup has ended.
+            self.assertIn("operations.temp_space_failure_refused(intent)", source)
+            self.assertIn("unphased_ending(", source)
+        ending = inspect.getsource(self.single_worker.unphased_ending)
+        self.assertIn("operations.dispatch(intent, given_input)", ending)
+        # ...and a stopped attempt is settled by its temp-space failure's own
+        # journalled settlement before the generic one.
+        self.assertLess(ending.index("operations.temp_space_failure_refused(intent)"),
+                        ending.index("operations.settle_ended_attempt("))
 
 
 class AFinalVerdictOutranksAnOpenStrikeRun(Round8Case):

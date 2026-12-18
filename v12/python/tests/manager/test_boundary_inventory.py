@@ -7825,6 +7825,11 @@ class BoundaryCase(unittest.TestCase):
                "a runtime attempt id")] = (
             "a runtime attempt id",
             lambda: worker_manager.intake_receipt_of(self.store, SURROGATE))
+        # 06L round 3: the sealed-intake read the digest verification uses.
+        found[(at(f"{I}:intake_sealed", "attempt_id"),
+               "a runtime attempt id")] = (
+            "a runtime attempt id",
+            lambda: worker_manager.intake.intake_sealed(self.store, SURROGATE))
         found[(at(f"{I}:retentions_of", "attempt_id"),
                "a runtime attempt id")] = (
             "a runtime attempt id",

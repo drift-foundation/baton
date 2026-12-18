@@ -124,7 +124,7 @@ from ..records import Records, read_rows
 from ..worker_manager import temp_space as sizing
 from .store import job_signature
 
-__all__ = ["KIND", "RELEASE_KIND", "FAILED_KIND", "CLASSIFICATION", "admit", "reserve",
+__all__ = ["KIND", "RELEASE_KIND", "RELEASED_AT_STOP", "released_at_stop", "CLEANUP_REFUSED_KIND", "cleanup_refused", "cleanup_owed", "FAILED_KIND", "CLASSIFICATION", "admit", "reserve",
            "reservation_of", "release", "released", "unreleased", "live", "ended", "blocking",
            "fail", "failure", "failure_of", "failures", "installed_setting", "snapshot",
            "UNMEASURED_LIMIT", "strike", "strikes", "cleared", "stop_intended", "stop_answered", "stop_of",
@@ -164,6 +164,9 @@ UNSTARTED_INTENDED_KIND = "temp-space.unstarted-recovery-intended"
 UNSTARTED_REFUSED_KIND = "temp-space.unstarted-recovery-refused"
 UNSTARTED_CARRIED_KIND = "temp-space.unstarted-recovery-carried"
 VERIFIER_REFUSED_KIND = "temp-space.verifier-refused"
+# 06L round 3: the cleanup of a stopped judgment or analysis that the recovery
+# pass could not settle yet (one row per change of reason; None: it settled).
+CLEANUP_REFUSED_KIND = "temp-space.stopped-cleanup-refused"
 MAX_WHY = 512
 # What each integrity refusal of this ledger tells its reader to do (`_broken`).
 NO_STORE_FIX = ("No Baton command repairs or rewrites a Job-store row, so none fixes this: stop this instance's "
@@ -408,6 +411,25 @@ def released(store, attempt_id):
     """This attempt's release row ({attempt_id, reclaimed}), or None."""
     found = store.operation_record(_operation(RELEASE_KIND, attempt_id))
     return None if found is None or found["state"] != "committed" else json.loads(found["result"])
+
+
+# rc.11 batch C (merge review r1; 06L scoped): THE OWNING ATTEMPTS WHOSE STOPPED
+# RESERVATION IS RELEASED WITHOUT WAITING FOR TERMINAL CLEANUP. Their identity
+# namespaces: `single_worker.JudgmentExecution` mints `judgment-<identity>`,
+# `failure_analysis.analysis_attempt_id` mints `analysis-<key>`; every other
+# attempt (`episodes`: `attempt-<identity>`) is not one of them.
+RELEASED_AT_STOP = ("judgment-", "analysis-")
+
+
+def released_at_stop(attempt_id):
+    """Whether this reservation's OWNING attempt is a judgment or a failure
+    analysis: only such an attempt, stopped and holding no allocation, goes
+    from its durable final measurement to reclamation and release without
+    waiting for terminal cleanup (06L). Every other attempt -- a direct
+    integrator, a managed preparation child, an ordinary phase attempt --
+    waits for its cleanup (05J round 7b, 05R). Decided by the attempt, never
+    by which worker or port runs the sweep."""
+    return type(attempt_id) is str and attempt_id.startswith(RELEASED_AT_STOP)
 
 
 def unreleased(store):
@@ -779,6 +801,39 @@ def verifier_refusal(store, refusal):
     else:
         held = _document(store, refusal)
     return None if held is None else dict(held, exits=[dict(one) for one in held["exits"]])
+
+
+def _cleanup_refusals(connection):
+    """06L round 3: every stopped-cleanup refusal row, by attempt, in order."""
+    found = {}
+    for held in sorted(_kind_rows(connection, CLEANUP_REFUSED_KIND), key=lambda one: one["pass"]):
+        found.setdefault(held["attempt_id"], []).append(held)
+    return found
+
+
+def cleanup_refused(store, attempt_id, why):
+    """06L round 3: journal that the settlement of this STOPPED judgment's or
+    analysis's runtime was refused and why (`why` None: it has settled since).
+    One row per change of reason, so the same refusal on every tick costs one
+    row; the latest row is the current report, and an attempt whose latest
+    row has a reason is retried on every pass (`cleanup_owed`), whatever
+    became of its reservation. Answers the standing row, None when none."""
+    if why is not None and (type(why) is not str or not why.strip()):
+        raise _broken("a refused stopped-runtime cleanup says why it was refused", NO_CALLER_FIX)
+    why = why and why[:MAX_WHY]
+    passes = _cleanup_refusals(store._connection).get(attempt_id, [])
+    if passes and passes[-1]["why"] == why or not passes and why is None:
+        return passes[-1] if passes else None
+    count = len(passes) + 1
+    return _journal(store, CLEANUP_REFUSED_KIND, f"{_operation(CLEANUP_REFUSED_KIND, attempt_id)}:{count}",
+                    {"attempt_id": attempt_id, "pass": count, "why": why})
+
+
+def cleanup_owed(store):
+    """06L round 3: {attempt_id: why} for every stopped runtime whose cleanup
+    the latest pass could not settle: what the next pass retries."""
+    return {attempt_id: passes[-1]["why"] for attempt_id, passes in _cleanup_refusals(store._connection).items()
+            if passes[-1]["why"] is not None}
 
 
 def unstarted_owed(store):

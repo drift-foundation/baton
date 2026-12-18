@@ -407,7 +407,21 @@ class AnalysisCase(driver.ReviewResultCase):
                 if outputs is None else outputs)
         self._frozen(attempt_id, disposition=disposition, outputs=held,
                      participant=participant, generation=number)
+        if disposition == "completed":
+            # 06L round 4: as the real ending does once the digest check passed.
+            self.sealed(attempt_id)
         return attempt_id
+
+    def sealed(self, attempt_id):
+        """SIMULATED: the intake the real single-worker ending seals once the
+        worker's completion manifest matched the one this manager validated
+        (`failure_analysis.unverified` reads it as that comparison's proof)."""
+        result_id, manifest_digest = self.control._connection.execute(
+            "SELECT result_id, manifest_digest FROM outputs WHERE runtime_attempt_id = ?", (attempt_id,)).fetchone()
+        self.control._connection.execute(
+            "INSERT INTO intakes (runtime_attempt_id, receipt_digest, result_id, manifest_digest, custody, why, recoverable, "
+            "collect_operation_id, intake_operation_id, sealed_at) VALUES (?, ?, ?, ?, 'accepted', 'simulated', 0, ?, ?, ?)",
+            (attempt_id, "sha256:" + "5" * 64, result_id, manifest_digest, "collect-" + attempt_id, "intake-" + attempt_id, NOW))
 
     # -- the acts under test -------------------------------------------------
 
@@ -1271,6 +1285,7 @@ class TheWrongBindingIsRefusedBeforeAnythingIsWritten(AnalysisCase):
                          kind="record-output", content=content, metadata={},
                          locator="file://" + place)],
                      participant=ANALYST)
+        self.sealed(attempt_id)         # 06L round 4: a verified result, so its report is what is read
         failure_analysis.admit_dispatch(self.jobs, self.control, key=key,
                                         analysis_attempt_id=attempt_id,
                                         now=NOW)
@@ -2059,8 +2074,11 @@ class ReplayAnalyst:
     """
 
     def __init__(self, case, *, report=None, disposition="completed",
-                 partial=True, outputs=None, lands=True, in_flight=0):
+                 partial=True, outputs=None, lands=True, in_flight=0, verified=True):
         self.case = case
+        # 06L round 3: whether the turn's ending reached its digest check
+        # (SIMULATED: the sealed intake the real ending writes only after it).
+        self.verified = verified
         self.report = report
         self.disposition = disposition
         self.partial = partial
@@ -2095,6 +2113,8 @@ class ReplayAnalyst:
                      else self.case.analysis_outputs(
                          attempt_id, report=report, partial=self.partial)),
             participant=ANALYST, generation=9)
+        if self.verified:
+            self.case.sealed(attempt_id)
         return None
 
 
@@ -2528,7 +2548,9 @@ class OneEndingIsOneAnalysisHoweverManyTicksRun(ProductionCase):
         held = [self.analysed(self.tick(one)) for one in instants]
         self.assertEqual(held[1], [("deliver", "held", "launched")])
         self.assertEqual(held[2], [("deliver", "held", "launched")])
-        self.assertEqual(held[4], [("deliver", "delivered", "reported")])
+        # 06L: THE PASS DRIVES, THEN DECIDES, so the tick whose re-entry
+        # freezes the report delivers it.
+        self.assertEqual(held[3], [("deliver", "delivered", "reported")])
         # FOUR ORDERS, ONE IDENTITY, ONE DISPATCH RECORD.
         key = self.only_key()
         self.assertEqual({one["attempt_id"] for one in self.analyst.orders},
@@ -2556,14 +2578,18 @@ class TheFiniteEndingsAreReachedByTheTickItself(ProductionCase):
         self.assertIsNone(failure_analysis.report_of(self.jobs,
                                                      self.only_key()))
 
-    def test_a_cancelled_analysis_execution_delivers_analysis_cancelled(self):
+    def test_a_cancelled_analysis_execution_is_given_up_as_analysis_failed(self):
+        """06L (owner 2026-12-17): an analysis that froze `cancelled` while
+        its Job was not cancelled is given up like every other ending that
+        is no valid success -- `analysis-failed`, with the cause -- so the
+        Run shows why (it read FAILED with an empty reason as
+        `analysis-cancelled`). A cancelled JOB still delivers
+        `analysis-cancelled` (`test_a_job_cancelled_after_admission_...`)."""
         self.analyst.disposition = "cancelled"
         self.settled()
         self.driven()
-        self.assertEqual(
-            failure_analysis.owner_item_of(self.jobs,
-                                           self.only_key())["outcome"],
-            "analysis-cancelled")
+        item = failure_analysis.owner_item_of(self.jobs, self.only_key())
+        self.assertEqual((item["outcome"], item["why"]), ("analysis-failed", "it froze its result cancelled"))
 
     def test_a_cancelled_job_is_never_admitted_or_dispatched(self):
         """A cancelled Job earns no analysis admission, ever."""
@@ -2733,7 +2759,7 @@ class TheProductionPassMutatesNothingItReads(ProductionCase):
                          [("deliver", "delivered", "analysis-failed")])
         item = failure_analysis.owner_item_of(self.jobs, key)
         self.assertEqual((item["outcome"], item["report_digest"]), ("analysis-failed", None))
-        self.assertTrue(item["why"].startswith("its report is missing or malformed: the frozen analysis result carries 'proposal'"), item["why"])
+        self.assertTrue(item["why"].startswith("its completed result is no valid success: the frozen analysis result carries 'proposal'"), item["why"])
         self.assertIsNone(failure_analysis.report_of(self.jobs, key))
         self.assertEqual(self.analysed(self.tick(LATER)), [])
 
@@ -2983,15 +3009,6 @@ class TheTickReportIsAClosedDocumentAndNotProse(ProductionCase):
         self.assertEqual(sorted(held[0]["detail"]), ["category", "code"])
         self.assertEqual(held[0]["detail"],
                          {"category": "ambiguous", "code": "collection"})
-
-    def test_the_frozen_disposition_mapping_answers_for_the_whole_vocabulary(
-            self):
-        self.assertEqual(sorted(failure_analysis.ANALYSIS_ENDINGS),
-                         sorted(failure_analysis.RESULT_DISPOSITIONS))
-        self.assertIsNone(failure_analysis.ANALYSIS_ENDINGS["completed"])
-        for word in ("unable", "plan-rejected", "cancelled"):
-            self.assertIn(failure_analysis.ANALYSIS_ENDINGS[word],
-                          failure_analysis.ENDPOINT_OUTCOMES)
 
     def test_the_trigger_stage_kind_is_the_producers(self):
         self.assertEqual(failure_analysis.TRIGGER_STAGE_KIND,

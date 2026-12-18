@@ -4806,14 +4806,50 @@ class APreparationRefusalKeepsItsRemedyThroughTheRecordAndItsReplay(PreparationC
         patched.start()
         self.addCleanup(patched.stop)
 
-    def test_05r_a_delivery_with_no_supported_command_keeps_its_none_exit(self):
+    def on_memory(self, _attempt_id):
+        """The attempt scratch answers as memory, not disk, when its temp space
+        is delivered (SIMULATED: the kernel mount table that one question
+        reads; every other reader of it sees the real table)."""
         from baton_v12.worker_manager import temp_space
-        first, again, recorded = self.refused("remedy-none", self.planted)
+        honest = temp_space.workspaces.mount_table
+
+        def table(*, what="this manager's mount boundary"):
+            if what == "the filesystem an attempt scratch is on":
+                return [("/", "tmpfs")]
+            return honest(what=what)
+
+        patched = mock.patch.object(temp_space.workspaces, "mount_table", table)
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def test_05r_a_delivery_with_no_supported_command_keeps_its_none_exit(self):
+        # rc.11 batch (owner option C, 2026-12-17): a verifier name something
+        # else stands at is 05S's refusal for a PHASE attempt (its exit is a new
+        # Run, `test_05s_...` below), so 05R's `none` exit is proved here by a
+        # delivery refusal that remains 05R's for every role: a scratch on
+        # memory, whose own sentence already says no command changes it.
+        from baton_v12.worker_manager import temp_space
+        first, again, recorded = self.refused("remedy-none", self.on_memory)
         exits = first.get("exits")
         self.assertEqual(exits, [{"label": "none", "command": None, "text": temp_space.NO_DELIVERY_COMMAND}])
-        self.assertIn(temp_space.NO_DELIVERY_COMMAND, first["message"])
+        self.assertIn("No command changes this", first["message"])
         self.assertEqual(recorded["failure"].get("exits"), exits, "the record holds the exit, not only its sentence")
         self.assertEqual([one.get("exits") for one in again], [exits, exits], "each replay says what the first pass said")
+
+    def test_05s_a_phase_attempts_planted_verifier_name_keeps_its_new_run_exit_through_the_record(self):
+        # rc.11 batch (owner option C, 2026-12-17): the same planted verifier
+        # name, for a phase attempt, states 05S's remedy -- a new Run -- and
+        # not 05R's `none`; the record and each replay say what the first
+        # pass said. Its commands are 05S's journalled pair, evaluated at each
+        # status read, never kept on the refusal as `exits`.
+        from baton_v12.worker_manager import temp_space
+        first, again, recorded = self.refused("remedy-new-run", self.planted)
+        self.assertIn(temp_space.VERIFIER_EXIT, first["message"])
+        self.assertNotIn(temp_space.NO_DELIVERY_COMMAND, first["message"])
+        self.assertIsNone(first.get("exits"))
+        self.assertIsNone(recorded["failure"].get("exits"))
+        self.assertIn(temp_space.VERIFIER_EXIT, recorded["failure"]["message"], "the record keeps 05S's remedy")
+        self.assertEqual([one.get("exits") for one in again], [None, None], "no replay invents a `none` exit for it")
 
     def test_05r_a_setting_that_is_not_a_valid_size_keeps_its_fix_argv(self):
         import shlex

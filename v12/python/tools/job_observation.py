@@ -598,7 +598,7 @@ def _job_headline(job, phases):
         # 05S round 6 (owner 2026-12-17): a failure whose analysis was GIVEN UP says that its reason is
         # unknown, and why the analysis failed. Its exits are the ones this failed Run already has.
         unknown = next((ANALYSIS_FAILED % _status_text(_mapping(record.get("item")).get("why")) for record in _rows(job.get("owner_decisions"))
-                        if record.get("kind") == "recovery" and _mapping(record.get("item")).get("outcome") == "analysis-failed"), "")
+                        if record.get("kind") == "recovery" and _mapping(record.get("item")).get("outcome") in ("analysis-failed", "analysis-cancelled")), "")
         # And a Run whose derived result's judgment was given up says that: the cause is the stage's own.
         unknown = unknown or next((_status_text(stage["judgment_failed"]) for stage in stages if type(stage.get("judgment_failed")) is str), "")
         return "FAILED", unknown or next(("WAITING: " + wait_reason(stage) for stage in stages if attempt_wait(stage) and wait_reason(stage)), "")

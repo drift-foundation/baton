@@ -4824,6 +4824,41 @@ class ProgressStatusAndLabels(Case):
         self.assertIn("Progress (baton.prompt, attested by baton.slaw, 5m00s ago): " + STATUS["body"], text)
         self.assertIn("Labels: rc.10", text)
 
+    def test_the_label_filter_selects_by_the_jobs_labels_whatever_row_represents_it(self):
+        # 06Z: observed live -- `job list --label rc.11` gave 5 Jobs, the TUI
+        # filter rc.11 only the 2 without a Run. A Job's own labels select it
+        # whether its row is its open host Run, its current worker Run or the
+        # Job itself; the title counts the filtered rows.
+        worker = running_job("worker-run")
+        worker["stages"][0]["work_id"] = "work-w"
+        works = [dict(progress_work("work-h", name="Host Job", labels=["rc.11", "now"]), phase="active", job_id="host-run"),
+                 dict(progress_work("work-w", name="Worker Job", labels=["rc.11"]), phase="active", job_id="worker-run"),
+                 progress_work("work-p", name="Parked Job", labels=["rc.11"]),
+                 progress_work("work-u", name="Unlabelled Job")]
+        session = self.session(with_works(document(host_job("host-run", work_id="work-h"), worker), *works))
+        read(session)
+        self.assertEqual(len(session.view.jobs), 4)
+        session.key("labels")
+        session.key("text:rc.11")
+        session.key("open")
+        self.assertEqual(session.state.labels, "rc.11")
+        keys = {key for key, _, _ in session.view.jobs}
+        self.assertEqual(keys, {"host-run", "worker-run", ("authority", "work-p")})
+        title = self.painted(session, 30, 160).lines[0]
+        self.assertTrue(title.startswith("Baton v12 Jobs   3 Jobs ·"), title)
+        self.assertTrue(title.endswith("1 without a Run"), title)
+        # Excluding works the same way, and a Run row's own record labels never decide.
+        session.key("labels")
+        for _ in "rc.11":
+            session.key("erase")
+        session.key("text:-now")
+        session.key("open")
+        self.assertEqual({key for key, _, _ in session.view.jobs}, {"worker-run", ("authority", "work-p"), ("authority", "work-u")})
+        worker["labels"] = ["rc.11"]
+        stale = job_tui.label_view(job_tui.View(jobs=((
+            "worker-run", dict(work_labels=[]), worker),)), "rc.11")
+        self.assertEqual(stale.jobs, ())
+
     def test_the_title_keeps_two_columns_whatever_the_row_carries(self):
         # Review r3: a long host note at 60 columns cut the title to "…".
         # The title keeps its first character and its "…" unconditionally --

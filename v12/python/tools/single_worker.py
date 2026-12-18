@@ -1543,6 +1543,7 @@ class _SingleWorker:
         # below.
         self.stage = stage
         self.judgment_document = judgment_document
+        self._still_shown = {}                 # 06L round 5: matches Docker has not shown stopped, per attempt
         # W385623: AND THE NAME IT IS DELIVERED UNDER, defaulting to the
         # accepted one. Absence is exactly today's behaviour.
         self.workload_document_name = (workload_document_name
@@ -2453,16 +2454,6 @@ class _SingleWorker:
     # 05J round 7b: the cleanup-axis values that are terminal (`attempts.TRANSITIONS`).
     _TEMP_SETTLED = ("complete", "retained", "failed")
 
-    def _temp_settled(self, attempt_id):
-        """05J round 7b: WHETHER AN ATTEMPT WITH NO SCHEDULER ALLOCATION HAS
-        SETTLED: the control store records its cleanup axis terminal, which
-        is the last step of every ending (the stage is `answering` until
-        then). An attempt WITH an allocation settles when that allocation is
-        released, which the Job store answers. Until an attempt has settled
-        its scratch is not emptied and its reservation is not released."""
-        state = attempt_runtime_of(self.control, attempt_id)
-        return state is not None and state.get("cleanup") in self._TEMP_SETTLED
-
     def _temp_space_ceased(self, attempt_id):
         """05J round 7: WHAT PROVES THIS ATTEMPT'S WRITER HAS POSITIVELY
         CEASED, as a sentence, or None while a writer may exist.
@@ -2509,9 +2500,11 @@ class _SingleWorker:
         IN THIS ORDER: the final measurement is durable (above); the
         attempt has settled, which is when its reservation is over (an
         attempt with a scheduler allocation once that allocation is
-        released; one without once its runtime is confirmed stopped AND its
-        cleanup axis is terminal (`_temp_settled`), or it ended before any
-        start); the WHOLE scratch is emptied (`temp_space.settle`:
+        released; one without once its runtime is confirmed stopped or gone
+        AND its cleanup axis is terminal, or it ended before any start; 06L:
+        a stopped JUDGMENT OR FAILURE ANALYSIS, identified by its own attempt
+        (`temp_space_ledger.released_at_stop`), whatever its cleanup axis
+        says); the WHOLE scratch is emptied (`temp_space.settle`:
         iterative, one held descriptor, no link followed, no mount
         crossed), whatever its content is called; and only then the release
         is journalled, saying what was actually removed and what the
@@ -2538,6 +2531,7 @@ class _SingleWorker:
         again. Answers whether the reservation is closed (None: nothing was
         done).
         """
+        from baton_v12.job_manager import temp_space_ledger
         from baton_v12.worker_manager import temp_space
         owner = self._temp_owner()
         if owner is None:
@@ -2561,8 +2555,20 @@ class _SingleWorker:
         if state in self._TEMP_STOPPED and not owner.judged(attempt_id):
             return None
         allocation = owner.allocation_state(attempt_id)
-        over = (allocation == "released" if allocation is not None
-                else failed or (state in ("quiescent", "destroyed") and self._temp_settled(attempt_id)))
+        # rc.11 batch C (merge review r1): decided by the OWNING attempt, whichever worker or port
+        # sweeps. A stopped judgment or failure analysis is released at its stop (06L); every other
+        # attempt with no allocation waits for its cleanup axis to be terminal (05J round 7b, 05R).
+        if allocation is not None:
+            over = allocation == "released"
+        elif failed and _temp_never_launched(self.control, attempt_id, state):
+            over = True                 # merge review r2: a recorded failure skips this only on PROVEN non-launch
+        elif state not in ("quiescent", "destroyed"):
+            over = False
+        elif temp_space_ledger.released_at_stop(attempt_id):
+            over = True
+        else:
+            recorded = attempt_runtime_of(self.control, attempt_id)
+            over = recorded is not None and recorded.get("cleanup") in self._TEMP_SETTLED
         if not over:
             return None                 # not settled: nothing is removed before settlement
         final = owner.final(attempt_id)
@@ -2648,10 +2654,14 @@ class _SingleWorker:
         no confirmed stop is reclaimed only when its start is recorded failed
         (a not-started one may be about to start). A stopped attempt with no
         final measurement yet is measured here first (one read per sweep),
-        and keeps its bytes until that is journalled. A stopped attempt with
-        no allocation that has NOT SETTLED yet (its ending is still running)
-        loses NOTHING here and keeps its reservation; it is emptied and
-        released by the sweep that finds it settled.
+        and keeps its bytes until that is journalled. 06L (owner): a stopped
+        JUDGMENT OR FAILURE ANALYSIS with no allocation is emptied and
+        released once that measurement is durable, whatever its cleanup axis
+        says; every other stopped attempt with no allocation (a direct
+        integrator, a managed preparation child) keeps its bytes until its
+        cleanup axis is terminal (05J round 7b, 05R). The owning attempt
+        decides (`temp_space_ledger.released_at_stop`), never which worker or
+        port runs this sweep.
 
         Round 7b: A REMAINDER IS EMPTIED AGAIN, AND CLOSED ONLY WHEN IT IS
         MEASURED GONE. Bytes a failed emptying left in a settled attempt's
@@ -4388,6 +4398,8 @@ class _SingleWorker:
 
     def _refreshed_runtime(self, attempt_id, state):
         """The observation half of `refresh_runtime` (its text is there)."""
+        if self.judgment_document is not None and self._unreturned_start(attempt_id, state):
+            return self._resolved_start(attempt_id)
         unidentified_failure = (state["runtime_id"] is None
                                 and state["execution_runtime"] == "start-requested"
                                 and attempt_preparation_failure_of(self.control, attempt_id) is not None)
@@ -4467,6 +4479,99 @@ class _SingleWorker:
             # its slot again; the credential ends on the observation.
             self._credential_converged(attempt_id)
         return {"execution_runtime": recorded}
+
+    def _unreturned_start(self, attempt_id, state):
+        """06L round 3 (review r2 item 9): whether this attempt's start was
+        submitted and names no container -- `start-requested` (or a legacy
+        `uncertain`) with no runtime id and its start journalled: Docker may
+        have started it (round 4: whether or not its return was recorded, and
+        whatever failure was recorded beside it, so every such start of a
+        judgment or an analysis is resolved by `_resolved_start` alone)."""
+        if state["runtime_id"] is None and state["execution_runtime"] == "cancel-requested":
+            # Round 5: an ID-less cancellation of a submitted start (the
+            # adapter's or the reconciler's multi-match refusal on a fresh
+            # start, a failed preparation, a restart) is resolved here too,
+            # until Docker's confirmation is recorded.
+            return attempts._unconfirmed_cancel(self.control, attempt_id)
+        if state["runtime_id"] is not None or state["execution_runtime"] not in ("start-requested", "uncertain"):
+            return False
+        row = attempts._require_attempt(self.control, attempt_id)
+        return self.control.operation_record(attempts._start_operation_id(row)) is not None
+
+    def _resolved_start(self, attempt_id):
+        """06L round 3 (owner): AN UNRETURNED START OF A JUDGMENT OR AN ANALYSIS
+        IS RESOLVED FROM DOCKER before anything else is done with it, and is
+        never started a second time. Its container is looked for by this
+        attempt's exact labels: one found is attached (and the start's
+        return recorded), so its execution drives it like any other. None
+        found: Docker is asked about the start's deterministic container
+        name, and only Docker's own "no such container" records that this
+        start started nothing (`destroyed`, with the cause as its start
+        failure), so the one funnel gives it up. Any other answer records
+        nothing: the runtime may run, and the next refresh asks again."""
+        from baton_v12.worker_manager import integration_retirement, oci
+        adapter = self._naming(attempt_id)
+        if adapter is None:
+            return None
+        row = attempts._require_attempt(self.control, attempt_id)
+        start = attempts._start_operation_id(row)
+        cancelled = row["execution_runtime"] == "cancel-requested"
+        try:
+            plan = attempts._identify(self.control, adapter, attempt_id)
+            if plan["decision"] == "uncertain" and plan.get("known_identity") is None:
+                name = oci._runtime_name(start)
+                seen, _value, _why = attempts._observed(adapter, name, store=self.control, attempt_id=attempt_id)
+                if seen != "absent":
+                    return None             # present under our name without our labels, or unknown: nothing is recorded
+                integration_retirement._record_nothing_started(
+                    self.control, attempt_id, f"Docker reports no container named {name}; this start started nothing")
+                attempts._record_start_returned(self.control, attempt_id, start)
+                if attempts.attempt_start_failure_of(self.control, attempt_id) is None:
+                    attempts._record_start_failure(self.control, attempt_id, {
+                        "kind": "refusal", "category": "refused", "code": "precondition",
+                        "message": f"its start started nothing: its start names no container and Docker reports no "
+                                   f"container named {name}"})
+            elif plan["decision"] == "cancel" or (cancelled and plan["decision"] == "attached"):
+                # 06L round 4 (owner): MORE THAN ONE EXACT MATCH MEANS A RUNTIME
+                # MAY STILL RUN. Every match is stopped through the engine, and
+                # nothing is recorded -- so this attempt stays one that may run,
+                # and no sibling's failure ends its judging -- until Docker shows
+                # each of them stopped or gone. Only then is the ambiguity
+                # recorded (cancelled, with the matches named as its start
+                # failure, and Docker's confirmation journalled), so the one
+                # funnel gives it up. Round 5: EVERY path that resolved several
+                # matches into an ID-less `cancel-requested` (a fresh start's
+                # refusal, a failed preparation) reaches this loop the same way,
+                # and a single match left for such a cancellation is stopped
+                # here too rather than attached: only the journalled
+                # confirmation ends it (`attempts._unconfirmed_cancel`).
+                matches = list(plan.get("runtimes") or []) if plan["decision"] == "cancel" else [plan["runtime_id"]]
+                shown = []
+                for runtime_id in matches:        # every match is ordered stopped, whatever another answered
+                    try:
+                        answered = adapter.stop({"runtime_id": runtime_id, "operation_id": f"ambiguous-start:{attempt_id}"})
+                    except ContractRefusal:
+                        answered = None
+                    shown.append(type(answered) is dict and answered.get("state") in ("quiescent", "absent"))
+                self._still_shown[attempt_id] = [one for one, stopped in zip(matches, shown) if not stopped]
+                if not all(shown):
+                    return None             # not all shown stopped yet: stopped and asked again at the next refresh
+                if not cancelled:
+                    attempts._reconciled(self.control, attempt_id, plan)
+                attempts._record_start_returned(self.control, attempt_id, start)
+                if attempts.attempt_start_failure_of(self.control, attempt_id) is None:
+                    attempts._record_start_failure(self.control, attempt_id, {
+                        "kind": "refusal", "category": "refused", "code": "precondition",
+                        "message": f"its start is ambiguous: {len(matches)} containers carry its labels ({', '.join(matches)}); "
+                                   f"each was stopped through the engine and Docker shows each stopped or gone"})
+                attempts._record_ambiguous_stopped(self.control, attempt_id)
+            else:
+                attempts._reconciled(self.control, attempt_id, plan)
+                if attempt_runtime_of(self.control, attempt_id)["runtime_id"] is not None:
+                    attempts._record_start_returned(self.control, attempt_id, start)
+        except (OSError, subprocess.TimeoutExpired) as unreachable:
+            raise RefreshUnavailable(unreachable) from unreachable
+        return {"execution_runtime": attempt_runtime_of(self.control, attempt_id)["execution_runtime"]}
 
     def _enqueue_activity(self, attempt_id):
         """Hand one attempt to the ingestion helper. NEVER raises at the sweep.
@@ -5657,6 +5762,29 @@ PASS_COMMENT = ("the implementation worker answered, its declared output is "
                 "for independent review")
 
 
+def _temp_never_launched(control, attempt_id, state):
+    """rc.11 batch C (merge review r2): WHETHER A FAILED ATTEMPT IS PROVEN NEVER
+    TO HAVE LAUNCHED, so its recorded start or preparation failure alone ends
+    its reservation (05J's shortcut). Proven only when no start was ever
+    requested (`not-started`: `attempts.start_submission_returned`), or the
+    start names no runtime and its non-launch is on record ("nothing started"
+    from Docker's answer by name, or the signed non-submission:
+    `integration_retirement._nothing_started`). A failure recorded after a
+    runtime started or attached (`attempt_preparation_failure_of`; a failed
+    start whose runtime `intake` recorded `destroyed` with its cleanup
+    unfinished) is no such proof: its reservation follows the owning-attempt
+    rule (`temp_space_ledger.released_at_stop`)."""
+    if state == "not-started":
+        return True
+    if state != "destroyed":
+        return False
+    recorded = attempt_runtime_of(control, attempt_id)
+    if recorded is None or recorded.get("runtime_id") is not None:
+        return False
+    from baton_v12.worker_manager import integration_retirement
+    return integration_retirement._nothing_started(control, attempt_id)
+
+
 def recorded_remedy(refusal, record):
     """05R (item 9; round 7, F6): A REFUSAL RAISED OVER A RECORDED ENDING
     CARRIES THAT RECORD'S REMEDY. The failed-start or failed-preparation
@@ -5674,7 +5802,7 @@ def recorded_remedy(refusal, record):
 # 05R: THE NAMES OF 05J'S MANAGER-SIDE TEMP-SPACE ENFORCEMENT, as `_SingleWorker`
 # defines them. `TempSpaceEnforcement` below is given exactly these, unchanged.
 _TEMP_SPACE_ENFORCEMENT = (
-    "_attempt_scratch", "_temp_space", "_temp_runtime", "_TEMP_NO_WRITER", "_TEMP_SETTLED", "_temp_settled",
+    "_attempt_scratch", "_temp_space", "_temp_runtime", "_TEMP_NO_WRITER", "_TEMP_SETTLED",
     "_temp_space_ceased", "_temp_space_reclaimed", "_temp_space_remainder", "_temp_space_settled",
     "_temp_space_swept", "_TEMP_SWEEP", "_temp_space_ticked", "_temp_space_read", "_temp_space_judged",
     "_temp_space_final", "_TEMP_STOPPED", "_temp_space_stopped", "_temp_space_gate", "_temp_space_enforced",
@@ -6786,25 +6914,135 @@ def judgment_failure(control, given, subject, attempt_id, jobs=None):
     judgment is (`JudgmentExecution.frozen_result`). READ ONLY, from the
     control store and accepted custody, so the manager's tick and a status
     reader get the same answer. `given` is the judge's configured deployment
-    and `subject` what it was dispatched over, its kind included.
-
-    ONE HOLD IS NOT A FAILED REPORT: a completed result held for its model
-    attribution waits for the owner's recorded acceptance, as every held
-    result does, and is asked again after it."""
+    and `subject` what it was dispatched over, its kind included. 06L (owner
+    2026-12-17): no exception -- a completed result held for its model
+    attribution is no valid success either."""
     from baton_v12.job_manager import failure_analysis
-    from baton_v12.worker_manager import model_attribution
 
     def valid(_frozen):
         found = claimed_offers_for(control, attempt_id)
         if len(found) != 1:
             _refuse(f"attempt {attempt_id!r} has {len(found)} claimed offers; a judgment is bound to exactly one",
                     category="refused", code="precondition")
-        try:
-            JudgmentExecution.frozen_result(control, given, subject, attempt_id, found[0])
-        except ContractRefusal:
-            if model_attribution.held(model_attribution.assessment_of(control, attempt_id)) is None:
-                raise
+        JudgmentExecution.frozen_result(control, given, subject, attempt_id, found[0])
     return failure_analysis.given_up(control, attempt_id, valid, jobs)
+
+
+# 06L: the cleanup-axis values that are terminal (`attempts.TRANSITIONS`): an
+# ending whose cleanup reached one of them has nothing left to drive.
+ENDED_CLEANUP = ("complete", "retained", "failed")
+
+
+def _unshown(operations, intent):
+    """06L round 5: the wait of an ID-less start whose label matches Docker
+    has not shown stopped, with the exact command that removes them."""
+    running = (getattr(getattr(operations, "_worker", operations), "_still_shown", None) or {}).get(intent["attempt_id"])
+    if not running:
+        return ""
+    return (f"; Docker has not shown every container carrying its labels stopped or gone yet (still running: "
+            f"{', '.join(running)}); each is ordered stopped and Docker is asked again at the next poll, and "
+            f"`docker rm -f {' '.join(running)}` removes them")
+
+
+def _shown_ended(operations, intent, state):
+    """06L round 5: Docker has shown this attempt's runtime stopped or gone --
+    `quiescent` or `destroyed`, or an ID-less `cancel-requested` whose every
+    label match Docker showed stopped or gone (journalled by
+    `_resolved_start`) or whose start was never submitted. An ID-less
+    `cancel-requested` by itself is never proof (`attempts._unconfirmed_cancel`)."""
+    axis = state.get("execution_runtime")
+    if axis in ("quiescent", "destroyed"):
+        return True
+    return (state.get("runtime_id") is None and axis == "cancel-requested"
+            and not attempts._unconfirmed_cancel(operations.control, intent["attempt_id"]))
+
+
+def unphased_ending(operations, intent, given_input, what, *, launch):
+    """06L (owner 2026-12-17): THE ONE ENDING OF AN ATTEMPT THAT IS NO PHASE OF
+    A RUN -- a failure analysis or a derived-result judgment -- polled by its
+    execution. Answers None while it is a wait, and the attempt's runtime
+    record once there is nothing left to drive. Whether the attempt is a
+    valid success or is given up is never decided here: the one funnel
+    (`failure_analysis.given_up`) reads that from the records, and it depends
+    only on Docker having shown the runtime stopped or gone and on there being
+    no valid success.
+
+    DOCKER IS ASKED FIRST. A runtime it shows stopped or gone is never
+    launched or commanded again -- after a restart too, whatever the ending
+    left behind (an exchange already torn down, a cleanup pending or
+    failed). Otherwise the attempt is launched (`launch`) and commanded, and
+    a running runtime that has not answered is a wait. An answered one is
+    concluded. EVERY OTHER ENDING of a stopped runtime -- nothing answered, an
+    exchange ended faulted or lost, a conclusion that refused or did not
+    settle -- is settled with the existing settlement of an exact stopped
+    runtime (`settle_ended_attempt`: terminal retained, container retired,
+    cleanup axis settled, scratch emptied). THAT IS CLEANUP, DRIVEN HERE AND
+    REPORTED HERE: a settlement that cannot finish refuses naming why, is
+    tried again at the next poll, and never postpones the give-up or the
+    temp-space release (the sweep releases a stopped attempt's reservation
+    once its final measurement is durable)."""
+    import sqlite3
+    operations.refresh_runtime(intent)
+    view = operations.observe(intent)
+    state = view["runtime"] or {}
+    if state.get("cleanup") in ENDED_CLEANUP:
+        return state
+    ended = _shown_ended(operations, intent, state)
+    failed = view["start_failure"] or view["preparation_failure"]
+    if failed is None and not ended:
+        if state.get("runtime_id") is None and state.get("execution_runtime") not in (None, "not-started"):
+            # 06L round 3: A START WHOSE CONTAINER DOCKER HAS NOT IDENTIFIED YET
+            # (its submitter died; `refresh_runtime` asked Docker above and could
+            # not settle it) is a wait. It is never started a second time.
+            return None
+        launch()
+        operations.dispatch(intent, given_input)
+        operations.refresh_runtime(intent)
+        view = operations.observe(intent)
+        state = view["runtime"] or {}
+        ended = _shown_ended(operations, intent, state)
+    terminal = (view["exchange"] or {}).get("terminal")
+    if failed is not None:
+        if not ended:
+            _refuse(f"{what} failed preparation or start: " + str(failed["failure"]["message"])
+                    + (_unshown(operations, intent) if state.get("runtime_id") is None
+                       else "; its runtime is not confirmed stopped yet"),
+                    category="refused", code="precondition")
+        cause = "it failed preparation or start: " + str(failed["failure"]["message"])
+    elif terminal is None and not ended:
+        return None
+    elif terminal is None or terminal["ending"] != "answered":
+        cause = "it did not answer its command (" + (
+            "its runtime ended with no answer" if terminal is None else f"its exchange ended {terminal['ending']}") + ")"
+    else:
+        try:
+            held = operations.conclude(intent, given_input)
+            cause = "its answered ending did not settle" + (
+                f" ({held['reason']})" if type(held) is dict and type(held.get("reason")) is str else "")
+        except (ContractRefusal, OSError, subprocess.TimeoutExpired, sqlite3.Error) as refused:
+            cause = "its answered ending refused: " + (getattr(refused, "message", None) or str(refused) or type(refused).__name__)
+        operations.refresh_runtime(intent)
+        state = operations.observe(intent)["runtime"] or {}
+        if state.get("cleanup") in ENDED_CLEANUP:
+            return state
+        ended = _shown_ended(operations, intent, state)
+    unfinished = "its runtime is not confirmed stopped yet"
+    if ended:
+        # 05J round 8: an attempt the manager ended on its temp space is settled by
+        # that failure's own journalled settlement, and refused naming its cause.
+        operations.temp_space_failure_refused(intent)
+    if ended and state.get("runtime_id") is not None:
+        try:
+            operations.settle_ended_attempt(stage=intent, retire_stopped=True)
+            return operations.observe(intent)["runtime"]
+        except (ContractRefusal, OSError, subprocess.TimeoutExpired, sqlite3.Error) as failure:
+            unfinished = "its cleanup is not settled yet: " + (getattr(failure, "message", None) or str(failure) or type(failure).__name__)
+    elif ended:
+        # NO RUNTIME WAS EVER ATTACHED: a refused preparation or start. Nothing
+        # is left to settle; the funnel gives it up from the recorded failure.
+        unfinished = None
+    _refuse(f"{what} ended without a valid success: {cause}" + ("" if unfinished is None else "; " + unfinished),
+            category="refused", code="precondition")
 
 
 class JudgmentExecution:
@@ -6881,57 +7119,21 @@ class JudgmentExecution:
                     operations.admit(intent, self.input)
                 else:
                     operations.claim(intent)
-        view = operations.observe(intent)
-        state = view["runtime"]
-        if state is not None and state["cleanup"] in ("complete", "retained"):
-            # 05J round 8: an attempt the manager ended on its temp space
-            # (`_temp_space_failure_settled`) says so, not "no frozen result".
-            operations.temp_space_failure_refused(intent)
-            return self.result()
-        failed = view["start_failure"] or view["preparation_failure"]
-        if failed is not None:
-            _refuse("the derived-result judge failed preparation or start: " + str(failed["failure"]["message"]),
-                    category="refused", code="precondition")
+        state = operations.observe(intent)["runtime"]
+        if (state is None or state["cleanup"] not in ENDED_CLEANUP) and unphased_ending(
+                operations, intent, self.input, "the derived-result judge", launch=lambda: self._launch(state)) is None:
+            return None
+        # 05J round 8: an attempt the manager ended on its temp space
+        # (`_temp_space_failure_settled`) says so, not "no frozen result".
+        operations.temp_space_failure_refused(intent)
+        return self.result()
+
+    def _launch(self, state):
         if state is None or state["runtime_id"] is None:
             if self.admission_gate is not None:
                 # 05U round 3 (U2): nothing is delivered under an identity other than the admitted one.
-                self.admission_gate(intent["attempt_id"], job_id=intent["job_id"])
-            operations.launch(intent, self.input)
-        operations.dispatch(intent, self.input)
-        operations.refresh_runtime(intent)
-        view = operations.observe(intent)
-        terminal = (view["exchange"] or {}).get("terminal")
-        axis = (view["runtime"] or {}).get("execution_runtime")
-        if terminal is None and axis not in ("quiescent", "destroyed"):
-            return None
-        if terminal is None or terminal["ending"] != "answered":
-            # 05S round 7: A JUDGE THAT DID NOT ANSWER IS SETTLED, NOT LEFT --
-            # one whose exchange ended faulted or lost, and one whose runtime
-            # the engine shows stopped or gone with no answer written at all.
-            # There is no verdict to adopt and nothing to conclude, so once
-            # the engine's own answer shows its runtime stopped or gone the
-            # existing settlement of an exact stopped runtime ends it
-            # (`settle_ended_attempt`: the terminal is retained, the stopped
-            # container retired, the cleanup axis settled), and that ending
-            # empties its scratch and releases its reservation. Until then
-            # this is a wait, and a settlement that could not finish says why
-            # and is tried again at the next poll. Whether the judgment is
-            # given up is not decided here: `judgment_failure` reads the
-            # settled records.
-            import sqlite3
-            unfinished = "its runtime is not confirmed stopped yet"
-            if axis in ("quiescent", "destroyed"):
-                try:
-                    operations.settle_ended_attempt(stage=intent, retire_stopped=True)
-                    unfinished = None
-                except (ContractRefusal, OSError, subprocess.TimeoutExpired, sqlite3.Error) as failure:
-                    unfinished = "its ending is not settled yet: " + (getattr(failure, "message", None) or str(failure) or type(failure).__name__)
-            _refuse("the derived-result judge did not answer its command ("
-                    + ("its runtime ended with no answer" if terminal is None else f"its exchange ended {terminal['ending']}") + ")"
-                    + ("" if unfinished is None else "; " + unfinished),
-                    category="refused", code="precondition")
-        operations.conclude(intent, self.input)
-        return self.result()
+                self.admission_gate(self.intent["attempt_id"], job_id=self.intent["job_id"])
+            self.operations.launch(self.intent, self.input)
 
     def result(self):
         # Bind even on recovery, when the runtime and writable output are gone.
@@ -6953,13 +7155,17 @@ class JudgmentExecution:
         fixed = assignment_of(control, attempt_id)
         frozen = frozen_output_of(control, attempt_id)
         receipt = intake_receipt_of(control, attempt_id)
-        if frozen is None or frozen["disposition"] != "completed" or receipt is None or receipt["custody"] != "accepted":
+        if frozen is None or frozen["disposition"] != "completed":
             _refuse("a judgment needs a completed frozen result in accepted custody",
                     category="refused", code="precondition")
+        # 06L: the attribution hold is said first, as the reason this result was never taken into custody.
         from baton_v12.worker_manager import model_attribution
         attribution_hold = model_attribution.held(model_attribution.assess(control, attempt_id, frozen))
         if attribution_hold is not None:
-            _refuse(attribution_hold["reason"], category="refused", code="precondition")
+            _refuse("its model attribution is held: " + attribution_hold["reason"], category="refused", code="precondition")
+        if receipt is None or receipt["custody"] != "accepted":
+            _refuse("a judgment needs a completed frozen result in accepted custody",
+                    category="refused", code="precondition")
         result = load_manifest(control, frozen["manifest_digest"], "resultManifest")
         expected = {"work_ref": given["input_manifest"]["work_ref"],
                     "participant": given["participant"],

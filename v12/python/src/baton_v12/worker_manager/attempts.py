@@ -3472,6 +3472,37 @@ def _cancel(store, attempt_id, why, runtimes=None):
                                     why=why, runtimes=runtimes)
 
 
+def _ambiguous_stopped_id(operation_id):
+    return operation_id + ":ambiguous-stopped"
+
+
+def _record_ambiguous_stopped(store, attempt_id):
+    """06L round 5: Docker showed EVERY exact label match of this attempt's
+    ID-less cancelled start stopped or gone, after each was ordered stopped
+    through the engine (`single_worker._resolved_start`). The only proof of
+    cessation such an attempt has; reuses the `runtime.start-requested`
+    shape like `_record_start_returned`."""
+    start = _start_operation_id(_require_attempt(store, attempt_id))
+    operands = {"attempt_id": attempt_id, "operation_id": start}
+    return store.transact(
+        _ambiguous_stopped_id(start), "runtime.start-requested",
+        manager_signature("runtime.start-requested", operands),
+        lambda _connection: documents.runtime_start_requested(**operands))
+
+
+def _unconfirmed_cancel(store, attempt_id):
+    """06L round 5 (owner): an ID-less `cancel-requested` is NEVER proof of
+    cessation by itself. True for such an attempt whose start was journalled
+    (so Docker may have started something) and whose every label match has
+    not been shown stopped or gone (`_record_ambiguous_stopped`): a runtime
+    may still run. A cancellation before any start submitted nothing."""
+    row = _require_attempt(store, attempt_id)
+    if row["runtime_id"] is not None or row["execution_runtime"] != "cancel-requested":
+        return False
+    start = _start_operation_id(row)
+    return store.operation_record(start) is not None and store.operation_record(_ambiguous_stopped_id(start)) is None
+
+
 # W26294: what `adapter.observe` may answer about one exact runtime, and the
 # axis value each answer means. Closed on purpose: an engine state this build
 # does not recognise is not a state it will record, and `uncertain` is the

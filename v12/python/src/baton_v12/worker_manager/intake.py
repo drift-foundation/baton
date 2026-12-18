@@ -75,7 +75,7 @@ from .output import frozen_output_of
 from .store import manager_signature
 
 __all__ = ["collect_operation", "intake_operation", "request_intake",
-           "record_intake", "intake_receipt_of", "retain_operation",
+           "record_intake", "intake_receipt_of", "intake_sealed", "retain_operation",
            "decide_retention", "retentions_of", "destroy_operation",
            "authorize_cleanup", "failed_start_destroy_operation",
            "authorize_failed_start_cleanup",
@@ -804,6 +804,15 @@ def _seal(store, port, connection, attempt_id, expect, frozen, held,
     # invite a second collection of bytes already taken.
     observe(store, attempt_id=attempt_id, axis="output", value="sealed")
     return {**receipt, "receipt_digest": receipt_digest}
+
+
+def intake_sealed(store, attempt_id):
+    """06L round 3: whether this attempt's intake is on record. A single-worker
+    ending seals intake only after its worker's completion manifest matched
+    the one this manager validated, so a sealed intake is that comparison's
+    durable proof; absence proves nothing either way."""
+    boundaries.identity(attempt_id, "a runtime attempt id")
+    return read_rows(store._connection, 'intakes', equal=(('runtime_attempt_id', attempt_id),)).fetchone() is not None
 
 
 def intake_receipt_of(store, attempt_id):

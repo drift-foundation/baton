@@ -536,6 +536,9 @@ class World(ServingContextCase):
                 if integration_capacity_of(held.job, "integration:" + attempt)["root"]["lifecycle"] == "ended":
                     break
             time.sleep(.02)
+        if self.states(held.job, held.composed)["integration"] == "exceptional" and getattr(self, "on_exceptional", None) is not None:
+            # 06L: a case that drives the managed integration to a held ending reads it itself.
+            return self.on_exceptional(held)
         if self.states(held.job, held.composed)["integration"] == "exceptional":
             meaningful = [one for one in self.reports if one.get("started") or one.get("spoken") or one.get("acts")]
             logs = {p.name: p.read_text() for p in Path(self.root).glob("*.log")}
