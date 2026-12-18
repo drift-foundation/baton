@@ -6795,8 +6795,12 @@ class OrdinaryTerminalLifecycle(ComposedOneJobCase):
     def object_runner(self, argv, *, directory):
         import subprocess
 
-        answer = subprocess.run(list(argv), cwd=f"/proc/self/fd/{directory}", pass_fds=(directory,),
-                                env=self.environment(), capture_output=True, timeout=10)
+        from baton_v12 import host_git  # 07C: a `here` Command runs only through run_at
+        if isinstance(argv, host_git.Command):
+            answer = host_git.run_at(argv, directory, capture_output=True, timeout=10)
+        else:
+            answer = subprocess.run(list(argv), cwd=f"/proc/self/fd/{directory}", pass_fds=(directory,),
+                                    env=self.environment(), capture_output=True, timeout=10)
         return {"returncode": answer.returncode, "stdout": answer.stdout, "stderr": answer.stderr}
 
     def accepted_correction(self):

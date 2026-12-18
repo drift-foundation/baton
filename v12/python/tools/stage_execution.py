@@ -3180,7 +3180,23 @@ _UNSTARTED = "not-started"
 # -- W133129: the reconciled import's own configured owners -----------------
 
 
-def _materialize(runner, repository, revision, into):
+def _kind_argv(kind, repository, *argv):
+    """07C: one host_git Command on `repository` of the named KIND
+    ("worktree": Baton's line; "owner": the owner's target), refused when the
+    repository is not that kind."""
+    from baton_v12 import host_git
+    try:
+        return getattr(host_git, kind)(repository, *argv)
+    except host_git.Refused as refused:
+        _refuse(str(refused), category="refused", code="precondition")
+
+
+def _snapshot_argv(repository, *argv):
+    """07C: the judgment snapshot is a worktree repository Baton cloned."""
+    return _kind_argv("worktree", repository, *argv)
+
+
+def _materialize(runner, repository, revision, into, kind="owner"):
     """One revision's content on disk, so a configured test can actually run.
 
     `git archive` and nothing else: no checkout, no index, no working tree in
@@ -3192,8 +3208,8 @@ def _materialize(runner, repository, revision, into):
     import tarfile
 
     archive = _os.path.join(into, "content.tar")
-    answered = runner(("git", "-C", repository, "archive", "--format=tar",
-                       "-o", archive, revision))
+    answered = runner(_kind_argv(kind, repository, "archive", "--format=tar",
+                                 "-o", archive, revision))
     if answered["returncode"] != 0:
         _refuse(f"the configured Git runner could not archive {revision!r}: "
                 f"{answered['stderr'].strip()[:240]}",
@@ -3321,6 +3337,9 @@ def _host_seconds(deployment, stage):
 
 
 class _ConfiguredExecution:
+    # 07C: the host_git kind of the repository this execution reads (the
+    # owner's target here; Baton's line for the causal observer).
+    _KIND = "owner"
     """What both reconciled owners do: run THE DEPLOYMENT'S OWN required test.
 
     Neither owner invents a command. `Integration.required_tests` derives the
@@ -3472,7 +3491,7 @@ class _ConfiguredExecution:
         """Which host boundary this owner is; its subclasses say."""
         return (self._scope or (None, None, None))[2]
 
-    def _run(self, repository, revision, *, adding=None):
+    def _run(self, repository, revision, *, adding=None, kind=None):
         import hashlib
         import os as _os
         import subprocess
@@ -3487,7 +3506,7 @@ class _ConfiguredExecution:
         if held_failure is not None:
             _refuse(held_failure, category="refused", code="precondition")
         where = tempfile.mkdtemp(dir=self._root)
-        _materialize(self._runner, repository, revision, where)
+        _materialize(self._runner, repository, revision, where, kind or self._KIND)
         named = self._argv[-1]
         added = False
         if adding is not None and not _os.path.exists(_os.path.join(where,
@@ -3577,6 +3596,7 @@ class _ConfiguredExecution:
 
 
 class _CausalObserver(_ConfiguredExecution):
+    _KIND = "worktree"
     """The configured owner that RUNS the harness against all three states.
 
     IT IS ASKED AND IT ANSWERS, and what it answers is what actually happened:
@@ -3610,17 +3630,17 @@ class _CausalObserver(_ConfiguredExecution):
         self._identity = identity
         self.asked = []
 
-    def _tree(self, repository, revision):
+    def _tree(self, repository, revision, kind=None):
         """The tree this revision names, asked of Git rather than assumed."""
-        answered = self._runner(("git", "-C", repository, "rev-parse",
-                                 revision + "^{tree}"))
+        answered = self._runner(_kind_argv(kind or self._KIND, repository, "rev-parse",
+                                           revision + "^{tree}"))
         if answered["returncode"] != 0:
             _refuse(f"the configured Git runner could not read the tree of "
                     f"{revision!r}", category="refused", code="precondition")
         return answered["stdout"].strip()
 
-    def _observation(self, repository, revision, *, adding=None):
-        answered = self._run(repository, revision, adding=adding)
+    def _observation(self, repository, revision, *, adding=None, kind=None):
+        answered = self._run(repository, revision, adding=adding, kind=kind)
         # THE FAILURE ANSWER TRAVELS AS ITSELF. It carries no exit status, so
         # there is no observation to compose from it and nothing here invents
         # one; `observe` completes its prefix and remainder.
@@ -3633,9 +3653,9 @@ class _CausalObserver(_ConfiguredExecution):
         # leaves.
         if reconciliation.is_failed_observation(answered):
             return dict(answered,
-                        input_tree=self._tree(repository, revision))
-        tree = self._runner(("git", "-C", repository, "rev-parse",
-                             revision + "^{tree}"))
+                        input_tree=self._tree(repository, revision, kind))
+        tree = self._runner(_kind_argv(kind or self._KIND, repository, "rev-parse",
+                                       revision + "^{tree}"))
         if tree["returncode"] != 0:
             _refuse(f"the configured Git runner could not read the tree of "
                     f"{revision!r}", category="refused", code="precondition")
@@ -3668,8 +3688,10 @@ class _CausalObserver(_ConfiguredExecution):
         harness = None
         for phase in order:
             if phase == "combined":
+                # 07C: the integration workspace is the deployment's
+                # configured place (it may be bare): the owner kind.
                 answered = self._observation(self._workspace,
-                                             basis["candidate"])
+                                             basis["candidate"], kind="owner")
             elif phase == "base":
                 answered = self._observation(self._line_root, self._base,
                                              adding=harness)
@@ -5792,14 +5814,15 @@ class StageDeployment:
         could have been replaced between the open and the read. It is passed
         through to the child rather than retained.
         """
-        import subprocess as _subprocess
 
         def runner(argv, *, directory):
+            # 07C: host_git spawns it, pinned to the descriptor's own `.git`
+            # directory (a worktree repository); anything else is refused.
             from baton_v12 import host_git
-            answer = _subprocess.run(
-                list(argv), cwd=f"/proc/self/fd/{directory}",
-                pass_fds=(directory,), capture_output=True,
-                timeout=GIT_SECONDS, env=host_git.environment_for(argv))
+            try:
+                answer = host_git.run_at(argv, directory, capture_output=True, timeout=GIT_SECONDS)
+            except host_git.Refused as refused:
+                return {"returncode": 128, "stdout": b"", "stderr": str(refused).encode()}
             return {"returncode": answer.returncode,
                     "stdout": answer.stdout, "stderr": answer.stderr}
 
@@ -6016,10 +6039,10 @@ class StageDeployment:
                     or os.path.lexists(os.path.join(metadata, "commondir"))
                     or os.path.lexists(os.path.join(metadata, "objects", "info", "alternates"))):
                 _refuse("the judgment snapshot must be its own directory and repository")
-            observed = _git_run(("git", "-C", repository, "remote", "get-url", "--all", "origin"))
+            observed = _git_run(_snapshot_argv(repository, "remote", "get-url", "--all", "origin"))
             if observed["returncode"] != 0 or observed["stdout"].splitlines() != [origin]:
                 _refuse("the judgment snapshot belongs to another or ambiguous source")
-            clean = _git_run(("git", "-C", repository, "status", "--porcelain", "--untracked-files=all"))
+            clean = _git_run(_snapshot_argv(repository, "status", "--porcelain", "--untracked-files=all"))
             if clean["returncode"] != 0 or clean["stdout"]:
                 _refuse("the retained judgment snapshot is not clean")
 
@@ -6030,11 +6053,11 @@ class StageDeployment:
                 _refuse("the judgment snapshot has ambiguous preparation state")
             # Recover the old path's clone with an unborn HEAD, but never
             # reinterpret an arbitrary HEAD query failure as an empty clone.
-            head = _git_run(("git", "-C", source, "rev-parse", "--verify", "HEAD"))
+            head = _git_run(_snapshot_argv(source, "rev-parse", "--verify", "HEAD"))
             if head["returncode"] != 0:
-                symbolic = _git_run(("git", "-C", source, "symbolic-ref", "-q", "HEAD"))
-                refs = _git_run(("git", "-C", source, "show-ref", "--verify", "--quiet", symbolic["stdout"].strip()))
-                index = _git_run(("git", "-C", source, "ls-files", "--stage"))
+                symbolic = _git_run(_snapshot_argv(source, "symbolic-ref", "-q", "HEAD"))
+                refs = _git_run(_snapshot_argv(source, "show-ref", "--verify", "--quiet", symbolic["stdout"].strip()))
+                index = _git_run(_snapshot_argv(source, "ls-files", "--stage"))
                 if (symbolic["returncode"] != 0 or not symbolic["stdout"].strip().startswith("refs/heads/")
                         or refs["returncode"] != 1 or index["returncode"] != 0 or index["stdout"]):
                     _refuse("the judgment snapshot HEAD is unresolved and ambiguous")
@@ -6058,7 +6081,7 @@ class StageDeployment:
                         category="refused", code="precondition")
         repository = pending if preparing else source
         for expression, expected in (("HEAD", subject["candidate"]), ("HEAD^{tree}", subject["tree"])):
-            observed = _git_run(("git", "-C", repository, "rev-parse", "--verify", expression))
+            observed = _git_run(_snapshot_argv(repository, "rev-parse", "--verify", expression))
             if observed["returncode"] != 0 or observed["stdout"].strip() != expected:
                 _refuse("the retained judgment snapshot is not the derived candidate")
         owned(repository)
@@ -7942,8 +7965,12 @@ def _git_run(argv, *, input=None):
     import subprocess
 
     from baton_v12 import host_git
-    answer = subprocess.run(list(argv), input=input, capture_output=True, check=False,
-                            timeout=GIT_SECONDS, env=host_git.environment_for(argv))
+    if isinstance(argv, host_git.Command):
+        # 07C: a routed command runs only through host_git, as itself.
+        answer = host_git.run(argv, input=input, capture_output=True, check=False, timeout=GIT_SECONDS)
+    else:
+        answer = subprocess.run(list(argv), input=input, capture_output=True, check=False,
+                                timeout=GIT_SECONDS, env=host_git.environment_for(argv))
     return {"returncode": answer.returncode,
             "stdout": answer.stdout.decode("utf-8", "replace"),
             "stderr": answer.stderr.decode("utf-8", "replace")}
@@ -8159,9 +8186,14 @@ def restoration_launcher(record):
         # Batch D (06O rule A): a restoration's Git runs with Baton's fixed Git
         # environment, as `_git_run` does -- no system, global or HOME config.
         from baton_v12 import host_git
-        child = subprocess.Popen(_GATE + list(argv), stdin=subprocess.PIPE,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 start_new_session=True, env=host_git.environment_for(argv))
+        if isinstance(argv, host_git.Command):
+            # 07C: a routed command is spawned by host_git, under the gate.
+            child = host_git.spawn(argv, prefix=_GATE, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, start_new_session=True)
+        else:
+            child = subprocess.Popen(_GATE + list(argv), stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     start_new_session=True, env=host_git.environment_for(argv))
         try:
             record("group", {"group": os.getpgid(child.pid),
                              "leader": child.pid,
@@ -8384,8 +8416,12 @@ def _export_run(argv, *, directory):
     import subprocess
 
     from baton_v12 import host_git
-    answer = subprocess.run(list(argv), cwd=directory, capture_output=True,
-                            check=False, timeout=GIT_SECONDS, env=host_git.environment_for(argv))
+    if isinstance(argv, host_git.Command):
+        # 07C: a routed command carries its own directory and pins.
+        answer = host_git.run(argv, capture_output=True, check=False, timeout=GIT_SECONDS)
+    else:
+        answer = subprocess.run(list(argv), cwd=directory, capture_output=True,
+                                check=False, timeout=GIT_SECONDS, env=host_git.environment_for(argv))
     return {"returncode": answer.returncode, "stdout": answer.stdout,
             "stderr": answer.stderr}
 
@@ -9428,8 +9464,9 @@ class PreparationResolver:
     def harness_digest(self, accepted, line):
         from baton_v12.contracts import digest_of_bytes
 
-        answer = _export_run(["git", "show", accepted["evidence"]["head"] + ":harness.py"],
-                             directory=review_cycles.line_git(line["line_path"]) or line["source_path"])
+        place = review_cycles.line_git(line["line_path"]) or line["source_path"]
+        answer = _export_run(_kind_argv("worktree", place, "show", accepted["evidence"]["head"] + ":harness.py"),
+                             directory=place)
         if answer["returncode"] != 0:
             _refuse("the accepted candidate has no preparation harness.py", category="refused", code="precondition")
         return digest_of_bytes(answer["stdout"])

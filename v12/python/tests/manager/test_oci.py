@@ -241,8 +241,9 @@ class TheVectorsAreClosedAndOrdered(Configured):
                 # 05R: 55 WITH THE TWO SCRATCH BINDS every execution start now
                 # carries (the attempt scratch and the verifier's temp), which
                 # are asserted exactly; the rest is still the 51.
-                self.assertEqual(len(argv), 55)
-                self.assertEqual(len(scratch_fixture.without(argv)), 51)
+                # Job 063: 56 and 52 with Docker's own `--init`.
+                self.assertEqual(len(argv), 56)
+                self.assertEqual(len(scratch_fixture.without(argv)), 52)
                 self.assertEqual(
                     len([one for one in argv if one == "--tmpfs"]),
                     len(source_boundary.SCRATCH_MOUNTS) + 1)
@@ -276,6 +277,19 @@ class TheVectorsAreClosedAndOrdered(Configured):
         self.assertEqual(argv[argv.index("--network") + 1], "none")
         self.assertEqual(argv[argv.index("--user") + 1], shared)
         self.assertEqual(argv[argv.index("--cap-drop") + 1], "ALL")
+
+    def test_docker_init_is_pid_1_in_every_posture(self):
+        """Job 063: `docker stop` ended a worker only at its timeout (137)
+        because Python as PID 1 ignored SIGTERM. Docker's own init forwards
+        it, so every started container carries `--init` exactly once, before
+        the image."""
+        for posture, group in (("execution", self.group), ("consent", None)):
+            with self.subTest(posture=posture):
+                argv = run_vector("docker", image_digest=IMAGE, labels=LABELS,
+                                  assignment_roots=ROOTS, posture=posture,
+                                  workspace_group=group, name="baton-op-1")
+                self.assertEqual(argv.count("--init"), 1, argv)
+                self.assertLess(argv.index("--init"), argv.index(IMAGE))
 
     def test_the_labels_are_the_frozen_contracts_own_set_in_its_own_order(self):
         argv = run_vector("docker", image_digest=IMAGE, labels=LABELS,

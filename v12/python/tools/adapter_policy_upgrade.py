@@ -126,7 +126,7 @@ def qualify(worker, source, build):
     evidence = images.qualify(worker, source, build)
     dep = worker["deployment"]
     operand = probe_operand(worker)
-    answer = images.installed_worker._docker("docker", "run", "--rm", "--pull=never", "--network=none", "--read-only",
+    answer = images.installed_worker._docker("docker", "run", "--rm", "--init", "--pull=never", "--network=none", "--read-only",
         "--cap-drop=ALL", "--security-opt=no-new-privileges", "--entrypoint", "python3", dep["image_digest"],
         "-I", "-B", "-c", IMAGE_PROBE, operand)
     if answer.strip() != dep["adapter_digest"].encode("ascii"):

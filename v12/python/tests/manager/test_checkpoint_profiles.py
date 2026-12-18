@@ -7,10 +7,16 @@ from baton_v12.checkpoint_profiles import (GitCheckpointProfile, checkpoint_ref,
                                            clean_vector, diff_vector,
                                            reset_vector, status_vector,
                                            tree_vector, update_ref_vector)
+from baton_v12 import host_git
 from baton_v12.source_profiles import ProfileRefusal
 
 
 BASE = "a" * 40
+
+
+from tests.host_git_support import spawn as _spawn, words as _words  # noqa: E402  (07C)
+
+
 HEAD = "b" * 40
 TREE = "c" * 40
 
@@ -20,6 +26,7 @@ class CheckpointProfile(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.repository = os.path.join(self.temporary.name, "repository")
         os.mkdir(self.repository)
+        os.mkdir(os.path.join(self.repository, ".git"))  # 07C: a worktree repository has its own .git
         self.commands = []
 
     def tearDown(self):
@@ -27,23 +34,23 @@ class CheckpointProfile(unittest.TestCase):
 
     def runner(self, argv):
         self.commands.append(argv)
-        if argv == tuple(status_vector(self.repository)):
+        if argv == (status_vector(self.repository)):
             stdout = ""
-        elif argv == tuple(["git", "-C", self.repository, "rev-parse",
-                            "--verify", "HEAD"]):
+        elif argv == (host_git.worktree(self.repository, "rev-parse",
+                                             "--verify", "HEAD")):
             stdout = HEAD + "\n"
-        elif argv == tuple(tree_vector(self.repository)):
+        elif argv == (tree_vector(self.repository)):
             stdout = TREE + "\n"
-        elif argv == tuple(diff_vector(self.repository, BASE, HEAD)):
+        elif argv == (diff_vector(self.repository, BASE, HEAD)):
             stdout = "a.txt\x00z.txt\x00"
-        elif argv == tuple(update_ref_vector(
+        elif argv == (update_ref_vector(
                 self.repository, checkpoint_ref("line-1", 1), HEAD)):
             stdout = ""
-        elif argv == tuple(["git", "-C", self.repository, "rev-parse",
-                            "--verify",
-                            checkpoint_ref("line-1", 1) + "^{commit}"]):
+        elif argv == (host_git.worktree(self.repository, "rev-parse",
+                                             "--verify",
+                                             checkpoint_ref("line-1", 1) + "^{commit}")):
             stdout = HEAD + "\n"
-        elif argv == tuple(tree_vector(
+        elif argv == (tree_vector(
                 self.repository, checkpoint_ref("line-1", 1))):
             stdout = TREE + "\n"
         else:
@@ -58,21 +65,21 @@ class CheckpointProfile(unittest.TestCase):
         self.assertEqual(evidence["head"], HEAD)
         self.assertEqual(evidence["tree"], TREE)
         self.assertEqual(evidence["paths"], ["a.txt", "z.txt"])
-        self.assertIn(tuple(update_ref_vector(
+        self.assertIn((update_ref_vector(
             self.repository, checkpoint_ref("line-1", 1), HEAD)),
             self.commands)
 
     def test_checkpoint_refs_are_reserved_and_revision_vectors_are_unambiguous(self):
         reference = checkpoint_ref("line-1", 7)
         self.assertEqual(reference, "refs/baton/checkpoints/line-1/7")
-        self.assertEqual(tree_vector(self.repository, reference)[-1],
+        self.assertEqual(tree_vector(self.repository, reference).argv[-1],
                          reference + "^{tree}")
         with self.assertRaises(ProfileRefusal):
             update_ref_vector(self.repository, "refs/heads/main", HEAD)
 
     def test_dirty_candidate_refuses_before_ref_retention(self):
         def dirty(argv):
-            if argv == tuple(status_vector(self.repository)):
+            if argv == (status_vector(self.repository)):
                 return {"returncode": 0, "stdout": "?? untracked\x00",
                         "stderr": ""}
             self.fail(f"unexpected command after dirty status: {argv!r}")
@@ -96,7 +103,7 @@ class CheckpointProfile(unittest.TestCase):
                 arguments, check=True, text=True, capture_output=True).stdout.strip()
 
         def runner(argv):
-            completed = subprocess.run(argv, text=True, capture_output=True)
+            completed = _spawn(argv, text=True, capture_output=True)
             return {"returncode": completed.returncode,
                     "stdout": completed.stdout, "stderr": completed.stderr}
 
@@ -190,7 +197,7 @@ class RestoringOneCheckoutToItsRetainedCheckpoint(unittest.TestCase):
     def runner(self, argv):
         """The deployment's command seam. NOT named `run`: that is
         `TestCase.run`, and shadowing it makes the case call itself."""
-        answer = subprocess.run(list(argv), capture_output=True, text=True,
+        answer = _spawn(argv, capture_output=True, text=True,
                                 env=self.environment, timeout=30)
         return {"returncode": answer.returncode, "stdout": answer.stdout,
                 "stderr": answer.stderr}
@@ -284,25 +291,29 @@ class RestoringOneCheckoutToItsRetainedCheckpoint(unittest.TestCase):
         nominated = os.stat(self.repository)
 
         def recording(argv):
-            self.assertEqual(tuple(argv[:2]), ("git", "-C"), argv)
+            words = _words(argv)  # 07C: a host_git worktree Command, `git -C <place> ...`
+            self.assertEqual((argv.kind, words[:2]), ("worktree", ("git", "-C")), argv)
             # The descriptor must still be open at the receiving boundary.
-            addressed = os.stat(argv[2])
+            addressed = os.stat(words[2])
             self.assertEqual((addressed.st_dev, addressed.st_ino),
                              (nominated.st_dev, nominated.st_ino), argv)
-            self.assertNotIn(sibling, argv)
-            seen.append(tuple(argv))
+            self.assertNotIn(sibling, words)
+            seen.append(words)
             return real(argv)
 
         self.profile = GitCheckpointProfile(recording)
         self.dirty()
         self.profile.restore_checkpoint(self.repository, self.evidence)
         self.assertTrue(seen)
-        for argv in seen:
-            self.assertEqual(argv[:2], ("git", "-C"), argv)
-            self.assertNotIn(sibling, argv)
+        for words in seen:
+            self.assertEqual(words[1], "-C", words)
+            self.assertNotIn(sibling, words)
+        # The held descriptor is closed now, so the vectors are matched by their
+        # place and operation words (07C: host_git refuses a closed name).
         target = seen[0][2]
-        self.assertIn(tuple(reset_vector(target, self.evidence["head"])), seen)
-        self.assertIn(tuple(clean_vector(target)), seen)
+        tails = {words[2:] for words in seen}
+        self.assertIn((target, "reset", "--hard", self.evidence["head"], "--"), tails)
+        self.assertIn((target, "clean", "-f", "-d", "-x", "--"), tails)
         self.assertEqual(
             open(os.path.join(sibling, "retained.txt")).read(),
             "immutable sibling custody\n")
@@ -381,7 +392,7 @@ class RestoringOneCheckoutToItsRetainedCheckpoint(unittest.TestCase):
 
         def substituting(argv):
             answer = real(argv)
-            if "reset" in argv and not os.path.lexists(moved):
+            if "reset" in _words(argv) and not os.path.lexists(moved):
                 os.rename(self.repository, moved)
                 os.symlink(outside, self.repository)
             return answer
@@ -441,8 +452,8 @@ class TheSupplementDeliversABaseTheSourceDoesNotHold(unittest.TestCase):
         self.commands = []
 
         def runner(argv):
-            self.commands.append(tuple(argv))
-            completed = subprocess.run(argv, text=True, capture_output=True)
+            self.commands.append(_words(argv))
+            completed = _spawn(argv, text=True, capture_output=True)
             return {"returncode": completed.returncode,
                     "stdout": completed.stdout, "stderr": completed.stderr}
 
@@ -568,7 +579,7 @@ class TheSupplementDeliversABaseTheSourceDoesNotHold(unittest.TestCase):
         real = self.runner
 
         def lying(argv):
-            if "--verify" in argv and "--quiet" in argv:
+            if "--verify" in _words(argv) and "--quiet" in _words(argv):
                 return {"returncode": 1, "stdout": None, "stderr": []}
             return real(argv)
 
@@ -677,8 +688,8 @@ class RetainedProposalShallowLine(unittest.TestCase):
         self.ancestor = self.git('-C', str(self.source), 'rev-parse', 'HEAD^')
 
     def runner(self, argv):
-        self.commands.append(tuple(argv))
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        self.commands.append(_words(argv))
+        done = _spawn(argv, capture_output=True, text=True, timeout=30)
         return dict(returncode=done.returncode, stdout=done.stdout, stderr=done.stderr)
 
     def git(self, *args):
@@ -722,8 +733,9 @@ class RetainedProposalShallowLine(unittest.TestCase):
         self.commands.clear()
         def reject(argv):
             # Exercise Git's actual exit-zero rejection, not a fabricated result.
-            if 'fetch' in argv:
-                argv = tuple(word for word in argv if word != '--update-shallow')
+            if 'fetch' in _words(argv):
+                words = _words(argv)  # 07C: the bare proposal store's command, rebuilt without the flag
+                argv = host_git.bare(words[2], *(word for word in words[3:] if word != '--update-shallow'))
                 answer = self.runner(argv)
                 self.assertEqual(answer['returncode'], 0)
                 self.assertIn('shallow roots are not allowed to be updated', answer['stderr'])
@@ -737,8 +749,9 @@ class RetainedProposalShallowLine(unittest.TestCase):
         self.proposal(False)
         self.commands.clear()
         def wrong(argv):
-            if 'fetch' in argv:
-                argv = (*argv[:-1], self.ancestor + ':refs/heads/base')
+            if 'fetch' in _words(argv):
+                words = _words(argv)
+                argv = host_git.bare(words[2], *words[3:-1], self.ancestor + ':refs/heads/base')
             return self.runner(argv)
         with self.assertRaisesRegex(ProfileRefusal, 'refs/heads/base.*declared base'):
             self.verify(wrong)
@@ -784,7 +797,7 @@ class RecoveryIgnoredOutput(unittest.TestCase):
         self.repo = self.root / 'line'
         self.repo.mkdir()
         def run(argv):
-            done = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+            done = _spawn(argv, capture_output=True, text=True, timeout=30)
             return dict(returncode=done.returncode, stdout=done.stdout, stderr=done.stderr)
         self.profile = GitCheckpointProfile(run)
         def git(*args):
@@ -898,6 +911,184 @@ class HostGitRunsWithBatonsFixedEnvironment(unittest.TestCase):
         self.assertIsNotNone(host_git.environment_for(("git", "-C", "/x", "status")))
         self.assertIsNotNone(host_git.environment_for(("env", "GIT_CONFIG_NOSYSTEM=1", "git", "status")))
         self.assertIsNone(host_git.environment_for(("python3", "-m", "pytest")))
+
+    def _enclosed_line(self, root):
+        """`outer` (a real repository with a commit) holding `outer/line`, a
+        line repository whose `.git` is missing."""
+        outer = os.path.join(os.path.realpath(root), "outer")
+        line = os.path.join(outer, "line")
+        os.makedirs(line)
+        subprocess.run(["git", "init", "-q", outer], check=True)
+        subprocess.run(["git", "-C", outer, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                        "--allow-empty", "-m", "enclosing"], check=True)
+        # The defect: plain `git -C` discovers the enclosing repository.
+        self.assertEqual(subprocess.run(["git", "-C", line, "rev-parse", "HEAD"], capture_output=True).returncode, 0)
+        return outer, line
+
+    @staticmethod
+    def _production_runner(argv):
+        """The production Git runner itself (`stage_execution._git_run`)."""
+        from tools import stage_execution
+        return stage_execution._git_run(argv)
+
+    def test_a_line_repository_without_its_git_is_refused_never_the_enclosing_one(self):
+        """07C: the production checkpoint reader refuses a nested line whose
+        `.git` is missing, and one whose root holds BARE-SHAPED worker files
+        (HEAD, objects/, refs/, config), and never answers `outer`'s commit."""
+        from baton_v12 import host_git
+        with tempfile.TemporaryDirectory() as root:
+            outer, line = self._enclosed_line(root)
+            profile = GitCheckpointProfile(self._production_runner)
+            with self.assertRaisesRegex(ProfileRefusal, "no .git directory of its own"):
+                profile.freeze(line, line_id="line-1", revision=1, declared_base=BASE)
+            # A worker's files at the root, shaped as a bare repository (a valid
+            # one, with a planted config), are still not the line's `.git`.
+            subprocess.run(["git", "init", "-q", "--bare", line], check=True)
+            with open(os.path.join(line, "config"), "a") as config:
+                config.write("[core]\n\tfsmonitor = touch " + os.path.join(root, "ran") + "\n")
+            with self.assertRaisesRegex(ProfileRefusal, "no .git directory of its own"):
+                profile.freeze(line, line_id="line-1", revision=1, declared_base=BASE)
+            # A gitfile or a link is not a `.git` directory either.
+            for planted in ("file", "link"):
+                place = os.path.join(line, ".git")
+                if planted == "file":
+                    with open(place, "w") as gitfile:
+                        gitfile.write("gitdir: " + os.path.join(outer, ".git") + "\n")
+                else:
+                    os.symlink(os.path.join(outer, ".git"), place)
+                with self.assertRaises(host_git.Refused):
+                    host_git.worktree(line, "rev-parse", "HEAD")
+                os.unlink(place)
+            self.assertFalse(os.path.exists(os.path.join(root, "ran")))
+
+    def test_every_production_line_reader_refuses_both_shapes(self):
+        """07C: each production reader of Baton's line repository -- the
+        candidate diff (`job_finish`), the ordinary integration proof, the
+        failed-turn head (`failure_analysis.baton_candidate`), authoring
+        attribution, publication correspondence and the deployment's
+        descriptor-based bundle reader -- refuses a nested line with no `.git`
+        and one whose root is a bare-shaped worker tree; none answers `outer`."""
+        from baton_v12 import host_git
+        from baton_v12.contracts import ContractRefusal
+        from unittest import mock
+        from baton_v12.integration import ordinary_proof
+        from baton_v12.job_manager import failure_analysis
+        from tools import authoring_baseline, integration_bundle, job_finish, publication_ports, stage_execution
+        with tempfile.TemporaryDirectory() as root:
+            outer, line = self._enclosed_line(root)
+            for shape in ("missing", "bare-shaped"):
+                if shape == "bare-shaped":
+                    subprocess.run(["git", "init", "-q", "--bare", line], check=True)
+                self.assertIsNone(job_finish._line_git(line, "rev-parse", "HEAD"), shape)
+                self.assertIsNone(ordinary_proof._git(ordinary_proof._Line(line), "rev-parse", "HEAD"), shape)
+                with self.assertRaisesRegex(authoring_baseline.SupervisorRefusal, "no .git directory of its own"):
+                    authoring_baseline._git_read(line, "cat-file", "commit", "HEAD")
+                with self.assertRaisesRegex(ContractRefusal, "no .git directory of its own"):
+                    publication_ports._baton_line_head(self._production_runner, line)
+                # The failed-turn head, through `baton_candidate` itself (only the
+                # record lookup is stubbed: it names this line repository).
+                with mock.patch.object(failure_analysis, "baton_line_repository",
+                                       return_value=({"declared_base": BASE}, line)):
+                    with self.assertRaisesRegex(ContractRefusal, "names no commit: .*no .git of its own"):
+                        failure_analysis.baton_candidate(None, "attempt-1", 1)
+                # The descriptor reader the deployment wires into the bundle
+                # producer (`StageDeployment.integration_object_runner`).
+                reader = stage_execution.StageDeployment.integration_object_runner.fget(None)
+                directory = os.open(line, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    answer = reader(integration_bundle.tree_vector(HEAD), directory=directory)
+                finally:
+                    os.close(directory)
+                self.assertEqual((answer["returncode"], answer["stdout"]), (128, b""), shape)
+                self.assertIn(b"no .git directory of its own", answer["stderr"], shape)
+
+    def test_a_valid_bare_owner_target_resolves_its_commit(self):
+        """07C: the owner's repository may be bare; `owner()` opens it AS
+        ITSELF, so `job finish --commit` and the integration proof resolve a
+        commit there, while a plain directory inside a repository is not
+        taken for the enclosing one."""
+        from baton_v12.integration import ordinary_proof
+        from tools import job_finish
+        with tempfile.TemporaryDirectory() as root:
+            outer, line = self._enclosed_line(root)
+            target = os.path.join(os.path.realpath(root), "target.git")
+            subprocess.run(["git", "clone", "-q", "--bare", outer, target], check=True)
+            head = subprocess.run(["git", "-C", outer, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+            self.assertEqual(job_finish.full_commit(target, head[:12]), head)
+            self.assertEqual(ordinary_proof.target_commit(target, head)["commit"], head)
+            self.assertIsNone(job_finish.full_commit(line, head[:12]))
+
+    def test_every_kind_pins_its_target_and_sets_the_ceiling(self):
+        """07C: worktree/bare/owner/fresh name their target explicitly; each
+        sets GIT_CEILING_DIRECTORIES, so nothing above the target is ever
+        opened. Only a host_git Command runs: no argv, whatever its shape."""
+        from baton_v12 import host_git
+        with tempfile.TemporaryDirectory() as root:
+            outer, line = self._enclosed_line(root)
+            # owner(): the owner's repository AT the directory, never above it.
+            asked = host_git.run(host_git.owner(line, "rev-parse", "HEAD"), capture_output=True)
+            self.assertNotEqual(asked.returncode, 0)
+            self.assertEqual(dict(host_git.owner(line, "status").env), {"GIT_CEILING_DIRECTORIES": outer})
+            # bare(): a store Baton made bare is opened as itself.
+            with self.assertRaises(host_git.Refused):
+                host_git.bare(os.path.join(outer, "missing.git"), "rev-parse")
+            store = os.path.join(outer, "store.git")
+            host_git.run(host_git.fresh("init", "-q", "--bare", store), check=True)
+            command = host_git.bare(store, "rev-parse", "--git-dir")
+            self.assertEqual(dict(command.env), {"GIT_DIR": store, "GIT_CEILING_DIRECTORIES": outer})
+            self.assertEqual(host_git.run(command, capture_output=True, text=True).stdout.strip(), store)
+            # worktree(): pinned to its own `.git`.
+            host_git.run(host_git.fresh("init", "-q", line), check=True)
+            command = host_git.worktree(line, "rev-parse", "--show-toplevel", "--git-dir")
+            self.assertEqual(dict(command.env), {"GIT_DIR": os.path.join(line, ".git"), "GIT_WORK_TREE": line,
+                                                 "GIT_CEILING_DIRECTORIES": outer})
+            shown = host_git.run(command, capture_output=True, text=True)
+            self.assertEqual(shown.stdout.split(), [line, os.path.join(line, ".git")])
+            # fresh(): init and clone only.
+            with self.assertRaises(host_git.Refused):
+                host_git.fresh("-C", line, "status")
+
+    def test_only_a_host_git_command_runs_whatever_an_argv_looks_like(self):
+        """07C round 3 (review r2 item 2 and its security concern): `run`,
+        `spawn` and `run_at` accept only a Command host_git built -- never a
+        list or tuple, however it is spelled -- and a descriptor's command runs
+        only through `run_at`, so its `.git` check and ceiling cannot be
+        skipped. A Command is opaque: it cannot be made, changed or turned
+        back into words to run elsewhere."""
+        from baton_v12 import host_git
+        with tempfile.TemporaryDirectory() as root:
+            outer, line = self._enclosed_line(root)
+            for argv in (["env", "git", "-C", line, "rev-parse", "--show-toplevel"],
+                         ("git", "-C", line, "status"), ["/usr/bin/env", "-i", "git", "status"]):
+                with self.assertRaisesRegex(host_git.Refused, "never an argv"):
+                    host_git.run(argv, capture_output=True)
+                with self.assertRaisesRegex(host_git.Refused, "never an argv"):
+                    host_git.spawn(argv)
+                with self.assertRaisesRegex(host_git.Refused, "run_at runs only"):
+                    host_git.run_at(argv, 0)
+            # A linked worktree at `line` (a gitfile): `here` through `run`, with
+            # or without a cwd, is refused before anything runs.
+            subprocess.run(["git", "-C", outer, "worktree", "add", "-q", os.path.join(root, "linked")], check=True)
+            for options in ({}, {"cwd": os.path.join(root, "linked")}):
+                with self.assertRaisesRegex(host_git.Refused, "only through host_git.run_at"):
+                    host_git.run(host_git.here("rev-parse", "--show-toplevel"), capture_output=True, **options)
+            with self.assertRaisesRegex(host_git.Refused, "its own environment and directory"):
+                host_git.run(host_git.owner(outer, "status"), cwd=line)
+            with self.assertRaisesRegex(host_git.Refused, "run_at runs only"):
+                host_git.run_at(host_git.owner(outer, "status"), 0)
+            # Opaque: not built outside host_git, not changed, not words.
+            command = host_git.owner(outer, "status")
+            with self.assertRaises(TypeError):
+                host_git.Command(object(), "owner", ("git", "status"), {}, outer)
+            with self.assertRaises(AttributeError):
+                command.env = ()
+            for unwrap in (tuple, list, iter):
+                with self.assertRaises(TypeError):
+                    unwrap(command)
+            with self.assertRaises(TypeError):
+                command[0]
+            with self.assertRaises(host_git.Refused):
+                host_git.environment_for(command)
 
     def test_a_line_without_batons_repository_is_refused_with_its_fix(self):
         """06O rule D: a pre-06O line (no `baton-line`) is never opened by host

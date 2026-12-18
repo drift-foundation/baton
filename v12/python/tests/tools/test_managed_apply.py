@@ -655,9 +655,13 @@ sys.exit(integration_entry.main(launch_place=launch, command_root=command, event
                 failure_patch.start()
                 self.addCleanup(failure_patch.stop)
             forbidden = []
+            from baton_v12 import host_git as fixed_git
+
             def host_git(argv, **kwargs):
-                if not argv or argv[0] != "git" or "merge" in argv:
-                    forbidden.append(list(argv))
+                # 07C: a host_git Command; its words are read, never run here.
+                words = (argv.argv if isinstance(argv, fixed_git.Command) else tuple(argv))
+                if not words or not fixed_git.is_git(argv) or "merge" in words:
+                    forbidden.append(list(words))
                     raise AssertionError("managed coordinator attempted a merge or harness")
                 return _git_run(argv, **kwargs)
             host_patch = mock.patch.object(stage_fixture.stage_execution, "_git_run", host_git)

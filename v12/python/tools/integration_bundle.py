@@ -66,6 +66,7 @@ import os
 import shutil
 import stat
 
+from baton_v12 import host_git
 from baton_v12.checkpoint_profiles import GIT_PROFILE
 from baton_v12.contracts import (ContractRefusal, canonical_text, check_relative_path, digest,
                                  digest_of_bytes)
@@ -231,32 +232,34 @@ def _repository(place, what):
 # NO REPOSITORY OPERAND IN ANY VECTOR. Where the command runs is the
 # descriptor's business, and a word that named the repository would put the
 # pathname back into the one place this module removed it from.
-_GIT = ["git", "--no-optional-locks"]
+# 07C: built by host_git (`here`): GIT_DIR=.git and GIT_WORK_TREE=. of the
+# descriptor's repository, which `host_git.run_at` checks is a real `.git`.
+_GIT = ("--no-optional-locks",)
 
 
 def tree_vector(revision):
     """The tree one reviewed revision names."""
-    return _GIT + ["rev-parse", "--verify",
-                   f"{check_declared_base(revision)}^{{tree}}"]
+    return host_git.here(*_GIT, "rev-parse", "--verify",
+                         f"{check_declared_base(revision)}^{{tree}}")
 
 
 def entry_vector(tree, path):
     """One path's entry in one tree, or nothing at all."""
-    return _GIT + ["ls-tree", "--full-tree", "-z", check_declared_base(tree),
-                   "--", _relative(path)]
+    return host_git.here(*_GIT, "ls-tree", "--full-tree", "-z", check_declared_base(tree),
+                         "--", _relative(path))
 
 
 def size_vector(name):
-    return _GIT + ["cat-file", "-s", check_declared_base(name)]
+    return host_git.here(*_GIT, "cat-file", "-s", check_declared_base(name))
 
 
 def content_vector(name):
-    return _GIT + ["cat-file", "blob", check_declared_base(name)]
+    return host_git.here(*_GIT, "cat-file", "blob", check_declared_base(name))
 
 
 def _run(runner, directory, argv, what):
     """One bounded read, with the runner's answer proved before it is used."""
-    answer = runner(tuple(argv), directory=directory)
+    answer = runner(argv if isinstance(argv, host_git.Command) else tuple(argv), directory=directory)
     if type(answer) is not dict or set(answer) != {"returncode", "stdout",
                                                    "stderr"}:
         _refuse(f"the Git runner's {what} answer has the closed "
@@ -1571,20 +1574,21 @@ def compose_preparation_input(destination, *, request, runner, repository,
                 category="refused", code="operation-collision")
     os.mkdir(export, STAGING_DIR)
     try:
-        _run(runner, export, ("git", "init", "--quiet", "--bare", export),
+        # 07C: the export store is bare and Baton made it here.
+        _run(runner, export, host_git.fresh("init", "--quiet", "--bare", export),
              "the private export store")
-        _run(runner, export, ("git", "-C", export, "fetch", "--quiet",
-                              held, "+refs/*:refs/line/*"),
+        _run(runner, export, host_git.bare(export, "fetch", "--quiet",
+                                           held, "+refs/*:refs/line/*"),
              "reading the retained line")
         for name, revision in zip(("base", "candidate", "target"), revisions):
             _run(runner, export,
-                 ("git", "-C", export, "update-ref",
-                  "refs/accepted/" + name, revision),
+                 host_git.bare(export, "update-ref",
+                               "refs/accepted/" + name, revision),
                  f"naming the accepted {name}")
         exported = _run(runner, export,
-                        ("git", "-C", export, "bundle", "create", "-",
-                         "refs/accepted/base", "refs/accepted/candidate",
-                         "refs/accepted/target"),
+                        host_git.bare(export, "bundle", "create", "-",
+                                      "refs/accepted/base", "refs/accepted/candidate",
+                                      "refs/accepted/target"),
                         "the accepted object export")
     finally:
         shutil.rmtree(export, ignore_errors=True)

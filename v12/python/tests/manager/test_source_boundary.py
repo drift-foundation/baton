@@ -1646,3 +1646,135 @@ def _memory_backed_directory(case):
         "no memory-backed directory is available to prove the refusal "
         "against; this host has neither a tmpfs /dev/shm nor a tmpfs "
         "temporary directory")
+
+
+class HostGitIsTheOnlyGitSpawner(unittest.TestCase):
+    """07C (owner rule 2026-12-18): `baton_v12.host_git` is the ONLY module
+    that builds or spawns a Git command; every other module asks it for a
+    `worktree`/`bare`/`owner`/`fresh`/`here` Command, which only `host_git.run`
+    / `spawn` / `run_at` accept. This scan is the safety net behind that
+    construction: in `src/` and `tools/` outside host_git, every Git spawn SITE
+    is counted -- an argv list, tuple or call whose first operand is Git
+    (`git`, `/usr/bin/git`, a name bound to it, or `env`/`/usr/bin/env` with any
+    flags and assignments before it), `which("git")`, or a name bound to "git".
+
+    REMAINING maps each not-yet-routed module to its EXACT site count: a module
+    above its count fails, one below must lower its count, and an unlisted
+    module with any site fails."""
+
+    ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    ALLOWED = {"src/baton_v12/host_git.py"}
+    REMAINING = {
+        # module: exact spawn-site count (07C round 3; the owner splits the rest)
+        "src/baton_v12/integration/git_profile.py": 19,     # preparation stores, the dedicated target
+        "src/baton_v12/job_manager/run_replacement.py": 2,  # review K: the nominated source
+        "src/baton_v12/source_profiles/checkout.py": 3,     # plan vectors built before the clone exists
+        "tools/bootstrap.py": 7,                            # review 10: mirror reads
+        "tools/build_stamp.py": 3,                          # the developer checkout (owner)
+        "tools/creation_ports.py": 2,                       # review K: the nominated source
+        "tools/dogfood_operator.py": 8,                     # dogfood fixture repositories
+        "tools/landlock_sweep.py": 4,                       # the developer checkout (owner)
+        "tools/owner_phase_start.py": 1,                    # review C-d: the review clone
+        "tools/pool_apply.py": 1,                           # review 10: the target head read
+        "tools/private_verifier_source.py": 4,              # verifier base materialization
+        "tools/release.py": 4,                              # the developer checkout, the release clone
+        "tools/source_identity.py": 1,                      # the developer checkout (owner)
+    }
+    # Profile WORDS, not commands.
+    WORDS = {"GIT_PROFILE"}
+
+    @classmethod
+    def spawns(cls, text, named=frozenset()):
+        """The (line, why) of every Git spawn site the scan finds in `text`."""
+        import ast
+
+        def program(node, name):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                return node.value == name or node.value.endswith("/" + name)
+            return name == "git" and (isinstance(node, ast.Name) and node.id in named
+                                      or isinstance(node, ast.Attribute) and node.attr in named)
+
+        def runs_git(operands):
+            """`operands` (an argv's words, or a call's positional arguments)
+            start Git directly or under `env` with flags/assignments first."""
+            operands = list(operands)
+            if not operands:
+                return False
+            if program(operands[0], "git"):
+                return True
+            if not program(operands[0], "env"):
+                return False
+            operand_of = False
+            for one in operands[1:]:
+                if operand_of:          # the operand of env's -u/-C/-S
+                    operand_of = False
+                    continue
+                if program(one, "git"):
+                    return True
+                if isinstance(one, ast.Constant) and isinstance(one.value, str) \
+                        and (one.value.startswith("-") or "=" in one.value):
+                    operand_of = one.value in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string")
+                    continue
+                if isinstance(one, (ast.Starred, ast.Name, ast.Attribute, ast.JoinedStr)):
+                    continue
+                return False
+            return False
+
+        tree = ast.parse(text)
+        compared = {id(one) for node in ast.walk(tree) if isinstance(node, ast.Compare)
+                    for one in node.comparators}
+        found = []
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.List, ast.Tuple)) and id(node) not in compared and runs_git(node.elts):
+                found.append((node.lineno, "argv"))
+            elif isinstance(node, ast.Call) and runs_git(node.args):
+                found.append((node.lineno, "call"))
+            elif isinstance(node, ast.Assign) and program(node.value, "git") and isinstance(node.value, ast.Constant) \
+                    and not any(getattr(one, "id", None) in cls.WORDS for one in node.targets):
+                found.append((node.lineno, "name"))
+        return found
+
+    def scan(self):
+        import ast
+        sources = {}
+        for top in ("src", "tools"):
+            for directory, _subdirectories, names in os.walk(os.path.join(self.ROOT, top)):
+                for name in names:
+                    if name.endswith(".py"):
+                        place = os.path.join(directory, name)
+                        with open(place, encoding="utf-8") as handle:
+                            sources[os.path.relpath(place, self.ROOT)] = handle.read()
+        named = set()
+        for text in sources.values():
+            for node in ast.walk(ast.parse(text)):
+                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) \
+                        and isinstance(node.value.value, str) \
+                        and (node.value.value == "git" or node.value.value.endswith("/git")):
+                    named.update(one.id for one in node.targets if isinstance(one, ast.Name) and one.id not in self.WORDS)
+        return {relative: hits for relative, text in sources.items()
+                if relative not in self.ALLOWED and (hits := self.spawns(text, frozenset(named)))}
+
+    def test_only_host_git_spawns_git(self):
+        counted = {relative: len(hits) for relative, hits in self.scan().items()}
+        unrouted = {relative: hits for relative, hits in self.scan().items() if relative not in self.REMAINING}
+        self.assertEqual(unrouted, {}, "build every Git command with baton_v12.host_git (worktree/bare/owner/fresh/here)")
+        changed = {relative: (allowed, counted.get(relative, 0)) for relative, allowed in self.REMAINING.items()
+                   if counted.get(relative, 0) != allowed}
+        self.assertEqual(changed, {}, "REMAINING is exact (allowed, found): a module above its count spawns Git "
+                                      "outside host_git; one below must lower its count (or leave REMAINING at 0)")
+
+    def test_the_scan_finds_every_spelling(self):
+        for text in ('subprocess.run(["git", "-C", place, "status"])', 'runner(("git", "show"))',
+                     'X = ["env", "GIT_DIR=/x", "git", "status"]', 'shutil.which("git")',
+                     'TOOL = "g" "it"', 'run(["/usr/bin/git", "status"])',
+                     'run(["/usr/bin/env", "git", "-C", inner, "rev-parse"])',
+                     'run(["env", "-i", "-u", "GIT_DIR", "git", "status"])', 'run(["env", *flags, "git", "status"])',
+                     '_ran("git", "--git-dir", store, "rev-parse")', 'os.execvp("git", ["git", "status"])',
+                     'run(["/usr/bin/env", "PATH=/bin", "/usr/bin/git", "log"])'):
+            self.assertTrue(self.spawns(text), text)
+        self.assertTrue(self.spawns('run([bootstrap.REPOSITORY_COMMAND, "-C", t])', frozenset({"REPOSITORY_COMMAND"})))
+        self.assertTrue(self.spawns('run([TOOL, "-C", where, "rev-parse"])', frozenset({"TOOL"})))
+        self.assertEqual(len(self.spawns('a = ["git", "x"]\nb = ("git", "y")\n_ran("git", "z")')), 3)
+        for text in ('profile in ("git", "git-line")', 'GIT_PROFILE = "git"', 'host_git.worktree(place, "status")',
+                     'run(["env", "python3", "git"])', 'run(["python3", "-m", "pytest"])'):
+            self.assertFalse(self.spawns(text), text)

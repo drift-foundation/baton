@@ -31,17 +31,32 @@ def _git(repository, *argv):
     replacement disabled twice over: the `--no-replace-objects` option and
     `GIT_NO_REPLACE_OBJECTS`. Every inherited `GIT_*` variable is dropped first,
     so no ambient directory, index or object-store override reaches the read.
+
+    07C: built and run by host_git with the repository's KIND named (`_argv`);
+    a repository that is not that kind answers None, never another repository.
     """
     from .. import host_git
-    environment = host_git.environment(GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
-    done = subprocess.run(["git", "--no-replace-objects", "-C", repository, *argv], env=environment,
-                          capture_output=True, text=True, timeout=60)
-    return done.stdout.strip() if done.returncode == 0 else None
+    try:
+        done = host_git.run(_argv(repository, "--no-replace-objects", *argv), extra=host_git.READ,
+                            capture_output=True, timeout=60)
+    except host_git.Refused:
+        return None
+    return done.stdout.decode("utf-8", "replace").strip() if done.returncode == 0 else None
+
+
+class _Line(str):
+    """07C: Baton's line repository (a worktree repository Baton made). Every
+    other repository here is the owner's target, which may be bare."""
+
+
+def _argv(repository, *argv):
+    from .. import host_git
+    return (host_git.worktree if type(repository) is _Line else host_git.owner)(repository, *argv)
 
 
 def target_commit(repository, commit):
     """The full commit and tree of an EXISTING target commit, read-only, or a refusal."""
-    if type(repository) is not str or not os.path.isabs(repository):
+    if not isinstance(repository, str) or not os.path.isabs(repository):
         _refuse("the target repository is an absolute path")
     if type(commit) is not str or not re.fullmatch(r"[0-9a-f]{7,64}", commit):
         _refuse("the target commit is a hexadecimal commit name")
@@ -90,7 +105,7 @@ class GitProofAdapter:
         if any(evidence[key] != verdict[field] for key, field in (("base", "base_object"), ("head", "head_object"), ("tree", "tree_object"))):
             _refuse("retained evidence differs from the accepted candidate")
         line = review_cycles.line_of(self.control, verdict["line_id"])
-        source = review_cycles.line_git(line["line_path"])
+        source = _Line(review_cycles.line_git(line["line_path"]))
         from ..checkpoint_profiles import GIT_PROFILE
         if evidence["profile"] != GIT_PROFILE:
             _refuse("the Git adapter requires retained Git evidence")
@@ -315,12 +330,14 @@ def _raw(repository, kind, oid):
     if not isinstance(oid, str) or not _OBJECT.fullmatch(oid):
         _refuse("invalid immutable object identity")
     from .. import host_git
-    environment = host_git.environment(GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
-    result = subprocess.run(["git", "--no-replace-objects", "-C", repository, "cat-file", kind, oid],
-                            env=environment, capture_output=True, timeout=60)
-    data = result.stdout
+    try:
+        result = host_git.run(_argv(repository, "--no-replace-objects", "cat-file", kind, oid), extra=host_git.READ,
+                              capture_output=True, timeout=60)
+    except host_git.Refused:
+        result = None
+    data = result.stdout if result is not None else b""
     hashed = hashlib.new("sha1" if len(oid) == 40 else "sha256", kind.encode() + b" " + str(len(data)).encode() + b"\0" + data).hexdigest()
-    if result.returncode or hashed != oid:
+    if result is None or result.returncode or hashed != oid:
         _refuse("required immutable object evidence is unavailable or corrupt")
     return data
 

@@ -2616,8 +2616,9 @@ class LineCase(AdapterCase):
         return answer.stdout
 
     def git_runner(self, argv):
-        answer = subprocess.run(list(argv), capture_output=True, text=True,
-                                env=self.environment(), timeout=300)
+        from tests import host_git_support  # 07C: a host_git Command runs only through host_git
+        answer = host_git_support.spawn(argv, capture_output=True, text=True,
+                                        env=self.environment(), timeout=300)
         return {"returncode": answer.returncode, "stdout": answer.stdout,
                 "stderr": answer.stderr}
 

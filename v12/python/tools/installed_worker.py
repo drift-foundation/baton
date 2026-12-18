@@ -89,7 +89,7 @@ def installed(docker, image):
         raise Unreadable("image inspect of " + image + " is not one image document") from failure
     if inspected.get("Id") != image:
         raise Unreadable("the engine's image for " + image + " is " + str(inspected.get("Id")))
-    container = _docker(docker, "create", "--network", "none", image).decode("ascii", "replace").strip()
+    container = _docker(docker, "create", "--init", "--network", "none", image).decode("ascii", "replace").strip()
     if not container or any(c not in "0123456789abcdef" for c in container):
         raise Unreadable("create answered no container ID")
     try:

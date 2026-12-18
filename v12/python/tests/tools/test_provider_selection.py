@@ -1980,6 +1980,7 @@ class CodexToClaude(SelectedBase):
             if args[0] == "run":
                 self.assertEqual(args[-4:], ("--entrypoint", provider, target, "--version"))
                 self.assertIn("--network=none", args)
+                self.assertEqual(args.count("--init"), 1, args)  # Job 063
                 return (version if version_output is None else version_output).encode()
             return docker(str(layouts.docker), *args)
 

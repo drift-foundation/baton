@@ -245,7 +245,7 @@ class Engine:
                 "Entrypoint": ["/usr/bin/python3", "-I", "/opt/baton/verifier_idle.py"], "Cmd": [],
                 "Env": ["HOME=/home/verifier", "PATH=/usr/local/bin:/usr/bin:/bin"],
                 "Labels": {"baton.verifier.request": label, "baton.verifier.operation": request["identity"]["operation"]},
-                "HostConfig": {"ReadonlyRootfs": True, "NetworkMode": "none", "CapDrop": ["ALL"],
+                "HostConfig": {"Init": True, "ReadonlyRootfs": True, "NetworkMode": "none", "CapDrop": ["ALL"],
                     "SecurityOpt": ["no-new-privileges:true"], "NanoCpus": limits["cpu_millis"] * 1000000,
                     "Memory": limits["memory_bytes"], "MemorySwap": limits["memory_bytes"], "PidsLimit": limits["pids"],
                     "Mounts": [{"Type": "bind", "Source": roots[k], "Target": target, "ReadOnly": k == "input", "BindOptions": {"Propagation": "rprivate"}} for k, target in targets.items()]}}

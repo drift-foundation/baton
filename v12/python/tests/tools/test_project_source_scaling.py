@@ -147,7 +147,8 @@ class ProjectSourceScaling(test_connected_startup.ConnectedStartupCase):
         self.assertEqual(len(self.engine.starts), 2)
 
     def profile_run(self, argv):
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=20)
+        from tests import host_git_support  # 07C: a host_git Command runs only through host_git
+        result = host_git_support.spawn(argv, capture_output=True, text=True, timeout=20)
         return dict(returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)
 
     def job(self, *args, **kwargs):

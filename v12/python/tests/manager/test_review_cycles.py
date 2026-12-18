@@ -3290,7 +3290,8 @@ class AnAbandonedCorrectionIsRestoredToItsRetainedCheckpoint(ReviewCycles):
 
 def _git_answer(argv):
     import subprocess
-    done = subprocess.run(list(argv), capture_output=True, timeout=120, check=False)
+    from tests import host_git_support  # 07C: a host_git Command runs only through host_git
+    done = host_git_support.spawn(argv, capture_output=True, timeout=120, check=False)
     return {"returncode": done.returncode,
             "stdout": done.stdout.decode("utf-8", "replace"),
             "stderr": done.stderr.decode("utf-8", "replace")}

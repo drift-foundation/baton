@@ -35,6 +35,7 @@ import sys
 import tempfile
 import unittest
 
+from baton_v12 import host_git
 from baton_v12.contracts import ContractRefusal, digest, digest_of_bytes
 from baton_v12.integration import runtime
 from baton_v12.worker_manager import launch as launch_module
@@ -149,7 +150,8 @@ class Objects:
         this descriptor; this one identifies the directory by `fstat`, which
         is the same question and the reason the swap below is invisible to it.
         """
-        argv = list(argv)
+        command = argv  # 07C: a host_git `here` Command; its words are read, never run here
+        argv = list(command.argv) if isinstance(command, host_git.Command) else list(command)
         if self.on_first is not None:
             during, self.on_first = self.on_first, None
             during()
@@ -159,8 +161,8 @@ class Objects:
         else:
             held = os.fstat(directory)
             self.directories.append((held.st_dev, held.st_ino))
-        if tuple(argv) in self.answers:
-            return self.answers[tuple(argv)]
+        if command in self.answers:  # keyed by the module's own composed Command
+            return self.answers[command]
         if directory is None:
             return self._failed(b"fatal: no directory to run in")
         # AGAINST THE IDENTITY PINNED WHEN THIS SEAM WAS BOUND, never against
@@ -169,12 +171,13 @@ class Objects:
         # whatever the name points at now.
         if not os.path.samestat(os.fstat(directory), self.pinned):
             return self._failed(b"fatal: not this repository")
-        if argv[:2] != ["git", "--no-optional-locks"]:
+        if not isinstance(command, host_git.Command) or command.kind != "here" \
+                or argv[:2] != ["git", "--no-optional-locks"]:
             return self._failed(b"fatal: not a bounded read")
         rest = argv[2:]
         if rest[:2] == ["rev-parse", "--verify"] and len(rest) == 3:
             revision = rest[2].removesuffix("^{tree}")
-            if argv != producer.tree_vector(revision):
+            if command != producer.tree_vector(revision):
                 return self._failed(b"fatal: unrecognized revision vector")
             if revision not in self.revisions:
                 return self._failed(b"fatal: not a valid object name")
@@ -182,7 +185,7 @@ class Objects:
                                 + b"\n")
         if rest[0] == "ls-tree" and len(rest) == 6:
             tree, path = rest[3], rest[5]
-            if argv != producer.entry_vector(tree, path):
+            if command != producer.entry_vector(tree, path):
                 return self._failed(b"fatal: unrecognized tree vector")
             if tree not in self.trees:
                 return self._failed(b"fatal: not a tree object")
@@ -197,7 +200,7 @@ class Objects:
             name = rest[2]
             vector = (producer.size_vector if rest[1] == "-s"
                       else producer.content_vector)
-            if argv != vector(name):
+            if command != vector(name):
                 return self._failed(b"fatal: unrecognized object vector")
             place = os.path.join(self.root, "objects", name)
             if name in self.missing or not os.path.exists(place):
@@ -337,24 +340,27 @@ class TheReviewedPathTableComesFromRetainedObjects(PathTableCase):
         2026-09-07T19:51:54Z [P1]: where the command runs is the descriptor's
         business now, and a word carrying the pathname would put back the one
         thing the binding removed."""
+        # 07C: each is a host_git `here` Command, run only through run_at.
         self.assertEqual(
-            producer.tree_vector(HEAD),
-            ["git", "--no-optional-locks", "rev-parse", "--verify",
-             HEAD + "^{tree}"])
+            producer.tree_vector(HEAD).argv,
+            ("git", "--no-optional-locks", "rev-parse", "--verify",
+             HEAD + "^{tree}"))
         self.assertEqual(
-            producer.entry_vector(HEAD_TREE, "src/new.py"),
-            ["git", "--no-optional-locks", "ls-tree", "--full-tree", "-z",
-             HEAD_TREE, "--", "src/new.py"])
-        self.assertEqual(producer.content_vector(BASE),
-                         ["git", "--no-optional-locks", "cat-file", "blob",
-                          BASE])
-        self.assertEqual(producer.size_vector(BASE),
-                         ["git", "--no-optional-locks", "cat-file", "-s",
-                          BASE])
-        for argv in (producer.tree_vector(HEAD),
-                     producer.entry_vector(HEAD_TREE, "src/new.py"),
-                     producer.content_vector(BASE),
-                     producer.size_vector(BASE)):
+            producer.entry_vector(HEAD_TREE, "src/new.py").argv,
+            ("git", "--no-optional-locks", "ls-tree", "--full-tree", "-z",
+             HEAD_TREE, "--", "src/new.py"))
+        self.assertEqual(producer.content_vector(BASE).argv,
+                         ("git", "--no-optional-locks", "cat-file", "blob",
+                          BASE))
+        self.assertEqual(producer.size_vector(BASE).argv,
+                         ("git", "--no-optional-locks", "cat-file", "-s",
+                          BASE))
+        for command in (producer.tree_vector(HEAD),
+                        producer.entry_vector(HEAD_TREE, "src/new.py"),
+                        producer.content_vector(BASE),
+                        producer.size_vector(BASE)):
+            self.assertEqual(command.kind, "here")
+            argv = command.argv
             self.assertNotIn("-C", argv)
             self.assertNotIn(self.repository, argv)
 
@@ -393,7 +399,7 @@ class ThePathTableRefusesWhatItCannotAccountFor(PathTableCase):
                 name = objects.blob(self.NEW)
                 objects.trees[HEAD_TREE] = {"src/new.py": (mode, name)}
                 if kind != "blob":
-                    objects.answers[tuple(producer.entry_vector(
+                    objects.answers[(producer.entry_vector(
                         HEAD_TREE, "src/new.py"))] = {
                             "returncode": 0,
                             "stdout": f"{mode} {kind} {name}\tsrc/new.py"
@@ -411,7 +417,7 @@ class ThePathTableRefusesWhatItCannotAccountFor(PathTableCase):
         self.assertIn("accepted checkpoint recorded", str(caught))
 
     def test_a_text_runner_is_not_this_modules_runner(self):
-        self.objects.answers[tuple(producer.tree_vector(BASE))] = {"returncode": 0, "stdout": BASE_TREE,
+        self.objects.answers[(producer.tree_vector(BASE))] = {"returncode": 0, "stdout": BASE_TREE,
                                         "stderr": ""}
         caught = self.refused(self.table)
         self.assertIn("exact bytes", str(caught))
@@ -421,12 +427,12 @@ class ThePathTableRefusesWhatItCannotAccountFor(PathTableCase):
                        {"returncode": True, "stdout": b"", "stderr": b""},
                        ["returncode", 0]):
             with self.subTest(answer=type(answer).__name__):
-                self.objects.answers[tuple(producer.tree_vector(BASE))] = answer
+                self.objects.answers[(producer.tree_vector(BASE))] = answer
                 self.refused(self.table)
 
     def test_more_than_one_entry_for_one_path_refuses(self):
         name = object_name(self.NEW)
-        self.objects.answers[tuple(producer.entry_vector(
+        self.objects.answers[(producer.entry_vector(
             HEAD_TREE, "src/new.py"))] = {
                 "returncode": 0,
                 "stdout": (f"100644 blob {name}\tsrc/new.py".encode() + b"\x00"
@@ -438,7 +444,7 @@ class ThePathTableRefusesWhatItCannotAccountFor(PathTableCase):
 
     def test_an_entry_for_another_path_refuses(self):
         name = object_name(self.NEW)
-        self.objects.answers[tuple(producer.entry_vector(
+        self.objects.answers[(producer.entry_vector(
             HEAD_TREE, "src/new.py"))] = {
                 "returncode": 0,
                 "stdout": f"100644 blob {name}\tsrc/other.py".encode()
@@ -447,7 +453,7 @@ class ThePathTableRefusesWhatItCannotAccountFor(PathTableCase):
         self.refused(self.table)
 
     def test_content_that_disagrees_with_its_declared_size_refuses(self):
-        self.objects.answers[tuple(producer.size_vector(
+        self.objects.answers[(producer.size_vector(
             object_name(self.NEW)))] = {
                 "returncode": 0, "stdout": b"3\n", "stderr": b""}
         caught = self.refused(self.table)
@@ -455,14 +461,14 @@ class ThePathTableRefusesWhatItCannotAccountFor(PathTableCase):
 
     def test_content_above_the_blob_bound_refuses_before_it_is_read(self):
         name = object_name(self.NEW)
-        self.objects.answers[tuple(producer.size_vector(name))] = {
+        self.objects.answers[(producer.size_vector(name))] = {
                 "returncode": 0,
                 "stdout": str(producer.MAX_BLOB_BYTES + 1).encode() + b"\n",
                 "stderr": b""}
         caught = self.refused(self.table)
         self.assertIn(str(producer.MAX_BLOB_BYTES), str(caught))
         # AND THE CONTENT WAS NEVER ASKED FOR.
-        self.assertNotIn(producer.content_vector(name),
+        self.assertNotIn(list(producer.content_vector(name).argv),
                          self.objects.calls)
 
     def test_an_unsafe_reviewed_path_refuses(self):

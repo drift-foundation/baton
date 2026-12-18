@@ -380,6 +380,7 @@ class ReadOnlyLaunchAdoption(unittest.TestCase):
         self.assertEqual(self.launch.adopt(self.fixture.launch_home, **self.operands).logs, logs)
         self.assertTrue(Path(logs.native_root).is_dir())
         os.rmdir(logs.native_root)
+        os.remove(os.path.join(logs.log_root, self.launch.ROOM_MARKER))  # 06E: the room's own marker
         os.rmdir(logs.log_root)
         os.rmdir(logs.root)
         self.assertIsNone(self.read().logs)

@@ -65,7 +65,7 @@ def qualify(worker, source, build):
         raise pool.PoolRefusal("installed image qualification failed: " + "; ".join(report["workers"][0]["problems"]))
     measured = report["workers"][0]
     provider = measured["provider"]
-    raw = installed_worker._docker("docker", "run", "--rm", "--pull=never", "--network=none", "--read-only",
+    raw = installed_worker._docker("docker", "run", "--rm", "--init", "--pull=never", "--network=none", "--read-only",
                                   "--cap-drop=ALL", "--security-opt=no-new-privileges",
                                   "--entrypoint", provider, measured["image"], "--version")
     actual = raw.decode("utf-8").strip()

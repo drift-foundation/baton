@@ -76,12 +76,17 @@ def _now():
             + f"{held.microsecond // 1000:03d}Z")
 
 
-def _ran(*argv, allowed=(0,)):
+def _ran(store, *argv, allowed=(0,)):
+    """One Git command on the dedicated target, a store Baton created bare
+    (07C: `host_git.bare`; it never opens another repository)."""
     from baton_v12 import host_git
-    answer = subprocess.run(list(argv), capture_output=True, text=True,
-                            timeout=300, env=host_git.environment_for(argv))
+    try:
+        command = host_git.bare(str(store), *argv)
+    except host_git.Refused as refused:
+        raise Refused(str(refused)) from None
+    answer = host_git.run(command, capture_output=True, text=True, timeout=300)
     if answer.returncode not in allowed:
-        raise Refused(f"{' '.join(argv[:3])}... exited "
+        raise Refused(f"git {' '.join(argv[:2])}... exited "
                       f"{answer.returncode}: {answer.stderr.strip()[:400]}")
     return answer
 
@@ -285,7 +290,7 @@ def _admitted(document, root, uuid, target_git, payload, operation_id,
 
         # [R2] BOTH targets judged BEFORE any repository effect.
         answer, target = _committed(root, uuid, operation_id)
-        current = _ran("git", "--git-dir", str(target_git), "rev-parse",
+        current = _ran(target_git, "rev-parse",
                        "refs/heads/main").stdout.strip()
         if answer is not None:
             # The operation committed and only the receipt is missing: the
@@ -336,16 +341,16 @@ def _admitted(document, root, uuid, target_git, payload, operation_id,
         # effects. `cat-file -e` answers 128 for an absent object under the
         # ^{commit} peel -- the ordinary miss; the strict recheck after the
         # fetch is what refuses a repository that cannot answer.
-        present = _ran("git", "--git-dir", str(target_git), "cat-file",
+        present = _ran(target_git, "cat-file",
                        "-e", f"{accepted}^{{commit}}", allowed=(0, 1, 128))
         if present.returncode != 0:
-            _ran("git", "--git-dir", str(target_git), "fetch",
+            _ran(target_git, "fetch",
                  document["repository"], accepted)
-            _ran("git", "--git-dir", str(target_git), "cat-file", "-e",
+            _ran(target_git, "cat-file", "-e",
                  f"{accepted}^{{commit}}")
 
         if current != accepted:
-            _ran("git", "--git-dir", str(target_git), "update-ref",
+            _ran(target_git, "update-ref",
                  "refs/heads/main", accepted, expected)
 
         from baton_v12.authority import Authority, Refusal

@@ -165,9 +165,9 @@ class TheRecipeSaysWhatItWasReviewedToSay(unittest.TestCase):
                             f"tree it is built from")
 
     def test_the_entrypoint_is_exec_form_and_is_the_integration_entry(self):
-        """No shell in the process tree: the manager stops this container by
-        signalling PID 1, and PID 1 has to be Python rather than something
-        interpreting a signal on the worker's behalf."""
+        """No shell in the process tree: Docker's init (`--init`, Job 063)
+        forwards the stop signal straight to Python, with nothing between
+        interpreting it on the worker's behalf."""
         self.assertEqual(json.loads(self.only("ENTRYPOINT")), ENTRYPOINT)
         self.assertNotIn("CMD", self.verbs)
 

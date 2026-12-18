@@ -1347,6 +1347,12 @@ class TheHelperIsShortLivedAndRestricted(CustodyCase):
         self.assertIn("--rm", argv)
         self.assertNotIn("--detach", argv)
 
+    def test_docker_init_is_pid_1(self):
+        """Job 063: every container Baton creates runs Docker's own init."""
+        argv = self.vector()
+        self.assertEqual(argv.count("--init"), 1, argv)
+        self.assertLess(argv.index("--init"), argv.index("--entrypoint"))
+
     def test_the_normal_path_asks_the_engine_nothing_but_ps_and_run(self):
         """Reclamation costs one listing and no more when there is nothing to
         reclaim; the ordinary act is not slowed by machinery for a case it is

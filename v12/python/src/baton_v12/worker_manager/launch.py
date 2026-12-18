@@ -677,8 +677,115 @@ def _logs_materialized(home, attempt, workspace_group):
         return None
     root = _log_root(home)
     os.makedirs(root, mode=0o700, exist_ok=True)
-    return attempt_logs.materialize(root, attempt_id=attempt,
-                                    workspace_group=workspace_group)
+    # 06E: an earlier pass's own room is reused (`_leftover`).
+    room = os.path.join(root, attempt)
+    if not _leftover(room, attempt, "log room", ("native",), workspace_group.gid):
+        made = attempt_logs.materialize(root, attempt_id=attempt,
+                                        workspace_group=workspace_group)
+        _marked(made.log_root, attempt)
+        return made
+    try:
+        return attempt_logs.adopt(root, attempt_id=attempt,
+                                  workspace_group=workspace_group)
+    except (OSError, ContractRefusal) as problem:
+        _held(room, attempt, "log room", problem)
+
+
+# 06E: THE ATTEMPT THAT MADE A LOG OR RESPONSE ROOM, written inside it when it
+# is first made. Neither room's reader lists its top level, so the marker is
+# invisible to them.
+ROOM_MARKER = ".baton-attempt"
+
+
+def _marked(place, attempt):
+    """Write the marker naming `attempt` in a room this pass just made."""
+    handle = os.open(os.path.join(place, ROOM_MARKER),
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
+    try:
+        _write_whole(handle, attempt.encode("ascii"))
+    finally:
+        os.close(handle)
+
+
+def _leftover(place, attempt, what, children, gid):
+    """06E: whether THIS attempt's own room from an earlier pass is at `place`.
+
+    `discard` keeps the log and response rooms, so a manager that died after
+    unwinding a refused preparation and before recording its failure left them
+    behind, and the restart authors this same attempt's delivery again. A real
+    directory whose regular-file marker names this attempt, and which with
+    each of its `children` is EXACTLY what a fresh materialize leaves -- a real
+    directory of `workspaces.WORKSPACE_DIR` in group `gid`, the mode and group
+    `workspaces.adopt_workspace_group` sets on the fresh path -- is that
+    earlier pass's and is reused as it stands, never put back into shape: no
+    runtime ever mounted it, because only an attempt whose start was never
+    requested is materialized, so only Baton's account wrote it.
+
+    ONE RULE FOR EVERY PROBLEM, here and in the caller's adoption of a reused
+    room (`_held`): no marker or another attempt's, a marker that is not a
+    regular file, a link, non-directory or missing child, any mode or group a
+    fresh room would not have, any OSError other than the room being absent.
+    All are tamper or defect, checked once (data-stability ruling), and all are
+    the same retryable hold with the same set-aside fix.
+    """
+    try:
+        os.lstat(place)
+    except FileNotFoundError:
+        return False
+    except OSError as problem:
+        _held(place, attempt, what, problem)
+    try:
+        for name, inner in [(what, place)] + [(f"{what}'s {child}", os.path.join(place, child)) for child in children]:
+            found = os.lstat(inner)
+            if not stat.S_ISDIR(found.st_mode):
+                raise ValueError(f"the {name} is not a directory")
+            if (stat.S_IMODE(found.st_mode), found.st_gid) != (workspaces.WORKSPACE_DIR, gid):
+                raise ValueError(f"the {name} is mode {oct(stat.S_IMODE(found.st_mode))} group {found.st_gid}, "
+                                 f"and a fresh one is {oct(workspaces.WORKSPACE_DIR)} group {gid}")
+        # NONBLOCK: a FIFO at the marker's name must not stall the manager.
+        handle = os.open(os.path.join(place, ROOM_MARKER),
+                         os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(handle).st_mode):
+                raise ValueError("its marker is not a regular file")
+            named = os.read(handle, 256)
+        finally:
+            os.close(handle)
+        if named != attempt.encode("ascii"):
+            raise ValueError(f"its marker does not name attempt {attempt}")
+    except (OSError, ValueError) as problem:
+        _held(place, attempt, what, problem)
+    return True
+
+
+def _held(place, attempt, what, problem):
+    """06E: the one retryable hold for a leftover room this pass cannot use.
+
+    A HOLD, NOT AN ENDING: the attempt stays claimed and is asked again on the
+    next pass, and once the printed move has set the entry aside that pass
+    makes the room afresh. The move goes to an unused name and `-n` never
+    overwrites existing evidence.
+    """
+    import shlex
+    import time
+    from .integration_retirement import _exit
+    from ..job_manager.account_pause import Held
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    aside, number = f"{place}.not-baton-{stamp}", 1
+    while os.path.lexists(aside):
+        number += 1
+        aside = f"{place}.not-baton-{stamp}-{number}"
+    command = ["mv", "-n", "-T", "--", place, aside]
+    why = problem.message if isinstance(problem, ContractRefusal) else (
+        str(problem) if isinstance(problem, ValueError) else type(problem).__name__)
+    text = ("move it aside to that unused name (`-n` never overwrites existing "
+            "evidence); the attempt is held, not ended, and its next pass "
+            "makes the room afresh")
+    raise Held("refused", "precondition",
+               f"the {what} at {place} left by an earlier pass of attempt "
+               f"{attempt} cannot be reused ({why}). Fix: "
+               f"`{shlex.join(command)}`, then {text}",
+               exits=[_exit("fix", command, text)]) from None
 
 
 def _logs_adopted(home, attempt, workspace_group):
@@ -795,11 +902,15 @@ def materialize(storage, *, attempt_id, session, contract, role,
             parent = os.path.join(os.path.realpath(home), "responses")
             os.makedirs(parent, mode=0o700, exist_ok=True)
             room = os.path.join(parent, attempt)
-            os.mkdir(room, 0o700)
-            workspaces.adopt_workspace_group({"workspace": room}, workspace_group.gid)
             attachments = os.path.join(room, "attachments")
-            os.mkdir(attachments, 0o700)
-            workspaces.adopt_workspace_group({"workspace": attachments}, workspace_group.gid)
+            # 06E: an earlier pass's own room is reused exactly as it stands
+            # (`_leftover` proved it is what this fresh path makes).
+            if not _leftover(room, attempt, "response room", ("attachments",), workspace_group.gid):
+                os.mkdir(room, 0o700)
+                _marked(room, attempt)
+                os.mkdir(attachments, 0o700)
+                for made in (room, attachments):
+                    workspaces.adopt_workspace_group({"workspace": made}, workspace_group.gid)
         # THE ROOT IS CLOSED LAST, AFTER EVERY ENTRY IT WILL EVER HOLD EXISTS.
         # `READ_ONLY_DIR` is what stops the container renaming or replacing
         # `command` and `events` themselves -- those are permissions of this

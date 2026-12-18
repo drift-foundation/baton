@@ -173,8 +173,8 @@ def _release(root):
 
 
 def _runner(argv, *, directory):
-    answered = subprocess.run(list(argv), cwd=directory, capture_output=True,
-                              timeout=120)
+    from tests.host_git_support import spawn  # 07C: a host_git Command carries its own directory
+    answered = spawn(argv, cwd=directory, capture_output=True, timeout=120)
     return {"returncode": answered.returncode, "stdout": answered.stdout,
             "stderr": answered.stderr}
 

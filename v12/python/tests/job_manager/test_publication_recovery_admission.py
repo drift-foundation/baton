@@ -275,9 +275,11 @@ class GitEngine:
         self.argv = []
 
     def __call__(self, argv, input=None):
-        held = list(argv)
+        from tests.host_git_support import words  # 07C: a host_git Command's words, read only
+        held = list(words(argv))
         self.argv.append(held)
-        if held[:2] == ["git", "init"]:
+        git = held[held.index("git"):] if "git" in held else held
+        if git[:2] == ["git", "init"]:
             os.makedirs(held[-1], exist_ok=True)
             return self._said(0, "")
         revision = held[-1]
@@ -814,7 +816,8 @@ class TheOwnerInspectsTheOriginalAndDecidesIt(PublicationCase):
         bundle = os.path.join(self.roots["workspace"],
                               role_contract.CANDIDATE_OUTPUT,
                               "objects.bundle")
-        self.assertEqual(self.engine().argv[0][:4],
+        first = self.engine().argv[0]
+        self.assertEqual(first[first.index("git"):][:4],
                          ["git", "init", "--bare", "--quiet"])
         self.assertIn(git_profile.import_vector(repository, bundle, HEAD),
                       self.engine().argv)
@@ -1826,8 +1829,9 @@ class CorrespondencePreservesUnchangedGitReferences(unittest.TestCase):
             ["git", "-C", str(self.repo), *args], text=True)
 
     def runner(self, argv, input=None):
-        result = self.subprocess.run(argv, input=input, text=True,
-                                     capture_output=True, timeout=30)
+        from tests import host_git_support  # 07C: a host_git Command runs only through host_git
+        result = (host_git_support.spawn if isinstance(argv, host_git_support.host_git.Command) else self.subprocess.run)(
+            argv, input=input, text=True, capture_output=True, timeout=30)
         return {"returncode": result.returncode, "stdout": result.stdout,
                 "stderr": result.stderr}
 

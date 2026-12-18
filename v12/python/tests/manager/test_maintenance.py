@@ -562,6 +562,13 @@ class TheMountIsTheDerivedRootAndNeverTheHome(MaintenanceCase):
         self.assertEqual(argv[argv.index("--network") + 1], "none")
         self.assertEqual(argv[argv.index("--cap-drop") + 1], "ALL")
 
+    def test_docker_init_is_pid_1(self):
+        """Job 063: every container Baton creates runs Docker's own init."""
+        self.prepared()
+        argv = self.vector("create")
+        self.assertEqual(argv.count("--init"), 1, argv)
+        self.assertLess(argv.index("--init"), argv.index("--entrypoint"))
+
     def test_the_place_is_a_name_and_no_operand_carries_a_path(self):
         self.prepared()
         argv = self.vector("create")

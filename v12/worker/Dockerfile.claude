@@ -310,7 +310,8 @@ USER 65532:65532
 #
 # No shell form, so there is no shell in the process tree and nothing to
 # interpret a signal or a metacharacter on the worker's behalf. The manager
-# stops this container by signalling PID 1, and PID 1 is Python.
+# starts every container with `--init` (Job 063), so PID 1 is Docker's own
+# init, which forwards `docker stop`'s SIGTERM to this Python entry.
 ENTRYPOINT ["python3", "/opt/baton/dogfood_entry.py"]
 
 # Deterministic bytes and an explicit module path, as in the reference image.

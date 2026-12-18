@@ -2759,18 +2759,20 @@ def _git_read(repository, *argv, timeout=60):
     can install an alias, a hook path or a credential helper; and
     `--no-optional-locks` keeps even an incidental index refresh from writing.
     """
-    import subprocess
 
     if not argv or argv[0] not in GIT_READS:
         _refuse(f"this program runs only {', '.join(GIT_READS)}; it was asked "
                 f"for {argv[0] if argv else '<nothing>'!r}")
-    answer = subprocess.run(
-        ["git", "--no-replace-objects", "--no-optional-locks", "-C", repository, *argv],
-        capture_output=True, timeout=timeout, check=False,
-        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-             "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0",
-             "HOME": os.devnull, "LC_ALL": "C"})
+    from baton_v12 import host_git
+    # 07C: Baton's line repository is a WORKTREE repository Baton made, so the
+    # read is pinned to its own `.git`; one without it is refused, never an
+    # enclosing repository or a bare-shaped worktree root.
+    try:
+        argv_built = host_git.worktree(repository, "--no-replace-objects", "--no-optional-locks", *argv)
+    except host_git.Refused as refused:
+        _refuse(str(refused))
+    answer = host_git.run(argv_built, extra={"GIT_OPTIONAL_LOCKS": "0"},
+                          capture_output=True, timeout=timeout, check=False)
     if answer.returncode != 0:
         _refuse(f"`git {' '.join(argv)}` in {repository!r} exited "
                 f"{answer.returncode}: "

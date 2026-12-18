@@ -39,8 +39,8 @@ if verb == ["image", "inspect"]:
         sys.stderr.write("No such image: " + image + "\n"); sys.exit(1)
     print(json.dumps([{"Id": spec[image].get("id", image), "Config": {"Entrypoint": spec[image]["entrypoint"]}}]))
 elif verb == ["create"]:
-    assert sys.argv[2:4] == ["--network", "none"], sys.argv
-    print(sys.argv[4][7:19] + "c0ffee")
+    assert sys.argv[2:5] == ["--init", "--network", "none"], sys.argv
+    print(sys.argv[5][7:19] + "c0ffee")
 elif verb == ["cp"]:
     container, path = sys.argv[2].split(":", 1)
     assert path == "/opt/baton" and sys.argv[3] == "-", sys.argv

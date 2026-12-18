@@ -770,19 +770,20 @@ def baton_candidate(control, attempt_id, generation, claim=None):
     missing) is REFUSED with the cancel/re-run exits; the worker's own claim
     (`claim`, kept for call compatibility) is never consulted.
     """
-    import subprocess
     from .. import host_git
     line, repository = baton_line_repository(control, attempt_id, generation)
     if repository is None:
         no_capture_refusal(control, attempt_id)
-    found = subprocess.run(["git", "-c", "core.hooksPath=/dev/null/hooks", "-C", repository,
-                            "rev-parse", "--verify", "HEAD^{commit}"],
-                           capture_output=True, text=True, check=False, env=host_git.environment())
-    if found.returncode != 0:
+    try:
+        found = host_git.run(host_git.worktree(repository, "-c", "core.hooksPath=/dev/null/hooks", "rev-parse", "--verify",
+                                               "HEAD^{commit}"), capture_output=True)
+    except host_git.Refused:
+        found = None
+    if found is None or found.returncode != 0:
         _refuse(f"Baton's line repository for attempt {name_value(attempt_id)} names no commit: "
-                f"{found.stderr.strip()[:200]}",
+                + ("it has no .git of its own" if found is None else found.stderr.decode("utf-8", "replace").strip()[:200]),
                 category="integrity", code="schema")
-    return {"base": line["declared_base"], "head": found.stdout.strip(), "transport": None}
+    return {"base": line["declared_base"], "head": found.stdout.decode().strip(), "transport": None}
 
 
 def classified_failure(control, attempt_id, *, declaration=None):

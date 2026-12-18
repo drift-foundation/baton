@@ -40,8 +40,9 @@ def main():
     fetched = {}
     pins = {}
     def git(argv, **kwargs):
+        from tests.host_git_support import words  # 07C: a host_git Command's words, simulated here
+        argv = list(words(argv))
         record('simulated-git', list(argv))
-        argv = list(argv)
         if 'clone' in argv:
             # W339626: THE PRE-RUNTIME SOURCE-LINE REFUSAL, injected at the
             # boundary and answered by the REAL product profile code. The live

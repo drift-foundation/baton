@@ -2761,6 +2761,9 @@ _CUSTODY_RESTRICTIONS = (
     # EPERM note.
     ("--user", "65532:65532"),
     ("--read-only", None),
+    # Job 063: Docker's own init is PID 1, as in `oci.RESTRICTIONS`, so
+    # `docker stop` ends the Python program it runs at once.
+    ("--init", None),
     ("--network", "none"),
     ("--pids-limit", "128"),
     ("--memory", "512m"),

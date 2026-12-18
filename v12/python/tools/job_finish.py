@@ -199,12 +199,15 @@ def source_of(authority, work_id):
 
 
 def _git(repository, *argv):
-    """One read-only Git read: no optional locks, no ambient GIT_* overrides."""
-    import os
+    """One read-only Git read of the OWNER's repository (07C `host_git.owner`: it may be bare or a
+    linked worktree; Git never looks above it)."""
     from baton_v12 import host_git
-    environment = host_git.environment(GIT_OPTIONAL_LOCKS="0")
-    done = subprocess.run(["git", "-C", repository, *argv], capture_output=True, text=True, env=environment)
-    return done.stdout.strip() if done.returncode == 0 else None
+    try:
+        done = host_git.run(host_git.owner(repository, "--no-replace-objects", *argv), extra=host_git.READ,
+                            capture_output=True, timeout=120)
+    except host_git.Refused:
+        return None
+    return done.stdout.decode("utf-8", "replace").strip() if done.returncode == 0 else None
 
 
 def branch_of(repository):
@@ -329,8 +332,12 @@ def full_commit(repository, value):
 
 def on_branch(repository, commit, reference):
     from baton_v12 import host_git
-    return subprocess.run(["git", "-C", repository, "merge-base", "--is-ancestor", commit, reference],
-                          capture_output=True, env=host_git.environment()).returncode == 0
+    try:
+        done = host_git.run(host_git.owner(repository, "merge-base", "--is-ancestor", commit, reference),
+                            extra=host_git.READ, capture_output=True, timeout=120)
+    except host_git.Refused:
+        return False
+    return done.returncode == 0
 
 
 def host_commits(selector, host_runs, clock):
@@ -688,15 +695,15 @@ def _line_repository(line_path):
     return repository, git_dir, None, None
 
 
-def _line_git(repository, git_dir, *argv):
-    """THE ONE RUNNER for every host Git read this command makes (07A round 3): 06O's fixed host
-    environment plus an explicit GIT_DIR and GIT_WORK_TREE, run with cwd at the verified line
-    repository, so no caller file (cwd, .gitattributes, config) can influence the bytes. Stdout
-    bytes, or None on failure."""
+def _line_git(repository, *argv):
+    """Stdout bytes of one read of Baton's line repository through host_git (07C `worktree`: fixed
+    environment, GIT_DIR/GIT_WORK_TREE pinned, cwd at the verified line repository), or None."""
     from baton_v12 import host_git
-    environment = host_git.environment(GIT_DIR=git_dir, GIT_WORK_TREE=repository, GIT_OPTIONAL_LOCKS="0",
-                                       GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
-    done = subprocess.run(["git", "--no-replace-objects", *argv], cwd=repository, env=environment, capture_output=True, timeout=120)
+    try:
+        done = host_git.run(host_git.worktree(repository, "--no-replace-objects", *argv), extra=host_git.READ,
+                            capture_output=True, timeout=120)
+    except host_git.Refused:
+        return None
     return done.stdout if done.returncode == 0 else None
 
 
@@ -837,15 +844,15 @@ def _candidate(pin, selector, args, directory, held_directory, clock):
     if repository is None:
         raise _candidate_refusal("Job " + job + "'s accepted candidate " + head + " cannot be read from its line repository (" + why + ")",
                                  _replace_exits(job, run, instance) if recoverable else _no_recovery(why))
-    held = _line_git(repository, git_dir, "rev-parse", "--verify", "--quiet", evidence["reference"])
-    tree = _line_git(repository, git_dir, "rev-parse", "--verify", "--quiet", head + "^{tree}") if held else None
+    held = _line_git(repository, "rev-parse", "--verify", "--quiet", evidence["reference"])
+    tree = _line_git(repository, "rev-parse", "--verify", "--quiet", head + "^{tree}") if held else None
     if held is None or held.decode().strip() != head or tree is None or tree.decode().strip() != verdict["tree_object"]:
         why = "reference " + evidence["reference"] + " or the reviewed tree is not held as recorded in " + repository
         raise _candidate_refusal("Job " + job + "'s accepted candidate " + head + " cannot be read from its line repository (" + why + ")",
                                  _no_recovery(why))
-    names = _line_git(repository, git_dir, "diff", "--name-only", "-z", "--no-renames", base, head)
-    diff = _line_git(repository, git_dir, "diff", "--binary", base, head)
-    shown = _line_git(repository, git_dir, "show", "-s", "--format=%an <%ae>%x00%(trailers:only,unfold)", head)
+    names = _line_git(repository, "diff", "--name-only", "-z", "--no-renames", base, head)
+    diff = _line_git(repository, "diff", "--binary", base, head)
+    shown = _line_git(repository, "show", "-s", "--format=%an <%ae>%x00%(trailers:only,unfold)", head)
     paths = sorted(one.decode("utf-8", "surrogateescape") for one in (names or b"").split(b"\0") if one)
     if diff is None or shown is None or paths != sorted(evidence.get("paths") or []):
         why = "the path set or commit in " + repository + " does not match the retained record"

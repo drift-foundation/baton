@@ -8,6 +8,7 @@ cannot become host configuration. Nothing here opens `/dev/null` (a sandboxed
 reader may not), so the global file is a path that cannot exist.
 """
 import os
+import re
 
 FIXED = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null/gitconfig",
          "HOME": "/dev/null", "XDG_CONFIG_HOME": "/dev/null",
@@ -20,16 +21,200 @@ def environment(**extra):
 
 
 def is_git(argv):
-    """Whether `argv` runs Git (directly, or under `env` as `closed_vector` does)."""
+    """Whether `argv` runs Git: a host_git `Command`, or a raw argv (directly,
+    or under `env`) that a not-yet-routed module still builds (07C REMAINING)."""
+    if isinstance(argv, Command):
+        return True
     words = [str(one) for one in (argv or ())]
     if words and os.path.basename(words[0]) == "env":
-        words = [one for one in words[1:] if "=" not in one][:1]
+        words = [one for one in words[1:] if "=" not in one and not one.startswith("-")][:1]
     return bool(words) and os.path.basename(words[0]) == "git"
 
 
+class Refused(ValueError):
+    """07C: the repository is not the kind its caller named; no Git ran."""
+
+
+# 07C (owner rule 2026-12-18; round 3: by construction): THIS IS THE ONLY
+# MODULE THAT BUILDS OR SPAWNS A GIT COMMAND (`tests/manager/
+# test_source_boundary.py` HostGitIsTheOnlyGitSpawner). Every call names its
+# repository's KIND -- nothing is inferred from what is on disk -- and the
+# builders return a `Command` that only this module can make; `run`, `spawn`
+# and `run_at` accept nothing else, so no argv SHAPE is ever trusted. Every kind
+# sets GIT_CEILING_DIRECTORIES to the target's parent: Git never looks above the
+# target. Checked once, when the command is built.
+
+_KEY = object()
+
+
+class Command:
+    """One Git command host_git built: its kind, words, pinned environment and
+    working directory. Opaque: not iterable, not indexable, not buildable
+    outside this module; `argv` and `env` are for reading only."""
+    __slots__ = ("kind", "argv", "env", "cwd")
+
+    def __init__(self, key, kind, argv, env, cwd):
+        if key is not _KEY:
+            raise TypeError("only baton_v12.host_git builds a Git Command")
+        for name, value in (("kind", kind), ("argv", tuple(argv)), ("env", tuple(sorted(env.items()))), ("cwd", cwd)):
+            object.__setattr__(self, name, value)
+
+    def __setattr__(self, name, value):
+        raise AttributeError("a host_git Command is immutable")
+
+    def __eq__(self, other):
+        return isinstance(other, Command) and (self.kind, self.argv, self.env, self.cwd) == \
+            (other.kind, other.argv, other.env, other.cwd)
+
+    def __hash__(self):
+        return hash((self.kind, self.argv, self.env, self.cwd))
+
+    def __repr__(self):
+        return f"host_git.Command({self.kind}: {' '.join(self.argv)})"
+
+
+def _ceiling(place):
+    return os.path.dirname(os.path.realpath(place))
+
+
+_HELD = re.compile(r"/proc/(self|[0-9]+)/fd/[0-9]+")
+
+
+def _directory(place, what):
+    """An absolute directory of its own; a held descriptor's `/proc/.../fd/N`
+    name is that directory (the kernel's link to an open inode, not a name a
+    writer can re-point)."""
+    if not isinstance(place, str) or not os.path.isabs(place):
+        raise Refused(f"{what} is an absolute path")
+    if (os.path.islink(place) and not _HELD.fullmatch(place)) or not os.path.isdir(place):
+        raise Refused(f"{what} {place} is not a directory of its own")
+    return place
+
+
+def _words(args):
+    if not all(isinstance(one, str) for one in args):
+        raise Refused("a Git command's words are strings")
+    return args
+
+
+def worktree(repository, *args):
+    """A repository Baton made with a worktree (its line repositories and
+    workspaces, judgment snapshots): GIT_DIR=<repo>/.git, GIT_WORK_TREE=<repo>,
+    cwd <repo>. `.git` must be a real directory -- not a gitfile, not a link --
+    or this refuses; it is never opened bare (its root can hold a worker's
+    files) and never left to discovery."""
+    _directory(repository, "the repository")
+    git_dir = os.path.join(repository, ".git")
+    if os.path.islink(git_dir) or not os.path.isdir(git_dir):
+        raise Refused(f"the repository {repository} has no .git directory of its own; "
+                      "host Git never opens another repository in its place")
+    return Command(_KEY, "worktree", ("git", "-C", repository, *_words(args)),
+                   {"GIT_DIR": git_dir, "GIT_WORK_TREE": repository,
+                    "GIT_CEILING_DIRECTORIES": _ceiling(repository)}, repository)
+
+
+def bare(store, *args):
+    """A store Baton itself created bare (`fresh("init", "--bare", ...)`):
+    GIT_DIR=<store>, cwd <store>."""
+    _directory(store, "the bare store")
+    return Command(_KEY, "bare", ("git", "-C", store, *_words(args)),
+                   {"GIT_DIR": store, "GIT_CEILING_DIRECTORIES": _ceiling(store)}, store)
+
+
+def owner(repository, *args):
+    """The owner-named repository (`--repository`, the owner's target, the
+    development checkout): it may be bare or have a gitfile, so Git finds it AT
+    the directory itself and never above it."""
+    if not isinstance(repository, str) or not os.path.isdir(repository):
+        raise Refused(f"the repository {repository} is not a directory")
+    repository = os.path.abspath(repository)
+    return Command(_KEY, "owner", ("git", "-C", repository, *_words(args)),
+                   {"GIT_CEILING_DIRECTORIES": _ceiling(repository)}, repository)
+
+
+def fresh(*args):
+    """`init` or `clone` only: they make the repository they name."""
+    words, index, place = list(_words(args)), 0, None
+    while index < len(words) and words[index].startswith("-"):
+        if words[index] == "-C":
+            place = words[index + 1]
+        index += 2 if words[index] in ("-C", "-c") else 1
+    if index >= len(words) or words[index] not in ("init", "clone"):
+        raise Refused("fresh() runs only git init or git clone")
+    return Command(_KEY, "fresh", ("git", *words),
+                   {"GIT_CEILING_DIRECTORIES": _ceiling(os.path.abspath(place or words[-1]))}, None)
+
+
+def here(*args, bare=False):
+    """The repository a DESCRIPTOR names; it runs only through `run_at`. A
+    worktree repository by default; `bare=True` for a store Baton made bare."""
+    return Command(_KEY, "here-bare" if bare else "here", ("git", *_words(args)),
+                   {"GIT_DIR": "."} if bare else {"GIT_DIR": ".git", "GIT_WORK_TREE": "."}, None)
+
+
+READ = {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1"}
+
+
+def _spawnable(command, options):
+    if not isinstance(command, Command):
+        raise Refused("host Git runs only a host_git Command, never an argv")
+    if command.kind.startswith("here"):
+        raise Refused("a descriptor's command runs only through host_git.run_at")
+    if {"env", "cwd", "args", "executable", "pass_fds"} & set(options):
+        raise Refused("a host_git Command carries its own environment and directory")
+
+
+def run(command, *, extra=None, **options):
+    """Run one `worktree`/`bare`/`owner`/`fresh` Command under the fixed
+    environment plus its pins (and `extra`, e.g. `READ`). `options` are
+    subprocess.run's (capture_output, input, timeout, check, text)."""
+    import subprocess
+    _spawnable(command, options)
+    return subprocess.run(list(command.argv), env=environment(**dict(command.env), **(extra or {})),
+                          cwd=command.cwd, **options)
+
+
+def spawn(command, *, prefix=(), extra=None, **options):
+    """`run`, as a Popen, under a launcher `prefix` that `exec`s its operands
+    (the journalled restoration gate)."""
+    import subprocess
+    _spawnable(command, options)
+    return subprocess.Popen([*prefix, *command.argv], env=environment(**dict(command.env), **(extra or {})),
+                            cwd=command.cwd, **options)
+
+
+def run_at(command, directory, *, extra=None, **options):
+    """Run one `here` Command in the repository open as `directory` (a
+    descriptor): a worktree's `.git` must be a real directory, checked through
+    the descriptor (a bare store is opened as itself); the ceiling is the
+    descriptor's parent."""
+    import stat
+    import subprocess
+    if not isinstance(command, Command) or not command.kind.startswith("here"):
+        raise Refused("run_at runs only a host_git.here Command")
+    if {"env", "cwd", "args", "executable", "pass_fds"} & set(options):
+        raise Refused("a host_git Command carries its own environment and directory")
+    if command.kind == "here":
+        try:
+            held = os.stat(".git", dir_fd=directory, follow_symlinks=False)
+        except OSError:
+            held = None
+        if held is None or not stat.S_ISDIR(held.st_mode):
+            raise Refused("the repository open here has no .git directory of its own; "
+                          "host Git never opens another repository in its place")
+    place = f"/proc/self/fd/{directory}"
+    return subprocess.run(list(command.argv), cwd=place, pass_fds=(directory,),
+                          env=environment(**dict(command.env), GIT_CEILING_DIRECTORIES=os.path.dirname(os.readlink(place)),
+                                          **(extra or {})), **options)
+
+
 def environment_for(argv):
-    """The fixed environment for a Git argv; `None` (inherited) for any other
-    program a shared runner executes, such as a configured required test."""
+    """The fixed environment for a raw Git argv a not-yet-routed module still
+    builds; `None` (inherited) for any other program a shared runner executes,
+    such as a configured required test. A host_git `Command` is never given an
+    environment here: it runs only through `run`/`spawn`/`run_at`."""
+    if isinstance(argv, Command):
+        raise Refused("a host_git Command runs only through host_git.run")
     return environment() if is_git(argv) else None
 
 

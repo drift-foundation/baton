@@ -114,7 +114,8 @@ RUN ["python3", "/opt/baton-image/dependency_lock.py", "check", "/opt/baton-imag
 USER 65532:65532
 
 # ONE SHOT, EXEC FORM, NO SHELL IN THE PROCESS TREE. The manager stops this
-# container by signalling PID 1, and PID 1 is Python. `integration_entry.py`
+# container with `--init` (Job 063): Docker's init is PID 1 and forwards
+# `docker stop`'s SIGTERM to this Python entry. `integration_entry.py`
 # is the composition -- a reviewable artefact rather than a shell incantation.
 ENTRYPOINT ["python3", "/opt/baton/integration_entry.py"]
 

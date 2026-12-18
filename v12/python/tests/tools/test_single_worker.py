@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import stat
 import subprocess
@@ -5776,6 +5777,247 @@ class AnUntrustedBearerIsNeverAllowedToWedgeTheManager(PreparationCase):
         self.assertIsNotNone(
             attempt_preparation_failure_of(control, seen[0]))
         operations.close()
+
+
+class ARestartReusesItsOwnLeftoverRooms(SingleWorkerCase):
+    """06E: a manager killed after unwinding a refused preparation and before
+    recording its failure leaves the attempt's log and response rooms (the
+    unwind keeps them). The restart prepares the same attempt again and reuses
+    them; an entry there it cannot prove its own is refused with a runnable fix.
+    """
+
+    def died_after_unwinding(self):
+        """A REAL PROCESS, killed by SIGKILL right after `_unwound` returns."""
+        import signal
+        pid = os.fork()
+        if pid == 0:
+            try:
+                job, control = self.stores("06E-dying")
+                submit(job, self.submission)
+
+                def unavailable(provider, reference):
+                    raise SourceRefusal("the fixture source is unavailable")
+
+                unwound = single_worker._SingleWorker._unwound
+
+                def dying(worker, *args):
+                    unwound(worker, *args)
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+                operations = single_worker.operations_from(
+                    self.config, job, control, engine_run=Engine(),
+                    credential_provider=unavailable, clock=lambda: fixtures.NOW)
+                with mock.patch.object(single_worker._SingleWorker, "_unwound", dying):
+                    for _ in range(6):
+                        reconcile(job, operations, now=fixtures.NOW)
+            finally:
+                os._exit(3)
+        _, waited = os.waitpid(pid, 0)
+        self.assertTrue(os.WIFSIGNALED(waited) and os.WTERMSIG(waited) == signal.SIGKILL,
+                        f"the child did not die at the unwind (status {waited})")
+        home = os.path.realpath(self.config["launch_home"])
+        (attempt_id,) = os.listdir(os.path.join(home, "logs"))
+        self.assertFalse(os.path.lexists(os.path.join(home, attempt_id)), "the unwind did not run")
+        self.assertTrue(os.path.isdir(os.path.join(home, "responses", attempt_id)))
+        job, control = self.stores("06E-restart")
+        self.assertIsNone(attempt_preparation_failure_of(control, attempt_id),
+                          "the failure was recorded before the death")
+        return home, attempt_id, job, control
+
+    def test_06E_the_restart_reuses_its_own_rooms_and_starts(self):
+        home, attempt_id, job, control = self.died_after_unwinding()
+        room = os.path.join(home, "logs", attempt_id)
+        before = os.lstat(room)
+        engine = Engine()
+        operations = self.operations(job, control, engine)
+        stage = self.commanded(job, operations)["jobs"][0]["stages"][0]
+        self.assertEqual(stage["attempt_id"], attempt_id)
+        self.assertEqual(len(engine.starts), 1)
+        self.assertEqual(len(engine.activations), 1)
+        self.assertIsNone(attempt_preparation_failure_of(control, attempt_id))
+        after = os.lstat(room)
+        self.assertEqual((before.st_dev, before.st_ino), (after.st_dev, after.st_ino),
+                         "the log room was not the one the dead pass made")
+        self.assertTrue(os.path.isdir(os.path.join(room, "native")))
+        self.assertTrue(os.path.isdir(os.path.join(home, "responses", attempt_id, "attachments")))
+        operations.close()
+
+    def test_06E_another_attempts_room_is_held_and_the_printed_move_recovers(self):
+        """Review r1 item 2/4: a different attempt's populated room, renamed in
+        with this manager's mode, is not reused; the hold leaves the attempt
+        claimed, and after the printed move the next tick starts it once."""
+        home, attempt_id, job, control = self.died_after_unwinding()
+        room = os.path.join(home, "logs", attempt_id)
+        # ONLY THE MARKER CHANGES (review r4): the room keeps the exact
+        # structure, mode and group a fresh materialize makes, so it is the
+        # marker comparison alone that refuses it.
+        for place in (room, os.path.join(room, "native")):
+            found = os.lstat(place)
+            self.assertEqual((stat.S_IMODE(found.st_mode), found.st_gid),
+                             (single_worker.workspaces.WORKSPACE_DIR, os.getgid()))
+        os.remove(os.path.join(room, launch.ROOM_MARKER))
+        with open(os.path.join(room, launch.ROOM_MARKER), "w") as writing:
+            writing.write("attempt-somebody-else")
+        with open(os.path.join(room, "stdout.log"), "w") as writing:
+            writing.write("another attempt's evidence")
+        raised = []
+        materialize = single_worker.launch.materialize
+
+        def watched(*args, **named):
+            try:
+                return materialize(*args, **named)
+            except Exception as failure:
+                raised.append(failure)
+                raise
+
+        engine = Engine()
+        operations = self.operations(job, control, engine)
+        with mock.patch.object(single_worker.launch, "materialize", watched):
+            for _ in range(3):
+                reported = reconcile(job, operations, now=fixtures.NOW)
+        from baton_v12.job_manager.account_pause import Held
+        self.assertEqual((engine.starts, engine.activations), ([], []))
+        self.assertIsNone(attempt_preparation_failure_of(control, attempt_id),
+                          "the hold was recorded as a terminal failure")
+        self.assertTrue(raised and all(type(one) is Held for one in raised), raised)
+        (exit_,) = raised[-1].exits
+        command = exit_["command"]
+        self.assertEqual((exit_["label"], command[:5]), ("fix", ["mv", "-n", "-T", "--", room]))
+        self.assertTrue(command[5].startswith(room + ".not-baton-"))
+        self.assertFalse(os.path.lexists(command[5]))
+        self.assertIn(shlex.join(command), str(raised[-1]))
+        self.assertIn(f"its marker does not name attempt {attempt_id}", str(raised[-1]))
+        # EVERY TICK REPORTS IT: the stage is deferred, with the command.
+        (started,) = reported["started"]
+        self.assertEqual(started["outcome"], "deferred")
+        self.assertIn(shlex.join(command), started["detail"]["message"])
+        self.assertEqual([one["command"] for one in started["detail"]["exits"]], [command])
+        subprocess.run(command, check=True)
+        with open(os.path.join(command[5], "stdout.log")) as reading:
+            self.assertEqual(reading.read(), "another attempt's evidence")
+        stage = self.commanded(job, operations)["jobs"][0]["stages"][0]
+        self.assertEqual(stage["attempt_id"], attempt_id)
+        self.assertEqual((len(engine.starts), len(engine.activations)), (1, 1))
+        self.assertIsNone(attempt_preparation_failure_of(control, attempt_id))
+        with open(os.path.join(room, launch.ROOM_MARKER)) as reading:
+            self.assertEqual(reading.read(), attempt_id)
+        operations.close()
+
+    def held_then_recovered(self, kind, tamper, during=None):
+        """Review r2 (one rule): ANY unusable leftover room -- whatever is wrong
+        with it -- is the same retryable hold with the same set-aside fix, and
+        after the printed move the next tick starts the attempt once."""
+        home, attempt_id, job, control = self.died_after_unwinding()
+        room = os.path.join(home, kind, attempt_id)
+        tamper(room)
+        raised = []
+        materialize = single_worker.launch.materialize
+
+        def watched(*args, **named):
+            try:
+                return materialize(*args, **named)
+            except BaseException as failure:
+                raised.append(failure)
+                raise
+
+        engine = Engine()
+        operations = self.operations(job, control, engine)
+        import contextlib
+        with mock.patch.object(single_worker.launch, "materialize", watched), \
+                (during(room) if during else contextlib.nullcontext()):
+            for _ in range(3):
+                reported = reconcile(job, operations, now=fixtures.NOW)
+        from baton_v12.job_manager.account_pause import Held
+        self.assertEqual((engine.starts, engine.activations), ([], []))
+        self.assertIsNone(attempt_preparation_failure_of(control, attempt_id),
+                          "the hold was recorded as a terminal failure")
+        self.assertTrue(raised and all(type(one) is Held for one in raised), raised)
+        (started,) = reported["started"]
+        self.assertEqual(started["outcome"], "deferred")
+        (exit_,) = started["detail"]["exits"]
+        command = exit_["command"]
+        self.assertEqual((exit_["label"], command[:5]), ("fix", ["mv", "-n", "-T", "--", room]))
+        self.assertTrue(command[5].startswith(room + ".not-baton-"))
+        self.assertIn(shlex.join(command), started["detail"]["message"])
+        subprocess.run(command, check=True)
+        stage = self.commanded(job, operations)["jobs"][0]["stages"][0]
+        self.assertEqual(stage["attempt_id"], attempt_id)
+        self.assertEqual((len(engine.starts), len(engine.activations)), (1, 1))
+        self.assertIsNone(attempt_preparation_failure_of(control, attempt_id))
+        with open(os.path.join(room, launch.ROOM_MARKER)) as reading:
+            self.assertEqual(reading.read(), attempt_id)
+        operations.close()
+
+    def test_06E_a_fifo_marker_is_held_without_blocking(self):
+        def fifo(room):
+            os.remove(os.path.join(room, launch.ROOM_MARKER))
+            os.mkfifo(os.path.join(room, launch.ROOM_MARKER))
+        self.held_then_recovered("logs", fifo)
+
+    def test_06E_a_file_at_native_is_held(self):
+        def native_file(room):
+            os.rmdir(os.path.join(room, "native"))
+            with open(os.path.join(room, "native"), "w") as writing:
+                writing.write("not a directory")
+        self.held_then_recovered("logs", native_file)
+
+    def test_06E_a_wrong_mode_is_held(self):
+        self.held_then_recovered("logs", lambda room: os.chmod(room, 0o700))
+
+    def test_06E_native_at_0700_is_held(self):
+        self.held_then_recovered("logs", lambda room: os.chmod(os.path.join(room, "native"), 0o700))
+
+    def test_06E_a_response_room_of_the_wrong_mode_is_held(self):
+        self.held_then_recovered("responses", lambda room: os.chmod(room, 0o2750))
+
+    def test_06E_attachments_of_the_wrong_mode_is_held(self):
+        self.held_then_recovered("responses", lambda room: os.chmod(os.path.join(room, "attachments"), 0o700))
+
+    def test_06E_an_lstat_error_other_than_absence_is_held(self):
+        """Only FileNotFoundError means absent; a refused lookup is the hold."""
+        lstat = os.lstat
+
+        def refusing(room):
+            def lookup(path, *args, **named):
+                if os.fspath(path) == room:
+                    raise PermissionError(13, "Permission denied", path)
+                return lstat(path, *args, **named)
+            return mock.patch.object(launch.os, "lstat", lookup)
+        self.held_then_recovered("logs", lambda room: None, during=refusing)
+
+    def test_06E_an_attachments_link_is_held_and_its_target_untouched(self):
+        outside = os.path.join(self.root, "outside")
+        os.mkdir(outside, 0o755)
+        before = os.stat(outside)
+
+        def linked(room):
+            os.rmdir(os.path.join(room, "attachments"))
+            os.symlink(outside, os.path.join(room, "attachments"))
+        self.held_then_recovered("responses", linked)
+        after = os.stat(outside)
+        self.assertEqual((before.st_mode, before.st_gid), (after.st_mode, after.st_gid),
+                         "group adoption followed the link out of the room")
+
+    def test_06E_the_move_never_names_existing_evidence(self):
+        """Review r1 item 3: an unmarked entry's set-aside name is unused."""
+        import time
+        place = os.path.join(self.root, "logs-room")
+        os.mkdir(place)
+        fixed = time.gmtime(0)
+        taken = place + ".not-baton-19700101T000000Z"
+        with open(taken, "w") as writing:
+            writing.write("earlier evidence")
+        from baton_v12.job_manager.account_pause import Held
+        with mock.patch("time.gmtime", return_value=fixed):
+            with self.assertRaises(Held) as held:
+                launch._leftover(place, "attempt-one", "log room", (), os.getgid())
+        command = held.exception.exits[0]["command"]
+        self.assertEqual(command, ["mv", "-n", "-T", "--", place, taken + "-2"])
+        subprocess.run(command, check=True)
+        with open(taken) as reading:
+            self.assertEqual(reading.read(), "earlier evidence")
+        self.assertTrue(os.path.isdir(taken + "-2"))
+        self.assertFalse(os.path.lexists(place))
 
 
 if __name__ == "__main__":

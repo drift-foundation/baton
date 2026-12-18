@@ -823,6 +823,7 @@ class AdapterPolicyCutover(unittest.TestCase):
         # qualifier; the image fixtures contain the same two adapter binaries.
         def engine(program, *args):
             if "-I" in args:
+                self.assertEqual(args[:3], ("run", "--rm", "--init"))  # Job 063
                 import subprocess
                 import sys
                 source = Path(__file__).resolve().parents[2] / "src/baton_v12"

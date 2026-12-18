@@ -4212,7 +4212,7 @@ class _SingleWorker:
             # attempt is asked again, so this is the state a crash between the "launch" and "credential"
             # checkpoints leaves: a launch delivery, no credential, a runtime `not-started`. The next pass adopts
             # it (`_adopted`). Unwinding it here would leave the attempt's surviving log room in the way of the
-            # second authoring, which refuses an existing room. No credential was materialized to end.
+            # second authoring (06E: which now reuses that room). No credential was materialized to end.
             # (int-r47 merge, 05U x 05J: the held attempt also keeps its temp space for that same next pass.)
             raise
         self.checkpoint("runtime")

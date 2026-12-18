@@ -274,6 +274,10 @@ class GitSource:
                 if remaining <= 0:
                     contract.refuse("verifier source preparation deadline has elapsed")
                 kwargs["timeout"] = min(kwargs.get("timeout", remaining), remaining)
+                from baton_v12 import host_git
+                if isinstance(argv, host_git.Command):
+                    # 07C: Baton's line repository is read only through host_git.
+                    return host_git.run(argv, **kwargs)
                 answer = self.run(argv, env=env, **kwargs)
                 if "checkout" in argv and answer.returncode == 0:
                     metadata = argv[argv.index("--git-dir") + 1]

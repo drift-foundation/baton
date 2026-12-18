@@ -56,9 +56,10 @@ RUN ["python3", "/opt/baton-image/dependency_lock.py", "check", "--none"]
 USER 65532:65532
 
 # ONE SHOT, EXEC FORM, NO SHELL IN THE PROCESS TREE. The manager stops this
-# container by signalling PID 1, and PID 1 is Python. The copy runs as a child
+# container with `--init` (Job 063): Docker's init is PID 1 and forwards
+# `docker stop`'s SIGTERM to this Python entry. The copy runs as a child
 # in its own process group, which this program ends and observes gone at the
-# absolute bound; the watch thread ends PID 1 itself when the bound is reached
+# absolute bound; the watch thread ends this program itself when the bound is reached
 # while the main thread is measuring, and the container then exits with no
 # terminal document, which the manager reads as a lost execution and holds.
 ENTRYPOINT ["python3", "/opt/baton/publication_entry.py"]

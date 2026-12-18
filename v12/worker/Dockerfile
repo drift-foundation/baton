@@ -57,7 +57,9 @@ USER 65532:65532
 
 # No shell form, so there is no shell in the process tree and nothing to
 # interpret a signal or a metacharacter on the worker's behalf. The manager
-# stops this container by signalling PID 1, and PID 1 is Python.
+# starts every worker with `--init` (Job 063), so PID 1 is Docker's own init,
+# which forwards `docker stop`'s SIGTERM to this Python process; Python as PID 1
+# would ignore it and be killed only when the stop timeout ran out.
 ENTRYPOINT ["python3", "/opt/baton/baton_worker.py"]
 
 # Deterministic bytes: no `.pyc` written at run time, unbuffered streams so a

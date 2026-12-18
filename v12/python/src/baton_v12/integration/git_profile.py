@@ -271,7 +271,9 @@ class GitIntegrationProfile:
         self._runner = runner
 
     def _answer(self, argv, what, *, input=None):
-        answer = self._runner(tuple(argv)) if input is None else self._runner(tuple(argv), input=input)
+        from .. import host_git
+        argv = argv if isinstance(argv, host_git.Command) else tuple(argv)  # 07C: a Command is handed over as itself
+        answer = self._runner(argv) if input is None else self._runner(argv, input=input)
         if type(answer) is not dict or set(answer) != {
                 "returncode", "stdout", "stderr"}:
             _refuse(f"the Git runner's {what} answer has the closed "

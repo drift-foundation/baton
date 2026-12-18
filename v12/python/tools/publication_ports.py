@@ -201,7 +201,8 @@ def bare_repository_vector(place):
         raise ContractRefusal(
             "integrity", "path",
             "a private correspondence repository is an absolute path")
-    return ["git", "init", "--bare", "--quiet", place]
+    from baton_v12 import host_git
+    return host_git.fresh("init", "--bare", "--quiet", place)
 
 
 def runner_for(engine=None):
@@ -219,9 +220,14 @@ def runner_for(engine=None):
         import subprocess
         from baton_v12 import host_git
 
-        held = subprocess.run(list(argv), capture_output=True, text=True, env=host_git.environment_for(argv),
-                              input=input if input is not None else "",
-                              timeout=COMMAND_SECONDS)
+        if isinstance(argv, host_git.Command):
+            # 07C: a routed command runs only through host_git, as itself.
+            held = host_git.run(argv, capture_output=True, text=True, input=input if input is not None else "",
+                                timeout=COMMAND_SECONDS)
+        else:
+            held = subprocess.run(list(argv), capture_output=True, text=True, env=host_git.environment_for(argv),
+                                  input=input if input is not None else "",
+                                  timeout=COMMAND_SECONDS)
         return {"returncode": held.returncode, "stdout": held.stdout,
                 "stderr": held.stderr}
 
@@ -301,8 +307,8 @@ class SourceCorrespondence:
         repository = os.path.join(place, "objects.git")
         vectors = []
         try:
-            held = self._engine(tuple(bare_repository_vector(repository)))
-            vectors.append(bare_repository_vector(repository))
+            held = self._engine(bare_repository_vector(repository))
+            vectors.append(list(bare_repository_vector(repository).argv))
             if type(held) is not dict or held.get("returncode") != 0:
                 raise ContractRefusal(
                     "refused", "precondition",
@@ -359,8 +365,10 @@ class SourceCorrespondence:
             for vector in (bare_repository_vector(repository),
                            git_profile.import_vector(repository, line_repository, request["base"]),
                            git_profile.import_vector(repository, line_repository, head)):
-                vectors.append(vector)
-                held = self._engine(tuple(vector))
+                from baton_v12 import host_git
+                routed = isinstance(vector, host_git.Command)  # 07C: the store is made by host_git
+                vectors.append(list(vector.argv) if routed else vector)
+                held = self._engine(vector if routed else tuple(vector))
                 if type(held) is not dict or held.get("returncode") != 0:
                     raise ContractRefusal("refused", "precondition",
                                           "Baton's line repository does not hold the base and its commit")
@@ -384,7 +392,14 @@ class SourceCorrespondence:
 
 
 def _baton_line_head(engine, repository):
-    held = engine(("git", "-C", repository, "rev-parse", "--verify", "HEAD^{commit}"))
+    from baton_v12 import host_git
+    # 07C: Baton's line repository is a WORKTREE repository; a bare-shaped root
+    # (a worker's files) or a missing `.git` is refused, never read.
+    try:
+        argv = host_git.worktree(repository, "rev-parse", "--verify", "HEAD^{commit}")
+    except host_git.Refused as refused:
+        raise ContractRefusal("refused", "precondition", str(refused)) from None
+    held = engine(argv)
     if type(held) is not dict or held.get("returncode") != 0:
         raise ContractRefusal("refused", "precondition",
                               "Baton's line repository has no commit to correspond")

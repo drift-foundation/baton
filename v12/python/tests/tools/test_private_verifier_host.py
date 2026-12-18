@@ -299,6 +299,8 @@ class HostComposition(unittest.TestCase):
         self.assertTrue(tokens.token_of(self.control, lease["domain"], lease["generation"])["returned"])
         targets = {m["Target"] for m in self.created[0]["HostConfig"]["Mounts"]}
         self.assertEqual(targets, {"/input", "/work", "/scratch", "/home/verifier", "/evidence"})
+        # Job 063: Docker's own init is PID 1 in the API-created verifier too.
+        self.assertIs(self.created[0]["HostConfig"]["Init"], True)
 
     def test_required_ledger_is_retained_and_missing_accounting_refuses(self):
         from tools.parallel_test import account

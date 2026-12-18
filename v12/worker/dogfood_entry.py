@@ -15,9 +15,10 @@ W202663 (owner 227095): PID 1 REAPS NOW, AND ONLY PID 1 CHANGED. Job2's
 producer killed a background test run and the orphans it left reparented to
 PID 1 -- this file, which never called `wait` -- so ~498 zombies sat in the
 composed 512-PID cgroup and every later `fork` failed, which broke the
-authoritative verification capture. The image's contract with the manager is
-unchanged: the manager still stops this container by signalling PID 1, and
-PID 1 is still Python. What is new is that PID 1 is a MINIMAL SUPERVISOR --
+authoritative verification capture. Job 063: the manager now starts every
+container with `--init`, so PID 1 is Docker's own init, which forwards
+`docker stop`'s SIGTERM here and reaps orphans itself; this file is its one
+child. (Whether this supervisor is still needed is a later Job.) It is a MINIMAL SUPERVISOR --
 fork the unchanged worker, forward the stop signals, reap every child the
 kernel hands us, exit with the worker's own ending -- and the worker itself
 runs exactly the line it always ran, one process down.

@@ -32,6 +32,7 @@ import stat
 import tarfile
 import tempfile
 
+from . import host_git
 from .contracts import digest
 from .source_profiles.checkout import (GIT_PROFILE, ProfileRefusal,
                                        check_declared_base, clone_vector,
@@ -131,11 +132,9 @@ def attributed(attribution):
         _ATTRIBUTION.reset(token)
 
 
-# Baton's fixed configuration, carried IN THE ARGV so every command still goes
-# through the deployment's injected runner: no system or global config, so a
-# filter, driver or hook a worker's `.gitattributes` names is defined nowhere.
-_CLOSED_ENVIRONMENT = ("env", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.devnull,
-                       "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+# Baton's fixed configuration words. The fixed environment (no system or global
+# config, so a filter, driver or hook a worker's `.gitattributes` names is
+# defined nowhere) is host_git's own and applies to every Command it runs.
 _CLOSED = ("-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
            "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false",
            "-c", "gc.auto=0", "-c", "maintenance.auto=false",
@@ -150,9 +149,25 @@ def _turn_ref(turn):
     return "refs/baton/turns/" + turn
 
 
+def _worktree(repository, *argv):
+    """07C: one Git argv on a WORKTREE repository Baton made (its line
+    repository or workspace), built by `host_git.worktree`: pinned to its own
+    real `.git` directory, refused when there is none."""
+    from . import host_git
+    try:
+        return host_git.worktree(repository, *argv)
+    except host_git.Refused as refused:
+        raise ProfileRefusal(str(refused)) from None
+
+
 def closed_vector(repository, *argv):
-    """One Git command on a repository Baton made, under Baton's fixed config."""
-    return [*_CLOSED_ENVIRONMENT, "git", *_CLOSED, "-C", repository, *argv]
+    """One Git command on a WORKTREE repository Baton made, under Baton's fixed
+    config (07C: `_worktree`; `init` alone is `host_git.fresh`). The fixed
+    environment is host_git's own; the config words travel in the command."""
+    from . import host_git
+    if argv[:1] == ("init",):
+        return host_git.fresh(*_CLOSED, "-C", repository, *argv)
+    return _worktree(repository, *_CLOSED, *argv)
 
 
 def _remove_tree(place):
@@ -316,25 +331,25 @@ def checkpoint_ref(line_id, revision):
 
 
 def status_vector(repository):
-    return ["git", "-C", _path(repository, "a private line repository"),
-            "status", "--porcelain=v1", "-z", "--untracked-files=all"]
+    return _worktree(_path(repository, "a private line repository"),
+            "status", "--porcelain=v1", "-z", "--untracked-files=all")
 
 
 def tree_vector(repository, commit="HEAD"):
-    return ["git", "-C", _path(repository, "a private line repository"),
-            "rev-parse", "--verify", f"{_revision(commit, 'a commit')}^{{tree}}"]
+    return _worktree(_path(repository, "a private line repository"),
+            "rev-parse", "--verify", f"{_revision(commit, 'a commit')}^{{tree}}")
 
 
 def diff_vector(repository, base, head):
-    return ["git", "-C", _path(repository, "a private line repository"),
+    return _worktree(_path(repository, "a private line repository"),
             "diff", "--name-only", "-z", "--no-renames",
-            f"{check_declared_base(base)}..{check_declared_base(head)}"]
+            f"{check_declared_base(base)}..{check_declared_base(head)}")
 
 
 def update_ref_vector(repository, reference, head):
-    return ["git", "-C", _path(repository, "a private line repository"),
+    return _worktree(_path(repository, "a private line repository"),
             "update-ref", _reference(reference),
-            check_declared_base(head)]
+            check_declared_base(head))
 
 
 def reset_vector(repository, head):
@@ -352,8 +367,8 @@ def reset_vector(repository, head):
     which is what makes a restore reversible in the only sense that matters
     here, that the checkpoint it restores to is still there afterwards.
     """
-    return ["git", "-C", _path(repository, "a private line repository"),
-            "reset", "--hard", check_declared_base(head), "--"]
+    return _worktree(_path(repository, "a private line repository"),
+            "reset", "--hard", check_declared_base(head), "--")
 
 
 def clean_vector(repository):
@@ -369,8 +384,8 @@ def clean_vector(repository):
     `.git` itself, so the repository's objects and the retained checkpoint refs
     survive this by the tool's own rule rather than by one stated here.
     """
-    return ["git", "-C", _path(repository, "a private line repository"),
-            "clean", "-f", "-d", "-x", "--"]
+    return _worktree(_path(repository, "a private line repository"),
+            "clean", "-f", "-d", "-x", "--")
 
 
 class _HeldCheckout:
@@ -508,7 +523,8 @@ class GitCheckpointProfile:
         # still active -- routing its remaining commands through the ordinary
         # UNRECORDED runner, and the account then covered nothing. Nothing about one
         # invocation is stored here; the runner travels down the call chain.
-        answer = (runner or self._runner)(tuple(argv))
+        # 07C: a host_git Command is handed over as itself (never as words).
+        answer = (runner or self._runner)(argv if isinstance(argv, host_git.Command) else tuple(argv))
         if type(answer) is not dict or set(answer) != {
                 "returncode", "stdout", "stderr"}:
             raise ProfileRefusal(
@@ -535,9 +551,9 @@ class GitCheckpointProfile:
         supplemental delivery. Every runner field is validated, exactly as
         `_run` validates them.
         """
-        answer = self._runner(tuple(
-            ["git", "-C", repository, "rev-parse", "--verify", "--quiet",
-             base + "^{commit}"]))
+        answer = self._runner((
+            _worktree(repository, "rev-parse", "--verify", "--quiet",
+             base + "^{commit}")))
         if type(answer) is not dict or set(answer) != {
                 "returncode", "stdout", "stderr"}:
             raise ProfileRefusal(
@@ -562,7 +578,7 @@ class GitCheckpointProfile:
               "attempted over a clone that cannot answer")
 
     def _head(self, repository, *, runner=None):
-        found = self._run(verify_vector(repository), "HEAD verification",
+        found = self._run(_worktree(repository, "rev-parse", "--verify", "HEAD"), "HEAD verification",
                           runner=runner).strip()
         return check_declared_base(found)
 
@@ -684,7 +700,7 @@ class GitCheckpointProfile:
         """The head pinned for attempt `turn`, or None (no turn, or not yet)."""
         if turn is None:
             return None
-        found = self._runner(tuple(closed_vector(repository, "rev-parse", "--verify", "--quiet",
+        found = self._runner((closed_vector(repository, "rev-parse", "--verify", "--quiet",
                                                  _turn_ref(turn) + "^{commit}")))
         if type(found) is not dict or found.get("returncode") not in (0, 1):
             raise ProfileRefusal("Baton's turn pin could not be read")
@@ -724,7 +740,7 @@ class GitCheckpointProfile:
         _empty(repository, keep=(".git",))
         copy_result(workspace, repository, reserved=self._reserved)
         self._run(closed_vector(repository, "add", "--all"), "turn staging")
-        changed = self._runner(tuple(closed_vector(repository, "diff", "--cached", "--quiet")))
+        changed = self._runner((closed_vector(repository, "diff", "--cached", "--quiet")))
         if type(changed) is not dict or changed.get("returncode") not in (0, 1):
             raise ProfileRefusal("Baton's turn change check did not answer changed or unchanged")
         if changed["returncode"] == 0:
@@ -765,21 +781,22 @@ class GitCheckpointProfile:
         repository = _path(repository, "a private line repository")
         base = check_declared_base(declared_base)
         if not os.path.lexists(repository):
-            self._run(clone_vector(source, repository), "line materialization")
+            from . import host_git
+            self._run(host_git.fresh("clone", "--no-hardlinks", "--no-local", source, repository), "line materialization")
         elif not os.path.isdir(repository) or os.path.islink(repository):
             raise ProfileRefusal(
                 "the private line repository is not a directory of its own")
         # A matching commit is not project ownership. Recovery may reuse only
         # a checkout acquired from this nominated source, before any checkout
         # or fetch can modify it.
-        origin = self._run(("git", "-C", repository, "remote", "get-url", "origin"), "workspace source ownership").strip()
+        origin = self._run(_worktree(repository, "remote", "get-url", "origin"), "workspace source ownership").strip()
         if origin != source:
             raise ProfileRefusal("private workspace belongs to another project source")
         # Also run on recovery. A process may have completed the clone and
         # stopped before detaching its worktree to the declared base; the one
         # existing checkout is resumed, never cloned or copied again.
         try:
-            self._run(detach_vector(repository, declared=base),
+            self._run(_worktree(repository, "checkout", "--detach", f"{check_declared_base(base)}^{{commit}}"),
                       "declared-base checkout")
         except ProfileRefusal:
             # ONLY A PROVED-ABSENT OBJECT EARNS THE SUPPLEMENT. Review212545
@@ -811,7 +828,7 @@ class GitCheckpointProfile:
             # own branches.
             refresh_failure = None
             try:
-                self._run(("git", "-C", repository, "fetch", "--no-tags",
+                self._run(_worktree(repository, "fetch", "--no-tags",
                            "--quiet", source,
                            "+refs/heads/*:refs/baton/source/*"),
                           "nominated-source refresh")
@@ -821,7 +838,7 @@ class GitCheckpointProfile:
                 # THE REFRESH DELIVERED IT: the source gained the base after
                 # the clone (the human acceptance), and the same line
                 # resumes without any supplement involvement.
-                self._run(detach_vector(repository, declared=base),
+                self._run(_worktree(repository, "checkout", "--detach", f"{check_declared_base(base)}^{{commit}}"),
                           "declared-base checkout")
             else:
                 if self._supplement is None:
@@ -833,7 +850,7 @@ class GitCheckpointProfile:
                             f"and no supplement is configured")
                     raise
                 try:
-                    self._run(("git", "-C", repository, "fetch", "--no-tags",
+                    self._run(_worktree(repository, "fetch", "--no-tags",
                                "--quiet", self._supplement, base),
                               "supplement object delivery")
                 except ProfileRefusal as failure:
@@ -866,7 +883,7 @@ class GitCheckpointProfile:
                         f"established by this")
                 # The base is now provably here; a detach refusing past this
                 # point has a non-absence cause and speaks as itself.
-                self._run(detach_vector(repository, declared=base),
+                self._run(_worktree(repository, "checkout", "--detach", f"{check_declared_base(base)}^{{commit}}"),
                           "declared-base checkout")
         head = self._head(repository)
         if head != base:
@@ -930,7 +947,7 @@ class GitCheckpointProfile:
         head = check_declared_base(head)
         reference = checkpoint_ref(identity, 1)
         self.validate(repository, checkpoint)
-        existing = self._run(["git", "-C", repository, "for-each-ref", "--format=%(objectname)", reference],
+        existing = self._run(_worktree(repository, "for-each-ref", "--format=%(objectname)", reference),
                              "unverified prior retention read").strip()
         # head_of refuses a dirty line: cleanliness is enforced here.
         current = self.head_of(repository)
@@ -940,7 +957,7 @@ class GitCheckpointProfile:
             raise ProfileRefusal("unverified prior retention already names another head")
         if current != head:
             return None
-        self._run(["git", "-C", repository, "merge-base", "--is-ancestor", checkpoint["head"], head],
+        self._run(_worktree(repository, "merge-base", "--is-ancestor", checkpoint["head"], head),
                   "unverified prior ancestry")
         self._run(update_ref_vector(repository, reference, head), "unverified prior retention")
         self._restored_checkpoint(repository, checkpoint)
@@ -956,29 +973,30 @@ class GitCheckpointProfile:
             check_declared_base(value)
         if self.head_of(repository) != head:
             raise ProfileRefusal("unable implementation line differs from its retained proposal head")
-        self._run(["git", "-C", repository, "merge-base", "--is-ancestor", base, entry], "proposal entry ancestry")
-        self._run(["git", "-C", repository, "merge-base", "--is-ancestor", entry, head], "proposal head ancestry")
-        self._run(["git", "-C", repository, "bundle", "verify", transport], "retained proposal bundle verification")
-        heads = self._run(["git", "-C", repository, "bundle", "list-heads", transport], "retained proposal bundle heads")
+        self._run(_worktree(repository, "merge-base", "--is-ancestor", base, entry), "proposal entry ancestry")
+        self._run(_worktree(repository, "merge-base", "--is-ancestor", entry, head), "proposal head ancestry")
+        self._run(_worktree(repository, "bundle", "verify", transport), "retained proposal bundle verification")
+        heads = self._run(_worktree(repository, "bundle", "list-heads", transport), "retained proposal bundle heads")
         if heads.splitlines() != [head + " HEAD"]:
             raise ProfileRefusal("retained proposal bundle does not name the exact failed turn head")
         # The live line already has the head. Check the transport where only
         # the declared base and its history can satisfy prerequisites.
         with tempfile.TemporaryDirectory(prefix=".verify-proposal-", dir=os.path.dirname(repository)) as isolated:
-            self._run(["git", "init", "--bare", "--quiet", isolated], "retained proposal repository")
-            git = ["git", "-C", isolated]
+            from . import host_git
+            self._run(host_git.fresh("init", "--bare", "--quiet", isolated), "retained proposal repository")
             # A shallow source requires permission to copy its boundary. Git
             # can otherwise reject the ref with only a warning and exit zero,
             # leaving objects present but unreachable for bundle prerequisites.
-            self._run(git + ["fetch", "--update-shallow", "--no-tags", "--quiet", repository, base + ":refs/heads/base"],
-                      "retained proposal prerequisite")
-            fetched = self._run(git + ["rev-parse", "--verify", "refs/heads/base^{commit}"],
+            self._run(host_git.bare(isolated, "fetch", "--update-shallow", "--no-tags", "--quiet", repository,
+                                    base + ":refs/heads/base"), "retained proposal prerequisite")
+            fetched = self._run(host_git.bare(isolated, "rev-parse", "--verify", "refs/heads/base^{commit}"),
                                 "retained proposal prerequisite refs/heads/base").strip()
             if fetched != base:
                 raise ProfileRefusal("retained proposal prerequisite refs/heads/base differs from the declared base")
-            self._run(git + ["bundle", "unbundle", transport], "retained proposal unpack")
-            self._run(git + ["cat-file", "-e", head + "^{tree}"], "retained proposal tree")
-            self._run(git + ["fsck", "--connectivity-only", "--no-dangling", head], "retained proposal connectivity")
+            self._run(host_git.bare(isolated, "bundle", "unbundle", transport), "retained proposal unpack")
+            self._run(host_git.bare(isolated, "cat-file", "-e", head + "^{tree}"), "retained proposal tree")
+            self._run(host_git.bare(isolated, "fsck", "--connectivity-only", "--no-dangling", head),
+                      "retained proposal connectivity")
         return head
 
     def validate_recovery_input(self, repository, evidence, *, residue=None):
@@ -1002,7 +1020,7 @@ class GitCheckpointProfile:
                     if digest_of_bytes(source.read()) != expected:
                         raise ProfileRefusal('recovered protocol output changed')
             return evidence
-        ignored = self._run(['git', '-C', repository, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z'], 'ignored recovery input').split('\0')
+        ignored = self._run(_worktree(repository, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z'), 'ignored recovery input').split('\0')
         # Sealed exchange outputs are accounted by their exact manifest paths
         # and digests, never by a blanket handoff/ or proposal/ exemption.
         present = set(filter(None, ignored))
@@ -1055,7 +1073,7 @@ class GitCheckpointProfile:
         reference = checkpoint_ref('input-' + identity, 1)
         # A stable, separate source-owner ref retains the object graph. It is
         # not a published checkpoint, and an interrupted retry cannot move it.
-        existing = self._run(['git', '-C', repository, 'for-each-ref', '--format=%(objectname)', reference], 'recovery retention read').strip()
+        existing = self._run(_worktree(repository, 'for-each-ref', '--format=%(objectname)', reference), 'recovery retention read').strip()
         if existing and existing != head:
             raise ProfileRefusal('recovery retention already names another head')
         evidence = self.freeze(repository, line_id='input-' + identity, revision=1, declared_base=base)
@@ -1199,8 +1217,8 @@ class GitCheckpointProfile:
         head = check_declared_base(evidence["head"])
         tree = check_declared_base(evidence["tree"])
         reference = _reference(evidence["reference"])
-        held = self._run(["git", "-C", repository, "rev-parse", "--verify",
-                          f"{reference}^{{commit}}"],
+        held = self._run(_worktree(repository, "rev-parse", "--verify",
+                          f"{reference}^{{commit}}"),
                          "checkpoint-reference verification", runner=runner).strip()
         if check_declared_base(held) != head:
             raise ProfileRefusal("the retained checkpoint reference moved")

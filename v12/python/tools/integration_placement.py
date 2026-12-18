@@ -142,6 +142,7 @@ def materialize_prepared_objects(manager, preparation, *, repository, profile, r
     blob in the exact reported commit. Git tree modes, not custody modes, define
     the executable candidate. The resulting private object store is reusable.
     """
+    from baton_v12 import host_git
     from tools import integration_bundle
     material = integration_bundle.retained_preparation_objects(manager, preparation)
     derived = material["derived"]
@@ -161,7 +162,8 @@ def materialize_prepared_objects(manager, preparation, *, repository, profile, r
         handle = integration_bundle._held_directory(place, "the preparation object store")
         try:
             for path, blob in content.items():
-                body = reader(("git", "--no-optional-locks", "cat-file", "blob", blob["object"]), directory=handle)
+                body = reader(host_git.here("--no-optional-locks", "cat-file", "blob", blob["object"], bare=True),
+                              directory=handle)
                 if body["returncode"] != 0 or body["stdout"] != source[path]:
                     _denied("the retained Git blob differs from candidate content: " + path)
         finally:
@@ -178,9 +180,11 @@ def materialize_prepared_objects(manager, preparation, *, repository, profile, r
             with open(bundle, "xb") as stream:
                 stream.write(material["bundle"])
             place = os.path.join(scratch, "repository")
-            profile._run(("git", "init", "--quiet", "--bare", place), "private preparation object store")
-            profile._run(("git", "-C", place, "fetch", "--quiet", bundle,
-                          "refs/baton/prepared/candidate:refs/baton/prepared/candidate"), "retained preparation objects")
+            # 07C: the private preparation object store is bare and Baton makes it here.
+            profile._run(host_git.fresh("init", "--quiet", "--bare", place), "private preparation object store")
+            profile._run(host_git.bare(place, "fetch", "--quiet", bundle,
+                                       "refs/baton/prepared/candidate:refs/baton/prepared/candidate"),
+                         "retained preparation objects")
             answer = verify(place)
             os.rename(place, repository)
     return answer

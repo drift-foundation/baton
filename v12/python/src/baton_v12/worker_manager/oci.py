@@ -186,6 +186,13 @@ RESTRICTIONS = (
     # The root filesystem is evidence, not scratch: the workspace mount is the
     # one writable place, and it is named per assignment.
     ("--read-only", None),
+    # Job 063: DOCKER'S OWN INIT IS PID 1 in every container. PID 1 ignores a
+    # signal it installs no handler for, and the reference worker installs
+    # none, so `docker stop` waited out its timeout and killed (137). Under
+    # `--init` the engine's init forwards SIGTERM to the entrypoint: one with
+    # no handler ends at once by the default action (143), one with a handler
+    # (the provider entries) runs it, and init reaps orphans either way.
+    ("--init", None),
     # THE ONE SUBSTITUTABLE ENTRY. `none` is the value a caller that names
     # nothing gets, and it is a DEFAULT rather than a constant -- see the note
     # above the table and `_network` below.
