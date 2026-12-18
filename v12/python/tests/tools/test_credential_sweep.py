@@ -262,6 +262,11 @@ class EveryEndingPathEndsTheCredential(_StoreCase):
 
     def worker(self):
         worker = single_worker._SingleWorker.__new__(single_worker._SingleWorker)
+        # Job 074: the members `__init__` always assigns, at its defaults (the
+        # bootstrap composition: no stage seam, no judgment document).
+        worker.stage = None
+        worker.judgment_document = None
+        worker._still_shown = {}
         worker.control = self.store
         worker.credential_home = self.home
         worker.port = self.port
