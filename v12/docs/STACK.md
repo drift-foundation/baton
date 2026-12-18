@@ -1758,6 +1758,59 @@ configuration untouched, and retires only the stale layout.
 An observed CLI version qualifies the build identity. A Claude build still
 needs a qualified contributor evidence source for its turn to pass attribution.
 
+#### A team's own worker image (toolchain)
+
+Baton's worker images carry the provider CLI, Baton's adapter, git and
+Debian's `python3`, and nothing project-specific. A team whose Jobs need a
+compiler, language packages or other dependencies builds its own image ON TOP
+of the release's provider image and points its workers at it (owner ruling
+2026-12-18: each team owns its toolchain). The release's images are named in
+`$INSTANCE/distro/worker-images.json` (`reference`, `digest`, `cli_build` per
+provider).
+
+```dockerfile
+# One image per provider the team uses; this one for Claude workers.
+FROM baton-v12-worker:claude-deef3102e9425143   # the release's `reference`
+USER root
+RUN apt-get update \
+    && apt-get install --no-install-recommends -y build-essential \
+    && rm -rf /var/lib/apt/lists/*
+# ... the team's compiler, packages and other tools ...
+USER 65532:65532
+LABEL org.opencontainers.image.title="pushcoin-claude" \
+      org.opencontainers.image.version="2026-12-18.1" \
+      org.opencontainers.image.source="<the team's repository>" \
+      drift.version="<compiler version>"
+```
+
+Keep what Baton's layer set up: end as `USER 65532:65532`, leave the
+`ENTRYPOINT`, the `ENV` and everything under `/opt/baton` alone, and do not
+reinstall or upgrade the provider CLI. `pool upgrade-image` compares the
+adapter and entrypoint with the source and runs the CLI's version command, so
+a changed layer is refused. Install everything the work needs at build time: an
+attempt cannot count on reaching a package index.
+
+Label every tool whose fault you would need to trace (for example the
+compiler's version). Then build, read the image's immutable ID, and switch the
+team's workers to it, one command per worker, with the stack stopped:
+
+```sh
+docker build -t pushcoin-claude:2026-12-18.1 .
+NEXT_IMAGE_ID=$(docker image inspect --format '{{.Id}}' pushcoin-claude:2026-12-18.1)
+"$INSTANCE/distro/baton-v12-stack" pool upgrade-image \
+  --instance "$INSTANCE/instance.json" --worker-id "$WORKER_ID" \
+  --from-image "$CURRENT_IMAGE_ID" --image "$NEXT_IMAGE_ID" \
+  --cli-build "$CLI_VERSION" --source "$SOURCE_CHECKOUT/v12"
+```
+
+`CLI_VERSION` is the release's `cli_build` for that provider, and the source is
+the checkout of the deployed release. A worker's `CURRENT_IMAGE_ID` is its
+`deployment.image_digest` in `$INSTANCE/install-inputs.json`. A Baton release
+that changes the provider image means rebuilding on its new `reference` and
+switching the workers again. Job 075 (planned) replaces the per-worker switch
+with one named image alias, and records each Run's image identity and labels
+so the work a faulty tool produced can be found.
+
 #### Upgrade in place: `just deploy`
 
 An instance stays at one absolute path for its whole life
