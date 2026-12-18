@@ -2,7 +2,7 @@
 set working-directory := "v11"
 import 'v11/justfile'
 
-# Select an installed, timestamped v12 instance as current.
+# Retired (061, owner 2026-12-15): v12 instances are named by project; the refusal names the commands.
 [positional-arguments]
-promote timestamp:
-    just --justfile "{{justfile_directory()}}/v12/justfile" promote "$1"
+promote *ARGS:
+    cd {{quote(invocation_directory())}} && just --justfile {{quote(justfile_directory() / "v12" / "justfile")}} promote "$@"
