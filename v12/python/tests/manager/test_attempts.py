@@ -3013,6 +3013,83 @@ class APreparationThatNeverReachedAStartIsRecordedAsOne(
                     refusal=self.preparation())
         self.assertIsNotNone(self.journalled())
 
+    # -- 05R round 5 (item 9, G3a): the remedy rides the ending ---------------
+
+    NONE = {"label": "none", "command": None, "text": "No supported command repairs this delivery"}
+    FIX = {"label": "fix", "command": ["/srv/a b/distro/baton-v12-stack", "pool", "set-temp-space", "--instance", "/srv/a b/instance.json", "--bytes", "21474836480"],
+           "text": "set a valid pool temp-space setting"}
+
+    def remedied(self, *exits):
+        refusal = self.preparation()
+        refusal.exits = [dict(one) for one in exits]
+        return refusal
+
+    def test_05r_a_refused_preparations_exits_are_reraised_and_recorded(self):
+        """THE ENDING KEEPS THE REMEDY ITS BOUNDARY RAISED: the re-raised
+        refusal carries the same `exits` (a copy), and the durable record's
+        typed failure holds them beside the four members it always had -- so
+        a reader that has only the record has the argv, not only a sentence."""
+        for exit in (self.NONE, self.FIX):
+            with self.subTest(label=exit["label"]):
+                self.setUp()
+                self.delivered()
+                refusal = self.remedied(exit)
+                with self.assertRaises(ContractRefusal) as caught:
+                    attempts_module.refuse_runtime_preparation(self.store, attempt_id=ATTEMPT, refusal=refusal)
+                self.assertIsNot(caught.exception, refusal)
+                self.assertEqual(caught.exception.exits, [exit])
+                self.assertIsNot(caught.exception.exits[0], refusal.exits[0])
+                self.assertEqual(self.journalled()["failure"], {
+                    "kind": "refusal", "category": "integrity", "code": "path",
+                    "message": "the input root is partial", "exits": [exit]})
+
+    def test_05r_a_refusal_without_exits_records_and_raises_none(self):
+        self.delivered()
+        with self.assertRaises(ContractRefusal) as caught:
+            attempts_module.refuse_runtime_preparation(self.store, attempt_id=ATTEMPT, refusal=self.preparation())
+        self.assertFalse(hasattr(caught.exception, "exits"))
+        self.assertEqual(self.journalled()["failure"], {
+            "kind": "refusal", "category": "integrity", "code": "path", "message": "the input root is partial"})
+
+    def test_05r_asked_again_the_exits_are_the_standing_records(self):
+        """A REPLAY SAYS WHAT THE FIRST PASS SAID. The same refusal asked
+        again replays its record and raises the same exits; a DIFFERENT
+        refusal -- one with another remedy, or with none -- collides with the
+        record that stands, and what is raised carries the standing record's
+        exits, never the newcomer's."""
+        self.delivered()
+        with self.assertRaises(ContractRefusal) as first:
+            attempts_module.refuse_runtime_preparation(self.store, attempt_id=ATTEMPT, refusal=self.remedied(self.FIX))
+        record = self.journalled()
+        other = ContractRefusal("refused", "precondition", "something else refused on the way")
+        for label, again in (("the same", self.remedied(self.FIX)), ("another remedy", self.remedied(self.NONE)), ("no remedy", other)):
+            with self.subTest(asked_again=label), self.assertRaises(ContractRefusal) as caught:
+                attempts_module.refuse_runtime_preparation(self.store, attempt_id=ATTEMPT, refusal=again)
+            self.assertEqual(caught.exception.exits, first.exception.exits)
+            self.assertEqual(caught.exception.exits, [self.FIX])
+            self.assertEqual(self.journalled(), record, "the first record stands")
+        self.assertIn("already holds a different preparation record, which stands", caught.exception.message)
+
+    def test_05r_exits_this_manager_cannot_record_are_not_restated(self):
+        """The exits are carried whole and never interpreted here, so what
+        is held to a rule is only what makes them recordable: a non-empty
+        list of documents, plain JSON, bounded. Anything else is not
+        recorded as a remedy; the ending is still written, with the
+        refusal's own sentence."""
+        for label, unrecordable in (("not a list", dict(self.FIX)), ("an entry that is not a document", [dict(self.FIX), "rm -rf /"]),
+                                    ("a value JSON cannot hold", [dict(self.FIX, command={"a", "set"})]), ("empty", []),
+                                    ("unbounded", [dict(self.NONE, text="x" * attempts_module._MAX_EXITS)])):
+            with self.subTest(exits=label):
+                self.setUp()
+                self.delivered()
+                refusal = self.preparation()
+                refusal.exits = unrecordable
+                with self.assertRaises(ContractRefusal) as caught:
+                    attempts_module.refuse_runtime_preparation(self.store, attempt_id=ATTEMPT, refusal=refusal)
+                self.assertFalse(hasattr(caught.exception, "exits"))
+                self.assertNotIn("exits", self.journalled()["failure"])
+                self.assertIn("journalled as", caught.exception.message)
+
     def test_a_start_that_was_requested_and_never_attached_is_recorded(self):
         """THE RESTART WINDOW, and re-review [P1] is why it is recorded here.
 
@@ -3972,6 +4049,33 @@ class TheFailedStartIsDurablyRecorded(ARefusedStartIsSettledRatherThanStranded):
         self.assertEqual(len(started), 1, started)
         self.assertEqual(record["start_operation_id"],
                          started[0]["operation_id"])
+
+    def test_05r_a_refused_starts_structured_exits_survive_its_settlement(self):
+        """05R round 4 (G3a): the settled refusal is a NEW refusal whose
+        message grew by what this manager did; a remedy the boundary carried
+        as `exits` (`[{label, command, text}]`) is carried on it too,
+        so the manager's report holds the structure and not only the prose.
+        A refusal that carried none gains none."""
+        exits = [{"label": "none", "command": None, "text": "No supported command fixes this: selected"}]
+        failure = ContractRefusal("policy", "denied", "the engine refused to start this runtime")
+        failure.exits = exits
+        adapter, inputs = self.refused(failure=failure)
+        adapter.listing = []
+        with self.assertRaises(ContractRefusal) as settled:
+            request_runtime_start(self.store, adapter, attempt_id=ATTEMPT, inputs=inputs)
+        self.assertIsNot(settled.exception, failure)
+        self.assertEqual(settled.exception.exits, exits)
+        self.assertIsNot(settled.exception.exits[0], exits[0])
+        self.assertEqual(self.record()["failure"]["message"], "the engine refused to start this runtime")
+        # Round 5 (item 9): and the failed-start record holds them too.
+        self.assertEqual(self.record()["failure"]["exits"], exits)
+
+    def test_a_refused_start_without_exits_gains_none(self):
+        adapter, inputs = self.refused()
+        adapter.listing = []
+        with self.assertRaises(ContractRefusal) as settled:
+            request_runtime_start(self.store, adapter, attempt_id=ATTEMPT, inputs=inputs)
+        self.assertFalse(hasattr(settled.exception, "exits"))
 
     def test_a_fault_is_recorded_as_a_fault_and_not_as_a_refusal(self):
         """The original typed fault, preserved rather than reworded.

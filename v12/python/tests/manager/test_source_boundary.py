@@ -47,6 +47,7 @@ from baton_v12.worker_manager.source_boundary import (
     filesystem_of, nominate_source, source_consumption, workspace_capacity)
 
 from . import disk_roots, input_roots
+from . import scratch_fixture  # 05R: execution starts deliver their scratch
 
 ATTEMPT = "attempt-w71917-1"
 IMAGE = "sha256:" + "e" * 64
@@ -175,7 +176,7 @@ class TheRuntimeReceivesOneMountedSourceAndOneWritableWorkspace(BoundaryCase):
 
     def test_the_start_vector_carries_the_read_only_source_bind(self):
         roots, boundary = self.composed()
-        argv = oci.run_vector(
+        argv = scratch_fixture.run_vector(
             "docker", image_digest=IMAGE, labels=_labels(),
             assignment_roots=roots, posture="execution",
             mounts=[{"source": roots["inputs"], "target": "/input",
@@ -190,7 +191,9 @@ class TheRuntimeReceivesOneMountedSourceAndOneWritableWorkspace(BoundaryCase):
         # AND THE WORKSPACE IS THE ONE WRITABLE BIND. A vector in which the
         # source were writable, or the workspace were not, would be the
         # boundary inverted rather than composed.
-        writable = [one for one in argv
+        # 05R: beside the attempt's scratch and verifier temp, which every
+        # execution start carries and `without` requires to be exactly those.
+        writable = [one for one in scratch_fixture.without(argv)
                     if one.startswith("type=bind,") and "readonly=false" in one]
         self.assertEqual(
             writable,
@@ -202,7 +205,7 @@ class TheRuntimeReceivesOneMountedSourceAndOneWritableWorkspace(BoundaryCase):
         manager nor the engine says which the worker reads."""
         roots, boundary = self.composed()
         with self.assertRaises(ContractRefusal) as caught:
-            oci.run_vector(
+            scratch_fixture.run_vector(
                 "docker", image_digest=IMAGE, labels=_labels(),
                 assignment_roots=roots, posture="execution",
                 mounts=[{"source": roots["inputs"], "target": SOURCE_TARGET,
@@ -217,7 +220,7 @@ class TheRuntimeReceivesOneMountedSourceAndOneWritableWorkspace(BoundaryCase):
         write, is not a delivery this adapter composes."""
         roots, boundary = self.composed()
         with self.assertRaises(ContractRefusal) as caught:
-            oci.run_vector(
+            scratch_fixture.run_vector(
                 "docker", image_digest=IMAGE, labels=_labels(),
                 assignment_roots=roots, posture="execution",
                 mounts=[{"source": roots["workspace"], "target": "/output",
@@ -250,7 +253,7 @@ class TheRuntimeReceivesOneMountedSourceAndOneWritableWorkspace(BoundaryCase):
         crossed = compose_source_boundary(nominate_source(alias), mine,
                                           self.capacity())
         with self.assertRaises(ContractRefusal) as caught:
-            oci.run_vector(
+            scratch_fixture.run_vector(
                 "docker", image_digest=IMAGE, labels=_labels(),
                 assignment_roots=other, posture="execution",
                 mounts=[{"source": other["inputs"], "target": "/input",
@@ -272,7 +275,7 @@ class TheRuntimeReceivesOneMountedSourceAndOneWritableWorkspace(BoundaryCase):
         roots, boundary = self.composed()
         other = self.roots("attempt-w71917-other-inputs")
         with self.assertRaises(ContractRefusal) as caught:
-            oci.run_vector(
+            scratch_fixture.run_vector(
                 "docker", image_digest=IMAGE, labels=_labels(),
                 assignment_roots={"workspace": roots["workspace"],
                                   "inputs": other["inputs"]},
@@ -310,7 +313,7 @@ class TheRuntimeReceivesOneMountedSourceAndOneWritableWorkspace(BoundaryCase):
     def test_a_start_composes_no_source_bind_without_a_boundary(self):
         """The pre-W71917 shape is an addition rather than a migration."""
         roots = self.roots()
-        argv = oci.run_vector(
+        argv = scratch_fixture.run_vector(
             "docker", image_digest=IMAGE, labels=_labels(),
             assignment_roots=roots, posture="execution",
             mounts=[{"source": roots["inputs"], "target": "/input",
@@ -375,7 +378,7 @@ class NothingReadsTheNominatedSource(BoundaryCase):
     def test_the_start_vector_composes_with_no_walker_available(self):
         roots, boundary = self.composed()
         self.sabotaged()
-        argv = oci.run_vector(
+        argv = scratch_fixture.run_vector(
             "docker", image_digest=IMAGE, labels=_labels(),
             assignment_roots=roots, posture="execution",
             mounts=[{"source": roots["inputs"], "target": "/input",

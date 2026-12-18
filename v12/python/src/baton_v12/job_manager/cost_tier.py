@@ -538,8 +538,18 @@ def streak(store, stage, since_episode):
     failed = tuple(documents.REPLACEABLE_ENDINGS) + tuple(documents.EXCLUSION_ENDINGS)
     marks = _no_progress(store, stage["job_id"])
     count, immediate, why = 0, False, []
+    replacing = False
     for one in episodes.episodes_of(store, stage["stage_id"]):
+        # Job 05K (DESIGN section 9; review r4 F1): a discarded resume is not
+        # an attempt at the work, and the fresh successor that replaces it
+        # in the same round is not a further one: the discard neither grows
+        # nor resets the streak, and its successor never grows it (a
+        # successor that produced a candidate is progress and resets it,
+        # like any other attempt).
+        successor, replacing = replacing, one["ended_state"] in documents.RESUME_ENDINGS
         if one["episode"] < since_episode or one["ended_state"] is None:
+            continue
+        if replacing or (successor and (one["attempt_id"] in marks or one["ended_state"] in failed)):
             continue
         if one["attempt_id"] in marks:
             now, said = marks[one["attempt_id"]]

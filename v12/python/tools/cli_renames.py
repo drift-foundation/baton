@@ -53,7 +53,7 @@ def _words(*words):
 
 
 RENAMES = (
-    Rename((), ("attempt", "end-integration"), "End a stopped direct integration through the Authority and destroy its credential slot; preserve held target evidence.",
+    Rename((), ("attempt", "end-integration"), "End a stopped direct integration through the Authority and destroy its credential slot, preserving held target evidence; also ends a managed apply the manager stopped over its temp space (settled as failed, its capacity released).",
            "tools.integration_ending:main"),
     Rename((), ("attempt", "resolve-start"), "Settle a direct integration start now, from Docker's answer for its journalled container name; prints what it did.",
            "tools.integration_ending:resolve_main"),

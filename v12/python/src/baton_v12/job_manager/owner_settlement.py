@@ -3,7 +3,7 @@
 from ..records import read_rows
 import json
 
-from ..contracts import digest
+from ..contracts import ContractRefusal, digest
 from . import episodes, scheduler, submission
 from .owner_phase_start import refuse, phase_matches
 from .store import job_signature
@@ -241,6 +241,31 @@ def _recorded_ceased(control, stage):
             and runtime['execution_runtime'] in ('quiescent', 'destroyed'))
 
 
+def ordinary_exits(store, operands):
+    """05R round 3 (G3), round 4 (G3a): the ORDINARY settlement of this
+    attempt as one complete installed command, STRUCTURED like every exit
+    (`[{label, command, text}]`, `command` the argv): `run settle-attempt R
+    --phase P --attempt A --instance I --request-id K`, the Run first, as that
+    command takes it, naming this store's instance; or, with `command` None,
+    the plain statement that none can be printed. The request id is
+    derived from the act, so a paste replays."""
+    from . import temp_space_ledger, worker_lock
+    text = "settle this attempt with its ordinary settlement"
+    selector = worker_lock.selector_of(store)
+    if selector is None:
+        return [temp_space_ledger.exit_of('settle', text + '; ' + worker_lock.NO_SELECTOR)]
+    words = ['run', 'settle-attempt', operands['job_id'], '--phase', operands['phase'], '--attempt', operands['attempt_id']]
+    return [temp_space_ledger.exit_of('settle', text, [worker_lock.executable(), *words, '--instance', selector,
+                                                       '--request-id', worker_lock.request_id(*words, 'ordinary-settlement')])]
+
+
+def ordinary_said(store, operands):
+    """The same exit as one phrase of a refusal."""
+    from . import temp_space_ledger, worker_lock
+    command = temp_space_ledger.line_of(ordinary_exits(store, operands)[0])
+    return 'run exactly: ' + command if command else worker_lock.NO_SELECTOR
+
+
 def settle(store, control, operations, operands, actor, binding, *, installed=None):
     from ..worker_manager import attempts, review_cycles, tokens
     operation = identity(operands)
@@ -288,7 +313,19 @@ def settle(store, control, operations, operands, actor, binding, *, installed=No
                           integration_ending=ended, allocation=allocation, recorded_at=store._now())
             return store.transact(operation, KIND, signature, lambda _: result)
     if operands.get('ending'):
-        refuse('this attempt has no direct integration grant; use run settle-attempt for its ordinary settlement')
+        # 05R: THE SAME OWNER COMMAND ENDS A MANAGED APPLY THE MANAGER STOPPED
+        # OVER ITS TEMP SPACE (`attempt end-integration`, the exit its refusal
+        # and its status line name): it holds no direct grant, so it is
+        # settled below as the stopped attempt it is, and its failure
+        # settlement releases its lease and its capacity.
+        stopped_apply = getattr(getattr(operations, 'integrator', None), 'stopped_apply', None)
+        if stopped_apply is None or not stopped_apply(stage):
+            # Round 3 (G3): the other command is printed whole, naming this
+            # store's instance, or the refusal says that none can be printed.
+            # Round 4 (G3a): and it travels as the refusal's `exits`, as argv.
+            from . import temp_space_ledger
+            raise temp_space_ledger.with_exits(ContractRefusal('refused', 'precondition', 'this attempt has no direct integration grant; for its ordinary settlement ' + ordinary_said(store, operands)),
+                                        ordinary_exits(store, operands))
     finished = _finish_cleanup_hold(store, control, operations, stage)
     if finished is not None:
         result = dict(given, operation_id=operation, job_id=stage['job_id'], work_id=stage['work_id'],
@@ -317,11 +354,21 @@ def settle(store, control, operations, operands, actor, binding, *, installed=No
         refuse('settled runtime and admitted assignment disagree')
     authority_ending = operations.release_settled_assignment(current['worker_id'], assignment, operation + ':authority-release')
     scheduler.confirm_settlement(store, stage['attempt_id'], assignment, authority_ending)
-    scheduler.release_settled(store, stage['attempt_id'], 'cleanup-retained')
+    # 05R: a managed apply the manager stopped over its temp space holds a
+    # live target lease and an open capacity root that no report will ever
+    # settle. Its failure settlement (cessation and no publication proved,
+    # lease and capacity released) is this settlement's own step; it
+    # releases the allocation itself, under its own reason.
+    settle_failed = getattr(getattr(operations, 'integrator', None), 'settle_failed_apply', None) if stage['kind'] == 'integration' else None
+    failed = None if settle_failed is None else settle_failed(stage)
+    if failed is None:
+        scheduler.release_settled(store, stage['attempt_id'], 'cleanup-retained')
     _clear_settled_hold(store, stage)
     result = dict(given, operation_id=operation, job_id=stage['job_id'], work_id=stage['work_id'],
                   stage_id=stage['stage_id'], episode=stage['episode'], attempt_id=stage['attempt_id'],
                   cleanup=cleanup, authority_ending=authority_ending, allocation=scheduler.allocation_of(store, stage['attempt_id']), recorded_at=store._now())
+    if failed is not None:
+        result['integration_failure'] = failed
     return store.transact(operation, KIND, signature, lambda _: result)
 
 

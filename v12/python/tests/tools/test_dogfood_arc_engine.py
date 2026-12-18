@@ -42,6 +42,7 @@ import unittest
 import uuid
 
 from tests.manager import disk_roots
+from tests.manager import scratch_fixture  # 05R: an execution start delivers its attempt scratch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "tools"))
 
@@ -193,6 +194,12 @@ class TheArcRunsAgainstARealDaemon(unittest.TestCase):
                      "writable": True}],
             workspace_group=group,
             launch_delivery=operands["launch"],
+            # 05R: the attempt's temp-space delivery, the manager's own
+            # (`temp_space.deliver`) on real storage, named by the attempt the
+            # manager allocated these roots for; no execution start exists
+            # without it.
+            scratch_delivery=scratch_fixture.delivered(
+                self, os.path.basename(os.path.dirname(roots["workspace"].rstrip("/")))),
             network=operands["network"],
             interactive=True)
 

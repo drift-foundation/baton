@@ -58,7 +58,7 @@ from . import schema
 from .store import integration_signature
 
 __all__ = ["abandon_lease", "activate_target", "block_target", "enqueue",
-           "entries_of", "granted_context", "grant_lease", "lease_of",
+           "entries_of", "granted_context", "grant_lease", "lease_for", "lease_of",
            "live_grant", "refuse_entry", "release_lease", "settle_integrated",
            "target_of"]
 
@@ -260,6 +260,15 @@ def lease_of(store, lease_id):
     boundaries.identity(lease_id, "a lease id")
     with store.snapshot():
         return _lease_of(store, lease_id)
+
+
+def lease_for(store, canonical_target_id, attempt_id):
+    """The lease this target granted to one attempt, or None: the coordinator's
+    own record of the grant, for a reader that holds no published assignment."""
+    boundaries.identity(canonical_target_id, "a canonical target id")
+    boundaries.identity(attempt_id, "an attempt id")
+    whole = _relationship(store, canonical_target_id)
+    return None if whole is None else next((one for one in whole["leases"] if one["attempt_id"] == attempt_id), None)
 
 
 def _lease_of(store, lease_id):

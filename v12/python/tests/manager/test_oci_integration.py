@@ -24,6 +24,7 @@ from baton_v12.contracts import ContractRefusal
 from baton_v12.integration import oci_delivery, runtime
 from baton_v12.integration.queue import block_target
 from baton_v12.worker_manager import launch, oci
+from tests.manager import scratch_fixture  # 05R: execution starts deliver their scratch
 from baton_v12.worker_manager.source_boundary import nominate_source
 
 from tests.integration.test_runtime import (PARTICIPANT, RuntimeCase,
@@ -168,7 +169,7 @@ class TheVectorCarriesThemAndNothingElseMoves(MountCase):
                     "integration_delivered": self.boundary()}
         operands.update(changed)
         engine = operands.pop("engine")
-        return oci.run_vector(engine, **operands)
+        return scratch_fixture.run_vector(engine, **operands)
 
     def roots(self):
         inputs = os.path.join(self.root, "roots", "inputs")
@@ -187,9 +188,11 @@ class TheVectorCarriesThemAndNothingElseMoves(MountCase):
                       found)
 
     def test_an_ordinary_vector_composes_exactly_what_it_did_before(self):
-        """Default absent, so every existing worker start is untouched."""
-        self.assertEqual(self.mounts_of(self.vector(
-            integration_delivered=None)), [])
+        """Default absent, so every existing worker start is untouched: it
+        composes its attempt scratch (05R: every execution start does) and
+        nothing of the integration family."""
+        self.assertEqual(self.mounts_of(scratch_fixture.without(self.vector(
+            integration_delivered=None))), [])
 
     def test_the_image_is_still_last(self):
         self.assertEqual(self.vector()[-1], IMAGE)
@@ -235,7 +238,7 @@ class TheFamilyIsExecutionOnlyAndBoundToItsGrant(MountCase):
 
     def test_a_consent_vector_never_carries_an_integration_bind(self):
         caught = self.refused(
-            oci.run_vector, "docker", image_digest=IMAGE, labels=LABELS,
+            scratch_fixture.run_vector, "docker", image_digest=IMAGE, labels=LABELS,
             assignment_roots=self.roots(), posture="consent",
             name="runtime-1", integration_delivered=self.boundary())
         self.assertEqual((caught.category, caught.code), ("policy", "denied"))
@@ -266,7 +269,7 @@ class TheFamilyIsExecutionOnlyAndBoundToItsGrant(MountCase):
 
         home = os.path.join(self.root, "foreign-launch")
         os.makedirs(home, exist_ok=True)
-        held = oci.OciAdapter(
+        held = scratch_fixture.Adapter(
             "docker", engine_run,
             identity={"image_digest": IMAGE,
                       "profile_digest": LABELS["profile_digest"],
@@ -293,7 +296,7 @@ class TheFamilyIsExecutionOnlyAndBoundToItsGrant(MountCase):
         roots = self.roots()
         source = os.path.join(self.root, "nominated-evidence")
         os.makedirs(source, exist_ok=True)
-        argv = oci.run_vector(
+        argv = scratch_fixture.run_vector(
             "docker", image_digest=IMAGE, labels=LABELS,
             assignment_roots=roots, posture="execution", name="runtime-1",
             workspace_group=_group_of(self),
@@ -319,7 +322,7 @@ class TheFamilyIsExecutionOnlyAndBoundToItsGrant(MountCase):
         aliased = oci_delivery.integration_target(
             TARGET, nominate_source(roots["workspace"]))
         caught = self.refused(
-            oci.run_vector, "docker", image_digest=IMAGE, labels=LABELS,
+            scratch_fixture.run_vector, "docker", image_digest=IMAGE, labels=LABELS,
             assignment_roots=roots, posture="execution", name="runtime-1",
             workspace_group=_group_of(self),
             integration_delivered=self.boundary(target=aliased))
@@ -503,7 +506,7 @@ class TheFinalProofIsAskedImmediatelyBeforeTheEngine(MountCase):
         operands.setdefault("integration_delivery", None)
         if operands["integration_delivery"] is None:
             operands["integration_delivery"] = self.boundary()
-        return oci.OciAdapter("docker", engine_run, **operands)
+        return scratch_fixture.Adapter("docker", engine_run, **operands)
 
     def during_preparation(self, act):
         """Perform `act` once, in the last preparation step before the final proof.
@@ -763,7 +766,7 @@ class TheFinalProofIsAskedImmediatelyBeforeTheEngine(MountCase):
                  "workspace": os.path.join(self.root, "rec-workspace")}
         for place in roots.values():
             os.makedirs(place, exist_ok=True)
-        held = oci.OciAdapter(
+        held = scratch_fixture.Adapter(
             "docker", self.engine(calls),
             identity={"image_digest": IMAGE,
                       "profile_digest": LABELS["profile_digest"],
@@ -774,7 +777,7 @@ class TheFinalProofIsAskedImmediatelyBeforeTheEngine(MountCase):
         self.assertEqual(held.observe("runtime-1")["state"], "running")
         # AND A RUNTIME WHOSE BINDS ARE GONE IS STILL UNCERTAIN, through the
         # recovered plan exactly as through the composed one.
-        gone = oci.OciAdapter(
+        gone = scratch_fixture.Adapter(
             "docker", self.engine(calls, binds=[]),
             identity={"image_digest": IMAGE,
                       "profile_digest": LABELS["profile_digest"],
@@ -796,7 +799,7 @@ class TheFinalProofIsAskedImmediatelyBeforeTheEngine(MountCase):
                  "workspace": os.path.join(self.root, "p-workspace")}
         for place in roots.values():
             os.makedirs(place, exist_ok=True)
-        plain = oci.OciAdapter(
+        plain = scratch_fixture.Adapter(
             "docker", self.engine(calls, binds=[]),
             identity={"image_digest": IMAGE,
                       "profile_digest": LABELS["profile_digest"],

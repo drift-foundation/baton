@@ -86,6 +86,7 @@ import os
 import stat
 import subprocess
 
+import fault_detail
 import integration_contract as contract
 import worker_response
 
@@ -429,12 +430,20 @@ def revision_environment():
             "GIT_TERMINAL_PROMPT": "0"}
 
 
-def git_revision(target_root, *, run=None):
-    """The target's current revision, through one bounded READ-ONLY query."""
+def git_revision(target_root, *, run=None, environment=None):
+    """The target's current revision, through one bounded READ-ONLY query.
+
+    05R (review r1, finding 4): `environment` is the composer the attempt's
+    delivered temp space answered (`delivered_temp`), so this Git child gets
+    the guarded disk `TMPDIR` like every other child of this file; the
+    integration always passes it, after its temp-space preflight."""
     runner = subprocess.run if run is None else run
+    composed = revision_environment()
+    if environment is not None:
+        composed = environment(composed)
     try:
         done = runner(revision_argv(target_root), capture_output=True,
-                      timeout=REVISION_SECONDS, env=revision_environment())
+                      timeout=REVISION_SECONDS, env=composed)
     except (OSError, subprocess.SubprocessError):
         _refuse("target-unavailable",
                 "the target's current revision could not be read")
@@ -493,8 +502,47 @@ def accepted_verification(evidence):
     return list(argv)
 
 
-def run_verification(target_root, argv, *, run=None, seconds=None):
+def delivered_temp(agent, what):
+    """05R: THE AGENT'S DELIVERED DISK TEMP SPACE, OR A REFUSAL -- NEVER NEITHER.
+
+    Every child this file starts (Git, the accepted verification, the managed
+    apply's post-import command) is given the environment this composes:
+    `TMPDIR` on the attempt's reserved disk temp space. The proofs are the
+    adapter's (`claude_agent.delivered_temp`, which is 05J's delivery); this
+    only refuses an agent that has none, because a child started without it
+    would write the 64 MiB tmpfs `/tmp` unaccounted. Nothing here enforces
+    the bound: the manager measures the attempt and stops its container."""
+    deliver = getattr(agent, "delivered_temp", None)
+    if not callable(deliver):
+        raise WorkloadRefusal(
+            f"the {what} has no delivered temp space: its agent carries no "
+            f"`delivered_temp`, so its children would have no disk TMPDIR, "
+            f"and none is started. No supported command fixes this: the "
+            f"integration image composes its agent from "
+            f"`claude_agent.ClaudeAgent`")
+    return deliver(what)
+
+
+def _temp_space_refusal(failed):
+    """Whether `failed` is a temp-space refusal: the adapter's own closed
+    reason code (`fault_detail.TEMP_SPACE`), or this file's missing seam."""
+    return (getattr(failed, "reason_code", None) == fault_detail.TEMP_SPACE
+            or (type(failed) is WorkloadRefusal and "delivered temp space" in str(failed)))
+
+
+def _temp_space_said(failed):
+    """The refusal's own sentence, masked and bounded for a manager document."""
+    return fault_detail.safe_detail(str(failed))
+
+
+def run_verification(target_root, argv, *, agent, run=None, seconds=None):
     """Run the accepted command over the imported target and observe it.
+
+    05R: ON THE ATTEMPT'S DELIVERED TEMP SPACE. `agent` is required and its
+    `delivered_temp` composes the child's disk `TMPDIR`; a temp-space
+    refusal (no delivery) is answered as an
+    unobserved status whose `temp_space` member carries the complete sentence
+    with its fix, and the caller holds the integration on it.
 
     BOTH STREAMS ON `/dev/null`, which is `claude_agent._ran`'s rule and is
     not this file's to relax: this is code out of the candidate a provider
@@ -509,11 +557,12 @@ def run_verification(target_root, argv, *, run=None, seconds=None):
     runner = subprocess.run if run is None else run
     try:
         bound = VERIFICATION_SECONDS if seconds is None else seconds
+        _private, environment = delivered_temp(agent, "integration verification")
         done = runner(list(argv), cwd=target_root, timeout=bound,
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                      env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                           "HOME": target_root,
-                           "PYTHONDONTWRITEBYTECODE": "1"})
+                      env=environment({"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                                       "HOME": target_root,
+                                       "PYTHONDONTWRITEBYTECODE": "1"}))
     except subprocess.TimeoutExpired:
         return {"argv": list(argv), "status": None,
                 "why": f"the verification did not finish within "
@@ -522,6 +571,11 @@ def run_verification(target_root, argv, *, run=None, seconds=None):
         return {"argv": list(argv), "status": None,
                 "why": f"the verification could not be started "
                        f"({type(failed).__name__})"}
+    except Exception as failed:
+        if not _temp_space_refusal(failed):
+            raise
+        return {"argv": list(argv), "status": None, "temp_space": _temp_space_said(failed),
+                "why": "the attempt's temp space refused the verification"}
     status = getattr(done, "returncode", None)
     if type(status) is bool or type(status) is not int:
         return {"argv": list(argv), "status": None,
@@ -529,12 +583,16 @@ def run_verification(target_root, argv, *, run=None, seconds=None):
     return {"argv": list(argv), "status": status, "why": None}
 
 
-def run_managed_verification(repository, command, seconds):
-    """Bound the private command; encode an observed signal as shell status 128+N."""
+def run_managed_verification(repository, command, seconds, environment):
+    """Bound the private command; encode an observed signal as shell status 128+N.
+
+    05R: `environment` is the delivered temp space's own composer (see
+    `delivered_temp`) and is required, so the command cannot be started with
+    no disk `TMPDIR`."""
     import signal
 
     process = subprocess.Popen(command, cwd=repository, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-                               env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": repository, "PYTHONDONTWRITEBYTECODE": "1"})
+                               env=environment({"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": repository, "PYTHONDONTWRITEBYTECODE": "1"}))
     try:
         status = process.wait(timeout=seconds)
         return status if status >= 0 else 128 - status
@@ -559,8 +617,13 @@ def run_managed_verification(repository, command, seconds):
         raise WorkloadRefusal("the managed verification could not be terminated; runtime cleanup is required")
 
 
-def managed_apply(root, launch, scratch):
-    """Verify the already approved candidate in private storage; write no target."""
+def managed_apply(root, launch, scratch, environment):
+    """Verify the already approved candidate in private storage; write no target.
+
+    05R: `scratch` is a directory on the attempt's delivered disk temp space
+    and `environment` its composer (`delivered_temp`), so the materialized
+    candidate, every Git child and the post-import command write the disk the
+    manager reserved and measures, never the tmpfs `/tmp`."""
     request, objects = contract.read_managed_apply(root)
     execution = launch.get("job_execution") or {}
     task = request["task"]
@@ -580,7 +643,7 @@ def managed_apply(root, launch, scratch):
 
     def git(*words):
         done = subprocess.run(["git", "--no-replace-objects", "-C", repository, *words], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              timeout=seconds, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GIT_CONFIG_NOSYSTEM": "1", "HOME": scratch})
+                              timeout=seconds, env=environment({"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GIT_CONFIG_NOSYSTEM": "1", "HOME": scratch}))
         if done.returncode:
             raise WorkloadRefusal("the managed apply could not prove or materialize its exact Git content")
         return done.stdout
@@ -611,7 +674,7 @@ def managed_apply(root, launch, scratch):
     if measured != task["harness_digest"]:
         raise WorkloadRefusal("the managed apply candidate carries a different pinned harness")
     command = ["python3", "harness.py"]
-    status = run_managed_verification(repository, command, seconds)
+    status = run_managed_verification(repository, command, seconds, environment)
     # A clean status can describe another revision, or hide changed bytes via
     # index flags and ignore rules. Compare identities AND the actual files.
     unchanged = False
@@ -1389,6 +1452,15 @@ def _integrate(*, agent, fixed, launch, bundle_root, target_root, scratch,
         # after one.
         accepted = accepted_verification(taken["evidence"])
 
+        # 05R (review r1, finding 4): THE TEMP SPACE IS PREFLIGHTED BEFORE ANY
+        # CHILD OF THIS INTEGRATION -- the target's Git revision read just
+        # below, the provider and the verification -- while this is still a
+        # refusal. A missing or invalid delivery, or an agent with no
+        # delivery seam, ends the integration here with the whole sentence
+        # and its fix (see the handler below) and no child; and the composer
+        # it answers gives that Git child the guarded disk `TMPDIR`.
+        _private, guarded = delivered_temp(agent, "integration preflight")
+
         try:
             holder = os.open(target_root, _DIRECTORY)
         except OSError:
@@ -1396,8 +1468,8 @@ def _integrate(*, agent, fixed, launch, bundle_root, target_root, scratch,
                     "the canonical target is not a directory this runtime can "
                     "open without following a link")
         try:
-            found = (git_revision if revision is None else revision)(
-                target_root)
+            found = (git_revision(target_root, environment=guarded)
+                     if revision is None else revision(target_root))
             if found != correlated["eligibility"]["expected_target_revision"]:
                 _refuse("target-drift",
                         "the target is not at the revision this candidate was "
@@ -1491,15 +1563,18 @@ def _integrate(*, agent, fixed, launch, bundle_root, target_root, scratch,
             # delivery carries one. An injected verifier is a test seam and
             # keeps its own signature.
             observed = (run_verification(
-                target_root, accepted,
+                target_root, accepted, agent=agent,
                 seconds=launch_verification_seconds(launch))
                 if verify is None else verify(target_root, accepted))
             if observed["status"] != 0:
+                # 05R: a temp-space refusal travels WHOLE in the detail, with
+                # its fix, because `observed` is cut at `MAX_OBSERVED`.
                 _hold("verification-failed",
                       f"the accepted verification did not complete "
                       f"successfully over the imported target "
                       f"({observed['why'] or 'exit ' + str(observed['status'])})",
-                      {"status": observed["status"]})
+                      dict({"status": observed["status"]},
+                           **({"temp_space": observed["temp_space"]} if observed.get("temp_space") else {})))
             # AND THE IMPORT IS OBSERVED AGAIN, AFTER IT. Review
             # 2026-09-08T00:01:58Z [P1]: the verifier executes candidate code
             # with writable target access, so its exit 0 says nothing about
@@ -1538,6 +1613,22 @@ def _integrate(*, agent, fixed, launch, bundle_root, target_root, scratch,
         # of this runtime's had written anything, and after it nobody can say
         # that. The type name travels and the message does not, because an
         # exception string is how a credential reaches a manager document.
+        if _temp_space_refusal(failed):
+            # 05R: A TEMP-SPACE REFUSAL IS THE ONE MESSAGE THAT TRAVELS, and
+            # whole: the adapter composes it from the manager's own delivery
+            # (sizes, the setting, the complete fix first), never from a
+            # child's output, and it crosses masked and bounded by
+            # `fault_detail.safe_detail`. It goes in the detail because
+            # `observed` is cut at `MAX_OBSERVED`. After writable work it is a
+            # hold; before any provider, a refusal.
+            detail = {"temp_space": _temp_space_said(failed)}
+            if started:
+                return held_result(fixed, "provider-uncertain",
+                                   "the attempt's temp space refused this turn "
+                                   "after the provider had writable work", detail)
+            return refused_result(fixed, "workload-failed",
+                                  "the attempt's temp space refused this "
+                                  "integration before any provider was started", detail)
         where = f"an unexpected {type(failed).__name__}"
         if started:
             return held_result(fixed, "provider-uncertain",

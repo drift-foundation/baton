@@ -77,7 +77,7 @@ def load(store, job_ids=None):
             tables.update(temp_space_ledger.snapshot(connection))
         except (ContractRefusal, sqlite3.DatabaseError) as failed:  # reported by the reader of the table
             errors[temp_space_ledger.SNAPSHOT_LIVE] = errors[temp_space_ledger.SNAPSHOT_FAILED] = failed
-            errors[temp_space_ledger.SNAPSHOT_ENFORCED] = failed
+            errors[temp_space_ledger.SNAPSHOT_ENFORCED] = errors[temp_space_ledger.SNAPSHOT_UNSTARTED] = errors[temp_space_ledger.SNAPSHOT_VERIFIER] = failed
     result = copy(store)
     result._connection = Records(tables, errors=errors)
     # IDLE-LEAK: `copy` also copied the live store's retained projection

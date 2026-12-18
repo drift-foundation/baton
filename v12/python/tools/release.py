@@ -18,7 +18,8 @@ v12/docs/RELEASING.md, "Installation and releases", is the target this implement
     <root>/evidence/<tree>.json                  one green `just test-all` of that tree
     <root>/evidence/runs/<tree>-<ts>/            that run's log, ledger and source identity
 
-<root> is BATON_RELEASE_ROOT, or --root, or ~/opt/baton.
+<root> is BATON_RELEASE_ROOT, or --root, or ~/opt/baton; a relative one is resolved once, at entry, against
+--where (the directory the command was typed in), never against this process's own directory.
 
 THE PROTECTED REPOSITORY IS ONLY READ. Every Git command against it is a read
 (`rev-parse`, `status`, `merge-base`, `show`, `clone` FROM it). A build clones it
@@ -45,13 +46,18 @@ import sys
 import tarfile
 import tempfile
 
-from tools import instance, release_label, worker_image_context, worker_image_install
+from tools import instance, instance_name, release_label, worker_image_context, worker_image_install
 
 BUILD_SCHEMA = "baton.v12.staged-build/1"
 MANIFEST_SCHEMA = "baton.v12.release-manifest/1"
 EVIDENCE_SCHEMA = "baton.v12.batch-evidence/2"
 ROOT_ENV = "BATON_RELEASE_ROOT"
-INSTANCES_ENV = "BATON_INSTANCES_ROOT"
+# 061 (owner 2026-12-15): an instance is named by its project, at
+# <instances root>/<project>/instance, and upgraded in place. `tools.instance_name`
+# owns the naming; the `current` link of the retired timestamp-and-promote
+# convention selects nothing.
+INSTANCES_ENV = instance_name.INSTANCES_ENV
+RETIRED_LINK = instance_name.RETIRED_LINK
 PLATFORM = "linux-x86_64"
 COMMAND = "baton-v12-stack"
 MAIN = "main"
@@ -73,9 +79,10 @@ STORE_SOURCES = {
     "integration_store": ("v12/python/src/baton_v12/integration/schema.py", "SCHEMA_VERSION"),
 }
 BROKER_SOURCE = ("v12/python/tools/broker_contract.py", "BROKER_CONTRACT_VERSION")
-# The stores whose format changes need a one-time converter run by the NEW
-# runtime's `upgrade` (drain, stop, snapshot, convert, cutover); the other two
-# are migrated in place when the new runtime opens them.
+# The stores whose format changes need a one-time converter; the other two are
+# migrated in place when the new runtime opens them. 061 (owner ruling
+# 2026-12-17): no upgrade in place crosses such a conversion, so `just deploy`
+# refuses it and names the ruled path (job export, job load; Job 06C).
 CONVERTERS = {"authority_store": "tools.authority_conversion (authority-store)",
               "job_store": "tools.job_store_conversion (job-store)"}
 # Job 015: store steps the NEW runtime's `instance upgrade-runtime` performs
@@ -166,10 +173,19 @@ def _read_json(path, what):
     return held
 
 
-def root(chosen=None, environ=None):
+def root(chosen=None, environ=None, where=None):
+    """The release root: `--root`, else BATON_RELEASE_ROOT, else ~/opt/baton.
+
+    061 round 6b (owner 2026-12-17: expand early, pass full paths): A ROOT THAT WAS TYPED IS RESOLVED ONCE, HERE,
+    to its full real path, a relative one against `where`, the directory the command was typed in. A recipe runs
+    this tool from v12/python, so a relative root resolved in the process's own directory named another
+    directory than the operator's shell did. Every later step is handed the path this answers. Nothing expands a
+    `~`: an unquoted one was the shell's, and a quoted one is a directory called `~`."""
     environ = os.environ if environ is None else environ
-    place = chosen or environ.get(ROOT_ENV) or os.path.join(os.path.expanduser("~"), "opt", "baton")
-    return Path(os.path.abspath(place))
+    typed = chosen or environ.get(ROOT_ENV)
+    if not typed:
+        return Path(os.path.abspath(os.path.join(os.path.expanduser("~"), "opt", "baton")))
+    return Path(os.path.realpath(os.path.join(os.getcwd() if where is None else where, typed)))
 
 
 def layout(base):
@@ -268,8 +284,8 @@ def verify_sums(directory):
         if not place.is_file() or _sha256(place) != digest:
             raise ReleaseRefusal(
                 str(place) + " does not match its SHA256SUMS entry; the copy is damaged. Rebuild it with "
-                "the command that made it (`just build <sha>`, or `just release <version>` into a "
-                "fresh root) and deploy that.")
+                "the command that made it (" + _just("build", _fill("<sha>")) + ", or " + _just("release", _fill("<version>"))
+                + " into a fresh root) and deploy that.")
         covered.append(name)
     return covered
 
@@ -411,7 +427,7 @@ def build(sha, *, base, repository, stream, run=_run, now=_now, images=True):
     build_id = _stamp(now()) + "-baton-" + commit[:8]
     target = places["staged"] / build_id
     if os.path.lexists(target):
-        raise ReleaseRefusal(str(target) + " already exists; rerun `just build " + commit + "` in a second")
+        raise ReleaseRefusal(str(target) + " already exists; rerun " + _just("build", _fill("<sha>")) + " in a second")
     places["work"].mkdir(parents=True, exist_ok=True)
     places["staged"].mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="build-" + commit[:8] + "-", dir=places["work"]))
@@ -425,14 +441,13 @@ def build(sha, *, base, repository, stream, run=_run, now=_now, images=True):
         distro = out / "out" / "distro"
         if done.returncode != 0 or not (distro / COMMAND).is_file():
             raise ReleaseRefusal("the bundle build of " + commit[:8] + " failed; see " + str(log)
-                                 + ". `just setup` prepares the build environment; then rerun `just build "
-                                 + commit + "`.")
+                                 + ". " + _just("setup") + " prepares the build environment; then rerun `" + _just("build", _fill("<sha>")) + "`.")
         said = _identity(distro / COMMAND, run=run)
         stamp = said.get("build_stamp") or {}
         if said.get("frozen") is not True or stamp.get("commit") != commit or stamp.get("dirty") is not False:
             raise ReleaseRefusal("the bundle built from " + commit[:8] + " does not say it is a clean frozen build "
                                  "of that commit (build_stamp " + json.dumps(stamp, sort_keys=True)[:300]
-                                 + "); see " + str(log) + " and rerun `just build " + commit + "`.")
+                                 + "); see " + str(log) + " and rerun `" + _just("build", _fill("<sha>")) + "`.")
         schemas, broker = declared(clone)
         context, images_record = _worker_images(clone, commit, work, log, run=run, images=images)
         # The runtime carries its worker-image record beside itself, bound by the runtime digest.
@@ -471,8 +486,8 @@ def build(sha, *, base, repository, stream, run=_run, now=_now, images=True):
     print("staged   " + build_id + " at " + str(target), file=stream)
     print("runtime  " + record["runtime"]["digest"][:16] + "; store schemas "
           + json.dumps(schemas, sort_keys=True) + "; broker contract " + str(broker), file=stream)
-    print("next     just deploy <instance> " + build_id + "   (a release: just release <version> with main at "
-          + commit[:12] + ")", file=stream)
+    print("next     " + _form("deploy") + "   (a release: "
+          + _just("release", _fill("<version>")) + " with main at " + commit[:12] + ")", file=stream)
     return target
 
 
@@ -491,8 +506,8 @@ def _worker_images(clone, commit, work, log, *, run=_run, images=True):
     reuse such a build. With images it is refused by name, never as a network fault.
     """
     context = work / WORKER_CONTEXT
-    retry = ("rerun `just build " + commit + "` (or build without images: python3 -m tools.release build "
-             "--no-images " + commit + ")")
+    retry = ("rerun " + _just("build", _fill("<sha>")) + " (or build without images, from v12/python: python3 -m "
+             "tools.release build --no-images <sha>)")
     if not (clone / CONTEXT_WRITER).is_file():
         if not images:
             return None, None
@@ -511,12 +526,12 @@ def _worker_images(clone, commit, work, log, *, run=_run, images=True):
     except worker_image_context.ContextRefusal as failure:
         raise ReleaseRefusal("writing the worker-context of " + commit[:8] + " failed (" + str(failure) + "); see "
                              + str(log) + ". It fetches the locked wheels, so check the network and "
-                             "python/requirements.lock, then rerun `just build " + commit + "`.")
+                             "python/requirements.lock, then rerun `" + _just("build", _fill("<sha>")) + "`.")
     providers = {provider: dict(reference=None, digest=None, **facts) for provider, facts in declared.items()}
     if images:
         state = work / "image-state"
         try:
-            providers = worker_image_install.install(context, state, run=run, rerun="just build " + commit)["providers"]
+            providers = worker_image_install.install(context, state, run=run, rerun=_just("build", _fill("<sha>")))["providers"]
         except (worker_image_install.InstallRefusal, worker_image_context.ContextRefusal) as failure:
             raise ReleaseRefusal("the worker image build failed: " + str(failure) + ". Fix it and " + retry + ".")
         finally:
@@ -535,7 +550,7 @@ def _identity(command, run=_run):
     if type(said) is not dict:
         raise ReleaseRefusal(str(command) + " identity did not answer with one document: "
                              + (done.stderr or done.stdout)[-400:]
-                             + ". Rebuild the runtime with `just build <sha>`.")
+                             + ". Rebuild the runtime with `" + _just("build", _fill("<sha>")) + "`.")
     return said
 
 
@@ -546,15 +561,15 @@ def verify_staged(directory):
     record = _read_json(directory / "BUILD.json", "build record")
     if record.get("schema") != BUILD_SCHEMA:
         raise ReleaseRefusal(str(directory / "BUILD.json") + " is not a " + BUILD_SCHEMA + " record; rebuild it "
-                             "with `just build <sha>`")
+                             "with " + _just("build", _fill("<sha>")))
     held = instance.manifest(directory / "distro")
     if held["digest"] != record["runtime"]["digest"]:
         raise ReleaseRefusal(str(directory / "distro") + " no longer digests as BUILD.json records; it was "
-                             "changed after the build. Rebuild with `just build " + record["commit"] + "`.")
+                             "changed after the build. Rebuild commit " + str(record.get("commit")) + " with `" + _just("build", _fill("<sha>")) + "`.")
     for place, digest in (record.get("docs") or {}).items():
         if not (directory / place).is_file() or _sha256(directory / place) != digest:
             raise ReleaseRefusal(str(directory / place) + " is not the page BUILD.json records; it was changed after "
-                                 "the build. Rebuild with `just build " + record["commit"] + "`.")
+                                 "the build. Rebuild commit " + str(record.get("commit")) + " with `" + _just("build", _fill("<sha>")) + "`.")
     if record.get("worker_context") is not None:
         try:
             worker_image_context.verify(directory / WORKER_CONTEXT)
@@ -563,7 +578,7 @@ def verify_staged(directory):
             context = str(failure)
         if context != record["worker_context"]["context_sha256"]:
             raise ReleaseRefusal(str(directory / WORKER_CONTEXT) + " is not the worker-context BUILD.json records ("
-                                 + context[:200] + "); rebuild with `just build " + record["commit"] + "`.")
+                                 + context[:200] + "); rebuild commit " + str(record.get("commit")) + " with `" + _just("build", _fill("<sha>")) + "`.")
     return record
 
 
@@ -588,8 +603,8 @@ OUTCOMES = ("passed", "optional_skipped", "required_skipped", "failed", "errors"
 
 def _fix_batch(commit):
     return ("rerun the full suite on exactly " + (commit or "<commit>") + ": with main checked out clean at it, "
-            "just release <version> --retest (it runs `just test-all` in a disposable clone and records the "
-            "evidence)")
+            + _just("release", _fill("<version>"), "--retest") + " (it runs the full test-all suite in a disposable clone "
+            "and records the evidence)")
 
 
 def _suite_module(checkout):
@@ -603,7 +618,7 @@ def _suite_module(checkout):
         spec.loader.exec_module(module)
     except (OSError, SyntaxError) as failure:
         raise ReleaseRefusal(str(place) + " cannot be read (" + type(failure).__name__ + "); name the checkout "
-                             "the suite ran in: just batch-evidence <log> <checkout>")
+                             "the suite ran in: " + _just("batch-evidence", _fill("<log>"), _fill("<checkout>")))
     return module
 
 
@@ -686,10 +701,10 @@ def record_evidence(log, checkout, *, base, stream, output=None, run=_run, now=_
     head = _git(checkout, "rev-parse", "HEAD", run=run)
     if not head:
         raise ReleaseRefusal(str(checkout) + " is not a Git checkout; name the checkout the suite ran in: "
-                             "just batch-evidence " + str(log) + " <checkout>")
+                             + _just("batch-evidence", _fill("<log>"), _fill("<checkout>")))
     for place in (log, summary, before, after):
         if not place.is_file():
-            raise ReleaseRefusal(str(place) + " is missing; it is written by a complete `just test-all LOG` run. "
+            raise ReleaseRefusal(str(place) + " is missing; it is written by a complete test-all run (" + _just("test-all", _fill("<log>")) + "). "
                                  + _fix_batch(head))
     text = log.read_text(errors="replace").splitlines()
     header = next((HEADER.match(line) for line in text if HEADER.match(line)), None)
@@ -824,7 +839,7 @@ def _main_checks(repository, commit, run=_run):
                              "remove them (git -C " + quoted + " status) and rerun the release")
     if run(["git", "-C", str(repository), "merge-base", "--is-ancestor", commit, MAIN], timeout=120).returncode != 0:
         raise ReleaseRefusal(commit + " is not on " + MAIN + "; merge it to " + MAIN + " first (git -C " + quoted
-                             + " merge --ff-only " + commit + "), then rerun `just release <version>`")
+                             + " merge --ff-only " + commit + "), then rerun " + _just("release", _fill("<version>")))
 
 
 def _tag_command(repository, version, commit):
@@ -869,18 +884,17 @@ def certify(commit, tree, *, base, repository, stream, run=_run, retest=False, n
     try:
         clone = _clone(repository, commit, work, runs / "clone.log", run=run)
         log = runs / "test-all.log"
-        print("testing  just test-all on " + commit[:12] + " in a disposable clone; log " + str(log), file=stream)
+        print("testing  the full test-all suite on " + commit[:12] + " in a disposable clone; log " + str(log), file=stream)
         done = run(["just", "--justfile", str(clone / "v12" / "justfile"), "test-all", str(log)],
                    cwd=str(clone / "v12"), timeout=24 * 3600)
         if not log.is_file():
             raise ReleaseRefusal("test-all wrote no log (" + (done.stderr or done.stdout)[-600:].strip() + "); its "
                                  "prerequisites are in v12/python/TESTING.md section 2. Fix them and rerun the same "
-                                 "`just release` command.")
+                                 "release command.")
         recorded = record_evidence(log, clone, base=base, stream=stream, output=path, run=run, now=now)
         if recorded is None:
             raise ReleaseRefusal("the full test-all of " + commit[:12] + " is not green (see " + str(log) + " and "
-                                 + str(path) + "); nothing was released. Fix it on main, commit, and rerun "
-                                 "`just release <version>`.")
+                                 + str(path) + "); nothing was released. Fix it on main, commit, and rerun `" + _just("release", _fill("<version>")) + "`.")
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return path, check_evidence(path, tree, commit, groups)
@@ -897,7 +911,7 @@ def release(version, *, base, repository, stream, run=_run, retest=False, images
     """
     if version_key(version) is None:
         raise ReleaseRefusal(repr(version) + " is not a release version; use MAJOR.MINOR.PATCH or "
-                             "MAJOR.MINOR.PATCH-rc.N, e.g. just release 12.0.0-rc.1")
+                             "MAJOR.MINOR.PATCH-rc.N, e.g. " + _just("release", "12.0.0-rc.1"))
     repository = Path(repository)
     commit = _commit(repository, "HEAD", run=run)
     _main_checks(repository, commit, run=run)
@@ -912,7 +926,7 @@ def release(version, *, base, repository, stream, run=_run, retest=False, images
             print("tag it (owner): " + _tag_command(repository, version, commit), file=stream)
             return target
         raise ReleaseRefusal(version + " is already released from " + str(held.get("commit")) + "; a version is "
-                             "cut once. Choose the next version: just release <next-version>")
+                             "cut once. Choose the next version: " + _just("release", _fill("<next-version>")))
     evidence_path, proof = certify(commit, tree, base=base, repository=repository, stream=stream, run=run,
                                    retest=retest, now=now)
     candidates = [i for i, r in staged_builds(base) if r.get("commit") == commit]
@@ -1053,8 +1067,8 @@ def store_versions(document):
 def compatibility(stores, serves):
     """How a build serving `serves` relates to stores at `stores`.
 
-    ("ok" | "converts" | "too-old", detail): "converts" needs the new runtime's
-    `upgrade` (a one-time converter); "too-old" cannot open the stores at all.
+    ("ok" | "converts" | "too-old", detail): "converts" needs a one-time
+    converter, which no deploy runs (061); "too-old" cannot open the stores at all.
     """
     older, converts = [], []
     for store, version in sorted(stores.items()):
@@ -1076,19 +1090,47 @@ def compatibility(stores, serves):
     return "ok", ""
 
 
-def resolve_instance(chosen, environ=None):
-    """An instance.json from a path to it, its directory, or a name under ~/baton-instances."""
-    environ = os.environ if environ is None else environ
-    candidates = [Path(chosen)]
-    homes = Path(environ.get(INSTANCES_ENV) or os.path.join(os.path.expanduser("~"), "baton-instances"))
-    candidates.append(homes / chosen / "instance")
-    for place in candidates:
-        if place.is_dir() and (place / instance.FILENAME).is_file():
-            return Path(os.path.abspath(place / instance.FILENAME))
-        if place.name == instance.FILENAME and place.is_file():
-            return Path(os.path.abspath(place))
-    raise ReleaseRefusal("there is no instance at " + repr(chosen) + "; name its instance.json, its directory, or "
-                         "its name under " + str(homes) + " (list them with: just releases)")
+def _just(*words):
+    """One source recipe as a command that runs from the repository root or any other directory: the v12
+    justfile by absolute path (061 review r2, R3). Every `just` line this module prints is made here or by
+    `_form`. ITS WORDS ARE THIS MODULE'S OWN (round 7, owner 2026-12-17): a literal or a word to fill in
+    (`_fill`), never what the operator typed and never a value read from disk, so a printed command is the
+    recipe's fixed form and no retry is rebuilt. tests/tools/test_deploy.py holds every call to that."""
+    return instance_name.command(words)
+
+
+def _form(recipe):
+    """The fixed form of a recipe that takes a project (`instance_name.FORMS`)."""
+    return instance_name.form(recipe)[1]
+
+
+def _fill(text):
+    """A word of a printed command that the operator replaces (`<version>`): printed bare. Only this module's own
+    literals are ever one; whatever the operator typed is an operand and is printed quoted."""
+    return instance_name.Blank(text)
+
+
+def instances_root(environ=None):
+    try:
+        return Path(instance_name.instances_root(environ))
+    except instance_name.Refusal as refusal:
+        raise ReleaseRefusal(str(refusal)) from refusal
+
+
+def select_instance(chosen, environ=None, *, verb="deploy"):
+    """The validated selection of an instance: its instance.json, its project and the word that names it again.
+
+    061: `tools.instance_name` owns the rule. `chosen` is a project name under the validated instances root and
+    nothing else, never a path; its refusal says what is wrong and prints the fixed form of recipe `verb`."""
+    try:
+        return instance_name.select(chosen, verb, environ)
+    except instance_name.Refusal as refusal:
+        raise ReleaseRefusal(str(refusal)) from refusal
+
+
+def resolve_instance(chosen, environ=None, **named):
+    """The instance.json `chosen` selects (see `select_instance`)."""
+    return Path(select_instance(chosen, environ, **named).place)
 
 
 def _target(base, chosen):
@@ -1100,7 +1142,7 @@ def _target(base, chosen):
         if held.get("schema") != MANIFEST_SCHEMA or held.get("version") != chosen \
                 or _sha256(directory / held["archive"]) != held.get("archive_sha256"):
             raise ReleaseRefusal(str(directory) + " is not a consistent release; re-release it into a fresh root: "
-                                 "BATON_RELEASE_ROOT=<fresh root> just release " + chosen + " with main at "
+                                 "BATON_RELEASE_ROOT=<fresh root> " + _just("release", _fill("<version>")) + " with main at "
                                  + str(held.get("commit")))
         return {"kind": "release", "name": chosen, "directory": directory, "commit": held["commit"],
                 "runtime": held["runtime"], "label": chosen, "serves": held.get("store_schema_versions"),
@@ -1112,7 +1154,7 @@ def _target(base, chosen):
                 "runtime": held["runtime"], "label": "staged " + chosen,
                 "serves": held.get("store_schema_versions"), "distro": directory / "distro"}
     raise ReleaseRefusal("there is no release or staged build named " + repr(chosen) + " under " + str(base)
-                         + "; list what exists with: just releases")
+                         + "; list what exists with: " + _just("releases"))
 
 
 def _unpack(target, into):
@@ -1125,15 +1167,15 @@ def _unpack(target, into):
                 if top not in ARCHIVED or (top == INSTALL and not (member.name == INSTALL and member.isfile())):
                     raise ReleaseRefusal(str(target["archive"]) + " carries " + member.name + " outside "
                                          + ", ".join(ARCHIVED) + "; "
-                                         "re-release it into a fresh root: BATON_RELEASE_ROOT=<fresh root> just "
-                                         "release " + target["name"] + " with main at " + target["commit"])
+                                         "re-release it into a fresh root: BATON_RELEASE_ROOT=<fresh root> "
+                                         + _just("release", _fill("<version>")) + " for version " + target["name"] + ", with main at " + target["commit"])
             archive.extractall(into, filter="data")
     else:
         shutil.copytree(target["distro"], distro, symlinks=True)
     held = instance.manifest(distro)
     if held["digest"] != target["runtime"]["digest"]:
         raise ReleaseRefusal("the unpacked runtime does not digest as " + target["name"] + " records; nothing was "
-                             "stopped. Rebuild it (`just build " + target["commit"] + "`) and deploy again.")
+                             "stopped. Rebuild commit " + target["commit"] + " (" + _just("build", _fill("<sha>")) + ") and deploy again.")
     return distro
 
 
@@ -1151,7 +1193,7 @@ def _by_hand(place, unpack, distro, context, build, rows, spoken_old, spoken_new
         _shown(spoken_old(["stop", *common])),
         _shown(spoken_new([distro + "/" + COMMAND, "upgrade-runtime", *common, "--distro", distro,
                            "--worker-images", plan])),
-        "just start " + shlex.quote(str(place.parent))])
+        _form("start")])
     return " ".join("(" + str(n) + ") " + line for n, line in enumerate(lines, 1))
 
 
@@ -1214,8 +1256,8 @@ def _worker_plan(document, place, target, distro, coming, recorded, *, base, str
         raise ReleaseRefusal(
             target["label"] + " carries no " + WORKER_CONTEXT + " (commit " + commit[:8] + " predates 04T), so "
             "whether it realizes the stored adapters of " + ", ".join(w["worker_id"] for w in workers) + " cannot "
-            "be checked before stopping; nothing was stopped. Deploy a build that carries one (just build <sha> "
-            "of a commit after 04T, then just deploy " + shlex.quote(str(place.parent)) + " <staged-id>), or "
+            "be checked before stopping; nothing was stopped. Deploy a build that carries one ("
+            + _just("build", _fill("<sha>")) + " of a commit after 04T, then " + _form("deploy") + "), or "
             "upgrade by hand with that commit's worker images: "
             + by_hand(build, rows(lambda provider: "<image ID in " + provider + ".iid>"),
                       source="<that checkout>/v12"))
@@ -1281,15 +1323,17 @@ def _worker_plan(document, place, target, distro, coming, recorded, *, base, str
 
 def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
     """Replace one instance's runtime with a release or staged build."""
-    place = resolve_instance(chosen_instance, environ)
+    # 061 round 7 (owner 2026-12-17): EVERY COMMAND BELOW IS THE RECIPE'S FIXED FORM, its words left to fill in.
+    # Nothing the operator typed is put back into one, so there is no retry to get wrong.
+    place = Path(select_instance(chosen_instance, environ, verb="deploy").place)
     document = instance.read(place)
-    retry = "just deploy " + shlex.quote(str(place.parent)) + " " + shlex.quote(chosen)
+    retry = _form("deploy")
     target = _target(base, chosen)
     channel = instance.channel(document)
     if target["kind"] == "staged" and channel == "release":
         raise ReleaseRefusal(str(place) + " is a release-channel instance and " + chosen + " is a staged build. "
                              "Certify it first and deploy the version: with main at " + target["commit"]
-                             + ", just release <version> && just deploy " + shlex.quote(str(place.parent)) + " <version>")
+                             + ", " + _just("release", _fill("<version>")) + " && " + _form("deploy"))
     from tools import bootstrap, cli_renames, runtime_upgrade
 
     # 01L S6d: AN INTERRUPTED UPGRADE IS FINISHED, NOT STATUS-READ. A runtime
@@ -1321,10 +1365,11 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
             raise ReleaseRefusal(
                 str(intent_place) + " records an interrupted runtime upgrade to runtime " + to[:16] + ", and "
                 + chosen + " is runtime " + target["runtime"]["digest"][:16] + "; nothing was stopped or changed. "
-                "Finish the recorded one first: just deploy " + shlex.quote(str(place.parent))
-                + " <the version or staged build of runtime " + to[:16] + ">, or run that runtime's own "
+                "Finish the recorded one first, with the version or staged build of that runtime: "
+                + _form("deploy")
+                + ", or run that runtime's own "
                 + shlex.join(["<distro>/" + COMMAND, "instance", "upgrade-runtime", "--instance", str(place),
-                              "--distro", "<distro>"]) + " and then just start " + shlex.quote(str(place.parent)))
+                              "--distro", "<distro>"]) + " and then " + _form("start"))
         print("resuming the runtime upgrade recorded at " + str(intent_place)
               + "; the stack stays stopped until it is finished", file=stream)
     elif document["runtime"]["digest"] == target["runtime"]["digest"]:
@@ -1334,18 +1379,19 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
     verdict, detail = compatibility(stores, target["serves"])
     if verdict == "too-old":
         newer = [v for v, m in releases_in(base) if compatibility(stores, m.get("store_schema_versions"))[0] != "too-old"]
-        fix = ("deploy a version that serves them: just deploy " + shlex.quote(str(place.parent)) + " " + newer[-1]
-               if newer else "deploy a build of a newer commit: just build <sha> && just deploy "
-               + shlex.quote(str(place.parent)) + " <staged-id>")
+        fix = ("deploy a version that serves them, which " + newer[-1] + " does: " + _form("deploy")
+               if newer else "deploy a build of a newer commit: " + _just("build", _fill("<sha>")) + " && "
+               + _form("deploy"))
         raise ReleaseRefusal(chosen + " is older than this instance's stores (" + detail + "); no converter "
                              "goes back. Nothing was stopped; " + fix)
     if verdict == "converts":
-        archive = target.get("archive") or target.get("distro")
-        unpack = ("tar -xzf " + shlex.quote(str(archive)) + " -C <dir>" if target["kind"] == "release"
-                  else "cp -a " + shlex.quote(str(archive)) + " <dir>/distro")
-        raise ReleaseRefusal(chosen + " needs a one-time store conversion first (" + detail + "). Nothing was "
-                             "stopped. Run the converting upgrade from that runtime: " + unpack + " && <dir>/distro/"
-                             + COMMAND + " upgrade --instance " + shlex.quote(str(place)) + " --distro <dir>/distro")
+        # 061 (owner ruling 2026-12-17): NO UPGRADE IN PLACE CROSSES A STORE CONVERSION, and none is offered. This
+        # used to print the new runtime's `upgrade`, which never reached its snapshot (review r3).
+        raise ReleaseRefusal(chosen + " needs a one-time store conversion (" + detail + "), and no upgrade in place "
+                             "crosses one (owner ruling 2026-12-17). Nothing was stopped or changed. This instance's "
+                             "Jobs move to a fresh instance of " + chosen + " by `job export` and `job load`, which "
+                             "is Job 06C and is not built yet; until then it stays on a version that serves its "
+                             "stores. Those are marked deployable in: " + _just("releases"))
     old_command = document["command"]
     common = ["--instance", str(place)]
 
@@ -1413,15 +1459,14 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
                                     "provider worker (pool install-images from its worker-context, then the plan "
                                     "{source, workers: [{worker, from_image, image, cli_build}]})")
                     after = ("the installed runtime was started again. The cause is above; "
-                             "to run the failing step by hand and read it in full: " + by_hand + " ; then just start "
-                             + shlex.quote(str(place.parent)) + ". Or, once it is resolved, rerun " + retry
+                             "to run the failing step by hand and read it in full: " + by_hand + " ; then `" + _form("start") + "`. Or, once it is resolved, rerun " + retry
                              if restarted.returncode == 0 else
                              "restarting the installed runtime also failed (" + (restarted.stderr or "")[-300:].strip()
                              + "); the stack is stopped. " + retry + " resumes a recorded upgrade, or start it: "
-                             "just start " + shlex.quote(str(place.parent)))
+                             + _form("start"))
                 elif name == "start":
-                    after = ("the new runtime is installed and the stack is stopped; start it with just start "
-                             + shlex.quote(str(place.parent)) + " or rerun " + retry)
+                    after = ("the new runtime is installed and the stack is stopped; start it with "
+                             + _form("start") + " or rerun " + retry)
                 raise ReleaseRefusal(name + " failed (" + (done.stderr or done.stdout)[-600:].strip() + "); " + after)
             print(name + " done", file=stream)
     finally:
@@ -1434,8 +1479,7 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
         raise ReleaseRefusal("after deploy the instance reports release " + repr(said.get("release")) + ", commit "
                              + str(stamp.get("commit")) + " and runtime " + installed["runtime"]["digest"][:16]
                              + "; expected " + target["label"] + ", " + target["commit"] + ", "
-                             + target["runtime"]["digest"][:16] + ". Deploy again (" + retry + ") or roll back: "
-                             "just deploy " + shlex.quote(str(place.parent)) + " <previous version>")
+                             + target["runtime"]["digest"][:16] + ". Deploy again, or roll back by deploying the previous version: " + retry)
     # AND THE DEPLOYED JUSTFILE DRIVES THE RUNTIME NOW INSTALLED, whichever
     # way this deploy went (a rollback to a runtime older than 01L S6e too).
     bootstrap.rewrite_justfile(instance.layout(installed["destination"]), said, stream)
@@ -1444,10 +1488,10 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
 
 
 def set_channel(chosen_instance, channel, *, stream, environ=None):
+    # 061: THE PROJECT NAME IS CHECKED FIRST, whatever else is wrong with the request.
+    place = Path(select_instance(chosen_instance, environ, verb="channel").place)
     if channel not in instance.CHANNELS:
-        raise ReleaseRefusal(repr(channel) + " is not a channel; use one of: just channel <instance> "
-                             + "|".join(instance.CHANNELS))
-    place = resolve_instance(chosen_instance, environ)
+        raise ReleaseRefusal(repr(channel) + " is not a channel; use one of " + ", ".join(instance.CHANNELS) + ": " + _form("channel"))
     document = instance.read(place)
     if document.get("channel") != channel:
         instance.publish(place, dict(document, channel=channel))
@@ -1459,18 +1503,15 @@ def set_channel(chosen_instance, channel, *, stream, environ=None):
 
 
 def instances_in(environ=None):
-    environ = os.environ if environ is None else environ
-    homes = Path(environ.get(INSTANCES_ENV) or os.path.join(os.path.expanduser("~"), "baton-instances"))
-    found = []
-    current = os.path.realpath(homes / "current") if (homes / "current").is_symlink() else None
-    if homes.is_dir():
-        for home in sorted(homes.iterdir()):
-            if home.is_symlink():
-                continue
-            place = home / "instance" / instance.FILENAME
-            if place.is_file():
-                found.append((home.name, place, os.path.realpath(home) == current))
-    return found
+    """(name, instance.json, the directory it is kept at, its project or None) of each installation. 061: found
+    by `tools.instance_name`'s one walk, so the listing follows no retired link either. The name is the project,
+    or for an installation no project names yet the directory it is kept at."""
+    return _instances_under(instances_root(environ))
+
+
+def _instances_under(root):
+    return [(project or directory, Path(place), directory, project)
+            for project, place, directory in instance_name.installations(str(root))]
 
 
 def listing(*, base, environ=None):
@@ -1479,28 +1520,34 @@ def listing(*, base, environ=None):
     runtimes = {m["runtime"]["digest"]: v for v, m in versions}
     runtimes.update({r["runtime"]["digest"]: "staged " + i for i, r in staged if type(r.get("runtime")) is dict})
     instances = []
-    for name, place, current in instances_in(environ):
+    homes = instances_root(environ)                  # 061 N1: resolved and validated once; every path below is built on it
+    for name, place, directory, project in _instances_under(homes):
         try:
             document = instance.read(place)
         except instance.InstanceRefusal as refusal:
-            instances.append({"name": name, "instance": str(place), "error": str(refusal)})
+            instances.append({"name": name, "project": project, "directory": directory, "instance": str(place),
+                              "error": str(refusal)})
             continue
         stores = store_versions(document)
         stamp = (document.get("identity") or {}).get("build_stamp") or {}
         instances.append({
-            "name": name, "instance": str(place), "current": current, "channel": instance.channel(document),
+            "name": name, "project": project, "directory": directory, "instance": str(place),
+            "channel": instance.channel(document),
             "runs": runtimes.get(document["runtime"]["digest"]) or "dev build " + str(stamp.get("commit"))[:8],
             "stores": stores,
             "compatibility": {v: compatibility(stores, m.get("store_schema_versions"))[0] for v, m in versions}})
     return {"root": str(base),
+            "instances_root": str(homes),
             "releases": [{"version": v, "commit": m.get("commit"), "tree": m.get("tree"),
                           "broker_contract_version": m.get("broker_contract_version"),
                           "store_schema_versions": m.get("store_schema_versions")} for v, m in versions],
-            "staged": [{"id": i, "commit": r.get("commit"), "store_schema_versions": r.get("store_schema_versions")}
-                       for i, r in staged],
+            "staged": [{"id": i, "commit": r.get("commit"), "built_at": r.get("built_at"),
+                        "store_schema_versions": r.get("store_schema_versions")} for i, r in staged],
             "current": os.readlink(layout(base)["releases"] / "current")
             if (layout(base)["releases"] / "current").is_symlink() else None,
-            "instances": instances}
+            "instances": instances,
+            # 061: every retired instance link still on disk. No recipe follows one.
+            "retired_links": instance_name.retired_links(str(homes))}
 
 
 def show(found, stream):
@@ -1516,18 +1563,29 @@ def show(found, stream):
         print("  " + row["id"], file=stream)
     print("INSTANCES", file=stream)
     for row in found["instances"] or [{"name": "(none)"}]:
+        kept = " (kept at " + row["directory"] + ")" if row.get("directory") not in (None, row["name"]) else ""
         if "error" in row:
-            print("  %s  unreadable: %s" % (row["name"], row["error"][:200]), file=stream)
+            print("  %s%s  unreadable: %s" % (row["name"], kept, row["error"][:200]), file=stream)
             continue
         if "runs" not in row:
             print("  " + row["name"], file=stream)
             continue
         print("  %s%s  channel %s  runs %s  stores %s" % (
-            row["name"], " (current)" if row["current"] else "", row["channel"], row["runs"],
+            row["name"], kept, row["channel"], row["runs"],
             json.dumps(row["stores"], sort_keys=True)), file=stream)
         for version, verdict in row["compatibility"].items():
-            print("      %-16s %s" % (version, {"ok": "deployable", "converts": "needs store conversion (upgrade)",
+            print("      %-16s %s" % (version, {"ok": "deployable", "converts": "needs a store conversion (not in place)",
                                                "too-old": "older than its stores"}[verdict]), file=stream)
+        if row.get("project") is None:
+            # 061: a directory under any other name is not a name any recipe takes, and that is what is said.
+            print("      " + ": ".join(part for part in instance_name.unnamed(row["directory"], found["instances_root"]) if part),
+                  file=stream)
+    for link in found.get("retired_links") or ():
+        # 061 review r2: REMOVED ONLY AFTER A SEARCH THAT RAN AND FOUND NOTHING. `a || rm` also removed the
+        # link when the search itself failed, with its users unknown.
+        print("  retired: " + link + " is followed by no recipe (061): instances are named by project and upgraded in "
+              "place.\n    this lists the running processes that still name it, and removes it only when the search "
+              "ran and found none:\n      " + instance_name.removal(link), file=stream)
 
 
 # -- command line ----------------------------------------------------------------
@@ -1549,17 +1607,21 @@ def main(argv=None, *, stream=sys.stdout, run=_run, environ=None):
     deploying = verbs.add_parser("deploy")
     deploying.add_argument("instance")
     deploying.add_argument("target")
+    channelling = verbs.add_parser("channel")
+    channelling.add_argument("instance")
+    channelling.add_argument("channel")
     recording = verbs.add_parser("evidence")
-    recording.add_argument("log", help="a `just test-all LOG` log; its ledger and source identity sit beside it")
+    recording.add_argument("log", help="the log of a full test-all run; its ledger and source identity sit beside it")
     recording.add_argument("checkout")
     recording.add_argument("--output", default=None)
     listing_ = verbs.add_parser("releases")
     listing_.add_argument("--json", action="store_true")
-    channelling = verbs.add_parser("channel")
-    channelling.add_argument("instance")
-    channelling.add_argument("channel")
+    for naming in (making, certifying, deploying, channelling, recording, listing_):
+        # 061 round 6b: the recipe passes where the operator typed the command, and a relative release root is
+        # resolved there, once.
+        naming.add_argument("--where", default=None, help="the directory the command was typed in")
     taken = parser.parse_args(argv)
-    base = root(taken.root, environ)
+    base = root(taken.root, environ, taken.where)
     from tools import build_stamp
 
     def repository():

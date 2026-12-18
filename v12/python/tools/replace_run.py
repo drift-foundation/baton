@@ -15,6 +15,7 @@ on the first acceptance, and is read back from the reservation on every replay.
 from tools import command_errors
 from contextlib import ExitStack
 import json
+import shlex
 import sys
 from uuid import uuid4
 
@@ -167,10 +168,7 @@ def _carried(jobs, control, *, work_id, run, base):
     return retained_input(jobs, control, work_id=work_id, run=lineage[1], base=base)
 
 
-def _successor_resolution(jobs, run, successor):
-    original = creation.resolution_of(jobs, run)
-    if original is None:
-        _refuse("Run " + run + " has no frozen resolution to replace")
+def _successor_resolution(original, successor):
     request = templates._request_of(original)
     request["task"] = dict(request["task"], job_id=successor, submission_id="replacement-" + successor)
     return templates.resolve(request, configuration=templates._configuration_of(original))
@@ -285,18 +283,20 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=N
         else:
             # A NEW ACTION (also a bound request that never reserved): the
             # selection checks apply.
-            runs = authority.job_runs(work_id)
-            if runs["selected_job_id"] != expect_run:
-                _refuse("--expect-run " + expect_run + " is not the current Run of Job " + display
-                        + " (current: " + str(runs["selected_job_id"]) + ")")
+            # 05S round 4 (T1): THE STANDING CHECKS ARE `run_replacement.acceptance`,
+            # the one function a printed `job replace-run` is asked of before it
+            # is printed. Whether the Run has ended is asked between them, as before.
+            accepted = run_replacement.acceptance(jobs, authority, work_id=work_id, run=expect_run, display=display)
+            if accepted["selection"] is not None:
+                _refuse(accepted["selection"])
             reason_live = live_reason(jobs, control, authority, work_id=work_id, run=expect_run)
             if reason_live is not None:
                 _refuse(reason_live + "; replace-run needs an ended Run")
-            source = creation.project_source_of(jobs, expect_run)
-            if source is None:
-                _refuse("Run " + expect_run + " has no frozen project source")
+            if accepted["refusals"]:
+                _refuse(accepted["refusals"][0])
+            runs, source = accepted["runs"], accepted["source"]
             successor = str(uuid4())
-            operands = dict(expect_revision=runs["revision"], resolution=_successor_resolution(jobs, expect_run, successor),
+            operands = dict(expect_revision=runs["revision"], resolution=_successor_resolution(accepted["resolution"], successor),
                             source=source, retained=retained_input(jobs, control, work_id=work_id, run=expect_run, base=source["revision"]))
             try:
                 held, created, _ = owner_request.bound(authority, owner, **request, attached=attached)
@@ -326,8 +326,11 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=N
                     schema=SCHEMA, request_id=request_id, job=display, work_id=work_id, predecessor=expect_run,
                     run_id=binding["job_id"], revision=binding["selection"]["revision"],
                     original_review_base=binding["original_review_base"], retained=binding["retained"],
-                    next_action=(("waiting: restart the stack (`just stop`, then `just start`, in this instance's "
-                                  "directory); its next start activates the refreshed pool generation "
+                    # 061 (review r2, R3): the instance's own justfile by absolute path, so both lines run from
+                    # any directory and reach this instance, not whichever justfile is nearest.
+                    next_action=(("waiting: restart the stack (`just --justfile " + shlex.quote(places["justfile"])
+                                  + " stop`, then `just --justfile " + shlex.quote(places["justfile"])
+                                  + " start`); its next start activates the refreshed pool generation "
                                   + str(waiting["awaits_generation"]) + ", and the successor Run starts at tier " + str(tier)
                                   + " once it is active") if waits
                                  else _next_action(jobs, control, authority, binding, display)))

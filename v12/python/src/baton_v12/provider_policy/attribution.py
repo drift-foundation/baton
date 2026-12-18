@@ -64,8 +64,84 @@ def contributors(raw, sources, *, partial=False):
         return {}
 
 
+RESUME_OUTCOMES = ("resumed", "not-attempted")
+
+
+def _resume_shape(resume):
+    """Job 05K: the claim's `resume` member, or None when it has none."""
+    if resume is None:
+        return True
+    if type(resume) is not dict or resume.get("outcome") not in RESUME_OUTCOMES:
+        return False
+    return set(resume) == {"outcome"}
+
+
+def _first_session(raw):
+    values = _terminals(raw)
+    return values[0].get("session_id") if values and type(values[0]) is dict else None
+
+
+def _succeeded_in(value, requested):
+    return (type(value) is dict and value.get("type") == "result" and value.get("subtype") == "success"
+            and value.get("is_error") is False and value.get("session_id") == requested)
+
+
+def _ledger_shape(ledger):
+    return (type(ledger) is dict and ledger.get("outcome") in ("resumed", "fresh", "discarded", None)
+            and (ledger.get("probe") is None or type(ledger.get("probe")) is dict))
+
+
+def _claude_resume_valid(raw, resume, requested, phase, ledger):
+    """Job 05K: a Claude resume claim bound to the manager's decision and to
+    the worker's durable per-invocation ledger (review r3 F9).
+
+    `requested` is the session this attempt was delivered to resume. A review,
+    or an attempt delivered a fresh decision, claims nothing (or that it did
+    not attempt). One container per attempt (option C), so the retained
+    stream holds this attempt's own invocations and nothing of another's.
+    Resumed: the ledger settled `resumed` and the first result is a complete
+    success in the requested session. Not attempted: the ledger dispatched no
+    resume and the first invocation is a new session. A resume that was
+    dispatched and failed claims nothing at all: its attempt is discarded."""
+    if not _resume_shape(resume):
+        return False
+    if requested is None or phase not in ("implementation", "design"):
+        return resume is None or (resume["outcome"] == "not-attempted" and phase in ("implementation", "design"))
+    if resume is None or not _ledger_shape(ledger):
+        return False
+    if raw is None:
+        return True
+    try:
+        if resume["outcome"] == "resumed":
+            return ledger["outcome"] == "resumed" and _succeeded_in(_terminals(raw)[0], requested)
+        if resume["outcome"] == "not-attempted":
+            return ledger["outcome"] == "fresh" and ledger["probe"] is None and _first_session(raw) != requested
+        return False
+    except (ValueError, UnicodeError, RecursionError, IndexError, KeyError, TypeError):
+        return False
+
+
+def _codex_resume_valid(invocation, requested, phase, delivery, ledger):
+    """Job 05K: a Codex launch record's resume member bound to the manager's
+    decision and the worker's ledger. `resumed_session` (the vector resumed)
+    must be the requested session of an implementation or design attempt whose
+    ledger settled `resumed`. A review never carries it; catch-up within its
+    own fresh session is unaffected."""
+    if type(invocation) is not dict or invocation.get("schema") != "baton.codex-launch/1":
+        return True
+    resumed = "resumed_session" in invocation
+    if "probe" in invocation:
+        return False
+    if not resumed:
+        return requested is None or phase not in ("implementation", "design") or (
+            _ledger_shape(ledger) and ledger["outcome"] == "fresh" and ledger["probe"] is None)
+    if requested is None or phase not in ("implementation", "design") or not _ledger_shape(ledger):
+        return False
+    return invocation["resumed_session"] == requested and ledger["outcome"] == "resumed"
+
+
 def record(delivery, *, phase, evidenced_build, raw, partial=False,
-           raw_digest=None, log_retained=True, invocation=None):
+           raw_digest=None, log_retained=True, invocation=None, resume=None):
     selected = delivery["contract"]["selection"]
     if selected["provider"] == "codex":
         return configured_record(delivery, phase=phase, evidenced_build=evidenced_build,
@@ -93,6 +169,8 @@ def record(delivery, *, phase, evidenced_build, raw, partial=False,
             "evidence": {"digest": raw_digest if raw_digest is not None else
                          ("sha256:" + hashlib.sha256(raw).hexdigest() if type(raw) is bytes else None),
                          "log": {"attempt_id": delivery["attempt_id"], "stream": "provider.stdout"}}}
+    if resume is not None:
+        answer["resume"] = resume
     if "service_tier" in selected:
         # REQUESTED IS NOT OBSERVED. No build has a declared source for the
         # tier a provider actually served, so nothing here reads one: not the
@@ -101,7 +179,7 @@ def record(delivery, *, phase, evidenced_build, raw, partial=False,
     return answer
 
 
-def validate(value, delivery, *, phase, raw, invocation_raw=None):
+def validate(value, delivery, *, phase, raw, invocation_raw=None, resume=None, ledger=None):
     permitted = CONFIGURED_SCHEMA if delivery["contract"]["selection"]["provider"] == "codex" else SCHEMA
     if type(value) is not dict or value.get("schema") != permitted:
         raise PolicyRefusal("model-attribution-missing")
@@ -113,9 +191,23 @@ def validate(value, delivery, *, phase, raw, invocation_raw=None):
                 raise ValueError("invocation receipt disagrees")
         except (ValueError, TypeError, UnicodeError, RecursionError) as failure:
             raise PolicyRefusal("model-attribution-invalid") from failure
+    # Job 05K: `resume` is the session the manager decided this attempt
+    # resumes (None for a review, a fresh decision or an older attempt).
+    claimed = value.get("resume") if permitted == SCHEMA else None
+    if permitted == SCHEMA:
+        try:
+            whole = raw if type(raw) is bytes and len(raw) <= MAX_OUTPUT else None
+            bound = _claude_resume_valid(whole, claimed, resume, phase, ledger)
+        except (KeyError, TypeError):
+            bound = False
+    else:
+        bound = _codex_resume_valid(value.get("invocation"), resume, phase, delivery, ledger)
+    if not bound:
+        raise PolicyRefusal("model-attribution-invalid")
     expected = record(delivery, phase=phase, evidenced_build=value.get("evidenced_cli_build"), raw=raw,
                       partial=raw is None, log_retained=raw is not None,
-                      invocation=value.get("invocation") if permitted == CONFIGURED_SCHEMA else None)
+                      invocation=value.get("invocation") if permitted == CONFIGURED_SCHEMA else None,
+                      resume=claimed)
     if value != expected:
         raise PolicyRefusal("model-attribution-invalid")
     return expected
@@ -202,10 +294,24 @@ def configured_record(delivery, *, phase, evidenced_build, raw, partial, raw_dig
         if invocation.get("attempt_id") != delivery["attempt_id"] or observed not in ("complete", "faulted", "rerouted", "unclassified"):
             observed = "unclassified"
     continuations_valid = True
+    try:
+        fresh_prefix = argv(adapter, selected, "")[:-1]
+    except (ValueError, KeyError, TypeError):
+        fresh_prefix = None
+    expected_prefix = fresh_prefix
+    if launch_record and "resumed_session" in invocation:
+        # Job 05K: the attempt resumed its recorded provider thread; the
+        # launch vector is the evidenced `exec resume` form of the policy argv.
+        required.add("resumed_session")
+        session = invocation.get("resumed_session")
+        if fresh_prefix is not None and type(session) is str and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,255}", session):
+            expected_prefix = fresh_prefix[:2] + ["resume"] + fresh_prefix[2:] + [session]
+        else:
+            expected_prefix = None
     if launch_record and 'continuations' in invocation:
         required.update(('session_id', 'continuations'))
         try:
-            continuations_valid = _continuations_valid(invocation, argv(adapter, selected, "")[:-1])
+            continuations_valid = _continuations_valid(invocation, fresh_prefix)
         except (ValueError, KeyError, TypeError):
             continuations_valid = False
     valid = False
@@ -214,7 +320,7 @@ def configured_record(delivery, *, phase, evidenced_build, raw, partial, raw_dig
                  and continuations_valid
                  and invocation["selection_digest"] == digest(delivery) and invocation["phase"] == phase
                  and invocation["evidenced_cli_build"] == evidenced_build
-                 and invocation["argv_prefix"] == argv(adapter, selected, "")[:-1]
+                 and invocation["argv_prefix"] == expected_prefix
                  and sha(invocation["prompt_digest"]) and sha(invocation["argv_digest"])
                  and type(invocation["prompt_bytes"]) is int and invocation["prompt_bytes"] > 0
                  and invocation["environment_policy"] == adapter["environment_policy"]

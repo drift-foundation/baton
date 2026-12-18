@@ -46,7 +46,8 @@ class FromTheReleaseTarballToAScheduledJob(release_fixture.ReleaseTarballInstall
         self.broker = self.disk / "broker"
         self.instances = self.disk / "instances"
         self.instances.mkdir()
-        self.destination = self.instances / "team-b"
+        # 061: installed where the guide says, <instances root>/<project>/instance, a real directory.
+        self.destination = self.instances / "team-b" / "instance"
         self.selector = str(self.destination / instance.FILENAME)
         self.images = self.disk / "image-state"
         (self.bin / "claude").write_text(broker_fixtures.FAKE_CLI)
@@ -93,7 +94,7 @@ class FromTheReleaseTarballToAScheduledJob(release_fixture.ReleaseTarballInstall
         inputs = self.disk / "inputs.json"
         inputs.write_text(self.ok(unpacked, "instance", "bootstrap", "--example-inputs").stdout)
         done = self.ok(unpacked, "instance", "bootstrap", "--inputs", str(inputs), "--destination",
-                       str(self.destination), "--channel", "release", "--repository-source", str(self.project))
+                       str(self.instances), "--project", "team-b", "--channel", "release", "--repository-source", str(self.project))
         # The starting revision is the project's HEAD, derived and said (owner 2026-12-15).
         head = subprocess.run(["git", "-C", str(self.project), "rev-parse", "HEAD"], capture_output=True, text=True,
                               check=True).stdout.strip()

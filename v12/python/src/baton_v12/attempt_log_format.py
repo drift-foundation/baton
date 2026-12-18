@@ -83,8 +83,12 @@ NATIVE = "native"
 # `worker` is the wrapper's own earliest output: a provider-side tee cannot
 # retain a failure that happens before the provider starts, and the incident
 # this Work came from was exactly such a failure.
+# `provider.session` (Job 05K) is the adapter's invocation ledger: one JSON
+# line per provider invocation and per resume outcome, which the manager
+# settles each attempt's provider-session record from.
 STREAMS = ("worker.stdout", "worker.stderr",
            "provider.stdout", "provider.stderr", "provider.invocation",
+           "provider.session",
            "verification.stdout", "verification.stderr")
 
 # THE FOUR A WRITER MAY DECLARE. Completion is not among them by accident:

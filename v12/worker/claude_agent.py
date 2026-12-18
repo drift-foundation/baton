@@ -2335,6 +2335,45 @@ class ClaudeAgent:
         finally:
             self._seen = held
 
+    def delivered_temp(self, what):
+        """05R: THE ATTEMPT'S DELIVERED DISK TEMP SPACE FOR A WORKLOAD'S OWN CHILDREN.
+
+        ONE PUBLIC NAME, AND IT OWNS NO NEW MECHANISM, for the reason
+        `invoke_provider` is one: the integration workload and managed apply
+        start children of their own (Git, the accepted verification, the
+        post-import command), and a second copy of the delivery proofs there
+        is how two roles drift apart. Everything is 05J's: the delivery
+        document, the proved verifier mount and the disk root made on the
+        attempt's scratch.
+
+        DELIVERY AND REFUSAL ONLY (owner 2026-12-16). A worker is not trusted
+        to enforce its own bound, so nothing here polls, measures or kills:
+        the manager measures the attempt's use and stops its container.
+
+        Answers `(directory, environment)`. `directory` is a fresh 0700
+        directory on the attempt's disk temp space for the workload's own
+        files. `environment(env)` answers `env` with `TMPDIR` at the proved
+        verifier mount. A missing or invalid delivery raises the same
+        `TempSpaceRefusal` every other role gets, before any child.
+
+        THE PIN IS TAKEN ONCE AND NEVER REPLACED HERE (review r1, finding 5).
+        The first ask proves the verifier mount and holds its descriptor
+        (`_verifier_temp_proved`); the provider's own start proves it again,
+        still before any provider process exists. Every later ask -- the
+        integration's verification, after a provider had this uid and this
+        directory writable -- REVALIDATES THAT ORIGINAL OBJECT AND MOUNT and
+        empties what was written there (`_verifier_temp_revalidated`); a
+        proof taken afresh at that point would bless whatever the provider
+        left at the name.
+        """
+        if type(what) is not str or not what:
+            raise TaskRefusal("a delivered temp space names the work it is for")
+        verifier = (self._verifier_temp_proved() if self._verification_temp_held is None
+                    else self._verifier_temp_revalidated())
+        made = tempfile.mkdtemp(prefix="delivered-", dir=self._ephemera_parent(self._scratch()))
+        os.chmod(made, 0o700)
+        return made, lambda env: dict(env, TMPDIR=verifier)
+
     # -- the two methods `baton_worker` calls --------------------------------
 
     def consider(self, seen, request):
@@ -2503,6 +2542,8 @@ class ClaudeAgent:
 
     def work(self, seen, declared):
         self._attribution = None
+        self._resume_planned = False  # Job 05K: one resume decision per attempt
+        self._session_lines = 0
         self._context_label = None  # set by `_provider` under a selection
         self._response_manifest = None
         self._history_repository = None
@@ -2683,6 +2724,10 @@ class ClaudeAgent:
                                         *self._fresh_correction())
                         if handoff_context is not None else None),
                 outcomes=("proposal", "request") if handoff_room is not None else ("proposal",))
+            if line and provider.get("resume_discarded") is not None:
+                return self._resume_discarded(one, proposal, task, plan, entry, provider, absent,
+                                              handoff_output, handoff_room, contextual,
+                                              managed=managed_verification, context=declared_context)
             # THE PROVIDER OWNED THIS TREE, so it is held to the staged tree's
             # own rules before anything reads or copies it. Review [P1]: the
             # source check ran before Claude and nothing ran after, so a link
@@ -2949,6 +2994,26 @@ class ClaudeAgent:
 
     # -- W385331: binding one yielded request --------------------------------
 
+    def _resume_discarded(self, one, proposal, task, plan, entry, provider, absent,
+                          handoff_output, handoff_room, contextual, *, managed, context):
+        """Job 05K: the answer of an attempt whose resume was discarded.
+
+        NOTHING THE FAILED RESUME LEFT ON THE LINE IS COLLECTED (review r4
+        F7; design K). The manager ends this attempt as an abandoned
+        correction and resets the line to the checkpoint the correction was
+        based on, unread, so nothing here is measured, committed, verified
+        or bundled. Every declared output is answered absent; the evidence
+        of the discard is the `provider.session` ledger in the log room,
+        outside the workspace.
+        """
+        why = provider["why"]
+        declared = [one] + ([handoff_output] if handoff_output is not None else []) + list(absent)
+        # The Git history of a line that is about to be reset is not captured
+        # (`work` retains history of `_history_repository` on the way out).
+        self._history_repository = None
+        return {"disposition": "unable", "outputs": _absent(declared),
+                "recap": f"provider-failed: {why} (0 changed path(s))"[:MAX_RECAP]}
+
     def _request_document(self, requested, *, candidate, room, head,
                           recipient):
         """The provider's request over this adapter's bindings.
@@ -3013,10 +3078,23 @@ class ClaudeAgent:
         commit = task["source_commit"]
         if type(commit) is not str or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
             raise TaskRefusal("research needs an immutable commit")
+        # 05R: THE TEMP SPACE IS PREFLIGHTED BEFORE ANY GIT OPERATION. Research
+        # used to read its source first and meet a missing or invalid delivery
+        # only when the provider's environment was made, after Git children had
+        # already run with no disk TMPDIR. The same `_child_environments` every
+        # role calls now runs first, and the source read is given the proved
+        # disk TMPDIR. Enforcement is the manager's (owner 2026-12-16).
+        scratch = self._scratch()
+        environments = self._child_environments(scratch)
+        files = self._research_source(task, commit, {"TMPDIR": environments["provider"]["TMPDIR"]})
+        return self._research_answer(task, files, scratch, environments)
+
+    def _research_source(self, task, commit, carried):
+        """The scoped files of the pinned commit, read by bounded Git children."""
         source = os.path.join(INPUT_ROOT, "source")
         deadline = time.monotonic() + CHECKOUT_SECONDS
         def git(args, limit):
-            return _research_git(source, args, limit, deadline)
+            return _research_git(source, args, limit, deadline, carried)
         if git(["cat-file", "-t", commit], 16) != b"commit\n":
             raise TaskRefusal("research source identity must name a commit")
         for path in task["scope"]:
@@ -3045,6 +3123,10 @@ class ClaudeAgent:
                 raise TaskRefusal("research source must contain UTF-8 text") from None
         if not all(any(name == path or name.startswith(path + "/") for name in files) for path in task["scope"]):
             raise TaskRefusal("a research scope path is missing from the pinned commit")
+        return files
+
+    def _research_answer(self, task, files, scratch, environments):
+        """One provider turn over the source already read, and its retained answer."""
         prompt = (worker_response.instruction("research") + "Use mcp__baton__submit with findings or unable. "
                   "It writes the response and findings attachment for you. Answer using only the supplied source. "
                   "For inbox catch-up use mcp__baton__inbox with after and rulings instead of shell commands; "
@@ -3053,9 +3135,8 @@ class ClaudeAgent:
                   + "\nAssignment: " + task["statement"] + "\nSource: " + json.dumps(files, ensure_ascii=False))
         if len(prompt.encode()) > 98304 or "\x00" in prompt:
             raise TaskRefusal("research input exceeds the prompt bound")
-        scratch = self._scratch()
         room = self._new_directory(scratch, "research")
-        provider = self._provider(task, room, scratch, self._child_environments(scratch)["provider"], prompt=prompt, outcomes=("research",))
+        provider = self._provider(task, room, scratch, environments["provider"], prompt=prompt, outcomes=("research",))
         if not provider["ok"]:
             if provider.get("response_error"):
                 raise TaskRefusal(provider["response_error"], reason_code=fault_detail.INVALID_RESPONSE)
@@ -5069,6 +5150,49 @@ class ClaudeAgent:
         kept.append(("TMPDIR", os.dup(self._verification_temp_held)))
         return dict(pinned, TMPDIR=self._verification_temp), tuple(kept)
 
+    def _verifier_temp_revalidated(self):
+        """05R (review r1, finding 5): THE VERIFIER TMPDIR PINNED BEFORE THE
+        PROVIDER, REVALIDATED AND EMPTIED -- never proved afresh.
+
+        The descriptor held since the proof is the authority. The name must
+        still reach THAT object (device and inode), which must still be a
+        0700 directory this worker owns and has not been removed, and the
+        kernel must still list the name as THE SAME MOUNT (id, device and
+        root) -- exactly what `_revalidated_directories` re-proves for the
+        build verifier. A name that now reaches anything else is a
+        substitution and refuses as a temp-space failure, before any child.
+        Whatever the provider planted in it is then removed, so the
+        verification starts in an empty TMPDIR; contents that cannot be
+        removed refuse too. Answers the proved path."""
+        place, descriptor = self._verification_temp, self._verification_temp_held
+        try:
+            state, current = os.fstat(descriptor), os.lstat(place)
+            carried = self._mount_facts().get(place)
+        except OSError as failed:
+            self._temp_space_unfixable(
+                f"the verifier temp mount {place} proved before the provider "
+                f"ran cannot be validated again ({type(failed).__name__})")
+        if (not stat.S_ISDIR(state.st_mode)
+                or stat.S_IMODE(state.st_mode) != 0o700
+                or state.st_uid != os.geteuid()
+                or state.st_nlink == 0
+                or not stat.S_ISDIR(current.st_mode)
+                or (current.st_dev, current.st_ino) != (state.st_dev, state.st_ino)
+                or carried is None
+                or {one: carried[one] for one in ("mount_id", "device", "root")}
+                != self._verification_temp_mount):
+            self._temp_space_unfixable(
+                f"the verifier temp mount {place} no longer names the mounted "
+                f"directory proved for it before the provider ran, so nothing "
+                f"is run with it as TMPDIR")
+        try:
+            self._verifier_temp_emptied()
+        except (TaskRefusal, OSError) as failed:
+            self._temp_space_unfixable(
+                f"the verifier temp mount {place} could not be emptied of what "
+                f"the provider left there ({type(failed).__name__})")
+        return place
+
     def _verifier_temp_emptied(self):
         """Remove whatever the provider planted in the verifier TMPDIR."""
         place = self._verification_temp
@@ -5226,6 +5350,60 @@ class ClaudeAgent:
 
     def _provider(self, task, candidate, scratch, environment, prompt=None,
                   supervised=None, outcomes=None):
+        """Job 05K (owner ruling 2026-12-16, design K): one provider turn, and
+        what a RESUMED turn owes before it counts.
+
+        An attempt the manager decided to resume is an ordinary attempt on the
+        Job's line; it dispatches only the resume vector, with the full bound.
+        It counts only when the turn, and a response repair of it, each ended
+        in a complete, successful, non-error result in the requested session
+        and the turn's attribution is acceptable (review r3 F7). Anything else
+        -- refusal, another session, an error result, a timeout, a launch
+        error, a failed repair, an attribution that does not match -- answers
+        a failed turn whose ledger says `discarded`: no fresh vector runs
+        here. The manager ends the attempt as an abandoned correction,
+        restores the line and opens one fresh successor attempt."""
+        self._resume_turn = None
+        try:
+            answer = self._provider_turn(task, candidate, scratch, environment, prompt=prompt,
+                                         supervised=supervised, outcomes=outcomes)
+        except BaseException:
+            if self._resume_turn is not None:
+                self._session_event("outcome", outcome="discarded", requested=self._resume_turn["requested"],
+                                    reason="the resumed turn did not complete")
+                # Review r5 F7: the workspace of a resume that failed this
+                # way is not read on the way out either (no history capture).
+                self._history_repository = None
+            raise
+        turn = self._resume_turn
+        if turn is None:
+            return answer
+        reason = turn.get("reason")
+        if reason is None and turn.get("first") is None:
+            # The resume vector never returned a result at all.
+            reason = "the resume did not complete" + (": " + str(answer["why"]) if answer.get("why") else "")
+        if reason is None and not turn.get("first"):
+            reason = "the resume ended without a complete successful result in the requested session"
+        if reason is None and turn.get("repair") is False:
+            reason = "the resumed turn's response repair did not succeed in the requested session"
+        if reason is None and (not answer.get("ok") or answer.get("response_error") is not None):
+            reason = "the resumed turn did not end in a valid response"
+        if reason is None and "attribution" in answer:
+            from provider_policy import attribution
+            if not attribution.acceptable(answer["attribution"]):
+                reason = "the resumed turn's model attribution is " + str(answer["attribution"].get("outcome"))
+        if reason is None:
+            self._session_event("outcome", outcome="resumed", requested=turn["requested"], reason=None)
+            return answer
+        self._session_event("outcome", outcome="discarded", requested=turn["requested"], reason=reason)
+        self._attribution = None
+        failed = {key: value for key, value in answer.items() if key not in ("attribution", "response_error")}
+        return {**failed, "ok": False, "resume_discarded": reason,
+                "failure_reason": answer.get("failure_reason") if not answer.get("ok") and answer.get("failure_reason") else UNCLASSIFIED,
+                "why": ("resume discarded: " + reason + (("; " + str(answer["why"])) if not answer.get("ok") and answer.get("why") else ""))[:MAX_RECAP]}
+
+    def _provider_turn(self, task, candidate, scratch, environment, prompt=None,
+                       supervised=None, outcomes=None):
         """One provider turn, over a closed argv and a closed environment.
 
         THE ENVIRONMENT IS COMPOSED, NEVER INHERITED. `os.environ` is not
@@ -5280,6 +5458,13 @@ class ClaudeAgent:
                 argv = self.provider_argv(prompt, model=binding["selection"]["requested_model"])
             if argv != provider_policy.argv(binding["adapter"], binding["selection"], prompt):
                 raise TaskRefusal("actual provider argv disagrees with the selected policy")
+        # Job 05K: best-effort resume of this Job line's recorded provider
+        # session (owner ruling 2026-12-16, design K). The prompt bytes are the
+        # fresh turn's; only the vector names the session. The resume is the
+        # ONLY vector this attempt dispatches: `_provider` judges it afterwards.
+        plan = self._resume_plan(contextual, supervised, candidate, outcomes)
+        if plan is not None and plan["probe"]:
+            argv = worker_inbox.resume_argv(argv, self.provider_program, plan["requested"], argv[-1])
         if contextual is not None:
             if candidate != OUTPUT_ROOT:
                 raise TaskRefusal("context provider working directory disagrees")
@@ -5350,6 +5535,22 @@ class ClaudeAgent:
                     "--ledger", supervised["ledger"], "--", *argv]
             launched = _supervised_environment(launched)
         provider_deadline = time.monotonic() + seconds
+        resume_member = None
+        probing = plan is not None and plan["probe"]
+        if probing:
+            self._resume_turn = {"requested": plan["requested"]}
+            resume_member = {"outcome": "resumed"}
+        elif plan is not None:
+            if self._resume_turn is None:
+                self._session_event("outcome", outcome="fresh", requested=plan["requested"], reason=plan["reason"])
+            resume_member = {"outcome": "not-attempted"} if plan["member"] else None
+        main_kind = "probe" if probing else "turn"
+        interrupted = self._resume_interrupted(plan, bound)
+        if interrupted is not None:
+            return interrupted
+        # Review r3 F8: every invocation's start is persisted before it is
+        # dispatched, so one that never reports is counted as unmeasured.
+        self._session_event("start", kind=main_kind)
         try:
             status, record, partial = self._ran_provider(
                 argv, cwd=candidate,
@@ -5371,15 +5572,27 @@ class ClaudeAgent:
                             "why": "the provider supervisor returned without "
                                    "a completion record; its ending is unknown"}
         except subprocess.TimeoutExpired:
+            self._session_event("invocation", kind=main_kind, completed=False, ok=False, status=None)
             return {"ok": False, "status": None,
                     "failure_reason": PROVIDER_TIMED_OUT, **bound,
                     "why": f"the provider did not finish within "
                            f"{seconds}s"}
         except OSError as failed:
+            self._session_event("invocation", kind=main_kind, completed=False, ok=False, status=None)
             return {"ok": False, "status": None,
                     "failure_reason": PROVIDER_START_ERROR, **bound,
                     "why": f"the provider could not be started: "
                            f"{type(failed).__name__}"}
+        self._session_event("invocation", kind=main_kind, completed=True,
+                            ok=self.provider_terminal(status, record, partial=partial)["ok"], status=status,
+                            session_id=worker_inbox.session_id(self.provider_program, record))
+        if probing:
+            self._resume_turn["first"] = self._resume_succeeded(status, record, partial, plan["requested"])
+            if not self._resume_turn["first"]:
+                # Review r4 F7: a resume that is not proved goes straight to
+                # its discard. No response is read, no repair and no inbox
+                # continuation is dispatched in the failed conversation.
+                return self._resume_unproved(status, record, partial, bound)
         attribution_raw = record
         response_error = None
         # A clean process ending is not a phase response. Give the same
@@ -5404,6 +5617,7 @@ class ClaudeAgent:
                     if remaining < 1:
                         raise subprocess.TimeoutExpired(repair_argv, remaining)
                     first_record, first_partial = record, partial
+                    self._session_event("start", kind="repair")
                     status, record, partial = self._ran_provider(
                         repair_argv, cwd=candidate,
                         seconds=remaining if supervised is None else remaining + COMMAND_END_GRACE_SECONDS + COMMAND_SUPERVISOR_SLACK_SECONDS,
@@ -5411,8 +5625,15 @@ class ClaudeAgent:
                     argv = repair_argv
                     # Claude participation is checked against the complete
                     # retained stream, including both process results.
+                    self._session_event("invocation", kind="repair", completed=True,
+                                        ok=self.provider_terminal(status, record, partial=partial)["ok"], status=status,
+                                        session_id=worker_inbox.session_id(self.provider_program, record))
+                    if probing:
+                        self._resume_turn["repair"] = self._resume_succeeded(status, record, partial, plan["requested"])
+                        if not self._resume_turn["repair"]:
+                            return self._resume_unproved(status, record, partial, bound)
                     if self.provider_program == "claude":
-                        attribution_raw = first_record + record
+                        attribution_raw = attribution_raw + record
                         partial = partial or first_partial or len(attribution_raw) > MAX_PROVIDER_RECORD
                         self._provider_raw_digest = "sha256:" + hashlib.sha256(attribution_raw).hexdigest() if not partial else None
                     if supervised is not None:
@@ -5422,7 +5643,15 @@ class ClaudeAgent:
                         if ended is None:
                             raise TaskRefusal("response repair supervisor returned without a completion record")
                 except (subprocess.TimeoutExpired, OSError, TaskRefusal) as error:
+                    if not isinstance(error, TaskRefusal):
+                        self._session_event("invocation", kind="repair", completed=False, ok=False, status=None)
                     why = "response repair did not complete: " + type(error).__name__
+                    if probing:
+                        # Review r5 F7: the repair of a RESUMED turn failed, so
+                        # the resume is discarded. The response it left is not
+                        # preflighted again and nothing it left is read.
+                        self._resume_turn["repair"] = False
+                        return {"ok": False, "status": None, "failure_reason": UNCLASSIFIED, **bound, "why": why[:MAX_RECAP]}
                     try:
                         worker_response.preflight(worker_response.ROOT, outcomes)
                     except worker_response.Refusal as final_error:
@@ -5481,6 +5710,7 @@ class ClaudeAgent:
                 try:
                     worker_inbox.reserve_catchup(worker_response.ROOT, turns + 1)
                     turns += 1
+                    self._session_event('start', kind='catchup')
                     status, record, turn_partial = self._ran_provider(continuation_argv, cwd=candidate,
                         seconds=remaining if supervised is None else remaining + COMMAND_END_GRACE_SECONDS + COMMAND_SUPERVISOR_SLACK_SECONDS,
                         scratch=scratch, env=launched, umask=PROVIDER_UMASK)
@@ -5491,6 +5721,8 @@ class ClaudeAgent:
                         if ended is None:
                             raise TaskRefusal('inbox continuation has no supervisor completion record')
                     terminal = self.provider_terminal(status, record, partial=turn_partial)
+                    self._session_event('invocation', kind='catchup', completed=True, ok=terminal['ok'], status=status,
+                                        session_id=worker_inbox.session_id(self.provider_program, record))
                     if not terminal['ok']:
                         return {**terminal, **bound}
                     if worker_inbox.session_id(self.provider_program, record) != catchup_session:
@@ -5506,6 +5738,8 @@ class ClaudeAgent:
                         catchup_invocations.append(receipt)
                     worker_response.preflight(worker_response.ROOT, outcomes)
                 except (OSError, subprocess.TimeoutExpired, TaskRefusal, worker_response.Refusal) as error:
+                    if isinstance(error, (OSError, subprocess.TimeoutExpired)):
+                        self._session_event('invocation', kind='catchup', completed=False, ok=False, status=None)
                     return {'ok': False, 'status': None, 'failure_reason': UNCLASSIFIED, **bound,
                             'why': 'inbox continuation did not complete: ' + type(error).__name__}
             if state['needs_catchup']:
@@ -5524,6 +5758,8 @@ class ClaudeAgent:
                 if invocation is not None:
                     invocation.update(schema="baton.codex-launch/1", attempt_id=selected["attempt_id"],
                                       observation=initial_observation or "unclassified")
+                    if probing:
+                        invocation.update(resumed_session=plan["requested"])
                     if catchup_invocations:
                         invocation.update(session_id=catchup_session, continuations=catchup_invocations)
                 log_room, log_format = _log_room()
@@ -5536,7 +5772,7 @@ class ClaudeAgent:
                 self._attribution = attribution.record(selected, phase=self._seen["role"],
                     evidenced_build=evidenced_build, raw=attribution_raw, partial=partial,
                     raw_digest=self._provider_raw_digest, log_retained=self._provider_log_retained,
-                    invocation=invocation)
+                    invocation=invocation, resume=resume_member if self.provider_program == "claude" else None)
             except (ValueError, KeyError, TypeError) as failure:
                 raise TaskRefusal("provider attribution is invalid", reason_code=fault_detail.ATTRIBUTION) from failure
         if contextual is not None:
@@ -5546,6 +5782,174 @@ class ClaudeAgent:
         return {**self.provider_terminal(status, record, partial=partial), **bound,
                 **({"response_error": response_error} if response_error is not None else {}),
                 **({"attribution": self._attribution} if selected is not None else {})}
+
+    def _resume_document(self):
+        """Job 05K: the delivered `provider-resume.json`, validated; None when
+        none was delivered and "unreadable" for one this build cannot read
+        (best effort by owner ruling: a fresh turn, never a refusal)."""
+        try:
+            raw = self._input_bytes(RESUME_DOCUMENT, 4096)
+            document = None if raw is None else json.loads(raw.decode("utf-8"))
+        except (TaskRefusal, UnicodeDecodeError, ValueError, RecursionError):
+            return "unreadable"
+        if document is None:
+            return None
+        attempt = ((self._seen or {}).get("job_execution") or {}).get("attempt_id")
+        session = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,255}")
+        if (type(document) is not dict or set(document) != set(RESUME_MEMBERS)
+                or document["schema"] != RESUME_SCHEMA or document["attempt_id"] != attempt
+                or document["mode"] not in ("resume", "fresh")
+                or (document["mode"] == "resume" and (
+                    type(document["session_id"]) is not str or not session.fullmatch(document["session_id"])
+                    or type(document["transcript_digest"]) is not str
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", document["transcript_digest"])))):
+            return "unreadable"
+        return document
+
+    def _resume_plan(self, contextual, supervised, candidate, outcomes):
+        """Job 05K: what this turn does about its Job line's session, or None
+        when it has no resume decision at all (a review, a supervised or
+        legacy-context turn, an older delivery).
+
+        `requested` is the decided session; `probe` whether this turn
+        dispatches the resume vector (its HOME holds exactly the decided
+        transcript bytes, and no earlier worker process of this attempt
+        already dispatched a provider turn); `member` whether the attribution
+        carries a resume member (whenever a resume was decided or the decision
+        could not be read). A turn that does not probe runs the fresh vector."""
+        role = (self._seen or {}).get("role")
+        if (contextual is not None or supervised is not None or outcomes is None
+                or role not in ("implementation", "design")):
+            return None
+        document = self._resume_document()
+        if document is None or getattr(self, "_resume_planned", False):
+            # One decision per attempt: a later turn of the same worker
+            # process (a continuation) is not a second resume.
+            return None
+        self._resume_planned = True
+        if document == "unreadable":
+            return {"requested": None, "probe": False, "member": True, "reason": "resume document unreadable"}
+        if document["mode"] != "resume":
+            return {"requested": None, "probe": False, "member": False, "reason": document["reason"] or "fresh"}
+        plan = {"requested": document["session_id"], "probe": False, "member": True, "reason": None}
+        if self._session_started() and not getattr(self, "_session_lines", 0):
+            # A worker process of this attempt already dispatched a provider
+            # turn on this line; a resume is never dispatched twice.
+            self._resume_turn = {"requested": document["session_id"],
+                                 "reason": "interrupted by restart"}
+            return dict(plan, reason="interrupted by restart")
+        home = self._retained_home()
+        found = None if home is None else _transcript_digest_at(home, self.provider_program, document["session_id"], candidate)
+        if found != document["transcript_digest"]:
+            return dict(plan, reason="transcript missing or not the recorded bytes" if found is None
+                        else "transcript is not the recorded bytes")
+        return dict(plan, probe=True)
+
+    def _resume_unproved(self, status, record, partial, bound):
+        """The failed turn of a resume (or of its repair) that did not end in
+        a complete successful result in the requested session. `_provider`
+        writes the discard; nothing else of the turn runs."""
+        terminal = self.provider_terminal(status, record, partial=partial)
+        return {**terminal, **bound, "ok": False, "status": status,
+                "failure_reason": (terminal.get("failure_reason") if not terminal.get("ok") else None) or UNCLASSIFIED,
+                "why": (terminal.get("why") if not terminal.get("ok") else None) or ""}
+
+    def _resume_interrupted(self, plan, bound):
+        """The failed turn a REPLACEMENT worker process of a resumed attempt
+        answers, or None. An earlier process of this attempt already
+        dispatched a turn over this workspace, so nothing is dispatched
+        again -- neither the resume nor a fresh vector over what it wrote."""
+        if plan is None or plan["probe"] or self._resume_turn is None:
+            return None
+        return {"ok": False, "status": None, "failure_reason": UNCLASSIFIED, **bound,
+                "why": "a provider turn of this attempt was already dispatched by an earlier worker process"}
+
+    def _session_started(self):
+        """Whether this attempt's `provider.session` ledger already holds a
+        line: an earlier worker process of the attempt dispatched a turn."""
+        room, fmt = _log_room()
+        try:
+            if room is None or fmt is None:
+                return False
+            return os.stat(fmt.log_name("provider.session"), dir_fd=room, follow_symlinks=False).st_size > 0
+        except (OSError, ValueError, AttributeError):
+            return False
+        finally:
+            if room is not None:
+                try:
+                    os.close(room)
+                except OSError:
+                    pass
+
+    def _resume_succeeded(self, status, record, partial, requested):
+        """A COMPLETE, SUCCESSFUL, NON-ERROR provider result in the requested
+        session (review r2 F7) -- never the exit status alone. Claude prints one
+        result object; Codex's observation is of every byte of its stream."""
+        import worker_inbox
+        if status != 0:
+            return False
+        if self.provider_program == "codex":
+            return (getattr(self, "_turn_observation", None) == "complete"
+                    and worker_inbox.session_id("codex", record) == requested)
+        if partial:
+            return False
+        try:
+            value = json.loads(record)
+        except (ValueError, UnicodeError, RecursionError):
+            return False
+        return (type(value) is dict and value.get("type") == "result" and value.get("subtype") == "success"
+                and value.get("is_error") is False and value.get("session_id") == requested)
+
+    def _stdout_size(self):
+        """How many bytes the retained `provider.stdout` holds, or None."""
+        room, fmt = _log_room()
+        try:
+            if room is None or fmt is None:
+                return None
+            return os.stat(fmt.log_name("provider.stdout"), dir_fd=room, follow_symlinks=False).st_size
+        except (OSError, ValueError, AttributeError):
+            return None
+        finally:
+            if room is not None:
+                try:
+                    os.close(room)
+                except OSError:
+                    pass
+
+    def _session_event(self, event, **value):
+        """Job 05K: one line of this attempt's `provider.session` ledger.
+
+        An invocation event carries the invocation's own measured usage,
+        cost, turns and elapsed time from `_ran_provider`, and where its bytes
+        sit in the retained `provider.stdout` (review r2 F9). Best effort: an
+        image or room that cannot take the stream records nothing, which the
+        manager reports as incomplete rather than measured."""
+        attempt = ((self._seen or {}).get("job_execution") or {}).get("attempt_id")
+        self._session_lines = getattr(self, "_session_lines", 0) + 1
+        line = {"schema": SESSION_EVENT, "attempt_id": attempt, "event": event, **value}
+        if event == "invocation":
+            line.update(getattr(self, "_turn_usage", None) or {"usage": {}, "usage_state": "unavailable",
+                                                                "cost_microusd": None, "cost_state": "unavailable",
+                                                                "turns": None},
+                        elapsed_ms=getattr(self, "_turn_elapsed_ms", None))
+            end, counted = self._stdout_size(), getattr(self, "_turn_stdout_bytes", None)
+            line["stdout_end"] = end
+            if "stdout_start" not in value:
+                line["stdout_start"] = end - counted if end is not None and type(counted) is int and counted <= end else None
+            self._turn_usage = self._turn_elapsed_ms = self._turn_stdout_bytes = None
+        room, fmt = _log_room()
+        try:
+            captured = _Captured(room, fmt, "provider.session")
+            captured.wrote((json.dumps(line, sort_keys=True) + "\n").encode("utf-8"))
+            captured.declare("finished")
+        except (ValueError, OSError, TypeError):
+            pass
+        finally:
+            if room is not None:
+                try:
+                    os.close(room)
+                except OSError:
+                    pass
 
     def _context_bound(self):
         seen = self._seen or {}
@@ -6158,6 +6562,11 @@ class ClaudeAgent:
         if self.provider_program == "codex":
             from provider_policy.codex import TurnObservation
             observer = TurnObservation()
+        # Job 05K: every invocation's own usage and elapsed time, counted from
+        # every byte as it arrives (the returned record is a bounded prefix).
+        meter = _UsageMeter(self.provider_program)
+        counted = [0]
+        started = time.monotonic()
         eof = threading.Event()
         self._provider_raw_digest = None
         self._provider_log_retained = False
@@ -6221,6 +6630,8 @@ class ClaudeAgent:
                     # forget what it said, which is the whole finding.
                     if observer is not None:
                         observer.feed(piece)
+                    meter.feed(piece)
+                    counted[0] += len(piece)
                     stream_hash.update(piece)
                     recorded.wrote(piece)
                     space = MAX_PROVIDER_RECORD - len(held)
@@ -6264,6 +6675,10 @@ class ClaudeAgent:
             ended.set()
             reader.join()
             self._turn_observation = observer.finish(eof.is_set()) if observer else None
+            self._turn_record, self._turn_partial = bytes(held), partial[0]
+            self._turn_stdout_bytes = counted[0]
+            self._turn_usage = meter.finish(eof.is_set())
+            self._turn_elapsed_ms = int((time.monotonic() - started) * 1000)
             self._provider_raw_digest = "sha256:" + stream_hash.hexdigest()
             self._provider_log_retained = room is not None and fmt is not None and not recorded._lost
             # THE DECLARATIONS ARE IN THE `finally`, so a timeout and a missing
@@ -7162,14 +7577,18 @@ def _disposition(provider, patch, verification):
                         "verification passed"
 
 
-def _research_git(repository, args, limit, deadline):
-    """Read immutable objects from this repository within a shared time and byte bound."""
+def _research_git(repository, args, limit, deadline, carried):
+    """Read immutable objects from this repository within a shared time and byte bound.
+
+    05R: `carried` is the attempt's disk `TMPDIR`, composed
+    by the caller after its temp-space preflight; it is required, so no Git
+    child of research can be started ahead of that preflight."""
     metadata = os.path.join(repository, ".git")
     if not os.path.isdir(metadata) or os.path.realpath(metadata) != metadata:
         raise TaskRefusal("research requires an ordinary mounted Git checkout")
     argv = ["git", "--no-replace-objects", "--literal-pathspecs", "--git-dir=" + metadata, *args]
     env = {"PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-           "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
+           "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", **carried}
     with subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as child:
         try:
@@ -7406,6 +7825,170 @@ def _filterless(raw):
 # 2026-09-21T12:41:22Z ruling removes. The delta inventory measures its own
 # bytes in the same anchored no-follow read, so a second digester would be a
 # second account of the same bytes.
+
+
+class _UsageMeter:
+    """Job 05K: one provider invocation's usage, cost and turns, counted line by
+    line from every stdout byte as it arrives. Claude prints one `result`
+    object per invocation; Codex prints `thread.started` and one
+    `turn.completed` per turn. A line longer than the bound, or a stream that
+    did not reach EOF, makes the count `incomplete` rather than guessed."""
+
+    LINE = 4 << 20
+    CLAUDE = ("input_tokens", "output_tokens", "cache_creation_input_tokens",
+              "cache_read_input_tokens")
+    CODEX = ("input_tokens", "cached_input_tokens", "output_tokens",
+             "reasoning_output_tokens")
+
+    def __init__(self, program):
+        self.codex = program == "codex"
+        self.pending = bytearray()
+        self.skipping = self.overflow = self.seen = False
+        self.usage, self.cost, self.priced, self.results, self.turns = {}, 0, 0, 0, None
+
+    def feed(self, piece):
+        self.pending.extend(piece)
+        while True:
+            at = self.pending.find(b"\n")
+            if at < 0:
+                if len(self.pending) > self.LINE:
+                    self.overflow = self.skipping = True
+                    self.pending.clear()
+                return
+            line = bytes(self.pending[:at])
+            del self.pending[:at + 1]
+            if self.skipping:
+                self.skipping = False
+                continue
+            self._line(line)
+
+    def _line(self, line):
+        try:
+            value = json.loads(line)
+        except (ValueError, UnicodeError, RecursionError):
+            return
+        if type(value) is not dict:
+            return
+        if self.codex:
+            counted = value.get("usage") if value.get("type") == "turn.completed" else None
+        elif value.get("type") == "result":
+            self.results += 1
+            counted = value.get("usage")
+            price = value.get("total_cost_usd")
+            if type(price) in (int, float) and not isinstance(price, bool) and 0 <= price < 1e9:
+                self.cost += round(price * 1000000)
+                self.priced += 1
+            if type(value.get("num_turns")) is int and value["num_turns"] >= 0:
+                self.turns = (self.turns or 0) + value["num_turns"]
+        else:
+            return
+        if type(counted) is dict:
+            self.seen = True
+            for name in (self.CODEX if self.codex else self.CLAUDE):
+                number = counted.get(name)
+                if type(number) is int and number >= 0:
+                    self.usage[name] = self.usage.get(name, 0) + number
+
+    def finish(self, whole):
+        if self.pending and not self.skipping:
+            self._line(bytes(self.pending))
+        complete = whole and not self.overflow
+        priced = (not self.codex and self.priced > 0 and self.priced == self.results)
+        return {"usage": dict(self.usage),
+                "usage_state": "incomplete" if not complete else "measured" if self.seen else "unavailable",
+                "cost_microusd": self.cost if self.priced else None,
+                "cost_state": ("unavailable" if self.codex or not self.priced and complete
+                               else "measured" if complete and priced else "incomplete"),
+                "turns": self.turns}
+
+
+def _transcript_digest_at(home, program, session, candidate):
+    """Job 05K: the sha256 of this session's transcript in the retained HOME,
+    every step opened no-follow, one regular single-link file; None if absent
+    or not exactly one."""
+    if type(session) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,255}", session):
+        return None
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def below(fd, name):
+        child = os.open(name, flags, dir_fd=fd)
+        os.close(fd)
+        return child
+
+    fd = os.open(home, flags)
+    try:
+        if program == "codex":
+            for name in ("codex", "sessions"):
+                fd = below(fd, name)
+            found = []
+
+            def walk(at, level):
+                for name in sorted(os.listdir(at)):
+                    if level < 3:
+                        try:
+                            child = os.open(name, flags, dir_fd=at)
+                        except (NotADirectoryError, OSError):
+                            continue
+                        try:
+                            walk(child, level + 1)
+                        finally:
+                            os.close(child)
+                    elif name.startswith("rollout-") and name.endswith("-" + session + ".jsonl"):
+                        found.append((os.dup(at), name))
+            walk(fd, 0)
+            if len(found) != 1:
+                for one, _ in found:
+                    os.close(one)
+                return None
+            os.close(fd)
+            fd, leaf = found[0]
+        else:
+            # Exactly one transcript of the session under any project
+            # directory, which is what the manager's own proof requires
+            # (`provider_home._located`); the workspace is mounted at one
+            # in-container path for every attempt of the line.
+            for name in (PROVIDER_HOME_STATE, "projects"):
+                fd = below(fd, name)
+            leaf, found = session + ".jsonl", []
+            for name in sorted(os.listdir(fd)):
+                try:
+                    child = os.open(name, flags, dir_fd=fd)
+                except OSError:
+                    continue
+                try:
+                    os.stat(leaf, dir_fd=child, follow_symlinks=False)
+                    found.append(os.dup(child))
+                except OSError:
+                    pass
+                finally:
+                    os.close(child)
+            if len(found) != 1:
+                for one in found:
+                    os.close(one)
+                return None
+            os.close(fd)
+            fd = found[0]
+        reader = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        try:
+            state = os.fstat(reader)
+            if not stat.S_ISREG(state.st_mode) or state.st_nlink != 1 or state.st_size > TRANSCRIPT_BYTES:
+                return None
+            hashed = hashlib.sha256()
+            while True:
+                piece = os.read(reader, 1 << 20)
+                if not piece:
+                    break
+                hashed.update(piece)
+            return "sha256:" + hashed.hexdigest()
+        finally:
+            os.close(reader)
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _task_digest(raw):
@@ -8528,6 +9111,15 @@ CORRECTION_DOCUMENT = "correction-feedback.json"
 CORRECTION_SCHEMA = "baton.correction-feedback/1"
 CORRECTION_MEMBERS = ("schema", "attempt_id", "verdict_id", "checkpoint_id",
                       "findings", "findings_digest")
+# Job 05K: the manager's best-effort resume decision for this attempt, beside
+# the task (`session_continuity.DOCUMENT`), and the worker's claim of what
+# happened, in the first present output's result metadata.
+RESUME_DOCUMENT = "provider-resume.json"
+RESUME_SCHEMA = "baton.provider-resume/1"
+RESUME_MEMBERS = ("schema", "attempt_id", "mode", "session_id", "from_attempt",
+                  "from_worker", "carry", "transcript_digest", "reason")
+SESSION_EVENT = "baton.provider-session-event/1"
+TRANSCRIPT_BYTES = 256 << 20
 # Job 05H: every attachment of the governing review, read-only beside the
 # task and bound by digest, for fresh and restored corrections alike -- the
 # worker twins of `provider_context.CORRECTION_ATTACHMENT*`. The bounds are

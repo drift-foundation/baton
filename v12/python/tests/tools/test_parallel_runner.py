@@ -652,6 +652,33 @@ class TheSerialRegistryOverlapsNothing(FakeTreeCase):
 # -- what is left behind, which is the part nobody notices until it matters ----
 
 
+class TheRunnerIsAlsoStartedAsAScript(unittest.TestCase):
+    """061 review r3 (dead end): the full-suite recipe starts the runner AS A SCRIPT, `"$PREPARED"
+    tools/parallel_test.py`, where the import path holds `tools/` itself and no `tools` package, and no
+    PYTHONPATH is inherited. Its `[scope]` line imported `tools.instance_name` and ended every such run with
+    ModuleNotFoundError before collection.
+
+    THE REAL SCRIPT, THE REAL REGISTRIES, NOTHING RUN: without `--with-supervised` the runner prints that line
+    and then refuses the uncomposed selection, before it collects or starts anything."""
+
+    def test_the_script_form_without_pythonpath_prints_its_group_line(self):
+        distribution = pathlib.Path(__file__).resolve().parents[2]
+        environment = {name: value for name, value in os.environ.items() if name != "PYTHONPATH"}
+        done = subprocess.run([sys.executable, "tools/parallel_test.py"], cwd=str(distribution), env=environment,
+                              capture_output=True, text=True, timeout=120)
+        self.assertNotIn("Traceback", done.stderr)
+        self.assertNotIn("ModuleNotFoundError", done.stderr)
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("[scope] selected-only groups excluded: verifier-qualification (run one with `just --justfile "
+                      + str(distribution.parent / "justfile") + " test-group <group>`)\n", done.stdout)
+        self.assertIn("[runner] refused: all-source acceptance is uncomposed", done.stdout + done.stderr)
+        self.assertNotIn("[collect]", done.stdout)
+
+    def test_the_line_is_the_one_makers_in_both_forms(self):
+        from tools import instance_name, parallel_test
+        self.assertEqual(parallel_test.group_command("scans"), instance_name.command(["test-group", "scans"]))
+
+
 class DriverCase(FakeTreeCase):
     """Runs the runner as a REAL child, with a private TMPDIR to inspect."""
 

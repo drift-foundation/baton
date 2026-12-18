@@ -85,9 +85,11 @@ nothing but the destination is needed.
 ```sh
 cd v12
 just setup                                   # ONE TIME: the build environment
-just bootstrap inputs.json /srv/baton-v12    # ONE TIME: builds and installs
+PROJECT="<project>"                          # your project's name
+INSTANCE="${BATON_INSTANCES_ROOT:-$HOME/baton-instances}/$PROJECT/instance"    # where it is installed
+just bootstrap inputs.json "$PROJECT"        # ONE TIME: builds and installs
 
-cd /srv/baton-v12
+cd "$INSTANCE"
 just start          # the scheduler and its snapshot publisher
 just status         # process health, snapshot freshness, Jobs
 just monitor        # the read-only view; Ctrl-C to leave it
@@ -213,7 +215,7 @@ optional, and a value naming another store refuses.
 Ask any installed command what it is, with nothing else available at all:
 
 ```sh
-/srv/baton-v12/distro/baton-v12-stack --version
+"$INSTANCE/distro/baton-v12-stack" --version
 baton 12.0.0 (3c0dd082, dirty)
 ```
 
@@ -233,7 +235,7 @@ The destination carries its **own justfile**, so the same deployment is
 addressed from anywhere without changing directory:
 
 ```sh
-just --justfile /srv/baton-v12/justfile status
+just --justfile "$INSTANCE/justfile" status
 ```
 
 Every path in it is resolved from that file's own directory, never from where
@@ -242,12 +244,12 @@ still passes `--instance`, so the command still verifies the whole runtime
 before deriving a path and still refuses to drive an instance that is not its
 own.
 
-From the checkout, the same four take at most a destination and dispatch to
-that deployed interface — `just status /srv/baton-v12` — and the command
+From the checkout, the same four take at most the project name and dispatch to
+that deployed interface — `just status "$PROJECT"` — and the command
 underneath is the same program:
 
 ```sh
-/srv/baton-v12/distro/baton-v12-stack status --instance /srv/baton-v12/instance.json
+"$INSTANCE/distro/baton-v12-stack" status --instance "$INSTANCE/instance.json"
 ```
 
 **Where the runtime check lives, and what it cannot reach.** The command
@@ -297,11 +299,11 @@ refuses a different one. Nothing here upgrades a deployment in place.
 
 Also two, and also unrelated:
 
-* **`<destination>/.bootstrap.lock`** is held by `just bootstrap` across
+* **`<destination>/<project>/instance/.bootstrap.lock`** is held by `just bootstrap` across
   custody, copy and publication while it *installs*. It coordinates bootstraps
   that both take it, and nothing else; the selector is published exclusively so
   the last step is safe regardless.
-* **`<destination>/state/…` admission**, held by `just start`, is what keeps
+* **`<destination>/<project>/instance/state/…` admission**, held by `just start`, is what keeps
   two *starts* of an already-installed instance from spawning two schedulers.
 
 A bootstrap and a start never contend for the same lock, because installing and
@@ -375,11 +377,21 @@ stage-execution configuration document the manager composes from.
 
 ```sh
 cd v12
-just bootstrap /path/to/inputs.json /srv/baton-v12
+PROJECT="<project>"                          # your project's name
+INSTANCE="${BATON_INSTANCES_ROOT:-$HOME/baton-instances}/$PROJECT/instance"    # where it is installed
+just bootstrap /path/to/inputs.json "$PROJECT"
 ```
 
-**Two operands: the input document and a fresh absolute destination.** The
-command builds the one-folder runtime from the current source itself — there is
+**Two operands: the input document and the project's name.** The second is a
+name and never a path: the installation goes to the project's own directory,
+`<destination>/<project>/instance`, a real directory with no timestamp in its
+name and no link selecting it
+([Name the installation by its project](#name-the-installation-by-its-project)).
+**The destination is the folder the project's directory is placed in**:
+`BATON_INSTANCES_ROOT` when that is set, else `~/baton-instances`. Naming
+another folder changes only that folder, never the `<project>/instance` under
+it (owner ruling 2026-12-17).
+The command builds the one-folder runtime from the current source itself — there is
 no separate build step to remember and no third operand to get right.
 
 Naming a prebuilt distribution is an **optional development form**, for when you
@@ -387,20 +399,21 @@ want to install exactly the bundle you just built rather than a fresh one:
 
 ```sh
 just build                                  # produces python/build/out/distro/
-just bootstrap /path/to/inputs.json /srv/baton-v12 python/build/out/distro
+just bootstrap /path/to/inputs.json "$PROJECT" python/build/out/distro
 ```
 
-Both paths are resolved **where you typed them**, not relative to `v12/python`
-where the recipe body runs.
+The input document and the distribution are paths, and both are resolved
+**where you typed them**, not relative to `v12/python` where the recipe body
+runs.
 
 **Without a destination** — `just bootstrap /path/to/inputs.json` — it composes
 the deployment where the input document's `state_root` says and installs
 nothing: no runtime, no selector, no deployed justfile. That is the older form,
 kept for developing on the stack itself.
 
-Installing copies the one-folder runtime to `/srv/baton-v12/distro/`, composes the
-deployment beside it, and writes **one** `/srv/baton-v12/instance.json` plus a
-**`/srv/baton-v12/justfile`** — the deployed interface every command below uses.
+Installing copies the one-folder runtime to `$INSTANCE/distro/`, composes the
+deployment beside it, and writes **one** `$INSTANCE/instance.json` plus a
+**`$INSTANCE/justfile`** — the deployed interface every command below uses.
 Everything else under that destination is DERIVED from it — `db/` for the
 stores, `repo/` for the repositories, `workers/<worker_id>/storage` for each
 worker's mutable storage, `logs/`, `state/` and `deployment-state/` — so no two
@@ -412,8 +425,8 @@ refused before anything is created; a destination inside this checkout is
 refused outright, because the whole point is that work can continue here while
 job runs execute.
 
-Two bootstraps preparing the same destination serialize on
-`<destination>/.bootstrap.lock`. **That lock coordinates bootstraps that both
+Two bootstraps preparing the same instance serialize on
+`<destination>/<project>/instance/.bootstrap.lock`. **That lock coordinates bootstraps that both
 take it, and nothing else**: it is not a defence against anything else writing
 into the destination, which is why the selector is published *exclusively* --
 created under a name that cannot be replaced, from a temporary this attempt
@@ -428,7 +441,7 @@ else — no operand, no exported variable, no prepared virtual environment, not
 this checkout at all:
 
 ```sh
-cd /srv/baton-v12
+cd "$INSTANCE"
 just start
 just status
 just monitor 3        # 3s between refreshes
@@ -440,21 +453,21 @@ just identity         # what this build IS
 The same deployment from anywhere, without changing directory:
 
 ```sh
-just --justfile /srv/baton-v12/justfile status
+just --justfile "$INSTANCE/justfile" status
 ```
 
-From this checkout, the wrappers take the **destination directory** — not its
-`instance.json` — and dispatch to that deployed justfile:
+From this checkout, the wrappers take the **project name** — not a path, and
+not its `instance.json` — and dispatch to that deployed justfile:
 
 ```sh
 cd v12
-just status /srv/baton-v12
+just status "$PROJECT"
 ```
 
 Only the bundled command underneath takes a selector:
 
 ```sh
-/srv/baton-v12/distro/baton-v12-stack status --instance /srv/baton-v12/instance.json
+"$INSTANCE/distro/baton-v12-stack" status --instance "$INSTANCE/instance.json"
 ```
 
 ### The repositories this deployment works in
@@ -465,18 +478,37 @@ is the repository that contains the `v12/justfile` you are running — found fro
 the distribution itself, not from the directory you happen to be standing in.
 
 ```sh
-just bootstrap /path/to/inputs.json /srv/baton-v12          # prepares them
+just bootstrap /path/to/inputs.json "$PROJECT"           # prepares them
 ```
 
 Options go in the fourth operand, after an empty third — `just` binds bare
 positionals in order and has no option forwarding, so an option written
-straight after the destination would be taken as the distribution path. The
-recipe refuses that rather than acting on it:
+straight after the project would be taken as the distribution path. The
+recipe refuses that rather than acting on it. Options are written this way:
 
 ```sh
-just bootstrap /path/to/inputs.json /srv/baton-v12 "" "--no-repositories"
-just bootstrap /path/to/inputs.json /srv/baton-v12 "" "--repository-source /other/checkout"
+just bootstrap /path/to/inputs.json "$PROJECT" "" "--no-repositories"
+just bootstrap /path/to/inputs.json "$PROJECT" "" "--repository-source /other/checkout"
+just bootstrap /path/to/inputs.json "$PROJECT" "" "--destination /srv/baton-instances"
 ```
+
+The fourth operand is read by the installer's own option table before anything
+is built. An option is taken only in full and only once (`--dest` is not
+`--destination`), the recipe's own operands (`--inputs`, `--project`,
+`--distro`) are not taken from it, and `--destination <folder>` names only the
+folder: the last line installs into `/srv/baton-instances/$PROJECT/instance`.
+The installer is handed the validated folder, the validated project and the
+remaining options, so nothing in the fourth operand replaces the project's
+placement. `--example-inputs` installs nothing, so the recipe does not take it.
+A request that is refused says everything that is wrong with it and prints the
+recipe's fixed form, `just --justfile <checkout>/v12/justfile bootstrap
+<inputs.json> <project>`, with its words to fill in (owner ruling 2026-12-17):
+nothing you typed is put back into a printed command.
+
+**Every path you type is resolved once**, where you typed it, to its full path;
+every later step uses that full path. Nothing expands
+a `~`: unquoted, your shell has already made it your home directory; quoted, it
+is a directory called `~`.
 
 or call the helper directly, where the options are ordinary options. The
 operands are relative to `v12/python`, which is where that `cd` leaves you --
@@ -486,9 +518,13 @@ recipe uses because the recipe resolves it from `v12/`:
 ```sh
 cd v12/python && PYTHONPATH=src:. "$(python3 -m tools.environment interpreter)" \
     -m tools.bootstrap \
-    --inputs /path/to/inputs.json --destination /srv/baton-v12 \
+    --inputs /path/to/inputs.json --project "$PROJECT" \
     --distro build/out/distro --no-repositories
 ```
+
+`--project` is what installs, into `<destination>/<project>/instance`;
+`--destination <folder>` names another folder than the instances root, and is
+never the instance directory itself.
 
 The interpreter is the prepared one, as everywhere else here: the code comes
 from the checkout through `PYTHONPATH` and the dependencies come from the
@@ -497,14 +533,15 @@ environment `just setup` made. Ambient `python3` has neither.
 An input document that still carries `repository_source` is refused by name
 with that said, rather than quietly ignored.
 
-It creates three roles under the destination, each an independent `--no-local`
-clone with its own object store:
+It creates three roles under the instance directory,
+`<destination>/<project>/instance`, each an independent `--no-local` clone with
+its own object store:
 
 | Role | Path | What it is |
 | --- | --- | --- |
-| `integration_target` | `<destination>/repo/target.git` | where a reconciled result is imported |
-| `integration_workspace` | `<destination>/repo/workspace` | integration's own preparation area |
-| each worker's `nominated_source` | `<destination>/repo/source-<worker_id>` | what that worker's Runs work in |
+| `integration_target` | `<destination>/<project>/instance/repo/target.git` | where a reconciled result is imported |
+| `integration_workspace` | `<destination>/<project>/instance/repo/workspace` | integration's own preparation area |
+| each worker's `nominated_source` | `<destination>/<project>/instance/repo/source-<worker_id>` | what that worker's Runs work in |
 
 Then it **proves** them before the deployment is composed: each must identify
 itself as a repository, no two may be one repository or one directory, none may
@@ -526,8 +563,8 @@ and it has not been made here.
 them and they must be exactly those paths — an input that asks for preparation
 *and* names something else is refused, before anything is created, with both
 sides shown. Each worker's `workspace_storage` is derived as
-`<destination>/workers/<worker_id>/storage` when absent and must resolve inside
-the destination when you name one; two workers of the same deployment sharing a
+`<destination>/<project>/instance/workers/<worker_id>/storage` when absent and
+must resolve inside the instance directory when you name one; two workers of the same deployment sharing a
 path inside it is your business and is left alone. Your credential registry
 (`credential_sources`) is yours and is never moved.
 
@@ -540,7 +577,7 @@ Ask the deployment what is actually there, read-only and without running a
 repository tool:
 
 ```sh
-cd /srv/baton-v12 && just repository
+cd "$INSTANCE" && just repository
 ```
 
 That prints the workspace and the target — each with whether it is inside this
@@ -736,15 +773,15 @@ identity all stayed exactly the same. So it is **refused**:
 ```
 refused: this root is already configured with integration_workspace and this
 document does not name it. A repeated bootstrap preserves what is there …
-Copy the current values out of /srv/baton-v12/deployment.json into your input
+Copy the current values out of /home/you/baton-instances/<project>/instance/deployment.json into your input
 document … Nothing was changed.
 ```
 
 `updated-inputs.json` is therefore the instance document above, plus:
 
-- `"state_root": "/srv/baton-v12"`,
+- `"state_root": "/home/you/baton-instances/<project>/instance"` (the destination, written out as an absolute path),
 - every derived selection **copied out of
-  `/srv/baton-v12/deployment.json`** — `integration_target` and
+  `$INSTANCE/deployment.json`** — `integration_target` and
   `integration_workspace` as they stand there,
 - and whatever you are now configuring: the `workers` that will serve, and the
   `jobs` they are bound to. A worker's `deployment` carries its own
@@ -962,28 +999,123 @@ Two things are worth knowing before you build one:
   rather than reconfigured — every attempt already allocated under the first
   store would become unfindable.
 
-### Select the current installation
+### Name the installation by its project
 
-From the repository root or `v12/`, run `just promote TIMESTAMP` after bootstrap
-finishes. Use the UTC directory name under `~/baton-instances/`, for example
-`20261206T232154Z`. Promotion atomically points `~/baton-instances/current` at
-that directory. Service start and stop are separate operator actions. To check
-the selected instance, run `just --justfile ~/baton-instances/current/instance/justfile status`.
+An instance is named by the project it serves and lives at
+`~/baton-instances/<project>/instance` (owner rulings 2026-12-12 and
+2026-12-15, Job 061). Bootstrap installs straight into that directory. It is a
+real directory: no timestamp in its name, and no link that selects it.
 
-The promotion recipe changes only the symlink. An unattended migration also
-needs a source-side drain that survives restart. From the moment the drain is
-acknowledged, the source must keep accepting valid Job captures and Run
-requests. New Runs stay queued until admissions resume. Runs already admitted
-can finish their remaining phases. The
-manager must report any Run that needs an owner decision and keep the source
-selected while it waits. An empty worker pool between phases is insufficient
-evidence that the Runs have finished.
+**The destination of an installation is a folder, and the project's name places
+it there** (owner ruling 2026-12-17): the instance is always
+`<destination>/<project>/instance`. The destination is `BATON_INSTANCES_ROOT`,
+else `~/baton-instances`, unless `--destination <folder>` names another; it is
+never the instance directory, and nothing replaces the `<project>/instance`
+under it. So a project name is one directory name.
 
-After draining, the migration can stop the source, verify that its workers
-have exited, transfer and verify the parked backlog, prerequisites, and accepted
-queued requests, and switch `current`. Keep the old instance until the
-destination has started and every accepted request is accounted for exactly once. The installed commands currently lack the
-admission drain needed for this sequence.
+```sh
+cd v12
+PROJECT="<project>"                          # your project's name
+INSTANCE="${BATON_INSTANCES_ROOT:-$HOME/baton-instances}/$PROJECT/instance"    # where it is installed
+just bootstrap /path/to/inputs.json "$PROJECT"
+just status "$PROJECT"
+```
+
+The layout is `baton-instances/<project>/{instance/, snapshots/<date>-pre-<version>/}`.
+Service start and stop are separate operator actions. From this checkout,
+`just deploy`, `just channel`, `just start`, `just stop`, `just status`,
+`just monitor` and `just instance` take the project name, `just bootstrap`
+takes it as its project, and `just releases` prints it. `just instance` only
+makes the check the others make and prints the instance's real directory. The name is looked up under
+`BATON_INSTANCES_ROOT` (default `~/baton-instances`), never in the checkout.
+
+**No recipe takes a path** (owner ruling 2026-12-17). A word with a `/` in it
+is refused as it stands, and so is `..`: nothing in it is tidied, resolved or
+followed. An instance kept under another directory is selected by pointing
+`BATON_INSTANCES_ROOT` at the directory that holds its project directory, and
+then by its project name. The installed command and the instance's own
+justfile still take paths (`just --justfile "$INSTANCE/justfile" status`).
+
+**A project name** is lowercase letters, digits, `.`, `_` and `-`, starts with a
+letter or a digit, is at most 63 characters, and is not `current`
+(`^[a-z0-9][a-z0-9._-]{0,62}\Z`, the whole word). A directory under the
+instances root whose name is not a project name is selected by no recipe.
+`just releases` lists an installation it holds and says so: for a timestamp
+directory with the link below, for any other name as an invalid project name.
+Nothing renames or moves an installation (owner ruling 2026-12-17).
+
+**The instance never moves.** Its stores, configuration and records hold
+absolute paths, so every upgrade replaces the runtime where the instance stands
+([Upgrade in place](#upgrade-in-place-just-deploy)). There is no directory per
+version, no migration to a new instance and nothing to switch afterwards.
+
+**An installation made under a timestamp directory** (the retired convention,
+for example `~/baton-instances/20261206T232154Z/instance`) keeps that real path
+for the same reason. Do not move or rename it. Give it its project name once,
+with a link beside it:
+
+```sh
+ln -s -- 20261206T232154Z "${BATON_INSTANCES_ROOT:-$HOME/baton-instances}/<project>"
+```
+
+`just deploy <project> <version>` then names it by project, and `just releases`
+lists it by project with the directory it is kept at. **This is the one link a
+recipe follows**: a link directly under the instances root, under a project
+name, whose target is exactly the name of a timestamp directory beside it that
+holds an installation. A link to anything else (another project's directory, a
+longer path, a directory outside the root, an empty timestamp directory) is
+refused. The recipes take the project name, also as the project of a
+repeated `just bootstrap`; they do not take the timestamp directory itself.
+An installed command that records a path (`snapshot --output`) needs the real
+one. `just instance` checks the name as every recipe does and prints it, in
+both layouts:
+
+```sh
+INSTANCE=$(just instance "<project>")
+```
+
+**The retired names.** `just promote` and the `current` link are retired:
+`~/baton-instances/current` of the timestamp convention, and
+`<project>/current` of the layout before it. `just promote` only refuses, and
+prints the fixed forms of the deploy, the bootstrap and the link. No recipe
+follows either link. `current` is not a project name, and neither is a timestamp
+(`20261206T232154Z`); a real directory named `current` is refused too, like any
+other invalid name. A `<project>/instance` that is itself a link is refused.
+
+**A refusal says what is wrong and prints the command's fixed form** (owner
+ruling 2026-12-17). A word that is not a project name is refused in one
+sentence, `invalid project name '<word>': <why> (a project name is one
+directory name matching [a-z0-9][a-z0-9._-]{0,62}, not 'current')`, followed
+by the recipe with its words to fill in, such as `just --justfile
+<checkout>/v12/justfile deploy <project> <version|staged-id>`, and by
+`just releases`. Nothing you typed is put back into a printed command, no link
+is followed, and your text is never read another way to guess what you meant.
+Every printed command names this checkout's justfile by its real absolute path,
+so it runs from the repository root or any other directory once its words are
+filled in.
+
+`BATON_INSTANCES_ROOT` must be absolute as you typed it. A relative value is
+refused as it stands, because a recipe does not run in the directory you typed
+it in. **Nothing expands a `~`** (owner ruling 2026-12-17): unquoted, your shell
+has already made it your home directory; quoted
+(`BATON_INSTANCES_ROOT='~/instances'`), it is a directory called `~`, a relative
+value, and is refused like any other.
+The root is resolved once to its real path, one component at a time, before
+anything under it is read: a root whose path, or the target of a link on that
+path, names `current` or a timestamp is refused. Each of these refusals prints
+`export BATON_INSTANCES_ROOT=<absolute-directory>`, with the directory to fill in.
+
+An installed command or a justfile you address by a path through a retired link
+still runs while the link exists, because to it that is only a path, so remove
+the link; `just releases` reports each one that is still there. This lists the
+running processes that still name it, and removes it only when the search ran
+and found none and the path is still a link (`pgrep` exits 1 for none; anything
+else leaves it, and so does a file or directory that has taken its place):
+
+```sh
+LINK="${BATON_INSTANCES_ROOT:-$HOME/baton-instances}/current"
+pgrep -af -- "$LINK/"; [ $? -eq 1 ] && [ -L "$LINK" ] && rm -- "$LINK"
+```
 
 ### The runtime prerequisite
 
@@ -1242,10 +1374,10 @@ read-only, so asking a serving deployment what it carries takes no write lock
 on it.
 
 ```sh
-S=/srv/baton-v12/distro/baton-v12-stack
+S="$INSTANCE/distro/baton-v12-stack"
 UUID=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["authority_uuid"])' \
-       /srv/baton-v12/authority-identity.json)
-A="--authority-store /srv/baton-v12/db/authority.sqlite3 --authority-uuid $UUID"
+       "$INSTANCE/authority-identity.json")
+A="--authority-store $INSTANCE/db/authority.sqlite3 --authority-uuid $UUID"
 
 # add or remove labels. --label is repeatable; --request-id makes the
 # request replayable, and reusing it for a different request is refused.
@@ -1267,10 +1399,10 @@ A="--authority-store /srv/baton-v12/db/authority.sqlite3 --authority-uuid $UUID"
 The instance-selected owner commands use the existing Authority prerequisite API:
 
 ```sh
-"$S" job prerequisites 00P --instance /srv/baton-v12/instance.json
-"$S" job prerequisite add 00P --instance /srv/baton-v12/instance.json \
+"$S" job prerequisites 00P --instance "$INSTANCE/instance.json"
+"$S" job prerequisite add 00P --instance "$INSTANCE/instance.json" \
     --requires 00R --request-id "$ADD_UUID"
-"$S" job prerequisite remove 00P --instance /srv/baton-v12/instance.json \
+"$S" job prerequisite remove 00P --instance "$INSTANCE/instance.json" \
     --edge "$EDGE_UUID" --request-id "$REMOVE_UUID"   # 00P: the edge's dependent Job
 ```
 
@@ -1626,35 +1758,82 @@ configuration untouched, and retires only the stale layout.
 An observed CLI version qualifies the build identity. A Claude build still
 needs a qualified contributor evidence source for its turn to pass attribution.
 
-#### Snapshot and forward-only upgrade
+#### Upgrade in place: `just deploy`
 
-Keep an installation at a stable absolute path. For a new installation, use
-`baton-instances/<name>/instance/`; `<name>` defaults to the operator's login.
-`current` is a convenience link to `instance`, never to a versioned directory.
-Owner commands use the real `instance/instance.json` selector. Existing instances
-stay at their recorded paths: do not move or rename a live installation.
+An instance stays at one absolute path for its whole life
+([Name the installation by its project](#name-the-installation-by-its-project)),
+and an upgrade replaces the runtime inside it (owner rulings 2026-12-12 and
+2026-12-17). There is no other upgrade path: no directory per version and no
+second instance to move to. Owner commands use the real `instance/instance.json`
+selector.
+
+From the checkout's `v12/`, an upgrade is a check of the name, a snapshot and
+one `just deploy`, in that order:
 
 ```sh
-NAME=${NAME:-$(id -un)}
-HOME_ROOT="$HOME/baton-instances/$NAME"
-INSTANCE="$HOME_ROOT/instance"
-mkdir -p "$HOME_ROOT/snapshots"
-# At initial installation only, after bootstrap into "$INSTANCE":
-ln -s instance "$HOME_ROOT/current"
+PROJECT=acme VERSION=12.0.0-rc.11     # your project's name; the version to deploy
+INSTANCE=$(just instance "$PROJECT") &&
+"$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json" \
+  --output "$(dirname "$INSTANCE")/snapshots/$(date -u +%F)-pre-$VERSION" &&
+just deploy "$PROJECT" "$VERSION"
 ```
 
-The layout is `baton-instances/<name>/{instance/, snapshots/<date>-<version>/,
-current -> instance}`. Version, commit, runtime manifest and file checksums live
-in each snapshot's `snapshot.json`; upgrades replace the runtime inside the same
-instance. These commands replace ad hoc `recovery/release-*/rollout.sh` procedures.
+The `&&` chain is the guard, and the check comes first. `just instance` makes
+the check `just deploy` makes of the instances root and the project name, and
+prints the instance's real path, which is the one its records hold, also behind
+a project link; the snapshot checks its `--output` against that same path. A
+root that is relative or that a retired name leads to, a name that is no
+project name, or an instance that is not there is refused by it, before the
+snapshot, and a snapshot that fails stops before the deploy.
+
+**One instances root for every step.** `just instance` and `just deploy` both
+read `BATON_INSTANCES_ROOT` from the environment, and nothing else in the block
+reads it. If your instances are not under `~/baton-instances`, set it once
+before the block with `export BATON_INSTANCES_ROOT=/absolute/path`. A value
+that is set but not exported reaches neither step, and both use the default.
+
+1. **Snapshot** to `<project>/snapshots/<date>-pre-<version>`, named for the
+   version it precedes. The stack keeps running. `just deploy` does not take the
+   snapshot itself, so take it first. A snapshot that already exists under that
+   name is verified and kept, not retaken: if work ran since, give `--output`
+   another name, such as `<date>-pre-<version>-2`.
+2. **`just deploy`** verifies the release's checksum and refuses while anything
+   is executing, naming the drain command. It then stops the stack, runs the new
+   runtime's `instance upgrade-runtime` (which takes the in-place store steps),
+   starts the stack, and checks `identity` against the release manifest. A rerun
+   finishes an interrupted upgrade. [Releasing](RELEASING.md#recipes-job-04a)
+   has the worker-image and channel rules.
+
+The layout is `baton-instances/<project>/{instance/, snapshots/<date>-pre-<version>/}`.
+Version, commit, runtime manifest and file checksums live in each snapshot's
+`snapshot.json`. These commands replace ad hoc `recovery/release-*/rollout.sh` procedures.
+
+**Rollback.** `just deploy "$PROJECT" <previous-version>` puts the previous
+runtime back, in place, while that version still serves the stores. Deploy
+refuses a version older than the stores before it stops anything, and names a
+version that serves them. Past that point the way back is the snapshot taken
+before the deploy. It holds every store and the configuration at one common
+cut, with each file's original path, checksum and mode in `snapshot.json`, and
+the replaced runtime stays beside the new one as
+`instance/distro.retired-<digest>`. No command restores a snapshot yet
+(`snapshot --verify` only checks one). Restoring by hand is a whole-instance
+act on the stopped stack: every store, the configuration, and the runtime the
+snapshot names. The snapshot holds each store as one standalone SQLite file,
+with everything committed already in it, and keeps no `-wal` or `-shm` file, so
+there is none to restore. Move the replaced store's own `-wal` and `-shm` aside
+together with it: one left behind would be read against the restored file. It
+discards everything recorded after the snapshot. Never restore one store
+without the others, and never over a serving instance. A store conversion is
+not rolled back after its cutover
+([below](#a-release-that-needs-a-store-conversion); DESIGN DEP-3).
 
 A snapshot is safe while the stack runs:
 
 ```sh
 "$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json"
 # Retain this absolute path for replay or verification:
-"$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json" --output "$HOME_ROOT/snapshots/20261213-v12"
-"$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json" --verify "$HOME_ROOT/snapshots/20261213-v12"
+"$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json" --output "$HOME_ROOT/snapshots/2026-12-13-pre-12.0.0-rc.1"
+"$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json" --verify "$HOME_ROOT/snapshots/2026-12-13-pre-12.0.0-rc.1"
 ```
 
 Snapshot uses SQLite online backup for Authority, Run (physical Job), control
@@ -1684,51 +1863,26 @@ For recovery testing on an isolated offline copy, the database files can be
 restored with plain file copy; no SQLite replay or checkpoint is needed. Copy
 configuration to its recorded paths and preserve modes (`cp -p`), including any
 external registry paths listed in the manifest. Never copy old stores over a
-serving or upgraded instance. `snapshot --verify` refuses another instance's
-snapshot, modified bytes, unsafe paths, or changed permissions. It performs no
-restore. Rollback and downgrade are unsupported: repair a broken release forward.
+serving instance, or over an instance whose store conversion has cut over.
+`snapshot --verify` refuses another instance's snapshot, modified bytes, unsafe
+paths, or changed permissions. It performs no restore. There is no downgrade
+converter: rollback is the two cases under [Upgrade in place](#upgrade-in-place-just-deploy).
 
-Upgrade uses the **new distro's command**, outside the instance. Include one row
-per configured provider worker in the image plan, even when workers share images.
-The plan uses immutable image IDs and the source used for the replacement images:
+#### A release that needs a store conversion
 
-```json
-{"source":"/srv/baton/source/v12","workers":[
-  {"worker":"impl-claude","from_image":"sha256:<old-id>","image":"sha256:<new-id>","cli_build":"2.1.339"}
-]}
-```
+When a release changes a store format that needs a one-time converter,
+`just deploy` refuses before it stops anything, and `just releases` marks that
+version `needs a store conversion (not in place)` for the instance. No upgrade
+in place crosses a store conversion, and this guide gives no command for one
+(owner ruling 2026-12-17). The packaged `upgrade` verb this section used to
+prescribe is not a supported path: it could not reach its own snapshot.
 
-```sh
-NEW=/srv/baton/new/distro
-"$NEW/baton-v12-stack" upgrade --instance "$INSTANCE/instance.json" --distro /srv/baton/new/distro --worker-images "$PLAN" --wait-seconds 600
-```
-
-The command records `upgrade.json`, drains new admissions (or retains an existing
-drain), waits for positive cessation of all attempts, stops the stack, takes a
-snapshot, prepares and verifies required forward store conversions, cuts them
-over, runs `instance upgrade-runtime` with the worker image selection, starts the stack,
-and verifies unchanged Job and Run identity sets (wire `work_id` and `job_id`) and counts and the new runtime
-identity. The existing runtime/image owner publishes the pool generation once;
-the wrapper never bumps it a second time. Credential registry permissions remain
-unchanged. Image qualification uses the existing engine
-boundary; building images is a separate operator action before upgrade.
-
-A wait timeout leaves the stack running and admissions drained. Every refusal
-names its reason and a retry command. Retry the **same external distro and image
-plan** after an interruption: committed drain, snapshot, conversion and runtime
-steps replay without duplicate effects. Failed conversion before cutover leaves
-the old stores and runtime usable; the original command can continue after the
-cause is fixed. A repaired forward distro can supersede a failed conversion
-before cutover, retaining its prior journal and snapshot. Once cutover begins,
-finish that recorded upgrade before selecting another release; never restore an
-older snapshot. Unexpected new/deleted identities during the maintenance window
-hold verification for investigation rather than reporting success.
-
-On success, admissions remain drained. The report prints the observed epoch and
-an actionable `scheduler resume --instance ... --epoch ...
---request-id OWNER-NEW-ID` command. The owner selects a fresh operation ID and
-resumes explicitly. The lower-level `instance upgrade-runtime` and store conversion
-commands remain available for diagnosis and separately selected maintenance.
+A team crosses such a release by exporting its Jobs from the old instance and
+loading them into a fresh instance of the new version: `job export`, then
+`job load` (Job 06C). Those two commands are not built yet. Until they are, the
+instance stays on a version that `just releases` marks `deployable`, and
+`just deploy <project> <version>` of such a version upgrades it in place as
+above.
 
 ### Add or remove a subscription (worker)
 
@@ -1753,7 +1907,7 @@ stopped, add the worker in one command (04S S4):
 
 ```sh
 "$INSTANCE/distro/baton-v12-stack" pool add-worker claude-implementer-2 --instance "$INSTANCE/instance.json" \
-  --request-id <new-uuid> --role implementation --account <account> --model <model> --reported-identity <identity>
+  --request-id <new-uuid> --role implementation --account <account> --model <model> --reasoning-level <level> --reported-identity <identity>
 ```
 
 Every worker names its model (05C). The model must be in the model catalog
@@ -1818,7 +1972,11 @@ Sol and Terra at any of theirs, Opus at low or medium, Astra at low, medium or
 high; tier 2 Opus at high or xhigh, Astra at xhigh, Fable at low, medium or
 high; tier 3 Opus at max, Astra at max or ultra, Fable at xhigh or max. So a
 worker on Opus 5.5 with no level (default medium) is tier 1, and one on Opus
-4.6, 4.8 or 5 (default high) or Opus 4.7 (default xhigh) is tier 2. In an
+4.6, 4.8 or 5 (default high) or Opus 4.7 (default xhigh) is tier 2. Those
+defaults say how a worker without a level is recorded; the rule is that every
+worker names its level (owner ruling 2026-12-17). Baton's Astra default stays
+medium, while Codex 0.178.0's bundled default is low
+([Provider selection](PROVIDER-SELECTION.md#optional-reasoning-level)). In an
 overlay, `MODEL@LEVEL` places that pair and a bare `MODEL` places the model at
 every level. Haiku and Luna are untiered unless an overlay places them. An
 untiered worker, or one whose model the catalog does not know, is never

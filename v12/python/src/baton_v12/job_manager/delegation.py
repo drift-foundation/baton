@@ -554,7 +554,10 @@ def _integration_observation(held, stage):
             f"stage; an integration observation is evidence about an "
             f"integration stage and nothing else")
     document = boundaries.document(
-        found, what, required=INTEGRATION_OBSERVATION_MEMBERS, optional=("target_hold",))
+        found, what, required=INTEGRATION_OBSERVATION_MEMBERS, optional=("target_hold", "judgment_failed"))
+    # 05S round 6: why a held integration's judging was given up, as prose.
+    if "judgment_failed" in document and (type(document["judgment_failed"]) is not str or not document["judgment_failed"] or document["state"] != "held"):
+        raise ContractRefusal("integrity", "schema", f"{what}'s judgment failure is a cause said of a held integration")
     if document["schema"] != INTEGRATION_OBSERVATION_SCHEMA:
         raise ContractRefusal(
             "integrity", "schema",
@@ -1190,6 +1193,11 @@ class ManagerOperations:
                             "removal": self._removal(attempt)})
         return history
 
+    def provider_sessions(self, stage):
+        """Job 05K: each attempt's resumed-or-fresh label. Reads only."""
+        from ..worker_manager.session_continuity import labels_of
+        return labels_of(self.control, stage)
+
     def _diagnostics(self, attempt_id):
         try:
             # The public producer uses tuples for immutable name lists.
@@ -1392,6 +1400,13 @@ class Unobserved:
     """
 
     canonical = False
+
+    # 05S (review r5 finding 6): THE OTHER BARE READER -- no control store at
+    # all -- holds no installed temp-space policy either, and says so the
+    # same way (`reading._ReadOnly`), so status marks the assessment
+    # unavailable instead of showing a queue nobody assessed.
+    temp_space = None
+    temp_space_unassessed = True
 
     def canonical_operation(self, act, offer_id):
         return canonical_operation(act, offer_id)

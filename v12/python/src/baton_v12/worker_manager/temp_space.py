@@ -57,6 +57,7 @@ import fcntl
 import json
 import os
 import stat
+import time
 
 from ..contracts import ContractRefusal
 from . import source_boundary, workspaces
@@ -66,7 +67,8 @@ __all__ = ["SETTING", "CONFIG", "CONFIG_SCHEMA", "DELIVERY_SCHEMA",
            "DEFAULT_BYTES", "MIN_BYTES", "MAX_BYTES",
            "Policy", "resolved", "configured", "write_setting", "deliver", "shortage",
            "assessment", "attempt_usage", "measured", "settle", "empty", "scratch_of",
-           "PENDING", "STOP_ACCEPTED", "STOP_CONFIRMED", "pending_put", "pending_of", "pending_cleared"]
+           "PENDING", "STOP_ACCEPTED", "STOP_CONFIRMED", "pending_put", "pending_of", "pending_cleared",
+           "NO_DELIVERY_COMMAND", "NO_SETTING_COMMAND"]
 
 SETTING = "pool temp-space"
 CONFIG = os.path.join("config", "worker-temp-space.json")
@@ -97,12 +99,167 @@ _MAX_COMMAND = 4096
 assert MIN_BYTES > source_boundary.SCRATCH_AGGREGATE_BYTES
 
 
-def _refuse(message, code="limit", category="integrity", fix=None):
-    refusal = ContractRefusal(category, code, message)
+# 05R round 4 (G3a): A REMEDY IS A STRUCTURE, NEVER ONLY A SENTENCE. Every
+# refusal these rules raise that states a remedy carries it beside its message
+# as `exits`.
+#
+# Round 6 (RULINGS 2026-12-17): ONE SHAPE AND ONE CONSTRUCTOR, the instance's
+# own (`integration_retirement._exit`, 05L-D): `[{"label", "command", "text"}]`
+# (and `fill` for a template), where `command` IS THE ARGV -- the complete
+# command as a list of its exact words, which a reader runs as they are and
+# prints as `shlex.join(command)`; nothing is taken out of prose -- and `text`
+# is prose only. A remedy that is NOT a command is the same structure with
+# `command` None: `none` (no supported command exists) or `automatic` (none is
+# needed: the manager does it itself). 05R keeps no shape of its own: this
+# door and the Job store's (`temp_space_ledger.exit_of`) only hand their
+# words to that constructor, and every reader of an exit -- the retirement's
+# `_exits_of`, the manager's `_exits`, the command's `exit_lines`, status --
+# reads the one shape whoever raised it.
+def _exit(label, text, argv=None):
+    # Imported here: that module imports the runtime owners, which import this one.
+    from .integration_retirement import _exit as constructed
+    return constructed(label, argv, text)
+
+
+def _with_exits(refusal, exits):
+    """The same refusal, carrying its exits as its own member."""
+    refusal.exits = [dict(one) for one in exits]
+    return refusal
+
+
+# 05R round 4 (G3c): what a delivery that cannot be made says of its remedy.
+NO_DELIVERY_COMMAND = ("No supported command repairs a temp-space delivery: the manager makes it in the scratch the "
+                       "attempt's own home provisioned and replaces nothing it did not make there, so this "
+                       "attempt is not delivered and its runtime is not started")
+
+
+# 05R round 5 (C-a): what a setting refusal says of its remedy when the
+# deployment is not an installed instance, as a sentence and as its exit.
+NO_SETTING_COMMAND = ("No supported command changes the setting of this "
+                      "deployment, which is not an installed instance")
+# The setting is resolved at each use, which is when a corrected one is read.
+_SETTING_READ = "it is read again at the next admission, reservation and delivery"
+
+
+def _setting_exits(fix, text):
+    """05R round 5 (C-a): THE POOL COMMAND IS AN EXIT BEFORE ANY DELIVERY TOO.
+    A refusal over the setting -- one that is not a valid size, a document
+    that cannot be read, a storage that cannot hold it -- names the complete
+    `pool set-temp-space` command, and that command is the `fix` exit: its
+    own words as the exit's argv (`fix`, the complete line, split exactly as a
+    shell would), never only a sentence. Where no command exists (`fix` None) the exit is `none`
+    and `text` says why."""
+    import shlex
+    return [_exit("none", text) if fix is None else _exit("fix", text, shlex.split(fix))]
+
+
+def _refuse(message, code="limit", category="integrity", fix=None, remedy=None):
+    # 05R round 5 (C-a): the remedy as the refusal's structured exits, built
+    # HERE, where the refusal is: every path that carries the refusal on
+    # (admission, reservation, delivery, the preparation ending) carries them
+    # with it. Round 8: handed to the constructor, which bounds the sentence.
+    refusal = ContractRefusal(category, code, message, exits=None if remedy is None else _setting_exits(fix, remedy))
     # The complete command that fixes it, apart from the sentence, so a
     # status can print it verbatim on its own line; None when none exists.
     refusal.temp_space_fix = fix
     raise refusal
+
+
+# 05S (review r5 finding 7): what a missing or invalid verifier directory owes.
+# BEFORE THE START IS JOURNALLED the refusal is recorded as the attempt's
+# preparation failure, which is terminal, and the manager empties the scratch
+# when the attempt ends. So nothing is removed by hand and nothing here is
+# started again: the exit is a new Run. Its two complete commands name the
+# instance, the Job and the Run, which this boundary does not know; the worker
+# composition adds them (`single_worker._verifier_refused`), recognizing the
+# refusal by its `temp_space_new_run` member, never by its words. Round 6
+# (owner 2026-12-17): for a PHASE attempt only. A failure analysis or a
+# derived-result judgment is given up with the plain cause (`temp_space_cause`)
+# and no command, and its Run reads FAILED with that cause.
+#
+# AFTER THE START IS JOURNALLED (a directory lost in the instant since the last
+# proof) there is no such exit: no ending acts on a journalled start that made
+# no container, so a cancel does not complete and `replace-run` refuses. The
+# runtime adapter, which is only ever called after that journal, says THAT
+# instead (`_verifier_started`), and names no command.
+VERIFIER_EXIT = ("This attempt ends and does not start again. The manager empties its scratch when it ends, so nothing is "
+                 "removed by hand, and a new Run gets a scratch of its own: cancel this Run and re-run its Job")
+
+
+# 05S round 4 (T1): THE PAIR IS PRINTED ONLY WHEN `job replace-run` WOULD
+# ACCEPT THE RUN, and that is asked of the command's own standing checks
+# (`run_replacement.acceptance`: the Job's current Run, no attempted
+# integration, a frozen source and resolution), by the worker composition
+# before it prints and again by every status read. Nothing else decides it,
+# and NO ANSWER IS KEPT: what is journalled with the refusal is the pair
+# itself, as data, never whether it applies.
+#
+# So a refusal completed while that function refuses says THIS, with the
+# function's own sentences; one completed while it could not be read says
+# `VERIFIER_UNREAD`, with the cause -- which is no refusal, and is not kept as
+# one; and both end in where the answer is read again (`VERIFIER_AGAIN`).
+VERIFIER_NO_COMMAND = ("This attempt ends and does not start again. The manager empties its scratch when it ends, so nothing is "
+                       "removed by hand. No supported command applies now: the exit of this refusal is to cancel its Run and "
+                       "re-run its Job, and `job replace-run` would not accept that Run")
+VERIFIER_UNREAD = ("This attempt ends and does not start again. The manager empties its scratch when it ends, so nothing is "
+                   "removed by hand. No command is printed now: the exit of this refusal is to cancel its Run and re-run its "
+                   "Job, and whether `job replace-run` would accept that Run could not be read")
+VERIFIER_AGAIN = ("That answer is not kept: the commands are evaluated again each time status is read, and are printed there "
+                  "whenever `job replace-run` would accept the Run")
+# Round 5: and when the read that failed is the one the commands themselves
+# are composed from (the instance, or the Run's Job where the attempt's stage
+# names none), there is no pair to journal: the refusal says THIS, and does not
+# promise an evaluation that has nothing to evaluate.
+VERIFIER_UNCOMPOSED = ("The commands themselves could not be composed either, so none is recorded and status has none to "
+                       "evaluate for this refusal")
+# What a status reader says in the commands' place: one that holds no Authority
+# (it cannot read the Job's current Run, so it evaluates nothing), and one
+# whose own evaluation refused or failed.
+EXITS_UNEVALUATED = ("the commands that cancel this Run and re-run its Job are printed only where `job replace-run` would "
+                     "accept the Run; this reader holds no Authority to ask that of, so it prints none. The instance's own "
+                     "status evaluates them at each read")
+EXITS_REFUSED = "no supported command applies now: `job replace-run` would not accept this Run"
+EXITS_UNREAD = ("no command is printed by this read: whether `job replace-run` would accept this Run could not be read")
+EXITS_UNREAD_JOURNAL = "no command is printed by this read: the commands journalled for this refusal could not be read again"
+EXITS_AGAIN = "Evaluated again at each status read"
+
+
+VERIFIER_STARTED = ("No supported command completes this recovery. This attempt's start was already journalled, so the attempt "
+                    "cannot be ended completely: no container was made for it, nothing settles a journalled start without one, "
+                    "its temp-space reservation stays held, a cancel of the Run does not complete and a re-run is refused")
+
+
+def _verifier_refusal(message, plain=None):
+    refusal = ContractRefusal("integrity", "path", f"{message}. {VERIFIER_EXIT}")
+    refusal.temp_space_fix, refusal.temp_space_new_run, refusal.temp_space_cause = None, True, message
+    # rc.11 batch (owner option C): the bare fact, which an integration attempt states (`_for_integration`).
+    refusal.temp_space_plain = plain or message
+    return refusal
+
+
+def _verifier_started(refusal, settled):
+    """C-f (05S review r1): the same refusal met AFTER the start was
+    journalled: its classification and cause unchanged, its exit replaced by
+    the statement that there is none, then what the adapter `settled`.
+    rc.11 batch (owner option C): that statement is its structured `none` exit too."""
+    said = ContractRefusal(refusal.category, refusal.code, f"{refusal.temp_space_cause}. {VERIFIER_STARTED}; {settled}")
+    said.temp_space_fix, said.temp_space_new_run = None, False
+    return _with_exits(said, [_exit("none", VERIFIER_STARTED)])
+
+
+def _for_integration(refused):
+    """rc.11 batch (owner option C, 2026-12-17): THE VERIFIER REMEDY IS SPLIT BY ROLE.
+    A phase attempt's missing or invalid verifier directory is ended by a new Run
+    (05S: `VERIFIER_EXIT`, the worker composition names the commands). An
+    integration attempt or its preparation child is ended by the owner, so for
+    it the same refusal states 05R's remedy: no supported command repairs the
+    delivery, as its sentence and its `none` exit. Any other refusal is itself."""
+    if getattr(refused, "temp_space_new_run", False) is not True:
+        return refused
+    plain = getattr(refused, "temp_space_plain", None) or refused.temp_space_cause
+    said = ContractRefusal(refused.category, refused.code, plain.rstrip(". ") + ". " + NO_DELIVERY_COMMAND)
+    said.temp_space_fix, said.temp_space_new_run = None, False
+    return _with_exits(said, [_exit("none", NO_DELIVERY_COMMAND)])
 
 
 def _size(value, what, command=None):
@@ -110,15 +267,15 @@ def _size(value, what, command=None):
         _refuse(f"{what} is not a whole number of bytes from {MIN_BYTES} to "
                 f"{MAX_BYTES}; the {SETTING} setting is one. "
                 + _fixed(command, DEFAULT_BYTES, "set a valid one"),
-                code="schema", fix=None if command is None else f"{command} {DEFAULT_BYTES}")
+                code="schema", fix=None if command is None else f"{command} {DEFAULT_BYTES}",
+                remedy=NO_SETTING_COMMAND if command is None else f"set a valid {SETTING} setting; {_SETTING_READ}")
     return value
 
 
 def _fixed(command, size, verb):
     """The complete fix, or the plain statement that none exists."""
     if command is None:
-        return ("No supported command changes the setting of this "
-                "deployment, which is not an installed instance.")
+        return NO_SETTING_COMMAND + "."
     return f"To {verb}, run `{command} {size}`."
 
 
@@ -211,7 +368,8 @@ def configured(root, command=None):
         try:
             _refuse(failed.message + ". " + _fixed(command, DEFAULT_BYTES, "rewrite it with the default"),
                     code=failed.code, category=failed.category,
-                    fix=None if command is None else f"{command} {DEFAULT_BYTES}")
+                    fix=None if command is None else f"{command} {DEFAULT_BYTES}",
+                    remedy=NO_SETTING_COMMAND if command is None else f"rewrite the {SETTING} setting document with the default; {_SETTING_READ}")
         except ContractRefusal as said:
             raise said from failed
     if held is None:
@@ -236,46 +394,68 @@ def write_setting(root, limit, command=None):
 _PINNED = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
+# C-e (05S review r1): how coarse an inode's change time may be. The kernel
+# stamps it from a clock that advances once per tick (at most 10 ms), so a
+# change made after this manager read the time can carry a stamp up to one
+# tick older. Anything changed within this of the walk's start is not settled.
+_CTIME_GRAIN = 20 * 10 ** 6
+
+
 class _Tally:
     """Allocated bytes of the inodes met under pinned roots, EACH ONCE across
-    every root given to it.
+    every root given to it, however many names or moves it was met through.
 
-    `owned` is what provably belongs to the measured roots alone: directories
-    and every file all of whose links were met inside them. `shared` is what
-    is ALSO reachable by a name outside (a hard link into a workspace, or into
-    another attempt): a worker can make such a link for nothing, so it is
-    never credited to the attempt as temp bytes it has used up -- the
-    admission arithmetic keeps reserving for it -- while the manager's bound,
-    which is held to the larger number, counts it (`total`)."""
+    `credited` is what provably belongs to the measured roots alone:
+    directories, files with one link, and every file ALL of whose links were
+    met inside them ON STABLE EVIDENCE. `shared` is everything else with more
+    than one link: what is also reachable by a name outside (a hard link into
+    a workspace, or into another attempt), and what CHANGED WHILE IT WAS
+    MEASURED. A worker can make such a link for nothing, so it is never
+    credited to the attempt as temp bytes it has used up -- the admission
+    arithmetic keeps reserving for it -- nor as bytes its emptying gives
+    back, while the manager's bound, which is held to the larger number,
+    counts it (`total`).
+
+    WHAT STABLE EVIDENCE IS (05S review r1, C-e). A walk is not a snapshot:
+    a worker that moves its one inside link into a directory not walked yet
+    has that link met twice, under two names, and two meetings are no longer
+    two links. So the names are counted as (directory, name), never as
+    meetings, and they count only while the inode's CHANGE TIME is the same
+    at every meeting and older than the walk. Linking, unlinking and renaming
+    all stamp it, and no unprivileged writer can set it back; so an unchanged
+    one proves that every name met was still there when the last was."""
 
     def __init__(self):
-        self._links = {}
-        self._directories = set()
-        self.owned = 0
+        self._met = {}              # inode: [links, its names, bytes, change time, settled]
+        self._before = time.time_ns() - _CTIME_GRAIN
 
-    def _add(self, found):
-        key = (found.st_dev, found.st_ino)
-        size = max(found.st_blocks * 512, 0)
-        if stat.S_ISDIR(found.st_mode) or found.st_nlink <= 1:
-            if key not in self._directories:
-                self._directories.add(key)
-                self.owned += size
-            return
-        held = self._links.setdefault(key, [found.st_nlink, 0, size])
-        held[0], held[2] = max(held[0], found.st_nlink), max(held[2], size)
-        held[1] += 1
+    def _add(self, found, parent, name):
+        links = 1 if stat.S_ISDIR(found.st_mode) else max(found.st_nlink, 1)
+        held = self._met.setdefault((found.st_dev, found.st_ino), [links, set(), 0, found.st_ctime_ns, True])
+        held[0], held[2] = max(held[0], links), max(held[2], found.st_blocks * 512)
+        if held[0] > 1:
+            place = os.fstat(parent)
+            held[1].add((place.st_dev, place.st_ino, name))
+            held[4] = held[4] and found.st_ctime_ns == held[3] and found.st_ctime_ns < self._before
 
     @property
-    def shared(self):
-        return sum(size for links, met, size in self._links.values() if met < links)
+    def unsettled(self):
+        """Whether a file with several links changed during (or just before)
+        the walk, so that measuring again may credit what this one did not."""
+        return any(links > 1 and not settled for links, _names, _size, _changed, settled in self._met.values())
 
     @property
     def credited(self):
-        return self.owned + sum(size for links, met, size in self._links.values() if met >= links)
+        return sum(size for links, names, size, _changed, settled in self._met.values()
+                   if links <= 1 or (settled and len(names) >= links))
+
+    @property
+    def shared(self):
+        return self.total - self.credited
 
     @property
     def total(self):
-        return self.credited + self.shared
+        return sum(size for _links, _names, size, _changed, _settled in self._met.values())
 
 
 def _traversed(descriptor, entered, left=None):
@@ -349,8 +529,8 @@ def _walked(descriptor, tally):
     """Add everything under one PINNED directory to `tally` (`_traversed`).
     False when any part could not be read or pinned (the caller keeps the
     whole reservation). Closes `descriptor`."""
-    def entered(_current, _name, found):
-        tally._add(found)
+    def entered(current, name, found):
+        tally._add(found, current, name)
         return True
     return _traversed(descriptor, entered)
 
@@ -509,16 +689,30 @@ def assessment(storage, limit, command, live, ended=()):
     writer that grew after the first reading would be credited bytes that
     reading still called free. So when the two readings disagree everything
     is measured once more, and if they still disagree NO usage is credited:
-    every live reservation keeps its full bytes (`settled` is False).
+    every live reservation keeps its full bytes (`settled` is False). A file
+    with several links that changed while it was measured is measured once
+    more too, a moment later, and is never credited on a reading it moved
+    under (`_Tally`): neither against a reservation nor as `reclaimable`.
 
-    `reclaimable` is what the temp roots of `live` and `ended` occupy now
-    (None when any is unmeasurable): disk that comes back when those
-    attempts end and are reclaimed. A shortage it would cover is a wait,
-    not a setting the storage can never hold (`recoverable`).
+    `reclaimable` is what the scratches of `live` and `ended` occupy now AND
+    THEIR EMPTYING WOULD GIVE BACK (None when any is unmeasurable): each
+    attempt's `credited` bytes, the inodes every link of which is inside its
+    own scratch, on stable evidence. Bytes also linked from OUTSIDE a scratch
+    (05S, review r5 finding 6) are not counted: removing the scratch's name for them frees
+    nothing while the other name stands, and a worker can make such a link
+    for nothing, so counting them would turn a storage that can never hold
+    the setting into an endless wait. A shortage `reclaimable` would cover
+    is a wait, not a setting the storage can never hold (`recoverable`).
 
     Answers `fits`, the numbers, the `holders` (attempt id, bytes, used --
     None when uncertain -- and still), and the remedy as ONE complete command
-    (`fix`) or the plain reason none exists (`no_fix`), and the sentence."""
+    (`fix`) or the plain reason none exists (`no_fix`), and the sentence.
+
+    05R round 5 (C-a): AND THE SAME REMEDY AS `exits`, the structure a
+    refusal of this shortage carries (`temp_space_ledger.admit` / `reserve`):
+    the command as its argv (`fix`), or `none` with the reason no command
+    exists -- beside the waiting and the freeing of disk, which are not
+    commands of this product and are said in the exit's text."""
     _directory(storage, "the manager's workspace storage")
     _size(limit, f"the configured {SETTING}", command)
     _command(command)
@@ -527,15 +721,17 @@ def assessment(storage, limit, command, live, ended=()):
         _attempt(attempt_id)
         _size(held, "a live temp-space reservation's bytes")
     ended = [_attempt(one) for one in ended]
-    settled = False
-    for _again in range(2):
+    for last in (False, True):
         before = _free(storage)
         usages = {attempt_id: attempt_usage(storage, attempt_id)
                   for attempt_id in [one for one, _held in live] + ended}
         after = _free(storage)
-        if before == after:
-            settled = True
+        settled = before == after
+        moving = any(one is not None and one.unsettled for one in usages.values())
+        if last or (settled and not moving):
             break
+        if moving:
+            time.sleep(2 * _CTIME_GRAIN / 10 ** 9)
     free = min(before, after)
     reserved, holders = 0, []
     for attempt_id, held in live:
@@ -545,7 +741,7 @@ def assessment(storage, limit, command, live, ended=()):
         holders.append({"attempt_id": attempt_id, "bytes": held, "used": used, "still": still})
         reserved += still
     reclaimable = (None if any(one is None for one in usages.values())
-                   else sum(one.total for one in usages.values()))
+                   else sum(one.credited for one in usages.values()))
     room = free - reserved
     recoverable = reclaimable is None or free + reclaimable >= limit
     fix = no_fix = None
@@ -574,24 +770,78 @@ def assessment(storage, limit, command, live, ended=()):
     text = (f"{cause}. Wait for those attempts to end, free disk space "
             f"on {storage}, or "
             + (f"lower the setting with `{fix}`" if fix is not None else no_fix))
+    otherwise = f"wait for those attempts to end or free disk space on {storage}"
+    exits = _setting_exits(fix, f"lower the {SETTING} setting to what {storage} can hold now ({_SETTING_READ}); otherwise {otherwise}"
+                           if fix is not None else f"{otherwise}; {no_fix}")
     return {"fits": room >= limit, "storage": storage, "limit": limit, "command": command,
             "free": free, "reserved": reserved, "room": room, "holders": holders,
             "settled": settled, "reclaimable": reclaimable, "recoverable": recoverable,
-            "fix": fix, "no_fix": no_fix, "cause": cause, "text": text}
+            "fix": fix, "no_fix": no_fix, "cause": cause, "text": text, "exits": exits}
 
 
 def shortage(storage, limit, command, live):
     """None when `storage` can hold `limit` more temp bytes beside `live`,
     else the refusal sentence naming the blocking attempts and the fix
-    (`assessment` is the same arithmetic as a document)."""
+    (`assessment` is the same arithmetic as a document); the sentence
+    carries the same remedy as its `exits` (`_Shortage`)."""
     found = assessment(storage, limit, command, live)
-    return None if found["fits"] else found["text"]
+    return None if found["fits"] else _Shortage(found["text"], found["exits"])
+
+
+class _Shortage(str):
+    """05R round 5 (C-a): the shortage sentence `shortage` answers, CARRYING
+    ITS REMEDY AS `exits` (the assessment's own: the pool command as argv, or
+    `none`). It is the sentence wherever a sentence is read; a caller that
+    raises it as a refusal (`temp_space_ledger.admit` / `reserve`) takes the
+    structure from the same answer, so the measurement is made once and the
+    remedy is never read back out of the words."""
+
+    def __new__(cls, text, exits):
+        said = super().__new__(cls, text)
+        said.exits = [dict(one) for one in exits]
+        return said
+
+
+def _undelivered(refused):
+    """05R round 4 (G3c): A DELIVERY THAT CANNOT BE MADE STATES ITS REMEDY,
+    AS A SENTENCE AND AS A STRUCTURED EXIT. A refusal that already carries
+    exits is itself: a reserved size that is not a valid setting carries the
+    pool command as argv, or `none` where the deployment has no command
+    (round 5, C-a: built where the size is validated, `_size`). Any other
+    -- a scratch that is not the attempt's own provisioned directory, one on
+    memory or a noexec mount, a verifier name something else stands at -- has
+    no supported command: its message says so (its own sentence when it
+    already does, `NO_DELIVERY_COMMAND` otherwise) and its exit is `none`."""
+    if getattr(refused, "exits", None):
+        return refused
+    # rc.11 batch (owner option C, 2026-12-17): a missing or invalid verifier
+    # directory is 05S's refusal, whose exit is a new Run for a phase attempt
+    # (`temp_space_new_run`); it is itself here, and an integration attempt
+    # states 05R's remedy for it (`_for_integration`).
+    if getattr(refused, "temp_space_new_run", False) is True:
+        return refused
+    stated = any(one in refused.message for one in ("No command changes this", "No supported command"))
+    said = ContractRefusal(refused.category, refused.code, refused.message if stated else refused.message.rstrip(". ") + ". " + NO_DELIVERY_COMMAND, durable=refused.durable)
+    said.temp_space_fix = None
+    return _with_exits(said, [_exit("none", NO_DELIVERY_COMMAND)])
 
 
 def deliver(storage, scratch_delivered, attempt_id, limit, command):
     """Deliver one attempt's RESERVED temp space: its read-only document and
     the verifier's directory, after proving the scratch is disk that permits
-    exec. The reservation itself is the Job store's; nothing here admits."""
+    exec. The reservation itself is the Job store's; nothing here admits.
+
+    05R round 4 (G3c): every refusal of it carries its remedy (`_undelivered`)."""
+    try:
+        return _delivered(storage, scratch_delivered, attempt_id, limit, command)
+    except ContractRefusal as refused:
+        said = _undelivered(refused)
+        if said is refused:
+            raise
+        raise said from refused
+
+
+def _delivered(storage, scratch_delivered, attempt_id, limit, command):
     _directory(storage, "the manager's workspace storage")
     _directory(scratch_delivered, "an attempt scratch")
     _attempt(attempt_id)
@@ -628,8 +878,8 @@ def deliver(storage, scratch_delivered, attempt_id, limit, command):
             os.mkdir(verifier, 0o700)
         except FileExistsError:
             if not stat.S_ISDIR(os.lstat(verifier).st_mode):
-                _refuse(f"{verifier} is not an ordinary directory",
-                        code="path")
+                raise _verifier_refusal(f"{verifier} is not an ordinary directory, so the verifier's disk TMPDIR cannot be delivered",
+                                        plain=f"{verifier} is not an ordinary directory")
         os.chmod(verifier, 0o700)
         body = {"schema": DELIVERY_SCHEMA, "attempt_id": attempt_id,
                 "bytes": limit, "setting": SETTING, "command": command}

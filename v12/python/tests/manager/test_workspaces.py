@@ -47,6 +47,7 @@ from baton_v12.worker_manager import workspaces
 from baton_v12.worker_manager import ControlStore
 
 from . import input_roots
+from . import scratch_fixture  # 05R: execution starts deliver their scratch
 from baton_v12.worker_manager.workspaces import (
     ASSIGNMENT_MANIFEST, INPUT_MANIFEST, MAX_DEPTH, MAX_ENTRIES,
     READ_ONLY_DIR, READ_ONLY_FILE, assignment_workspace, compose_input_root,
@@ -2737,7 +2738,7 @@ class TheSharedExecutionIdentityReachesTheVECTORS(unittest.TestCase):
     def test_an_EXECUTION_vector_runs_as_the_shared_identity(self):
         from baton_v12.worker_manager import oci
 
-        argv = oci.run_vector(
+        argv = scratch_fixture.run_vector(
             "docker", image_digest="sha256:" + "a" * 64,
             labels={"runtime_attempt_id": "attempt-1",
                     "authority_uuid": "0" * 31 + "a", "work_id": "0000000a-W1",
@@ -2764,7 +2765,7 @@ class TheSharedExecutionIdentityReachesTheVECTORS(unittest.TestCase):
         needs no share in anything and this Work does not give it one."""
         from baton_v12.worker_manager import oci
 
-        argv = oci.run_vector(
+        argv = scratch_fixture.run_vector(
             "docker", image_digest="sha256:" + "a" * 64,
             labels={"runtime_attempt_id": "attempt-1",
                     "authority_uuid": "0" * 31 + "a", "work_id": "0000000a-W1",
@@ -2962,7 +2963,7 @@ class TheManagerProvesItCanReadTheLineItConsumes(unittest.TestCase):
         os.chmod(document, 0o600)
         for place in (held, document):
             self.assertEqual(os.stat(place).st_uid, identity.uid)
-        argv = oci.run_vector(
+        argv = scratch_fixture.run_vector(
             "docker", image_digest="sha256:" + "a" * 64,
             labels={"runtime_attempt_id": "attempt-1",
                     "authority_uuid": "0" * 31 + "a", "work_id": "0000000a-W1",
@@ -2997,7 +2998,7 @@ class TheManagerProvesItCanReadTheLineItConsumes(unittest.TestCase):
         from baton_v12.worker_manager import oci, source_boundary
 
         group = workspaces.WorkspaceGroup(os.getgid(), workspaces._MINT)
-        argv = oci.run_vector(
+        argv = scratch_fixture.run_vector(
             "docker", image_digest="sha256:" + "a" * 64,
             labels={"runtime_attempt_id": "attempt-1",
                     "authority_uuid": "0" * 31 + "a", "work_id": "0000000a-W1",

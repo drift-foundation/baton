@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -149,7 +150,9 @@ class NamingTheInterpreter(Fixture):
     def test_an_unprepared_environment_refuses_and_names_the_command(self):
         with self.assertRaises(environment.SetupRefusal) as raised:
             environment.interpreter(self.root, self.environ)
-        self.assertIn("just setup", str(raised.exception))
+        # 061 (review r2, R3): the recipe by this checkout's absolute justfile, so the line runs from anywhere.
+        self.assertIn("Run `just --justfile " + str(_DISTRIBUTION.parent / "justfile") + " setup` first.",
+                      str(raised.exception))
         self.assertIn("installs anything as a side effect", str(raised.exception))
 
     def test_the_refusal_never_reaches_the_stream_a_recipe_reads(self):
@@ -163,7 +166,7 @@ class NamingTheInterpreter(Fixture):
                                     stream=stream, environ=self.environ)
         self.assertEqual(code, 2)
         self.assertEqual(stream.getvalue(), "")
-        self.assertIn("just setup", errors.getvalue())
+        self.assertIn(" setup` first.", errors.getvalue())
 
 
 class PreparingIt(Fixture):
@@ -239,7 +242,8 @@ class PreparingIt(Fixture):
                 environment.setup(self.root, self.environ, runner=self.runner(),
                                   chosen="/usr/bin/python3.12")
         self.assertIn("3.12.9", str(raised.exception))
-        self.assertIn("just setup /path/to/python3", str(raised.exception))
+        self.assertIn("`just --justfile " + str(_DISTRIBUTION.parent / "justfile") + " setup /path/to/python3`",
+                      str(raised.exception))
         self.assertFalse(self.root.exists())
 
     def test_an_interpreter_that_is_not_there_is_named(self):
@@ -280,6 +284,110 @@ class PreparingIt(Fixture):
             if kind not in (tokenize.COMMENT, tokenize.STRING))
         for absent in ("BATON_V12_STACK_ROOT", "rmtree", "unlink", "rmdir"):
             self.assertNotIn(absent, code, absent)
+
+
+class ThePromoteRecipeOnlyRefuses(unittest.TestCase):
+    """061 (owner 2026-12-15): instances are named by project and upgraded in
+    place, so `just promote` selects nothing. It is kept only so that the old
+    form is not a dead end: it refuses, changes nothing, and prints the
+    fixed forms of what replaced it (round 7, owner 2026-12-17): the deploy,
+    the bootstrap and the link that names a timestamp directory, each with its
+    words to fill in. Nothing it was given is looked up or put into a command.
+
+    THIS RUNS `just`, against a temporary BATON_INSTANCES_ROOT, never the
+    operator's instances, AND RUNS WHAT IT PRINTS from the repository root,
+    which has no `bootstrap` or `deploy` recipe of its own.
+    """
+
+    STAMP = "20261206T232154Z"
+    V12_JUSTFILE = _DISTRIBUTION.parent / "justfile"
+    ROOT_JUSTFILE = _DISTRIBUTION.parent.parent / "justfile"       # declared in CONSUMED_INPUTS
+
+    def setUp(self):
+        self.top = Path(tempfile.mkdtemp(prefix="promote-"))
+        self.addCleanup(shutil.rmtree, self.top, ignore_errors=True)
+        self.root = self.top / "instances"
+        (self.root / self.STAMP / "instance").mkdir(parents=True)
+        (self.root / self.STAMP / "instance" / "instance.json").write_text("{}")
+        self.just = shutil.which("just")
+        if self.just is None:
+            raise AssertionError("`just` is not on PATH; this case runs the recipe itself.")
+        self.environ = dict(os.environ, BATON_INSTANCES_ROOT=str(self.root), BATON_RELEASE_ROOT=str(self.top / "releases"))
+        self.source = "just --justfile " + str(self.V12_JUSTFILE)
+        self.link = "ln -s -- <timestamp-directory> " + str(self.root) + "/<project>"
+        self.bootstrap = self.source + " bootstrap <inputs.json> <project>"          # rule B: DESTINATION is the project name
+        self.deploy = self.source + " deploy <project> <version|staged-id>"
+        self.fixed = [self.deploy, self.bootstrap, self.link]
+
+    def promote(self, *operands, justfile=None, links=()):
+        justfile = justfile or self.V12_JUSTFILE
+        done = subprocess.run([self.just, "--justfile", str(justfile), "promote", *operands],
+                              capture_output=True, text=True, timeout=120, cwd=str(Path(justfile).parent),
+                              env=self.environ)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertEqual(done.stdout, "")
+        self.assertIn("refused: `just promote` and " + str(self.root) + "/current are retired", done.stderr)
+        # NOTHING WAS SELECTED OR CREATED.
+        self.assertEqual(sorted(os.listdir(self.root)), sorted([self.STAMP, *links]))
+        # Every command is a line of its own.
+        return [line.strip() for line in done.stderr.splitlines() if line.startswith("    ")]
+
+    def typed(self, line, environ=None, **operands):
+        """Run one printed line from the repository root, its placeholders replaced."""
+        for name, value in operands.items():
+            blank = {"project": "<project>", "version": "<version|staged-id>", "inputs": "<inputs.json>", "stamp": "<timestamp-directory>"}[name]
+            self.assertIn(blank, line)
+            line = line.replace(blank, value)
+        self.assertNotIn("<", line)
+        return subprocess.run(["bash", "-c", line], capture_output=True, text=True, timeout=120,
+                              cwd=str(self.ROOT_JUSTFILE.parent), env=environ or self.environ)
+
+    def test_whatever_it_is_given_it_prints_the_same_fixed_forms(self):
+        """A timestamp directory, one a project already names, no operand, nonsense: nothing is looked up, so
+        there is no answer to get wrong."""
+        self.assertEqual(self.promote(self.STAMP), self.fixed)
+        for operands in ((), ("nonsense",), ("20261299T000000Z",), ("current",), ("$(touch " + str(self.top / "pwned") + ")",)):
+            self.assertEqual(self.promote(*operands), self.fixed)
+        os.symlink(self.STAMP, self.root / "acme")
+        self.assertEqual(self.promote(self.STAMP, links=["acme"]), self.fixed)
+        self.assertFalse((self.top / "pwned").exists())
+
+    def test_the_link_and_the_deploy_it_prints_run_once_filled_in(self):
+        link, deploy = self.promote(self.STAMP)[2], self.promote(self.STAMP)[0]
+        self.assertEqual(self.typed(link, stamp=self.STAMP, project="acme").returncode, 0)
+        self.assertEqual(os.readlink(self.root / "acme"), self.STAMP)
+        done = self.typed(deploy, project="acme", version="12.9.9")
+        # The recipe was reached and read acme's own selector, which is `{}` here.
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn(str(self.root / self.STAMP / "instance" / "instance.json"), done.stderr)
+        self.assertNotIn("does not contain recipe", done.stderr)
+
+    def test_the_repository_root_recipe_prints_the_same_commands(self):
+        self.assertEqual(self.promote(self.STAMP, justfile=self.ROOT_JUSTFILE), self.fixed)
+        self.assertEqual(self.promote(justfile=self.ROOT_JUSTFILE), self.fixed)
+
+    def test_the_printed_bootstrap_reaches_the_helper_with_the_project_path(self):
+        """Run from the repository root with the build and the helper recorded, not performed."""
+        shadow, asked = self.top / "shadow", self.top / "asked.log"
+        shadow.mkdir()
+        record = '#!/usr/bin/env bash\nprintf "%s\\n" "$(basename "$0")|$*" >> "' + str(asked) + '"\n'
+        for name, body in (("just", ""), ("prepared", ""),
+                           ("python3", 'if [[ "$*" == *tools.environment* ]]; then echo "' + str(shadow / "prepared") + '"; fi\n'
+                            # THE REAL RESOLVER answers where the project installs; only the build and the helper are recorded.
+                            'if [[ "$*" == *tools.instance_name* ]]; then exec ' + shlex.quote(shutil.which("python3")) + ' "$@"; fi\n')):
+            (shadow / name).write_text(record + body)
+            (shadow / name).chmod(0o755)
+        line = self.promote()[1]
+        self.assertTrue(line.startswith("just "))
+        done = self.typed(self.just + line[len("just"):], project="acme", inputs="/abs/inputs.json",
+                          environ=dict(self.environ, PATH=str(shadow) + os.pathsep + os.environ["PATH"]))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        helper = [one.split() for one in asked.read_text().splitlines() if one.startswith("prepared|")]
+        self.assertEqual(len(helper), 1, asked.read_text())
+        # Round 6: the installer is handed the FOLDER and the PROJECT, never the instance directory.
+        self.assertEqual(helper[0][helper[0].index("--destination") + 1], str(self.root))
+        self.assertEqual(helper[0][helper[0].index("--project") + 1], "acme")
+        self.assertEqual(helper[0][helper[0].index("--inputs") + 1], "/abs/inputs.json")
 
 
 class TheInterpreterOverrideIsExecutable(unittest.TestCase):
@@ -337,8 +445,13 @@ class TheInterpreterOverrideIsExecutable(unittest.TestCase):
         that deployed interface"."""
         for recipe in ("start", "stop", "status"):
             expanded = self.expand("/srv/d", recipe=recipe)
-            self.assertIn('exec just --justfile "$(realpath -m "/srv/d")'
-                          '/justfile" ' + recipe, expanded, recipe)
+            # 061: the checkout only says WHICH instance was named (its
+            # project), and the dispatch is to what it answered.
+            self.assertIn('python3 -m tools.instance_name ' + recipe + ' ', expanded, recipe)
+            # 061 (review r2, R2): THE OPERAND IS THE SCRIPT'S ARGUMENT, never its text.
+            self.assertIn(' -- "$1")"\n\texec just --justfile '
+                          '"$FOUND/justfile" ' + recipe, expanded, recipe)
+            self.assertNotIn("/srv/d", expanded, recipe)
             # AND NOTHING FROM THIS CHECKOUT reaches the deployment: no helper,
             # no interpreter, no JSON operand.
             self.assertNotIn("tools.instance command", expanded, recipe)
@@ -346,8 +459,9 @@ class TheInterpreterOverrideIsExecutable(unittest.TestCase):
 
     def test_the_monitor_takes_the_destination_and_the_interval(self):
         expanded = self.expand("/srv/d", "3", recipe="monitor")
-        self.assertIn('exec just --justfile "$(realpath -m "/srv/d")/justfile" '
-                      'monitor "3"', expanded)
+        self.assertIn('python3 -m tools.instance_name monitor -- "$1")"\n\texec just --justfile "$FOUND/justfile" '
+                      'monitor "${2:-5}"', expanded)
+        self.assertNotIn("/srv/d", expanded)
         self.assertNotIn("status.json", expanded)
 
     def test_without_a_destination_the_checkout_form_is_unchanged(self):
@@ -357,49 +471,63 @@ class TheInterpreterOverrideIsExecutable(unittest.TestCase):
             self.assertIn("PYTHONPATH=src:.", expanded, recipe)
 
     def test_bootstrap_forwards_a_destination_and_a_built_runtime(self):
-        expanded = self.expand("inputs.json", "/srv/deployment", "build/out/x",
+        expanded = self.expand("typed-inputs.json", "/srv/deployment", "typed/out/x",
                                recipe="bootstrap")
-        self.assertIn('if [[ -n "/srv/deployment" ]]; then', expanded)
-        self.assertIn('--destination "/srv/deployment"', expanded)
+        # 061 (review r2, R2): EVERY OPERAND IS A POSITIONAL ARGUMENT, never
+        # text of the script, so the expansion carries none of them.
+        for operand in ("typed-inputs.json", "/srv/deployment", "typed/out/x"):
+            self.assertNotIn(operand, expanded)
+        self.assertIn('INPUTS="${1:-}" PROJECT="${2:-}" DISTRO="${3:-}" EXTRA_WORDS="${4:-}"', expanded)
+        self.assertIn('if [[ -n "$PROJECT" ]]; then INSTALLING+=(--distro "$DISTRO_HERE"); fi', expanded)
+        # 061 round 6: THE DESTINATION AND THE PROJECT ARE WHAT THE CHECK HANDS BACK (`PASSED`), and EXTRA reaches the
+        # installer only through that check: its words are no longer appended to the command line.
+        self.assertIn('python3 -m tools.instance_name bootstrap --where "$WHERE" -- "$PROJECT" "$DISTRO_HERE" "$EXTRA_WORDS")', expanded)
+        self.assertIn('-m tools.bootstrap --inputs "$INPUTS_HERE" "${INSTALLING[@]}" "${PASSED[@]}"\n', expanded)
+        self.assertNotIn("${EXTRA[@]}", expanded)
+        self.assertNotIn("--destination", "".join(line for line in expanded.splitlines(True) if not line.lstrip().startswith("#")))
         # RESOLVED WHERE IT WAS TYPED. The body runs from `python/`, so a
         # relative operand resolved after that `cd` would have quietly meant
         # `v12/python/build/out/x` -- which is where the first live install
-        # refused, saying there was no runtime there.
-        self.assertIn('DISTRO_HERE="$(realpath -m "build/out/x")"', expanded)
+        # refused, saying there was no runtime there. 061 review r2 (C-d):
+        # and `just` itself runs the body from `v12/`, so it is resolved in
+        # the directory the command was typed in.
+        self.assertIn('DISTRO_HERE="$(cd "$WHERE" && realpath -m -- "$DISTRO")"', expanded)
         self.assertIn('--distro "$DISTRO_HERE"', expanded)
-        self.assertIn('INPUTS_HERE="$(realpath -m "inputs.json")"', expanded)
+        self.assertIn('INPUTS_HERE="$(cd "$WHERE" && realpath -m -- "$INPUTS")"', expanded)
+        # Each typed path is resolved ONCE: no other `realpath` in the body, and nothing expands a `~`.
+        body = "".join(line for line in expanded.splitlines(True) if not line.lstrip().startswith("#"))
+        self.assertEqual(body.count("realpath"), 2)
+        self.assertNotIn("~", body)
 
     def test_bootstrap_without_a_destination_installs_nothing(self):
         """The operand is what decides, so the expansion is read as the GUARD
         it is: `just` prints the whole body, taken branch or not, and asserting
         on the word alone would answer about text that never runs."""
         expanded = self.expand("inputs.json", recipe="bootstrap")
-        self.assertIn('if [[ -n "" ]]; then\n\tINSTALLING+=(--destination "" '
-                      '--distro "$DISTRO_HERE")', expanded)
-        self.assertIn('INPUTS_HERE="$(realpath -m "inputs.json")"', expanded)
+        self.assertIn('INSTALLING=()\nif [[ -n "$PROJECT" ]]; then INSTALLING+=(--distro "$DISTRO_HERE"); fi', expanded)
+        self.assertIn('INPUTS_HERE="$(cd "$WHERE" && realpath -m -- "$INPUTS")"', expanded)
 
     def test_a_lifecycle_recipe_without_a_destination_does_not_take_that_branch(self):
         for recipe in ("start", "stop", "status", "monitor"):
             expanded = self.expand(recipe=recipe)
-            self.assertIn('if [[ -n "" ]]; then', expanded, recipe)
-            self.assertIn('--justfile "$(realpath -m "")/justfile"', expanded,
-                          recipe)
+            self.assertIn('if [[ -n "${1:-}" ]]; then', expanded, recipe)
+            self.assertIn('--justfile "$FOUND/justfile"', expanded, recipe)
 
     def test_bootstrap_builds_its_own_distribution_from_two_operands(self):
         """The owner-selected public interface is two operands. Naming a third
         stays a development convenience."""
         expanded = self.expand("inputs.json", "/srv/deployment",
                                recipe="bootstrap")
-        self.assertIn('if [[ -n "/srv/deployment" && -z "" ]]; then', expanded)
-        self.assertIn("just --justfile", expanded)
-        self.assertIn("build", expanded)
-        self.assertIn('DISTRO_HERE="$(dirname "', expanded)
+        self.assertIn('if [[ -n "$PROJECT" && -z "$DISTRO" ]]; then\n\tjust --justfile "$JUSTFILE" build\n'
+                      '\tDISTRO_HERE=', expanded)
+        self.assertIn("/python/build/out/distro\n", expanded)
 
     def test_a_named_distribution_is_not_rebuilt(self):
         expanded = self.expand("inputs.json", "/srv/deployment", "build/out/x",
                                recipe="bootstrap")
-        self.assertIn('if [[ -n "/srv/deployment" && -z "build/out/x" ]]; then',
-                      expanded)
+        # The guard reads the operand as an argument; that a named one is
+        # not rebuilt is run for real in TheBootstrapRecipeReachesTheHelper.
+        self.assertIn('if [[ -n "$PROJECT" && -z "$DISTRO" ]]; then', expanded)
 
     def test_the_named_option_spelling_would_have_been_forwarded_whole(self):
         """The defect itself, kept as a case so the documentation cannot drift
@@ -455,7 +583,8 @@ class TheRecipesRefuseAChangedRuntime(unittest.TestCase):
         from tools import instance
 
         self.instance = instance
-        self.destination = str(self.root / "deployment")
+        # 061 rule B: a source recipe takes the project name, under an instances root this test owns.
+        self.destination = str(self.root / "instances" / "deployment" / "instance")
         self.places = instance.layout(self.destination)
         distro = Path(self.places["distro"])
         (distro / "_internal").mkdir(parents=True)
@@ -494,7 +623,7 @@ class TheRecipesRefuseAChangedRuntime(unittest.TestCase):
              name, *operands],
             cwd=str(_DISTRIBUTION.parent), capture_output=True, text=True,
             timeout=120,
-            env=dict(os.environ, XDG_RUNTIME_DIR=str(runtime)))
+            env=dict(os.environ, XDG_RUNTIME_DIR=str(runtime), BATON_INSTANCES_ROOT=str(self.root / "instances")))
 
     def deployed(self, name, *operands):
         """Run the DESTINATION's own justfile, from an unrelated directory."""
@@ -510,7 +639,7 @@ class TheRecipesRefuseAChangedRuntime(unittest.TestCase):
         """The positive control. Every refusal below is worth nothing if the
         ordinary path never ran the deployment's own command."""
         for name in ("start", "stop", "status", "monitor"):
-            done = self.recipe(name, self.destination)
+            done = self.recipe(name, "deployment")
             self.assertEqual(done.returncode, 0, name + ": " + done.stderr)
             self.assertIn(self.MARKER, done.stdout, name)
             # AND IT IS THAT DEPLOYMENT'S OWN COMMAND, with the instance named.
@@ -601,7 +730,8 @@ class TheBootstrapRecipeReachesTheHelper(unittest.TestCase):
             [self.just, "--justfile", str(_DISTRIBUTION.parent / "justfile"),
              "bootstrap", *operands],
             cwd=str(_DISTRIBUTION.parent), capture_output=True, text=True,
-            timeout=300, env=dict(os.environ, XDG_RUNTIME_DIR=str(runtime)))
+            # 061 rule B: DESTINATION is a project name, under an instances root this test owns.
+            timeout=300, env=dict(os.environ, XDG_RUNTIME_DIR=str(runtime), BATON_INSTANCES_ROOT=str(self.root / "instances")))
 
     def test_the_form_that_installs_NOTHING_reaches_the_helper(self):
         done = self.recipe(str(self.root / "absent-inputs.json"))
@@ -615,10 +745,10 @@ class TheBootstrapRecipeReachesTheHelper(unittest.TestCase):
         is reached by naming one that is not there. It stays the helper's."""
         inputs = self.root / "inputs.json"
         inputs.write_text("{}")
-        done = self.recipe(str(inputs), str(self.root / "destination"),
+        done = self.recipe(str(inputs), "destination",
                            str(self.root / "no-such-distro"))
         self.assertIn("no built runtime at", done.stdout)
-        self.assertFalse((self.root / "destination").exists())
+        self.assertFalse((self.root / "instances").exists())
 
     def test_an_OPTION_in_a_positional_slot_is_refused_by_the_recipe(self):
         """[V3]: `just bootstrap inputs dest --no-repositories` bound that
@@ -626,14 +756,108 @@ class TheBootstrapRecipeReachesTheHelper(unittest.TestCase):
         `--no-repositories` and the option never reached the helper. `just` has
         no option forwarding; the operand order IS the interface, so a mistake
         in it is said out loud rather than acted on."""
-        done = self.recipe("inputs.json", "/srv/d", "--no-repositories")
+        done = self.recipe("inputs.json", "d", "--no-repositories")
         self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
         said = done.stdout + done.stderr
-        self.assertIn("is an option in a positional slot", said)
-        # AND IT SHOWS THE FORM THAT WORKS, with the operand it was given.
-        self.assertIn('"" "--no-repositories"', said)
+        self.assertIn("'--no-repositories' begins with `-` in the DISTRO slot, which takes a runtime directory; an installer option goes in EXTRA, "
+                      "after PROJECT and DISTRO", said)
+        # AND IT SHOWS THE RECIPE'S FIXED FORM (061 round 7, owner 2026-12-17): its words to fill in, and nothing
+        # that was typed.
+        self.assertIn("\n    just --justfile " + str(_DISTRIBUTION.parent / "justfile") + " bootstrap <inputs.json> <project>\n", said)
+        self.assertNotIn(" d ", said)
         # Nothing ran: no build, no helper, no destination.
         self.assertNotIn("no input document", said)
+        self.assertFalse((self.root / "instances").exists())
+
+    FORM = "just --justfile " + str(_DISTRIBUTION.parent / "justfile") + " bootstrap <inputs.json> <project>"
+
+    def filled(self, inputs, project, environ):
+        """The recipe's printed form, completed and RUN from the filesystem root with the build and the helper
+        recorded: (what it exited with, the builds it asked for, the words the installer was run with)."""
+        asked = self.root / "asked.log"
+        asked.unlink(missing_ok=True)
+        line = self.FORM.replace("just --justfile", shlex.quote(self.just) + " --justfile", 1)
+        line = line.replace("<inputs.json>", shlex.quote(inputs)).replace("<project>", shlex.quote(project))
+        done = subprocess.run(["bash", "-c", line], cwd="/", capture_output=True, text=True, timeout=120, env=environ)
+        said = asked.read_text().splitlines() if asked.exists() else []
+        return done, [one for one in said if one.startswith("just|")], [one.split("|", 1)[1].split() for one in said if one.startswith("prepared-interpreter|")]
+
+    def test_a_refused_bootstrap_prints_the_fixed_form_which_runs_once_filled_in(self):
+        """061 review r4, r5, r6: each round found a retry, rebuilt from the request, that was refused again.
+        Round 7 (owner 2026-12-17): none is rebuilt. Whatever was typed, the one line printed is the recipe with
+        its words to fill in, and filled in it is RUN here, with the build and the helper recorded: it asks for
+        the build and hands the installer the folder and the project."""
+        binaries, asked, refused, _prepared = self.shadowed()
+        self.assertEqual(asked, self.root / "asked.log")
+        shadowed = dict(os.environ, PATH=str(binaries) + ":" + os.environ["PATH"], XDG_RUNTIME_DIR=str(self.root),
+                        BATON_INSTANCES_ROOT=str(self.root / "instances"))
+        inputs = str(self.root / "absent.json")
+        for typed in (("--no-repositories",), ("acme", "--no-repositories"), ("--no-repositories", "", "--channel release"),
+                      ("current",), ("acme", "", "--dest /x"), ("Acme", "", "--example-inputs")):
+            done = self.recipe(inputs, *typed)
+            self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+            self.assertEqual([line.strip() for line in done.stderr.splitlines() if line.startswith("    ")], [self.FORM], done.stderr)
+        done, builds, helper = self.filled(inputs, "acme", shadowed)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(len(builds), 1, builds)
+        self.assertEqual(len(helper), 1, helper)
+        self.assertEqual(helper[0][:5], ["-m", "tools.bootstrap", "--inputs", inputs, "--distro"])
+        self.assertEqual(helper[0][6:], ["--destination", str(self.root / "instances"), "--project", "acme"])
+        self.assertFalse(refused.exists(), refused.read_text() if refused.exists() else "")
+        self.assertFalse((self.root / "instances").exists())
+
+    def test_nothing_in_EXTRA_replaces_what_the_recipe_validated(self):
+        """061 round 6 (review r5, 3; owner 2026-12-17). EXTRA was appended to the installer's command line, so
+        `--destination=<root>/current/instance`, or the abbreviation `--dest`, replaced the project's placement
+        with any directory. The recipe now hands the installer what its one check returned and nothing else:
+        the destination is the FOLDER, the instance is <folder>/<project>/instance, and the exact words the
+        installer was run with are recorded here for every way of saying it."""
+        binaries, asked, refused, _prepared = self.shadowed()
+        shadowed = dict(os.environ, PATH=str(binaries) + ":" + os.environ["PATH"], XDG_RUNTIME_DIR=str(self.root),
+                        BATON_INSTANCES_ROOT=str(self.root / "instances"), HOME=str(self.root / "home"))
+        inputs, distro, homes, x = str(self.root / "absent.json"), str(self.root / "named-runtime"), str(self.root / "instances"), str(self.root / "x")
+        (self.root / "named-runtime").mkdir()
+        head = ["-m", "tools.bootstrap", "--inputs", inputs, "--distro", distro]
+
+        def ran(line, cwd="/"):
+            asked.unlink(missing_ok=True)
+            done = subprocess.run(["bash", "-c", line], cwd=str(cwd), capture_output=True, text=True, timeout=120, env=shadowed)
+            said = asked.read_text().splitlines() if asked.exists() else []
+            self.assertEqual([one for one in said if one.startswith("just|")], [], "a build was asked for: " + line)
+            return done, [one.split("|", 1)[1].split() for one in said if one.startswith("prepared-interpreter|")]
+
+        def typed(extra):
+            return shlex.join([self.just, "--justfile", str(_DISTRIBUTION.parent / "justfile"), "bootstrap", "absent.json", "acme", "named-runtime", extra])
+        for extra, folder, rest in (("", homes, []),
+                                    ("--destination=" + x, x, []),
+                                    ("--destination " + x + " --no-repositories", x, ["--no-repositories"]),
+                                    ("--no-repositories --destination rel/sub/", str(self.root / "rel" / "sub"), ["--no-repositories"]),
+                                    ("--destination '~/kept'", str(self.root / "~" / "kept"), []),            # a `~` is a directory called `~`
+                                    ("--repository-source src --channel release", homes,
+                                     ["--repository-source", str(self.root / "src"), "--channel", "release"])):
+            with self.subTest(extra=extra):
+                done, helper = ran(typed(extra), self.root)                 # every relative path: where it was typed
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(helper, [head + ["--destination", folder, "--project", "acme"] + rest])
+        for extra in ("--dest=" + x, "--dest " + x, "--destinatio " + x,
+                      "--destination=" + x + " --destination=" + homes + "/current/instance",
+                      "--destination=" + x + " --dest=" + homes + "/current/instance",
+                      "--destination=" + homes + "/current/instance", "--destination " + homes + "/20261201T000000Z",
+                      "--project other", "--proj=other", "--inputs /other.json", "--distro /other", "--bogus", "--destination",
+                      "--example-inputs", "--no-repositories --example-inputs"):
+            with self.subTest(extra=extra):
+                done, helper = ran(typed(extra), self.root)
+                self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                self.assertEqual(helper, [], "the installer was run for a refused request")
+                # THE FIXED FORM (round 7): no folder, option or word of the request is put back into a command.
+                self.assertEqual([line.strip() for line in done.stderr.splitlines() if line.startswith("    ")], [self.FORM], done.stderr)
+        # And that form, filled in, hands the installer ONE destination and ONE project, the validated ones.
+        retried, builds, helper = self.filled(inputs, "acme", shadowed)
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertEqual((len(builds), helper[0][:4], helper[0][6:]), (1, head[:4], ["--destination", homes, "--project", "acme"]), helper)
+        self.assertFalse(refused.exists(), refused.read_text() if refused.exists() else "")
+        for made in (homes, x, self.root / "rel", self.root / "~"):
+            self.assertFalse(os.path.lexists(made), made)
 
     def test_the_documented_form_reaches_the_HELPER(self):
         """The counterpart: the fourth operand is forwarded verbatim, so the
@@ -649,12 +873,12 @@ class TheBootstrapRecipeReachesTheHelper(unittest.TestCase):
         """
         distro = self.root / "named-runtime"
         distro.mkdir()
-        done = self.recipe(str(self.root / "absent.json"), str(self.root / "d"),
+        done = self.recipe(str(self.root / "absent.json"), "d",
                            str(distro), "--no-repositories")
         said = done.stdout + done.stderr
         self.assertIn("there is no input document at", said)
         self.assertNotIn("is an option in a positional slot", said)
-        self.assertFalse((self.root / "d").exists())
+        self.assertFalse((self.root / "instances").exists())
 
     def shadowed(self):
         """A PATH whose `just`, `python3` and prepared interpreter RECORD what
@@ -680,9 +904,14 @@ class TheBootstrapRecipeReachesTheHelper(unittest.TestCase):
 
         record = ('printf "%s\\n" "$(basename "$0")|$*" >> "' + str(asked) + '"\n')
         script(binaries / "just", record + "exit 0\n")
+        # 061: `tools.instance_name bootstrap ... -- DESTINATION ...` answers where the
+        # project installs, and THE REAL RESOLVER answers it here; only the build and
+        # the helper are recorded.
         script(binaries / "python3", record
                + 'if [[ "$*" == *tools.environment* ]]; then\n'
-               + '  echo "' + str(prepared) + '"\nfi\nexit 0\n')
+               + '  echo "' + str(prepared) + '"\nfi\n'
+               + 'if [[ "$*" == *tools.instance_name* ]]; then\n'
+               + '  exec ' + shlex.quote(shutil.which("python3")) + ' "$@"\nfi\nexit 0\n')
         script(prepared, record + "exit 0\n")
         # AND THE THINGS A BUILD WOULD REACH SAY SO RATHER THAN RUNNING.
         for name in ("pip", "pip3", "pyinstaller", "npm", "g" + "it"):
@@ -703,11 +932,11 @@ class TheBootstrapRecipeReachesTheHelper(unittest.TestCase):
         done = subprocess.run(
             [self.just, "--justfile", str(_DISTRIBUTION.parent / "justfile"),
              "bootstrap", str(self.root / "absent.json"),
-             str(self.root / "d"), "", "--no-repositories"],
+             "d", "", "--no-repositories"],
             cwd=str(_DISTRIBUTION.parent), capture_output=True, text=True,
             timeout=120, env=dict(os.environ,
                                   PATH=str(binaries) + ":" + os.environ["PATH"],
-                                  XDG_RUNTIME_DIR=str(self.root)))
+                                  XDG_RUNTIME_DIR=str(self.root), BATON_INSTANCES_ROOT=str(self.root / "instances")))
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
         lines = asked.read_text().splitlines()
@@ -720,8 +949,9 @@ class TheBootstrapRecipeReachesTheHelper(unittest.TestCase):
         self.assertEqual(len(helper), 1, lines)
         operands = helper[0].split("|", 1)[1].split()
         self.assertEqual(operands[:2], ["-m", "tools.bootstrap"])
-        self.assertEqual(operands[operands.index("--destination") + 1],
-                         str(self.root / "d"))
+        # Round 6: the destination is the FOLDER and the project is placed in it by name.
+        self.assertEqual(operands[operands.index("--destination") + 1], str(self.root / "instances"))
+        self.assertEqual(operands[operands.index("--project") + 1], "d")
         self.assertEqual(
             os.path.realpath(operands[operands.index("--distro") + 1]),
             os.path.realpath(_DISTRIBUTION / "build" / "out" / "distro"))
@@ -730,7 +960,7 @@ class TheBootstrapRecipeReachesTheHelper(unittest.TestCase):
         # never composed, and the bundle on disk is byte-for-byte untouched.
         self.assertFalse(refused.exists(), refused.read_text()
                          if refused.exists() else "")
-        self.assertFalse((self.root / "d").exists())
+        self.assertFalse((self.root / "instances").exists())
         if before is not None:
             self.assertEqual(output.stat().st_mtime_ns, before)
 
@@ -746,7 +976,11 @@ class TheBootstrapRecipeReachesTheHelper(unittest.TestCase):
 
     def test_the_guide_shows_that_form_and_not_the_broken_one(self):
         runbook = (_DISTRIBUTION.parent / "docs" / "STACK.md").read_text()
-        self.assertIn('just bootstrap /path/to/inputs.json /srv/baton-v12 "" '
+        # 061: the project is installed in its own directory, under the instances root (round 6: the guide's
+        # line honors BATON_INSTANCES_ROOT, as the recipe does).
+        self.assertIn('PROJECT="<project>"', runbook)
+        self.assertIn('INSTANCE="${BATON_INSTANCES_ROOT:-$HOME/baton-instances}/$PROJECT/instance"', runbook)
+        self.assertIn('just bootstrap /path/to/inputs.json "$PROJECT" "" '
                       '"--no-repositories"', runbook)
         # The form that binds as DISTRO must not be recommended anywhere.
         for line in runbook.splitlines():
@@ -799,7 +1033,7 @@ class TheBootstrapRecipeReachesTheHelper(unittest.TestCase):
     def test_a_relative_runtime_is_resolved_where_it_was_typed(self):  # noqa: D401
         inputs = self.root / "inputs.json"
         inputs.write_text("{}")
-        done = self.recipe(str(inputs), str(self.root / "destination"),
+        done = self.recipe(str(inputs), "destination",
                            "python/build/out/distro")
         # Either it found the built bundle (this checkout has one) or it says
         # where it looked -- and where it looked is v12/, not v12/python/.

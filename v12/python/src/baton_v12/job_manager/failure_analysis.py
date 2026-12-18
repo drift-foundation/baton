@@ -115,7 +115,7 @@ __all__ = ["ANALYSIS_DEFINITION", "ANALYSIS_DEFINITION_BYTES",
            "preserved_partials",
            "recovery_disposition", "reconciled_dispatch",
            "observe_terminal_failure", "admit_dispatch", "deliver_analysis",
-           "deliver_endpoint", "expiry_reached",
+           "deliver_endpoint", "expiry_reached", "given_up",
            "ANALYSIS_SEAM", "WORKER_DECLARED", "TRIGGER_STAGE_KIND",
            "ANALYSIS_ENDINGS", "ANALYSIS_ACTS", "ANALYSIS_OUTCOMES",
            "RESULT_DISPOSITIONS",
@@ -2239,6 +2239,77 @@ def _delivering_endpoint(store, seam, key, *, outcome, why, now):
         detail={"owner_item": held["owner_item"]["outcome"]})]
 
 
+def given_up(control, attempt_id, report=None, jobs=None):
+    """THE ONE GIVE-UP FUNNEL (owner 2026-12-17, 05S round 7): WHY AN ATTEMPT
+    THAT IS NO PHASE OF A RUN -- a failure analysis, a derived-result judgment
+    -- IS GIVEN UP, or None while it is not (it is in flight, its ending is
+    not settled yet, or it ended in a valid success).
+
+    ANYTHING BUT A VALID SUCCESS IS GIVEN UP, ONCE THE RUNTIME HAS CEASED, and
+    every one of these is read from the Worker Manager's own records, so the
+    manager's tick and a status reader get the same answer:
+
+      * REFUSED: a recorded preparation or start failure (a refused temp
+        space or verifier directory is one), once the record shows no runtime
+        that could still run (never started, or observed stopped or gone);
+      * NOTHING FROZEN: the runtime was observed stopped or gone and its
+        ending is settled (`cleanup` terminal) with no frozen result -- a
+        judge that faulted, an attempt ended on its temp space;
+      * FROZEN, NOT COMPLETED: `unable`, `plan-rejected`, `cancelled`;
+      * COMPLETED WITH NO VALID REPORT: `report(frozen)`, the caller's own
+        reader of what a valid success is, refuses.
+
+    THE SETTLED ENDING IS REQUIRED for every shape but the first: a frozen
+    result is frozen after the runtime was observed stopped, and its custody
+    and cleanup follow; until the cleanup axis is terminal the ending is still
+    replayed by whoever drives the attempt, and nothing is decided over it.
+    Nothing is inferred from age, from a refusal of one tick or from a missing
+    runtime: a wait is not a failure. `jobs`, when given, adds the terminal
+    temp-space failure the manager recorded for an attempt that froze
+    nothing."""
+    from ..worker_manager import intake
+    state = attempts.attempt_runtime_of(control, attempt_id)
+    if state is None:
+        return None
+    axis, ceased = state["execution_runtime"], ("quiescent", "destroyed")
+    for read in (attempts.attempt_start_failure_of, attempts.attempt_preparation_failure_of):
+        recorded = read(control, attempt_id)
+        if recorded is not None:
+            return str(recorded["failure"]["message"]) if axis == "not-started" or axis in ceased else None
+    if axis not in ceased or state["cleanup"] not in ("complete", "retained"):
+        return None
+    frozen = frozen_output_of(control, attempt_id)
+    if frozen is None:
+        terminal = intake.removal_terminal_of(control, attempt_id=attempt_id)
+        said = "its runtime ended and froze no result" + (
+            f" (its exchange ended {terminal['ending']})" if terminal and type(terminal.get("ending")) is str else "")
+        if jobs is not None:
+            from . import temp_space_ledger
+            failed = temp_space_ledger.failure_of(jobs, attempt_id)
+            said += "" if failed is None else ": " + failed["detail"]
+        return said
+    if frozen["disposition"] != "completed":
+        return f"it froze its result {frozen['disposition']}"
+    if report is not None:
+        try:
+            report(frozen)
+        except ContractRefusal as refusal:
+            return "its report is missing or malformed: " + refusal.message
+    return None
+
+
+def _valid_report(control, key, intent, attempt_id):
+    """What makes a completed analysis A VALID SUCCESS: its frozen result is
+    the admitted analyst's, carries permitted outputs only and exactly one
+    measured report, and that report is a well-formed diagnosis of THIS
+    failure's fixed evidence. Refuses otherwise, saying which."""
+    _frozen, result = _analysis_result(control, attempt_id=attempt_id, participant=intent["participant"])
+    held = check_analysis_report(_report_output(result)[1])
+    if held["failure_key"] != key or held["input_digest"] != intent["input_digest"]:
+        _refuse(f"the report names failure {name_value(held['failure_key'])} on input {name_value(held['input_digest'])} and this "
+                f"analysis was admitted for {name_value(key)} on {name_value(intent['input_digest'])}", category="integrity", code="schema")
+
+
 def _delivering(store, seam, key, intent, now, disposition=None):
     """Read what the dispatched analysis ended as, and deliver ONE owner item.
 
@@ -2249,8 +2320,9 @@ def _delivering(store, seam, key, intent, now, disposition=None):
          evidence, and a deadline that passed afterwards does not unmake it --
          REC-8's own post-verification rule, that "time expiry alone does not
          invalidate successful verification", applied to the analysis this
-         section dispatches. A `completed` result is delivered as the report;
-         the other three dispositions are the finite endings they are.
+         section dispatches. A `completed` result with a valid report is
+         delivered as the report; every other ending of the attempt is given
+         up through the one funnel (`given_up`), as the finite ending it is.
       2. AN UNACCOUNTED LAUNCH HOLDS UNTIL THE ADMITTED DEADLINE, and then
          becomes `analysis-unknown-cessation`. It is never read as "nothing
          was launched" and never relaunched; what makes the hold finite is
@@ -2278,28 +2350,39 @@ def _delivering(store, seam, key, intent, now, disposition=None):
         _refuse(f"failure {name_value(key)} is {name_value(disposition)} and "
                 f"this store holds no dispatch intent for it",
                 category="integrity", code="schema")
-    frozen = (frozen_output_of(control, reconciled["analysis_attempt_id"])
-              if reconciled["state"] == "launched" else None)
-    if frozen is not None:
-        if frozen["disposition"] not in ANALYSIS_ENDINGS:  # pragma: no cover
-            _refuse(f"analysis attempt "
-                    f"{name_value(reconciled['analysis_attempt_id'])} froze "
-                    f"disposition {name_value(frozen['disposition'])}, which "
-                    f"this build does not answer for",
-                    category="integrity", code="schema")
-        endpoint = ANALYSIS_ENDINGS[frozen["disposition"]]
-        if endpoint is None:
-            held = deliver_analysis(store, control, key=key,
-                                    destination=seam["destination"], now=now)
-            return [_analysis_record(
-                act="deliver", stage_id=intent["stage_id"], failure_key=key,
-                outcome="delivered",
-                detail={"owner_item": held["owner_item"]["outcome"]})]
-        return _delivering_endpoint(
-            store, seam, key, outcome=endpoint, now=now,
-            why=(f"the dispatched analysis froze its result "
-                 f"{name_value(frozen['disposition'])}; its partial evidence "
-                 f"is preserved and no replacement is ordered"))
+    # 05S round 7 (owner 2026-12-17), ONE DECISION FOR EVERY ENDING THAT IS NOT
+    # A VALID SUCCESS: `given_up`. Refused, nothing frozen, frozen but not
+    # completed, completed with a missing or malformed report -- each is the
+    # finite ending this contract already has, delivered once with its cause;
+    # the attempt is never re-entered and the Run reads FAILED, reason
+    # unknown, with it. The word is the frozen disposition's own
+    # (`ANALYSIS_ENDINGS`: a cancelled analysis is `analysis-cancelled`).
+    launched = reconciled["state"] == "launched"
+    analysis = reconciled["analysis_attempt_id"] if launched else None
+    valid = lambda _frozen: _valid_report(control, key, intent, analysis)  # noqa: E731
+    failed = given_up(control, analysis, valid, jobs=store) if launched else None
+    frozen = frozen_output_of(control, analysis) if launched else None
+    if failed is not None:
+        # The item's reason is bounded text; the attempt's own record keeps a
+        # longer cause whole, and the item says where.
+        rest = "... (the whole cause is in the records of attempt " + analysis + ")"
+        return _delivering_endpoint(store, seam, key, now=now,
+                                    outcome=(ANALYSIS_ENDINGS.get(frozen["disposition"]) if frozen is not None else None) or "analysis-failed",
+                                    why=failed if len(failed.encode("utf-8")) <= MAX_REPORT_TEXT else
+                                    failed.encode("utf-8")[:MAX_REPORT_TEXT - len(rest)].decode("utf-8", "ignore") + rest)
+    if frozen is not None and frozen["disposition"] == "completed":
+        # A FROZEN REPORT IS READ FIRST (clause 1), as soon as it is a valid
+        # one. One that is not, over an ending that is not settled yet, is
+        # neither delivered nor given up here: the execution is re-entered
+        # below and replays its own ending, and `given_up` answers then.
+        try:
+            valid(frozen)
+        except ContractRefusal:
+            pass
+        else:
+            held = deliver_analysis(store, control, key=key, destination=seam["destination"], now=now)
+            return [_analysis_record(act="deliver", stage_id=intent["stage_id"], failure_key=key, outcome="delivered",
+                                     detail={"owner_item": held["owner_item"]["outcome"]})]
     # 05U round 4 (U4'): AN UNACCOUNTED DISPATCH WITH PROVEN NON-DELIVERY IS NOT UNKNOWN. The account gate
     # refuses a delivery before anything is ordered and journals that refusal in this store; while it is the
     # newest thing recorded about this attempt's delivery, nothing was launched, so the pass re-enters the

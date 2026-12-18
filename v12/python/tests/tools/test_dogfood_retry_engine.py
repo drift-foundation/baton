@@ -186,6 +186,18 @@ class ThePublicRetrySettlesAgainstARealEngine(W.Lifecycle):
         from baton_v12.worker_manager.workspaces import (
             configure_workspace_storage)
 
+        # 05R: THE ORDINARY LAUNCHER DELIVERS THIS ATTEMPT'S TEMP SPACE under
+        # the fixture's storage (real storage: `Lifecycle.setUp`), and this
+        # throwaway deployment reserves the setting's floor rather than asking
+        # the gate host's disk for the 20 GiB default -- `tests/__init__`'s
+        # reason (`_install_fixture_temp_space_floor`). Nothing else is stood
+        # in: the delivery, the binds and the container are the real ones.
+        from unittest import mock
+        from baton_v12.worker_manager import temp_space
+        floored = mock.patch.object(dogfood_operator, "_temp_space_setting",
+                                    lambda store: (temp_space.MIN_BYTES, None))
+        floored.start()
+        self.addCleanup(floored.stop)
         attempt = f"attempt-{uuid.uuid4().hex[:10]}"
         place = os.path.join(self.home, "authority.sqlite3")
         authority = Authority.create(place, authority_uuid=W.UUID,

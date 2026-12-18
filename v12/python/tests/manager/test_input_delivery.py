@@ -52,6 +52,7 @@ from baton_v12.worker_manager.workspaces import (READ_ONLY_DIR,
                                                  READ_ONLY_FILE,
                                                  compose_input_root)
 
+from . import scratch_fixture
 from . import test_lifecycle_composition as composition
 from .test_lifecycle_composition import MARK, Composition
 
@@ -1482,6 +1483,9 @@ class TheConfiguredWorkspaceGroup(Delivery):
                            labels=self.labels(),
                            assignment_roots=dict(self.roots()),
                            posture="execution", workspace_group=other,
+                           # 05R: delivered, so the refusal asserted here is
+                           # the group's and can never be the missing scratch's.
+                           scratch_delivered=scratch_fixture.place(),
                            name="baton-w33936-b")
         # AND THE DEPLOYMENT'S OWN RECORD STILL ANSWERS A, not B.
         self.assertNotEqual(self.PROOF_GROUP.gid, other)

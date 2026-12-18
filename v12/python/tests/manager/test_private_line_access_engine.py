@@ -15,6 +15,7 @@ import uuid
 from baton_v12.checkpoint_profiles import GitCheckpointProfile
 from baton_v12.worker_manager import create_line, launch, oci
 from baton_v12.worker_manager.source_boundary import nominate_source
+from . import scratch_fixture  # 05R: an execution start delivers its attempt scratch
 from . import test_review_cycles
 
 
@@ -137,6 +138,8 @@ class InitialPrivateLineEngine(unittest.TestCase):
             "docker", engine, identity=identity, assignment_roots=roots,
             posture="execution", workspace_group=fixture.group,
             launch_delivery=delivery, source_delivery=boundary,
+            # 05R: the manager's own temp-space delivery, on real storage.
+            scratch_delivery=scratch_fixture.delivered(self, attempt_id),
             mounts=[{"source": roots["inputs"], "target": "/input",
                      "writable": False},
                     {"source": roots["workspace"], "target": "/output",
@@ -242,6 +245,7 @@ print(json.dumps({'uid':os.getuid(),'gid':os.getgid(),'groups':os.getgroups()}))
         adapter = oci.OciAdapter(
             "docker", engine, identity=identity, assignment_roots=roots, posture="execution",
             workspace_group=fixture.group, launch_delivery=delivery, source_delivery=delivered["boundary"],
+            scratch_delivery=scratch_fixture.delivered(self, "writer-attempt-1"),  # 05R: the temp-space delivery
             mounts=[{"source": roots["inputs"], "target": "/input", "writable": False},
                     {"source": roots["workspace"], "target": "/output", "writable": True}])
         adapter.start({"labels": labels, "operation_id": "initial-access-start", "input_root": roots["inputs"]})

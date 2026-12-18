@@ -247,6 +247,10 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     # PARALLEL for `test_claude_agent`'s reason; its disk
                     # scratch is a per-case `disk_roots` directory.
                     "tests.manager.test_worker_temp_space",
+                    # 05R: the same temp space for integration, managed apply
+                    # and research. PARALLEL: every case owns a per-case
+                    # staged image, world and `disk_roots` scratch.
+                    "tests.manager.test_guarded_roles",
                     # W38956's Docker worker-entry transport. PARALLEL: the
                     # positive cases run the image's own program in a THREAD
                     # over a private pipe pair with the worker's root
@@ -706,6 +710,10 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     "tests.manager.test_provider_context",
     "tests.manager.test_provider_home",
     "tests.manager.test_codex_draft",
+    # Job 068: the retained help captures of the newest worker CLI builds
+    # against the adapters' options, the policy's build tables and the model
+    # catalog's levels. Reads fixtures only: no CLI, engine, provider or network.
+    "tests.manager.test_cli_build_evidence",
     "tests.manager.test_model_attribution",
     "tests.tools.test_provider_selection",
     "tests.tools.test_cancel_retained_proposal",
@@ -723,6 +731,8 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     "tests.tools.test_accepted_base",
     "tests.tools.test_attempt_diagnostics",
     "tests.tools.test_attempt_logs_command",
+    # Job 05K: best-effort provider session resume; fake provider, temp stores.
+    "tests.tools.test_provider_resume",
     "tests.tools.test_connected_creation",
     "tests.tools.test_connected_startup",
     "tests.tools.test_correction_restart",
@@ -809,9 +819,16 @@ CONSUMED_INPUTS = (
     # must equal byte for byte, and the host policy whose content must reach
     # no composed provider channel. Repository documents, not Work records.
     {"path": "docs/V12-WORKER-INSTRUCTIONS.md",
-     "consumers": ("tests.manager.test_provider_home", "tests.tools.test_provider_selection", "tests.manager.test_claude_agent")},
+     "consumers": ("tests.manager.test_provider_home", "tests.tools.test_provider_selection", "tests.manager.test_claude_agent",
+                   "tests.tools.test_cli_help")},
     {"path": "AGENTS.md",
      "consumers": ("tests.tools.test_provider_selection",)},
+    # 061: the repository root's `just promote`, run by its test, and the v11
+    # justfile that root file imports, without which `just` cannot read it.
+    {"path": "justfile",
+     "consumers": ("tests.tools.test_environment",)},
+    {"path": "v11/justfile",
+     "consumers": ("tests.tools.test_environment",)},
 )
 
 
@@ -1956,6 +1973,19 @@ def supervise(run, entry, index, ids, retain, out):
     return answer
 
 
+def group_command(group=None):
+    """The line that runs one selected-only group, or with none named the line to fill a group into. 061 (review
+    r2, R3): by the v12 justfile's absolute path, so it runs from anywhere.
+
+    Review r3: THIS FILE IS ALSO RUN AS A SCRIPT (`"$PREPARED" tools/parallel_test.py`, the full-suite recipe),
+    where the import path holds this directory and no `tools` package. `from tools import ...` ended every such
+    run before collection, so the one maker is loaded from the file beside this one, however this was started."""
+    spec = importlib.util.spec_from_file_location("baton_v12_instance_name", pathlib.Path(__file__).with_name("instance_name.py"))
+    maker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(maker)
+    return maker.command(["test-group", maker.Blank("<group>") if group is None else group])
+
+
 def main(argv=None, suite=None, out=sys.stdout, progress=sys.stderr):
     parser = argparse.ArgumentParser(prog="parallel_test",
                                      description="Run the safe v12 source tests across available CPUs.")
@@ -2004,7 +2034,7 @@ def main(argv=None, suite=None, out=sys.stdout, progress=sys.stderr):
             required = suite.required()
             if len(required.registered()) != len(suite.registered()) and not options.print_ids:
                 print(f"[scope] selected-only groups excluded: {', '.join(suite.selected_only)} "
-                      f"(run one with `just test-group NAME`)", file=out)
+                      f"(run one with `{group_command()}`)", file=out)
             suite = run.suite = required
         suite.check_selection(options.phase, options.print_ids, options.with_supervised)
         if suite.supervised and not options.with_supervised:

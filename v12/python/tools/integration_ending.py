@@ -21,9 +21,9 @@ def request_of(operation):
     return _GENERATION.sub("", operation, count=1)
 
 
-def _settled(argv, *, verb, ending, help_attempt, clock, stream):
+def _settled(argv, *, verb, ending, help_attempt, clock, stream, description=None):
     from tools.job_manager import _utc_clock
-    parser = command_errors.ArgumentParser(description=__doc__)
+    parser = command_errors.ArgumentParser(description=description or __doc__)
     parser.add_argument('--instance', help='installed instance.json; defaults to this installed command’s instance')
     parser.add_argument('--attempt', required=True, help=help_attempt)
     command_errors.request_id(parser, dest='operation')
@@ -69,7 +69,9 @@ def _settled(argv, *, verb, ending, help_attempt, clock, stream):
 
 def main(argv, *, clock=None, stream=None):
     return _settled(argv, verb='end-integration', ending='direct-integration',
-                    help_attempt='exact direct integration attempt to end', clock=clock, stream=stream)
+                    help_attempt='exact integration attempt to end: a direct integration, or a managed apply stopped over its temp space', clock=clock, stream=stream,
+                    # 05R: the same verb ends both, and its help says so; `resolve-start` keeps the module's own sentence.
+                    description='Authenticated owner ending of one retained direct-integration attempt, or of one managed apply the manager stopped over its temp space.')
 
 
 def resolve_main(argv, *, clock=None, stream=None):

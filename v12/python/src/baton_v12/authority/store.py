@@ -76,6 +76,10 @@ from .schema import (IN_PLACE_FROM, META_AUTHORITY_UUID, META_SCHEMA_VERSION,
 __all__ = ["Store"]
 
 _BUSY_TIMEOUT_MS = 5000
+# Job 061 (review r3): the source-checkout form of the runtime upgrade, as a line that runs from the repository
+# root or anywhere else. It names the v12 justfile, because the root's own justfile is another product's and
+# has no `deploy`; this package knows no checkout, so that path is a placeholder to fill in.
+SOURCE_DEPLOY = "just --justfile <baton-checkout>/v12/justfile deploy <project> <version>"
 
 
 def _require_path(path, *, what="the authority store path"):
@@ -833,15 +837,16 @@ def _check_compatibility(path, recorded, expected_authority_uuid, *, readable=()
             f"and this build speaks schema {SCHEMA_VERSION}; it upgrades in "
             f"place when this runtime is installed over the instance: "
             f"`baton-v12-stack instance upgrade-runtime --instance INSTANCE "
-            f"--distro <this runtime's distro>` (or `just deploy INSTANCE "
-            f"<version>`). Nothing was changed")
+            f"--distro <this runtime's distro>` (from a Baton source checkout: "
+            f"`{SOURCE_DEPLOY}`). Nothing was changed")
     elif version.isdigit() and int(version) > SCHEMA_VERSION if type(version) is str else False:
         raise Refusal(
             f"the authority at {name_of(path)} is schema {name_of(version)}, "
             f"written by a newer runtime, and this runtime speaks schema "
             f"{SCHEMA_VERSION}: it is too old for this store and nothing goes "
             f"back. Nothing was changed; deploy a runtime that serves schema "
-            f"{name_of(version)} or later: `just deploy INSTANCE <version>`")
+            f"{name_of(version)} or later: from a Baton source checkout, "
+            f"`{SOURCE_DEPLOY}`")
     elif version != str(SCHEMA_VERSION):
         # W16821, approver ruling M33752.  A store of OUR kind at a version
         # this build does not speak is refused READ-ONLY and the operator is

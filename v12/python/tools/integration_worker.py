@@ -190,6 +190,62 @@ def _own_labels(labels, expected):
     return held == dict(oci._label_pairs(expected))
 
 
+def with_exits(refused, jobs, attempt_id, kept):
+    """05R: THE SAME REFUSAL, NAMING ITS EXIT. `kept` says what stays held
+    until then; the exit is one sentence of its own -- the complete command,
+    naming the instance `jobs` belongs to, or the plain statement that no
+    supported command exists (`temp_space_ledger.integration_exits`) -- and
+    travels beside the message as `exits`, so no reader takes it out of the
+    prose."""
+    from baton_v12.job_manager import temp_space_ledger
+    exits = temp_space_ledger.integration_exits(jobs, attempt_id)
+    # Round 8: THE ENDING IS ADDED TO WHAT THE REFUSAL ALREADY CARRIES (the gate's `fix`), never put in its place.
+    return ContractRefusal(refused.category, refused.code, refused.message.rstrip(". ") + ". " + kept + " "
+                           + temp_space_ledger.integration_exit_said(exits), exits=[*(getattr(refused, "exits", None) or ()), *exits])
+
+
+def _denied_over(control, attempt_id, message):
+    """05R round 8: THE ONE DENIAL OVER AN EXECUTION WHOSE START OR PREPARATION
+    THE WORKER MANAGER RECORDED AS FAILED. Whichever admission meets the
+    record -- the first, a replay, one after a restart, with or without a
+    runtime identity on it -- the denial carries the remedy the record holds
+    (`single_worker.recorded_remedy`: its `none` or `fix` exit), so the same
+    exits are said every time."""
+    from baton_v12.worker_manager import attempt_preparation_failure_of, attempt_start_failure_of
+    from . import single_worker
+    started = attempt_start_failure_of(control, attempt_id)
+    raise single_worker.recorded_remedy(ContractRefusal("policy", "denied", message),
+                                        started if started is not None else attempt_preparation_failure_of(control, attempt_id))
+
+
+def rerun_said(jobs, run_id, attempt_id, why):
+    """05R round 3 (G3): HOW THE OWNER RUNS A JOB AGAIN after one of its
+    integration attempts ended for good, as one sentence: the complete
+    installed command (`job replace-run`, naming the Job, the instance, the
+    ended Run and a request id derived from the attempt, so a paste replays),
+    or plainly why no command can be printed. Round 4 (G3a): the sentence is
+    SAID FROM the structured exit (`temp_space_ledger.rerun_exits`), which is
+    what a refusal carries; nothing reads the command back out of this."""
+    from baton_v12.job_manager import temp_space_ledger
+    return temp_space_ledger.rerun_exit_said(temp_space_ledger.rerun_exits(jobs, run_id, attempt_id, why))
+
+
+def preparation_ended(jobs, orchestration_id, run_id, attempt_id):
+    """05R round 4 (G3b): THE ONE REFUSAL OF A PREPARATION THAT ENDED ON ITS
+    TEMP SPACE, whichever pass raises it: the settlement that ended it, and
+    every later pass that finds its failure already on record (a settlement
+    interrupted after the account was written). The Job's re-run is carried
+    as `exits` (argv) and said in the message, derived from the records
+    alone, so the first pass and a replay emit the same exit."""
+    from baton_v12.job_manager import temp_space_ledger
+    exits = temp_space_ledger.rerun_exits(jobs, run_id, attempt_id)
+    return temp_space_ledger.refused(
+        "policy", "denied",
+        f"the managed preparation for {name_value(orchestration_id)} ended on a terminal temp-space (capacity) "
+        f"failure; that execution is ended and the parent has settled exceptionally. "
+        + temp_space_ledger.rerun_exit_said(exits), exits)
+
+
 class IntegrationRuntimePort:
     """The one runtime port `integrate_next` and `admit_accepted` accept.
 
@@ -528,15 +584,228 @@ class IntegrationRuntimePort:
             workspace_group=self.workspace_group,
             credential_provider=credential_provider)
 
-    def retire(self, attempt_id, *, retention_policy_digest, job_id=None):
+    # -- 05R: the attempt's temp space, enforced with 05J's own functions -----
+
+    def _temp_enforcement(self):
+        """05R: 05J'S MANAGER-SIDE ENFORCEMENT OVER THIS PORT'S STORES.
+
+        `single_worker.TempSpaceEnforcement` carries the very functions the
+        ordinary worker composition runs (reservation, delivery, journalled
+        read and strike count, stop, final measurement, gate, guarded
+        settlement); this port supplies its control store, its workspace
+        storage, the Job-store capability, an adapter that can stop, and what
+        a failed, stopped integrator's grant becomes (`_temp_space_held`).
+        Every fact is a Job-store row, so this view and the serving read's
+        (`single_worker.refresh_runtime`, which asks about every live stage
+        attempt, this one included) agree by construction and neither repeats
+        the other's journalled act."""
+        from . import single_worker
+        held = self.__dict__.get("_temp_enforced")
+        if held is None:
+            held = self._temp_enforced = single_worker.TempSpaceEnforcement(
+                self.manager, self._storage,
+                lambda: single_worker.job_execution_reader(self.jobs).temp_space(self._storage),
+                self._stop_adapter, self._temp_space_held)
+        return held
+
+    def _stop_adapter(self, attempt_id):
+        """05R: AN ADAPTER THAT CAN STOP ONE EXACT RUNTIME ID, composed from
+        nothing that can refuse (05J's rule for `_temp_stop_adapter`): the
+        engine and this deployment's own derivation of the attempt's roots.
+        Round 7 (K): it identifies nothing; the id it is handed is the one
+        05L-D's reconciler attached."""
+        home = os.path.join(self._storage, attempt_id)
+        return OciAdapter(
+            self.engine, self.engine_run, identity=dict(self.identity),
+            assignment_roots={"inputs": os.path.join(home, "inputs"),
+                              "workspace": os.path.join(home, "workspace")},
+            posture="execution", workspace_group=self.workspace_group,
+            network=self.network)
+
+    def _temp_space(self, attempt_id):
+        """05R: reserve and deliver this integration attempt's temp space;
+        answers the scratch the runtime binds.
+
+        05J's own acts, in 05J's order: the gate first (an attempt the
+        manager recorded failed, or whose usage is unresolved, starts no
+        runtime: it orders the exact container stopped and then refuses);
+        then the scratch its assignment home provisioned is adopted, never
+        created (`_attempt_scratch`: a link or a non-directory refuses); then
+        the Job-store reservation (the scheduler's, or this start's own act
+        after the sweep) is delivered (`temp_space.deliver`: the worker's
+        read-only document and the verifier's directory). There is no start
+        without it (`oci.MISSING_SCRATCH`)."""
+        enforced = self._temp_enforcement()
+        self.temp_space_gate({"attempt_id": attempt_id}, "starting or restarting its runtime", measure=True)
+        try:
+            place = enforced._attempt_scratch(attempt_id)
+        except ContractRefusal as refused:
+            # Round 4 (G3c): A SCRATCH THAT CANNOT BE ADOPTED IS A DELIVERY
+            # THAT CANNOT BE MADE, and says so as every refusal of the
+            # delivery itself does (`temp_space.deliver` states the same
+            # remedy on its own): no supported command repairs it, in the
+            # sentence and as the structured exit.
+            from baton_v12.job_manager import temp_space_ledger
+            from baton_v12.worker_manager import temp_space
+            raise temp_space_ledger.refused(refused.category, refused.code, refused.message.rstrip(". ") + ". " + temp_space.NO_DELIVERY_COMMAND,
+                                            temp_space_ledger.no_command_exits(temp_space.NO_DELIVERY_COMMAND)) from refused
+        try:
+            enforced._temp_space(attempt_id, place)
+        except ContractRefusal as refused:
+            # rc.11 batch (owner option C): an integration attempt states 05R's remedy for a
+            # missing or invalid verifier directory, not a phase attempt's new Run.
+            from baton_v12.worker_manager import temp_space
+            said = temp_space._for_integration(refused)
+            if said is refused:
+                raise
+            raise said from refused
+        return place
+
+    def temp_space_gate(self, stage, what, *, measure=False):
+        """05R: NOTHING IS STARTED, SETTLED OR PUBLISHED FOR AN INTEGRATION
+        ATTEMPT THAT FAILED ITS TEMP SPACE, OR WHOSE USAGE IS UNRESOLVED.
+
+        05J's gate (`_temp_space_gate`), asked on the Job store's own record
+        before a start, before the coordinator's settlement of a result (the
+        receipt, the target finalization and the lease release), and before
+        retirement. A STOPPED INTEGRATOR IS HELD TO ITS FINAL MEASUREMENT:
+        once its writer has positively ceased the gate takes that
+        measurement itself, unpaced, if the store has none, and lets nothing
+        through until the store holds a `within`. `measure=False` spares a
+        LIVE runtime a second walk here: the serving read measures it (paced)
+        and `refresh` has just asked.
+
+        THE REFUSAL NAMES THE OWNER'S EXIT, AS ITS OWN MEMBER. A terminal
+        failure is ended by the owner with the one existing command
+        (`attempt end-integration`), carried on the refusal as `exits`
+        (`[{label, command, text}]`, `command` the argv) so no reader extracts it from the
+        sentence; the sentence states it too."""
+        from baton_v12.job_manager import temp_space_ledger
+        attempt_id = stage["attempt_id"]
+        enforced = self._temp_enforcement()
+        try:
+            enforced._temp_space_gate(attempt_id, what, measure=measure, stage=stage)
+        except ContractRefusal as refused:
+            if enforced._temp_owner().failure(attempt_id) is None:
+                raise
+            raise with_exits(refused, self.jobs, attempt_id, "This is a direct integration: its target stays fenced "
+                             "until its effects are reconciled.") from refused
+        # UNRESOLVED BLOCKS AT ONCE, with no further read here: a strike the
+        # serving read has just journalled holds every settlement and
+        # publication until a measurement succeeds or the bounded run of
+        # strikes ends the attempt (`UNMEASURED_LIMIT`).
+        owner = enforced._temp_owner()
+        polls = owner.strikes(attempt_id) if owner.reservation(attempt_id) is not None else 0
+        if polls and owner.verdict(attempt_id) is None:
+            raise temp_space_ledger.refused(
+                "refused", "precondition",
+                f"attempt {attempt_id}'s temporary space could not be measured ({polls} of "
+                f"{temp_space_ledger.UNMEASURED_LIMIT} consecutive measurements before it fails closed), so "
+                f"{what} is held until the manager can measure it. No command is needed: the manager "
+                f"measures again on its next read",
+                temp_space_ledger.automatic_exits("no command is needed: the manager measures again on its next read"))
+
+    def _temp_space_held(self, stage):
+        """05R: WHAT A FAILED, CONFIRMED-STOPPED INTEGRATOR'S GRANT BECOMES:
+        the accepted interrupted hold, and never a release.
+
+        The integrator had WRITABLE access to the target and was stopped by
+        the manager, so the target may hold base bytes, candidate bytes or a
+        mixture. `recovery.hold_interrupted` is the existing owner of exactly
+        that: it blocks the target under the live grant, keeps the lease, and
+        retains the delivery where the runtime left it. THE FENCE STAYS until
+        an operator reconciles the target; `end_stopped` then abandons the
+        held grant and the target REMAINS blocked. Replay-safe: an entry
+        already held, refused or integrated is left as it is. Answers None,
+        or one sentence saying why it could not finish this time."""
+        import sqlite3
+        from baton_v12.integration import recovery
+        from baton_v12.integration.queue import entries_of
+        attempt_id = stage["attempt_id"]
+        try:
+            delivery = runtime.adopt_delivery(self._delivery_home, attempt_id=attempt_id,
+                                              workspace_group=self.workspace_group)
+            assignment = runtime.published_assignment(delivery) if delivery is not None else None
+            if assignment is None:
+                return None             # no grant was published: nothing was exposed to hold
+            entry = next((one for one in entries_of(self.coordinator, self._target_id)
+                          if one["entry_id"] == assignment["entry_id"]), None)
+            if entry is None or entry["state"] != "leased":
+                return None             # already held, or settled before this failure
+            recovery.hold_interrupted(self.coordinator, self.manager, delivery, assignment)
+        except (ContractRefusal, OSError, sqlite3.Error) as unfinished:
+            return getattr(unfinished, "message", None) or str(unfinished) or type(unfinished).__name__
+        return None
+
+    def temp_space_enforced(self, attempt_id):
+        """05R: the manager's measurement and stop decision for this attempt
+        (05J's `_temp_space_enforced` over this port's stores), as the serving
+        read asks it before it reconciles anything."""
+        self._temp_enforcement()._temp_space_enforced(attempt_id)
+
+    def temp_space_fenced(self, stage):
+        """05R: the hold a FAILED, CONFIRMED-STOPPED integrator's grant owes
+        (`_temp_space_held`), asked on the serving read; nothing while the
+        attempt has no terminal failure or its writer is not positively
+        gone. Answers None, or why the hold could not be made this time."""
+        enforced = self._temp_enforcement()
+        owner = enforced._temp_owner()
+        if owner is None or owner.failure(stage["attempt_id"]) is None \
+                or enforced._temp_space_ceased(stage["attempt_id"]) is None:
+            return None
+        return self._temp_space_held(stage)
+
+    def _temp_space_last_word(self, attempt_id, what):
+        """05R: THE TERMINAL-RECORD CHECK BEFORE AN ENDING. An integrator
+        whose runtime ran and has ceased owes its FINAL measurement before
+        anything of it is settled, retired or released: taken here, unpaced,
+        when the store has none (05J's `_temp_space_final`). Without the
+        durable last word the ending is refused and every byte of evidence
+        stays where it is (05J's settlement removes nothing on less).
+        Answers the durable verdict (`within`, `over`, `unmeasurable`), or
+        None for an attempt that was delivered nothing or never ran."""
+        enforced = self._temp_enforcement()
+        owner = enforced._temp_owner()
+        if owner.reservation(attempt_id) is None:
+            return None
+        owner.failure(attempt_id)       # a decision kept for the store is written first
+        if enforced._temp_space_ceased(attempt_id) is None:
+            return owner.verdict(attempt_id)
+        if not enforced._temp_space_final(attempt_id):
+            from baton_v12.job_manager import temp_space_ledger
+            exits = temp_space_ledger.integration_exits(self.jobs, attempt_id)
+            repeat = (f"No other command is needed: repeat the same ending, as the installed owner run exactly: "
+                      f"{temp_space_ledger.line_of(exits[0])}" if exits[0]["command"] else temp_space_ledger.NO_INTEGRATION_EXIT)
+            refusal = ContractRefusal(
+                "refused", "precondition",
+                f"attempt {attempt_id}'s final temp-space measurement could not be taken or recorded, so "
+                f"{what} is held and its temporary space is kept as it is. If the Job store's disk is full, free "
+                f"space on it first. {repeat}")
+            refusal.exits = exits
+            raise refusal
+        return owner.verdict(attempt_id)
+
+    def _granted(self, attempt_id, unadopted=None):
+        """This attempt's grant as its ending reads it: the assignment its
+        delivery publishes. 05R round 7c: for a delivery that cannot be adopted
+        (`unadopted`, the cause) it is the same assignment composed from the
+        coordinator's own lease and this port's profile, as the driver
+        composes it for a grant it finds retained."""
+        if unadopted is not None:
+            from baton_v12.integration.driver import _existing_assignment
+            from baton_v12.integration.queue import lease_for
+            lease = lease_for(self.coordinator, self._target_id, attempt_id)
+            return None if lease is None else _existing_assignment(self._profile, lease)
+        delivery = runtime.adopt_delivery(self._delivery_home, attempt_id=attempt_id, workspace_group=self.workspace_group)
+        return runtime.published_assignment(delivery) if delivery is not None else None
+
+    def retire(self, attempt_id, *, retention_policy_digest, job_id=None, unadopted=None):
         """Converge only an already ended direct grant; holds retain custody."""
         from baton_v12.integration.queue import entries_of, lease_of
         from baton_v12.worker_manager import integration_retirement
         from tools import credential_sweep
 
-        delivery = runtime.adopt_delivery(self._delivery_home, attempt_id=attempt_id,
-                                          workspace_group=self.workspace_group)
-        assignment = runtime.published_assignment(delivery) if delivery is not None else None
+        assignment = self._granted(attempt_id, unadopted)
         if assignment is None:
             _ending_refuse("integration retirement requires its published grant", attempt_id, category="refused", code="precondition")
         lease = lease_of(self.coordinator, assignment["lease_id"])
@@ -563,32 +832,46 @@ class IntegrationRuntimePort:
         row = attempt_runtime_of(self.manager, attempt_id)
         if job_id is not None:
             self._jobs_bound[attempt_id] = job_id
-        adapter = None if row["runtime_id"] is None or row["cleanup"] in ("complete", "retained") else self._retirement_adapter(attempt_id)
+        # 05R: THE TERMINAL RECORD IS ASKED BEFORE THE RETIREMENT, a replay
+        # included. A stopped integrator with no durable final measurement is
+        # measured here (unpaced); one that cannot be measured or recorded is
+        # not retired and keeps every byte.
+        self._temp_space_last_word(attempt_id, "its retirement")
+        adapter = None if row["runtime_id"] is None or row["cleanup"] in ("complete", "retained") else self._retirement_adapter(attempt_id, unadopted)
         answer = integration_retirement.retire(self.manager, self.assignment_port, adapter, attempt_id=attempt_id,
             reason=reason, retention_policy_digest=retention_policy_digest)
+        # 05R: and 05J's guarded settlement after it (idempotent): nothing is
+        # removed before the attempt has settled and its last word is durable.
+        self._temp_enforcement()._temp_space_settled(attempt_id)
         if credential_sweep.ended(self.manager, attempt_id)[0]:
             self.credential_home.tear_down_orphan(attempt_id)
             self._credentials.pop(attempt_id, None)
             self.forget(attempt_id)
         return answer
 
-    def abandon_held_lease(self, attempt_id, *, retention_policy_digest, job_id=None):
-        """Explicit operator ending; the coordinator leaf still releases only the grant."""
+    def abandon_held_lease(self, attempt_id, *, retention_policy_digest, job_id=None, unadopted=None):
+        """Explicit operator ending; the coordinator leaf still releases only the grant.
+
+        05R round 7d: a held grant whose delivery cannot be adopted
+        (`unadopted`) is ended the same way, with no delivery: the hold's own
+        account is the coordinator's, and the answer names no delivery locator."""
         from baton_v12.integration import recovery
         from baton_v12.worker_manager.integration_retirement import require_capabilities
         require_capabilities(self.assignment_port, attempt_id)
-        delivery = runtime.adopt_delivery(self._delivery_home, attempt_id=attempt_id,
+        delivery = None if unadopted is not None else runtime.adopt_delivery(self._delivery_home, attempt_id=attempt_id,
                                           workspace_group=self.workspace_group)
-        assignment = runtime.published_assignment(delivery)
+        assignment = runtime.published_assignment(delivery) if unadopted is None else self._granted(attempt_id, unadopted)
         recovery.abandon_held_lease(self.coordinator, self.manager, delivery, assignment)
-        self.retire(attempt_id, retention_policy_digest=retention_policy_digest, job_id=job_id)
+        self.retire(attempt_id, retention_policy_digest=retention_policy_digest, job_id=job_id, unadopted=unadopted)
         return recovery.held_status(self.coordinator, self.manager, delivery, assignment)
 
-    def _retirement_adapter(self, attempt_id):
+    def _retirement_adapter(self, attempt_id, unadopted=None):
         # Observation adopts the exact persisted mount boundary even after a
         # restart. Teardown is store-decided after retirement, not a new mint.
+        # 05R round 7c: a delivery that cannot be adopted has no boundary to
+        # adopt; its runtime is retired by its exact id (`_stop_adapter`).
         from baton_v12.worker_manager.credentials import OrphanTeardown
-        adapter = self._observing_adapter(attempt_id)
+        adapter = self._observing_adapter(attempt_id) if unadopted is None else self._stop_adapter(attempt_id)
         adapter.credential_orphan = OrphanTeardown(attempt_id, homes=[self.credential_home])
         adapter.launch_delivery = launch_module.adopt(self._launch_home, attempt_id=attempt_id,
             session=self.launch_session, contract=self.launch_contract, role=LAUNCH_ROLE,
@@ -699,11 +982,24 @@ class IntegrationRuntimePort:
 
     # -- the accepted port seam --------------------------------------------
 
-    def end_stopped(self, attempt_id, *, retention_policy_digest, job_id=None):
+    def end_stopped(self, attempt_id, *, retention_policy_digest, job_id=None, unadopted=None):
         """Explicit cancellation of a never-started or positively stopped grant.
 
         Held targets keep their coordinator evidence through the dedicated
         abandonment leaf. Unknown or active runtimes are never ended here.
+
+        05R round 7c (owner rulings: no dead ends; Docker is the source of
+        truth): A DELIVERY THAT CANNOT BE ADOPTED (`unadopted`, the cause) DOES
+        NOT KEEP ITS ATTEMPT FROM ENDING. The hold reads the delivery, so it
+        cannot be made; the caller has had Docker confirm this attempt's
+        container stopped or gone, so no writer remains and that stop stands
+        in for the fence. The grant is read from the coordinator's own lease,
+        the entry is refused and its lease released, the attempt is retired by
+        its exact runtime id, and the delivery stays where it is, recorded in
+        the entry's settlement as unaccounted with its cause. Round 7d: a
+        target ALREADY HELD when its delivery broke is ended the same way
+        (`abandon_held_lease`): its lease is abandoned and the answer records
+        the delivery as unaccounted with its cause.
         """
         from baton_v12.integration.queue import entries_of, refuse_entry
         from baton_v12.worker_manager import attempts
@@ -718,18 +1014,37 @@ class IntegrationRuntimePort:
         if (row["runtime_id"] is None and self.manager.operation_record(attempts._start_operation_id(row)) is not None
                 and not _nothing_started(self.manager, attempt_id)):
             _ending_refuse("integration start is not settled yet", attempt_id, step=step, exits=step_exits, category="refused", code="precondition")
-        delivery = runtime.adopt_delivery(self._delivery_home, attempt_id=attempt_id, workspace_group=self.workspace_group)
-        assignment = runtime.published_assignment(delivery) if delivery is not None else None
+        assignment = self._granted(attempt_id, unadopted)
         if assignment is None:
             _ending_refuse("integration ending requires a published grant", attempt_id, category="refused", code="precondition")
+        # 05R: AN INTEGRATOR THAT FAILED ITS TEMP SPACE IS HELD, NEVER
+        # RELEASED AS UNTOUCHED. The final measurement is required first
+        # (taken here when the store has none); a verdict that is not
+        # `within` puts the live grant under the accepted interrupted hold,
+        # so the branch below abandons a HELD lease and the target stays
+        # blocked until its effects are reconciled.
+        if (self._temp_space_last_word(attempt_id, "its ending") in ("over", "unmeasurable")
+                or self._temp_enforcement()._temp_owner().failure(attempt_id) is not None) and unadopted is None:
+            unheld = self._temp_space_held({"attempt_id": attempt_id})
+            if unheld is not None:
+                from baton_v12.job_manager import temp_space_ledger
+                exits = temp_space_ledger.integration_exits(self.jobs, attempt_id)
+                refusal = ContractRefusal(
+                    "refused", "precondition",
+                    f"the failed integration's target could not be held ({unheld}), so its grant is not ended. "
+                    + (f"Repeat the same ending once that is corrected, as the installed owner run exactly: "
+                       f"{temp_space_ledger.line_of(exits[0])}" if exits[0]["command"] else temp_space_ledger.NO_INTEGRATION_EXIT))
+                refusal.exits = exits
+                raise refusal
         entry = next(one for one in entries_of(self.coordinator, self._target_id) if one["entry_id"] == assignment["entry_id"])
+        unaccounted = {} if unadopted is None else {"delivery": "unaccounted", "cause": unadopted}
         if entry["state"] == "held":
-            return self.abandon_held_lease(attempt_id, retention_policy_digest=retention_policy_digest, job_id=job_id)
+            return dict(self.abandon_held_lease(attempt_id, retention_policy_digest=retention_policy_digest, job_id=job_id, unadopted=unadopted), **unaccounted)
         if entry["state"] not in ("refused", "integrated"):
             refuse_entry(self.coordinator, canonical_target_id=self._target_id,
                 entry_id=assignment["entry_id"], lease_id=assignment["lease_id"], fence=assignment["fence"],
-                settlement={"reason": "attempt-ended", "detail": {"attempt_id": attempt_id}})
-        return self.retire(attempt_id, retention_policy_digest=retention_policy_digest, job_id=job_id)
+                settlement={"reason": "attempt-ended", "detail": {"attempt_id": attempt_id, **unaccounted}})
+        return dict(self.retire(attempt_id, retention_policy_digest=retention_policy_digest, job_id=job_id, unadopted=unadopted), **unaccounted)
 
     def run(self, delivery, assignment):
         try:
@@ -870,6 +1185,9 @@ class IntegrationRuntimePort:
                     category="refused", code="precondition")
         source = source_boundary.compose_source_boundary(
             published["source"], roots, self.capacity)
+        # 05R: THE INTEGRATOR'S DISK TMPDIR IS RESERVED AND DELIVERED BEFORE
+        # ITS RUNTIME EXISTS, exactly as a build, verify or review worker's is.
+        scratch = self._temp_space(attempt_id)
         # 05L-D: THE CONTAINER NAME AND THE SUBMITTING PROCESS ARE JOURNALLED
         # BEFORE THE START IS, so a later reader can ask Docker for the
         # container by that name once this process is gone.
@@ -878,6 +1196,7 @@ class IntegrationRuntimePort:
             self.engine, self.engine_run,
             identity=dict(self.identity),
             assignment_roots=roots, posture="execution",
+            scratch_delivery=scratch,
             # THE AUTHORIZED INPUT ROOT READ-ONLY AT `/input`, which is what
             # the bundle's own bind under `/input/source` lands inside, and
             # the one writable workspace at `/output`.
@@ -930,6 +1249,21 @@ class IntegrationRuntimePort:
                 "assignment": dict(assignment),
                 "delivery_root": os.path.dirname(delivery.root),
                 "bundle_digest": published["bundle_digest"]}
+        # 05R round 3 (G2): THE FINAL MEASUREMENT IS TAKEN ON THE START ITSELF
+        # WHEN THE START LEFT THE RUNTIME STOPPED. Both start paths
+        # (`execution.integrate_next` and `driver.admit_accepted`) read the
+        # result and settle it straight after this returns, and an integrator
+        # that is already quiescent would be settled with nothing measured:
+        # the serving read measures a LIVE runtime, and the gate before a
+        # continuation is asked only on a later tick. So the gate is asked
+        # here, behind the marker: a live runtime costs it no walk
+        # (`measure=False`); a ceased one is measured now, unpaced, and
+        # nothing returns to the caller's settlement unless the Job store
+        # holds a `within`. An overage, an unmeasurable tree or a store that
+        # cannot take the row refuses out of the start, with the grant live
+        # (or held) and the target fenced; `execution._measured` is the same
+        # check at the settlement itself, from the record alone.
+        self.temp_space_gate({"attempt_id": attempt_id}, "settling or publishing its integration result")
         return answer
 
     def _job_execution(self, attempt_id):
@@ -1351,8 +1685,11 @@ class IntegrationRuntimePort:
         kept through the owner's own `attempt end-integration`.
         """
         from baton_v12.integration.queue import entries_of
-        delivery = runtime.adopt_delivery(self._delivery_home, attempt_id=attempt_id, workspace_group=self.workspace_group)
-        assignment = runtime.published_assignment(delivery) if delivery is not None else None
+        try:
+            assignment = self._granted(attempt_id)
+        except ContractRefusal:
+            # 05R round 7c: a delivery that cannot be adopted is ended by the owner's own `attempt end-integration`.
+            return None
         if assignment is None:
             return None
         entry = next((one for one in entries_of(self.coordinator, self._target_id) if one["entry_id"] == assignment["entry_id"]), None)
@@ -1392,6 +1729,18 @@ class IntegrationRuntimePort:
         (`_adopt_continuation`).
         """
         held = boundaries.identity(attempt_id, "an integrator attempt id")
+        # 05R: THE MANAGER'S MEASUREMENT AND STOP COME FIRST AND STAND ALONE
+        # (05J's rule for the serving read, and 05J's function). They run
+        # before this read adopts a delivery, nominates the target or asks
+        # the engine to reconcile, so a refusal from any of those cannot keep
+        # an integrator from being measured and stopped; a refusal of THEIRS
+        # is raised only after the observation below was still made.
+        enforcement = None
+        import sqlite3
+        try:
+            self.temp_space_enforced(held)
+        except (ContractRefusal, sqlite3.Error) as failed:
+            enforcement = failed
         try:
             # A NEVER-STARTED ATTEMPT IS NOT RECONCILED, and this check is
             # INSIDE the boundary (review 2026-09-08T02:29:59Z [P1]): a witness
@@ -1413,6 +1762,8 @@ class IntegrationRuntimePort:
             raise
         if not accountable:
             self._live.pop(held, None)
+        if enforcement is not None:
+            raise enforcement
         return answer
 
     def _adopt_continuation(self, attempt_id):
@@ -2037,7 +2388,15 @@ class ManagedPreparation:
         failed = failed_integration_of(self._jobs, allocation["stage_id"], allocation["episode"])
         if failed is not None:
             settle_failed_integration(self._jobs, self._control, orchestration_id=failed["orchestration_id"], phase=failed["phase"])
-            _denied("this managed integration has settled its recorded failure")
+            # Round 4 (G3b): A REPLAY SAYS WHAT THE FIRST PASS SAID. A
+            # settlement cut after the failed account was written resumes
+            # HERE, not at the branch below that ended the preparation, so
+            # a preparation that ended on its temp space raises the same
+            # refusal with the same re-run exit from this branch too.
+            from baton_v12.job_manager import temp_space_ledger
+            if failed["phase"] == "prepare" and temp_space_ledger.failure_of(self._jobs, failed["execution_attempt_id"]) is not None:
+                raise preparation_ended(self._jobs, failed["orchestration_id"], stage["job_id"], failed["execution_attempt_id"])
+            _denied_over(self._control, failed["execution_attempt_id"], "this managed integration has settled its recorded failure")
         if stage.get("state") == "claimed":
             _denied("this stage is already claimed, so its parent holds this "
                     "principal's one live Authority claim; a managed "
@@ -2058,10 +2417,19 @@ class ManagedPreparation:
         if intent is not None and self._runtime is not None \
                 and self._failed_start(intent, held):
             settle_failed_integration(self._jobs, self._control, orchestration_id=intent["orchestration_id"], phase="prepare")
-            _denied(f"the managed preparation for "
+            # 05R round 7 (F6): with the remedy the child's record holds, on every admission that meets it.
+            _denied_over(self._control, held["execution_attempt_id"],
+                    f"the managed preparation for "
                     f"{name_value(intent['orchestration_id'])} failed its "
                     f"start after creating a runtime; that execution is ended "
                     f"and the parent has settled exceptionally")
+        # 05R: AND SO IS A PREPARATION THE MANAGER STOPPED OVER ITS TEMP SPACE,
+        # for the same reason: every later poll of it is refused by the
+        # temp-space gate, so a sweep that fell through would defer forever.
+        if intent is not None and self._runtime is not None \
+                and self._over_temp_space(intent, held):
+            settle_failed_integration(self._jobs, self._control, orchestration_id=intent["orchestration_id"], phase="prepare")
+            raise preparation_ended(self._jobs, intent["orchestration_id"], stage["job_id"], held["execution_attempt_id"])
         plan = self.planned(stage, held)
         if intent is None and allocation["allocation_state"] == "recovery-required":
             recover_preparation_reservation(
@@ -2166,7 +2534,7 @@ class ManagedPreparation:
         if failure["runtime_id"] is None:
             current = attempt_runtime_of(self._control, attempt)
             runtime_id = current["runtime_id"]
-            _denied(
+            _denied_over(self._control, attempt,
                 f"managed preparation for Job {json.dumps(held['request']['job_id'])}, "
                 f"Work {json.dumps(held['execution_work_id'])}, attempt "
                 f"{json.dumps(attempt)}, start {json.dumps(failure['start_operation_id'])}: "
@@ -2197,6 +2565,27 @@ class ManagedPreparation:
         end_integration_execution(
             self._jobs, self._control, execution_attempt_id=attempt,
             outcome="failed", exclusion="runtime-destroyed")
+        return True
+
+    def _over_temp_space(self, intent, held):
+        """05R: END THE MEMBERSHIP OF A PREPARATION THE MANAGER FAILED ON ITS
+        TEMP SPACE, once its runtime is retired and its child assignment is
+        ended (`PreparationRuntime.ended_over_temp_space`). Replay-safe: a
+        membership already ended is not ended again, and a sweep cut between
+        any two steps resumes here from the records."""
+        from baton_v12.job_manager.integration_capacity import (
+            end_integration_execution, integration_capacity_of)
+        ending = getattr(self._runtime, "ended_over_temp_space", None)
+        if ending is None or not ending(held):
+            return False
+        attempt = held["execution_attempt_id"]
+        capacity = integration_capacity_of(self._jobs, intent["orchestration_id"])
+        member = next(one for one in capacity["members"]
+                      if one["execution_attempt_id"] == attempt)
+        if member["state"] != "ended":
+            end_integration_execution(
+                self._jobs, self._control, execution_attempt_id=attempt,
+                outcome="failed", exclusion="runtime-destroyed")
         return True
 
     def _preserved(self, intent, held):

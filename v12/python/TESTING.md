@@ -1326,6 +1326,16 @@ status/TUI list, detail and thread history. Set `BATON_03R_SUMMARY` to retain
 the JSON accounting ledger and before/after source identities alongside the
 console log. Run on the final candidate only and reuse this evidence in review.
 
+### Worker CLI build evidence (068)
+
+`tests.manager.test_cli_build_evidence` (`manager-pure`) checks the adapters'
+options against retained `--help` output of the newest builds, the build tables,
+and catalog levels. It runs no CLI, Docker or provider. On a new CLI build,
+capture its help into a new `fixtures/<provider>-<build>/` directory with a
+provenance file; keep the old ones. What a real turn of a new build reports is
+not a test: the owner checks new images with an ordinary Run after
+`pool install-images`.
+
 ### Installed CLI help (01F)
 
 `sh v12/python/verify-01F-cli-help.sh` selects the six exact IDs in

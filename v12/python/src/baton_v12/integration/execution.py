@@ -309,6 +309,64 @@ def _quiescent(manager, attempt_id):
     return observed
 
 
+def _measured(jobs, attempt_id):
+    """05R: the manager's DURABLE FINAL TEMP-SPACE MEASUREMENT stands behind
+    this settlement, and it says `within`.
+
+    THE THIRD PROOF BESIDE THE LIVE GRANT AND THE STOPPED RUNTIME, asked in
+    the one place every settlement of a model's claim passes
+    (`settle_observed`), so no start path and no continuation reaches the
+    refusal, the Authority receipt, the target finalization or the lease
+    release without it -- an integrator that is quiescent on the very call
+    that started it included. An attempt the Job store reserved temp space
+    for wrote under a bound the manager has to have measured AFTER its writer
+    ceased; until that measurement is a Job-store row nothing of the attempt
+    is settled, and a recorded terminal capacity failure settles nothing at
+    all (its target is held for the owner).
+
+    IT READS, IT DOES NOT MEASURE. Taking the measurement is the manager's
+    act at its runtime port (`tools.integration_worker`: on the start that
+    left the runtime stopped, and on every later read); this is the record
+    check, from the Job store alone. An attempt with no reservation was
+    delivered no temp space and has nothing to conclude.
+    """
+    from ..job_manager import temp_space_ledger
+
+    if temp_space_ledger.reservation_of(jobs, attempt_id) is None:
+        return None
+    if temp_space_ledger.failure_of(jobs, attempt_id) is not None \
+            or temp_space_ledger.owed_failure(jobs, attempt_id) is not None:
+        # THE REFUSAL CARRIES THE OWNER'S EXIT, whole: the complete command
+        # naming this store's instance, or the statement that none exists
+        # (`integration_exits`), as its own member and as one sentence.
+        #
+        # Round 4: THE TARGET IS NOT RELEASED BY THAT ENDING (DESIGN ART-1b
+        # (4), owner decision b). The owner's command ends the ATTEMPT; the
+        # target stays blocked, with its held entry, until an operator has
+        # reconciled its effects, and the sentence says both.
+        exits = temp_space_ledger.integration_exits(jobs, attempt_id)
+        raise temp_space_ledger.refused(
+            "policy", "denied",
+            f"attempt {name_value(attempt_id)} ended on a terminal "
+            f"temp-space (capacity) failure the manager recorded, so no "
+            f"result of it is settled or published and its grant is not "
+            f"released; its target stays blocked until an operator has "
+            f"reconciled the target's effects, and ending the attempt does "
+            f"not release it. " + temp_space_ledger.integration_exit_said(exits), exits)
+    verdict = temp_space_ledger.verdict_of(jobs, attempt_id)
+    if verdict != "within":
+        # Round 4 (G3a): "no command is needed" is carried as an exit too.
+        needed = "the manager measures it on its next read and this settlement is asked again"
+        raise temp_space_ledger.refused(
+            "policy", "denied",
+            f"attempt {name_value(attempt_id)} has no durable final "
+            f"temp-space measurement that says within (the Job store "
+            f"holds {name_value(verdict)}), so its result is not settled "
+            f"or published and its grant stays live. No command is "
+            f"needed: " + needed, temp_space_ledger.automatic_exits("no command is needed: " + needed))
+    return verdict
+
+
 def integrate_next(store, manager, jobs, authority, port, *,
                    canonical_target_id, entry_id, profile, lease_id, attempt_id,
                    launch_root, workspace_group):
@@ -393,17 +451,23 @@ def integrate_next(store, manager, jobs, authority, port, *,
                canonical_target_id=canonical_target_id, entry_id=entry_id,
                fence=fence)
     port.run(delivery, assignment)
-    return settle_observed(store, manager, delivery, assignment)
+    return settle_observed(store, manager, delivery, assignment, jobs=jobs)
 
 
-def settle_observed(store, manager, delivery, assignment):
+def settle_observed(store, manager, delivery, assignment, *, jobs):
     """Read what the attempt left behind and give it the verb it earned.
 
     SEPARATE FROM THE START, because a restart has to be able to reach it
     without starting anything: the delivery is on disk, the grant is in the
     coordinator, and neither needs the process that made them. `adopt_delivery`
     is how a later incarnation gets the typed delivery back.
+
+    05R: `jobs` IS REQUIRED, because a settlement is recorded only behind the
+    Job store's final temp-space measurement of the attempt (`_measured`).
+    Every caller holds the Job store; one that could omit it would be a
+    settlement path with one proof fewer.
     """
+    boundaries.capability(getattr(jobs, "_connection", None), "the Job store")
     composed = runtime._owned_assignment(assignment)
     seen = runtime.observed_delivery(delivery, composed)
     entry_id = composed["entry_id"]
@@ -482,11 +546,14 @@ def settle_observed(store, manager, delivery, assignment):
         return {"outcome": "held", "entry": entry_id, "assignment": composed,
                 "observed": seen}
 
-    # BOTH REMAINING OUTCOMES SETTLE, so both are behind the two proofs.
+    # BOTH REMAINING OUTCOMES SETTLE, so both are behind the three proofs:
+    # the live grant, the stopped runtime and (05R) the manager's durable
+    # final temp-space measurement of what that runtime wrote.
     live_grant(store, lease_id=lease_id,
                canonical_target_id=canonical_target_id, entry_id=entry_id,
                fence=fence)
     _quiescent(manager, composed["attempt_id"])
+    _measured(jobs, composed["attempt_id"])
 
     if result["outcome"] == "refused":
         # ORDINARY PRE-MUTATION REFUSAL. The candidate is not integrable, the

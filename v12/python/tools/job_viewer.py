@@ -278,6 +278,8 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
     lines.extend(summary(snapshot.document or {}))
     # 05J round 9 (A7): open temp-space remainders no selected stage carries.
     lines.extend(job_observation.temp_space_unattached_lines(snapshot.document or {}))
+    # 05S: refused recoveries of never-started attempts that still hold a reservation.
+    lines.extend(job_observation.temp_space_unstarted_lines(snapshot.document or {}))
     # 03L: one row per Job, its current Run; earlier Runs are named under it.
     jobs, earlier = job_archive.current_runs(job_archive.select(snapshot.document or {}, (snapshot.document or {}).get("archive_filter", "visible")))
     if (snapshot.document or {}).get("project_filter"):

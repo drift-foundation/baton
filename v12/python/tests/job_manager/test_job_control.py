@@ -997,6 +997,277 @@ class NoSuccessorThroughAFreshAttempt(fresh.FreshAttemptCase):
         self.assertIsNone(fresh.fresh_attempt_of(self.jobs, fresh.FRESH))
 
 
+class TheResumeAllowance(ControlCase):
+    """Job 05K, owner ruling 2026-12-16 (review r3 F1). A discarded resume and
+    its fresh successor each have the full provider-turn bound; the stage and
+    Job walls of a Job admitted under `resume-allowance/1` move by one such
+    attempt plus the cleanup reserve for each. A Job whose control was
+    admitted before the policy keeps exactly its frozen limits and is never
+    offered a resume. A discarded resume is neither a correction round nor a
+    no-progress attempt, and it opens exactly one successor."""
+
+    EACH = 3600 + 120
+
+    def abandon(self, custody, attempt, reason="the provider refused the resume"):
+        """SIMULATED Worker Manager evidence, at its own record boundary: the
+        manager-made abandonment record of a failed resume (design K). The
+        real record, declaration and restore are exercised end to end in
+        `tests.tools.test_provider_resume`; this fixture's control store
+        holds no attempt, runtime or line."""
+        from baton_v12.worker_manager import session_continuity
+        return session_continuity._write(custody, session_continuity.ABANDON_KIND, attempt, {
+            "schema": session_continuity.ABANDON_SCHEMA, "attempt_id": attempt, "requested": "session-one",
+            "reason": reason, "declaration": session_continuity.DISCARDED + reason,
+            "session_record_digest": "sha256:" + "0" * 64})
+
+    def restored(self, completed=True, never_started=False):
+        """SIMULATED: whether the Worker Manager's restore of the abandoned
+        correction's line is complete (`abandoned_correction_of`), and
+        (round 9) whether the attempt was instead settled as never started
+        (`intake.unstarted_settlement_of`), which returns its line untouched."""
+        from contextlib import ExitStack
+        from unittest import mock
+        from baton_v12.worker_manager import attempts, intake, review_cycles
+        stack = ExitStack()
+        stack.enter_context(mock.patch.object(attempts, "assignment_of", return_value={"generation": 1}))
+        stack.enter_context(mock.patch.object(review_cycles, "abandoned_correction_of",
+                                              return_value={"state": "correction-ready"} if completed else None))
+        stack.enter_context(mock.patch.object(intake, "unstarted_settlement_of",
+                                              return_value={"ended_before_start": True} if never_started else None))
+        return stack
+
+    def discarded(self, seconds=100):
+        """The live implementation attempt's resume, discarded by its owner."""
+        from baton_v12.job_manager import episodes
+        custody = self.control()
+        live = live_of(self.jobs, "job-a/implementation")
+        # As the composition does (review r4 F1): the allowance is reserved
+        # BEFORE the resume is decided, and reconciled once at the ending.
+        job_control.reserve_resume(self.jobs, "job-a", "job-a/implementation", live["attempt_id"])
+        self.abandon(custody, live["attempt_id"])
+        self.instants.append(at(seconds))
+        with self.restored():
+            ended = episodes.discard_resumed(self.jobs, custody, stage_id="job-a/implementation",
+                                             attempt_id=live["attempt_id"])
+        job_control.reconcile_resume(self.jobs, live["attempt_id"], job_control.RESUME_CONSUMED)
+        return custody, live, ended
+
+    def test_the_allowance_is_reserved_before_the_resume_and_reconciled_exactly_once(self):
+        """Review r4 F1."""
+        self.submit()
+        self.acts.settled = at(100)
+        self.tick(100)
+        stage, moved = "job-a/implementation", lambda held: (held["stages"][0]["deadline_at"], held["job"]["deadline_at"])
+        plain = (at(100 + STAGE_SECONDS), at(JOB_SECONDS))
+        extended = (at(100 + STAGE_SECONDS + self.EACH), at(JOB_SECONDS + self.EACH))
+        live = live_of(self.jobs, stage)
+        self.assertEqual(moved(self.evaluation(seconds=100)), plain)
+        self.assertIsNone(job_control.resume_reservation_in(self.jobs._connection, live["attempt_id"]))
+        self.assertIsNone(job_control.reconcile_resume(self.jobs, live["attempt_id"], job_control.RESUME_CONSUMED),
+                          "nothing reserved, nothing reconciled")
+        # RESERVED: both walls already cover the successor, before the resume
+        # is decided and long before it could be discarded.
+        self.assertTrue(job_control.reserve_resume(self.jobs, "job-a", stage, live["attempt_id"]))
+        self.assertTrue(job_control.reserve_resume(self.jobs, "job-a", stage, live["attempt_id"]), "a replay")
+        self.assertEqual(self.operations(job_control.RESUME_RESERVATION_KIND), 1)
+        self.assertEqual(job_control.resume_reservation_in(self.jobs._connection, live["attempt_id"])["outcome"], None)
+        self.assertEqual(moved(self.evaluation(seconds=101)), extended)
+        # RELEASED by an ending that is not a discard: the walls return. The
+        # first reconciliation stands whatever a later call says.
+        end_episode(self.jobs, live, "superseded-by-correction", 200)
+        self.assertEqual(moved(self.evaluation(seconds=200)), plain,
+                         "an unreconciled reservation is read from its episode's own ending")
+        first = job_control.reconcile_resume(self.jobs, live["attempt_id"], job_control.RESUME_RELEASED)
+        self.assertEqual(job_control.reconcile_resume(self.jobs, live["attempt_id"], job_control.RESUME_CONSUMED), first)
+        self.assertEqual(first["outcome"], "released")
+        self.assertEqual(self.operations(job_control.RESUME_RECONCILED_KIND), 1)
+        self.assertEqual(moved(self.evaluation(seconds=201)), plain)
+        with self.assertRaises(ContractRefusal):
+            job_control.reconcile_resume(self.jobs, live["attempt_id"], "spent")
+
+    def test_a_discard_consumes_its_reservation_once_even_if_the_manager_dies_before_recording_it(self):
+        from baton_v12.job_manager import episodes
+        self.submit()
+        self.acts.settled = at(100)
+        self.tick(100)
+        custody, live = self.control(), live_of(self.jobs, "job-a/implementation")
+        job_control.reserve_resume(self.jobs, "job-a", "job-a/implementation", live["attempt_id"])
+        self.abandon(custody, live["attempt_id"])
+        self.instants.append(at(150))
+        with self.restored():
+            episodes.discard_resumed(self.jobs, custody, stage_id="job-a/implementation", attempt_id=live["attempt_id"])
+        # The manager died here: the ending is committed, the reconciliation
+        # is not. The walls are the same before and after it is recorded.
+        expected = (at(100 + STAGE_SECONDS + self.EACH), at(JOB_SECONDS + self.EACH))
+        for _ in range(2):
+            held = self.evaluation(seconds=160)
+            self.assertEqual((held["stages"][0]["deadline_at"], held["job"]["deadline_at"]), expected)
+            job_control.reconcile_resume(self.jobs, live["attempt_id"], job_control.RESUME_CONSUMED)
+        self.assertEqual(job_control.resume_reservation_in(self.jobs._connection, live["attempt_id"])["outcome"], "consumed")
+        self.assertEqual(self.operations(job_control.RESUME_RECONCILED_KIND), 1)
+
+    def test_the_successor_of_a_discarded_resume_is_outside_the_streak_whatever_its_ending(self):
+        """Review r4 F1 (DESIGN section 9): neither the discarded resume nor
+        the fresh attempt that replaces it counts toward SCH-3c."""
+        from baton_v12.job_manager import cost_tier
+        self.submit()
+        self.tick(0)
+        stage = {"job_id": "job-a", "stage_id": "job-a/implementation"}
+        end_episode(self.jobs, live_of(self.jobs, "job-a/implementation"), "abandoned-after-restart", 1)
+        self.tick(1)
+        self.assertEqual(cost_tier.streak(self.jobs, stage, 1)[0], 1)
+        self.discarded(seconds=2)
+        self.tick(3)
+        successor = live_of(self.jobs, "job-a/implementation")
+        self.assertEqual(cost_tier.streak(self.jobs, stage, 1)[0], 1, "live successor")
+        # Its ending WITHOUT a candidate does not grow the streak ...
+        end_episode(self.jobs, successor, "abandoned-after-restart", 4)
+        self.assertEqual(cost_tier.streak(self.jobs, stage, 1)[0], 1)
+        # ... and the attempt after it counts again, as any other.
+        self.tick(5)
+        end_episode(self.jobs, live_of(self.jobs, "job-a/implementation"), "abandoned-after-restart", 6)
+        self.assertEqual(cost_tier.streak(self.jobs, stage, 1)[0], 2)
+
+    def test_a_new_admission_records_the_policy_beside_an_unchanged_control(self):
+        self.submit()
+        held = job_control.resume_allowance_in(self.jobs._connection, "job-a")
+        self.assertEqual(held, {"job_id": "job-a", "policy": "resume-allowance/1",
+                                "seconds_per_discarded_resume": self.EACH})
+        self.assertTrue(job_control.resume_permitted(self.jobs, "job-a"))
+        # The control record is the one every earlier build wrote: its
+        # members, its numbers and its one journal row are unchanged.
+        control = job_control.control_of(self.jobs, "job-a")
+        self.assertEqual(sorted(control["resolved"]), sorted(
+            ("profile", "units") + job_control.PROFILE_MEMBERS))
+        self.assertEqual((control["resolved"]["stage_seconds"], control["resolved"]["job_seconds"]),
+                         (STAGE_SECONDS, JOB_SECONDS))
+        self.assertEqual(self.operations("job.control"), 1)
+        self.assertEqual(self.operations(job_control.RESUME_ALLOWANCE_KIND), 1)
+
+    def test_a_discarded_resume_moves_both_walls_and_opens_exactly_one_successor(self):
+        from baton_v12.job_manager import cost_tier, episodes
+        self.submit()
+        self.acts.settled = at(100)
+        self.tick(100)
+        before = self.evaluation(seconds=100)
+        custody, live, ended = self.discarded()
+        self.assertEqual((ended["ended_state"], ended["attempt_id"]), ("resume-discarded", live["attempt_id"]))
+        self.acts.settled = at(3000)
+        report = self.tick(3000)
+        self.assertEqual(len(report["replaced"]), 1)
+        successor = live_of(self.jobs, "job-a/implementation")
+        self.assertEqual(successor["episode"], live["episode"] + 1)
+        # Exactly one: a replay answers the committed ending and later sweeps
+        # open nothing more.
+        self.assertEqual(episodes.discard_resumed(self.jobs, custody, stage_id="job-a/implementation",
+                                                  attempt_id=live["attempt_id"]), ended)
+        self.assertEqual(self.tick(3001)["replaced"], [])
+        self.assertEqual(live_of(self.jobs, "job-a/implementation")["episode"], successor["episode"])
+        held = self.evaluation(seconds=3001)
+        self.assertEqual(held["stages"][0]["origin"], at(100))
+        self.assertEqual(held["stages"][0]["deadline_at"], at(100 + STAGE_SECONDS + self.EACH))
+        self.assertEqual(held["job"]["deadline_at"], at(JOB_SECONDS + self.EACH))
+        self.assertEqual(before["stages"][0]["deadline_at"], at(100 + STAGE_SECONDS))
+        # Not a correction round, and not a no-progress attempt.
+        self.assertEqual(job_control.rounds_used_in(self.jobs._connection, "job-a"), 0)
+        self.assertEqual(cost_tier.streak(self.jobs, {"job_id": "job-a", "stage_id": "job-a/implementation"}, 1),
+                         (0, False, []))
+
+    def test_a_discarded_resume_neither_grows_nor_resets_a_streak(self):
+        from baton_v12.job_manager import cost_tier
+        self.submit()
+        self.tick(0)
+        stage = {"job_id": "job-a", "stage_id": "job-a/implementation"}
+        end_episode(self.jobs, live_of(self.jobs, "job-a/implementation"), "abandoned-after-restart", 1)
+        self.tick(1)
+        self.assertEqual(cost_tier.streak(self.jobs, stage, 1)[0], 1)
+        self.discarded(seconds=2)
+        self.assertEqual(cost_tier.streak(self.jobs, stage, 1)[0], 1)
+
+    def test_a_control_admitted_before_the_policy_keeps_its_frozen_limits(self):
+        self.submit()
+        # The store as a build before 05K left it: the control, no allowance.
+        self.jobs._connection.execute("DELETE FROM operations WHERE kind = ?", (job_control.RESUME_ALLOWANCE_KIND,))
+        self.jobs._connection.commit()
+        self.assertIsNone(job_control.resume_allowance_in(self.jobs._connection, "job-a"))
+        self.assertFalse(job_control.resume_permitted(self.jobs, "job-a"))
+        self.acts.settled = at(100)
+        self.tick(100)
+        live = live_of(self.jobs, "job-a/implementation")
+        # Review r4 F1: nothing is reserved, so no resume is decided.
+        self.assertFalse(job_control.reserve_resume(self.jobs, "job-a", "job-a/implementation", live["attempt_id"]))
+        self.assertEqual(self.operations(job_control.RESUME_RESERVATION_KIND), 0)
+        self.discarded()
+        held = self.evaluation(seconds=200)
+        self.assertEqual(held["stages"][0]["deadline_at"], at(100 + STAGE_SECONDS))
+        self.assertEqual(held["job"]["deadline_at"], at(JOB_SECONDS))
+
+    def test_a_frozen_run_is_decided_fresh_and_an_uncontrolled_one_may_resume(self):
+        from baton_v12.worker_manager import session_continuity
+        from tests.manager import provider_fixtures
+        submit(self.jobs, submission())
+        self.assertIsNone(job_control.control_of(self.jobs, "job-a"))
+        self.assertTrue(job_control.resume_permitted(self.jobs, "job-a"))
+        custody = self.control()
+        delivery = provider_fixtures.delivery(attempt="attempt-two")
+        decided = session_continuity.decide(custody, delivery=delivery, phase="implementation",
+                                            names=["attempt-one"], frozen="allowance frozen before 05K")
+        self.assertEqual((decided["mode"], decided["reason"], decided["from_attempt"]),
+                         ("fresh", "allowance frozen before 05K", "attempt-one"))
+        self.assertEqual(session_continuity.decision_of(custody, "attempt-two"), decided)
+
+    def test_an_attempt_that_owes_no_successor_ends_nothing(self):
+        from baton_v12.job_manager import episodes
+        self.submit()
+        self.tick(0)
+        custody = self.control()
+        live = live_of(self.jobs, "job-a/implementation")
+        self.assertIsNone(episodes.discard_resumed(self.jobs, custody, stage_id="job-a/implementation",
+                                                   attempt_id=live["attempt_id"]))
+        self.assertEqual(live_of(self.jobs, "job-a/implementation")["attempt_id"], live["attempt_id"])
+
+    def test_an_abandoned_resume_ends_its_episode_only_behind_the_completed_restore(self):
+        """Design K: the successor is granted the line, so the episode is not
+        ended -- and nothing is opened -- until the line is proved restored."""
+        from baton_v12.job_manager import episodes
+        self.submit()
+        self.tick(0)
+        custody = self.control()
+        live = live_of(self.jobs, "job-a/implementation")
+        self.abandon(custody, live["attempt_id"])
+        with self.restored(completed=False), self.assertRaises(ContractRefusal) as refused:
+            episodes.discard_resumed(self.jobs, custody, stage_id="job-a/implementation",
+                                     attempt_id=live["attempt_id"])
+        self.assertIn("Nothing to run", refused.exception.message)
+        self.assertEqual(live_of(self.jobs, "job-a/implementation")["attempt_id"], live["attempt_id"])
+        self.assertEqual(self.tick(1)["replaced"], [])
+        with self.restored():
+            ended = episodes.discard_resumed(self.jobs, custody, stage_id="job-a/implementation",
+                                             attempt_id=live["attempt_id"])
+        self.assertEqual(ended["ended_state"], "resume-discarded")
+        self.assertEqual(len(self.tick(2)["replaced"]), 1)
+
+    def test_an_interrupted_resume_that_never_started_ends_its_episode_behind_its_never_started_settlement(self):
+        """Round 9: a resume whose manager died before the attempt started
+        has no restore to wait for -- nothing ran over the line. Its
+        committed never-started settlement is what lets the episode end,
+        and exactly one successor is opened."""
+        from baton_v12.job_manager import episodes
+        self.submit()
+        self.tick(0)
+        custody = self.control()
+        live = live_of(self.jobs, "job-a/implementation")
+        self.abandon(custody, live["attempt_id"], reason="interrupted by restart")
+        with self.restored(completed=False), self.assertRaises(ContractRefusal):
+            episodes.discard_resumed(self.jobs, custody, stage_id="job-a/implementation", attempt_id=live["attempt_id"])
+        with self.restored(completed=False, never_started=True):
+            ended = episodes.discard_resumed(self.jobs, custody, stage_id="job-a/implementation",
+                                             attempt_id=live["attempt_id"])
+        self.assertEqual(ended["ended_state"], "resume-discarded")
+        self.assertEqual(len(self.tick(1)["replaced"]), 1)
+        self.assertEqual(self.tick(2)["replaced"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
 

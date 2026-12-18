@@ -112,18 +112,35 @@ def _inflight_path(place):
     return place + ".broker-inflight"
 
 
-def _mark_inflight(place):
-    handle = os.open(_inflight_path(place), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+# Job 06F: `dir_fd`, here and below, is the account directory (or broker root) `access_only` opened once; `place`
+# is then a name in it, so no link moved meanwhile can lead any step to another directory.
+def _mark_inflight(place, *, dir_fd=None):
+    handle = os.open(_inflight_path(place), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
     try:
         os.fsync(handle)
     finally:
         os.close(handle)
-    _fsync_directory(os.path.dirname(place))
+    _fsync_parent(place, dir_fd)
 
 
-def _clear_inflight(place):
-    os.unlink(_inflight_path(place))
-    _fsync_directory(os.path.dirname(place))
+def _clear_inflight(place, *, dir_fd=None):
+    os.unlink(_inflight_path(place), dir_fd=dir_fd)
+    _fsync_parent(place, dir_fd)
+
+
+def _present(place, *, dir_fd=None):
+    try:
+        os.stat(place, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _fsync_parent(place, dir_fd):
+    if dir_fd is None:
+        _fsync_directory(os.path.dirname(place))
+    else:
+        os.fsync(dir_fd)
 
 
 def _fsync_directory(directory):
@@ -134,9 +151,9 @@ def _fsync_directory(directory):
         os.close(parent)
 
 
-def _read_locked_source(place):
+def _read_locked_source(place, *, dir_fd=None):
     try:
-        handle = os.open(place, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        handle = os.open(place, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=dir_fd)
     except OSError as failure:
         raise BrokerRefusal(f"the broker source could not be opened ({type(failure).__name__})") from None
     try:
@@ -155,12 +172,12 @@ def _read_locked_source(place):
         os.close(handle)
 
 
-def _write_source(place, document):
+def _write_source(place, document, *, dir_fd=None):
     """Atomic same-directory replacement at mode 0600; the old file is whole until rename."""
     payload = json.dumps(document, indent=2).encode("utf-8")
     directory = os.path.dirname(place)
     temporary = os.path.join(directory, "." + os.path.basename(place) + ".broker-" + os.urandom(8).hex())
-    handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
     try:
         try:
             os.fchmod(handle, 0o600)
@@ -170,14 +187,14 @@ def _write_source(place, document):
             os.fsync(handle)
         finally:
             os.close(handle)
-        os.replace(temporary, place)
+        os.replace(temporary, place, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
         try:
-            os.unlink(temporary)
+            os.unlink(temporary, dir_fd=dir_fd)
         except FileNotFoundError:
             pass
         raise
-    _fsync_directory(directory)
+    _fsync_parent(place, dir_fd)
 
 
 def _unique(pairs):
@@ -244,10 +261,10 @@ def root_of_source(place):
     return os.path.dirname(account)
 
 
-def read_contract(root):
+def read_contract(root, *, dir_fd=None):
     """(version, compatible_with) of a root; (1, 1) when it has no contract file. Never writes."""
     try:
-        handle = os.open(os.path.join(root, CONTRACT_FILE), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        handle = os.open(os.path.join(root, CONTRACT_FILE), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=dir_fd)
     except FileNotFoundError:
         return 1, 1
     except OSError as failure:
@@ -271,21 +288,25 @@ def read_contract(root):
 
 
 def _contract_fix(compatible):
+    # 061 (review r4; owner ruling 2026-12-17): THE RULING, NOT AN UPGRADE COMMAND. This is read by a release
+    # team's installed bundle, which has no checkout and no in-place upgrade; it used to print the source `deploy`.
     return (f"the broker root requires broker contract {compatible} or newer and this release implements "
-            f"{BROKER_CONTRACT_VERSION}; nothing was read or written. Upgrade this instance to a release whose "
-            f"broker contract is at least {compatible}: `just releases` lists each release's contract, then "
-            f"`just deploy <instance> <version>`")
+            f"{BROKER_CONTRACT_VERSION}; nothing was read or written. The fix is a release whose broker contract is "
+            f"at least {compatible}. No command upgrades a release installation in place (owner ruling 2026-12-17): "
+            "a team moves to a later release by exporting its Jobs and loading them into a fresh installation of "
+            "that release (`job export`, then `job load`; Job 06C), and those two commands are not built yet. Do "
+            "not move or copy the instance directory to make the new one; its records hold absolute paths")
 
 
-def check_contract(root):
+def check_contract(root, *, dir_fd=None):
     """Refuse a root written by a newer, incompatible contract; answer (version, compatible_with)."""
-    version, compatible = read_contract(root)
+    version, compatible = read_contract(root, dir_fd=dir_fd)
     if compatible > BROKER_CONTRACT_VERSION:
         raise ContractRefusal(_contract_fix(compatible))
     return version, compatible
 
 
-def stamp_contract(root):
+def stamp_contract(root, *, dir_fd=None):
     """Record this release's contract in the root before it writes a source there.
 
     Only ever raises `version` (and `compatible_with` to at least this release's
@@ -293,14 +314,14 @@ def stamp_contract(root):
     replacement under the root's own lock, so concurrent stampers serialize.
     """
     place = os.path.join(root, CONTRACT_FILE)
-    lock = os.open(place + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    lock = os.open(place + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        version, compatible = check_contract(root)
-        absent = not os.path.lexists(place)
+        version, compatible = check_contract(root, dir_fd=dir_fd)
+        absent = not _present(place, dir_fd=dir_fd)
         if absent or version < BROKER_CONTRACT_VERSION or compatible < BROKER_CONTRACT_COMPATIBLE:
             _write_source(place, {"schema": CONTRACT_SCHEMA, "version": max(version, BROKER_CONTRACT_VERSION),
-                                  "compatible_with": max(compatible, BROKER_CONTRACT_COMPATIBLE)})
+                                  "compatible_with": max(compatible, BROKER_CONTRACT_COMPATIBLE)}, dir_fd=dir_fd)
     finally:
         os.close(lock)
 
@@ -439,7 +460,13 @@ class HttpRefresher:
         self.opener = opener or urllib.request.urlopen
 
     def __call__(self, *, token_endpoint, client_id, refresh_token, scope=None):
-        if type(token_endpoint) is not str or not token_endpoint.startswith("https://"):
+        try:
+            from tools import user_credentials
+        except ImportError:                                # run as a script
+            import user_credentials
+        if isinstance(user_credentials.examine("endpoint", token_endpoint, "a broker token endpoint"), user_credentials.Hold):
+            # Job 06F round 5 (class A): examined by the one examination, so one that does not parse is refused here
+            # instead of raising in the request below.
             _refuse("a broker token endpoint is an https URL")
         fields = {"grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": client_id}
         if scope is not None:
@@ -480,7 +507,8 @@ class HttpRefresher:
 # -- the broker -------------------------------------------------------------------
 
 
-def access_only(place, *, format, min_validity_seconds, refresher, token_endpoint, client_id, clock=None, root=None):
+def access_only(place, *, format, min_validity_seconds, refresher, token_endpoint, client_id, clock=None, root=None,
+                proved=None):
     """The access-only derivative of ONE account's source, refreshing it first if needed.
 
     Under an exclusive lock on the source's sibling lock file: re-read the
@@ -501,43 +529,82 @@ def access_only(place, *, format, min_validity_seconds, refresher, token_endpoin
     broker root, else the root of a <root>/<account>/<file> source. A root
     whose contract this release does not implement is refused before the
     source is opened; a refresh stamps this release's contract first.
+
+    ONE OPEN (Job 06F). The broker root and the account directory in it are
+    opened once, and the contract, lock, marker, source and every write go
+    through those descriptors, so a path that leads elsewhere a moment later
+    changes nothing. `proved`, when given, is asked with the two directories
+    actually opened (each a descriptor, or the `OSError` its open raised; the
+    root None when there is none) before the contract is read or anything in
+    the account directory is read or created; it examines them and may refuse.
     """
     clock = (lambda: time.time()) if clock is None else clock
     root = root_of_source(place) if root is None else root
-    if root is not None:
-        check_contract(root)
+    directory, name = os.path.split(place)
+    opened = []
+
+    def hold(path, dir_fd=None):
+        opened.append(os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=dir_fd))
+        return opened[-1]
+
+    try:
+        root_fd = account_fd = failed = None
+        try:
+            root_fd = None if root is None else hold(root)
+            within = root is not None and os.path.dirname(directory) == os.fspath(root)
+            account_fd = hold(os.path.basename(directory), root_fd) if within else hold(directory)
+        except OSError as failure:
+            # A root that could not be opened has no account directory either: the failure stands for both.
+            failed = failure
+        # Round 3 (C-b): the directories actually opened are proven BEFORE the root's contract is asked, so a root
+        # put in place of the admitted one is the hold it is, whatever its contract says.
+        if proved is not None:
+            proved(failed if root is not None and root_fd is None else root_fd, failed if account_fd is None else account_fd)
+        if failed is not None:
+            raise failed
+        if root_fd is not None:
+            check_contract(".", dir_fd=root_fd)
+        return _derived(name, account_fd, root_fd, format=format, min_validity_seconds=min_validity_seconds, refresher=refresher,
+                        token_endpoint=token_endpoint, client_id=client_id, clock=clock)
+    finally:
+        for handle in opened:
+            os.close(handle)
+
+
+def _derived(place, dir_fd, root_fd, *, format, min_validity_seconds, refresher, token_endpoint, client_id, clock):
+    """`access_only` of the source named `place` in the account directory held open as `dir_fd`."""
     shape = _SHAPES.get(format)
     if shape is None:
         _refuse("unsupported broker credential format")
     if type(min_validity_seconds) is not int or min_validity_seconds <= 0:
         _refuse("a broker minimum validity is a positive whole number of seconds")
-    lock = os.open(_lock_path(place), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    lock = os.open(_lock_path(place), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if os.path.lexists(_inflight_path(place)):
+        if _present(_inflight_path(place), dir_fd=dir_fd):
             # A previous refresh ended between the grant and storing its answer.
             _refuse(RELOGIN)
-        document = _parse(_read_locked_source(place))
+        document = _parse(_read_locked_source(place, dir_fd=dir_fd))
         now = clock()
         if shape.remaining(document, now) < min_validity_seconds + MIN_REFRESH_MARGIN_SECONDS:
             # THE GRANT SPENDS THE STORED REFRESH TOKEN. The marker is durable
             # before the request and cleared only once the newest refresh token
             # is durable (or the provider definitely refused), so a crash in
             # between ends in RELOGIN instead of a reuse revocation.
-            if root is not None:
+            if root_fd is not None:
                 try:
-                    stamp_contract(root)
+                    stamp_contract(".", dir_fd=root_fd)
                 except OSError as failure:
                     raise BrokerRefusal(f"the broker root contract could not be recorded ({type(failure).__name__}); "
                                         f"nothing was refreshed") from None
-            _mark_inflight(place)
+            _mark_inflight(place, dir_fd=dir_fd)
             try:
                 answer = refresher(token_endpoint=token_endpoint, client_id=client_id,
                                    refresh_token=shape.refresh_token(document), scope=shape.request_scope(document))
             except RefreshUncertain:
                 raise BrokerRefusal(RELOGIN) from None
             except BrokerRefusal:
-                _clear_inflight(place)
+                _clear_inflight(place, dir_fd=dir_fd)
                 raise
             # STORE THE NEWEST REFRESH TOKEN FIRST, before any validation of the
             # rest of the answer can refuse.
@@ -552,11 +619,11 @@ def access_only(place, *, format, min_validity_seconds, refresher, token_endpoin
                     # Unusable rotation: the stored token may be spent.
                     raise BrokerRefusal(RELOGIN) from None
                 document = shape.with_refresh_token(document, rotated_token)
-                _write_source(place, document)
-            _clear_inflight(place)
+                _write_source(place, document, dir_fd=dir_fd)
+            _clear_inflight(place, dir_fd=dir_fd)
             now = clock()
             document = shape.rotated(document, answer, now)
-            _write_source(place, document)
+            _write_source(place, document, dir_fd=dir_fd)
             if shape.remaining(document, now) < min_validity_seconds:
                 _refuse("the refreshed access token does not outlive the minimum worker validity")
         derivative = shape.derivative(document)

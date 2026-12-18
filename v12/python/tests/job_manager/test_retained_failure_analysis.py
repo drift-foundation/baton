@@ -372,6 +372,17 @@ class AnalysisCase(driver.ReviewResultCase):
                 locator="file://" + scratch))
         return held
 
+    def finished(self, attempt_id):
+        """AN ANALYSIS ATTEMPT WHOSE ENDING IS FINISHED, as the worker's own
+        ending leaves it: the runtime observed stopped (`completed`) AND the
+        cleanup axis terminal. 05S round 7: the one give-up funnel
+        (`failure_analysis.given_up`) decides nothing over an ending that is
+        still being settled, so a fixture that froze a result and left the
+        cleanup `pending` would be describing an attempt mid-ending."""
+        self.completed(attempt_id)
+        self.control._connection.execute(
+            "UPDATE attempts SET cleanup = 'complete' WHERE runtime_attempt_id = ?", (attempt_id,))
+
     def analysed_attempt(self, number=1, *, report=None, outputs=None,
                          participant=ANALYST, partial=True,
                          disposition="completed", attempt_id=None):
@@ -390,7 +401,7 @@ class AnalysisCase(driver.ReviewResultCase):
                       else f"analysis-attempt-{number}")
         self.attempt(attempt_id, number, participant,
                      f"analysis-principal-{number}")
-        self.completed(attempt_id)
+        self.finished(attempt_id)
         held = (self.analysis_outputs(attempt_id, report=report,
                                       partial=partial)
                 if outputs is None else outputs)
@@ -2077,7 +2088,7 @@ class ReplayAnalyst:
             return None
         report = self.report if self.report is not None else analysis_report(
             document["failure_key"], failure_analysis.input_digest(document))
-        self.case.completed(attempt_id)
+        self.case.finished(attempt_id)
         self.case._frozen(
             attempt_id, disposition=self.disposition,
             outputs=(self.outputs if self.outputs is not None
@@ -2713,10 +2724,18 @@ class TheProductionPassMutatesNothingItReads(ProductionCase):
                             kind="git-change-proposal", content=content,
                             metadata={}, locator="file://" + tree)],
             participant=ANALYST, generation=9, result_id="result-mutating")
+        # 05S round 7 (owner 2026-12-17): STILL NEVER READ AS A REPORT, and no
+        # longer refused on every tick for ever: a completed analysis with no
+        # valid report is given up through the one funnel, as the finite
+        # ending `analysis-failed`, with the refusal as its cause.
         report = self.tick(LATER)
         self.assertEqual(self.analysed(report),
-                         [("deliver", "refused", "policy")])
-        self.assertIsNone(failure_analysis.owner_item_of(self.jobs, key))
+                         [("deliver", "delivered", "analysis-failed")])
+        item = failure_analysis.owner_item_of(self.jobs, key)
+        self.assertEqual((item["outcome"], item["report_digest"]), ("analysis-failed", None))
+        self.assertTrue(item["why"].startswith("its report is missing or malformed: the frozen analysis result carries 'proposal'"), item["why"])
+        self.assertIsNone(failure_analysis.report_of(self.jobs, key))
+        self.assertEqual(self.analysed(self.tick(LATER)), [])
 
 
 class NoRecursiveAnalysisIsReachableFromTheTick(ProductionCase):

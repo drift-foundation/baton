@@ -44,7 +44,7 @@ from .store import job_signature
 
 __all__ = ["CORRECT_KIND", "CORRECTION_DISPOSITION", "EXCLUSION_ENDING",
            "OPEN_KIND", "END_KIND", "RESTART_KIND",
-           "advance_correction", "attempting", "correction_operation_id",
+           "advance_correction", "attempting", "correction_operation_id", "discard_resumed",
            "end_episode", "episode_by_offer", "episode_of", "episodes_of",
            "identities", "live_of", "open_next", "open_first",
            "restart_abandoned_correction", "restart_operation_id"]
@@ -276,6 +276,80 @@ def open_next(store, stage_id, ended):
 
     return store.transact(open_operation_id(stage_id, episode), OPEN_KIND,
                           signature, act)
+
+
+RESUME_DISCARD_KIND = "episode.resume-discarded"
+RESUME_ENDING = documents.RESUME_ENDINGS[0]
+
+
+def discard_resumed(store, custody, *, stage_id, attempt_id):
+    """Job 05K: end the live episode whose resumed turn was discarded.
+
+    Owner rulings 2026-12-16 (option C; design K). WHAT AUTHORIZES IT is the
+    Worker Manager's own committed evidence, read through `custody` -- the
+    control store -- and nothing this leaf decides: its abandonment record
+    for this attempt's failed resume (`session_continuity.abandoned_of`) AND
+    the completed restore of the line to the checkpoint the correction was
+    based on (`review_cycles.abandoned_correction_of`) -- or, for a resume
+    whose manager died before the attempt started (round 9), the committed
+    never-started settlement that returned the line untouched
+    (`intake.unstarted_settlement_of`). Both, because the
+    successor this ending lets the sweep open is granted that line: an
+    episode ended before the restore completed would open a writer over
+    whatever the failed resume left. IT OPENS NOTHING: like
+    `restart_abandoned_correction`, ending the episode is the whole act, and
+    the ordinary sweep then opens exactly one successor through `open_next`
+    under the one-live-episode index. No correction round is advanced and
+    none is counted.
+
+    Idempotent by identity (the attempt), guarded by the episode's own
+    liveness in the statement that ends it; a replay after the successor has
+    started answers the committed ending. `None` when no successor is owed:
+    no abandonment was recorded for this attempt."""
+    from ..worker_manager import intake, review_cycles, session_continuity
+    from ..worker_manager.attempts import assignment_of
+    boundaries.identity(attempt_id, "a runtime attempt id")
+    if session_continuity.abandoned_of(custody, attempt_id) is None:
+        return None
+    operation_id = RESUME_DISCARD_KIND + ":" + attempt_id
+    operands = {"stage_id": stage_id, "attempt_id": attempt_id, "state": RESUME_ENDING}
+    signature = job_signature(RESUME_DISCARD_KIND, operands)
+    found, recorded = store.replay(operation_id, signature, kind=RESUME_DISCARD_KIND)
+    if found:
+        return recorded
+    if review_cycles.abandoned_correction_of(
+            custody, attempt_id=attempt_id, generation=assignment_of(custody, attempt_id)["generation"]) is None \
+            and intake.unstarted_settlement_of(custody, attempt_id=attempt_id) is None:
+        raise ContractRefusal(
+            "refused", "precondition",
+            f"attempt {name_value(attempt_id)}'s resume was discarded and its line is not yet "
+            f"restored to the checkpoint the correction was based on; the episode ends, and its "
+            f"fresh successor is opened, only over the restored line. Nothing to run: the manager "
+            f"finishes the restore and asks again on its next tick")
+    live = live_of(store, stage_id)
+    if live is None or live["attempt_id"] != attempt_id:
+        raise ContractRefusal(
+            "refused", "precondition",
+            f"stage {name_value(stage_id)} is not live on attempt {name_value(attempt_id)}; "
+            f"a discarded resume ends its own episode and never a different or later one")
+
+    def act(connection):
+        ended_at = store._now()
+        changed = connection.execute(
+            "UPDATE episodes SET ended_state = ?, ended_revision = ?, ended_at = ? "
+            "WHERE stage_id = ? AND episode = ? AND attempt_id = ? AND ended_state IS NULL",
+            (RESUME_ENDING, live["episode"] + 1, ended_at, stage_id, live["episode"], attempt_id)).rowcount
+        if changed != 1:
+            raise ContractRefusal(
+                "refused", "precondition",
+                f"episode {live['episode']} of stage {name_value(stage_id)} stopped being live "
+                f"inside this transaction; a discarded resume ends the episode it observed")
+        return documents.stage_episode(
+            stage_id=stage_id, episode=live["episode"], offer_id=live["offer_id"],
+            attempt_id=attempt_id, opened_at=live["opened_at"], incarnation=live["incarnation"],
+            ended_state=RESUME_ENDING, ended_revision=live["episode"] + 1, ended_at=ended_at)
+
+    return store.transact(operation_id, RESUME_DISCARD_KIND, signature, act)
 
 
 def end_episode(store, episode, state, revision):

@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 
 from baton_v12.authority import Authority, Refusal, claim_signature
 from baton_v12.worker_manager import source_boundary, tokens, workspaces
-from baton_v12.contracts import (ContractRefusal, check_manifest_structure,
+from baton_v12.contracts import (ContractRefusal, MESSAGE_LIMIT, check_manifest_structure,
                                  check_no_durable_secret, digest,
                                  digest_of_bytes, job_input_identity)
 from baton_v12.contracts.errors import label_of
@@ -55,7 +55,7 @@ from baton_v12.worker_manager import (AuthorityPort, DISPOSITIONS,
 from baton_v12.worker_manager import (ControlStore, attempts, boundaries,
                                       credentials, exchange, intake, launch,
                                       source_boundary, workspaces)
-from baton_v12.worker_manager.oci import ENGINES, EnginePort, OciAdapter
+from baton_v12.worker_manager.oci import ENGINES, EnginePort, OciAdapter, _scratch_mount
 
 from tools.user_credentials import SourceRefusal, UserCredentialSources
 
@@ -157,6 +157,7 @@ PUBLICATION_DOCUMENT = "publication.json"
 # Worker Manager's resolver and the adapter both spell.
 from baton_v12.worker_manager.provider_context import CORRECTION_DOCUMENT  # noqa: E402
 from baton_v12.worker_manager.provider_context import CORRECTION_ATTACHMENTS_DOCUMENT  # noqa: E402
+from baton_v12.worker_manager.session_continuity import DOCUMENT as RESUME_DOCUMENT  # noqa: E402
 # The launch role of the deterministic publication worker. Spelled once here
 # because this module's own preflight decides with it; it is the same word the
 # Job manager's publication stage kind and lane carry.
@@ -861,6 +862,12 @@ class _AuthoritySession:
 
     def assignment_of(self, *arguments):
         return self._session.assignment_of(*arguments)
+
+    def job_runs(self, *arguments):
+        """05S round 4 (T1): the Job's Run selection, a read the core Session
+        already carries. `run_replacement.acceptance` asks it before a
+        verifier-directory refusal prints `job replace-run`."""
+        return self._session.job_runs(*arguments)
 
     def cancel(self, *arguments):
         return self._session.cancel(*arguments)
@@ -1922,6 +1929,9 @@ class _SingleWorker:
                 self._published_task(roots["inputs"], name=name, content=content)
             if correction is not None:
                 self._published_task(roots["inputs"], name=CORRECTION_DOCUMENT, content=correction)
+            resume = self._resume_document(stage)
+            if resume is not None:
+                self._published_task(roots["inputs"], name=RESUME_DOCUMENT, content=resume)
             publication = self._publication_document(stage)
             if publication is not None:
                 self._published_task(roots["inputs"],
@@ -1983,6 +1993,11 @@ class _SingleWorker:
         correction = self._correction_document(stage)
         if correction is not None:
             self._proved_task(roots["inputs"], name=CORRECTION_DOCUMENT, content=correction)
+        # Job 05K: a restart proves the decision this root was composed with;
+        # a root composed before 05K has none and its attempt stays fresh.
+        resume = self._resume_document(stage, compose=False)
+        if resume is not None:
+            self._proved_task(roots["inputs"], name=RESUME_DOCUMENT, content=resume)
         publication = self._publication_document(stage)
         if publication is not None:
             self._proved_task(roots["inputs"], name=PUBLICATION_DOCUMENT,
@@ -2014,6 +2029,31 @@ class _SingleWorker:
             return None
         compose = getattr(self.stage, "correction_document_for", None)
         return compose(stage) if compose is not None else None
+
+    def _resume_document(self, stage, *, compose=True):
+        """Job 05K: the best-effort resume decision beside the task, or `None`.
+
+        Asked only of a provider-policy implementation or design worker that
+        serves no legacy provider context. The first composition has the stage
+        owner journal the decision under the attempt; every later read
+        (restart proof, preparation record) replays only the recorded
+        decision, so an input root frozen before 05K -- which has none -- is
+        replayed as the fresh attempt it was, never re-decided or refused."""
+        if stage is None or self.given.get("provider_context") is not None \
+                or self._given_for(stage).get("provider_contract") is None:
+            return None
+        from baton_v12.worker_manager import session_continuity
+        if compose:
+            composer = getattr(self.stage, "resume_document_for", None)
+            if composer is None:
+                return None
+            # The decision is journalled (once) here and read back below, so
+            # the first composition and every replay deliver the same bytes.
+            if composer(stage, self._provider_delivery(stage), home_root=self.given["provider_home_root"],
+                        excluded=self._home_exclusions()) is None:
+                return None
+        held = session_continuity.decision_of(self.control, stage["attempt_id"])
+        return None if held is None else session_continuity.document_bytes(held)
 
     def _composed_correction(self, stage):
         """Job 05H: `(findings document or None, attachment files)` for a
@@ -2320,6 +2360,74 @@ class _SingleWorker:
                     f"attempt: start a new Run", category="refused", code="precondition")
         return temp_space.deliver(self.given["workspace_storage"], scratch,
                                   attempt_id, held["bytes"], held["command"])
+
+    def _verifier_refused(self, stage, refusal):
+        """05S (review r5 finding 7): a missing or invalid verifier directory's
+        refusal, COMPLETED with its exact exit before anything records it: the
+        two installed commands that cancel this attempt's Run and re-run its
+        Job, in the sentence and apart from it (`temp_space_fixes`), or why
+        none can be printed. Any other refusal is answered as it is.
+
+        Round 4 (T1), A PRINTED COMMAND IS ONE `job replace-run` WOULD ACCEPT,
+        BY ITS OWN CHECKS: the pair is put in the sentence only when
+        `run_replacement.acceptance` -- what that command itself refuses on --
+        refuses nothing now. When it refuses, the sentence says that no
+        supported command applies now and why, in that function's words; when
+        it cannot be read, that no command is printed and why. NEITHER ANSWER
+        IS RECORDED AS ONE: the journal takes the pair either way
+        (`temp_space_ledger.verifier_refused`), every status read asks again
+        (`projection.temp_space_exits_now`), and the sentence says so.
+
+        Round 6 (owner 2026-12-17): ALL OF THAT IS A STAGE ATTEMPT'S. A
+        failure analysis or a derived-result judgment is given up instead."""
+        if getattr(refusal, "temp_space_new_run", False) is not True:
+            return refusal
+        if self.given.get("launch_role") == "integration":
+            # rc.11 batch (owner option C, 2026-12-17): AN INTEGRATION ATTEMPT OR
+            # ITS PREPARATION CHILD is ended by the owner, so it states 05R's
+            # remedy (no supported command repairs the delivery), not a new Run.
+            from baton_v12.worker_manager import temp_space
+            return temp_space._for_integration(refusal)
+        if self.judgment_document is not None:
+            # Round 6 (owner 2026-12-17): AN ATTEMPT THAT IS NO PHASE OF A RUN
+            # (a failure analysis, a derived-result judgment) IS GIVEN UP ON
+            # ANY FAILURE, this one included. No command is composed for it,
+            # none is promised and nothing is journalled: the plain cause is
+            # its recorded failure, and the Run it is about is shown FAILED
+            # with that cause and the exits every FAILED Run has.
+            plain = ContractRefusal(refusal.category, refusal.code, getattr(refusal, "temp_space_cause", None) or refusal.message)
+            plain.temp_space_fix, plain.temp_space_new_run = None, False
+            return plain
+        from baton_v12.worker_manager import temp_space
+        owner = self._temp_owner()
+        run = stage.get("job_id")
+        leave = {} if owner is None else owner.new_run(run, stage["attempt_id"], self.session, stage.get("work_id"))
+        fixes = tuple(leave[name] for name in ("cancel", "replace") if leave.get(name))
+        # Round 5: a read that failed is said whether or not the pair could
+        # still be composed; without the pair, status has nothing to evaluate
+        # later, and the sentence says THAT instead of promising it.
+        withheld = (f"{temp_space.VERIFIER_UNREAD} ({leave['unread']})" if leave.get("unread") else None if not fixes else
+                    f"{temp_space.VERIFIER_NO_COMMAND}: {'; and '.join(leave['refusals'])}" if leave.get("refusals") else None)
+        said = (f": run `{fixes[0]}` and, once the Run has ended, `{fixes[1]}`" if fixes else
+                f" ({leave.get('note') or 'no command is printed: this composition has no Job store to name the Run from'})")
+        if withheld is None:
+            completed = ContractRefusal(refusal.category, refusal.code, refusal.message + said)
+        else:
+            again = temp_space.VERIFIER_AGAIN + (f": `{leave['status']}`" if leave.get("status") else "") if fixes else temp_space.VERIFIER_UNCOMPOSED
+            said = said if fixes else f" (no command is printed: {temp_space.VERIFIER_UNCOMPOSED})"
+            completed = ContractRefusal(refusal.category, refusal.code, f"{getattr(refusal, 'temp_space_cause', None) or refusal.message}. {withheld}. {again}")
+        if owner is not None:
+            # Structured, for status; best effort, as the sentence says it too.
+            # Bound to this exact refusal, which is what the caller records as
+            # the attempt's failure (`temp_space_ledger.verifier_refused`).
+            # THE PAIR, whether or not it is in the sentence: a reader asks.
+            owner.verifier_refused(stage["attempt_id"], completed.message, [
+                dict(label="cancel", command=leave.get("cancel"), text="cancel this Run" + ("" if fixes else said)),
+                dict(label="re-run", command=leave.get("replace"), text="then, once the Run has ended, re-run its Job")])
+        completed.temp_space_fix, completed.temp_space_fixes = None, (fixes if withheld is None else ())
+        if withheld is not None:
+            completed.temp_space_new_run = False
+        return completed
 
     def _temp_runtime(self, attempt_id):
         """05J: what the control store records of this attempt's runtime, as
@@ -2725,6 +2833,13 @@ class _SingleWorker:
                               "workspace": os.path.join(home, "workspace")},
                              None, None, None, attempt_id=attempt_id)
 
+    def _temp_reconcile(self, adapter, attempt_id):
+        """05J: the stop's own runtime reconciliation (identify an unrecorded
+        runtime before the stop, record the engine's answer after it). A
+        composition whose runtimes another owner reconciles replaces this
+        (`TempSpaceEnforcement`)."""
+        reconcile_runtime(self.control, adapter, attempt_id=attempt_id)
+
     def _temp_space_stopped(self, attempt_id):
         """05J: ORDER THE EXACT CONTAINER STOPPED THROUGH THE ENGINE: the
         manager's stop of an attempt it judged failed on its temp space. The
@@ -2776,7 +2891,7 @@ class _SingleWorker:
                 notes.append(f"no engine adapter could be composed ({said(refused)})")
         if adapter is not None and state["runtime_id"] is None:
             try:
-                reconcile_runtime(self.control, adapter, attempt_id=attempt_id)
+                self._temp_reconcile(adapter, attempt_id)
             except (ContractRefusal, OSError, subprocess.TimeoutExpired, sqlite3.Error) as unknown:
                 notes.append(f"the engine could not be asked to identify its runtime ({said(unknown)})")
             state = attempt_runtime_of(self.control, attempt_id)
@@ -2804,7 +2919,7 @@ class _SingleWorker:
                 if answered.get("ordered") is not True:
                     notes.append("the engine did not accept the stop order")
                 try:
-                    reconcile_runtime(self.control, adapter, attempt_id=attempt_id)
+                    self._temp_reconcile(adapter, attempt_id)
                 except (ContractRefusal, OSError, subprocess.TimeoutExpired, sqlite3.Error) as unreconciled:
                     notes.append(f"the control store could not reconcile the stop ({said(unreconciled)})")
             state = attempt_runtime_of(self.control, attempt_id)
@@ -2896,15 +3011,23 @@ class _SingleWorker:
                     owner.cleared(attempt_id)
                 polls = owner.strikes(attempt_id)
                 if polls and owner.verdict(attempt_id) is None and (measure or ceased is not None):
-                    _refuse(f"attempt {attempt_id}'s temporary space could not be measured ({polls} of "
-                            f"{limit} consecutive measurements before it fails closed), so "
-                            f"{what} is held until the manager can measure it. No command is needed: the manager "
-                            f"measures again when this is asked again", category="refused", code="precondition")
+                    # 05R round 4 (G3a): the remedy travels as an exit too.
+                    raise temp_space_ledger.refused(
+                        "refused", "precondition",
+                        f"attempt {attempt_id}'s temporary space could not be measured ({polls} of "
+                        f"{limit} consecutive measurements before it fails closed), so "
+                        f"{what} is held until the manager can measure it. No command is needed: the manager "
+                        f"measures again when this is asked again",
+                        temp_space_ledger.automatic_exits("no command is needed: the manager measures again when this is asked again"))
                 if ceased is not None and owner.verdict(attempt_id) != "within":
-                    _refuse(f"attempt {attempt_id}'s final temp-space measurement could not be recorded in the "
-                            f"Job store, so {what} is held and its temporary space is kept as it is. No command "
-                            f"is needed: the manager records it when this is asked again; if the Job store's "
-                            f"disk is full, free space on it", category="refused", code="precondition")
+                    raise temp_space_ledger.refused(
+                        "refused", "precondition",
+                        f"attempt {attempt_id}'s final temp-space measurement could not be recorded in the "
+                        f"Job store, so {what} is held and its temporary space is kept as it is. No command "
+                        f"is needed: the manager records it when this is asked again; if the Job store's "
+                        f"disk is full, free space on it",
+                        temp_space_ledger.automatic_exits("no command is needed: the manager records it when this is asked again; "
+                                                          "if the Job store's disk is full, free space on it"))
         if failed is None:
             return
         import sqlite3
@@ -2931,11 +3054,16 @@ class _SingleWorker:
                       f"{recorded}){why}; the next serving read asks again")
         else:
             ceased = f"its container could NOT be ordered stopped{why}; the next serving read orders it again"
-        fix = (f"To give the next Run more, run exactly: {failed['fix']}" if failed["fix"] is not None
-               else "No supported command changes this")
-        _refuse(f"attempt {attempt_id} ended on a terminal temp-space (capacity) failure, so {what} is "
+        # 05R round 8: the command is written whole and handed to the refusal as its
+        # `fix` exit; the constructor bounds the sentence (`contracts.errors._sentence`).
+        from baton_v12.worker_manager import temp_space
+        fix = "No supported command changes this" if failed["fix"] is None else f"To give the next Run more, run exactly: {failed['fix']}"
+        raise ContractRefusal("refused", "precondition",
+                f"attempt {attempt_id} ended on a terminal temp-space (capacity) failure, so {what} is "
                 f"refused and no further provider turn is launched for it: {failed['detail']}; {ceased}. "
-                f"Settle this Run and start a new one. {fix}", category="refused", code="precondition")
+                f"Settle this Run and start a new one. {fix}",
+                exits=None if failed["fix"] is None else temp_space._setting_exits(
+                    failed["fix"], f"give the next Run more: raise the {temp_space.SETTING} setting"))
 
     # Why the failure settlement ends the attempt (its journalled intent says so).
     _TEMP_FAILURE_REASON = ("the manager ended this attempt: it failed on its temporary space (a terminal "
@@ -3097,6 +3225,12 @@ class _SingleWorker:
         self._temp_space_gate(attempt_id, "publishing its successful ending", measure=False, read=False,
                               ceased=answered)
 
+    # 05S: what a recovery that could not end a never-started attempt says
+    # is to be done. No command exists: the acts are the manager's own, and
+    # it performs them again on its next tick and after a restart.
+    _TEMP_UNSTARTED_NO_FIX = ("No supported command ends a never-started attempt or releases its reservation: "
+                              "the manager repeats this recovery on its next tick and after a restart")
+
     def release_unstarted_temp_space(self, stage, *, reason):
         """05J (owner 2026-12-16): THE EXIT FOR A NEVER-STARTED ATTEMPT THAT
         HOLDS A RESERVATION NO ALLOCATION WILL END (a judgment or an analysis
@@ -3112,20 +3246,103 @@ class _SingleWorker:
         runtime identity, a start that may be in flight, or a refused fence
         keeps its reservation: neither age nor a missing runtime id alone
         releases anything. Answers the release document, or None when
-        nothing was released."""
+        nothing was released.
+
+        05S (review r5 finding 3), EVERY CUT REPLAYS. The fence commits its
+        declaration -- the axis becomes `cancel-requested` -- before it
+        reaches the Authority, and the settlement commits before it
+        discharges the Authority's gate. A manager that died at either cut
+        left `cancel-requested`, or `destroyed` with no runtime, with the
+        Authority half not carried; resuming at the settlement alone left
+        the assignment live for ever. So from those two states the DECLARED
+        fence is carried again first (`refence_unstarted_attempt`: the same
+        authority operation and reason, read off the declaration), then the
+        settlement, which replays its record and its discharge. A
+        `cancel-requested` attempt no pre-attach fence declared is settled
+        anyway, so that the settlement's own refusal says what it lacks. An
+        attempt that positively ended before any start (a recorded start or
+        preparation failure, a completed pre-launch settlement) is not
+        fenced: it is released as it is. EVERY REFUSAL IS THE CALLER'S: it
+        is raised, never swallowed.
+
+        THE ENDING'S OUTCOME IS ITS OWN ROW (`unstarted_carried`), not the
+        release. A settled attempt (`destroyed`, no runtime) can have no
+        writer, so 05J's settlement -- this act's own `finally`, or any
+        worker's sweep -- releases its bytes on that evidence alone, and may
+        do so while the Authority's gate discharge is still owed. So the
+        exit is entered while the reservation is unreleased OR the intent
+        has no carried row, and the carried row is written only once the
+        fence, the settlement and the discharge have all answered."""
         attempt_id = stage["attempt_id"]
         owner = self._temp_owner()
         if owner is None or owner.reservation(attempt_id) is None:
             return None
-        if owner.released(attempt_id) is None and owner.allocation_state(attempt_id) is None:
+        journal = owner.unstarted_of(attempt_id)
+        owed = journal["intended"] is not None and journal["carried"] is None
+        if journal["carried"] is None and owner.allocation_state(attempt_id) is None \
+                and (owed or owner.released(attempt_id) is None):
             state = attempt_runtime_of(self.control, attempt_id)
-            if state is not None and state["runtime_id"] is None \
-                    and state["execution_runtime"] in ("not-started", "cancel-requested"):
-                if state["execution_runtime"] == "not-started":
+            _recorded, ended = self._temp_runtime(attempt_id)
+            if state is not None and state["runtime_id"] is None and not ended \
+                    and state["execution_runtime"] in ("not-started", "cancel-requested", "destroyed"):
+                axis, fenced = state["execution_runtime"], False
+                # Rule W: INTENT, then the effects, then their durable outcome
+                # (the carried row). A store that cannot take the intent ends
+                # nothing.
+                if owner.unstarted_intended(attempt_id, reason) is None:
+                    _refuse(f"the Job store could not record the intent to end never-started attempt "
+                            f"{attempt_id}, so nothing was fenced", category="refused", code="precondition")
+                if axis == "not-started":
                     self.fence_unstarted_attempt(stage, reason=reason)
-                self.settle_unstarted_attempt(stage)
+                    fenced = True
+                elif axis in ("cancel-requested", "destroyed"):
+                    fenced = self.refence_unstarted_attempt(stage) is not None
+                if fenced or axis == "cancel-requested":
+                    self.settle_unstarted_attempt(stage)
+                if owner.unstarted_carried(attempt_id) is None:
+                    _refuse(f"the Job store could not record that the ending of never-started attempt "
+                            f"{attempt_id} was carried, so it is carried again", category="refused", code="precondition")
         self._temp_space_settled(attempt_id)
         return owner.released(attempt_id)
+
+    def recover_unstarted_temp_space(self, stage, *, reason):
+        """05S (review r5 finding 3): `release_unstarted_temp_space` AS A
+        RECOVERY ACT, with its refusal made actionable. WHATEVER FAILS --
+        the Authority's own `Refusal` (which is no `ContractRefusal`; 05S
+        review r1, C-a), this manager's, a store, the disk, a fault -- is
+        journalled for this attempt and raised again as one refusal naming
+        the attempt, whether its reservation is KEPT (or was already closed
+        on the settled attempt's own evidence), the cause in the refusing
+        owner's own words, and the plain statement that no command exists
+        (`_TEMP_UNSTARTED_NO_FIX`). Stale settlement and the deployment's
+        per-tick recovery of judgments and analyses both come through here,
+        so neither reports a recovery it did not finish."""
+        attempt_id = stage["attempt_id"]
+        try:
+            return self.release_unstarted_temp_space(stage, reason=reason)
+        except Exception as failure:                       # noqa: BLE001 -- journalled and re-raised as this recovery's refusal
+            said = failure_cause(failure).rstrip(".")
+            owner, kept = self._temp_owner(), True
+            if owner is not None:
+                # Durable, so status shows the held reservation and its cause.
+                try:
+                    owner.unstarted_refused(attempt_id, said)
+                    # CLOSED, not merely released: a release that left a
+                    # remainder is still held and counted by admission.
+                    kept = not owner.closed(attempt_id)
+                except Exception:                          # noqa: BLE001 -- the refusal below is raised either way
+                    pass
+            ours = isinstance(failure, ContractRefusal)
+            refusal = ContractRefusal(
+                failure.category if ours else "refused", failure.code if ours else "precondition",
+                f"the recovery that ends never-started attempt {attempt_id} and releases its temp-space "
+                f"reservation was refused ({said}), "
+                + ("so the reservation is KEPT, held and counted until it succeeds. " if kept else
+                   "so the attempt's ending is NOT complete; its reservation is already released, because "
+                   "the settled attempt can have no writer. ")
+                + self._TEMP_UNSTARTED_NO_FIX)
+            refusal.temp_space_fix = None
+            raise refusal from failure
 
     def _adapter(self, roots, delivery, orphan, launched, boundary=None,
                  scratch=None, stage=None, attempt_id=None):
@@ -3237,8 +3454,12 @@ class _SingleWorker:
                 if [one["slot"] for one in given["credential_resolution"]] != [slot]:
                     _refuse("seeded provider credential resolution disagrees")
                 delivery = None
-                def initialize():
+                def initialize(receipt=True):
                     nonlocal delivery
+                    if receipt and callable(getattr(credential_provider, "materializing_into_receipt", None)):
+                        # Job 06F round 3: the home has written its `initializing` receipt; a hold now cannot be
+                        # continued by restoring the mapping, so it offers only cancel and re-run.
+                        credential_provider.materializing_into_receipt()
                     delivery = self.credential_home.materialize(
                         given["credential_resolution"], attempt_id=attempt_id,
                         workspace_group=self.group, credential_provider=credential_provider,
@@ -3253,7 +3474,7 @@ class _SingleWorker:
                     # subscription credential and replaces only the leaf.
                     return mount.initialize_credential(
                         rule["path"], initialize,
-                        refresh=initialize if rule["mode"] == "seeded-refreshed" else None), None
+                        refresh=(lambda: initialize(False)) if rule["mode"] == "seeded-refreshed" else None), None
                 except BaseException as failure:
                     if delivery is not None:
                         self.credential_home.tear_down(delivery)
@@ -3367,6 +3588,29 @@ class _SingleWorker:
         """
         self._matches(stage, job)
         row = self._claim(stage)
+        unproved = None
+        interrupted = getattr(self.stage, "resume_interrupted", None)
+        if interrupted is not None:
+            # Job 05K round 9 (review r8 item 4): AN ATTEMPT WHOSE RESUME WAS
+            # DECIDED BY A MANAGER THAT DIED BEFORE STARTING IT IS ENDED HERE,
+            # from its records and before anything is prepared again. Its
+            # window has no writer left and would otherwise refuse every
+            # start for good. An ordinary refusal, not a recorded failure:
+            # the attempt has its own ending, and the next tick opens the
+            # fresh successor.
+            ended = interrupted(self, stage)
+            if ended is not None and ended.get("held"):
+                # Round 10 (review r9 B2, owner decision A): the writer is NOT
+                # proved ended, so nothing is ended and the start goes on to
+                # the window's owner, which refuses it. That refusal then
+                # names the hold's two Run-pinned exits (never a dead end).
+                unproved = ended["said"]
+            elif ended is not None:
+                raise ContractRefusal(
+                    "refused", "precondition",
+                    f"attempt {stage['attempt_id']!r} was decided to resume by a manager that ended before "
+                    f"starting it (resume discarded: {ended['resume_discarded']}); it is ended and never "
+                    f"started. Nothing to run: the next attempt of this stage runs fresh")
         # W363066: THE DOCUMENT THIS STAGE IS SERVED UNDER, so the recorded
         # attempt names the runtime input that is actually delivered.
         given = self._given_for(stage)
@@ -3416,6 +3660,12 @@ class _SingleWorker:
                 "so it is not carried"))
         except ContractRefusal as failure:
             refusal = failure
+        if unproved is not None:
+            # The exits survive; the refusal they follow is what is cut, with
+            # room left for the owner's own account of the recorded ending.
+            room = max(MESSAGE_LIMIT - 1024 - len(unproved), 0)
+            said = refusal.message if len(refusal.message) <= room else refusal.message[:max(room - 1, 0)] + "\u2026"
+            refusal = ContractRefusal(refusal.category, refusal.code, said + unproved, durable=refusal.durable)
         # A START THAT ALREADY FAILED HAS ITS OWN ACCOUNT.
         # `request_runtime_start` journals the failed start, settles the axis
         # and re-raises -- so sending that refusal on to the preparation writer
@@ -3423,10 +3673,17 @@ class _SingleWorker:
         # deployment's note about why it could not write a record instead of
         # the engine's reason for refusing. The owner's record already exists;
         # the original refusal is what an operator reads.
-        if attempt_start_failure_of(self.control, attempt_id) is not None \
-                or attempt_preparation_failure_of(self.control,
-                                                  attempt_id) is not None:
-            raise refusal
+        started = attempt_start_failure_of(self.control, attempt_id)
+        prepared = attempt_preparation_failure_of(self.control, attempt_id)
+        if started is not None or prepared is not None:
+            # 05R round 5 (item 9, G3a): AND THE REMEDY IS THE RECORD'S. The
+            # ending that stands holds the structured exits its refusal
+            # carried (`failure.exits`), so a launch asked again over it --
+            # a manager that died between the record and its report -- raises
+            # the SAME exits the first pass reported, whatever this pass met
+            # on its way here. A record that holds none (a fault, or one
+            # written before this member) leaves this refusal's own.
+            raise recorded_remedy(refusal, started if started is not None else prepared)
         # ONE OWNER-RECORDED ENDING, and the raise is the report. The Worker
         # Manager identifies the runtime, journals the failed preparation and
         # re-raises this refusal with its own account appended, so the next
@@ -3780,6 +4037,7 @@ class _SingleWorker:
             + (("managed-verification.json",) if self._managed_verification_document(stage) is not None else ())
             + (("recovery-review.json",) if self._recovery_document(stage) is not None else ())
             + ((CORRECTION_DOCUMENT,) if self._correction_document(stage) is not None else ())
+            + ((RESUME_DOCUMENT,) if self._resume_document(stage, compose=False) is not None else ())
             + ((PUBLICATION_DOCUMENT,)
                if self._publication_document(stage) is not None else ()))
         self.checkpoint("prepared")
@@ -3830,7 +4088,10 @@ class _SingleWorker:
                 # 05J: THE WORKER'S DISK TMPDIR IS RESERVED BEFORE IT EXISTS.
                 # A restart over a started runtime keeps the reservation that
                 # runtime already holds; it neither re-reserves nor rewrites.
-                self._temp_space(attempt_id, scratch)
+                try:
+                    self._temp_space(attempt_id, scratch)
+                except ContractRefusal as refusal:
+                    raise self._verifier_refused(stage, refusal) from refusal
             adapter = self._adapter(
                 roots, delivery, orphan, launched, boundary,
                 scratch=scratch, stage=stage,
@@ -3902,9 +4163,22 @@ class _SingleWorker:
                 # supplying both is a composition error rather than a silent
                 # preference -- and neither being supplied keeps today's default.
                 seconds = None if self.lifetime_policy is None else self.lifetime_policy(self.control, stage, execution)
+                # 05S: THE SCRATCH'S MOUNT IS PROVED BEFORE THE START IS
+                # JOURNALLED. A verifier directory lost since its delivery is
+                # then this preparation's failure, which the printed cancel
+                # ends completely; a refusal after the journalled start leaves
+                # an attempt `replace-run` holds on. `run_vector` proves it again.
+                # rc.11 batch (owner option C): not for an integration attempt or
+                # its preparation child, whose start the OCI plan refuses (05R).
+                try:
+                    if self.given.get("launch_role") != "integration":
+                        _scratch_mount(scratch)
+                except ContractRefusal as refusal:
+                    raise self._verifier_refused(stage, refusal) from refusal
                 answer = request_runtime_start(
                     self.control, adapter, attempt_id=attempt_id,
                     inputs=roots["inputs"],
+                    serialize=self._home_start_guard(stage),
                     govern=workspaces.prepared_workspace_governance(
                         self.control, attempt_id,
                         mounted=roots["workspace"], permission=permission,
@@ -4396,6 +4670,15 @@ class _SingleWorker:
         self._credential_converged(attempt_id)
         return dict(released=released, settled=settled)
 
+    def refence_unstarted_attempt(self, stage):
+        """05S: carry this attempt's ALREADY DECLARED pre-attach fence to the
+        Authority again (`intake.replay_pre_attach_fence`), or None when it
+        declared none. The resumed half of `fence_unstarted_attempt` after a
+        crash between the declaration and the Authority's answer."""
+        from baton_v12.worker_manager import intake
+        boundaries.identity(stage["attempt_id"], "a runtime attempt id")
+        return intake.replay_pre_attach_fence(self.control, self.port, attempt_id=stage["attempt_id"])
+
     @_temp_space_ending
     def settle_unstarted_attempt(self, stage):
         """Work 030: finish a pre-attach fence's ending through its owner."""
@@ -4435,16 +4718,19 @@ class _SingleWorker:
             # so its temp space is reclaimed here too; one whose start may
             # still be in flight keeps it.
             if state is not None and state["runtime_id"] is None \
-                    and state["execution_runtime"] == "not-started":
+                    and state["execution_runtime"] in ("not-started", "cancel-requested", "destroyed"):
                 # The owner-approved exit: a never-started attempt whose
                 # reservation no allocation ends is fenced and settled by
-                # the existing pre-attachment acts, then released. A refusal
-                # leaves the reservation held; it is never released on a
-                # missing runtime id alone.
-                try:
-                    self.release_unstarted_temp_space(stage, reason="stale recovery of a never-started attempt")
-                except ContractRefusal:
-                    pass
+                # the existing pre-attachment acts, then released. It is
+                # never released on a missing runtime id alone.
+                #
+                # 05S (review r5 finding 3): `cancel-requested` and a
+                # runtime-less `destroyed` are the states a crash inside that
+                # exit leaves, so they RE-ENTER it rather than fall through;
+                # and A REFUSAL IS SURFACED, not swallowed: the settlement
+                # that asked is told the reservation is still held, why, and
+                # that no command ends it (the manager repeats the recovery).
+                self.recover_unstarted_temp_space(stage, reason="stale recovery of a never-started attempt")
             elif state is None or state["execution_runtime"] in ("quiescent", "destroyed"):
                 self._temp_space_settled(attempt)
             return
@@ -4492,6 +4778,7 @@ class _SingleWorker:
             if retire_stopped and launched is not None and getattr(launched, "exchange", None) is not None:
                 intake.retain_removal_terminal(self.control, attempt_id=attempt, observation=exchange.observation(launched.exchange))
             settled = intake.settle_ended_attempt(self.control, adapter, attempt_id=attempt, retire_stopped=retire_stopped)
+            _settle_session(self.control, attempt)
             # Job 04C: THE CREDENTIAL ENDS WITH THE SETTLEMENT, on both branches.
             # The non-retiring branch settles a runtime already proved destroyed
             # and composed no credential ending, so owner Start and a cancelled
@@ -4527,6 +4814,7 @@ class _SingleWorker:
             answered = self._abandon_attempt_over(
                 opened, attempt_id=attempt_id, reason=reason, stage=stage,
                 seconds=seconds, reclaim=reclaim)
+            _settle_session(self.control, attempt_id)
             self._credential_converged(attempt_id)
             return answered
         finally:
@@ -4784,6 +5072,17 @@ class _SingleWorker:
         # final measurement is required (and taken, if the store has none)
         # right here, before any of them can publish.
         self._temp_space_gate(attempt_id, "resuming or publishing its successful ending", measure=False, stage=stage)
+        finish = getattr(self.stage, "resume_abandoned", None)
+        if finish is not None:
+            # Job 05K (design K): AN ATTEMPT WHOSE FAILED RESUME THIS MANAGER
+            # ABANDONED IS FINISHED FROM ITS RECORDS, BEFORE ANY BRANCH BELOW.
+            # That ending removes the exact runtime and its exchange delivery
+            # and freezes nothing, so a re-entry after any cut has neither a
+            # terminal to adopt nor a result to resume: what is left is the
+            # abandonment record, and every act it still owes replays.
+            dropped = finish(self, stage, _assignment(row))
+            if dropped is not None:
+                return dropped
         if stage.get("kind") == "research":
             from baton_v12.worker_manager import model_attribution
             hold = model_attribution.held(model_attribution.assessment_of(self.control, attempt_id))
@@ -5186,6 +5485,18 @@ class _SingleWorker:
             authority_uuid=given["authority_uuid"], job_id=job["job_id"],
             worker_id=self.worker_id, attempt_id=stage["attempt_id"])
 
+    def _home_start_guard(self, stage):
+        """Job 05K (review r3 F4): the context this attempt's `start-requested`
+        transition commits inside -- its per-Job provider HOME's lock, which a
+        transcript carry holds while it checks that the runtime has not
+        started -- or None for an attempt with no provider HOME."""
+        selected = self._provider_delivery(stage) if stage is not None else None
+        if selected is None:
+            return None
+        from baton_v12.worker_manager import provider_home
+        return lambda: provider_home.start_guard(self.given["provider_home_root"], excluded=self._home_exclusions(),
+                                                 **selected["home_identity"])
+
     def _hold_provider_home(self, stage):
         selected = self._provider_delivery(stage)
         if selected is None:
@@ -5194,9 +5505,12 @@ class _SingleWorker:
         model_attribution.select(self.control, selected, phase=self.given["launch_role"],
             logs_root=os.path.join(self.given["launch_home"], launch.LOG_DIRECTORY),
             home_root=self.given["provider_home_root"])
+        # Job 05K: a same-vendor worker change carries the decided session
+        # transcript into this HOME under the acquisition's own lock, which
+        # launch admission also takes; best effort, a miss is a fresh turn.
+        from baton_v12.worker_manager import session_continuity
         try:
-            provider_home.acquire(self.given["provider_home_root"],
-                **selected["home_identity"], attempt_id=selected["attempt_id"],
+            session_continuity.acquire_home(self.control, selected, home_root=self.given["provider_home_root"],
                 excluded=self._home_exclusions(),
                 previous_runtime=lambda holder: attempts.provider_home_cessation_of(self.control, holder))
         except provider_home.HomePending:
@@ -5339,6 +5653,84 @@ PASS_COMMENT = ("the implementation worker answered, its declared output is "
                 "frozen, collected and retained, and the candidate is ready "
                 "for independent review")
 
+
+def recorded_remedy(refusal, record):
+    """05R (item 9; round 7, F6): A REFUSAL RAISED OVER A RECORDED ENDING
+    CARRIES THAT RECORD'S REMEDY. The failed-start or failed-preparation
+    record holds the structured exits its first refusal carried
+    (`failure.exits`), so whoever refuses again over the record -- the
+    attempt's own launch, or its parent's admission -- says the same exits,
+    before and after a restart. A record that holds none leaves the refusal
+    as it was raised. Answers the refusal."""
+    exits = None if record is None else record["failure"].get("exits")
+    if type(exits) is list and exits:
+        refusal.exits = [dict(one) for one in exits]
+    return refusal
+
+
+# 05R: THE NAMES OF 05J'S MANAGER-SIDE TEMP-SPACE ENFORCEMENT, as `_SingleWorker`
+# defines them. `TempSpaceEnforcement` below is given exactly these, unchanged.
+_TEMP_SPACE_ENFORCEMENT = (
+    "_attempt_scratch", "_temp_space", "_temp_runtime", "_TEMP_NO_WRITER", "_TEMP_SETTLED", "_temp_settled",
+    "_temp_space_ceased", "_temp_space_reclaimed", "_temp_space_remainder", "_temp_space_settled",
+    "_temp_space_swept", "_TEMP_SWEEP", "_temp_space_ticked", "_temp_space_read", "_temp_space_judged",
+    "_temp_space_final", "_TEMP_STOPPED", "_temp_space_stopped", "_temp_space_gate", "_temp_space_enforced",
+    "_temp_space_ending_adapter", "_temp_space_at_cessation")
+
+
+class TempSpaceEnforcement:
+    """05R: 05J'S MANAGER-SIDE TEMP-SPACE ENFORCEMENT FOR A COMPOSITION THAT
+    IS NOT A `_SingleWorker` (the direct integration port).
+
+    IT IS 05J'S CODE, NOT A COPY OF IT. Every method named in
+    `_TEMP_SPACE_ENFORCEMENT` is the very function `_SingleWorker` runs -- the
+    reservation and delivery, the journalled read and its strike count, the
+    judgment, the stop of every runtime not positively stopped, the final
+    measurement after cessation, the gate and the guarded settlement -- bound
+    here to another composition's control store and workspace storage. A
+    second implementation of any of them is how two roles drift apart, which
+    is what the round-1 review of this Work found.
+
+    WHAT THE COMPOSITION SUPPLIES, and nothing else is read from it:
+    `control` (its Worker Manager store), `storage` (its workspace storage),
+    `owner()` (its Job-store temp-space capability, `job_execution_reader(
+    jobs).temp_space(storage)`), `stop_adapter(attempt_id)` (an adapter that
+    can name and stop that attempt's runtime, composed without anything that
+    can refuse), and `failure_settled(stage)` (what that composition does for
+    a failed, confirmed-stopped attempt before the gate refuses; a sentence
+    when it could not finish, else None)."""
+
+    judgment_document = None
+
+    def __init__(self, control, storage, owner, stop_adapter, failure_settled=None):
+        self.control = control
+        self.given = {"workspace_storage": storage}
+        self._owner, self._stop_adapter, self._failure_settled = owner, stop_adapter, failure_settled
+
+    def _temp_owner(self):
+        return self._owner()
+
+    def _temp_stop_adapter(self, attempt_id):
+        return self._stop_adapter(attempt_id)
+
+    def _temp_space_failure_settled(self, stage):
+        return None if self._failure_settled is None else self._failure_settled(stage)
+
+    def _temp_reconcile(self, adapter, attempt_id):
+        """05R round 7 (K, owner): NO CONTAINER IDENTIFICATION OR RECONCILIATION
+        OF ITS OWN. An integration start's container is found by its
+        journalled name and its runtime recorded by 05L-D's reconciler and by
+        nothing else (`IntegrationRuntimePort.reconcile_start`, on the same
+        serving read, after its cancellation check). The stop names the exact
+        runtime id that reconciler attached; a start it has not attached yet
+        is stopped on the read after it has, and no container is ever looked
+        for by its labels here."""
+
+
+for _name in _TEMP_SPACE_ENFORCEMENT:
+    setattr(TempSpaceEnforcement, _name, vars(_SingleWorker)[_name])
+del _name
+
 # THE CLOSED RESULT A PASS ANSWERS WITH. `AuthorityCore.pass_work` returns the
 # ended assignment beside the new Route, and every member of it is read at
 # `_passed` -- holding a document to the members it must carry is what makes
@@ -5370,6 +5762,11 @@ class _Operations(ManagerOperations):
         """05J: the owner-approved exit for a never-started attempt's
         allocation-less reservation (fence, settle, then release)."""
         return self._worker.release_unstarted_temp_space(stage, reason=reason)
+
+    def recover_unstarted_temp_space(self, stage, *, reason):
+        """05S: the same exit as a recovery act, whose refusal says the
+        reservation is kept, why, and that no command ends it."""
+        return self._worker.recover_unstarted_temp_space(stage, reason=reason)
 
     def temp_space_sweep(self):
         """05J: reclaim this worker's ended attempts' temp space (idempotent)."""
@@ -5913,6 +6310,51 @@ class _TempSpaceOwner:
         self.policy = temp_space.Policy(
             storage, lambda: temp_space_source(job_store))
 
+    def new_run(self, job_id, attempt_id, authority=None, work_id=None):
+        """05S: the commands that cancel this attempt's Run and re-run its Job
+        (`account_identities.cancel_exit`), or {"note"} saying why none can
+        be composed.
+
+        Round 4 (T1): AND WHETHER `job replace-run` WOULD ACCEPT THAT RUN NOW,
+        asked of the command's own standing checks
+        (`run_replacement.acceptance`) and of nothing else: beside the pair,
+        "refusals" (that function's sentences; absent when it accepts) or
+        "unread" (why it could not be asked: a failed read is not a refusal),
+        and "status", the command that reads it again. The caller prints the
+        pair only when neither is there.
+
+        Round 5: EVERY READ HERE IS INSIDE ONE ISOLATION, the first included
+        (the selector, the Run's Job, the acceptance). Whichever fails, the
+        answer is "unread" with its cause and NOTHING IS RAISED, so the
+        refusal this completes is still recorded. The pair is then composed
+        from `work_id`, the Job the attempt's own stage names, reading
+        nothing, so status can still evaluate it later; where that cannot be
+        done either (no selector, no Job) the answer carries no pair."""
+        import shlex
+        from baton_v12.job_manager import account_pause, run_replacement, worker_lock
+        from tools import account_identities, command_errors
+        given = dict(job_id=job_id, attempt_id=attempt_id, worker_id=None, act="05S:replace-run",
+                     reason="the verifier temp directory of " + attempt_id + " was missing or invalid")
+        selector = leave = refusals = None
+        try:
+            selector = worker_lock.selector_of(self._jobs)
+            leave = account_identities.cancel_exit(self._jobs, selector, **given)
+            if not leave.get("replace"):
+                return leave
+            refusals = run_replacement.acceptance(self._jobs, authority, work_id=account_pause.job_of_run(self._jobs, job_id), run=job_id)["refusals"]
+        except Exception as failure:                        # noqa: BLE001 -- unproved, so not printed; and not kept
+            unread = failure_cause(failure)
+            try:
+                if leave is None:
+                    leave = account_identities.cancel_exit(self._jobs, selector, job=work_id, **given) if selector and type(work_id) is str and work_id else {}
+                if leave.get("replace"):
+                    leave["status"] = command_errors.installed_line(["status", "--instance", shlex.quote(str(selector))])
+            except Exception:                               # noqa: BLE001 -- no pair, and the answer says so
+                leave = {}
+            return dict({name: leave[name] for name in ("cancel", "replace", "status") if leave.get("replace")}, unread=unread)
+        leave["status"] = command_errors.installed_line(["status", "--instance", shlex.quote(str(selector))])
+        return dict(leave, refusals=refusals) if refusals else leave
+
     def reservation(self, attempt_id):
         from baton_v12.job_manager import temp_space_ledger
         return temp_space_ledger.reservation_of(self._jobs, attempt_id)
@@ -5980,6 +6422,30 @@ class _TempSpaceOwner:
     def remainder_ended(self, attempt_id, observed):
         from baton_v12.job_manager import temp_space_ledger
         return self._journalled(temp_space_ledger.remainder_ended, attempt_id, observed)
+
+    def unstarted_intended(self, attempt_id, reason):
+        """05S: the unstarted recovery's intent; None when the store cannot take it."""
+        from baton_v12.job_manager import temp_space_ledger
+        return self._journalled(temp_space_ledger.unstarted_intended, attempt_id, reason)
+
+    def unstarted_refused(self, attempt_id, why):
+        """05S: that the unstarted recovery was refused, and why (best effort:
+        the refusal is raised to the caller whether or not this is recorded)."""
+        from baton_v12.job_manager import temp_space_ledger
+        return self._journalled(temp_space_ledger.unstarted_refused, attempt_id, why)
+
+    def unstarted_carried(self, attempt_id):
+        """05S: the unstarted recovery's outcome; None when the store cannot take it."""
+        from baton_v12.job_manager import temp_space_ledger
+        return self._journalled(temp_space_ledger.unstarted_carried, attempt_id)
+
+    def verifier_refused(self, attempt_id, message, exits):
+        from baton_v12.job_manager import temp_space_ledger
+        return self._journalled(temp_space_ledger.verifier_refused, attempt_id, message, exits)
+
+    def unstarted_of(self, attempt_id):
+        from baton_v12.job_manager import temp_space_ledger
+        return temp_space_ledger.unstarted_of(self._jobs, attempt_id)
 
     def _key(self, attempt_id):
         return (getattr(self._jobs, "database", None) or id(self._jobs), attempt_id)
@@ -6289,6 +6755,55 @@ def _judged_job(subject):
     return held
 
 
+def failure_cause(failure):
+    """05S review r1: one failure's cause, for a recovery's journal: a refusal's
+    own words (this manager's or the Authority's), else the fault's type and text."""
+    said = getattr(failure, "message", None)
+    if type(said) is str and said:
+        return said
+    return f"{type(failure).__name__}: {failure}" if str(failure) else type(failure).__name__
+
+
+def judgment_identity(given, subject, worker_id):
+    """05S: THE ONE IDENTITY OF A JUDGMENT, from what was dispatched (`subject`,
+    its `kind` included) and the judge configured to answer it. Derived, so a
+    recovery can tell WHOSE reservation it looks at before composing anything;
+    `JudgmentExecution` names its attempt and its offer by it."""
+    return digest({"subject": subject, "worker_id": worker_id,
+                   "participant": given["participant"],
+                   "input": given["input_manifest"]["manifest_digest"],
+                   "policy": given["policy_digest"],
+                   "profile": given["profile_digest"]})[7:]
+
+
+def judgment_failure(control, given, subject, attempt_id, jobs=None):
+    """05S round 7 (owner 2026-12-17): WHY ONE DERIVED-RESULT JUDGMENT IS
+    GIVEN UP, or None while it is not -- the judgment's reading of the one
+    funnel (`failure_analysis.given_up`), with what a valid success of a
+    judgment is (`JudgmentExecution.frozen_result`). READ ONLY, from the
+    control store and accepted custody, so the manager's tick and a status
+    reader get the same answer. `given` is the judge's configured deployment
+    and `subject` what it was dispatched over, its kind included.
+
+    ONE HOLD IS NOT A FAILED REPORT: a completed result held for its model
+    attribution waits for the owner's recorded acceptance, as every held
+    result does, and is asked again after it."""
+    from baton_v12.job_manager import failure_analysis
+    from baton_v12.worker_manager import model_attribution
+
+    def valid(_frozen):
+        found = claimed_offers_for(control, attempt_id)
+        if len(found) != 1:
+            _refuse(f"attempt {attempt_id!r} has {len(found)} claimed offers; a judgment is bound to exactly one",
+                    category="refused", code="precondition")
+        try:
+            JudgmentExecution.frozen_result(control, given, subject, attempt_id, found[0])
+        except ContractRefusal:
+            if model_attribution.held(model_attribution.assessment_of(control, attempt_id)) is None:
+                raise
+    return failure_analysis.given_up(control, attempt_id, valid, jobs)
+
+
 class JudgmentExecution:
     """One configured judge, using the ordinary worker lifecycle end to end.
 
@@ -6307,11 +6822,7 @@ class JudgmentExecution:
         self.subject = dict(subject)
         self.given = dict(given, source_nomination=source_boundary.nominate_source(source))
         self.document = json.dumps(subject, sort_keys=True, separators=(",", ":")).encode()
-        identity = digest({"subject": subject, "worker_id": worker_id,
-                           "participant": given["participant"],
-                           "input": given["input_manifest"]["manifest_digest"],
-                           "policy": given["policy_digest"],
-                           "profile": given["profile_digest"]})[7:]
+        identity = judgment_identity(given, subject, worker_id)
         self.intent = {"stage_id": "judgment-" + identity,
                        "attempt_id": "judgment-" + identity,
                        "offer_id": "judgment-offer-" + identity,
@@ -6374,8 +6885,9 @@ class JudgmentExecution:
             # (`_temp_space_failure_settled`) says so, not "no frozen result".
             operations.temp_space_failure_refused(intent)
             return self.result()
-        if view["start_failure"] is not None or view["preparation_failure"] is not None:
-            _refuse("the derived-result judge failed preparation or start",
+        failed = view["start_failure"] or view["preparation_failure"]
+        if failed is not None:
+            _refuse("the derived-result judge failed preparation or start: " + str(failed["failure"]["message"]),
                     category="refused", code="precondition")
         if state is None or state["runtime_id"] is None:
             if self.admission_gate is not None:
@@ -6386,34 +6898,68 @@ class JudgmentExecution:
         operations.refresh_runtime(intent)
         view = operations.observe(intent)
         terminal = (view["exchange"] or {}).get("terminal")
-        if terminal is None:
+        axis = (view["runtime"] or {}).get("execution_runtime")
+        if terminal is None and axis not in ("quiescent", "destroyed"):
             return None
-        if terminal["ending"] != "answered":
-            _refuse("the derived-result judge did not answer its command",
+        if terminal is None or terminal["ending"] != "answered":
+            # 05S round 7: A JUDGE THAT DID NOT ANSWER IS SETTLED, NOT LEFT --
+            # one whose exchange ended faulted or lost, and one whose runtime
+            # the engine shows stopped or gone with no answer written at all.
+            # There is no verdict to adopt and nothing to conclude, so once
+            # the engine's own answer shows its runtime stopped or gone the
+            # existing settlement of an exact stopped runtime ends it
+            # (`settle_ended_attempt`: the terminal is retained, the stopped
+            # container retired, the cleanup axis settled), and that ending
+            # empties its scratch and releases its reservation. Until then
+            # this is a wait, and a settlement that could not finish says why
+            # and is tried again at the next poll. Whether the judgment is
+            # given up is not decided here: `judgment_failure` reads the
+            # settled records.
+            import sqlite3
+            unfinished = "its runtime is not confirmed stopped yet"
+            if axis in ("quiescent", "destroyed"):
+                try:
+                    operations.settle_ended_attempt(stage=intent, retire_stopped=True)
+                    unfinished = None
+                except (ContractRefusal, OSError, subprocess.TimeoutExpired, sqlite3.Error) as failure:
+                    unfinished = "its ending is not settled yet: " + (getattr(failure, "message", None) or str(failure) or type(failure).__name__)
+            _refuse("the derived-result judge did not answer its command ("
+                    + ("its runtime ended with no answer" if terminal is None else f"its exchange ended {terminal['ending']}") + ")"
+                    + ("" if unfinished is None else "; " + unfinished),
                     category="refused", code="precondition")
         operations.conclude(intent, self.input)
         return self.result()
 
     def result(self):
+        # Bind even on recovery, when the runtime and writable output are gone.
+        row = self.operations._worker._claim(self.intent)
+        return self.frozen_result(self.control, self.given, self.subject, self.intent["attempt_id"], row)
+
+    @staticmethod
+    def frozen_result(control, given, subject, attempt_id, row):
+        """05S round 7: WHAT A VALID SUCCESS OF ONE JUDGMENT IS, read from the
+        control store and accepted custody alone, so the serving poll and a
+        status reader ask the same question (`judgment_failure`). `given` is
+        the judge's configured deployment, `subject` what it was dispatched
+        over and `row` its one claimed offer. Refuses unless the attempt
+        froze a completed result in accepted custody whose report is a
+        closed verdict about that subject; answers the adopted judgment."""
         from baton_v12.worker_manager import assignment_of, frozen_output_of
         from baton_v12.worker_manager.intake import intake_receipt_of
 
-        attempt_id = self.intent["attempt_id"]
-        # Bind even on recovery, when the runtime and writable output are gone.
-        row = self.operations._worker._claim(self.intent)
-        fixed = assignment_of(self.control, attempt_id)
-        frozen = frozen_output_of(self.control, attempt_id)
-        receipt = intake_receipt_of(self.control, attempt_id)
+        fixed = assignment_of(control, attempt_id)
+        frozen = frozen_output_of(control, attempt_id)
+        receipt = intake_receipt_of(control, attempt_id)
         if frozen is None or frozen["disposition"] != "completed" or receipt is None or receipt["custody"] != "accepted":
             _refuse("a judgment needs a completed frozen result in accepted custody",
                     category="refused", code="precondition")
         from baton_v12.worker_manager import model_attribution
-        attribution_hold = model_attribution.held(model_attribution.assess(self.control, attempt_id, frozen))
+        attribution_hold = model_attribution.held(model_attribution.assess(control, attempt_id, frozen))
         if attribution_hold is not None:
             _refuse(attribution_hold["reason"], category="refused", code="precondition")
-        result = load_manifest(self.control, frozen["manifest_digest"], "resultManifest")
-        expected = {"work_ref": self.given["input_manifest"]["work_ref"],
-                    "participant": self.given["participant"],
+        result = load_manifest(control, frozen["manifest_digest"], "resultManifest")
+        expected = {"work_ref": given["input_manifest"]["work_ref"],
+                    "participant": given["participant"],
                     "generation": row["claim_generation"]}
         fixed_ref = {"work_ref": {"authority_uuid": fixed["authority_uuid"], "work_id": fixed["work_id"]},
                      "participant": fixed["participant"], "generation": fixed["generation"]}
@@ -6439,9 +6985,9 @@ class JudgmentExecution:
         claim = (outputs["findings"].get("result_metadata") or {}).get(namespace)
         if type(claim) is not dict or set(claim) != {"verdict", "base", "head", "tree"}:
             _refuse("the frozen judgment report carries no closed review claim")
-        if (claim["base"] != self.subject["source_base"]
-                or claim["head"] != self.subject["candidate"]
-                or claim["tree"] != self.subject["tree"]):
+        if (claim["base"] != subject["source_base"]
+                or claim["head"] != subject["candidate"]
+                or claim["tree"] != subject["tree"]):
             _refuse("the frozen judgment describes another candidate", code="digest")
         if claim["verdict"] not in ("accepted", "rejected", "changes-requested"):
             _refuse("the frozen judgment carries an unknown verdict")
@@ -6476,7 +7022,7 @@ class JudgmentExecution:
                 or report["schema"] != "baton.review-report/1"
                 or report["verdict"] != claim["verdict"] or type(report["findings"]) is not str):
             _refuse("the retained judgment report and its frozen claim disagree")
-        return {"subject": self.subject, "attempt_id": attempt_id,
+        return {"subject": subject, "attempt_id": attempt_id,
                 "assignment": fixed, "verdict": claim["verdict"],
                 "result_id": frozen["result_id"],
                 "result_digest": frozen["manifest_digest"],
@@ -6759,6 +7305,18 @@ def _context_mount(control, given, attempt_id):
     if storage.path != given["provider_context"]["storage"]:
         _refuse("required context storage changed")
     return context_delivery.context_mount_of(control, storage, attempt_id=attempt_id)
+
+
+def _settle_session(control, attempt):
+    """Job 05K: an ended attempt's provider-session record settles with it,
+    resultless attempts included. Best effort by owner ruling: a record that
+    cannot be written here is written by the next decision; it never holds or
+    refuses the settlement."""
+    from baton_v12.worker_manager import session_continuity
+    try:
+        session_continuity.settle(control, attempt)
+    except (ContractRefusal, OSError, ValueError, KeyError, TypeError):
+        pass
 
 
 def settlement_delivery(document, job_store, control_store, stage, *, worker_id=None):

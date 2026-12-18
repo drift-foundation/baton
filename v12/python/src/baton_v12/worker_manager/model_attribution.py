@@ -3,10 +3,10 @@
 No current deployment defaults can upgrade a missing producer record. Legacy
 attempts have no selected contract and take their original ending unchanged.
 """
-from ..contracts import ContractRefusal, digest
+from ..contracts import ContractRefusal, digest, digest_of_bytes
 from .. import provider_policy
 from ..provider_policy import attribution
-from .store import manager_signature
+from .store import manager_signature, replayed_as_signed
 from . import attempts, attempt_logs, image_receipts
 
 
@@ -22,6 +22,16 @@ def _read(control, kind, attempt):
     if row["kind"] != kind or row["state"] != "committed":
         raise ContractRefusal("integrity", "schema", "model attribution owner record disagrees")
     return control.replay(operation, row["signature"], kind=kind)[1]
+
+
+def _present(control, kind, attempt):
+    """Whether the journal HAS this owner record. EXISTENCE, read apart from
+    the value (review r11 item 9): `_read` answers a committed result, and a
+    committed JSON `null` is a present record, not an absent one."""
+    row = control.operation_record(_id(kind, attempt))
+    if row is not None and (row["kind"] != kind or row["state"] != "committed"):
+        raise ContractRefusal("integrity", "schema", "model attribution owner record disagrees")
+    return row is not None
 
 
 def _write(control, kind, attempt, value):
@@ -249,26 +259,40 @@ def _accepted(control, account):
     return dict(account, outcome=ACCEPTED_OUTCOME, owner_acceptance=accepted)
 
 
-def assess(control, attempt, frozen=None):
-    from . import frozen_output_of, load_manifest
-    selected = selection_of(control, attempt)
-    if selected is None:
-        return None
-    frozen = frozen if frozen is not None else frozen_output_of(control, attempt)
-    if frozen is None:
-        raise ContractRefusal("integrity", "schema", "attribution requires a frozen producer result")
-    result = load_manifest(control, frozen["manifest_digest"], "resultManifest")
-    claims = [value if type(value) is dict and value.get("schema") == key else None for one in result["outputs"] if one.get("status") == "present"
+JUDGMENT_KIND = "provider.attribution-judgment"
+JUDGMENT_SCHEMA = "baton.attribution-judgment/1"
+
+
+def _claimed(outputs):
+    """Everything a result's outputs say about attribution: every claim and
+    every execution-context label of a present output, in order. The whole
+    of what a judgement reads FROM THE OUTPUTS."""
+    claims = [value if type(value) is dict and value.get("schema") == key else None for one in outputs if one.get("status") == "present"
               for key, value in one.get("result_metadata", {}).items()
               if key.startswith("baton.model-attribution/")]
+    labels = [one["result_metadata"][provider_policy.LABEL_SCHEMA]
+              for one in outputs if one.get("status") == "present"
+              and provider_policy.LABEL_SCHEMA in one.get("result_metadata", {})]
+    return claims, labels
+
+
+def _outputs_binding(outputs):
+    claims, labels = _claimed(outputs)
+    return digest({"claims": claims, "labels": labels})
+
+
+def _judged(control, attempt, selected, outputs, evidence=None):
+    """The host's judgement of one result's outputs: `(accepted,
+    expected_label, label_cause, cause)`. Reads only. `outputs` are the
+    frozen result's, or (round 9, `prejudge`) the worker envelope's.
+    `evidence`, when given, is filled with the digest of every piece of
+    evidence this judgement read (round 10)."""
+    claims, labels = _claimed(outputs)
     claim = claims[0] if len(claims) == 1 else None
     compact, raw = _source(selected, attempt, claim)
     # W385853: the execution-context label the worker says it prefixed is
     # recomputed from the admitted adapter and launch role. It is judged
     # first: a turn that ran under the wrong or no label is held for that.
-    labels = [one["result_metadata"][provider_policy.LABEL_SCHEMA]
-              for one in result["outputs"] if one.get("status") == "present"
-              and provider_policy.LABEL_SCHEMA in one.get("result_metadata", {})]
     try:
         expected_label = provider_policy.context_record(selected["delivery"]["contract"]["adapter"], selected["phase"])
     except (ValueError, KeyError, TypeError, IndexError):
@@ -278,15 +302,204 @@ def assess(control, attempt, frozen=None):
     cause = "model-attribution-missing"
     accepted = None
     receipt = _invocation_receipt(selected, attempt)
-    if claim is not None and (bool(receipt) if compact else raw is not None):
+    validating = claim is not None and (bool(receipt) if compact else raw is not None)
+    requested, ledger = (_requested(control, attempt), _binding(control, attempt)) if validating or evidence is not None else (None, None)
+    if evidence is not None:
+        evidence.update(outputs=digest({"claims": claims, "labels": labels}),
+                        stdout=digest_of_bytes(raw) if type(raw) is bytes else None,
+                        invocation=digest_of_bytes(receipt) if type(receipt) is bytes else None,
+                        requested=requested, ledger=digest(ledger) if ledger is not None else None)
+    if validating:
         try:
             accepted = attribution.validate(claim, selected["delivery"], phase=selected["phase"], raw=raw,
-                invocation_raw=receipt)
+                invocation_raw=receipt, resume=requested, ledger=ledger)
             cause = None if attribution.acceptable(accepted) else "model-attribution-" + accepted["outcome"]
         except ValueError:
             cause = "model-attribution-invalid"
+    return accepted, expected_label, label_cause, cause
+
+
+JUDGMENT_MEMBERS = ("schema", "attempt_id", "selection_digest", "evidence", "attribution", "expected_label", "label_cause", "cause")
+EVIDENCE_MEMBERS = ("outputs", "stdout", "invocation", "requested", "ledger")
+
+
+def judgment_of(control, attempt):
+    """The attribution judgement committed for this attempt before its
+    answer was observed (`prejudge`), or None when none is.
+
+    VERIFIED ON EVERY READ (round 11, review r10 security follow-up). The
+    journal's replay binds a record's signature, not its result bytes, and
+    this record's readers decide on result members (`cause`, `attribution`).
+    So the result must equal the operands it was signed with
+    (`replayed_as_signed`), be this attempt's whole document, and agree with
+    itself: a judgement that rejects nothing carries the accepted
+    attribution and the label it expected, and one that carries an accepted
+    attribution rejects nothing for it. A record that fails any of these is
+    refused; it is never read as an acceptance.
+
+    NONE ONLY WHEN THE JOURNAL HAS NO SUCH RECORD (round 12, review r11 item
+    9). Existence is the row's, not its value's: every present record is
+    verified, and one whose result is `null` is refused like any other
+    result that is not what was signed or not a judgement."""
+    if not _present(control, JUDGMENT_KIND, attempt):
+        return None
+    held = replayed_as_signed(control, _id(JUDGMENT_KIND, attempt), JUDGMENT_KIND, what="a model attribution judgement")
+    evidence = held.get("evidence") if type(held) is dict else None
+    if (type(held) is not dict or set(held) != set(JUDGMENT_MEMBERS) or held["schema"] != JUDGMENT_SCHEMA
+            or held["attempt_id"] != attempt or type(held["selection_digest"]) is not str
+            or type(evidence) is not dict or set(evidence) != set(EVIDENCE_MEMBERS) or type(evidence["outputs"]) is not str
+            or not all(held[name] is None or type(held[name]) is str for name in ("label_cause", "cause"))):
+        raise ContractRefusal("integrity", "schema", "model attribution judgement record disagrees")
+    accepted = held["attribution"]
+    try:
+        acceptable = type(accepted) is dict and bool(attribution.acceptable(accepted))
+    except (ValueError, KeyError, TypeError):
+        acceptable = False
+    if (held["cause"] is None) != acceptable or (held["label_cause"] is None and type(held["expected_label"]) is not dict):
+        raise ContractRefusal(
+            "integrity", "schema",
+            "model attribution judgement record disagrees with itself: what it accepts and what it rejects do not agree")
+    return held
+
+
+def prejudge(control, attempt, outputs):
+    """Round 10 (review r9 B4, owner decision B): THE ONE JUDGEMENT of a
+    proved resume's model attribution, COMMITTED before anything of the
+    worker's answer is observed, and None when the attempt has no provider
+    selection. It replaces round 9's read-only pre-check, which judged once
+    for the discard decision and again (`assess`) for the recorded outcome,
+    so a provider log that read differently the second time turned an
+    accepted turn into a hold.
+
+    ONE RECORD, REPLAYED. The first call judges the worker envelope's
+    outputs and journals the judgement; every later call -- a re-entered
+    ending, a restarted manager -- answers that record and reads no evidence
+    again. Both consumers read it: `session_continuity.abandon_rejected`
+    (discard, or go on) and `assess` (the recorded outcome).
+
+    THE COMMIT IS THE STEP (round 11, review r10 item 9). A judgement that
+    cannot be journalled RAISES: nothing here turns a failed commit into "no
+    judgement", because the caller would then observe the answer without
+    one. The caller's step fails and is asked again.
+
+    EVIDENCE-BOUND. The record carries the digest of everything it read: the
+    claims and labels of the outputs, the provider's own output and
+    invocation receipt, the resume it was decided for and the worker's
+    ledger binding, and the admitted selection. `assess` uses it only for a
+    frozen result that carries exactly those claims and labels under that
+    selection, and refuses any other (`_committed_judgment`).
+
+    NOT JUDGED HERE: the launched-image receipt. It is about the container,
+    not the turn; `assess` reads it and a hold for it stays a hold, as it
+    does for the fresh attempt that would follow in the same image."""
+    selected = selection_of(control, attempt)
+    if selected is None:
+        return None
+    held = judgment_of(control, attempt)
+    if held is not None:
+        return held
+    evidence = {}
+    accepted, expected_label, label_cause, cause = _judged(control, attempt, selected, outputs, evidence)
+    _write(control, JUDGMENT_KIND, attempt, {
+        "schema": JUDGMENT_SCHEMA, "attempt_id": attempt, "selection_digest": digest(selected["delivery"]),
+        "evidence": evidence, "attribution": accepted, "expected_label": expected_label,
+        "label_cause": label_cause, "cause": cause})
+    return _required_judgment(control, attempt, "is not in the journal after its commit")
+
+
+def _required_judgment(control, attempt, missing):
+    """This attempt's committed, verified judgement; a missing one is
+    REFUSED, never answered as None (round 12, review r11 item 9)."""
+    held = judgment_of(control, attempt)
+    if held is None:
+        raise ContractRefusal(
+            "integrity", "schema",
+            f"the model attribution judgement of attempt {attempt} {missing}; this attempt has no committed "
+            f"judgement, and nothing is decided for it without one")
+    return held
+
+
+def rejection_of(control, attempt):
+    """The cause this attempt's committed judgement rejects the turn for;
+    None when it accepts it. A missing judgement is REFUSED (round 12): no
+    judgement is never read as "rejects nothing"."""
+    held = _required_judgment(control, attempt, "is asked for and is not in the journal")
+    return held["label_cause"] or held["cause"]
+
+
+def _proved_resume(control, attempt):
+    """Whether this attempt was decided to resume and its settled session
+    record says the resumed turn is proved: exactly the attempts
+    `session_continuity.abandon_rejected` judges before their answer."""
+    from . import session_continuity
+    if _requested(control, attempt) is None:
+        return False
+    settled = session_continuity.settled_of(control, attempt)
+    return settled is not None and settled["outcome"] == "resumed"
+
+
+def _committed_judgment(control, attempt, selected, outputs):
+    """The committed judgement OF THIS RESULT, or None for an attempt that
+    is judged with its frozen result (every attempt but a proved resume,
+    and a proved resume the owner recovers after its runtime is gone).
+    None is only ever a GENUINELY ABSENT record (`judgment_of`): a present
+    one is verified and used or refused, under answered recovery too.
+
+    Round 11 (review r10 item 9): NEVER A SECOND JUDGEMENT. A proved resume
+    is judged before its answer is observed and that judgement is the
+    recorded outcome, so one with no committed judgement, or with one made
+    under another selection or over other claims and labels than these
+    frozen outputs carry, is REFUSED here. It is not judged again, and
+    nothing unverified becomes `matched`."""
+    held = judgment_of(control, attempt)
+    if held is None:
+        # The owner-selected answered recovery ends an attempt whose runtime is
+        # gone; that ending has no step before the observation (a recovered
+        # answer cannot be discarded), so it is judged once, with its result.
+        from . import answered_recovery
+        if _proved_resume(control, attempt) and answered_recovery.selection(control, attempt) is None:
+            raise ContractRefusal(
+                "integrity", "schema",
+                "a proved resume's model attribution is judged, and the judgement committed, before its answer "
+                "is observed; this attempt has no committed judgement and is not judged a second time")
+        return None
+    if held["selection_digest"] != digest(selected["delivery"]) or held["evidence"]["outputs"] != _outputs_binding(outputs):
+        raise ContractRefusal(
+            "integrity", "digest",
+            "the model attribution judgement committed before this answer was observed is of another selection or "
+            "of other claims and labels than this frozen result carries; it is not used for it and not made again")
+    return held
+
+
+def assess(control, attempt, frozen=None):
+    from . import frozen_output_of, load_manifest
+    selected = selection_of(control, attempt)
+    if selected is None:
+        return None
+    frozen = frozen if frozen is not None else frozen_output_of(control, attempt)
+    if frozen is None:
+        raise ContractRefusal("integrity", "schema", "attribution requires a frozen producer result")
+    result = load_manifest(control, frozen["manifest_digest"], "resultManifest")
+    # Round 10 (review r9 B4): a judgement committed before this answer was
+    # observed (`prejudge`, for a proved resume) IS the judgement recorded
+    # here; no evidence is read a second time. Every other attempt is judged
+    # now, once, over its frozen result.
+    try:
+        judgment = _committed_judgment(control, attempt, selected, result["outputs"])
+    except ContractRefusal as refused:
+        # Named for the composition, which adds the owner's exits to it. This
+        # refusal is found AFTER the observation and the freeze, so neither
+        # it nor what the composition adds says nothing was observed.
+        refused.unjudged = True
+        raise
+    if judgment is not None:
+        accepted, expected_label, label_cause, cause = (judgment["attribution"], judgment["expected_label"],
+                                                        judgment["label_cause"], judgment["cause"])
+    else:
+        accepted, expected_label, label_cause, cause = _judged(control, attempt, selected, result["outputs"])
     image_receipt, image_cause = image_receipts.evidence(control, attempt, selected)
     cause = label_cause or cause or image_cause
+    _settle_session(control, attempt)
     account = {"attempt_id": attempt, "job_id": selected["delivery"]["home_identity"]["job_id"],
                "result_id": frozen["result_id"], "manifest_digest": frozen["manifest_digest"],
                "selection_digest": digest(selected["delivery"]), "attribution": accepted,
@@ -341,7 +554,7 @@ def recovery_evidence(control, attempt, *, candidate, tree_digest, result_digest
         raise ContractRefusal("refused", "precondition", "model-attribution-missing: original producer")
     try:
         checked = attribution.validate(claim, selected["delivery"], phase=selected["phase"], raw=raw,
-                invocation_raw=_invocation_receipt(selected, attempt))
+                invocation_raw=_invocation_receipt(selected, attempt), resume=_requested(control, attempt), ledger=_binding(control, attempt))
     except ValueError as failure:
         raise ContractRefusal("integrity", "digest", "model-attribution-invalid: original producer") from failure
     if not attribution.acceptable(checked):
@@ -442,6 +655,40 @@ def observed_exchange(control, attempt, document):
     if document is None:
         return None
     return dict(document, model_attribution=diagnostic_of(control, attempt))
+
+
+def _requested(control, attempt):
+    """Job 05K: the session the manager decided this attempt resumes, which
+    every resume receipt and probe in its attribution is bound to."""
+    # The decision journal shares this module's operation id scheme, so the
+    # one owner-record reader here answers it.
+    from . import session_continuity
+    return session_continuity.requested_of(control, attempt)
+
+
+def _binding(control, attempt):
+    """Job 05K: the worker's durable per-invocation ledger for a resumed or
+    fallen-back attempt, which the attribution's resume claim is bound to
+    (review r2 F9); None when no resume was decided. An unreadable ledger
+    binds nothing, and a resume claim then cannot be verified."""
+    from . import session_continuity
+    if _requested(control, attempt) is None:
+        return None
+    try:
+        return session_continuity.attribution_binding(control, attempt)
+    except (ContractRefusal, OSError, ValueError, KeyError, TypeError):
+        return {"outcome": None, "complete": False, "probe": None}
+
+
+def _settle_session(control, attempt):
+    """Job 05K: the attempt's provider-session record settles with its result.
+    Best effort by owner ruling: a record that cannot be written now is
+    written by the next settlement or decision, and never holds anything."""
+    from . import session_continuity
+    try:
+        session_continuity.settle(control, attempt)
+    except (ContractRefusal, OSError, ValueError, KeyError, TypeError):
+        pass
 
 
 def _invocation_receipt(selected, attempt):

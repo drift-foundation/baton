@@ -57,6 +57,9 @@ __all__ = ["CONTINUATIONS", "CONTROL_KIND", "EXPIRY_KIND",
            "TRIGGERS", "TIMING", "WATERMARK_KEY", "control_operation_id",
            "expiry_operation_id", "owned_control", "resolved", "agreeing",
            "record_within", "control_in", "control_of", "controls_of",
+           "RESUME_ALLOWANCE_KIND", "RESUME_ALLOWANCE_POLICY", "RESUME_ALLOWANCE_POLICIES",
+           "reserve_resume", "reconcile_resume", "resume_reservation_in",
+           "resume_allowance_in", "resume_allowance_seconds", "resume_permitted",
            "expiry_in", "expiry_of", "expiries_of", "watermark_in",
            "advance_watermark", "observe", "job_origin_in",
            "stage_origin_in",
@@ -311,6 +314,145 @@ CONTINUATIONS = {"documentation/1": 0, NATIVE_HANDOFF_PROFILE: 1,
                  PUBLICATION_RECOVERY_PROFILE: 0}
 
 
+# -- the resume allowance, as its own versioned admission policy -------------
+#
+# Job 05K, owner ruling 2026-12-16 (2b and option C; review r3 F1). A
+# best-effort resume never shares time: the resumed attempt has the full
+# provider-turn bound, and when it is discarded ONE fresh successor attempt
+# has the full bound again. A profile's stage and Job walls were sized for one
+# such attempt, so a Job admitted from this policy on has each wall moved by
+# one provider-turn bound plus the cleanup reserve for every attempt of it
+# that ended `resume-discarded` -- the stage's own wall for its own discarded
+# resumes, the Job's wall for all of them.
+#
+# IT IS A NEW RECORD AND NEVER AN EDIT. The policy is journalled beside the
+# control in the Job's own admission transaction, under its own operation, and
+# the frozen profile tables and the control record's bytes are unchanged. A
+# Job whose control was admitted WITHOUT it keeps exactly the limits it was
+# admitted under: its walls never move, and so it is never offered a resume
+# (`resume_permitted`). A Job with no control has no wall to move.
+RESUME_ALLOWANCE_KIND = "job.control.resume-allowance"
+RESUME_ALLOWANCE_POLICY = "resume-allowance/1"
+RESUME_ALLOWANCE_POLICIES = {
+    RESUME_ALLOWANCE_POLICY: {"provider_turns": 1, "cleanup_seconds": 120},
+}
+RESUME_DISCARDED_ENDING = "resume-discarded"
+
+
+def resume_allowance_operation_id(job_id):
+    return f"{RESUME_ALLOWANCE_KIND}:{job_id}"
+
+
+def resume_allowance_seconds(policy, resolved_control):
+    """What ONE discarded resume moves a wall by, under one frozen policy."""
+    held = RESUME_ALLOWANCE_POLICIES[policy]
+    return held["provider_turns"] * resolved_control["provider_turn_seconds"] + held["cleanup_seconds"]
+
+
+def resume_allowance_in(connection, job_id):
+    return _committed(connection, resume_allowance_operation_id(job_id), RESUME_ALLOWANCE_KIND)
+
+
+def resume_permitted(store, job_id):
+    """Whether this Job's admitted allowances can pay for a discarded resume
+    and its fresh successor: it has no control (no wall), or it was admitted
+    under a resume allowance policy this build holds."""
+    boundaries.identity(job_id, "a Job id")
+    if control_in(store._connection, job_id) is None:
+        return True
+    held = resume_allowance_in(store._connection, job_id)
+    return held is not None and held.get("policy") in RESUME_ALLOWANCE_POLICIES
+
+
+RESUME_RESERVATION_KIND = "job.control.resume-reservation"
+RESUME_RECONCILED_KIND = "job.control.resume-reconciled"
+RESUME_CONSUMED, RESUME_RELEASED = "consumed", "released"
+
+
+def reserve_resume(store, job_id, stage_id, attempt_id):
+    """Reserve this Job's allowance for ONE resumed attempt, before its
+    resume is decided (review r4 F1). From this record on the stage's
+    wall and the Job's already include one fresh successor, so a resume that
+    is discarded late cannot leave its successor less than a full attempt.
+
+    True when the attempt may resume: the Job has no control (no wall to
+    move), or the reservation is journalled (once per attempt; a replay
+    answers it). False for a Job whose controls were admitted before the
+    allowance policy: nothing is reserved and the attempt runs fresh."""
+    boundaries.identity(job_id, "a Job id")
+    boundaries.identity(attempt_id, "a runtime attempt id")
+    if control_in(store._connection, job_id) is None:
+        return True
+    held = resume_allowance_in(store._connection, job_id)
+    if held is None or held.get("policy") not in RESUME_ALLOWANCE_POLICIES:
+        return False
+    document = {"job_id": job_id, "stage_id": stage_id, "attempt_id": attempt_id, "policy": held["policy"]}
+    store.transact(f"{RESUME_RESERVATION_KIND}:{attempt_id}", RESUME_RESERVATION_KIND,
+                   job_signature(RESUME_RESERVATION_KIND, document), lambda connection: document)
+    return True
+
+
+def reconcile_resume(store, attempt_id, outcome):
+    """Settle one reservation EXACTLY ONCE: `consumed` (the resume was
+    discarded and its successor uses the allowance) or `released` (the
+    attempt ended any other way and the walls return to where they were).
+    The first record stands; a later call with either word answers it.
+    `None` for an attempt that reserved nothing."""
+    boundaries.identity(attempt_id, "a runtime attempt id")
+    if outcome not in (RESUME_CONSUMED, RESUME_RELEASED):
+        _refuse("a resume reservation is reconciled as consumed or released")
+    if _committed(store._connection, f"{RESUME_RESERVATION_KIND}:{attempt_id}", RESUME_RESERVATION_KIND) is None:
+        return None
+    operation_id = f"{RESUME_RECONCILED_KIND}:{attempt_id}"
+    held = _committed(store._connection, operation_id, RESUME_RECONCILED_KIND)
+    if held is not None:
+        return held
+    document = {"attempt_id": attempt_id, "outcome": outcome}
+    return store.transact(operation_id, RESUME_RECONCILED_KIND,
+                          job_signature(RESUME_RECONCILED_KIND, document), lambda connection: document)
+
+
+def resume_reservation_in(connection, attempt_id):
+    """`None`, or the attempt's reservation with its `outcome`: `consumed`,
+    `released`, or `None` while it is still reserved."""
+    held = _committed(connection, f"{RESUME_RESERVATION_KIND}:{attempt_id}", RESUME_RESERVATION_KIND)
+    if held is None:
+        return None
+    settled = _committed(connection, f"{RESUME_RECONCILED_KIND}:{attempt_id}", RESUME_RECONCILED_KIND)
+    return dict(held, outcome=None if settled is None else settled["outcome"])
+
+
+def _resume_extension(connection, job_id, policy, stage_rows):
+    """{stage id: seconds} its resume reservations move its wall by; empty
+    for a Job admitted without the allowance.
+
+    A reservation counts from the moment it is made (before the resume) while
+    its attempt is live, and for good once it is reconciled `consumed`. One
+    reconciled `released` counts nothing. A reservation nobody reconciled
+    (the manager died between the ending and the record) is read from its
+    episode's own ending, so the answer never depends on that record's
+    timing: `resume-discarded` is consumed, any other ending is released."""
+    held = resume_allowance_in(connection, job_id)
+    if held is None or held.get("policy") not in RESUME_ALLOWANCE_POLICIES:
+        return {}
+    each = resume_allowance_seconds(held["policy"], policy)
+    moved = {}
+    for stage_id in stage_rows:
+        count = 0
+        for row in read_rows(connection, 'episodes', columns=('attempt_id', 'ended_state'),
+                             equal=(('stage_id', stage_id),)).fetchall():
+            if row["attempt_id"] is None:
+                continue
+            reserved = resume_reservation_in(connection, row["attempt_id"])
+            if reserved is None or reserved["outcome"] == RESUME_RELEASED:
+                continue
+            if reserved["outcome"] == RESUME_CONSUMED or row["ended_state"] in (None, RESUME_DISCARDED_ENDING):
+                count += 1
+        if count:
+            moved[stage_id] = count * each
+    return moved
+
+
 def _refuse(message, *, category="refused", code="precondition"):
     raise ContractRefusal(category, code, message)
 
@@ -392,8 +534,15 @@ def record_within(store, connection, *, job_id, control, limits):
         operation_id=operation_id, job_id=job_id, profile=held["profile"],
         resolved=held, admitted_at=store._now(),
         incarnation=store.incarnation)
-    return store.journal_within(connection, operation_id, CONTROL_KIND,
-                                job_signature(CONTROL_KIND, operands), record)
+    recorded = store.journal_within(connection, operation_id, CONTROL_KIND,
+                                    job_signature(CONTROL_KIND, operands), record)
+    # Job 05K: the resume allowance this Job is admitted under, in the same
+    # act and as its own record; the control's bytes above are unchanged.
+    allowance = {"job_id": job_id, "policy": RESUME_ALLOWANCE_POLICY,
+                 "seconds_per_discarded_resume": resume_allowance_seconds(RESUME_ALLOWANCE_POLICY, held)}
+    store.journal_within(connection, resume_allowance_operation_id(job_id), RESUME_ALLOWANCE_KIND,
+                         job_signature(RESUME_ALLOWANCE_KIND, allowance), allowance)
+    return recorded
 
 
 def _committed(connection, operation_id, kind):
@@ -587,7 +736,11 @@ def evaluate(connection, job_id, now, *, stages=None,
         clock = latest
     else:
         clock = now
-    job_deadline = (_deadline(job_origin, policy["job_seconds"])
+    # Job 05K: a discarded resume moves its stage's wall and the Job's by one
+    # full attempt, for a Job admitted under the resume allowance only.
+    resume_moved = _resume_extension(connection, job_id, policy, stage_rows if stages is None else [
+        row["stage_id"] for row in read_rows(connection, 'stages', columns=('stage_id',), equal=(('job_id', job_id),))])
+    job_deadline = (_deadline(job_origin, policy["job_seconds"] + sum(resume_moved.values()))
                     if job_origin is not None else None)
     if job_origin is None or job_deadline is None:
         timing = "uncertain"
@@ -606,7 +759,7 @@ def evaluate(connection, job_id, now, *, stages=None,
         if origin == "uncertain":
             timing = "uncertain"
             origin = None
-        deadline = (_deadline(origin, policy["stage_seconds"])
+        deadline = (_deadline(origin, policy["stage_seconds"] + resume_moved.get(stage_id, 0))
                     if origin is not None else None)
         wall = deadline
         if origin is not None and deadline is None:

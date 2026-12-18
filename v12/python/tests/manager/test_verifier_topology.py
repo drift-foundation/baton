@@ -54,6 +54,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from tools import single_worker                                  # noqa: E402
 
 from . import input_roots                                        # noqa: E402
+from . import scratch_fixture  # 05R: execution starts deliver their scratch  # noqa: E402
 
 AGENT = claude_agent.ClaudeAgent
 ROOT_NAMES = tuple(name for name, _target, _size in
@@ -631,7 +632,7 @@ class TheDocumentIsDeliveredReadOnlyAtItsFixedTarget(unittest.TestCase):
             posture="execution", name="w325695-topology",
             workspace_group=input_roots.configured_group(self.store()))
         held.update(changed)
-        return oci.run_vector("docker", **held)
+        return scratch_fixture.run_vector("docker", **held)
 
     def store(self):
         store = ControlStore.open(
@@ -810,7 +811,7 @@ class TheAdapterBindsTheSelectionToItsOwnIdentity(unittest.TestCase):
         held = dict(identity=dict(IDENTITY), assignment_roots=self.roots,
                     posture="execution")
         held.update(changed)
-        return oci.OciAdapter("docker", lambda *a, **k: None, **held)
+        return scratch_fixture.Adapter("docker", lambda *a, **k: None, **held)
 
     def test_the_matching_selection_is_held(self):
         held = self.delivered()
@@ -1001,7 +1002,7 @@ class TheSupportedDeploymentSelectsAndDeliversIt(unittest.TestCase):
             place = os.path.join(self.home, name)
             os.makedirs(place, 0o700)
             roots[name] = place
-        held = oci.OciAdapter("docker", lambda *a, **k: None,
+        held = scratch_fixture.Adapter("docker", lambda *a, **k: None,
                               identity=dict(IDENTITY),
                               assignment_roots=roots, posture="execution",
                               layout_delivery=delivery)
@@ -1057,7 +1058,7 @@ class TwoAuthorizedPolicyLayoutsCoexistForOneWorker(unittest.TestCase):
         return single_worker.layout_delivery(given, self.group)
 
     def argv(self, delivery):
-        return oci.run_vector(
+        return scratch_fixture.run_vector(
             "docker", image_digest=IDENTITY["image_digest"], labels=LABELS,
             assignment_roots={"inputs": os.path.join(self.home, "inputs"),
                               "workspace": os.path.join(self.home, "work")},
@@ -1070,7 +1071,7 @@ class TwoAuthorizedPolicyLayoutsCoexistForOneWorker(unittest.TestCase):
             place = os.path.join(self.home, "adapter-" + name)
             os.makedirs(place, 0o700, exist_ok=True)
             roots[name] = place
-        return oci.OciAdapter("docker", lambda *a, **k: None,
+        return scratch_fixture.Adapter("docker", lambda *a, **k: None,
                               identity=dict(IDENTITY, policy_digest=policy),
                               assignment_roots=roots, posture="execution",
                               layout_delivery=delivery)

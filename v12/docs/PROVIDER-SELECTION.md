@@ -36,16 +36,33 @@ Claude `--effort <level>`. A resumed turn repeats the fresh turn's arguments,
 so it keeps the level. Unset is spelled by omitting the member: the provider's
 default level, with every existing digest unchanged. Like the service tier, a
 selected level changes the runtime profile and adapter digests, and requested
-is not observed: no build evidences the level a provider served, and neither
-argument is evidenced by a retained exact-build help (Codex levels come from
-`codex debug models`, Claude's flag from the Claude Code documentation).
+is not observed: no build evidences the level a provider served. The retained
+help of the newest builds evidences the spelling: Claude Code 2.1.351 lists
+`--effort <level>` with `low, medium, high, xhigh, max`; Codex 0.178.0 names
+`-c model_reasoning_effort` but marks `-c` "Deprecated. Override a legacy
+configuration key." and has no dedicated `exec` flag to use instead. Earlier
+builds' retained help evidences neither. The catalog bundled in Codex 0.178.0
+lists `low`, `medium`, `high`, `xhigh`, `max` and `ultra` for gpt-6.3-astra and
+gpt-6-astra, each with default `low`, and one more level, `persistent`, for
+gpt-6.3-astra only (retained projection
+`python/tests/manager/fixtures/codex-0.178.0/bundled-models.projection.json`). The
+release catalog does not list `persistent`, so Baton refuses it and no tier
+places it. A logged-in CLI may refresh its bundled catalog.
+
+**Every worker names its model and level** (`--model M --reasoning-level L`, shown
+as `model@level`; owner ruling 2026-12-17). Baton's default for Astra stays
+`medium`: that is what the release catalog and DESIGN SCH-3c record for a worker
+with no level. Codex 0.178.0's own bundled default is `low`, so a worker added
+without a level would run at the CLI's default while Baton records and tiers it
+as `medium`. Naming the level on every worker is what keeps the recorded pair the
+one that runs.
 
 ### Optional service tier
 
 A selection may carry one optional member, `service_tier`, beside the model.
 `pool compose-worker --service-tier <tier>` sets it. It is accepted only where
 the closed table `provider_policy.SERVICE_TIERS` names it for that provider and
-exact CLI build; today that is `fast` for Codex 0.169.0 and 0.174.0, which adds exactly
+exact CLI build; today that is `fast` for Codex 0.169.0, 0.174.0 and 0.178.0, which adds exactly
 `-c 'service_tier="fast"'` after the model argument and before the prompt.
 Any other value, provider or build refuses. Nothing selects a tier
 automatically, and no tier is a fallback for another.
@@ -65,7 +82,9 @@ argv, configuration echoes and the selection itself are never read as one.
 The tier adds no hold cause. The retained 0.169.0 `exec` help evidences
 `-c <key=value>` with a TOML value. It does not evidence that this build
 recognizes `service_tier`, or how the key combines with
-`--ignore-user-config`; both stay qualification observations. The production
+`--ignore-user-config`; both stay qualification observations. Codex 0.178.0's
+help does not name the key either, and its bundled model catalog calls this
+tier `priority` (display name `Fast`). The production
 realization supports explicit selection but does not select fast mode.
 
 ## Attribution
@@ -143,9 +162,10 @@ holds exactly the worker-instruction entry described below; the helper replaces
 it by exact digest at every start and rejects credential/provider-state
 collisions.
 
-Retained home state does not select session resumption. No resume/session
+Retained home state alone does not select session resumption. No resume/session
 argument is added because a home is nonempty. Diagnostics identify the worker,
-holder and retained state; ambiguous session activity remains unknown.
+holder and retained state; ambiguous session activity remains unknown. Resume is
+selected only by the manager's journalled best-effort decision below (Job 05K).
 
 ## Worker instructions and execution-context label
 
@@ -183,9 +203,95 @@ by an earlier build is refused, not reinterpreted. Launches without a selected
 provider policy, context-reuse workers and provider-free workers are
 unchanged: same prompts, no label, no managed entry.
 
-Delivery covers fresh invocations only. A correction or continuation under a
-selected provider policy is a new invocation in the retained home with a
-handoff; it is not a resumed conversation and nothing reports it as one.
+Best-effort session resume (Job 05K, owner ruling 2026-12-16; DESIGN §9). An
+implementation or design attempt of the same Job line (correction, retry, owner
+continue) is delivered `provider-resume.json` beside its task: the manager's
+journalled decision to resume the immediately preceding attempt's settled provider
+session (Claude `session_id`, Codex `thread_id`), with the digest of its proved
+transcript, or to start fresh and why (first attempt, no settled session, different
+vendor, unproved transcript, no reviewed checkpoint to restore the line to). On the same worker the session is resumed in the
+retained per-Job HOME (Claude `--resume <id>`, Codex `exec resume … <thread_id>`);
+after a same-vendor worker change the manager copies exactly that one validated
+transcript (typed records, the session's own identity throughout, every member
+name at any depth on the provider's allowlist) into the new worker's HOME while acquisition holds the HOME lock that launch
+admission takes, after re-checking that the destination has not started. The prompt
+is byte-for-byte the fresh turn's (label, task, handoff, findings, attachments, inbox).
+Owner ruling 2026-12-16 (design K): one container per attempt, and the resume runs in
+place. It is an ordinary attempt on the Job's line with the turn's full bound; nothing
+of the workspace is copied. The worker dispatches only the resume vector, and only when
+its HOME holds exactly the decided transcript bytes (otherwise the ordinary fresh vector
+runs). The resumed turn counts only when it and its response repair end with a complete,
+successful, non-error result in the requested session, a valid response and an accepted
+attribution. Anything else (refusal, other session, timeout, error result, failed
+repair, attribution the worker does not accept, worker restart, lost ledger) is a failed
+resume: the worker answers it at once, without a response check, inbox catch-up, Git
+history capture or any publication. The manager decides it from the session ledger before
+it records that answer, journals its own abandonment record ("resume discarded:
+<reason>"), ends the attempt through the existing abandoned ending and returns the line
+to the correction's base checkpoint with the existing `restore_abandoned_correction`.
+The episode then ends `resume-discarded` and exactly one fresh successor attempt of the
+same correction round runs over the restored line with its own full bound. Neither the
+discarded resume nor its successor is a correction round or a no-progress attempt, and
+`job status` and the TUI show two rows. There is no in-container fallback and no second
+dispatch after a worker restart.
+A line that cannot be restored yet (a destroyed repository, entries the reset cannot
+remove) opens no successor: the manager retries on every tick, and status prints the
+two exits as complete commands (`job cancel <J> --run <R> --instance <instance.json>
+--reason <reason>`, then `job replace-run <J> --instance <instance.json> --expect-run
+<R> --request-id <id> --reason <reason>`).
+A resume is offered only to a correction whose line has a reviewed checkpoint to return
+to. A first writer, its retry, and an owner continue after a correction-round hold start
+fresh with "no reviewed checkpoint to restore the line to".
+A transcript carried to another worker is validated whole, and compared with the decided
+digest, outside the destination HOME; an invalid, foreign, oversized, linked or changed
+one is refused with that HOME untouched, and the worker runs fresh.
+A transcript of EITHER provider is carried or resumed only by ALLOWLIST. Of a provider
+HOME exactly one file is ever carried: the decided session's transcript. In it, every
+member name of every record, at any depth, must be on that provider's list of known
+non-credential names (`worker_manager/provider_home.py`, `ALLOWED_MEMBERS`: the record,
+message, usage and built-in tool members of a Claude Code transcript; the rollout
+members of a Codex one); a file-backup map keyed by path holds objects only; token
+counters hold numbers; and every session, thread or conversation member (`sessionId`,
+`thread_id`, `conversation_id` and their spellings) names this session. A name that is
+not listed (`AZURE_STORAGE_KEY`, `HMAC_KEY`, an `env` map, a member a newer provider
+build added) is not weighed: the transcript is not edited, it is not carried or
+resumed, and the attempt starts fresh with "transcript unproved". The list is
+maintained with the supported provider builds; a build that adds members runs fresh
+until they are reviewed and listed.
+Stopgap until Job 05T (owner ruling 2026-12-16): an interrupted resume has no special
+case. It is shown as "resume discarded: interrupted by restart" and the next attempt
+runs fresh. A resumed attempt whose runtime is gone without an answer is ended like any
+other (`run settle-attempt <run> --phase <phase> --attempt <attempt> --request-id <id>`,
+then `run start-phase`). A manager that died after deciding a resume and before starting
+the attempt needs no command: the restarted manager proves the attempt never started and
+its preparing manager process ended, ends it, and the next attempt runs fresh. When that
+process cannot be proved ended (it was recorded in another PID namespace, for example a
+manager that ran inside a container) the attempt stays held and status prints the two
+commands that leave the hold, each naming the held Run: `job cancel <job> --run <run>
+--instance <instance.json> --reason <text>`, then `job replace-run <job> --instance
+<instance.json> --expect-run <run> --request-id <id> --reason <text>`. The same
+holds for a manager that died inside a restore between a Git command's launch record and
+its process-group record: that command never ran and the restore is repeated.
+A Run's allowance (`resume-allowance/1`) is reserved when the resume is decided and
+reconciled once at the attempt's ending. A Run whose controls were admitted before
+`resume-allowance/1` keeps its frozen walls, reserves nothing and always starts fresh.
+Attribution binds the outcome to the manager's decision and the worker's ledger:
+Claude `/1` carries `resume` (`resumed` or `not-attempted`), valid only when the
+ledger settled the same outcome and the retained stream's result is, or is not, in
+the requested session; a Codex launch record carries `resumed_session` only with a
+ledger that settled `resumed`; a review carries neither. A resumed turn whose
+attribution the worker does not accept is a failed resume; so is one the ledger proves
+and the host rejects (judged once, before its answer is recorded, and that journalled
+judgement is also the recorded outcome: discarded, line restored,
+one fresh attempt). If the judgement cannot be journalled or its record cannot be
+verified, the ending is refused before the answer is observed and asked again on every
+tick; status then prints the same two commands (`job cancel`, then `job replace-run`).
+A fresh attempt the host rejects is held. The worker writes a `provider.session` log line
+before each invocation and one after it (outcome, session, usage, cost, elapsed time) and the manager settles the attempt's record from
+it. `job status`, the attempt list and the TUI detail show resumed, fresh with its
+reason, or "resume discarded: <reason>", cost, time and tokens, marked incomplete or unavailable when not measured
+whole (a priced turn beside an unpriced one is the known subtotal, marked incomplete).
+Reviews are always fresh. Legacy qualified-context workers keep their own restore path.
 
 What deterministic tests show is what Baton composed, placed, passed and
 bound. They do not show that the pinned CLI loads the home file by itself, or
@@ -220,8 +326,8 @@ the dossier by path and digest. All fixtures are synthetic. Codex has no
 qualified participation sources here.
 
 Selected retained-home workers currently leave provider-session activity
-unknown: a retained home is not an empty baseline. Home retention does not imply
-session resumption. The CLI build is measured by the worker; the host validates
+unknown: a retained home is not an empty baseline. Home retention alone does not
+imply session resumption (see the best-effort resume above). The CLI build is measured by the worker; the host validates
 its binding but does not independently run the CLI. The supervised review wrapper,
 version-probe format/bound and terminal-size bound still require qualification.
 
@@ -300,12 +406,17 @@ failure and structural handoff/custody/attribution holds remain effective.
 Terminal completion is separate from attribution and candidate acceptance.
 The observed stdout contains no participation source. Private session
 turn_context.model records CLI configuration only; it is neither contributor
-proof nor independently attested backend identity. No session ingestion or
-resume behavior is added. The owner-selected Codex exception uses `baton.model-attribution/2`, explicitly
+proof nor independently attested backend identity. No session ingestion is
+added; the only resume is Job 05K's best-effort `exec resume` of a recorded thread. The owner-selected Codex exception uses `baton.model-attribution/2`, explicitly
 labelled `configured-model`, with `actual_participation: unknown` and empty
 contributors. It does not reinterpret `/1` records. The host selects this basis
 from the admitted Codex selection; Claude continues to require `/1` participation.
-The supported Codex builds are 0.169.0 and 0.174.0. The 0.174.0 CLI emitted the expected JSONL frames in an isolated Docker run against a loopback Responses API fixture. Claude Code 2.1.339 likewise emitted the per-model usage keys against a loopback Messages API fixture. These checks exercise the installed binaries and their output formats. Live authentication and backend behavior require separate evidence.
+The supported Codex builds are 0.169.0, 0.174.0 and 0.178.0; Claude participation is declared for 2.1.247, 2.1.339 and 2.1.351. The worker images install the newest of each (0.178.0 and 2.1.351); the older ones stay supported for existing workers and records. The 0.174.0 CLI emitted the expected JSONL frames in an isolated Docker run against a loopback Responses API fixture. Claude Code 2.1.339 likewise emitted the per-model usage keys against a loopback Messages API fixture. These checks exercise the installed binaries and their output formats. Live authentication and backend behavior require separate evidence.
+
+For 0.178.0 and 2.1.351 the retained evidence is help and version output only
+(`python/tests/manager/fixtures/codex-0.178.0` and `claude-2.1.351`): every
+option the adapters pass is still declared. No turn of either build is retained:
+the owner checks new images with an ordinary Run after `pool install-images`.
 
 The adapter captures the actual call vector as a safe invocation receipt in
 `provider.invocation`: argv prefix, exact prompt UTF-8 digest/length, full argv

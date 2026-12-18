@@ -2,12 +2,18 @@
 
 The supported builds share this observed JSONL frame format. Reroute negatives
 are source-defined error items, not a claim that a live reroute was captured.
+
+Job 068: 0.178.0 is the build the release's worker image installs. Its
+`exec --help` keeps every option the adapter passes (retained fixture
+tests/manager/fixtures/codex-0.178.0). No retained 0.178.0 turn exists: the
+owner checks new images with an ordinary Run after `pool install-images`.
 """
 import json
 import re
 
-CLI_BUILD = "0.174.0"
-SUPPORTED_BUILDS = frozenset(("0.169.0", CLI_BUILD))
+CLI_BUILD = "0.178.0"
+# Older builds stay supported: existing workers, attempts and records name them.
+SUPPORTED_BUILDS = frozenset(("0.169.0", "0.174.0", CLI_BUILD))
 MAX_OUTPUT = 1 << 16
 
 def _members(pairs):

@@ -72,7 +72,7 @@ from ..contracts.errors import name_value, sample_of
 from ..worker_manager import boundaries
 
 __all__ = ["ACTS", "CONTRACTS", "CORRECTION_ENDINGS", "DEPENDENCY_MEMBERS",
-           "EPISODE_ENDINGS", "EXCLUSION_ENDINGS",
+           "EPISODE_ENDINGS", "EXCLUSION_ENDINGS", "RESUME_ENDINGS",
            "ABANDONED_RESTART_SCHEMA", "abandoned_restart",
            "EXCHANGE_ACTS", "stage_exchange",
            "JOB_MEMBERS",
@@ -305,8 +305,20 @@ EPISODE_ENDINGS = ("abandoned-after-restart", "claim-refused", "declined",
 # under a word for an offer nobody took.
 EXCLUSION_ENDINGS = ("abandoned-after-exclusion",)
 
+# Job 05K (owner rulings 2026-12-16, option C and design K): THE THIRD WAY,
+# and again not an offer ending. An implementation or design attempt the
+# manager decided to resume ran its resumed turn in place on its line, the
+# turn was not proved, and the Worker Manager ended the attempt as an
+# abandoned correction and restored the line to the checkpoint the correction
+# was based on (`session_continuity.abandon`,
+# `review_cycles.restore_abandoned_correction`). The episode ends here and the
+# ordinary sweep opens exactly ONE fresh successor of the same round. It is
+# not a failure of the work: it neither counts toward nor resets a
+# no-progress streak (`cost_tier.streak`), and it opens no correction round.
+RESUME_ENDINGS = ("resume-discarded",)
+
 # Which of those endings make the stage's episode REPLACEABLE, as a closed set.
-REPLACEABLE_ENDINGS = ("abandoned-after-restart", "abandoned-after-exclusion")
+REPLACEABLE_ENDINGS = ("abandoned-after-restart", "abandoned-after-exclusion", "resume-discarded")
 
 # Stated rather than assumed, and restated by W128698. A replaceable ending is
 # an ending in ONE of the two vocabularies: the offer endings this control
@@ -314,8 +326,9 @@ REPLACEABLE_ENDINGS = ("abandoned-after-restart", "abandoned-after-exclusion")
 # is deliberately not "an ending in EPISODE_ENDINGS" any more, because that set
 # is the OFFER vocabulary and this ending is not an offer's.
 assert frozenset(REPLACEABLE_ENDINGS) <= (
-    frozenset(EPISODE_ENDINGS) | frozenset(EXCLUSION_ENDINGS))
+    frozenset(EPISODE_ENDINGS) | frozenset(EXCLUSION_ENDINGS) | frozenset(RESUME_ENDINGS))
 assert not (frozenset(EXCLUSION_ENDINGS) & frozenset(EPISODE_ENDINGS))
+assert not (frozenset(RESUME_ENDINGS) & (frozenset(EPISODE_ENDINGS) | frozenset(EXCLUSION_ENDINGS)))
 
 # W103076: HOW AN EPISODE ENDS WHEN THE LINE ASKED FOR CHANGES, and it is a
 # SEPARATE SET rather than a new member of `EPISODE_ENDINGS`.
@@ -841,7 +854,7 @@ CONTRACTS = {
                       "attempt_id", "episodes", "corrections", "allocation",
                       "allocations", "gates", "receipts", "deferral",
                       "runtime", "exchange", "artifacts"),
-                     ("capacity_wait", "admission_impossible", "temp_space_failure", "temp_space_assessment", "temp_space_enforcement", "worker_identity", "attempt_tier", "attempt_tiers", "owner_start_required", "integration_hold", "settlement", "owner_start_history", "owner_starts", "owner_start_pending", "inbox_delivery", "attempt_diagnostics", "diagnostic_degradation", "selected_at", "settled_at", "result", "execution_job_id", "execution_cancellation", "review_verdict", "removal", "verifier_diagnostics", "attempt_cause_history", "phase")),
+                     ("capacity_wait", "admission_impossible", "temp_space_failure", "temp_space_exits", "temp_space_assessment", "temp_space_enforcement", "worker_identity", "attempt_tier", "attempt_tiers", "owner_start_required", "integration_hold", "judgment_failed", "settlement", "owner_start_history", "owner_starts", "owner_start_pending", "inbox_delivery", "attempt_diagnostics", "diagnostic_degradation", "selected_at", "settled_at", "result", "execution_job_id", "execution_cancellation", "review_verdict", "removal", "verifier_diagnostics", "attempt_cause_history", "provider_sessions", "phase")),
     # Job 05U (round 8): the OPTIONAL `capacity_wait` observation publishes
     # `causes`: `[{"kind", "reason", "detail", "fix"}]`, and a credential-hold
     # cause (`kind` `account-changed`) adds `expected`, `actual` and `exits`:
@@ -859,6 +872,11 @@ CONTRACTS = {
     # a reader that ignores it reads exactly as before; the stage's persisted
     # `kind` and `stage_id` are unchanged and remain the identities commands
     # take.
+    # Job 05K added the OPTIONAL `provider_sessions` member: one record per
+    # implementation or design attempt that was given a best-effort resume
+    # decision -- resumed, fresh and why, the session ids and the provider's
+    # reported usage. A diagnostic like the cause history below: nothing
+    # branches on it and no stage state is derived from it.
     # W102482 (00A) added the OPTIONAL `attempt_cause_history` member: each
     # NON-CURRENT attempt the episode history names, with its own attached
     # `runtime_id` and the retained per-attempt `diagnostics` and `removal`
@@ -953,8 +971,12 @@ CONTRACTS = {
     # 05J round 9 (A7) added the OPTIONAL `temp_space_remainders` member:
     # the open temp-space remainders no selected stage carries (a selection
     # with no stage at all), present only when there is one.
+    # 05S added the OPTIONAL `temp_space_unstarted` member: the refused
+    # recoveries of never-started attempts whose temp-space reservation is
+    # still held (no stage owns such an attempt), present only when there
+    # is one.
     "status": (("schema", "observed_at", "incarnation", "canonical",
-                "jobs"), ("work_archives", "temp_space_remainders")),
+                "jobs"), ("work_archives", "temp_space_remainders", "temp_space_unstarted")),
     "reconciliation": (("stage_id", "episode", "act", "outcome",
                         "operation_id"), ("detail",)),
     # W76207: ONE claimed stage's attempt at becoming a live worker. It is a

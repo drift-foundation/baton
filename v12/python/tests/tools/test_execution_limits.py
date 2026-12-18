@@ -605,8 +605,11 @@ class TheImportedVerificationUsesItsOwnBoundary(unittest.TestCase):
             captured.append(options["timeout"])
             raise subprocess.TimeoutExpired(argv, options["timeout"])
 
+        # 05R: the verification runs on the adapter's delivered temp space
+        # (the harness's emulated delivery, `tests.manager.worker_temp`).
+        from claude_agent import ClaudeAgent
         held = self.workload.run_verification(
-            "/unused-target", ["fake-verification"], run=runner,
+            "/unused-target", ["fake-verification"], run=runner, agent=ClaudeAgent(),
             seconds=self.workload.launch_verification_seconds(
                 self.integration(verification_command_seconds=120)))
         self.assertEqual(captured, [120])
@@ -619,8 +622,9 @@ class TheImportedVerificationUsesItsOwnBoundary(unittest.TestCase):
             captured.append(options["timeout"])
             raise subprocess.TimeoutExpired(argv, options["timeout"])
 
+        from claude_agent import ClaudeAgent
         self.workload.run_verification("/unused-target",
-                                       ["fake-verification"], run=runner)
+                                       ["fake-verification"], run=runner, agent=ClaudeAgent())
         self.assertEqual(captured, [self.workload.VERIFICATION_SECONDS])
 
 

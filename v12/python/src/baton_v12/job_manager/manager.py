@@ -180,12 +180,17 @@ def sweep(store, operations, *, now, recovered=None, attach=False):
                 _defer(store, dict(stage_id=attempt["stage_id"],
                                    episode=attempt["episode"], act="claim",
                                    attempt_id=attempt["attempt_id"]),
-                       {"category": refusal.category, "code": refusal.code,
-                        "message": refusal.message},
+                       _reason(refusal),
                        operation_id=operations.canonical_operation("claim", attempt["offer_id"]))
     observed += _observe(store, operations, attach=settled)
     refreshed = _refresh(store, operations)
     held = projection.stage_states(store, operations)
+    for entry in held.values():
+        # 05R round 8: THE ONE PER-ATTEMPT BOUNDARY (`projection.unserved`).
+        # What an attempt's observation raised failed that attempt alone; it
+        # is recorded here, once, and every other stage of `held` is served.
+        if entry.get("unserved") is not None:
+            projection.unserved(store, entry["attempt"]["attempt_id"], projection.OBSERVING, entry["unserved"], record=True)
     scheduler.reconcile_allocations(store, held)
     # 05J (DESIGN ART-1a): a settled attempt's scratch is emptied, and an
     # emptying that failed is retried, on the tick -- after the allocations
@@ -566,8 +571,7 @@ def _converse(store, operations, held):
             # holds: no receipt is written here, because the substeps are
             # journalled by their own owners. A deferral is not a receipt --
             # it is why an act this leaf owes has not happened yet.
-            reason = {"category": refusal.category, "code": refusal.code,
-                      "message": refusal.message}
+            reason = _reason(refusal)
             spoken.append(documents.stage_exchange(
                 stage_id=stage_id, episode=attempt["episode"],
                 attempt_id=attempt["attempt_id"], act=act, outcome="deferred",
@@ -651,6 +655,30 @@ def _owed_of(attempt, act):
             "act": act, "attempt_id": attempt["attempt_id"]}
 
 
+def _reason(refusal):
+    """What a report says of one refusal: its closed pair, its message and,
+    when it carries them, ITS EXITS.
+
+    05R round 4 (G3a). A refusal that names a remedy carries it as `exits`
+    (`[{label, command, text}]`: the complete command as an argv of its own
+    words, or the structured statement that none exists or none is needed).
+    Every report this leaf makes of a refusal is built HERE, so the remedy
+    reaches the launch, exchange, reconciliation and cancellation documents
+    as the structure the owner raised and is never reduced to its sentence.
+    The durable `deferrals` row keeps the pair and the message, as before; the
+    status document reads a stage's exits from the Job store itself
+    (`projection`: `temp_space_exits`), not from that row.
+
+    Round 6: ONE READER. The exits are read by `_exits`, the shape-checked
+    reader 05L-D journals a refresh refusal's commands through, so a report
+    carries exactly the one shape whoever raised the refusal."""
+    reason = {"category": refusal.category, "code": refusal.code, "message": refusal.message}
+    exits = _exits(refusal)
+    if exits:
+        reason["exits"] = exits
+    return reason
+
+
 def _noted(answer):
     """An evidence outcome, carried only when it has something to say.
 
@@ -727,8 +755,7 @@ def _recover_endings(store, operations, spoken):
             # services an ending registered by a PRIOR episode, so its reason
             # has to be attributable to that episode rather than to the live
             # one. `projection.deferral_of` reads both.
-            reason = {"category": refusal.category, "code": refusal.code,
-                      "message": refusal.message}
+            reason = _reason(refusal)
             owed = {"stage_id": intent["stage_id"],
                     "episode": intent["episode"], "act": "conclude",
                     "attempt_id": intent["attempt_id"]}
@@ -815,10 +842,10 @@ def _launch(store, operations, held):
             with admission_drain.effect(store, attempt, "launch"):
                 answer = operations.launch(attempt, job)
         except ContractRefusal as refusal:
-            detail = {"category": refusal.category, "code": refusal.code,
-                      "message": refusal.message}
+            detail = _reason(refusal)
             observed = _recorded_failure(operations, attempt, job)
             if observed:
+                detail = _remedied(detail, observed)
                 # THE CANONICAL ENDING EXISTS, so this stage is over and the
                 # next projection reads it as `exceptional`. Containing it here
                 # is what keeps one failed stage from ending the sweep.
@@ -872,8 +899,8 @@ def _launch(store, operations, held):
             started.append(documents.stage_launch(
                 stage_id=stage_id, episode=attempt["episode"],
                 attempt_id=attempt["attempt_id"], outcome="refused",
-                detail={"category": "runtime-observation", "code": "fault",
-                        "message": f"{type(fault).__name__}: {fault}"}))
+                detail=_remedied({"category": "runtime-observation", "code": "fault",
+                                  "message": f"{type(fault).__name__}: {fault}"}, observed)))
             continue
         # THE RUNTIME IDENTITY IS THE MANAGER'S ANSWER, not a row this leaf
         # went looking for. An answer that names none is not a failure -- an
@@ -964,6 +991,15 @@ def _refresh(store, operations):
     `dispatch` do, so a second Job-store receipt would be a second account of
     a fact its owner already holds.
 
+    05R round 8 (owner ruling 2026-12-17) SUPERSEDES THE ESCAPE, NOT THE
+    REASON FOR IT. What is neither of the two conditions now fails the attempt
+    it was raised for, through the one per-attempt boundary
+    (`projection.unserved`), and the pass goes on. The objection above was to
+    a fault kept only in a report `serve` overwrites; this one is a durable
+    terminal failure of that attempt, shown by status with its cause, so it
+    is recorded exactly where it can be seen and fixed. A fault of an attempt
+    that failure cannot be recorded for still escapes.
+
     A REFUSED INTEGRATION REFRESH KEEPS ITS REASON, on the deferral axis (05L
     round 7, rule L4). A refusal there is the deployment declining to DECIDE:
     the engine did not answer for an integration start's journalled container
@@ -1029,6 +1065,18 @@ def _refresh(store, operations):
                 detail={"category": "uncertain", "code": "engine-unreachable",
                         "error": unreachable.engine_error}))
             continue
+        except Exception as fault:                           # noqa: BLE001
+            # 05R round 8 (owner ruling 2026-12-17): THE ONE PER-ATTEMPT
+            # BOUNDARY. Anything else this read raised, whatever its class,
+            # fails THIS attempt (`projection.unserved`: recorded once, so it
+            # is not the lost report detail the two conditions above guard
+            # against) and the pass goes on to every other stage. A fault
+            # that cannot be recorded against the attempt still escapes.
+            if projection.unserved(store, live["attempt_id"], projection.REFRESHING, fault, record=True) is None:
+                raise
+            refreshed.append(documents.stage_refresh(
+                **members, state=None, detail={"category": "runtime-observation", "code": "fault"}))
+            continue
         refreshed.append(documents.stage_refresh(
             **members,
             state=("not-asked" if answer is None
@@ -1056,7 +1104,11 @@ REFRESH_EXITS = projection.REFRESH_EXITS
 
 def _exits(refusal):
     """The exits a refusal carries as data, shape-checked; [] when it carries none or they are not well formed."""
-    held = getattr(refusal, "exits", None)
+    return _shaped(getattr(refusal, "exits", None))
+
+
+def _shaped(held):
+    """`_exits` for a list of exits wherever it is held (round 6: a refusal's member, or a record's `failure.exits`)."""
     if type(held) is not list:
         return []
     exits = []
@@ -1226,8 +1278,7 @@ def _control(store, operations, now):
             acted.append(documents.job_control_notice(
                 job_id=job_id, outcome="refused", trigger=first["trigger"],
                 stage_id=first["stage_id"], deadline_at=first["deadline_at"],
-                detail={"category": refusal.category, "code": refusal.code,
-                        "message": refusal.message}))
+                detail=_reason(refusal)))
             continue
         acted.append(documents.job_control_notice(
             job_id=job_id,
@@ -1298,7 +1349,7 @@ def _cancel(store, operations, held):
                             effects = admission_drain.pending_effects(store)
                 except ContractRefusal as refusal:
                     outcome = "refused" if refusal.durable else "deferred"
-                    detail = {"category": refusal.category, "code": refusal.code, "message": refusal.message}
+                    detail = _reason(refusal)
             acted.append(documents.stage_cancellation(
                 stage_id=stage_id, episode=attempt["episode"], attempt_id=attempt["attempt_id"],
                 effect=cancellation.SETTLE_UNSTARTED, outcome=outcome, **({} if detail is None else {"detail": detail})))
@@ -1329,8 +1380,7 @@ def _cancel(store, operations, held):
                                  reason=reasons[job_id])
             except ContractRefusal as refusal:
                 outcome = "refused" if refusal.durable else "deferred"
-                detail = {"category": refusal.category,
-                          "code": refusal.code, "message": refusal.message}
+                detail = _reason(refusal)
             else:
                 # RECORDED ONLY WHEN THE OWNER SAYS IT ORDERED. A returned
                 # answer whose quiescence says `ordered: false` (fenced, but
@@ -1398,6 +1448,23 @@ def _recorded_failure(operations, attempt, job):
     observed = delegation.observation_of(operations, attempt, job)
     return (observed if observed["start_failure"] is not None
             or observed["preparation_failure"] is not None else None)
+
+
+def _remedied(detail, observed):
+    """05R round 5 (item 9, G3a): THE REPORT OF A RECORDED ENDING CARRIES THE
+    RECORD'S REMEDY. The Worker Manager's failed-start or failed-preparation
+    record holds the structured exits its refusal carried (`failure.exits`:
+    `[{label, command, text}]`), and a launch report that observed that
+    record states them from it. So the remedy is a function of the record and
+    a replay says what the first pass said: a launch asked again over the
+    ending -- by a manager that died between the record and its report --
+    reports the same `detail.exits`, whether that pass was refused the same
+    way, another way, or faulted before it reached any refusal. A record that
+    holds none leaves the detail as the raised refusal made it."""
+    record = observed["start_failure"] if observed["start_failure"] is not None else observed["preparation_failure"]
+    failure = record.get("failure") if isinstance(record, dict) else None
+    exits = _shaped(failure.get("exits") if isinstance(failure, dict) else None)
+    return dict(detail, exits=exits) if exits else detail
 
 
 def _log_preparation_refusal(stage_id, attempt, record):
@@ -1667,8 +1734,7 @@ def _delegate(store, operations, owed, stage, job):
             # the honest state of the world rather than something to record.
             # A DURABLE one did commit a journal row, so the act is settled
             # and the row below is what settles it here too.
-            deferred = {"category": refusal.category, "code": refusal.code,
-                        "message": refusal.message}
+            deferred = _reason(refusal)
         else:
             deferred = None
         record = _proved(operations, canonical_id, stage, job)

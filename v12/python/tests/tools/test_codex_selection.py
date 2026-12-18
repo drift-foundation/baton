@@ -353,7 +353,12 @@ class CodexMissingAttribution(unittest.TestCase):
                 mock.patch.object(manager,"load_manifest",return_value=result), \
                 mock.patch.object(host.attempt_logs,"complete_record",return_value=raw), \
                 mock.patch.object(host,"_read",return_value=None), \
+                mock.patch.object(host,"_present",return_value=False), \
+                mock.patch.object(host,"_settle_session"), \
+                mock.patch.object(host,"_requested",return_value=None), \
+                mock.patch.object(host,"_binding",return_value=None), \
                 mock.patch.object(host,"_write",side_effect=lambda c,k,a,v:v):
+            # Job 05K: the synthetic store has no journal for the session record.
             account=host.assess(object(),attempt,frozen)
         self.assertEqual(account["outcome"],"held")
         self.assertEqual(account["cause"],"model-attribution-missing")

@@ -40,6 +40,7 @@ from baton_v12.worker_manager import launch
 from baton_v12.worker_manager import ControlStore, workspaces
 
 from . import input_roots
+from . import scratch_fixture  # 05R: an execution start delivers its attempt scratch
 from baton_v12.worker_manager.oci import (ENGINES, LABEL_PREFIX, EnginePort,
                                           OciAdapter, ROOT_NAMES)
 
@@ -213,6 +214,9 @@ class EngineCycle:
                           assignment_roots=dict(self.roots),
                           posture="execution", mounts=mounts,
                           workspace_group=self.group,
+                          # 05R: the manager's own temp-space delivery, on
+                          # real storage; no execution start exists without it.
+                          scratch_delivery=scratch_fixture.delivered(self, self.attempt_id),
                           launch_delivery=self.launched())
 
     def launched(self, attempt_id=None):

@@ -3983,6 +3983,195 @@ class WorkersPage(Case):
                          [line for line in theirs.lines if line and not line.startswith("Workers ")])
 
 
+def refused_recovery(number, why=None):
+    """05S: one `temp_space_unstarted` row, as `temp_space_ledger.unstarted` answers it."""
+    attempt = "judgment-" + ("%02d" % number) * 32
+    if why is not None:
+        return {"attempt_id": attempt, "bytes": 268435456, "released": False, "reason": None, "why": why}
+    return {"attempt_id": attempt, "bytes": 268435456, "released": False, "reason": None,
+            "why": "no retained judgment dispatch that could be identified composes this attempt, and 1 could not be identified, so "
+                   "whether one of them is its own is unknown; each is listed with its own cause and is attributed to no attempt",
+            "unattributed": [{"place": "/var/lib/baton/state/result-judgments/%s/subject.json" % (("%x" % number) * 64),
+                              "cause": "PermissionError: [Errno 13] Permission denied (cause %d)" % number}]}
+
+
+class TempSpaceNotices(Case):
+    """05S round 3 (S3; review r2): the temp-space notices in the TUI take a
+    BOUNDED area, never the Job list's, and no cause is cut into ambiguity."""
+
+    def listing(self, refusals, *jobs, remainders=()):
+        doc = document(*(jobs or (queued_job("job-queued"),)))
+        doc["temp_space_unstarted"] = list(refusals)
+        if remainders:
+            doc["temp_space_remainders"] = list(remainders)
+        session = self.session(doc)
+        read(session)
+        return session, doc
+
+    def test_nine_refusals_at_100_by_12_leave_the_queued_job_in_sight(self):
+        """THE REVIEWED REPRODUCTION: nine refused recoveries and one queued
+        Job in a 100x12 terminal. Before this round each refusal took one head
+        line, cut at the 100th column in the middle of its sentence, and the
+        nine of them pushed the Job list off the screen."""
+        refusals = [refused_recovery(number) for number in range(1, 10)]
+        session, doc = self.listing(refusals)
+        painted = self.painted(session, 12, 100)
+        self.assertEqual(len(painted.lines), 12)
+        self.assertTrue(all(len(line) <= 100 for line in painted.lines), painted.lines)
+        # THE JOB LIST IS THERE: its titles, its rule, and the queued Job, selected.
+        row = self.selected_line(session, 12, 100)
+        self.assertIn("job-queued", row)
+        self.assertIn("QUEUED", row.upper())
+        # THE AREA IS BOUNDED, and says what it holds back and where it is whole.
+        area = [line for line in painted.lines if line.startswith(("Temp space", "  judgment-"))]
+        self.assertEqual(len(area), job_tui.TEMP_NOTICE_ROWS)
+        self.assertEqual(area[0], "Temp space NOT settled (whole text :workers): 9 refused recoveries · 2 of 9 shown")
+        # A BRIEF LEADS WITH ITS ATTEMPT AND ITS CAUSE, and a cut one ends in the ellipsis.
+        for line, held in zip(area[1:], refusals):
+            self.assertEqual(line, "  judgment-" + held["attempt_id"][9:21] + "… held; refused: no retained judgment dispatch "
+                                   "that could be identified comp…")
+            self.assertEqual(len(line), 100)
+            self.assertTrue(line.endswith("…"), line)
+        # No notice is the old cut sentence, which said nothing of its cause.
+        self.assertFalse([line for line in painted.lines if "is not recorded as started" in line], painted.lines)
+
+    def test_every_notice_is_whole_on_the_workers_page(self):
+        """What the list holds back is printed WHOLE one command away: every
+        refusal's complete line -- its attempt, its cause to the last word,
+        that it is not released and that no command exists -- wrapped, never
+        cut, on a page that scrolls."""
+        refusals = [refused_recovery(number) for number in range(1, 10)]
+        remainder = {"attempt_id": "attempt-" + "c" * 64, "retained": 8192, "why": "a mount was in the way",
+                     "scratch": "/var/lib/baton/storage/attempt-" + "c" * 64 + "/scratch"}
+        session, doc = self.listing(refusals, remainders=[remainder])
+        session.key("command")
+        for character in "workers":
+            session.key("text:" + character)
+        session.key("open")
+        painted = self.painted(session, 400, 100)
+        self.assertTrue(all(len(line) <= 100 for line in painted.lines), painted.lines)
+        squeezed = "".join("".join(painted.lines).split())
+        whole = job_observation.temp_space_unattached_lines(doc) + job_observation.temp_space_unstarted_lines(doc)
+        self.assertEqual(len(whole), 10)
+        for line in whole:
+            self.assertIn("".join(line.split()), squeezed)
+        self.assertIn("Temp space NOT settled: 10 notices", painted.lines)
+        self.assertFalse([line for line in painted.lines if line.endswith("…")], "nothing on this page is cut")
+        # At 12 rows the page scrolls to the last of them.
+        for _ in range(200):
+            session.key("down")
+        self.assertIn("".join(whole[-1].split())[-60:], "".join("".join(self.painted(session, 12, 100).lines).split()))
+
+    def test_notices_that_fit_are_printed_whole_and_a_terminal_with_no_row_to_spare_says_so_in_its_head(self):
+        short = {"attempt_id": "analysis-7", "bytes": 4096, "released": True, "reason": "its Job was cancelled", "why": "the gate is held"}
+        session, doc = self.listing([short])
+        whole, = job_observation.temp_space_unstarted_lines(doc)
+        self.assertIn("its ending is not complete", whole)
+        # WIDE ENOUGH: the complete line, exactly as `job status` prints it.
+        wide = self.painted(session, 12, len(whole))
+        self.assertIn(whole, wide.lines)
+        # NOT WIDE ENOUGH: the bounded form, which says the closure the ledger records.
+        narrow = self.painted(session, 12, 100)
+        self.assertIn("Temp space NOT settled (whole text :workers): 1 refused recovery · 1 of 1 shown", narrow.lines)
+        self.assertIn("  analysis-7 released, ending owed; refused: the gate is held", narrow.lines)
+        # THE SMALLEST TERMINAL THE TUI PAINTS (60x8): the area shrinks, the list keeps its rows.
+        small = self.painted(session, 8, 100)
+        self.assertIn("job-queued", self.selected_line(session, 8, 100))
+        self.assertEqual(len([line for line in small.lines if line.startswith(("Temp space", "  analysis-7"))]), 2)
+        # NO ROW TO SPARE beside one row of the list: no area, and a head line carries the marker.
+        self.assertEqual(job_tui._temp_space_area(doc, 100, 0), ([], " · temp space NOT settled: 1 (:workers)"))
+        self.assertEqual(len(job_tui._temp_space_area(doc, 100, 1)[0]), 1)
+        # NOTHING HELD: nothing is said.
+        calm, _doc = self.listing([])
+        self.assertFalse([line for line in self.painted(calm, 12, 100).lines if "emp space" in line])
+
+
+    def test_at_60_by_8_with_work_status_a_label_filter_and_a_search_the_marker_its_count_and_its_page_survive(self):
+        """05S round 4 (review r3, concern): THE SMALLEST SUPPORTED TERMINAL,
+        WITH EVERYTHING ON. 60x8, the Work read published (the title counts
+        Jobs without a Run, the filter line says Work status), a label filter
+        and a search committed, nine refused recoveries and a remainder.
+        Before this round the marker was appended to the full title and cut
+        away entirely, `:workers` with it.
+
+        No row is to spare, so ONE HEAD LINE CARRIES THE MARKER WHOLE -- how
+        many notices and the page that prints them -- and it is the
+        operator's own search text that gives way, with an ellipsis. The
+        title keeps every count, the label filter is whole, and the selected
+        Job is still on the screen. While the search is being typed the label
+        line gives way instead; with neither, the project filter line does."""
+        from unittest import mock
+        from baton_v12.job_manager import project_views, work_views
+        refusals = [refused_recovery(number) for number in range(1, 10)]
+        remainder = {"attempt_id": "attempt-" + "c" * 64, "retained": 8192, "why": "a mount was in the way",
+                     "scratch": "/var/lib/baton/storage/attempt-" + "c" * 64 + "/scratch"}
+        work = dict(authority_uuid="authority", work_id="W2", display_name="job-queued needle task", phase="parked", status="open",
+                    gate="owner hold", labels=["focus"], project_binding=dict(schema=project_views.SCHEMA, state="unassigned", project_id=None))
+        doc = dict(document(), works=[work], work_read=dict(schema=work_views.SCHEMA, state="available", observed_at=NOW),
+                   temp_space_unstarted=refusals, temp_space_remainders=[remainder])
+        session = self.session(doc)
+        self.addCleanup(session.close)
+        read(session)
+        marker = " · temp space NOT settled: 10 (:workers)"
+        title = "Baton v12 Jobs   1 Job · 0 need a decision · 1 without a Run"
+        plain = self.painted(session, 8, 60)
+        self.assertEqual(plain.lines[0], title)
+        for field, text in (("labels", "+focus"), ("search", "needle in a long search text that does not fit")):
+            session.key(field)
+            session.key("text:" + text)
+            session.key("open")
+        self.assertEqual((session.state.labels, session.state.query), ("+focus", "needle in a long search text that does not fit"))
+        painted = self.painted(session, 8, 60)
+        self.assertEqual(len(painted.lines), 8)
+        self.assertTrue(all(len(line) <= 60 for line in painted.lines), painted.lines)
+        # THE TITLE KEEPS ITS COUNTS; the label filter is whole.
+        self.assertEqual(painted.lines[0], title)
+        self.assertIn("Labels: +focus (L edit)", painted.lines)
+        self.assertTrue([line for line in painted.lines if "Work status" in line or "Jobs: visible" in line], painted.lines)
+        # THE MARKER, WHOLE, on the search line, whose own text gave way.
+        carrying, = [line for line in painted.lines if "NOT settled" in line]
+        self.assertTrue(carrying.endswith(marker), carrying)
+        self.assertEqual(carrying, "Search: needle in a…" + marker)
+        self.assertEqual(len(carrying), 60)
+        # THE LIST IS THERE: the selected Job's row.
+        self.assertIsNotNone(painted.selected, painted.lines)
+        self.assertIn("job-queued", painted.lines[painted.selected])
+        self.assertTrue(painted.lines[painted.selected].endswith("PARKED"), painted.lines)
+        # WHILE THE SEARCH IS TYPED the draft stays readable: the label line gives way.
+        session.key("search")
+        typing = self.painted(session, 8, 60)
+        carrying, = [line for line in typing.lines if "NOT settled" in line]
+        self.assertEqual(carrying, "Labels: +focus (L e…" + marker)
+        self.assertTrue([line for line in typing.lines if line.startswith("Search: needle in a long search text")], typing.lines)
+        session.key("cancel")
+        # NEITHER FILTER NOR SEARCH, and still no row (SIMULATED: no room): the project filter line gives way.
+        bare = self.session(doc)
+        self.addCleanup(bare.close)
+        read(bare)
+        with mock.patch.object(job_tui, "_temp_space_area", lambda document, columns, room: ([], marker)):
+            folded = self.painted(bare, 8, 60)
+        self.assertEqual(folded.lines[0], title)
+        carrying, = [line for line in folded.lines if "NOT settled" in line]
+        self.assertTrue(carrying.endswith("…" + marker) and len(carrying) == 60, carrying)
+        self.assertNotEqual(carrying, folded.lines[0])
+        # A ROW TO SPARE AT 60 COLUMNS: the summary is the longest wording that
+        # fits WHOLE -- every count, and the page -- never a cut one.
+        area = [line for line in self.painted(bare, 8, 60).lines if line.startswith("Temp")]
+        self.assertEqual(area[:1], ["Temp NOT settled (:workers): 9 refused, 1 remainder; 1/10"])
+        for refused, left, shown, total, columns, said in (
+                (9, 0, 2, 9, 100, "Temp space NOT settled (whole text :workers): 9 refused recoveries · 2 of 9 shown"),
+                (9, 2, 2, 11, 80, "Temp space NOT settled (:workers): 9 refused, 2 remainders; 2 of 11 shown"),
+                (9, 0, 2, 9, 60, "Temp space NOT settled (:workers): 9 refused; 2 of 9 shown"),
+                (9, 2, 1, 11, 60, "Temp NOT settled (:workers): 9 refused, 2 remainders; 1/11"),
+                (99, 99, 1, 198, 60, "Temp NOT settled (:workers): 198 notices"),
+                (99999, 99999, 2, 199998, 60, "Temp NOT settled (:workers): 199998 notices")):
+            line = job_tui._temp_space_summary(refused, left, shown, total, columns)
+            self.assertLessEqual(len(line), columns)
+            self.assertFalse(line.endswith("…"), line)
+            self.assertIn(":workers", line)
+            self.assertEqual(line, said)
+
+
 class MainThreadInbox(Case):
     def thread(self, job='job-a', entries=None):
         return dict(job_id=job, thread_id='main-' + job, entries=entries or [], requests=[], rulings=[])

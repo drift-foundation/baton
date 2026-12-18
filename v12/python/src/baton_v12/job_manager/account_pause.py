@@ -63,10 +63,12 @@ The broker is outside this module on purpose: it imports no credential,
 broker or registry code and touches no file.
 """
 
+import hashlib
 import json
+import re
 
 from ..contracts import ContractRefusal, digest
-from ..contracts.errors import name_value
+from ..contracts.errors import MESSAGE_LIMIT, name_value
 from ..records import read_rows
 from ..worker_manager import boundaries
 from . import worker_lock
@@ -290,11 +292,11 @@ def waiting(worker_ids, holding, unknown, selector, *, busy=(), attempt=None):
         said.insert(0, dict(kind="capacity", reason=CAPACITY, fix=None,
                             detail="every worker that could take it now and is not paused is busy (" + ", ".join(sorted(busy)) + ")"))
         reason = CAPACITY + "; " + reason
-    return dict(state="WAITING", reason=reason, detail="; ".join(one["detail"] for one in said),
+    return _bounded_wait(dict(state="WAITING", reason=reason, detail="; ".join(one["detail"] for one in said),
                 workers=sorted({*worker_ids, *busy}), paused=[cause["pause"] for cause in paused], causes=said,
                 fixes=[cause["fix"] for cause in found if cause["fix"]],
                 **({"attempt": dict(attempt)} if attempt else {}),
-                **({} if selector is not None else {"note": worker_lock.NO_SELECTOR}))
+                **({} if selector is not None else {"note": worker_lock.NO_SELECTOR})))
 
 
 # -- the scheduler's one admission filter -------------------------------------
@@ -416,10 +418,90 @@ def observed(store, stage, excluded=None):
 # -- the gate of every delivery --------------------------------------------------
 
 
+# Job 06F round 5 (class B). ONE BOUND, `bounded`, applied to each FINAL output of a credential hold after it is
+# composed, never to its pieces: the `Held` message (its constructor), the journalled `advice` (`_journal_wait`), the
+# WAITING observation (`_bounded_wait`, at the return of `waiting`, `_changed` and `joined`) and the printed WAITING
+# line (`job_observation.wait_facts`). A text within the bound is said as it is. Past it, a value (one word of
+# prose) longer than VALUE_LIMIT characters is said as its head, its tail, its length and a digest of the whole, and
+# prose still past the bound is cut with a mark. A COMMAND IS NEVER CUT: every command a hold states is a structured
+# exit (`exits_of`) and travels whole there; one that prose also quotes is quoted in backticks, and a backticked
+# command is kept whole, or, when the commands alone do not fit, replaced whole by UNPRINTED.
+VALUE_LIMIT = 256
+_CUT = " [...] "
+_KEPT = 128  # what a cut keeps of the END of a stretch of prose: the words that lead in to what follows it
+UNPRINTED = "(a command too long to print here; it is printed whole with this hold in the Job status)"
+_COMMAND = re.compile(r"(`[^`\n]+`)")
+_LONG = re.compile(r"\S{%d,}" % (VALUE_LIMIT + 1))
+
+
+def _shortened(word):
+    """One long value as its head, its tail, its length and a digest of the whole; the punctuation of the sentence
+    around it stays where it was."""
+    value = word.strip("([{'\"`,;:.)]}")
+    lead = word.index(value) if value else 0
+    return (f"{word[:lead]}{value[:64]}...{value[-32:]} ({len(value)} characters, sha256 "
+            f"{hashlib.sha256(value.encode('utf-8', 'surrogatepass')).hexdigest()[:16]}){word[lead + len(value):]}")
+
+
+def bounded(text, limit=MESSAGE_LIMIT):
+    """THE ONE BOUND (class B): `text`, a final output, in at most `limit` characters, every backticked command
+    in it whole or not at all. Total: no text makes it raise."""
+    text = str(text)
+    if len(text) <= limit:
+        return text
+    spans = [(at % 2 == 1, part) for at, part in enumerate(_COMMAND.split(text)) if part]  # (a command, its text)
+    spans = [(kept, part if kept else _LONG.sub(lambda found: _shortened(found.group()), part)) for kept, part in spans]
+    while sum(len(part) for _, part in spans) > limit:
+        merged = []  # adjacent stretches of prose are one stretch
+        for kept, part in spans:
+            if merged and not kept and not merged[-1][0]:
+                merged[-1] = (False, merged[-1][1] + part)
+            else:
+                merged.append((kept, part))
+        spans = merged
+        room = limit - sum(len(part) for kept, part in spans if kept)
+        prose = [len(part) for kept, part in spans if not kept]
+        if not prose or room < sum(min(size, len(_CUT)) for size in prose):
+            # The commands alone do not fit: the longest is not printed here (never a part of it); a short one is
+            # prose like any other.
+            at = max((at for at, (kept, _) in enumerate(spans) if kept), key=lambda at: len(spans[at][1]))
+            spans[at] = (False, UNPRINTED if len(spans[at][1]) > len(UNPRINTED) else spans[at][1])
+            continue
+        cap = next(cap for cap in sorted({*prose, *range(len(_CUT), max(prose) + 64, 64)}, reverse=True)
+                   if sum(min(size, cap) for size in prose) <= room)
+
+        def cut(part):
+            tail = min(_KEPT, (cap - len(_CUT)) // 2)
+            return part[:cap - len(_CUT) - tail] + _CUT + part[len(part) - tail:]
+
+        spans = [(kept, part if kept or len(part) <= cap else cut(part)) for kept, part in spans]
+    return "".join(part for _, part in spans)
+
+
+WAITING_LINE = "WAITING: "  # how a reader prints each cause's detail (`job_observation.wait_facts`)
+
+
+def _bounded_wait(wait):
+    """A WAITING observation with every prose member bounded (class B): its reason and detail and each cause's,
+    the cause's detail so that the line a reader prints, `WAITING: <detail>`, is itself within the bound (the
+    shared observation model imports nothing, so the bound is applied here). Commands are `fix` and the members
+    of `exits`, which are never prose and never cut."""
+    line = MESSAGE_LIMIT - len(WAITING_LINE)
+    return dict(wait, reason=bounded(wait.get("reason") or ""), detail=bounded(wait.get("detail") or ""),
+                causes=[dict(one, reason=bounded(one.get("reason") or ""), detail=bounded(one.get("detail") or "", line))
+                        for one in wait.get("causes") or ()])
+
+
 class Held(ContractRefusal):
     """A delivery the gate holds: an ordinary WAIT with a durable diagnostic,
     never an ending. The launch path lets it travel out as itself, so the
-    attempt is asked again and continues when its cause is gone."""
+    attempt is asked again and continues when its cause is gone.
+
+    Job 06F (class B): THE MESSAGE IS BOUNDED HERE (`bounded`), once, as
+    composed, for every hold."""
+
+    def __init__(self, category, code, message, **given):
+        super().__init__(category, code, bounded(message), **given)
 
 
 def _hold(message):
@@ -451,9 +533,73 @@ def bound_of(selection):
     return None if held is None else {(provider, reference): tuple(target) for provider, reference, target in held}
 
 
-def _target_said(target):
+# Job 06F (class A): the first member of a target `user_credentials.examine` could not examine or parse
+# (`user_credentials.Hold.target`; the same word, a test holds them equal).
+UNEXAMINABLE = "unexaminable"
+
+
+def unexamined(target):
+    """The cause of a target that is NO IDENTITY (`("unexaminable", cause)`), or None when it is one. Such a target
+    equals nothing, itself included, at the gate, the second decision and the read, and is never journalled."""
+    target = tuple(target)
+    return str(target[1]) if target[:1] == (UNEXAMINABLE,) else None
+
+
+def same_target(was, now):
+    """Whether a pair's target NOW is the one journalled at admission.
+
+    Job 06F: a broker target is the exact source, `("broker", account,
+    source, "dev:inode", token_endpoint, client_id)`
+    (`user_credentials.broker_target`). Two journalled ones say less and are
+    held to all they say, so nothing in flight stops: one of an earlier build
+    names the account only, and one whose account directory did not exist
+    yet (`absent`; `account login` creates it) holds everything but that
+    directory's identity. Round 4 (class A): a target that could not be
+    examined (`unexamined`) is the same as nothing, on either side."""
+    was, now = tuple(was), tuple(now)
+    if unexamined(was) is not None or unexamined(now) is not None:
+        return False
+    if was == now:
+        return True
+    if was[0] != "broker" or now[0] != "broker" or len(now) < len(was):
+        return False
+
+    def directories(was, now):  # each `absent` directory of the admitted identity is any directory there now
+        was, now = str(was).split("/"), str(now).split("/")
+        return len(was) == len(now) and all(one in ("absent", other) for one, other in zip(was, now))
+
+    return all(directories(was[at], now[at]) if at == 3 else was[at] == now[at] for at in range(len(was)))
+
+
+def unexamined_of(bound):
+    """Each cause a binding `{(provider, reference): target}` holds, pair by pair: `["reference P:R: <cause>"]`."""
+    return [f"reference {pair[0]}:{pair[1]}: {unexamined(target)}"
+            for pair, target in sorted((bound or {}).items(), key=lambda one: (str(one[0][0]), str(one[0][1])))
+            if unexamined(target) is not None]
+
+
+# Round 3 (owner KISS, 2026-12-17): a hold after which restoring the mapping cannot continue the attempt offers no
+# restore exit, only cancel and re-run. The one such hold is one met inside a provider home's first credential
+# initialization, whose receipt the home keeps and then refuses to continue.
+UNRESTORABLE = ("putting the mapping back does not continue this attempt: its provider home had begun its credential "
+                "initialization and keeps that record")
+
+
+def unrestorable(store, attempt_id):
+    """Whether a hold of this attempt was journalled as one restoring cannot continue (`restorable: false`)."""
+    return any(one.get("restorable") is False for one in _records(store, WAIT_KIND) if one.get("attempt_id") == attempt_id)
+
+
+def _target_said(target, other=()):
+    """`other` is the target it is told apart from: Job 06F, the same account name is told apart by its source."""
+    if unexamined(target) is not None:
+        return "a source that cannot be examined (" + unexamined(target) + ")"
     if target[0] == "broker":
-        return "broker account " + str(target[1])
+        said = "broker account " + str(target[1]) + (
+            f" ({target[2]}, directory {target[3]})" if len(target) > 2 and tuple(other[:2]) == tuple(target[:2]) else "")
+        # Round 2: the same source is told apart by where its refresh token is sent and as whom.
+        return said + (f" (token endpoint {target[4]}, client id {target[5]})"
+                       if len(target) > 5 and tuple(other[:3]) == tuple(target[:3]) else "")
     if target[0] == "plain":
         return "plain source " + str(target[1]) + (" (absent)" if target[2] == "absent" else " (file " + str(target[2]) + ")")
     return "no source"
@@ -472,11 +618,11 @@ def bound_changes(was, now):
     held, now, none = bound_of(dict(bound=was)), now or {}, ("unresolved",)
     return [(pair, held.get(pair, none), tuple(now.get(pair, none)))
             for pair in sorted({*held, *now}, key=lambda pair: (str(pair[0]), str(pair[1])))
-            if pair not in now or held.get(pair, none) != tuple(now[pair])]
+            if pair not in now or not same_target(held.get(pair, none), now[pair])]
 
 
 def changes_said(changed):
-    return "; ".join(f"reference {pair[0]}:{pair[1]} was admitted as {_target_said(was)} and now resolves to {_target_said(now)}"
+    return "; ".join(f"reference {pair[0]}:{pair[1]} was admitted as {_target_said(was, now)} and now resolves to {_target_said(now, was)}"
                      for pair, was, now in changed)
 
 
@@ -499,7 +645,7 @@ def leave_said(leave):
     return "cancel this Run and re-run its Job (" + str(leave.get("note")) + ")"
 
 
-def exits_of(steps, leave):
+def exits_of(steps, leave, *, restorable=True):
     """Round 8 (P2): THE EXITS OF A CREDENTIAL HOLD, STRUCTURED: `[{"label", "command", "text"}, ...]`, journalled
     with the wait and published on its status cause. A command is its own member, never part of a sentence,
     so every reader prints it verbatim on its own line and a paste runs exactly it; `text` is prose only.
@@ -508,7 +654,7 @@ def exits_of(steps, leave):
     command restores the admitted mapping), then `cancel` and `re-run` (the two commands of `leave`, or None
     with the plain reason when none can be printed)."""
     steps = [one for one in (steps or ()) if one]
-    exits = [dict(label="restore", command=one, text=("run this command and this attempt continues" if not at else
+    exits = [] if not restorable else [dict(label="restore", command=one, text=("run this command and this attempt continues" if not at else
                                                        "then run this command"))
              for at, one in enumerate(steps)] or [dict(
                  label="restore", command=None,
@@ -595,6 +741,12 @@ def _said(store, waits):
 
 
 def _journal_wait(store, waits, connection=None):
+    if type(waits.get("advice")) is str:
+        # Job 06F round 5. Class A: what could not be examined (`unexamined`, each its cause as `examine` said it)
+        # leads the advice, unchanged, whichever pass met it. Class B: the advice, as composed, is bounded HERE;
+        # its commands are `fix` and the members of `exits`, whole.
+        said = "cannot be examined: " + "; ".join(waits["unexamined"]) + ". " if waits.get("unexamined") else ""
+        waits = dict(waits, advice=bounded(said + waits["advice"]))
     found = _said(store, waits)
     if found is None:
         return
@@ -651,8 +803,9 @@ def admit_unpooled(store, *, attempt_id, role, worker_id, accounts, unresolved=(
 
     Round 6 (owner rule, 2026-12-16), EACH PAIR BOUND TO ITS EXACT TARGET.
     `bound` is the caller's binding of this same read: `{(provider,
-    reference): ("broker", account) | ("plain", realpath, "dev:inode") |
-    ("unresolved",)}`. It is journalled as the `bound` member of the selection
+    reference): ("broker", account, source, "dev:inode", token_endpoint,
+    client_id) | ("plain",
+    realpath, "dev:inode") | ("unresolved",)}` (compared by `same_target`). It is journalled as the `bound` member of the selection
     document this act decides. A pooled attempt's selection is its
     reservation's and had no document: it is journalled here, with the
     reservation's own role, worker, accounts and instant, by the first pass
@@ -720,6 +873,22 @@ def admit_unpooled(store, *, attempt_id, role, worker_id, accounts, unresolved=(
         return store.transact(operation_id, ADMISSION_KIND, job_signature(ADMISSION_KIND, dict(attempt_id=attempt_id + suffix)),
                               perform, on_refusal=hold if job_id is not None else None)
 
+    unexaminable = unexamined_of(current)
+    if unexaminable and (decided is None or decided.get("bound") is None):
+        # Job 06F (class A; C-a, C-d): A SOURCE THAT CANNOT BE EXAMINED IS NO IDENTITY TO ADMIT WITH. No binding is
+        # journalled yet, and this pass would journal or pass one that says nothing can be compared with it. So
+        # the attempt is held RIGHT HERE with the cause and nothing is recorded as its selection; the exits are
+        # cancel and re-run, and the first pass that can examine the source admits the attempt. (With a journalled
+        # binding the pair is a changed one below, and the second decision never adopts it: `mergeable`.)
+        exits = leave(job_id) if leave is not None else None
+        advice = ("a source that cannot be examined is not one to admit an attempt with: nothing is recorded or delivered, "
+                  "and the first pass that can examine it admits this attempt")
+        _journal_wait(store, dict(context, role=role, worker_id=worker_id, accounts=sorted(accounts),
+                                  unresolved=[dict(one) for one in unresolved], cause="identity", unexamined=unexaminable,
+                                  admitted=False, expected=dict(asked), fix=None, advice=advice, delivered=False,
+                                  proof="refused before its admission", exits=exits_of([], exits, restorable=False)))
+        _hold(f"{role} execution {name_value(attempt_id)} on worker {worker_id} is waiting, not refused for good: it is not "
+              f"admitted yet: cannot be examined: {'; '.join(unexaminable)}; {advice}" + ("; or " + leave_said(exits) if exits else ""))
     if decided is None and reserved is not None and not asked["accounts"] and not asked["unresolved"]:
         # Reserved on a worker nothing was frozen for, and it resolves to no broker account now: the
         # reservation's selection is "no broker account", derived here. (Round 8: it is journalled below with
@@ -743,7 +912,10 @@ def admit_unpooled(store, *, attempt_id, role, worker_id, accounts, unresolved=(
         # one with only the formerly unresolved pairs replaced. Otherwise nothing is decided again. Round 8
         # (P1): a pass with no binding or no pair is `{}` here too, so it never decides again without one.
         held = bound_of(decided)
-        mergeable = set(held) == set(current) and all(tuple(current[pair]) == target for pair, target in held.items() if target != ("unresolved",))
+        # Job 06F round 4 (class A): and no pair of this pass is one that cannot be examined, also not a formerly
+        # unresolved one, which the second decision would otherwise journal as it is.
+        mergeable = not unexaminable and set(held) == set(current) and all(
+            same_target(target, current[pair]) for pair, target in held.items() if target != ("unresolved",))
         merged = _bound_document({pair: (current[pair] if target == ("unresolved",) else target) for pair, target in held.items()}) if mergeable else None
     if not same() and was["unresolved"] and not asked["unresolved"] and was["worker_id"] == worker_id and (
             not bind_role or was["role"] == role) and _committed(store, "account-pause-admission:" + attempt_id + ":resolved") is None and (
@@ -758,14 +930,22 @@ def admit_unpooled(store, *, attempt_id, role, worker_id, accounts, unresolved=(
         pairs = changes_said(changed())
         restore = (f"restore worker {was['worker_id']}'s credential mapping to {_delivering(was['accounts'], was['unresolved'])} "
                    + (f"({pairs}) " if pairs else "") + "and this attempt continues")
+        restorable = not unrestorable(store, attempt_id)
+        if not restorable:
+            fix, advice = None, UNRESTORABLE + (f" ({pairs})" if pairs else "")
+            restore = advice
+            repair = None
         # Round 7 (R2): the other exit, so no hold is a dead end: cancel the Run and re-run the Job. Round 8
         # (P2): journalled STRUCTURED (`exits`), each command its own member, never inside a sentence.
         exits = leave(job_id) if leave is not None else None
         steps = getattr(repair, "steps", None) or ([fix] if fix else [])
+        steps = steps if restorable else []
         _journal_wait(store, dict(context, role=role, worker_id=worker_id, accounts=sorted(accounts),
                                   unresolved=[dict(one) for one in unresolved], cause="identity", expected=dict(was, at=decided["at"]),
                                   fix=fix, advice=advice or ("no supported command re-admits it under another identity: " + restore),
-                                  delivered=False, proof="refused before the runtime start", exits=exits_of(steps, exits)))
+                                  delivered=False, proof="refused before the runtime start",
+                                  exits=exits_of(steps, exits, restorable=restorable), **({} if restorable else {"restorable": False}),
+                                  **({"unexamined": unexaminable} if unexaminable else {})))
         _hold(f"{role} execution {name_value(attempt_id)} is refused before delivery: it was admitted at {decided['at']} as "
               f"{was['role']} on worker {was['worker_id']} delivering {_delivering(was['accounts'], was['unresolved'])}, and "
               f"this delivery is {role} on worker {worker_id} delivering {_delivering(asked['accounts'], asked['unresolved'])}. "
@@ -804,20 +984,27 @@ def _changed(record, selector):
     # command travels inside it: the restoring command is `fix`, and every exit (restore, cancel, re-run) is
     # an entry of `exits` with its command as its own member, printed verbatim on its own line.
     exits = record.get("exits") if type(record.get("exits")) is list else None
-    detail = (f"{record['role']} on worker {worker_id}: admitted at {expected['at']} on worker {expected['worker_id']} delivering "
-              f"{_delivering(expected['accounts'], expected['unresolved'])}, and worker {worker_id} now delivers {actual}; nothing "
-              f"was delivered ({record.get('proof')}); "
-              + ("repair it with the restore command printed for this cause" if record.get("fix") else record["advice"])
-              + ("; or cancel this Run and re-run the Job (never a dead end): each exit is printed for this cause" if exits else ""))
+    # Job 06F (class A): what could not be examined is said as the record says it, whatever else is said.
+    unexaminable = "cannot be examined: " + "; ".join(record["unexamined"]) + "; " if record.get("unexamined") else ""
+    if record.get("admitted") is False:
+        # Held AT ADMISSION, so nothing was admitted to compare with: its advice leads with the cause.
+        reason = f"worker {worker_id}'s credential source cannot be examined"
+        detail = f"{record['role']} on worker {worker_id}: not admitted yet: {record['advice']}; nothing was delivered ({record.get('proof')})"
+    else:
+        detail = (f"{record['role']} on worker {worker_id}: admitted at {expected['at']} on worker {expected['worker_id']} delivering "
+                  f"{_delivering(expected['accounts'], expected['unresolved'])}, and worker {worker_id} now delivers {actual}; nothing "
+                  f"was delivered ({record.get('proof')}); "
+                  + (unexaminable + "repair it with the restore command printed for this cause" if record.get("fix") else record["advice"]))
+    detail += "; or cancel this Run and re-run the Job (never a dead end): each exit is printed for this cause" if exits else ""
     cause = dict(kind="account-changed", reason=reason, detail=detail, fix=record.get("fix"),
                  expected=dict(worker_id=expected["worker_id"], accounts=expected["accounts"], unresolved=expected["unresolved"]),
                  actual=dict(worker_id=worker_id, accounts=record["accounts"],
                              unresolved=sorted({str(one.get("reference")) for one in record["unresolved"]})),
                  **({"exits": [dict(one) for one in exits]} if exits else {}))
-    return dict(state="WAITING", reason=reason, detail=detail, workers=[worker_id], paused=[], causes=[cause],
+    return _bounded_wait(dict(state="WAITING", reason=reason, detail=detail, workers=[worker_id], paused=[], causes=[cause],
                 fixes=[record["fix"]] if record.get("fix") else [],
                 attempt=dict(attempt_id=record["attempt_id"], role=record["role"], worker_id=worker_id),
-                **({} if selector is not None else {"note": worker_lock.NO_SELECTOR}))
+                **({} if selector is not None else {"note": worker_lock.NO_SELECTOR})))
 
 
 def held_attempts(store, selector=None):
@@ -865,12 +1052,12 @@ def joined(existing, wait):
     first = list(existing.get("causes") or [dict(kind="capacity", reason=existing.get("reason"), detail=existing.get("reason"), fix=None)])
     said = first + [cause for cause in wait["causes"] if cause not in first]
     unique = lambda values: [value for at, value in enumerate(values) if value not in values[:at]]
-    return dict(existing, reason="; ".join(unique([existing.get("reason"), wait["reason"]])),
+    return _bounded_wait(dict(existing, reason="; ".join(unique([existing.get("reason"), wait["reason"]])),
                 detail="; ".join(unique([cause["detail"] for cause in said])), causes=said,
                 fixes=unique(list(existing.get("fixes") or []) + wait["fixes"]),
                 paused=unique(list(existing.get("paused") or []) + wait["paused"]),
                 workers=sorted({*(existing.get("workers") or ()), *wait["workers"]}),
-                attempt=existing.get("attempt") or wait["attempt"])
+                attempt=existing.get("attempt") or wait["attempt"]))
 
 
 def attach(stages, held):

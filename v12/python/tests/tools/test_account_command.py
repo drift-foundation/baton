@@ -360,18 +360,23 @@ class TheAccountNoun(AccountCase):
         for recurrence in (1, 2):
             with self.subTest(recurrence=recurrence):
                 drop()
-                repair = missing()
-                self.assertNotIn(repair, seen)
+                unresolved = missing()
+                self.assertNotIn(unresolved, seen)
                 freeze()
                 self.assertEqual([one["fix"] for one in account_pause.unresolved(jobs).get("impl-1", [])] or
-                                 [one["fix"] for one in account_pause.identities(jobs)["impl-1"]["unresolved"]], [repair])
-                # THE DELIVERY IS REFUSED with a durable diagnostic that names exactly this repair.
+                                 [one["fix"] for one in account_pause.identities(jobs)["impl-1"]["unresolved"]], [unresolved])
+                # THE DELIVERY IS REFUSED with a durable diagnostic that names exactly its repair. Job 06F: the attempt is
+                # bound to a source and no registry names a broker root any more, so its repair names the admitted one.
                 for _ in range(2):
                     with self.assertRaises(account_pause.Held) as caught:
                         gate("attempt-1", job_id="job-1")
-                self.assertIn("`" + repair + "` restores it", caught.exception.message)
                 held, = account_pause.held_attempts(jobs)
                 cause, = held["wait"]["causes"]
+                repair = cause["fix"]
+                self.assertEqual(shlex.split(repair)[:6], ["baton-v12-stack", "account", "add", "claude-ghost", "--broker-root",
+                                                           os.path.realpath(self.root)])
+                self.assertNotIn(repair, seen)
+                self.assertIn("`" + repair + "` restores it", caught.exception.message)
                 self.assertEqual((cause["kind"], cause["fix"], held["wait"]["fixes"]), ("account-changed", repair, [repair]))
                 self.assertEqual((cause["expected"]["accounts"], cause["actual"]), (["claude-ghost"], dict(
                     worker_id="impl-1", accounts=[], unresolved=["claude-ghost"])))
@@ -386,9 +391,9 @@ class TheAccountNoun(AccountCase):
                     code, out, err = run(stale)
                     self.assertEqual(code, 0)
                     self.assertIn("replayed request", out)
-                self.assertEqual(missing(), repair)
-                with self.assertRaises(account_pause.Held):
+                with self.assertRaises(account_pause.Held) as caught:
                     gate("attempt-1", job_id="job-1")
+                self.assertIn("`" + repair + "` restores it", caught.exception.message)
                 # RUN AS PRINTED: it registers the reference again; the next ask clears the diagnostic and passes.
                 code, out, err = run(repair)
                 self.assertEqual((code, err), (0, ""), out)
@@ -478,6 +483,24 @@ class TheAccountNoun(AccountCase):
         provider.for_attempt("attempt-1")
         self.assertEqual([one.get("cause") for one in account_pause._records(jobs, account_pause.WAIT_KIND)], ["identity", "cleared"])
         self.assertEqual((account_pause.held_attempts(jobs), account_pause.undelivered(jobs, "attempt-1")), ([], False))
+        # Job 06F: the reference is gone from a registry now on ANOTHER broker root, so `account add` would register
+        # another source of the same name: it is not offered, the admitted source is said instead, and the two exits stand.
+        document = json.loads(self.registry.read_text())
+        source = os.path.realpath(self.root / "claude-ghost" / ".credentials.json")
+        elsewhere = self.tmp / "elsewhere"
+        moved = dict(document, broker_root=str(elsewhere), sources=[
+            dict(one, path=one["path"].replace(str(self.root), str(elsewhere))) for one in document["sources"]
+            if one["reference"] != "claude-ghost"])
+        account_command._publish_private(self.registry, moved)
+        with self.assertRaises(account_pause.Held) as caught:
+            provider.for_attempt("attempt-1")
+        wrong, = account_pause.held_attempts(jobs)[0]["wait"]["causes"]
+        self.assertEqual((wrong["fix"], [one["label"] for one in wrong["exits"]], wrong["exits"][0]["command"]),
+                         (None, ["restore", "cancel", "re-run"], None))
+        self.assertIn("make worker impl-1 deliver broker account claude-ghost (admitted source " + source + ") again", wrong["detail"])
+        account_command._publish_private(self.registry, document)
+        provider.for_attempt("attempt-1")
+        self.assertEqual(account_pause.held_attempts(jobs), [])
         self.assertEqual([one["attempt_id"] for one in account_pause._records(jobs, account_pause.ADMISSION_KIND)], ["attempt-1"])
 
     def test_no_command_is_offered_where_account_add_would_not_resolve_the_mapping(self):

@@ -1854,3 +1854,270 @@ class ShippedOwnersComposeOverAnInstalledInstance(_InstalledFixture):
                 self.assertEqual(code, 1)
                 self.assertIn("owns", said.getvalue())
                 self.assertNotIn("holds no retained failure", said.getvalue())
+
+
+class AnAnalysisAttemptThatFailsIsGivenUpAndItsRunKeepsItsOrdinaryExits(RecoveryCase, stage_a.ProductionCase):
+    """05S round 6 (owner 2026-12-17: "if analysis fails, we should give up
+    and give a status FAILED reason unknown").
+
+    THROUGH THE REAL TICK, THE REAL STATUS AND THE INSTALLED OWNER COMMANDS.
+    A producer's verification-failed ending is settled for real; the Job
+    manager's own pass observes it, admits its analysis and orders the turn.
+    The analysis attempt's preparation is then REFUSED -- its temp space
+    verifier directory is invalid -- which the Worker Manager's own recorder
+    journals as that attempt's failure (SIMULATED: the analyst's composition
+    behind the seam, which claims the attempt and records that refusal -- the
+    real analyst's half is `tests.tools.test_stage_execution` -- and the
+    producer stage's `exceptional` state in the status read, see `shown`).
+
+    THE ANALYSIS IS GIVEN UP ON THE NEXT TICK, not at its deadline: one owner
+    item, `analysis-failed`, with the attempt's own cause; the attempt is
+    never ordered again. THE RUN READS FAILED, reason unknown, with that
+    cause. No command is composed for the analysis attempt and nothing names
+    the analyst's Work. THE RUN'S OWN EXITS ARE THE ONES A FAILED RUN WITH AN
+    OWNER ITEM ALREADY HAS -- the owner's recovery decision, named by the
+    failure of the Run's own Job -- and run through the installed commands
+    they admit a successor Run. A RESTARTED MANAGER finds all of it on record
+    and orders nothing."""
+
+    CAUSE = ("the verifier directory /srv/instance/storage/attempt-analysis/scratch/.baton-verifier-tmp is not an ordinary "
+             "directory, so the verifier's disk TMPDIR cannot be delivered")
+
+    def refusing(self, orders):
+        case = self
+
+        def launch(*, attempt_id, document, intent):
+            from baton_v12.worker_manager import attempts
+            orders.append(attempt_id)
+            if len(orders) > 1:
+                raise AssertionError("a given-up analysis attempt was ordered again")
+            case.attempt(attempt_id, 9, stage_a.ANALYST, "analysis-principal-production")
+            refusal = ContractRefusal("integrity", "path", case.CAUSE)
+            attempts.refuse_runtime_preparation(case.control, attempt_id=attempt_id, refusal=refusal)
+            raise refusal
+
+        return launch
+
+    def shown(self, store=None):
+        from baton_v12.job_manager import status
+        from tools import job_observation
+        from baton_v12.job_manager import reading
+        document = status(store if store is not None else self.jobs, reading._ReadOnly(self.control), observed_at=LATER)
+        job, = [one for one in document["jobs"] if one["job_id"] == "job-a"]
+        # SIMULATED, AND ONLY THIS: the producer stage's state. This fixture
+        # retains and settles the producer's failed ending without the runtime
+        # records a served stage has, so its stage does not read `exceptional`
+        # by itself; a real verification-failed producer does.
+        job = dict(job, stages=[dict(stage, state="exceptional") if stage["kind"] == "implementation" else stage for stage in job["stages"]])
+        return document, job, job_observation.job_view(document, job)
+
+    def test_a_refused_analysis_attempt_is_delivered_as_failed_at_once_and_the_run_reads_failed_reason_unknown(self):
+        from baton_v12.worker_manager import attempts
+        from tools import job_observation
+        orders = []
+        self.acts.recovery_analysis.launch = self.refusing(orders)
+        self.settled()
+        first = self.tick(NOW)
+        key = self.only_key()
+        attempt_id = failure_analysis.analysis_attempt_id(key)
+        self.assertEqual(orders, [attempt_id])
+        self.assertEqual(self.analysed(first)[-1][:2], ("dispatch", "refused"))
+        self.assertEqual(attempts.attempt_preparation_failure_of(self.control, attempt_id)["failure"]["message"], self.CAUSE)
+        self.assertEqual(failure_analysis.given_up(self.control, attempt_id), self.CAUSE)
+        self.assertIsNone(failure_analysis.owner_item_of(self.jobs, key))
+        # GIVEN UP ON THE NEXT TICK, long before its admitted deadline.
+        intent = failure_analysis.intent_of(self.jobs, key)
+        self.assertFalse(failure_analysis.expiry_reached(intent, LATER))
+        self.assertEqual(self.analysed(self.tick(LATER)), [("deliver", "delivered", "analysis-failed")])
+        item = failure_analysis.owner_item_of(self.jobs, key)
+        self.assertEqual((item["outcome"], item["why"], item["job_id"], item["report_digest"]), ("analysis-failed", self.CAUSE, "job-a", None))
+        self.assertEqual(failure_analysis.recovery_disposition(self.jobs, key), "delivered")
+        # NEVER ORDERED AGAIN, by this manager or a restarted one.
+        self.assertEqual(self.analysed(self.tick(LATER)), [])
+        again = self.reopened("restarted-manager")   # THE RESTART: another incarnation over the same store
+        self.assertEqual(self.analysed(self.tick(LATER, store=again)), [])
+        self.assertEqual(orders, [attempt_id])
+        for store in (self.jobs, again):
+            # THE RUN: FAILED, reason unknown, with the analysis's own cause.
+            document, job, view = self.shown(store)
+            self.assertEqual((view["headline"], view["headline_reason"]), ("FAILED", job_observation.ANALYSIS_FAILED % self.CAUSE))
+            self.assertEqual(view["headline_reason"], "failure reason unknown (analysis failed: " + self.CAUSE + ")")
+            # NOTHING IS COMPOSED FOR THE ANALYSIS ATTEMPT: no Run-level exits,
+            # no stage exits, no cancel or re-run pair, no word of another Work.
+            self.assertNotIn("temp_space_exits", job)
+            self.assertFalse([stage for stage in job["stages"] if stage.get("temp_space_exits")])
+            said = json.dumps(view)
+            for unsaid in ("replace-run", attempt_id, stage_a.ANALYST):
+                self.assertNotIn(unsaid, said)
+            # ITS ORDINARY EXITS: the owner's decision on the Run's own failure.
+            record, = job["owner_decisions"]
+            self.assertEqual((record["kind"], record["state"], record["failure_key"], record["item"]),
+                             ("recovery", "pending", key, {"outcome": "analysis-failed", "why": self.CAUSE}))
+            action, = job_observation.decision_actions(job, view["phases"])
+            self.assertEqual((action["phase"], action["reason"].split(" (")[0]), ("job-a/implementation", "Owner recovery decision required"))
+            for named in ("run recovery-item", "run recovery-decide", " --failure " + key):
+                self.assertIn(named, action["command"])
+        # AND RUN THROUGH THE INSTALLED COMMANDS THEY REACH A SUCCESSOR RUN.
+        read = self.read(key)
+        self.assertEqual((read["owner_item"]["outcome"], read["owner_item"]["why"]), ("analysis-failed", self.CAUSE))
+        code, said = self.decide(key, read, decision_id="G1", clock=lambda: LATER)
+        self.assertEqual(code, 0, said)
+        self.assertTrue(said["admitted"])
+        self.assertEqual((said["decision"]["item_outcome"], said["successor"]["job_id"]), ("analysis-failed", "recovery-G1"))
+        self.assertIsNotNone(self.job_row("recovery-G1"))
+        self.assertEqual(orders, [attempt_id])
+
+    # -- 05S round 7: ONE FUNNEL, every ending that is not a valid success ------
+
+    def given_up_as(self, launch, cause, *, outcome="analysis-failed"):
+        """Drive the real recovery tick over `launch` (the analyst's turn,
+        SIMULATED behind the seam) and prove the ONE outcome every shape has:
+        one owner item with the funnel's cause, the Run FAILED reason unknown
+        with it, its own recovery decision and nothing else, nothing ordered
+        again -- by this manager or A RESTARTED ONE, which reads the same."""
+        from tools import job_observation
+        self.acts.recovery_analysis.launch = launch
+        self.settled()
+        self.tick(NOW)
+        key = self.only_key()
+        attempt_id = failure_analysis.analysis_attempt_id(key)
+        self.assertFalse(failure_analysis.expiry_reached(failure_analysis.intent_of(self.jobs, key), LATER))
+        self.assertEqual(self.analysed(self.tick(LATER)), [("deliver", "delivered", outcome)])
+        item = failure_analysis.owner_item_of(self.jobs, key)
+        self.assertEqual((item["outcome"], item["why"], item["report_digest"]), (outcome, cause(attempt_id) if callable(cause) else cause, None))
+        self.assertIsNone(failure_analysis.report_of(self.jobs, key))
+        ordered = len(launch.orders)
+        again = self.reopened("restarted-manager")       # THE RESTART: another incarnation over the same stores
+        for store in (self.jobs, again):
+            self.assertEqual(self.analysed(self.tick(LATER, store=store)), [])
+            _document, job, view = self.shown(store)
+            if outcome == "analysis-failed":
+                # (The view escapes what is not plain ASCII, as it does every recorded text.)
+                self.assertEqual((view["headline"], view["headline_reason"]),
+                                 ("FAILED", "failure reason unknown (analysis failed: " + job_observation._status_text(item["why"]) + ")"))
+            record, = job["owner_decisions"]
+            self.assertEqual((record["kind"], record["state"], record["failure_key"]), ("recovery", "pending", key))
+            action, = job_observation.decision_actions(job, view["phases"])
+            for named in ("run recovery-item", "run recovery-decide", " --failure " + key):
+                self.assertIn(named, action["command"])
+            self.assertNotIn("replace-run", json.dumps(view))
+        self.assertEqual(len(launch.orders), ordered, "a given-up analysis is never ordered again")
+        return key, attempt_id, item
+
+    def test_an_analysis_that_froze_unable_is_given_up_with_that_cause(self):
+        """FROZEN, NOT COMPLETED."""
+        _key, _attempt, item = self.given_up_as(stage_a.ReplayAnalyst(self, disposition="unable"), "it froze its result unable")
+        self.assertEqual([one["name"] for one in item["partials"]], ["analysis", "partial"], "what it wrote is preserved")
+
+    def test_an_analysis_that_completed_with_no_report_is_given_up_instead_of_refused_for_ever(self):
+        """COMPLETED, REPORT MISSING (review r6 item 3: this was refused on
+        every recovery pass, leaving the failure `analysis-dispatched` and the
+        Run FAILED with no cause and no decision)."""
+        analyst = stage_a.ReplayAnalyst(self)
+
+        def launch(*, attempt_id, document, intent):
+            if analyst.outputs is None:
+                analyst.outputs = [one for one in self.analysis_outputs(attempt_id, report=stage_a.analysis_report(
+                    document["failure_key"], failure_analysis.input_digest(document))) if one["name"] != failure_analysis.ANALYSIS_OUTPUT]
+            return analyst(attempt_id=attempt_id, document=document, intent=intent)
+        launch.orders = analyst.orders
+        self.given_up_as(launch, "its report is missing or malformed: the frozen analysis result carries 0 outputs named 'analysis'; "
+                                 "a report is read from exactly one")
+
+    def test_an_analysis_that_completed_with_a_malformed_report_is_given_up_instead_of_refused_for_ever(self):
+        """COMPLETED, REPORT MALFORMED; and one that diagnoses OTHER evidence
+        than this failure's is no valid success either."""
+        _key, _attempt, item = self.given_up_as(stage_a.ReplayAnalyst(self, report={"schema": "not-an-analysis-report"}),
+                                                lambda attempt_id: failure_analysis.given_up(
+                                                    self.control, attempt_id, lambda frozen: failure_analysis._valid_report(
+                                                        self.control, self.only_key(), failure_analysis.intent_of(self.jobs, self.only_key()), attempt_id)))
+        self.assertTrue(item["why"].startswith("its report is missing or malformed: "), item["why"])
+
+    def test_a_report_about_other_evidence_is_no_valid_success(self):
+        other = stage_a.analysis_report("sha256:" + "7" * 64, "sha256:" + "8" * 64)
+        _key, _attempt, item = self.given_up_as(stage_a.ReplayAnalyst(self, report=other), lambda attempt_id: failure_analysis.owner_item_of(
+            self.jobs, self.only_key())["why"])
+        self.assertTrue(item["why"].startswith("its report is missing or malformed: the report names failure 'sha256:7777"), item["why"])
+
+    def test_nothing_is_given_up_over_an_ending_that_is_not_settled_and_the_execution_is_re_entered(self):
+        """ONCE THE RUNTIME HAS CEASED AND ITS ENDING IS SETTLED, not before:
+        a frozen result whose attempt's cleanup is still pending is an ending
+        somebody is still replaying. It is neither delivered nor given up;
+        the pass re-enters the execution (which replays its own ending), and
+        the tick after that ending is settled gives it up."""
+        analyst = stage_a.ReplayAnalyst(self, report={"schema": "not-an-analysis-report"})
+        settled = []
+
+        def launch(*, attempt_id, document, intent):
+            analyst(attempt_id=attempt_id, document=document, intent=intent)
+            # SIMULATED: the ending replayed to its end by a later re-entry.
+            self.control._connection.execute("UPDATE attempts SET cleanup = ? WHERE runtime_attempt_id = ?",
+                                             ("complete" if settled else "pending", attempt_id))
+        self.acts.recovery_analysis.launch = launch
+        self.settled()
+        self.tick(NOW)
+        key = self.only_key()
+        attempt_id = failure_analysis.analysis_attempt_id(key)
+        for _ in range(2):
+            self.assertEqual(self.analysed(self.tick(LATER)), [("deliver", "held", "launched")])
+            self.assertIsNone(failure_analysis.given_up(self.control, attempt_id, lambda frozen: 1 / 0))
+            self.assertIsNone(failure_analysis.owner_item_of(self.jobs, key))
+        settled.append(True)
+        self.assertEqual(self.analysed(self.tick(LATER)), [("deliver", "held", "launched")], "the re-entry that settles it")
+        self.assertEqual(self.analysed(self.tick(LATER)), [("deliver", "delivered", "analysis-failed")])
+        self.assertEqual(len(analyst.orders), 4)
+
+    def test_the_one_funnel_gives_up_every_ending_but_a_valid_success_and_only_once_the_runtime_has_ceased(self):
+        """`failure_analysis.given_up`, shape by shape, over the control
+        store's own rows (SIMULATED: the rows; the two recorded failures)."""
+        from baton_v12.worker_manager import attempts, intake
+        attempt_id = "analysis-" + "1" * 64
+        asked = lambda report=None, jobs=None: failure_analysis.given_up(self.control, attempt_id, report, jobs)  # noqa: E731
+        axes = lambda **named: self.control._connection.execute(  # noqa: E731
+            "UPDATE attempts SET " + ", ".join(name + " = ?" for name in named) + " WHERE runtime_attempt_id = ?", (*named.values(), attempt_id))
+        self.assertIsNone(asked(), "no attempt")
+        self.attempt(attempt_id, 9, stage_a.ANALYST, "analysis-principal-production")
+        self.assertIsNone(asked(), "claimed and in flight: a wait is not a failure")
+        # REFUSED: a recorded failure, once no runtime of it could still run.
+        for read, said in ((attempts.attempt_start_failure_of, "the engine refused the start"), (attempts.attempt_preparation_failure_of, "its scratch refused")):
+            with mock.patch.object(attempts, read.__name__, lambda control, asked_id, said=said: {"failure": {"message": said}}):
+                for axis, cause in (("not-started", said), ("start-requested", None), ("running", None), ("uncertain", None), ("quiescent", said), ("destroyed", said)):
+                    axes(execution_runtime=axis, runtime_id=None if axis == "not-started" else "runtime-1")
+                    self.assertEqual(asked(), cause, (read.__name__, axis))
+        # NOTHING FROZEN: only once the runtime ceased AND its ending is settled.
+        for axis in ("start-requested", "running", "uncertain", "quiescent", "destroyed"):
+            for cleanup in ("pending", "blocked-on-intake", "complete", "retained"):
+                axes(execution_runtime=axis, cleanup=cleanup)
+                over = axis in ("quiescent", "destroyed") and cleanup in ("complete", "retained")
+                self.assertEqual(asked(), "its runtime ended and froze no result" if over else None, (axis, cleanup))
+        # ...with the exchange's own ending when the settlement retained it, and
+        # the manager's temp-space verdict when the Job store holds one.
+        from baton_v12.job_manager import temp_space_ledger
+        with mock.patch.object(intake, "removal_terminal_of", lambda control, attempt_id: {"ending": "faulted"}):
+            self.assertEqual(asked(), "its runtime ended and froze no result (its exchange ended faulted)")
+            with mock.patch.object(temp_space_ledger, "failure_of", lambda jobs, asked_id: {"detail": "it wrote 3 GiB over its 2 GiB"}):
+                self.assertEqual(asked(jobs=self.jobs), "its runtime ended and froze no result (its exchange ended faulted): it wrote 3 GiB over its 2 GiB")
+        # FROZEN: not completed is given up; completed is a success unless its report is not valid.
+        def refuses(frozen):
+            raise ContractRefusal("integrity", "schema", "the report is not a report")
+        for disposition in ("unable", "plan-rejected", "cancelled", "completed"):
+            self.control._connection.execute("DELETE FROM outputs WHERE runtime_attempt_id = ?", (attempt_id,))
+            self._frozen(attempt_id, disposition=disposition, outputs=[], participant=stage_a.ANALYST, generation=9, result_id="result-" + disposition)
+            for cleanup in ("pending", "complete"):
+                axes(execution_runtime="quiescent", cleanup=cleanup)
+                settled = cleanup == "complete"
+                self.assertEqual(asked(), "it froze its result " + disposition if settled and disposition != "completed" else None, (disposition, cleanup))
+                self.assertEqual(asked(refuses), ("it froze its result " + disposition if disposition != "completed" else
+                                                  "its report is missing or malformed: the report is not a report") if settled else None)
+                self.assertEqual(asked(lambda frozen: frozen), "it froze its result " + disposition if settled and disposition != "completed" else None)
+
+    def test_a_cause_longer_than_the_owner_items_bound_is_cut_and_says_where_the_whole_of_it_is(self):
+        orders, long = [], "x" * (failure_analysis.MAX_REPORT_TEXT + 500)
+        self.CAUSE = long
+        self.acts.recovery_analysis.launch = self.refusing(orders)
+        self.settled()
+        self.tick(NOW)
+        self.tick(LATER)
+        why = failure_analysis.owner_item_of(self.jobs, self.only_key())["why"]
+        self.assertEqual(len(why.encode()), failure_analysis.MAX_REPORT_TEXT)
+        self.assertTrue(why.endswith("... (the whole cause is in the records of attempt " + orders[0] + ")"), why[-120:])

@@ -4659,6 +4659,28 @@ class ThePublicRecoveryEndsAnInterruptedAttempt(
 
     CANARY = "not-a-real-credential-" + "z" * 24
 
+    def setUp(self):
+        # 05R: THE ORDINARY LAUNCHER DELIVERS THE ATTEMPT'S TEMP SPACE into
+        # `<storage>/<attempt>/scratch` before it composes the runtime, and
+        # the manager's `temp_space.deliver` refuses a scratch on a memory
+        # filesystem. So this family's rig -- the one that runs the real
+        # `_launched` factory -- keeps its root on real storage, whatever
+        # `tempfile`'s default is on this host; nothing else about it moves.
+        from baton_v12.worker_manager import temp_space
+
+        with mock.patch.object(tempfile, "tempdir", disk_roots.disk_backed_root()):
+            super().setUp()
+        # AND IT RESERVES THE SETTING'S FLOOR, for `tests/__init__`'s reason
+        # (`_install_fixture_temp_space_floor`): a throwaway store asking this
+        # developer's disk for the 20 GiB default would test the host's free
+        # space. The real resolution is driven through `REAL_SETTING` in
+        # `TheLauncherDeliversTheAttemptsTempSpace`.
+        self.REAL_SETTING = dogfood_operator._temp_space_setting
+        floored = mock.patch.object(dogfood_operator, "_temp_space_setting",
+                                    lambda store: (temp_space.MIN_BYTES, None))
+        floored.start()
+        self.addCleanup(floored.stop)
+
     def grants(self, task_path):
         given = super().grants(task_path)
         # A REAL SLOT, and the profile that maps it. Non-secret on purpose:
@@ -5581,6 +5603,101 @@ class TheCredentialIsMaterializedAfterActivationAndNotBefore(
                 network=given["network"], labels={}, roots=roots,
                 declared=[], launch=made, credential_delivery=None,
                 input_manifest_digest=None)
+
+
+class TheLauncherDeliversTheAttemptsTempSpace(
+        ThePublicRecoveryEndsAnInterruptedAttempt):
+    """05R (round-1 review, finding 6): the ordinary launcher's adapter is an
+    execution start like any other, so it carries the attempt's delivered
+    scratch. The OCI boundary refuses a start without one
+    (`oci.MISSING_SCRATCH`); this is the caller supplying it.
+
+    WHAT IS REAL: `_launched`, its factory, the manager's `temp_space.deliver`
+    over the scratch the assignment home provisioned, and the composed
+    vector. The engine is never reached."""
+
+    def factory(self):
+        from baton_v12.worker_manager import launch
+        from baton_v12.worker_manager.workspaces import (
+            adopted_assignment_workspace)
+
+        given, _grants_path = self.written_grants()
+        built = dogfood_operator._launched(
+            given, credential_provider=lambda _p, _r: self.CANARY)
+        self.addCleanup(lambda: [release() for release in built["closing"]])
+        roots = adopted_assignment_workspace(
+            given["storage"], given["attempt_id"],
+            control=built["open_store"](given["control_store"]))
+        made = launch.materialize(
+            given["launch_home"],
+            **dogfood_operator._launch_operands(
+                given["attempt_id"],
+                dogfood_operator.frozen_task(given["task_path"])))
+        return given, roots, lambda: built["adapter_of"](
+            engine=given["engine"], run=lambda *a, **k: None,
+            image_digest=given["image_digest"], network=given["network"],
+            labels={}, roots=roots, declared=[], launch=made,
+            credential_delivery=None, input_manifest_digest=None)
+
+    def test_the_adapter_carries_the_manager_delivered_scratch(self):
+        from baton_v12.worker_manager import credentials, oci, temp_space
+
+        given, roots, build = self.factory()
+        adapter = build()
+        self.addCleanup(credentials.CredentialHome(given["credential_home"]).tear_down,
+                        adapter.credential_delivery)
+        scratch = os.path.join(os.path.dirname(roots["workspace"].rstrip("/")), "scratch")
+        self.assertEqual(adapter.scratch_delivery, scratch)
+        self.assertEqual(scratch, temp_space.scratch_of(
+            os.path.realpath(given["storage"]), given["attempt_id"]))
+        with open(os.path.join(scratch, temp_space.DOCUMENT), encoding="utf-8") as reading:
+            delivered = json.load(reading)
+        self.assertEqual((delivered["attempt_id"], delivered["bytes"], delivered["command"]),
+                         (given["attempt_id"], temp_space.MIN_BYTES, None))
+        # BOTH BINDS, from that one delivery, as the composer mounts them.
+        self.assertEqual(oci._scratch_mount(adapter.scratch_delivery), (
+            (scratch, oci.SCRATCH_TARGET, True),
+            (os.path.join(scratch, temp_space.VERIFIER_DIRECTORY), oci.VERIFIER_TEMP_TARGET, True)))
+
+    def test_a_storage_that_cannot_hold_it_refuses_before_any_credential(self):
+        """No silent fallback: a shortage is the owner's own sentence, and it
+        is met before the bearer is written anywhere."""
+        from baton_v12.worker_manager import credentials, temp_space
+
+        given, roots, build = self.factory()
+        said = "worker temp space on /x is short: wait or free disk space"
+        with mock.patch.object(temp_space, "shortage", return_value=said):
+            with self.assertRaises(OperatorRefusal) as refused:
+                build()
+        self.assertEqual(str(refused.exception), said)
+        home = credentials.CredentialHome(given["credential_home"])
+        self.assertFalse(os.path.lexists(home.volatile_root(given["attempt_id"])))
+        scratch = os.path.join(os.path.dirname(roots["workspace"].rstrip("/")), "scratch")
+        self.assertFalse(os.path.exists(os.path.join(scratch, temp_space.DOCUMENT)))
+
+    def test_the_setting_is_the_products_own_rule_for_a_store_in_no_instance(self):
+        """Not a default of the operator's: `installed_setting` answers the
+        default size and NO command for a store that is in no installed
+        instance, and the shortage sentence then says no command exists."""
+        from baton_v12.worker_manager import temp_space
+
+        given, roots, _build = self.factory()
+        self.assertEqual(self.REAL_SETTING(self.store), (temp_space.DEFAULT_BYTES, None))
+        storage = os.path.dirname(os.path.dirname(roots["workspace"].rstrip("/")))
+        with mock.patch.object(temp_space, "_free", return_value=temp_space.MIN_BYTES):
+            said = temp_space.shortage(storage, temp_space.DEFAULT_BYTES, None, [])
+        self.assertIn("no supported command changes the setting of this deployment", said)
+
+    def test_roots_that_are_not_this_attempts_home_start_nothing(self):
+        from baton_v12.worker_manager import credentials
+
+        given, roots, _build = self.factory()
+        with self.assertRaises(OperatorRefusal) as refused:
+            dogfood_operator._temp_space_delivered(
+                self.store, {"workspace": roots["workspace"]}, given["attempt_id"] + "-other")
+        self.assertIn("No supported command fixes this", str(refused.exception))
+        home = credentials.CredentialHome(given["credential_home"])
+        self.assertFalse(os.path.lexists(home.volatile_root(given["attempt_id"])))
 
 
 class TheArcMaterializesBetweenActivationAndRuntimeCreation(

@@ -71,7 +71,7 @@ from . import (attempt_logs, boundaries, credentials, documents, exchange,
 __all__ = ["ENGINES", "EnginePort", "LABEL_PREFIX", "LABEL_CONTEXT",
            "MAX_DIAGNOSTIC",
            "POSTURES", "ROOT_NAMES", "MOUNTABLE", "RESOLVED_IDENTITY",
-           "RESTRICTIONS", "SCRATCH_TARGET", "VERIFIER_TEMP_TARGET", "OciAdapter", "destroy_vector",
+           "RESTRICTIONS", "SCRATCH_TARGET", "VERIFIER_TEMP_TARGET", "MISSING_SCRATCH", "OciAdapter", "destroy_vector",
            "inspect_vector",
            "list_vector", "run_vector", "stop_vector"]
 
@@ -262,6 +262,17 @@ SCRATCH_TARGET = "/scratch"
 # object proved before the provider ran, whatever the provider does to
 # `/scratch`. Composed only when the manager delivered that directory.
 VERIFIER_TEMP_TARGET = "/scratch-verifier"
+# 05R: WHAT AN EXECUTION START WITH NO SCRATCH DELIVERY IS TOLD. No operator
+# command supplies the bind: the composition that built the adapter omitted
+# it, so the sentence says that plainly and names what delivers it.
+MISSING_SCRATCH = (
+    "an execution runtime is started without its attempt-scratch delivery, so "
+    f"it would have neither the disk TMPDIR bind at {SCRATCH_TARGET} nor the "
+    f"verifier's at {VERIFIER_TEMP_TARGET}; this start is refused for every "
+    "role rather than composed without them. No supported command fixes "
+    "this: the composition that starts this runtime must reserve the "
+    "attempt's temp space and pass the scratch that `temp_space.deliver` "
+    "prepared as the adapter's `scratch_delivery`")
 
 
 # THE ONE RESOLVED IDENTITY a delivery is made under. Review: the adapter
@@ -1088,6 +1099,26 @@ def _log_mounts(logs_delivered):
     return ((source, attempt_logs.LOG_TARGET, True),)
 
 
+# 05R: THE REMEDY EVERY REFUSAL OF A DELIVERED SCRATCH STATES. Nothing an
+# operator can run supplies or repairs the bind: the directory and the
+# verifier's directory in it are made by the manager's own delivery, so the
+# sentence says that no command exists and names what produces the delivery.
+def _no_command(refusal, remedy):
+    """05R round 4 (G3a): the same refusal, carrying its remedy as a
+    structured exit too (`[{label, command, text}]`): no supported
+    command exists, so `command` is None and `text` is the
+    sentence it states."""
+    from . import temp_space
+    return temp_space._with_exits(refusal, [temp_space._exit("none", remedy)])
+
+
+_SCRATCH_REMEDY = (
+    "No supported command fixes this: the composition that starts this "
+    "runtime must pass, as the adapter's `scratch_delivery`, the attempt "
+    "scratch that `temp_space.deliver` prepared (the provisioned directory "
+    "holding the verifier's temp directory)")
+
+
 def _scratch_mount(scratch_delivered):
     """THE ONE writable disk-backed scratch bind, per attempt, or nothing.
 
@@ -1116,22 +1147,37 @@ def _scratch_mount(scratch_delivered):
     """
     if scratch_delivered is None:
         return ()
-    source = canonical_source(scratch_delivered,
-                              "an attempt-scratch delivery source")
+    try:
+        source = canonical_source(scratch_delivered,
+                                  "an attempt-scratch delivery source")
+    except ContractRefusal as refused:
+        # 05R round 3 (G3): THE SHARED PATH OWNER SAYS WHAT IS WRONG AND NO
+        # MORE (a relative path, a `..`, a colon, a non-text value). This
+        # delivery's own remedy is stated on every one of them, as on the
+        # two refusals below: no command fixes a wrong delivery.
+        raise _no_command(ContractRefusal(refused.category, refused.code,
+                                          refused.message + ". " + _SCRATCH_REMEDY), _SCRATCH_REMEDY) from refused
     if not os.path.isdir(source):
-        _refuse(f"an attempt-scratch delivery names {name_value(source)}, "
+        raise _no_command(ContractRefusal("integrity", "path", f"an attempt-scratch delivery names {name_value(source)}, "
                 f"which is not a directory; the scratch is one namespace at "
-                f"one path", code="path")
+                f"one path. " + _SCRATCH_REMEDY), _SCRATCH_REMEDY)
     # 05J: AND THE VERIFIER'S DISK TMPDIR, always, from the directory the
     # temp-space delivery made. Absent is a refusal, never an omission: a
     # worker started without it would have no disk TMPDIR for verification.
-    from .temp_space import VERIFIER_DIRECTORY
+    #
+    # 05S (review r5 finding 7): INVALID (something that is not a directory
+    # holds the name) and MISSING each say which they are, and both name the
+    # one exit there is (`temp_space.VERIFIER_EXIT`).
+    from .temp_space import VERIFIER_DIRECTORY, _verifier_refusal
     verifier = os.path.join(source, VERIFIER_DIRECTORY)
-    if not os.path.isdir(verifier) or os.path.islink(verifier):
-        _refuse(f"an attempt-scratch delivery {name_value(source)} carries no "
-                f"verifier temp directory {VERIFIER_DIRECTORY}; the temp-space "
-                f"delivery makes it before any runtime starts, so this start "
-                f"is refused rather than composed without it", code="path")
+    if os.path.lexists(verifier) and (os.path.islink(verifier) or not os.path.isdir(verifier)):
+        raise _verifier_refusal(f"an attempt-scratch delivery {name_value(source)} holds something that is not a directory at its "
+                               f"verifier temp directory {VERIFIER_DIRECTORY}, so this start is refused rather than composed "
+                               f"without the verifier's disk TMPDIR")
+    if not os.path.isdir(verifier):
+        raise _verifier_refusal(f"an attempt-scratch delivery {name_value(source)} carries no verifier temp directory "
+                               f"{VERIFIER_DIRECTORY}; the temp-space delivery makes it before any runtime starts, so this "
+                               f"start is refused rather than composed without it")
     return ((source, SCRATCH_TARGET, True),
             (verifier, VERIFIER_TEMP_TARGET, True))
 
@@ -1733,6 +1779,13 @@ def run_vector(engine, *, image_digest, labels, assignment_roots, posture,
         _denied("an attempt-scratch delivery is composed for an execution "
                 "runtime and this start is "
                 + name_value(posture) + "; a consent runtime mounts nothing")
+    # 05R: AND AN EXECUTION START WITHOUT IT IS REFUSED, for every role. The
+    # scratch bind carries the attempt's disk TMPDIR and `_scratch_mount` adds
+    # the verifier's bind from the same delivery or refuses, so a vector that
+    # reaches the engine always holds both. There is no start that composes
+    # neither and lets its children fall back to the tmpfs `/tmp`.
+    if posture == "execution" and scratch_delivered is None:
+        raise _no_command(ContractRefusal("integrity", "path", MISSING_SCRATCH), MISSING_SCRATCH[MISSING_SCRATCH.index("No supported command"):])
     for source, target, writable in _scratch_mount(scratch_delivered):
         for taken in ([one[1] for one in assigned]
                       + [one[1] for one in
@@ -3016,7 +3069,9 @@ class OciAdapter:
                 # Every command uses the same pinned endpoint as the proof.
                 argv[1:1] = ["--host", "unix://" + config["endpoints"][0]["socket"]]
         except ContractRefusal as refusal:
-            self._refused_start(labels, refusal.message)
+            # 05S: the refusal itself (its verifier classification); 05R round 4
+            # (G3a): and the remedy it carries as `exits` keeps through this exit.
+            self._refused_start(labels, refusal.message, refusal)
         # FROM HERE THE ENGINE MAY ALREADY HAVE CREATED SOMETHING.
         #
         # Sixth review [P1]: the guard above stopped at the vector, so the run
@@ -3446,7 +3501,7 @@ class OciAdapter:
             policy_digest=self.identity["policy_digest"],
             adapter_digest=self.identity["adapter_digest"])
 
-    def _refused_start(self, labels, why):
+    def _refused_start(self, labels, why, refusal=None):
         """Refuse a start AND settle the credential it was going to deliver.
 
         EVERY refusing exit from `start` comes through here, because the
@@ -3465,9 +3520,22 @@ class OciAdapter:
         # nothing.
         self._bound_orphan(None, "a refused-start")
         settled = self._undelivered(labels)
-        _denied(f"{why}; the credential delivery is "
+        said = (f"the credential delivery is "
                 f"{settled['credentials']['lifecycle_state']} and the launch "
                 f"document is {settled['launch']['lifecycle_state']}")
+        if getattr(refusal, "temp_space_new_run", False) is True:
+            # C-f (05S review r1): the verifier directory was lost after the
+            # start was journalled. Its classification stays, and it no longer
+            # names a re-run that would be refused.
+            from .temp_space import _verifier_started
+            raise _verifier_started(refusal, said)
+        denied = ContractRefusal("policy", "denied", f"{why}; {said}")
+        # 05R round 4 (G3a): a refusal that carries its remedy as `exits`
+        # (the scratch delivery's) keeps it through this exit.
+        exits = getattr(refusal, "exits", None)
+        if exits:
+            denied.exits = [dict(one) for one in exits]
+        raise denied
 
     def _undelivered(self, labels):
         """W6634: the credential ending for a start that produced no runtime.

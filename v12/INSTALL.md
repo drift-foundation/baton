@@ -80,8 +80,26 @@ yours to choose, outside the unpacked release, on disk-backed storage:
 | Unpacked release | `$HOME/baton/release-<version>` | `distro/`, `worker-context/`, `INSTALL.md`, `docs/`; read-only use |
 | Image state | `$HOME/baton/images` | `worker-images.json` and the build logs; the images themselves live in Docker |
 | Inputs document | `$HOME/baton/config/inputs.json` | your bootstrap selections |
-| Instance | `$HOME/baton-instances/<name>/instance` | `instance.json`, its copy of the runtime, stores (`db/`), configuration (`config/`, including the credential-source registry), logs, the cloned project repositories and the workspaces |
+| Instance | `$HOME/baton-instances/<project>/instance` | `instance.json`, its copy of the runtime, stores (`db/`), configuration (`config/`, including the credential-source registry), logs, the cloned project repositories and the workspaces |
 | Broker root | `~/.config/baton/broker` (the default) | one directory per provider account (`claude-<name>`, `codex-<name>`); shared by every instance on this machine |
+
+An instance is named by the project it serves. A project name is lowercase
+letters, digits, `.`, `_` and `-`, starts with a letter or a digit, is at most
+63 characters, and is not `current`. It is installed straight into
+`~/baton-instances/<project>/instance`, a real directory with no date in its
+name and no link selecting it, and it keeps that path for its whole life: its
+records hold absolute paths, so it is never moved or copied. The destination
+you give `instance bootstrap` is the folder (`--destination`, by default
+`BATON_INSTANCES_ROOT`, else `~/baton-instances`) and the project's name places
+the installation in it (`--project`): the instance is always
+`<destination>/<project>/instance`, and the destination is never the instance
+directory itself (owner ruling 2026-12-17). This guide gives
+no command that upgrades it in place (owner ruling 2026-12-17). A team moves to
+a later release by exporting its Jobs and loading them into a fresh
+installation of that release (`job export`, then `job load`), and those two
+commands are not in this release yet. An installation made earlier under a
+timestamp directory name keeps that path too. Give it its project name with a link
+beside it: `ln -s -- <timestamp directory name> ~/baton-instances/<project>`.
 
 Keeping instances under `~/baton-instances` lets every instance's account checks
 find a stray second copy of an account's login. Provider logins never go
@@ -113,14 +131,16 @@ installation writes (below).
 ## Unpack and install the worker images
 
 In the directory holding the release files, verify them, then unpack. Replace
-`<version>` with the release's version and `<name>` with a name for your
-instance, and set **your project** repository (the project need not be Baton):
+`<version>` with the release's version and `<project>` with your project's
+name (the instance is named by the project it serves), and set **your project** repository (the project need not be Baton):
 
 ```sh
 sha256sum -c SHA256SUMS
 release_dir="$HOME/baton/release-<version>"
 image_state="$HOME/baton/images"
-instance_dir="$HOME/baton-instances/<name>/instance"
+project="<project>"
+instances_dir="$HOME/baton-instances"                 # the destination: the folder instances are placed in
+instance_dir="$instances_dir/$project/instance"       # where this one is installed
 inputs_file="$HOME/baton/config/inputs.json"
 project_repo=/abs/path/to/your-project
 mkdir -p "$release_dir" "$(dirname "$inputs_file")"
@@ -181,7 +201,7 @@ defaults from the image record above.
 
 ```sh
 "$baton" instance bootstrap \
-  --inputs "$inputs_file" --destination "$instance_dir" \
+  --inputs "$inputs_file" --destination "$instances_dir" --project "$project" \
   --distro "$release_dir/distro" --repository-source "$project_repo" --channel release
 baton="$instance_dir/distro/baton-v12-stack"
 selector="$instance_dir/instance.json"
@@ -271,15 +291,18 @@ review worker: Runs cannot complete review"):
 
 ```sh
 "$baton" pool add-worker claude-team-impl --instance "$selector" --request-id "$(uuidgen)" \
-  --role implementation --account claude-team --model claude-sonnet-5-5 --reported-identity claude-sonnet-5-5 \
+  --role implementation --account claude-team --model claude-sonnet-5-5 --reasoning-level medium --reported-identity claude-sonnet-5-5 \
   --images "$image_state" \
   --network baton-workers --workspace-group baton-workspace --verification 'sh tests/verify.sh'
 "$baton" pool add-worker claude-team-review --instance "$selector" --request-id "$(uuidgen)" \
-  --role review --account claude-team --model claude-opus-5-5 --reported-identity claude-opus-5-5
+  --role review --account claude-team --model claude-opus-5-5 --reasoning-level medium --reported-identity claude-opus-5-5
 "$baton" pool check --instance "$selector"
 ```
 
-A Codex worker also names `--model` and `--reported-identity`. Each refusal
+A Codex worker also names `--model` and `--reported-identity`. Every worker, of
+either provider, names its level too (`--reasoning-level medium`; owner ruling
+2026-12-17): a worker is a `model@level` pair, and with no level Baton records
+Astra as medium while the Codex CLI's own bundled default is low. Each refusal
 names its fix; a serving instance refuses with `instance stop`.
 
 The model must be in the release's model catalog, which gives its vendor,

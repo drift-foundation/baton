@@ -1119,6 +1119,14 @@ class NoPublicOperationTakesInternalState(unittest.TestCase):
         'route',
         'selected',
         'selection',
+        'serialize',
+        # Job 05K: `decide` is handed the allowance owner's reservation act, and
+        # `hold_restore` the owner's exits a status reader prints.
+        'exits',
+        'reserve',
+        # Job 05K round 9: `record_preparer` is handed the preparing manager
+        # process's kernel identity, which only that process can read.
+        'process',
         'stage',
         'state_directory',
         'terminal',

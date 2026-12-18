@@ -2095,7 +2095,11 @@ class AnExistingManagerNeedsEvidenceToo(Fixture):
             with open(os.devnull, "w") as quiet:
                 stack.start(self.root, self.environ, stream=quiet,
                             ready_seconds=0.2, sleep=lambda _: None)
-        self.assertIn("run `just stop`", str(raised.exception))
+        # 061 (review r2, R3): the lifecycle recipe by this checkout's absolute
+        # justfile, so the line runs from the repository root or anywhere else.
+        justfile = str(Path(stack.__file__).resolve().parents[2] / "justfile")
+        self.assertIn("run `just --justfile " + justfile + " stop` and then `just --justfile " + justfile
+                      + " start` if it is stuck.", str(raised.exception))
 
 
 # -- the composition case -----------------------------------------------------

@@ -9,7 +9,7 @@ from baton_v12.contracts import ContractRefusal
 from baton_v12.job_manager import execution_limits, submission, templates, episodes, episodes_of, worker_resources
 from baton_v12.worker_manager import launch, oci, workspaces
 from tests.job_manager import fixtures, test_templates
-from tests.manager import test_oci
+from tests.manager import scratch_fixture, test_oci  # 05R: execution starts deliver their scratch
 from tests.tools import test_execution_limits
 
 
@@ -49,7 +49,7 @@ class ResourceCaps(fixtures.JobManagerCase):
         labels = dict(test_oci.LABELS, runtime_attempt_id=episode["attempt_id"])
         engine = test_oci.Engine([test_oci.answer(stdout=""), test_oci.answer(stdout="runtime-resource\n")])
         self.last_engine = engine
-        adapter = oci.OciAdapter("docker", engine, identity={"image_digest": test_oci.IMAGE, **{key: labels[key] for key in ("profile_digest", "policy_digest", "adapter_digest")}}, assignment_roots=roots, posture="execution", workspace_group=self.vector.group, launch_delivery=delivery, resource_bounds=ceiling)
+        adapter = scratch_fixture.Adapter("docker", engine, identity={"image_digest": test_oci.IMAGE, **{key: labels[key] for key in ("profile_digest", "policy_digest", "adapter_digest")}}, assignment_roots=roots, posture="execution", workspace_group=self.vector.group, launch_delivery=delivery, resource_bounds=ceiling)
         self.last_adapter = adapter
         adapter.start({"labels": labels, "operation_id": "resources"})
         argv = next(vector for vector in engine.vectors if vector[1] in ("run", "create"))

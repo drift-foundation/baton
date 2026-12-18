@@ -1009,6 +1009,9 @@ def _phase_block(phase, chosen, columns, *, label=None, label_width=15):
                               + (" (current)" if attempt.get("live") else "") + ending, columns))
             for cause in attempt["causes"]:
                 block.extend("        " + part for part in textwrap.wrap(str(cause), width=max(1, columns - 8), break_on_hyphens=False, replace_whitespace=False, drop_whitespace=False))
+        if "context" in attempt:
+            # Job 05K: resumed or fresh, and why, for every attempt.
+            block.append(_cut("      attempt " + str(attempt["episode"]) + " " + str(attempt["context"]), columns))
         if "inbox_delivery" in attempt:
             block.append(_cut("      inbox delivery only; comprehension and action unknown — sequence " + str(attempt["inbox_delivery"]) + "; attempt " + str(attempt["attempt_id"]), columns))
         if "inbox_refused" in attempt:
@@ -1244,6 +1247,72 @@ def _thread_lines(view, columns):
     return lines
 
 
+# 05S round 3 (S3): the most rows the list gives the temp-space notices.
+TEMP_NOTICE_ROWS = 3
+TEMP_NOTICE_PAGE = ":workers"
+
+
+def _temp_space_area(document, columns, room):
+    """05S round 3 (S3): the Job list's temp-space notices, in AT MOST
+    `TEMP_NOTICE_ROWS` lines and never more than `room` (what the terminal
+    has left beside one row of the list). Answers (lines, a marker for a
+    head line or None).
+
+    A NOTICE IS NEVER CUT INTO SOMETHING ELSE. When every notice fits whole,
+    each is printed whole. Otherwise the first line says so: how many there
+    are, of which kind, how many of them are shown, and the page that prints
+    every one whole (`:workers`); then as many briefs as fit, each leading
+    with its attempt and its cause and ending in the ellipsis when cut. So
+    no cut cause reads as a whole one, and no partial list as the whole
+    list. With no row to spare a head line carries the marker instead.
+
+    Round 4: NEITHER A COUNT NOR THE PAGE IS EVER CUT. The summary line is
+    the longest wording that fits the terminal whole (`_temp_space_summary`),
+    and the marker -- the number of notices and `:workers` -- is placed
+    whole by its caller, which cuts the line it joins to make room."""
+    notices = job_observation.temp_space_notices(document)
+    if not notices:
+        return [], None
+    limit = min(TEMP_NOTICE_ROWS, room)
+    if limit < 1:
+        return [], " · temp space NOT settled: %d (%s)" % (len(notices), TEMP_NOTICE_PAGE)
+    if len(notices) <= limit and all(len(one["whole"]) <= columns for one in notices):
+        return [one["whole"] for one in notices], None
+    refused = sum(one["kind"] == "unstarted" for one in notices)
+    shown = notices[:limit - 1]
+    return [_temp_space_summary(refused, len(notices) - refused, len(shown), len(notices), columns)] \
+        + [_cut("  " + one["brief"], columns) for one in shown], None
+
+
+def _temp_space_summary(refused, left, shown, total, columns):
+    """The bounded area's first line: what is not settled, how much of it is
+    shown, and where all of it is. THE LONGEST WORDING THAT FITS WHOLE, down
+    to the total and the page alone, so the supported 60-column terminal
+    reads every count it is given and never a cut one."""
+    long = " · ".join(text for text in (
+        "%d refused recover%s" % (refused, "y" if refused == 1 else "ies") if refused else "",
+        "%d remainder%s" % (left, "" if left == 1 else "s") if left else "") if text)
+    short = ", ".join(text for text in ("%d refused" % refused if refused else "",
+                                        "%d remainder%s" % (left, "" if left == 1 else "s") if left else "") if text)
+    forms = ("Temp space NOT settled (whole text " + TEMP_NOTICE_PAGE + "): " + long + " · %d of %d shown" % (shown, total),
+             "Temp space NOT settled (" + TEMP_NOTICE_PAGE + "): " + short + "; %d of %d shown" % (shown, total),
+             "Temp NOT settled (" + TEMP_NOTICE_PAGE + "): " + short + "; %d/%d" % (shown, total),
+             "Temp NOT settled (" + TEMP_NOTICE_PAGE + "): %d notice%s" % (total, "" if total == 1 else "s"))
+    return next((one for one in forms if len(one) <= columns), _cut(forms[-1], columns))
+
+
+def _temp_space_lines(document, columns):
+    """05S round 3 (S3): the workers page's temp-space section: every
+    top-level notice whole, wrapped and never cut, or nothing."""
+    notices = job_observation.temp_space_notices(document)
+    if not notices:
+        return []
+    lines = ["Temp space NOT settled: %d notice%s" % (len(notices), "" if len(notices) == 1 else "s")]
+    for one in notices:
+        lines.extend(job_observation.wrapped("  " + job_observation.visible_line(one["whole"]), max(20, columns), indent="      "))
+    return lines + [""]
+
+
 def _worker_lines(document, columns):
     """The workers page body: a few lines per published worker, every word
     from `job_observation.worker_rows` over the same status snapshot."""
@@ -1335,7 +1404,9 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
         role_line = job_observation.worker_role_line(snapshot.document or {})
         head = [_cut("Baton v12 Workers" + ((" | " + worker_line) if worker_line else ""), columns)] \
             + ([_cut(role_line, columns)] if role_line else []) + saying + [""]
-        details = _worker_lines(snapshot.document or {}, columns)
+        # 05S round 3 (S3): every temp-space notice WHOLE, wrapped and never
+        # cut, above the workers whose space it is; the page scrolls.
+        details = _temp_space_lines(snapshot.document or {}, columns) + _worker_lines(snapshot.document or {}, columns)
         height = max(1, rows - len(head) - 1)
         top = max(0, min(state.workers_line, len(details) - height))
         body = details[top:top + height]
@@ -1355,6 +1426,8 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
         from baton_v12.job_manager.admission_drain import summary
         admission = job_observation.admission_header(snapshot.document or {}, summary(snapshot.document or {}))
         head.extend(_cut(line, columns) for line in admission)
+        notices_at = len(head)      # 05S: where the temp-space notices go, once the rest of the head is known
+        filter_at = notices_at - 1 - len(admission)
         if state.labels:
             head.append(_cut('Labels: ' + state.labels + ' (L edit)', columns))
         if state.editing in ('search', 'labels'):
@@ -1365,6 +1438,20 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
         if view.jobs:
             # 05D: the column titles and their rule, pinned above the rows.
             head.extend(_list_header(view, columns))
+        # 05S round 3 (S3): THE NOTICES TAKE A BOUNDED AREA AND NEVER THE JOB
+        # LIST'S: what is left once the rest of the head, the key line and one
+        # row of the list are counted, and never more than `TEMP_NOTICE_ROWS`.
+        area, folded = _temp_space_area(snapshot.document or {}, columns, rows - len(head) - 2)
+        head[notices_at:notices_at] = area
+        if folded:
+            # Round 4: NO ROW TO SPARE, so one head line carries the marker --
+            # WHOLE, its count and its page -- and that line's own text is cut
+            # to make room: the operator's label filter or search text first
+            # (the one not being typed, when there are two), else the project
+            # filter line. Never the title: its counts are not this notice's to cut.
+            typed = list(range(notices_at, notices_at + bool(state.labels) + bool(state.editing in ('search', 'labels') or state.query)))
+            give = filter_at if not typed else typed[0] if state.editing and len(typed) == 2 else typed[-1]
+            head[give] = _cut(head[give], max(0, columns - len(folded))) + folded
         # W00P: blocks pair 1:1 with the entries `_list_blocks` painted, so the
         # armed Jobs' line indices follow from the block lengths alone. Only a
         # row the snapshot still has can carry the cue; the ABSENT line has no

@@ -35,6 +35,7 @@ from baton_v12.worker_manager import ControlStore
 
 from .test_lifecycle_composition import selected_reference_image, reachable, assert_owned_containers_absent
 from . import input_roots
+from . import scratch_fixture  # 05R: an execution start delivers its attempt scratch
 from .test_worker_container import ENGINE, ContainerCase
 
 BEARER = "w26284-live-bearer-value-that-must-not-escape"
@@ -159,6 +160,9 @@ class ARealDaemonNeverHoldsTheBearer(ContainerCase):
                               "workspace": self.workspace},
             posture="execution", workspace_group=self.group,
             credential_delivery=delivery,
+            # 05R: the manager's own temp-space delivery, on real storage;
+            # no execution start exists without it.
+            scratch_delivery=scratch_fixture.delivered(self),
             launch_delivery=self.launched())
         return built, built.start({"labels": dict(LABELS),
                                    "operation_id": "runtime.start:w26284"})
@@ -238,6 +242,9 @@ class ARealDaemonNeverHoldsTheBearer(ContainerCase):
                               "workspace": self.workspace},
             posture="execution", workspace_group=self.group,
             credential_delivery=delivery,
+            # 05R: the manager's own temp-space delivery, on real storage;
+            # no execution start exists without it.
+            scratch_delivery=scratch_fixture.delivered(self),
             launch_delivery=self.launched())
         self.spawned = []
         with self.assertRaises(ContractRefusal) as caught:
@@ -409,6 +416,9 @@ class ARealDaemonNeverHoldsTheBearer(ContainerCase):
                               "workspace": self.workspace},
             posture="execution", workspace_group=self.group,
             credential_delivery=delivery,
+            # 05R: the manager's own temp-space delivery, on real storage;
+            # no execution start exists without it.
+            scratch_delivery=scratch_fixture.delivered(self),
             launch_delivery=self.launched())
         with self.assertRaises(ContractRefusal) as caught:
             built.start({"labels": dict(LABELS),
@@ -469,6 +479,7 @@ class ARealDaemonNeverHoldsTheBearer(ContainerCase):
             vector = oci.run_vector(ENGINE, image_digest=self.digest, labels=dict(LABELS),
                 assignment_roots={"inputs": self.inputs, "workspace": self.workspace}, posture="execution",
                 workspace_group=self.group, credentials_delivered=[(str(slot), "/run/baton/credentials/claude")],
+                scratch_delivered=scratch_fixture.delivered(self, attempt),  # 05R: the temp-space delivery
                 provider_home_delivered=mount, provider_selection=delivery, name="baton-consumer-" + os.path.basename(self.home_place) + "-" + str(number))
             # Keep every composed isolation/mount flag; replace only the image
             # entrypoint with a bounded probe and await its real process exit.

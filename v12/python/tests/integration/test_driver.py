@@ -327,7 +327,7 @@ class DriverCase(unittest.TestCase):
     def setUp(self):
         self.store = SimpleNamespace(_connection=lambda: None)
         self.manager = SimpleNamespace(_connection=lambda: None)
-        self.jobs = SimpleNamespace(_connection=lambda: None)
+        self.jobs = SimpleNamespace(_connection=lambda: None, operation_record=lambda operation_id: None)
         self.authority = SimpleNamespace(proposal=lambda _proposal: {},
                                          policy_generation=lambda: 3)
         self.verify = ReceiptSession("baton.verify", "verify")

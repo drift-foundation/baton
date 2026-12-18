@@ -150,12 +150,19 @@ def read_marker(root):
     return value
 
 
+def _just(*words):
+    """061 (review r2, R3): one v12 source recipe as a command that runs from the repository root or any other
+    directory, the justfile by absolute path. `tools.instance_name.command` is the one maker of such lines."""
+    from tools import instance_name
+    return instance_name.command(words)
+
+
 def observe(root=None, environ=None):
     """The whole machine-readable answer, without changing anything."""
     root = venv_path(environ) if root is None else Path(root)
     answer = {"schema": SCHEMA, "path": str(root),
               "interpreter": str(interpreter_path(root)),
-              "lock": str(LOCK_PATH), "setup_command": "just setup"}
+              "lock": str(LOCK_PATH), "setup_command": _just("setup")}
     try:
         answer["requires_python"] = "%d.%d" % required_python()
         answer["lock_sha256"] = lock_digest()
@@ -201,12 +208,12 @@ def observe(root=None, environ=None):
         answer["state"] = "incomplete"
         answer["detail"] = ("this environment was created by this setup but its "
                             "locked dependencies have not been installed yet; "
-                            "`just setup` resumes it without recreating it")
+                            "`" + _just("setup") + "` resumes it without recreating it")
         return answer
     if marker.get("lock_sha256") != answer["lock_sha256"]:
         answer["state"] = "stale"
         answer["detail"] = ("this environment was installed from a different "
-                            + LOCK + "; `just setup` brings it up to date")
+                            + LOCK + "; `" + _just("setup") + "` brings it up to date")
         return answer
     answer["state"] = "ready"
     return answer
@@ -243,7 +250,7 @@ def interpreter(root=None, environ=None, *, stream=sys.stdout):
         raise SetupRefusal(
             "the v12 Python environment at " + answer["path"] + " is "
             + answer["state"] + ": " + answer.get("detail", "it has not been "
-            "prepared yet") + ". Run `just setup` from v12/ first. Nothing "
+            "prepared yet") + ". Run `" + _just("setup") + "` first. Nothing "
             "here installs anything as a side effect of starting, stopping or "
             "watching the stack.")
     print(answer["interpreter"], file=stream)
@@ -255,13 +262,12 @@ def _create(root, chosen, *, runner=subprocess.run):
     if version is None:
         raise SetupRefusal(
             "there is no working Python 3 interpreter at " + str(chosen)
-            + ". Name one with `just setup /path/to/python3`.")
+            + ". Name one with `" + _just("setup", "/path/to/python3") + "`.")
     if version[:2] < required_python():
         raise SetupRefusal(
             str(chosen) + " is Python %d.%d.%d and this distribution requires "
-            "%d.%d or newer. Name a newer one with "
-            "`just setup /path/to/python3`; nothing is installed."
-            % (version + required_python()))
+            "%d.%d or newer. Name a newer one with `%s`; nothing is installed."
+            % (version + required_python() + (_just("setup", "/path/to/python3"),)))
     done = runner([str(chosen), "-m", "venv", str(root)],
                   capture_output=True, text=True)
     if done.returncode != 0:
@@ -337,7 +343,7 @@ def setup(root=None, environ=None, *, stream=sys.stdout, chosen="python3",
     print("interpreter: " + str(interpreter_path(root)), file=stream)
     print("locked dependencies installed with their hashes enforced, from "
           + str(LOCK_PATH), file=stream)
-    print("the stack's own runtime state is untouched; `just start` uses this "
+    print("the stack's own runtime state is untouched; `" + _just("start") + "` uses this "
           "interpreter and installs nothing", file=stream)
     return 0
 
@@ -354,7 +360,7 @@ def status(root=None, environ=None, *, stream=sys.stdout):
     if answer.get("detail"):
         print("detail      " + answer["detail"], file=stream)
     if answer["state"] != "ready":
-        print("run `just setup` from v12/", file=stream)
+        print("run `" + _just("setup") + "`", file=stream)
     return 0
 
 

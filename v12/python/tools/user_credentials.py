@@ -72,8 +72,10 @@ attempt without either of them learning about the other.
 import argparse
 import json
 import os
+import hashlib
 import stat
 import time
+import urllib.parse
 
 # Imported as `tools.user_credentials` by the suite and the stack, and as a
 # top-level `user_credentials` when a sibling tool runs as a script (see
@@ -85,7 +87,7 @@ except ImportError:                                        # run as a script
 
 __all__ = ["ENDING_MODES", "MAX_PATH", "MAX_REGISTRY_BYTES",
            "MAX_SOURCES", "OPERAND", "SCHEMA", "SourceRefusal",
-           "UserCredentialSources", "add_operand", "held_registry",
+           "Hold", "UserCredentialSources", "add_operand", "broker_target", "examine", "held_registry",
            "named_operand", "refused_in_ending", "preflight"]
 
 # THE REGISTRY'S OWN CONTRACT, held by equality at both ends like every other
@@ -156,7 +158,12 @@ class SelectionChanged(SourceRefusal):
     what the attempt was admitted with. Nothing was read.
 
     `actual` says what it resolves to now, for the caller's durable
-    diagnostic: `{"format", "account"}` of a brokered entry, `{"format",
+    diagnostic: `{"format", "account", "source", "token_endpoint",
+    "client_id"}` of a brokered entry (with
+    `directory`, the `dev:inode` of the account directory the broker opened
+    or `absent`, when it is the directory itself that differs; or, round 4,
+    `{"format", "account", "unexaminable"}` with the cause when the source
+    cannot be examined or parsed at all), `{"format",
     "path"}` of a plain one (with `file`, the `dev:inode` this reader opened
     or `absent`, when it is the file itself that differs), None when the
     registry is missing or unreadable or names no source. The message itself
@@ -435,10 +442,9 @@ def held_registry(document):
         _document(entry, "a user credential source", members)
         if "format" in entry and entry["format"] != WORKER_OAUTH_FORMAT and not brokered:
             _refuse("unsupported credential source format")
-        if brokered:
-            if type(entry["token_endpoint"]) is not str or not entry["token_endpoint"].startswith("https://"):
-                _refuse("a brokered credential source names an https token endpoint")
-            _held_text(entry["client_id"], "a brokered credential client id")
+        # Job 06F round 5 (class A): a brokered source's token endpoint and client id are VALUES, examined where
+        # they are used, by `examine` alone (a bad one holds that source with its cause); the registry only
+        # requires the two members.
         # BOTH HELD THE SAME WAY THE MANAGER HOLDS THEM, and neither
         # interpreted. `credentials.resolved_delivery` proves the provider and
         # the reference of one slot's mapping as exact non-empty encodable
@@ -479,6 +485,137 @@ def held_registry(document):
         _refuse("a user credential source registry's brokered sources lie in more than one broker root; one "
                 "instance uses one root: name it as broker_root and move every brokered source under it")
     return tuple(held)
+
+
+UNEXAMINABLE = "unexaminable"
+
+
+class Hold:
+    """Job 06F round 5 (class A): WHAT `examine` COULD NOT EXAMINE OR PARSE, and why (`cause`, prose that names the
+    value only by its label or a digest). It is NO IDENTITY: it equals nothing, itself included, and is never
+    journalled. Every point that meets one holds the attempt with this cause. As a binding target it is
+    `("unexaminable", cause)` (`target`)."""
+
+    __slots__ = ("cause",)
+    __hash__ = None
+
+    def __init__(self, cause):
+        self.cause = cause
+
+    def __eq__(self, other):
+        return False
+
+    def __ne__(self, other):
+        return True
+
+    def __repr__(self):
+        return f"Hold({self.cause!r})"
+
+    def target(self):
+        return (UNEXAMINABLE, self.cause)
+
+
+def _digest(value):
+    return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:24]
+
+
+def _said(shown, value):
+    """A bounded recorded form: at most 64 characters of `shown`, with a digest of the WHOLE value, which is what
+    tells two apart (Job 06F rounds 2 and 3: an endpoint's user, query and fragment are never in `shown`)."""
+    return f"{shown if len(shown) <= 64 else shown[:64] + '...'} (sha256 {_digest(value)})"
+
+
+def examine(kind, value, what):
+    """Job 06F round 5 (class A): THE ONE EXAMINATION of every source and value an attempt is bound to.
+
+    It answers a COMPARABLE IDENTITY, or a `Hold` naming `what` and why it
+    could not be examined or parsed. Nothing else examines, and no caller
+    catches an examination failure of its own: the gate, the second
+    decision, the read, the broker's descriptors and `proved` all ask here.
+
+    - `directory`: a path, opened as the broker opens it (`O_DIRECTORY`,
+      links followed) and asked at that descriptor: `dev:inode`.
+    - `file`: a plain source path, asked with `lstat` (the reader opens it
+      `O_NOFOLLOW`, so the inode it would open is the path's own).
+    - `descriptor`: a descriptor a reader opened, or the `OSError` its open
+      raised: `dev:inode` by `fstat`.
+    - `endpoint`: an https URL with a host (and a port number when it names
+      a port): its recorded form, scheme, host and path only, with a digest.
+    - `client`: non-empty text: its recorded form, bounded, with a digest.
+    - `registry`: a credential source registry path: its held entries.
+
+    For the first three and `registry`, only `FileNotFoundError` and
+    `NotADirectoryError` are `absent`; every other failure is a `Hold`."""
+    try:
+        if kind == "endpoint":
+            try:  # whatever cannot be parsed (`https://[broken`, a port that is no number) is no URL: one cause
+                parts = urllib.parse.urlsplit(value) if type(value) is str and value.startswith("https://") else None
+                port = parts and parts.hostname and parts.port
+            except ValueError:
+                parts = None
+            if parts is None or not parts.hostname:
+                return Hold(f"{what} is not an https URL with a host (sha256 {_digest(value) if type(value) is str else type(value).__name__})")
+            return _said(f"{parts.scheme}://{parts.hostname}{':' + str(port) if port else ''}{parts.path}", value)
+        if kind == "client":
+            if type(value) is not str or not value:
+                return Hold(f"{what} is not text")
+            value.encode("utf-8")
+            return _said(value, value)
+        if kind == "registry":
+            found = examine("file", value, what)
+            return found if isinstance(found, Hold) or found == "absent" else _registry(
+                _proved_read(value, limit=MAX_REGISTRY_BYTES, what=what))
+        if kind == "directory":
+            handle = os.open(value, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                found = os.fstat(handle)
+            finally:
+                os.close(handle)
+        elif kind == "file":
+            found = os.lstat(value)
+        elif kind == "descriptor":
+            if isinstance(value, OSError):
+                raise value
+            found = os.fstat(value)
+        else:
+            raise AssertionError("examine: unknown kind " + repr(kind))
+        return f"{found.st_dev}:{found.st_ino}"
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent"
+    except SourceRefusal as refusal:
+        return Hold(f"{what} could not be read ({refusal})")
+    except (OSError, ValueError, TypeError, UnicodeError, KeyError) as failure:
+        return Hold(f"{what} could not be examined ({type(failure).__name__})")
+
+
+def broker_target(path, token_endpoint, client_id):
+    """Job 06F: THE EXACT SOURCE A BROKERED ENTRY NAMES, `("broker", account, source, identity, endpoint, client)`.
+
+    `source` is `<broker root, links resolved>/<account>/<login file>`, so two
+    roots stay two sources even when their account links meet (round 3,
+    C-c); without a root it is the account directory, links resolved.
+    `identity` is `"<root>/<account>"`, each directory's `dev:inode` as the
+    broker will open it (`absent` only when there is none), the root `-`
+    when there is none. Not the file's: the broker and `account login`
+    replace it by rename at every refresh. `endpoint` and `client` say where
+    its refresh token is sent and as whom (round 2), as recorded.
+
+    Every part is `examine`d (round 5, class A); the first that could not be
+    is the answer, as `("unexaminable", cause)` (`Hold.target`)."""
+    account, name = os.path.basename(os.path.dirname(path)), os.path.basename(path)
+    root = credential_broker.root_of_source(path)
+    if root is None:
+        directory = os.path.realpath(os.path.dirname(path))
+        source, identity = os.path.join(directory, name), ["-", examine("directory", directory, f"directory {directory} of broker account {account}")]
+    else:
+        root = os.path.realpath(root)
+        source, identity = os.path.join(root, account, name), [
+            examine("directory", root, f"broker root {root} of account {account}"),
+            examine("directory", os.path.join(root, account), f"directory {os.path.join(root, account)} of broker account {account}")]
+    values = [*identity, examine("endpoint", token_endpoint, f"the token endpoint of broker account {account}"),
+              examine("client", client_id, f"the client id of broker account {account}")]
+    held = next((one for one in values if isinstance(one, Hold)), None)
+    return held.target() if held is not None else ("broker", account, source, "/".join(identity), values[-2], values[-1])
 
 
 # -- the private read -----------------------------------------------------------
@@ -541,22 +678,25 @@ def _proved_read(place, *, limit, what, proof_only=False, proved=None):
     type, owner and mode refusals below, are raised as themselves and are not
     `OSError`s, so they pass through these translations untouched.
 
-    Job 05U (round 6): `proved`, when given, is asked with the `fstat` OF THE
-    DESCRIPTOR THIS READ USES (or None when the file could not be opened)
-    before any byte is read, and may refuse: it is how a caller holds the
-    file read to one it validated earlier, with no second stat to disagree.
+    Job 05U (round 6): `proved`, when given, is asked with THE DESCRIPTOR
+    THIS READ USES (Job 06F: or the `OSError` its open raised), which it
+    examines (`examine`), before any byte is read, and may refuse: it is how
+    a caller holds the file read to one it validated earlier.
     """
     try:
         handle = os.open(place, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
                          | os.O_NONBLOCK)
     except OSError as failure:
         if proved is not None:
-            proved(None)
+            proved(failure)
         raise SourceRefusal(
             f"{what} could not be opened as an ordinary private file "
             f"({type(failure).__name__}); a final symbolic link, an absent "
             f"file and an unreadable one are all refused here") from None
     try:
+        if proved is not None:
+            # Job 06F round 5: the descriptor itself is examined there (`examine`), before anything else.
+            proved(handle)
         try:
             found = os.fstat(handle)
         except OSError as failure:
@@ -564,8 +704,6 @@ def _proved_read(place, *, limit, what, proof_only=False, proved=None):
                 f"{what} could not be interrogated at the descriptor this "
                 f"reader opened ({type(failure).__name__}); a file this "
                 f"reader cannot ask about is not one it proves private") from None
-        if proved is not None:
-            proved(found)
         if not stat.S_ISREG(found.st_mode):
             _refuse(f"{what} is not an ordinary file; a credential is read "
                     f"from a file this user wrote, never from a device, a "
@@ -707,23 +845,28 @@ class UserCredentialSources:
                     f"{OPERAND} was named; a user's own credential source is "
                     f"granted explicitly or not at all")
         # Job 05U (round 6): `canonical`, when given, is the attempt's journalled BINDING: each
-        # `(provider, reference)` pair to the exact target the gate validated for it -- `("broker", account)`,
+        # `(provider, reference)` pair to the exact target the gate validated for it -- `broker_target`,
         # `("plain", realpath, "dev:inode")` or `("unresolved",)`. This read is held to it pair by pair, and
         # every difference is the selection CHANGED (`SelectionChanged`, which the caller holds and journals),
         # never an ending: nothing is delivered. Only a pair bound as unresolved that is STILL missing is what
         # it always was, this reader's ordinary refusal.
         target = None if canonical is None else canonical.get((provider, reference))
         unresolved = target == ("unresolved",)
-        try:
-            raw = _proved_read(self.place, limit=MAX_REGISTRY_BYTES,
-                               what="the credential source registry")
-            entries = _registry(raw)
-        except SourceRefusal as refusal:
-            if canonical is None or unresolved:
-                raise
-            # The registry this attempt's selection was validated against is missing or unreadable NOW.
-            raise SelectionChanged(f"{refusal}; this attempt was admitted with a source for {named} and nothing is "
-                                   f"delivered until the registry names it again", actual=None) from None
+        entries = None
+        if canonical is not None:
+            # Job 06F round 5 (class A): the registry is examined like every source (`examine`). One that cannot
+            # be read is held with its cause, whatever the pair was bound to; a missing one is a change of a
+            # bound pair and, for a pair bound as unresolved, still the ordinary refusal below.
+            found = examine("registry", self.place, "the credential source registry")
+            if isinstance(found, Hold):
+                raise SelectionChanged(f"{found.cause}; nothing is delivered for {named} until it can be read",
+                                       actual=dict(unexaminable=found.cause))
+            if found == "absent" and not unresolved:
+                raise SelectionChanged(f"the credential source registry is absent; this attempt was admitted with a source for "
+                                       f"{named} and nothing is delivered until the registry names it again", actual=None)
+            entries = None if found == "absent" else found
+        if entries is None:
+            entries = _registry(_proved_read(self.place, limit=MAX_REGISTRY_BYTES, what="the credential source registry"))
         chosen = [one for one in entries
                   if one["provider"] == provider
                   and one["reference"] == reference]
@@ -747,10 +890,16 @@ class UserCredentialSources:
             # THE ENTRY CHOSEN HERE IS THE ONE WHOSE BYTES WOULD BE DELIVERED, so holding it to its bound target
             # in this same read leaves no later alias and no second snapshot to disagree with what is delivered.
             brokered = chosen[0].get("format") in credential_broker.BROKER_FORMATS
-            account = os.path.basename(os.path.dirname(chosen[0]["path"])) if brokered else None
-            actual = (dict(format=chosen[0]["format"], account=account) if brokered else
-                      dict(format=chosen[0].get("format") or "plain", path=chosen[0]["path"]))
+            source = broker_target(chosen[0]["path"], chosen[0].get("token_endpoint"), chosen[0].get("client_id")) if brokered else None
             now = "a broker account" if brokered else "a plain source"
+            if brokered and source[0] != "broker":
+                # Class A: a source `examine` could not examine is held with its cause, whatever was admitted.
+                raise SelectionChanged(f"the broker account {named} resolves to cannot be examined now; nothing is delivered from it",
+                                       actual=dict(format=chosen[0]["format"], account=os.path.basename(os.path.dirname(chosen[0]["path"])),
+                                                   unexaminable=source[1]))
+            actual = (dict(format=chosen[0]["format"], account=source[1], source=source[2], token_endpoint=source[4],
+                           client_id=source[5]) if brokered else
+                      dict(format=chosen[0].get("format") or "plain", path=chosen[0]["path"]))
             if target is None:
                 raise SelectionChanged(f"the credential source registry resolves {named} to {now}, and the selection this "
                                        f"attempt was admitted with binds no such pair; nothing is delivered from it", actual=actual)
@@ -758,19 +907,31 @@ class UserCredentialSources:
                 raise SelectionChanged(f"the credential source registry now resolves {named} to {now}, and it resolved to "
                                        f"no source when this attempt was admitted; nothing is delivered from it", actual=actual)
             was = "broker account" if target[0] == "broker" else "plain source"
-            if (target != ("broker", account) if brokered else
+            # (The account directory's own identity, target[3], is proven at the descriptor the broker opens.)
+            if (target[:3] != source[:3] or target[4:] != source[4:] if brokered else
                     target[0] != "plain" or os.path.realpath(chosen[0]["path"]) != target[1]):
-                raise SelectionChanged(f"the credential source registry now resolves {named} to {now} other than the "
-                                       f"{was} this attempt was admitted with; nothing is delivered from it", actual=actual)
-            if not brokered:
-                def proved(found):
-                    # THE FILE, not only its path: the device and inode of the descriptor this read uses.
-                    held = "absent" if found is None else f"{found.st_dev}:{found.st_ino}"
-                    if held != target[2]:
-                        raise SelectionChanged(
-                            f"the plain source {named} resolves to is " + ("absent now" if found is None else "another file now")
-                            + ", not the file this attempt was admitted with" + (" (which was absent)" if target[2] == "absent" else "")
-                            + "; nothing is delivered from it", actual=dict(actual, file=held))
+                other = ("the" if brokered and target[:3] == source[:3] else
+                         "another source of the" if brokered and target[:2] == source[:2] else f"{now} other than the")
+                again = " under another token endpoint or client id" if other == "the" else ""
+                raise SelectionChanged(f"the credential source registry now resolves {named} to {other} "
+                                       f"{was} this attempt was admitted with{again}; nothing is delivered from it", actual=actual)
+            kind, what, admitted = ("directory", "broker account directory", target[3]) if brokered else ("file", "plain source", target[2])
+
+            def proved(*found):
+                # THE FILE, not only its path: the descriptor this read uses. Job 06F: of a brokered source, the root
+                # and account directories the broker opened (`broker_target`'s identity; the root `-` when there is
+                # none), through which it does everything else. Each is examined by `examine` alone (round 5, class
+                # A): one that could not be is held with that cause, never compared.
+                held = ["-" if one is None else examine("descriptor", one, f"the {what} {named} resolves to") for one in found]
+                hold = next((one for one in held if isinstance(one, Hold)), None)
+                if hold is not None:
+                    raise SelectionChanged(f"{hold.cause}; nothing is delivered from it", actual=dict(actual, unexaminable=hold.cause))
+                held = "/".join(held)
+                if held != admitted:
+                    raise SelectionChanged(
+                        f"the {what} {named} resolves to is " + ("absent now" if held.endswith("absent") else f"another {kind} now")
+                        + f", not the {kind} this attempt was admitted with" + (" (which was absent)" if admitted.endswith("absent") else "")
+                        + "; nothing is delivered from it", actual=dict(actual, **{kind: held}))
         if chosen[0].get("format") in credential_broker.BROKER_FORMATS:
             # Job 03B: the broker is the account's only refresher; the worker
             # receives an access-only file and never the refresh token.
@@ -788,7 +949,7 @@ class UserCredentialSources:
                 delivered = credential_broker.access_only(
                     chosen[0]["path"], format=chosen[0]["format"], min_validity_seconds=MIN_WORKER_VALIDITY_SECONDS,
                     refresher=self.refresher, token_endpoint=chosen[0]["token_endpoint"], client_id=chosen[0]["client_id"],
-                    root=chosen[0].get("broker_root"))
+                    root=chosen[0].get("broker_root"), proved=proved)
                 return delivered.decode("utf-8") if claude_text else delivered
             except credential_broker.BrokerRefusal as refusal:
                 raise SourceRefusal(f"the brokered credential for {named} is unavailable: {refusal}") from None

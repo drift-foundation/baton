@@ -25,7 +25,10 @@ not apply here and are marked historical below.
   `v12/docs/STACK.md`; the normative specification: `v12/docs/DESIGN.md`
 
 Paths below are derived from the one destination, never configured twice
-(`v12/python/tools/instance.py`). With `DEST=/home/sl/baton-instances/native-coordination-pilot-w321608-4`:
+(`v12/python/tools/instance.py`). With `DEST=/home/sl/baton-instances/native-coordination-pilot-w321608-4`
+(this pilot's recorded destination, which predates project-named instances; a
+new installation goes to `~/baton-instances/<project>/instance` and is upgraded
+in place: `v12/docs/STACK.md`, "Name the installation by its project"):
 
 | What | Where |
 | --- | --- |

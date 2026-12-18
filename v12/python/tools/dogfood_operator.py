@@ -4240,6 +4240,67 @@ def _configured_group(store):
     return configured_workspace_group(store)
 
 
+def _temp_space_setting(store):
+    """05R: the pool temp-space setting this deployment's attempt is delivered
+    under, as (bytes, the complete command short of its value or None).
+
+    THE PRODUCT'S ONE RULE, not a default of this file's:
+    `temp_space_ledger.installed_setting` resolves the installed instance a
+    store lives in and answers its configured setting with the command that
+    changes it, or -- for a store that is in no installed instance, which is
+    what an operator's hand-granted control store normally is -- the default
+    size and NO command, so every sentence built from it says plainly that no
+    supported command changes it."""
+    from baton_v12.job_manager import temp_space_ledger
+
+    return temp_space_ledger.installed_setting(store)
+
+
+def _temp_space_delivered(store, roots, attempt_id):
+    """05R: THIS ATTEMPT'S DISK TEMP SPACE, delivered before its one runtime.
+
+    An execution start with no attempt-scratch delivery is refused at the OCI
+    boundary for every role (`oci.MISSING_SCRATCH`), and the worker image
+    refuses to run a child without the manager's delivery (DESIGN ART-1a), so
+    the ordinary launcher delivers one exactly as every other composition
+    does: the scratch the assignment home provisioned
+    (`workspaces.HOME_ENTRIES`, adopted and never created here) is given the
+    read-only document and the verifier's directory by the manager's own
+    `temp_space.deliver`, which proves it is disk that permits exec.
+
+    ADMISSION IS THE SAME DISK ARITHMETIC (`temp_space.shortage`): the
+    storage's free bytes must cover the setting, and a shortage refuses with
+    that owner's own sentence and remedy before a credential is materialized
+    or a container exists.
+
+    WHAT THIS DEPLOYMENT DOES NOT HAVE, STATED. It has no Job store, so the
+    reservation is not a Job-store row, no other deployment's live
+    reservation on the same storage is known to it (their bytes count only
+    once written, through the free-space reading), and nothing here measures
+    the attempt or stops it over its bound: this operator supervises one
+    attempt and ends it through its own endings. The durable reservation, the
+    manager's measurement and the stop are the Job composition's
+    (`single_worker`); an attempt that needs them is run as a Job."""
+    from baton_v12.worker_manager import temp_space
+
+    home = os.path.dirname(roots["workspace"].rstrip("/"))
+    storage = os.path.dirname(home)
+    if os.path.basename(home) != attempt_id:
+        raise OperatorRefusal(
+            f"the workspace the manager allocated is under {home}, which is "
+            f"not attempt {attempt_id}'s own home, so its temp space cannot "
+            f"be delivered and no runtime is started. No supported command "
+            f"fixes this: the roots handed to this launcher are the "
+            f"manager's own allocation for the attempt it starts")
+    size, command = temp_space.resolved(lambda: _temp_space_setting(store))
+    short = temp_space.shortage(storage, size, command, [])
+    if short is not None:
+        raise OperatorRefusal(short)
+    scratch = temp_space.scratch_of(storage, attempt_id)
+    temp_space.deliver(storage, scratch, attempt_id, size, command)
+    return scratch
+
+
 def _claim_receipt(claimed):
     """The claim's receipt digest, DERIVED from the authority's own result.
 
@@ -5480,6 +5541,9 @@ def _launched(given, *, credential_provider):
                        declared, launch, credential_delivery,
                        input_manifest_digest):
             del credential_delivery
+            # 05R: THE TEMP SPACE FIRST, so a storage that cannot hold it
+            # refuses before the bearer is written anywhere.
+            scratch = _temp_space_delivered(store, roots, given["attempt_id"])
             return OciAdapter(
                 engine, EnginePort(run),
                 identity={"image_digest": image_digest,
@@ -5510,6 +5574,7 @@ def _launched(given, *, credential_provider):
                          "writable": True}],
                 workspace_group=group,
                 launch_delivery=launch,
+                scratch_delivery=scratch,
                 # THE OPERAND IS DELIBERATELY DISCARDED. What the arc forwards
                 # is whatever `compose` was handed, and this deployment's
                 # delivery does not exist until this line runs.

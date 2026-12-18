@@ -103,13 +103,23 @@ This label states which instructions apply. It grants no permission and
 removes no restriction.
 """
 # Participation sources are bound separately to the evidenced CLI build.
+# Job 068: 2.1.351 is the build the release's worker image installs; older
+# builds stay listed because existing workers, attempts and records name them.
+# Which `modelUsage` key a model reports under 2.1.351 (the worker's
+# --reported-identity) is not evidenced by help: the owner checks new images
+# with an ordinary Run after `pool install-images`.
+CLAUDE_BUILDS = ("2.1.247", "2.1.339", "2.1.351")
+CLAUDE_CLI_BUILD = CLAUDE_BUILDS[-1]
 PARTICIPATION = {("claude", version): [{"field": "modelUsage", "kind": "keys"}]
-                 for version in ("2.1.247", "2.1.339")}
+                 for version in CLAUDE_BUILDS}
 # Optional service tiers, bound like participation to the evidenced CLI build.
 # A selection without the member asks for nothing: no tier is ever selected
 # implicitly. The 0.169.0 exec help evidences `-c <key=value>` with a TOML
 # value; that this build recognizes the `service_tier` key is NOT evidenced
-# by the retained help and stays a qualification observation.
+# by the retained help and stays a qualification observation. The 0.178.0
+# exec help still lists `-c, --config <key=value>` (TOML value) but marks it
+# "Deprecated. Override a legacy configuration key."; it names no
+# `service_tier` key and no dedicated flag for it.
 SERVICE_TIERS = {("codex", version): {"fast": ["-c", 'service_tier="fast"']}
                  for version in CODEX_BUILDS}
 # 05Q (owner 2026-12-16): a worker's optional reasoning level, passed on every
@@ -119,8 +129,13 @@ SERVICE_TIERS = {("codex", version): {"fast": ["-c", 'service_tier="fast"']}
 # config key `model_reasoning_effort` through `-c <key=value>` (TOML value;
 # levels from `codex debug models`); Claude Code takes `--effort <level>`
 # (Claude Code docs, model-config "Adjust effort level"). Neither is
-# evidenced by a retained exact-build help: a qualification observation, as
-# the service tier is. Unset is spelled by omitting it: argv is unchanged.
+# evidenced by a retained 0.169.0/0.174.0/2.1.247/2.1.339 help. Job 068: the
+# retained 2.1.351 help lists `--effort <level>` with (low, medium, high,
+# xhigh, max), and the retained 0.178.0 exec help names the key
+# (`-c model_reasoning_effort`, under `--remote`) while marking `-c`
+# deprecated and offering no dedicated exec flag. That a build SERVES the
+# level it was asked for stays a qualification observation, as the service
+# tier is. Unset is spelled by omitting it: argv is unchanged.
 REASONING_ARGUMENTS = {"codex": ["-c", 'model_reasoning_effort="{level}"'], "claude": ["--effort", "{level}"]}
 REASONING_LEVEL = re.compile(r"[a-z][a-z0-9-]{0,31}")
 

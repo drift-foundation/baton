@@ -57,7 +57,7 @@ class InstalledRefusalsNameInstalledCommands(unittest.TestCase):
         said = str(raised.exception)
         self.assertNotIn("just ", said)
         self.assertIn(str(self.distro / "baton-v12-stack") + " instance bootstrap --inputs <inputs.json> "
-                      "--destination <absolute destination>", said)
+                      "--project <project>", said)
 
     def test_an_unconfigured_workspace_does_not_name_a_source_recipe(self):
         with Frozen(self.distro):
@@ -78,7 +78,7 @@ class InstalledRefusalsNameInstalledCommands(unittest.TestCase):
         with Frozen(self.distro), mock.patch.object(bootstrap, "credential_preflight"), \
                 mock.patch.object(bootstrap, "_routing_preflight"), \
                 mock.patch.object(bootstrap, "workspace_bound", side_effect=AssertionError("no effect may run")):
-            code = bootstrap.main(["--inputs", str(inputs), "--destination", str(self.root / "dest")], stream=err)
+            code = bootstrap.main(["--inputs", str(inputs), "--destination", str(self.root), "--project", "dest"], stream=err)
         self.assertEqual(code, 2)
         said = err.getvalue()
         self.assertIn("--repository-source <repository>", said)

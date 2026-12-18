@@ -12,6 +12,8 @@ consumer.
 import json
 import os
 import pathlib
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1829,6 +1831,336 @@ class OneManagedPreparationCompletes(unittest.TestCase):
                           "apply": members["apply"]["state"],
                           "parent": "exceptional-unclaimed"}, sort_keys=True))
 
+    def test_05r_a_preparation_over_its_temp_space_is_stopped_settled_and_releases_its_parent(self):
+        self.complete(over="over")
+
+    def test_05r_a_preparation_whose_temp_space_cannot_be_measured_is_settled_the_same_way(self):
+        self.complete(over="unmeasurable")
+
+    def test_05r_a_preparation_ending_cut_at_any_step_resumes_after_a_restart(self):
+        for step in ("retired", "unassigned", "ended", "settled"):
+            with self.subTest(cut=step):
+                OneManagedPreparationCompletes("run").cut_ending(self, step)
+
+    def test_05r_status_advertises_no_owner_ending_while_the_automatic_settlement_is_interrupted(self):
+        """Round 3 (G3; review r2 concern, `projection` and
+        `integration_capacity.settle_failed_integration`): the failed
+        attempt is the PREPARATION child, which the manager settles itself.
+        The settlement is cut after its failed account was recorded and its
+        ending begun, before the parent's allocation is released -- the
+        window in which status advertised `attempt end-integration` for the
+        PARENT attempt, a command that does not end it. Status now says
+        that no command is needed; the next sweep finishes the settlement."""
+        self.complete(over="interrupted")
+
+    def refused_delivery(self, stack, held, tick, reopen, arrange):
+        """05R round 7 (F6; review r5): THE PARENT'S ADMISSION SAYS THE CHILD'S
+        RECORDED REMEDY EVERY TIME IT IS ASKED. The preparation child's
+        temp-space delivery is refused with a structured exit (`arrange`);
+        the first parent admission reports that refusal, and every later one
+        -- the next sweep, and a restarted manager's -- meets the child's
+        recorded ending instead. Each reports the SAME `detail.exits`, read
+        from the record (`failure.exits`), through the manager's own
+        `_delegate`. Answers (the exits, every admission's detail)."""
+        from baton_v12.worker_manager import attempt_preparation_failure_of
+        arrange(stack)
+        said = []
+
+        def swept():
+            report = tick()
+            said.extend(one["detail"] for one in report["acts"] if one["act"] == "admit" and one["stage_id"] == "job-a/integration"
+                        and type(one.get("detail")) is dict)
+
+        for _ in range(4):
+            swept()
+        self.assertGreaterEqual(len(said), 2, said)
+        before = len(said)
+        reopen()
+        for _ in range(3):
+            swept()
+        self.assertGreater(len(said), before, "the restarted manager asked the admission again")
+        # The child is the one that started; one whose start was refused is named by the denial over it.
+        [child] = {answered["execution_attempt_id"] for answered in self.preparing} or set(
+            re.findall(r'attempt "(prepare-[0-9a-f]{64})"', " ".join(one.get("message", "") for one in said)))
+        from baton_v12.worker_manager import attempt_start_failure_of
+        self.recorded_start = attempt_start_failure_of(held.control, child)
+        recorded = self.recorded_start if self.recorded_start is not None else attempt_preparation_failure_of(held.control, child)
+        self.assertIsNotNone(recorded)
+        exits = recorded["failure"].get("exits")
+        self.assertTrue(exits, recorded)
+        self.assertEqual([one.get("exits") for one in said], [exits] * len(said), [one.get("message") for one in said])
+        return exits, said
+
+    def planted_child_scratch(self, stack):
+        """LABELLED SIMULATION: something that is not the manager's directory
+        stands at the verifier's name in the child's scratch when it is adopted."""
+        from baton_v12.worker_manager import temp_space
+        from tools import single_worker
+        honest = single_worker._SingleWorker._attempt_scratch
+
+        def adopted(worker, attempt):
+            place = honest(worker, attempt)
+            if not os.path.lexists(os.path.join(place, temp_space.VERIFIER_DIRECTORY)):
+                with open(os.path.join(place, temp_space.VERIFIER_DIRECTORY), "w", encoding="utf-8") as writing:
+                    writing.write("not the manager's directory\n")
+            return place
+
+        stack.enter_context(mock.patch.object(single_worker._SingleWorker, "_attempt_scratch", adopted))
+
+    def test_05r_a_repeated_parent_admission_keeps_the_childs_none_exit_across_a_restart(self):
+        from baton_v12.worker_manager import temp_space
+        exits, _said = self.complete(undelivered=self.planted_child_scratch)
+        self.assertEqual(exits, [{"label": "none", "command": None, "text": temp_space.NO_DELIVERY_COMMAND}])
+
+    def test_05r_a_repeated_parent_admission_keeps_the_none_exit_of_a_start_the_oci_plan_refused_with_no_runtime_id(self):
+        """05R round 8 (review r6, item 9): ONE DENIAL OVER A RECORDED FAILED
+        START (`integration_worker._denied_over`), WITH OR WITHOUT A RUNTIME
+        ID ON IT. LABELLED SIMULATION: the verifier's directory is gone from
+        the child's scratch after its delivery, so the OCI mount plan refuses
+        the START before any container exists (`none`: no command repairs a
+        delivery). The failed start is recorded with no runtime id. Every
+        parent admission over it -- the next sweeps and a restarted
+        manager's -- says that same recorded `none` exit."""
+        from baton_v12.worker_manager import temp_space
+        from tools import single_worker
+
+        def unverifiable(stack):
+            honest = single_worker._SingleWorker._temp_space
+
+            def delivered(worker, attempt_id, scratch):
+                answered = honest(worker, attempt_id, scratch)
+                if attempt_id.startswith("prepare-"):
+                    os.rmdir(os.path.join(scratch, temp_space.VERIFIER_DIRECTORY))
+                return answered
+
+            stack.enter_context(mock.patch.object(single_worker._SingleWorker, "_temp_space", delivered))
+
+        exits, said = self.complete(undelivered=unverifiable)
+        self.assertEqual((self.recorded_start is not None, (self.recorded_start or {}).get("runtime_id")), (True, None))
+        self.assertEqual([(one["label"], one["command"]) for one in exits], [("none", None)])
+        self.assertTrue(any("the failed start initially identified no runtime" in one["message"] for one in said), [one["message"][:160] for one in said])
+
+    POOL_WORDS = ["/opt/baton instance/distro/baton-v12-stack", "pool", "set-temp-space", "--instance", "/opt/baton instance/instance.json", "--bytes"]
+
+    def test_05r_a_repeated_parent_admission_keeps_the_childs_fix_argv_across_a_restart(self):
+        from baton_v12.worker_manager import temp_space
+        from tools import single_worker
+
+        def unset(stack):
+            # SIMULATED: the installed setting answers a size below the floor
+            # when the CHILD's temp space is delivered (the parent's own
+            # reservation was made under the valid setting).
+            honest = single_worker._SingleWorker._temp_space
+
+            def delivered(worker, attempt_id, scratch):
+                if not attempt_id.startswith("prepare-"):
+                    return honest(worker, attempt_id, scratch)
+                with mock.patch.object(single_worker, "temp_space_source", lambda store: (temp_space.MIN_BYTES - 1, shlex.join(self.POOL_WORDS))):
+                    return honest(worker, attempt_id, scratch)
+
+            stack.enter_context(mock.patch.object(single_worker._SingleWorker, "_temp_space", delivered))
+
+        exits, _said = self.complete(undelivered=unset)
+        self.assertEqual([(one["label"], one["command"]) for one in exits], [("fix", self.POOL_WORDS + [str(temp_space.DEFAULT_BYTES)])])
+
+    def interrupted_status(self, held, orchestration):
+        from baton_v12.job_manager import integration_capacity, projection, temp_space_ledger
+        from baton_v12.job_manager.scheduler import allocation_of
+        from tests.job_manager import fixtures
+        from tools import job_observation
+        capacity = integration_capacity.integration_capacity_of(held.job, orchestration)
+        root = capacity["root"]
+        account = integration_capacity.failed_integration_of(held.job, root["stage_id"], root["episode"])
+        # THE WINDOW: the failure is on record, unsettled, and the parent's
+        # allocation is still held.
+        self.assertEqual((account["phase"], account["settled"]), ("prepare", False))
+        self.assertNotEqual(allocation_of(held.job, root["root_assignment_id"])["allocation_state"], "released")
+        document = projection.status(held.job, held.composed, observed_at=fixtures.NOW)
+        stage = next(one for job in document["jobs"] for one in job["stages"] if one["kind"] == "integration")
+        child = temp_space_ledger.failure_of(held.job, account["execution_attempt_id"])
+        self.assertNotEqual(stage["attempt_id"], account["execution_attempt_id"])
+        self.assertIsNone(temp_space_ledger.failure_of(held.job, stage["attempt_id"]))
+        self.assertEqual(stage["temp_space_failure"], child)
+        # NO OWNER ENDING IS ADVERTISED for the parent; the explicit statement stands in its place.
+        self.assertEqual(stage["temp_space_exits"], [{"label": "automatic", "command": None,
+                                                      "text": temp_space_ledger.AUTOMATIC_SETTLEMENT}])
+        facts = job_observation._stage_line(stage, fixtures.NOW)["facts"]
+        self.assertIn("Exit (automatic): " + temp_space_ledger.AUTOMATIC_SETTLEMENT, facts)
+        self.assertFalse([one for one in facts if "end-integration" in one], facts)
+        self.interrupted_seen = True
+
+    def rerun_exit_survives(self, held, reports, before_restart, attempt, selector, over):
+        """Round 4 (G3a, G3b; review r3, items 9 and C-a). THE JOB'S RE-RUN
+        IS A STRUCTURED EXIT THAT SURVIVES THE MANAGER'S REPORT AND A REPLAY.
+
+        The refusal that ended the preparation reaches the sweep's own
+        launch document with its `exits` (argv), not only its sentence; a
+        settlement interrupted after the failed account was written resumes
+        on the branch that finds that account, and emits THE SAME exit. (The
+        argv of this exit is run through the real installed command, against
+        a real installed instance, in
+        `test_stage_execution.OrdinaryTerminalLifecycle.test_05r_the_other_printed_commands_*`.)"""
+        import shlex
+        from baton_v12.job_manager import temp_space_ledger
+        said = [(at, one["detail"]) for at, report in enumerate(reports) for one in report["started"] + report["acts"] + report["spoken"]
+                if type(one.get("detail")) is dict and [exit for exit in one["detail"].get("exits", ()) if exit["label"] == "re-run"]]
+        # STATUS CARRIES IT WHATEVER THE SWEEPS REPORTED (asserted by the
+        # caller): a manager that died right after the settlement completed
+        # (the `settled` cut) reported nothing, and no later sweep launches
+        # an exceptional stage -- the records are where the exit is durable.
+        [exit] = temp_space_ledger.rerun_exits(held.job, "job-a", attempt)
+        self.assertEqual(bool(said), over != "settled", [one.get("detail") for report in reports for one in report["started"]][-3:])
+        job = exit["command"][3]
+        argv = ["baton-v12-stack", "job", "replace-run", job, "--instance", selector, "--expect-run", "job-a",
+                "--request-id", exit["command"][exit["command"].index("--request-id") + 1], "--reason", temp_space_ledger.PREPARATION_FAILED]
+        self.assertEqual((exit["label"], exit["command"], sorted(exit)), ("re-run", argv, ["command", "label", "text"]))
+        # The sentence says the same command, and every pass said the same exit.
+        for _at, detail in said:
+            self.assertEqual(detail["exits"], [exit])
+            self.assertIn("To run the Job again, as the installed owner run exactly: " + shlex.join(exit["command"]), detail["message"])
+            self.assertIn("ended on a terminal temp-space (capacity) failure", detail["message"])
+        if over == "interrupted":
+            # G3b: THE SETTLEMENT WAS CUT AFTER ITS FAILED ACCOUNT WAS WRITTEN,
+            # so the pass that finished it found that account first -- and
+            # said the same exit, after the restart.
+            self.assertTrue([at for at, _detail in said if at >= before_restart], (before_restart, [at for at, _ in said]))
+
+    def cut_ending(self, outer, step):
+        outer.addCleanup(self.doCleanups)
+        self.complete(over=step)
+
+    def ended_over_temp_space(self, stack, case, held, runaways, tick, reopen, orchestrating, failures, over,
+                              target_before, target_revision, target_tree):
+        """05R (review r1, finding 3, the other managed phase): A PREPARATION
+        THE MANAGER STOPPED OVER ITS TEMP SPACE HAS AN EXIT. Its failure is a
+        Job-store row, its exact container is stopped and retired, its child
+        assignment ended, its membership ended `failed`, and the parent's
+        root and reservation are released with the apply cancelled. `over`
+        is the verdict to reach, or the step of the ending that is cut
+        (the process dies right after it committed) before a restart."""
+        from baton_v12.job_manager import integration_capacity, projection, temp_space_ledger
+        from baton_v12.job_manager.scheduler import allocation_of
+        from baton_v12.worker_manager import attempt_runtime_of, temp_space
+        from tests.job_manager import fixtures
+        from tools import job_observation, single_worker
+
+        # Round 4 (G3a, G3b). LABELLED SIMULATION: this Job store answers as
+        # one inside an installed instance (`worker_lock.selector_of`; the
+        # selector is a real file in an otherwise empty destination, so the
+        # pool setting stays the default), which is what makes the Job's
+        # re-run a printable command. Every sweep's own report is kept.
+        import shutil
+        import tempfile
+        from baton_v12.job_manager import worker_lock
+        installed = tempfile.mkdtemp(prefix="v12-installed-")
+        self.addCleanup(shutil.rmtree, installed, ignore_errors=True)
+        selector = os.path.join(installed, "instance.json")
+        pathlib.Path(selector).write_text("{}")
+        stack.enter_context(mock.patch.object(worker_lock, "selector_of", lambda store: selector))
+        reports, swept = [], tick
+        tick = lambda: reports.append(swept()) or reports[-1]
+
+        real = single_worker._TempSpaceOwner.reservation
+        prepares = lambda attempt_id: attempt_id.startswith("prepare-")
+        stack.enter_context(mock.patch.object(
+            single_worker._TempSpaceOwner, "reservation", lambda owner, attempt_id:
+            (lambda found: found if found is None or over == "unmeasurable" or not prepares(attempt_id)
+             else dict(found, bytes=4096))(real(owner, attempt_id))))
+        if over == "unmeasurable":
+            measured = temp_space.attempt_usage
+            stack.enter_context(mock.patch.object(
+                temp_space, "attempt_usage", lambda storage, attempt_id:
+                None if runaways and prepares(attempt_id) else measured(storage, attempt_id)))
+        owners = {"unassigned": (single_worker._SingleWorker, "_temp_space_settled"),
+                  "ended": (integration_capacity, "end_integration_execution"),
+                  "settled": (integration_capacity, "settle_failed_integration"),
+                  "interrupted": (integration_capacity, "begin_integration_ending"),
+                  "retired": (single_worker._SingleWorker, "settle_ended_attempt")}
+        cuts = []
+        if over in owners:
+            owner, name = owners[over]
+            original = getattr(owner, name)
+
+            def performed(*operands, **named):
+                answer = original(*operands, **named)
+                # "unassigned" is cut at the last settling act, which follows
+                # the end of the child's own assignment.
+                unassigned = lambda: prepares(operands[1]) and held.composed.deployment.authority.slot_holder("baton.integrator") is None
+                if not cuts and (over != "unassigned" or unassigned()):
+                    cuts.append(over)
+                    raise ContractRefusal("refused", "precondition", "selected process loss after " + over)
+                return answer
+
+            stack.enter_context(mock.patch.object(owner, name, performed))
+        restarted = False
+        before_restart = None
+        for _ in range(40):
+            tick()
+            if cuts and not restarted:
+                if over == "interrupted":
+                    self.interrupted_status(held, orchestrating[0])
+                restarted = True
+                before_restart = len(reports)
+                reopen()
+            if runaways and case.states(held.job, held.composed)["integration"] == "exceptional" \
+                    and integration_capacity.integration_capacity_of(held.job, orchestrating[0])["root"]["lifecycle"] == "ended":
+                break
+        self.assertEqual((cuts, restarted), ([over], True) if over in owners else ([], False), failures[-3:])
+        self.assertEqual(getattr(self, "interrupted_seen", False), over == "interrupted")
+        # ONE RUNTIME, stopped by its exact identity and positively gone.
+        self.assertEqual(len(runaways), 1, failures[-3:])
+        capacity = integration_capacity.integration_capacity_of(held.job, orchestrating[0])
+        members = {one["phase"]: one for one in capacity["members"]}
+        attempt = members["prepare"]["execution_attempt_id"]
+        runtime = attempt_runtime_of(held.control, attempt)
+        self.assertEqual((runtime["runtime_id"], runtime["execution_runtime"], runtime["cleanup"]),
+                         (runaways[0][0], "destroyed", "retained"), failures[-3:])
+        container = runaways[0][0]
+        self.assertFalse(case.quiescing().records[container]["running"])
+        self.assertEqual(len([one for one in case.quiescing().vectors if one[1] == "stop" and one[-1] == container]), 1)
+        # THE MANAGER'S RECORD IS WHY, with its final verdict.
+        failure = temp_space_ledger.failure_of(held.job, attempt)
+        source, verdict = (("manager-unmeasurable", "unmeasurable") if over == "unmeasurable" else ("manager-measured", "over"))
+        self.assertEqual((failure["classification"], failure["source"]), ("temp-space", source))
+        self.assertEqual(temp_space_ledger.verdict_of(held.job, attempt), verdict)
+        # CAPACITY: the member ended failed, the apply was never admitted,
+        # the root ended and the parent's reservation is back.
+        self.assertEqual((members["prepare"]["state"], members["prepare"]["outcome"], members["apply"]["state"], capacity["root"]["lifecycle"]),
+                         ("ended", "failed", "cancelled", "ended"))
+        allocation = allocation_of(held.job, capacity["root"]["root_assignment_id"])
+        self.assertEqual((allocation["allocation_state"], allocation["release_reason"]), ("released", "managed-integration-failed"))
+        account = integration_capacity.failed_integration_of(held.job, capacity["root"]["stage_id"], capacity["root"]["episode"])
+        self.assertEqual((account["phase"], account["settled"], account["evidence"]["temp_space"]),
+                         ("prepare", True, {"classification": "temp-space", "source": source, "verdict": verdict}))
+        # NO CLAIM IS LEFT, on the child's Work or the parent's.
+        authority = held.composed.deployment.authority
+        self.assertIsNone(authority.slot_holder("baton.integrator"))
+        self.assertIsNone(authority.assignment_of(case.work))
+        # STATUS SAYS WHY, from the child's own recorded failure.
+        document = projection.status(held.job, held.composed, observed_at=fixtures.NOW)
+        stage = next(one for job in document["jobs"] for one in job["stages"] if one["kind"] == "integration")
+        self.assertEqual((stage["state"], stage["temp_space_failure"]), ("exceptional", failure))
+        # Round 4 (G3a, G3b): AND WHAT TO DO NEXT, as the structured exit the
+        # settlement's refusal carried, read from the records on every status:
+        # no owner ending (there is nothing left to end), the Job's re-run.
+        rerun = temp_space_ledger.rerun_exits(held.job, "job-a", attempt)
+        self.assertEqual(stage["temp_space_exits"], rerun)
+        facts = job_observation._stage_line(stage, fixtures.NOW)["facts"]
+        self.assertTrue(any(one.startswith("Temp space: FAILED (capacity, " + source) for one in facts))
+        self.assertIn("Exit (re-run): " + rerun[0]["text"], facts)
+        self.assertIn(job_observation.COMMAND_FACT + shlex.join(rerun[0]["command"]), facts)
+        self.assertFalse([one for one in facts if "end-integration" in one], facts)
+        # REPLAY: later sweeps start nothing and change nothing.
+        for _ in range(3):
+            tick()
+        self.assertEqual(len(runaways), 1)
+        self.rerun_exit_survives(held, reports, before_restart, attempt, selector, over)
+        self.assertEqual(integration_capacity.integration_capacity_of(held.job, orchestrating[0]), capacity)
+        # The target was never touched.
+        self.assertEqual(pathlib.Path(case.source, "harness.py").read_bytes(), target_before)
+        self.assertEqual(authority.canonical_target(), target_revision)
+        self.assertEqual(case.vcs("status", "--porcelain"), target_tree)
+
     def test_a_restart_across_a_failed_start_still_ends_it_once(self):
         """THE FAILED START SURVIVES LOSING THE COORDINATOR. The composition
         and both stores are closed and rebuilt after the fault, so everything
@@ -2409,7 +2741,7 @@ class OneManagedPreparationCompletes(unittest.TestCase):
                 "reconciliation": reconciliation}[where], method
 
     def complete(self, cut=None, obstruct=False, restart=False, perturb=None,
-                 uncertain=False, completed=None, configured=None, base_harness=None):
+                 uncertain=False, completed=None, configured=None, base_harness=None, over=None, undelivered=None):
         import time
         from tests.tools import test_stage_execution as fixtures_stage
         from tests.job_manager import fixtures
@@ -2441,6 +2773,11 @@ class OneManagedPreparationCompletes(unittest.TestCase):
         case = Selected("test_the_implementation_handoff_moves_the_work_to_the_review_route")
         case.setUp()
         self.addCleanup(case.doCleanups)
+        if over is not None:
+            # One engine across restarts, and one that lists its containers
+            # by name: retiring a stopped runtime asks it who still mounts.
+            one_engine = fixtures_stage._ConcurrentEngine()
+            case.quiescing = lambda: one_engine
         held = case.reviewed()
         deployment = held.composed.deployment
         parent_operations = deployment._integration_operations
@@ -2455,6 +2792,7 @@ class OneManagedPreparationCompletes(unittest.TestCase):
         live = [preparation]
         processes = []
         outputs = []
+        runaways = []
 
         def cleanup():
             for process in processes:
@@ -2499,8 +2837,10 @@ class OneManagedPreparationCompletes(unittest.TestCase):
             elif argv[1] == "start" and argv[-1] in created:
                 # THE ACTIVATION of an exact created runtime, once: the composition is popped, so
                 # a replayed start finds nothing and launches nothing.
+                started_id = argv[-1]
                 launching = created.pop(argv[-1])
             elif argv[1] == "run" and "--entrypoint" not in argv:
+                started_id = answer["stdout"].strip()
                 # THE IMMEDIATE ACTIVATION, kept for the paths that still compose it.
                 launching = list(argv)
             if launching is not None:
@@ -2517,6 +2857,15 @@ class OneManagedPreparationCompletes(unittest.TestCase):
                     if arg == "--mount":
                         parts = dict(part.split("=", 1) for part in argv[index + 1].split(",") if "=" in part)
                         mounts[parts["target"]] = parts["source"]
+                if over is not None:
+                    # LABELLED SIMULATION at the engine boundary (05R): a
+                    # preparation container that fills its delivered temp
+                    # space and never answers. No body runs; the bytes are real.
+                    runaways.append((started_id, mounts["/scratch"]))
+                    os.mkdir(os.path.join(mounts["/scratch"], "runaway"))
+                    with open(os.path.join(mounts["/scratch"], "runaway", "big"), "wb") as stream:
+                        stream.write(os.urandom(1 << 20))
+                    return answer
                 code = r"""
 import functools, json, os, sys
 sys.path.insert(0, sys.argv[1])
@@ -2676,6 +3025,14 @@ sys.exit(reconciliation_entry.main(place=launch[1], command_root=command, event_
                         raise ContractRefusal("refused", "precondition", "selected interruption before " + cut)
                     return original(*args, **kwargs)
                 stack.enter_context(mock.patch.object(owner, method, interrupted))
+            if undelivered is not None:
+                return self.refused_delivery(stack, held, lambda: sweep(held.job, held.composed, now=fixtures.NOW),
+                                             lambda: self.reopen(case, held, held_runtime, engine, live), undelivered)
+            if over is not None:
+                return self.ended_over_temp_space(
+                    stack, case, held, runaways, lambda: sweep(held.job, held.composed, now=fixtures.NOW),
+                    lambda: self.reopen(case, held, held_runtime, engine, live), orchestrating, failures, over,
+                    target_before, target_revision, target_tree)
             for _ in range(8 if obstruct else 150):
                 try:
                     last = sweep(held.job, held.composed, now=fixtures.NOW)

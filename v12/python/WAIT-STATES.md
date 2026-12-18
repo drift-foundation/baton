@@ -196,6 +196,43 @@ Round 4 (owner rules U2', U4', U3, 2026-12-16).
   `Run exactly as shown: <command>`; `documents.py` states the contract.
   *Pinned cancel (P3):* `cancel_exit` builds `job cancel J --run R
   --instance I --reason ...`, R the held Run.
+- **Job 06F rounds 4 and 5 (owner method 2026-12-17).** *Class A, one
+  examination:* `user_credentials.examine(kind, value, what)` examines and
+  parses every source and value an attempt is bound to (`directory` by
+  open and `fstat`, `file` by `lstat`, `descriptor` an opened one by
+  `fstat`, `endpoint`, `client`, `registry`). It answers a comparable
+  identity, `absent` (only `FileNotFoundError` or `NotADirectoryError`) or a
+  `user_credentials.Hold(cause)`, which equals nothing, itself included; as a
+  binding target it is `("unexaminable", cause)`. `broker_target`,
+  `account_identities._registry` and `_plain_target` (admission, gate and
+  second decision), `UserCredentialSources.resolve` and `proved` (the read)
+  and `credential_broker.access_only` (which passes its opened descriptors,
+  or its open's `OSError`, to `proved`) all use it; none catches an
+  examination failure of its own. `held_registry` no longer refuses an
+  entry's endpoint or client id: a bad value holds its own pair.
+  `account_pause.unexamined` is the one predicate; `same_target` is False when
+  either side is one, so it never passes the gate, the `:resolved`
+  precondition (`mergeable`) or `_Bound`'s canonical map. Every
+  `account.pause-wait` record of such a hold carries `unexamined: ["reference
+  P:R: <cause>", ...]`; `_journal_wait` puts `cannot be examined: <causes>`
+  at the head of its `advice` and `_changed` at the head of its `detail`. It
+  is never journalled as a binding: when none is journalled yet,
+  `admit_unpooled` holds the attempt at admission with `cause: "identity"`,
+  `admitted: false`, `expected` the asked mapping (no `at`), `fix: null`,
+  `advice` the cause, `proof: "refused before its admission"` and `exits`
+  cancel and re-run only; `_changed` publishes it as reason `worker <W>'s
+  credential source cannot be examined`. *Class B, one bound on each final
+  output:* `account_pause.bounded(text)` is applied once to each output after
+  it is composed: `Held.__init__` (the message), `_journal_wait` (`advice`),
+  `_bounded_wait` on what `_changed`, `waiting` and `joined` return (reason,
+  detail, each cause's reason and detail, a cause's detail so that the
+  `WAITING: <detail>` line `job_observation.wait_facts` prints is within the
+  bound; the shared observation model itself imports nothing). A text within
+  `contracts.errors.MESSAGE_LIMIT` is unchanged. Past it, a word longer than
+  `VALUE_LIMIT` is said as head, tail, length and digest and prose still past
+  the bound is cut with `[...]`; a backticked command is whole or replaced by
+  `UNPRINTED`, and `exits` keep every command whole. Job 05R bounds
+  `contracts/errors.py` itself; these are the call sites to reconcile.
 - **A changed mapping is a wait with its own cause.** The refusal journals an
   `account.pause-wait` record with `cause: "identity"`, the asked identity
   (`role`, `worker_id`, `accounts`, `unresolved`), the admitted one

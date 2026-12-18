@@ -596,8 +596,8 @@ def recipes(text, instance_path):
         if line and line[0] not in "\t# " and ":" in line and ":=" not in line and not line.startswith("set "):
             name = line.split(":")[0].split(" ")[0]
         elif line.startswith("\t") and name:
-            words = shlex.split(line.replace("{{COMMAND}}", "baton-v12-stack").replace("{{INSTANCE}}", instance_path)
-                                .replace("{{INTERVAL}}", "5"))
+            words = shlex.split(line.replace("{{quote(COMMAND)}}", "baton-v12-stack").replace("{{quote(INSTANCE)}}", shlex.quote(instance_path))
+                                .replace("{{quote(INTERVAL)}}", "5"))
             found[name] = words[1:]
     return found
 
@@ -744,7 +744,7 @@ class TheDeployedJustfileFollowsTheRuntime(Fixture):
     def test_a_rollback_to_an_older_runtime_gets_the_recipes_it_serves(self):
         self.assertEqual(self.upgrade(identity_of=new_said)[0], 0)
         newer = self.justfile.read_text()
-        self.assertIn('" instance start --instance', newer)
+        self.assertIn('{{quote(COMMAND)}} instance start --instance', newer)
         older = self.root / "older" / "distro"
         self.write_runtime(older, "older")
         self.source = older
@@ -1084,5 +1084,5 @@ class TheAuthorityStepsFromTenToElevenInPlace(Fixture):
         with closing(sqlite3.connect(self.places["authority_store"], isolation_level=None)) as connection:
             connection.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(schema.SCHEMA_VERSION + 1),))
         for opening in (Authority.open, Authority.open_readonly, Authority.upgrade_store_in_place):
-            with self.subTest(opening=opening.__name__), self.assertRaisesRegex(Refusal, "too old for this store.*just deploy"):
+            with self.subTest(opening=opening.__name__), self.assertRaisesRegex(Refusal, "too old for this store.*from a Baton source checkout, `just --justfile <baton-checkout>/v12/justfile deploy <project> <version>`"):
                 opening(self.places["authority_store"], expected_authority_uuid=self.authority_uuid)

@@ -79,7 +79,7 @@ class ServingCase(test_connected_creation.ConnectedCreationCase):
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     def bootstrapped(self, document, *operands):
-        document.pop("state_root", None) if "--destination" in operands else None
+        document.pop("state_root", None) if "--project" in operands else None
         place = os.path.join(self.root, f"inputs-{len(os.listdir(self.root))}.json")
         Path(place).write_text(json.dumps(document))
         said = {"command": "baton-v12-stack", "frozen": True, "python": "3.13.7", "platform": "Linux", "machine": "x86_64",
@@ -99,7 +99,7 @@ class ServingCase(test_connected_creation.ConnectedCreationCase):
 
         profile = Profile()
         common = dict(jobs=[], line_declared_base=self.BASE, canonical_target_id=self.BASE, checkpoint_profile=profile.name)
-        self.bootstrapped(self.document(workers=[], **common), "--destination", self.state, "--distro", self.stand_in_runtime())
+        self.bootstrapped(self.document(workers=[], **common), *test_connected_creation.test_bootstrap.placing(self.state), "--distro", self.stand_in_runtime())
         self.owned = instance_identity(self.state)
         with ControlStore.open(self.owned["control_store"], incarnation="manager-0", clock=lambda: "2026-09-02T00:00:00.000Z"):
             pass
@@ -832,7 +832,7 @@ class AddingOrRemovingASubscription(ServingCase):
 
         self.profile = Profile()
         self.common = dict(jobs=[], line_declared_base=self.BASE, canonical_target_id=self.BASE, checkpoint_profile=self.profile.name)
-        self.bootstrapped(self.document(workers=[], **self.common), "--destination", self.state, "--distro", self.stand_in_runtime())
+        self.bootstrapped(self.document(workers=[], **self.common), *test_connected_creation.test_bootstrap.placing(self.state), "--distro", self.stand_in_runtime())
         self.owned = instance_identity(self.state)
         with ControlStore.open(self.owned["control_store"], incarnation="manager-0", clock=lambda: "2026-09-02T00:00:00.000Z"):
             pass

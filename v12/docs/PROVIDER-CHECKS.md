@@ -15,11 +15,11 @@ The first lines always name the broker root, where it came from, and its
 contract ([Broker accounts](BROKER-ACCOUNTS.md#the-broker-root-contract)):
 
 ```text
-broker root: ~/.config/baton/broker (named by ~/baton-instances/<ts>/config/credential-sources.json)
+broker root: ~/.config/baton/broker (named by ~/baton-instances/<project>/instance/config/credential-sources.json)
 broker contract: root 2 (compatible with 1); this release 2
 ```
 
-Name the instance with `--instance <destination>/instance.json` (or
+Name the instance with `--instance <destination>/<project>/instance/instance.json` (or
 `BATON_INSTANCE=...`), or its registry with `--credential-sources PATH` (or
 `BATON_CREDENTIAL_SOURCES=...`): the root is then the registry's `broker_root`
 (or, for a registry written before 049, the one root its brokered sources share,
@@ -29,7 +29,7 @@ found by the guard ([Broker accounts](BROKER-ACCOUNTS.md#one-copy-per-account-th
 with its path and fix; a refused contract or any `CUSTODY` line exits 1.
 
 ```sh
-BATON_INSTANCE=~/baton-instances/<team>-<ts>/instance/instance.json python3 v12/python/tools/provider_checks.py
+BATON_INSTANCE="$HOME/baton-instances/<project>/instance/instance.json" python3 v12/python/tools/provider_checks.py
 ```
 
 ## Default: broker sources, timing only

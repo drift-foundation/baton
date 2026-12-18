@@ -48,7 +48,8 @@ ITS EXACT VALIDATED TARGET, which replaces round 5's per-reference sets. The
 gate builds the binding from its own just-validated registry read
 (`of_deployment(pairs=)`): `("broker", account)`, `("plain", realpath,
 "dev:inode")` (the file's identity only; its bytes are never read here) or
-`("unresolved",)`. `account_pause.admit_unpooled` journals it as the `bound`
+`("unresolved",)`. (Job 06F: a broker pair is `user_credentials.broker_target`,
+the exact source and not only the account's name.) `account_pause.admit_unpooled` journals it as the `bound`
 member of the attempt's selection document and holds every later pass to it;
 `_Bound` hands it to the registry reader, which holds the entry it is about
 to read, and the very descriptor it opened, to that pair's target.
@@ -62,6 +63,7 @@ import hashlib
 import json
 import os
 import shlex
+from pathlib import Path
 
 from tools import command_errors
 
@@ -75,20 +77,18 @@ def _registry(place, cache):
     found, problem = {}, None
     if type(place) is not str or not place:
         problem = "the worker names no credential registry"
-    elif not os.path.lexists(place):
-        # Round 3 (U4): a registry that does not exist yet is an EMPTY one, not a damaged one: `account add`
-        # creates it, so the remedy of a missing reference can still be proven.
-        cache[(place, "absent")] = True
     else:
-        try:
-            raw = user_credentials._proved_read(place, limit=user_credentials.MAX_REGISTRY_BYTES,
-                                                what="credential source registry " + place)
-            document = json.loads(raw.decode("utf-8"))
-            user_credentials.held_registry(document)
-            for entry in document["sources"]:
-                found[(entry.get("provider"), entry.get("reference"))] = entry
-        except (user_credentials.SourceRefusal, OSError, UnicodeDecodeError, ValueError, KeyError, TypeError) as failure:
-            found, problem = {}, "the registry " + place + " could not be read (" + str(failure) + ")"
+        # Job 06F round 5 (class A): read by the one examination. A registry that does not exist yet is an EMPTY
+        # one, not a damaged one (round 3, U4): `account add` creates it, so the remedy of a missing reference can
+        # still be proven. One that cannot be read is a `Hold` of every pair it would resolve (`of_deployment`).
+        held = user_credentials.examine("registry", place, "the registry " + place)
+        if held == "absent":
+            cache[(place, "absent")] = True
+        elif isinstance(held, user_credentials.Hold):
+            problem = held.cause
+            cache[(place, "hold")] = held
+        else:
+            found = {(entry.get("provider"), entry.get("reference")): entry for entry in held}
     cache[place] = (found, problem)
     return cache[place]
 
@@ -177,16 +177,52 @@ def _remedy(provider, reference, *, worker_id, selector, place, entries, problem
     return fresh_line(selector, ["account", "add", reference], "unresolved-mapping", worker_id, cache=cache), None
 
 
+def _held_root(selector, cache):
+    """The broker root this instance's registry holds `account add` to, "" when it names none yet, None when unknown."""
+    from tools import account_command
+
+    if "root" not in cache:
+        try:
+            cache["root"] = account_command.Context(selector)._held_root() or ""
+        except Exception:                                    # noqa: BLE001
+            cache["root"] = None
+    return cache["root"]
+
+
+def _restoring(pair, was, one, *, selector, worker_id):
+    """The `account add` proven to give an unresolved `pair` its admitted broker target back, or None.
+
+    Job 06F: the command registers the account of ONE broker root, the one the registry names, or with no registry
+    whatever root the operator's shell selects. So it is offered only when the source it registers is the admitted
+    one, and it names the admitted root itself (`--broker-root`) when the registry names none."""
+    from baton_v12.job_manager import account_pause
+    from tools import account_command, user_credentials
+
+    if not one.get("fix") or was[0] != "broker" or was[1] != pair[1]:
+        return None
+    if len(was) == 2:
+        return one["fix"]  # journalled by an earlier build: the account's name is all there is to restore
+    if one.get("root") is None:
+        return None
+    root = one["root"] or os.path.dirname(os.path.dirname(was[2]))
+    added = account_command._entry(Path(root), was[1])
+    if not account_pause.same_target(was, user_credentials.broker_target(added["path"], added["token_endpoint"], added["client_id"])):
+        return None
+    return one["fix"] if one["root"] else fresh_line(selector, ["account", "add", was[1], "--broker-root", root],
+                                                     "unresolved-mapping", worker_id)
+
+
 def _plain_target(path):
     """("plain", realpath, "dev:inode") of a plain source file: WHICH FILE it is, never a byte of it.
 
-    `lstat`, because the reader opens with `O_NOFOLLOW`: the inode it would open is the path's own. A file
-    that is not there (or cannot be asked about) is bound as `absent`, which no opened file equals."""
-    try:
-        found = os.lstat(path)
-        held = f"{found.st_dev}:{found.st_ino}"
-    except (OSError, TypeError, ValueError):
-        held = "absent"
+    Examined by `user_credentials.examine` (`file`: `lstat`, because the reader opens with `O_NOFOLLOW`). A file
+    that is not there is bound as `absent`, which no opened file equals; one that cannot be examined is the
+    `Hold`'s target, which equals nothing and is never journalled (Job 06F class A)."""
+    from tools import user_credentials
+
+    held = user_credentials.examine("file", path, f"plain source {path}")
+    if isinstance(held, user_credentials.Hold):
+        return held.target()
     return ("plain", os.path.realpath(path) if type(path) is str else str(path), held)
 
 
@@ -200,10 +236,10 @@ def of_deployment(deployment, *, worker_id, selector=None, cache=None, pooled=Tr
 
     Round 6: `pairs`, when given, is filled from THIS SAME READ with every
     `(provider, reference)` pair the worker selects: its exact `target`
-    (`("broker", account)`, `("plain", realpath, "dev:inode")` or
+    (`user_credentials.broker_target`, `("plain", realpath, "dev:inode")` or
     `("unresolved",)`) and, for an unresolved pair, its own `fix` and
-    `advice`."""
-    from tools import credential_broker
+    `advice` and the broker `root` that `fix` would use (`_held_root`)."""
+    from tools import credential_broker, user_credentials
 
     cache = {} if cache is None else cache
     profile = deployment.get("credential_profile") if type(deployment) is dict else None
@@ -216,16 +252,24 @@ def of_deployment(deployment, *, worker_id, selector=None, cache=None, pooled=Tr
     entries, problem = _registry(place, cache)
     for provider, reference in selections:
         entry = entries.get((provider, reference))
-        if problem is not None or entry is None:
+        if cache.get((place, "hold")) is not None:
+            # Class A: the registry could not be read, so no pair of it can be examined: each holds with that cause.
+            why = problem
+            fix, advice = _remedy(provider, reference, worker_id=worker_id, selector=selector, place=place, entries=entries,
+                                  problem=problem, pooled=pooled, cache=cache)
+            unresolved.append(dict(reference=str(reference), why=why, fix=fix, advice=advice))
+            target = dict(target=cache[(place, "hold")].target())
+        elif problem is not None or entry is None:
             why = problem or ("the registry " + str(place) + (" does not exist yet, so it" if cache.get((place, "absent")) else "")
                               + " has no source " + str(provider) + ":" + str(reference))
             fix, advice = _remedy(provider, reference, worker_id=worker_id, selector=selector, place=place, entries=entries,
                                   problem=problem, pooled=pooled, cache=cache)
             unresolved.append(dict(reference=str(reference), why=why, fix=fix, advice=advice))
-            target = dict(target=("unresolved",), fix=fix, advice=advice)
+            target = dict(target=("unresolved",), fix=fix, advice=advice,
+                          root=_held_root(selector, cache) if fix is not None and pairs is not None else None)
         elif entry.get("format") in credential_broker.BROKER_FORMATS:
             accounts.add(os.path.basename(os.path.dirname(entry["path"])))
-            target = dict(target=("broker", os.path.basename(os.path.dirname(entry["path"]))))
+            target = dict(target=user_credentials.broker_target(entry["path"], entry.get("token_endpoint"), entry.get("client_id")))
         else:
             # A plain (unbrokered) source is no broker account: nothing to pause.
             target = dict(target=_plain_target(entry["path"])) if pairs is not None else None
@@ -282,7 +326,7 @@ def of_instance(selector):
     return of_configuration(document, selector=os.path.abspath(selector))
 
 
-def _repair(deployment, held, *, worker_id, pairs=None):
+def _repair(deployment, held, *, worker_id, selector=None, pairs=None):
     """`repair(expected)` for the gate: (fix, advice) restoring a delivery whose mapping no longer is the admitted one.
 
     A command is offered only when it is PROVEN to restore the admitted
@@ -308,11 +352,12 @@ def _repair(deployment, held, *, worker_id, pairs=None):
                     and expected["worker_id"] == worker_id and sorted(one["reference"] for one in held["unresolved"]) == missing
                     and all(reference in fixes for reference in missing))
         repair.steps = []  # round 8 (P2): every restoring command, in order, for the structured exits
-        if restores:
+        changed = account_pause.bound_changes(expected.get("bound"), None if pairs is None else {pair: one["target"] for pair, one in pairs.items()})
+        if restores and expected.get("bound") is None:
             repair.steps = [fixes[one] for one in missing]
             return fixes[missing[0]], (None if len(missing) == 1 else "then " + "; then ".join("`" + fixes[one] + "`" for one in missing[1:]))
-        changed = account_pause.bound_changes(expected.get("bound"), None if pairs is None else {pair: one["target"] for pair, one in pairs.items()})
-        proven = [(pairs.get(pair) or {}).get("fix") for pair, was, now in changed if was == ("broker", pair[1]) and now == ("unresolved",)]
+        proven = [_restoring(pair, was, (pairs or {}).get(pair) or {}, selector=selector, worker_id=worker_id)
+                  for pair, was, now in changed if now == ("unresolved",)]
         if changed and len(proven) == len(changed) and all(proven) and expected["worker_id"] == worker_id:
             repair.steps = list(proven)
             return proven[0], (None if len(proven) == 1 else "then " + "; then ".join("`" + one + "`" for one in proven[1:]))
@@ -325,6 +370,9 @@ def _repair(deployment, held, *, worker_id, pairs=None):
         was = (" and ".join((["broker account " + ", ".join(expected["accounts"])] if expected["accounts"] else [])
                             + (["unresolved reference " + ", ".join(expected["unresolved"])] if expected["unresolved"] else []))
                or "no broker account")
+        # Job 06F: a reference that names nothing any more does not say which source it named: the admitted one is said.
+        lost = [str(target[2]) for _, target, now in changed if now == ("unresolved",) and target[0] == "broker" and len(target) > 2]
+        was += " (admitted source " + ", ".join(lost) + ")" if lost else ""
         return None, ("no supported command points a credential reference at another broker account: make worker "
                       + expected["worker_id"] + " deliver " + was + " again (its registry is " + str(deployment.get("credential_sources"))
                       + ") and this attempt continues")
@@ -332,24 +380,27 @@ def _repair(deployment, held, *, worker_id, pairs=None):
     return repair
 
 
-def cancel_exit(jobs, selector, *, job_id, attempt_id, worker_id):
+def cancel_exit(jobs, selector, *, job_id, attempt_id, worker_id, reason=None, act="05U:replace-run", job=None):
     """Round 7 (R2; owner: cancel is the acceptable worst case, no dead ends). THE OTHER EXIT of every credential
     hold: `{"cancel", "replace"}`, the two complete installed commands that cancel the held Run and re-run its
     Job, or `{"note"}` saying plainly why none can be printed. Round 8 (P3): the cancel names the held Run
     itself (`job cancel J --run R`), never "the Job's current Run", which a re-run changes.
 
     The Job is the Run's own, as the Job store records it; the replacement names the held Run (`--expect-run`)
-    under a request id derived from the held attempt, so the printed command replays instead of repeating."""
+    under a request id derived from the held attempt, so the printed command replays instead of repeating.
+    05S: another refusal whose one exit is a new Run gives its own `reason` and `act` (the request id's origin);
+    round 5: and `job`, the Job its own stage names, when the store could not be read for it (nothing is read then)."""
     import uuid
     from baton_v12.job_manager import account_pause, worker_lock
 
     if selector is None:
         return dict(note=worker_lock.NO_SELECTOR)
-    job = account_pause.job_of_run(jobs, job_id)
+    job = job if job is not None else account_pause.job_of_run(jobs, job_id)
     if job is None:
         return dict(note="no command is printed: this attempt names no Run of a Job in this store")
-    reason = "credential mapping of worker " + str(worker_id) + " changed after admission"
-    request = uuid.UUID(bytes=uuid.uuid5(uuid.NAMESPACE_URL, "baton:05U:replace-run:" + attempt_id).bytes, version=4)
+    # Job 05K: another hold of an attempt that can only be left by cancelling states its own reason.
+    reason = reason or "credential mapping of worker " + str(worker_id) + " changed after admission"
+    request = uuid.UUID(bytes=uuid.uuid5(uuid.NAMESPACE_URL, "baton:" + act + ":" + attempt_id).bytes, version=4)
     said = lambda words: command_errors.installed_line([shlex.quote(str(word)) for word in words])
     # Round 8 (P3): THE CANCEL NAMES THE RUN IT WAS PRINTED FOR (`--run R`), so pasting it again after the Job was
     # re-run cannot cancel the successor Run.
@@ -379,7 +430,7 @@ def gate(jobs, deployment, *, worker_id, role, pooled=False, bind_role=True):
         decided = account_pause.admit_unpooled(jobs, attempt_id=attempt_id, role=role, worker_id=worker_id,
                                                accounts=held["accounts"], unresolved=held["unresolved"], selector=selector,
                                                job_id=job_id, stage_id=stage_id, failure_key=failure_key, bind_role=bind_role,
-                                               repair=_repair(deployment, held, worker_id=worker_id, pairs=pairs), bound=bound,
+                                               repair=_repair(deployment, held, worker_id=worker_id, selector=selector, pairs=pairs), bound=bound,
                                                leave=lambda run: cancel_exit(jobs, selector, job_id=run, attempt_id=attempt_id,
                                                                              worker_id=worker_id))
         if seen is not None:
@@ -404,7 +455,10 @@ class _Bound:
     gate validated for it. It is the journalled `bound` member of the
     selection; a selection journalled without one (decided before round 6) is
     held, as in round 5, to what the gate's own read of this pass resolved
-    (`bound`).
+    (`bound`). Job 06F: so is a broker pair journalled by an earlier build
+    with the account's name only, and one whose account directory did not
+    exist at admission: the journalled target is held at the gate as it was
+    journalled, and the read to the exact source of this pass.
 
     Round 8 (P1): a journalled binding of NO pair (`[]`) is a binding: the
     read is held to it as the map `{}`, so every pair is one it never bound
@@ -417,10 +471,19 @@ class _Bound:
 
         self._inner, self._store, self._attempt_id, self._selection = inner, store, attempt_id, selection
         self._deployment, self._worker_id, self._role, self._pooled = deployment, worker_id, role, pooled
+        self._restorable = True
         journalled = account_pause.bound_of(selection)
-        self._canonical = dict(bound) if journalled is None else journalled
+        self._canonical = dict(bound) if journalled is None else {
+            pair: bound[pair] if pair in bound and account_pause.same_target(target, bound[pair]) else target
+            for pair, target in journalled.items()}
 
-    def _held(self, changed):
+    def materializing_into_receipt(self):
+        """Round 3 (owner KISS): the launch path says so when it materializes inside a provider home's credential
+        initialization, whose receipt a hold leaves behind: restoring cannot continue the attempt, so a hold from
+        here on offers no restore exit (`account_pause.UNRESTORABLE`)."""
+        self._restorable = False
+
+    def _held(self, changed, pair):
         """The journalled hold of a selection that changed at materialization (A4)."""
         from baton_v12.job_manager import account_pause, worker_lock
 
@@ -430,7 +493,7 @@ class _Bound:
         said = "; this hold is journalled and clears by itself when the mapping is restored"
         restore = (f"restore worker {expected['worker_id']}'s credential mapping to "
                    f"{account_pause._delivering(expected['accounts'], expected['unresolved'])} and this attempt continues")
-        exits, leave = restore, None
+        exits, leave, unexaminable = restore, None, []
         try:
             # Round 7 (R2): BOTH EXITS, in the hold itself: restore what was admitted, or cancel and re-run.
             selector, pairs = worker_lock.selector_of(self._store), {}
@@ -438,9 +501,17 @@ class _Bound:
                                 worker_id=self._worker_id)
             exits = restore + "; or " + account_pause.leave_said(leave)
             now = of_deployment(self._deployment, worker_id=self._worker_id, selector=selector, pooled=self._pooled, pairs=pairs)
-            repair = _repair(self._deployment, now, worker_id=self._worker_id, pairs=pairs)
+            # Job 06F (class A): each cause `examine` gave, this read's own first, travels with the hold unchanged.
+            met = (changed.actual or {}).get("unexaminable") if isinstance(changed.actual, dict) else None
+            unexaminable = list(dict.fromkeys(([f"reference {pair[0]}:{pair[1]}: {met}"] if met else [])
+                                              + account_pause.unexamined_of({one: target["target"] for one, target in pairs.items()})))
+            repair = _repair(self._deployment, now, worker_id=self._worker_id, selector=selector, pairs=pairs)
             fix, advice = repair(dict(expected, bound=selection.get("bound")))
             advice = advice or ("no supported command re-admits it under another identity: " + restore)
+            restorable = self._restorable and not account_pause.unrestorable(self._store, self._attempt_id)
+            if not restorable:
+                fix, advice, repair.steps = None, account_pause.UNRESTORABLE, []
+                said = "; this hold is journalled"
             exits = (f"`{fix}` restores it" if fix else advice) + "; or " + account_pause.leave_said(leave)
             account_pause._journal_wait(self._store, dict(
                 attempt_id=self._attempt_id, job_id=selection.get("job_id"), stage_id=selection.get("stage_id"),
@@ -448,12 +519,15 @@ class _Bound:
                 role=self._role, worker_id=self._worker_id, accounts=sorted(now["accounts"]),
                 unresolved=[dict(one) for one in now["unresolved"]], cause="identity", expected=expected, actual=changed.actual,
                 fix=fix, advice=advice, delivered=False, proof="refused at materialization, before any byte was delivered",
-                exits=account_pause.exits_of(repair.steps, leave)))
+                exits=account_pause.exits_of(repair.steps, leave, restorable=restorable), **({} if restorable else {"restorable": False}),
+                **({"unexamined": unexaminable} if unexaminable else {})))
         except Exception as failure:                         # noqa: BLE001
             # The hold itself is safe (nothing is delivered and the next pass asks again); only its diagnostic is missing.
             said = ("; this hold could NOT be journalled (" + (str(getattr(failure, "message", None) or failure) or type(failure).__name__)
                     + "), so status does not show it: nothing is delivered and the next pass asks again")
-        return account_pause.Held("refused", "precondition", str(changed) + said + ": " + exits)
+        # Job 06F: the cause leads what is said (class A); `Held` bounds the message as composed (class B).
+        return account_pause.Held("refused", "precondition", str(changed) + said + ": "
+                                  + ("cannot be examined: " + "; ".join(unexaminable) + "; " if unexaminable else "") + exits)
 
     def _resolve(self, provider, reference, **given):
         from tools import user_credentials
@@ -466,7 +540,7 @@ class _Bound:
                 # The selection changed between the gate and this read. An ordinary hold, never an ending. (A pair
                 # the selection ITSELF binds as unresolved, and that still resolves to nothing, did not change: the
                 # reader answers it with its ordinary refusal, by the exact pair, and it never arrives here.)
-                raise self._held(changed) from None
+                raise self._held(changed, (provider, reference)) from None
         # An injected capability (a deterministic fixture) reads no registry: there is no alias to re-resolve.
         return (self._inner.resolve_file if given else self._inner)(provider, reference)
 

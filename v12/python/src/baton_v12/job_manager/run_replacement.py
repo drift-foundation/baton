@@ -44,6 +44,50 @@ def receipt(store, operation_id, kind):
     return json.loads(row['result'])
 
 
+def acceptance(store, authority, *, work_id, run, display=None):
+    """05S round 4 (T1): WHETHER `job replace-run WORK --expect-run RUN` WOULD
+    ADMIT A NEW REPLACEMENT, AS FAR AS WAITING CANNOT CHANGE IT. The command's
+    own standing checks, in one place: the command refuses on them
+    (`tools.replace_run.replace`), and whoever prints that command as an exit
+    asks exactly this first and prints it only when nothing here refuses.
+
+    - THE SELECTION: `run` is the Job's current Run. A Run that is not is asked
+      nothing else -- the rest is about the Run a successor would replace.
+    - THE INTEGRATION RULE (`scheduler.integration_holds`, the replacement
+      barrier's own): no integration of the Run's lineage was attempted. The
+      command is handed no account to read an integration's disposition from,
+      so its barrier holds on every such attempt, however the Run ended.
+    - ITS FROZEN PROJECT SOURCE AND ITS FROZEN RESOLUTION exist: what the
+      successor is made from.
+
+    NOT HERE, because it passes: whether the Run has ENDED (a phase still
+    worked, a cancellation not complete, an allocation or a runtime not yet
+    settled). The command answers that itself with what to follow
+    (`tools.replace_run.live_reason`); it is what the printed cancel is for.
+
+    {"selection": that refusal or None, "refusals": every refusal as the
+    command says it (selection first; [] accepts), "runs", "source",
+    "resolution"}. NOTHING IS REMEMBERED: each answer is this reading's, and a
+    read that fails raises -- which is no answer, never a refusal."""
+    from . import scheduler, submission
+    runs = authority.job_runs(work_id)
+    if runs['selected_job_id'] != run:
+        selection = ('--expect-run ' + run + ' is not the current Run of Job ' + (display or work_id)
+                     + ' (current: ' + str(runs['selected_job_id']) + ')')
+        return dict(selection=selection, refusals=[selection], runs=runs, source=None, resolution=None)
+    refusals = ['Run ' + run + ' is not replaced by `job replace-run`: ' + kind + ' (' + attempt + '), because an integration of it was '
+                'attempted and that command reads no integration\'s disposition'
+                for job_id in sorted(scheduler.replacement_lineage(store, run)) for stage in submission.stages_of(store, job_id)
+                for kind, attempt in scheduler.integration_holds(store, stage)]
+    source = creation.project_source_of(store, run)
+    if source is None:
+        refusals.append('Run ' + run + ' has no frozen project source')
+    resolution = creation.resolution_of(store, run)
+    if resolution is None:
+        refusals.append('Run ' + run + ' has no frozen resolution to replace')
+    return dict(selection=None, refusals=refusals, runs=runs, source=source, resolution=resolution)
+
+
 def reservations(connection):
     return [json.loads(row[0]) for row in read_rows(connection, "operations", columns=("result",), equal=(("kind", RESERVE), ("state", "committed")), order=("rowid",))]
 

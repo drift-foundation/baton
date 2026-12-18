@@ -69,9 +69,10 @@ def _missing_owner_path(selector, places, name):
         return ("owner commands require this instance's Job store, and " + places["job_store"] + " does not exist "
                 "(this instance was installed before installation initialized it). Initialize it with the one-operand "
                 "repeat: " + places["command"] + " instance bootstrap --inputs " + places["install_inputs"] + " ; then retry")
+    from tools import instance_name
     return ("owner commands require an owner-controlled installation path: " + name + " at " + places[name]
-            + " does not exist; this destination is not a complete installation. Install a new destination with "
-            "`instance bootstrap --inputs <document> --destination <new path> --distro <runtime>`")
+            + " does not exist; this destination is not a complete installation. Install a new one with `"
+            + instance_name.form(instance_name.INSTALLER_COMMAND)[1] + "`")
 
 
 def _owner_actor(selector, selector_path):

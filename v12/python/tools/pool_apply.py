@@ -209,11 +209,10 @@ def _target_head(instance, document, runner):
     base = document.get("line_declared_base")
     if type(base) is str and base:
         return base
+    from tools import instance_name
     raise PoolRefusal(
         "this instance has no target repository to take the task document's declared base from (it was installed "
-        "with --no-repositories); install one with " + _line(
-            "instance", "bootstrap", "--inputs", "<inputs.json>", "--destination", "<absolute destination>",
-            "--repository-source", "<repository>") + ". Nothing was changed.")
+        "with --no-repositories); install one with `" + instance_name.form(instance_name.INSTALLER_COMMAND)[1] + "`. Nothing was changed.")
 
 
 def _task(instance, document, verification, runner):

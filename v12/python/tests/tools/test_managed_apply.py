@@ -87,7 +87,304 @@ class AnOrdinaryManagedIntegration(unittest.TestCase):
     def test_target_drift_after_admission_prevents_start(self):
         self.complete(denied="target")
 
-    def complete(self, cut=None, failed=False, timed_out=False, denied=None, changed=None):
+    def test_05r_the_manager_measures_and_stops_a_managed_apply_over_its_temp_space(self):
+        """05R: the managed apply runs under the ordinary single-worker
+        composition, so 05J's manager-side measure-and-stop covers its
+        container: the failure is recorded in the Job store first, the exact
+        container is then ordered stopped, and the target takes no effect."""
+        self.complete(over=True)
+
+    def test_05r_the_installed_command_ends_a_second_bound_jobs_stopped_apply_after_a_restart(self):
+        """05R round 3 (G1; review r2 F3, C-c): TWO BOUND JOBS. The same
+        stopped apply, in a deployment that binds a second, real Job (its
+        own Work, source and producer) whose id sorts FIRST -- so the
+        integrator's per-Job selection is in place and the driven Job is not
+        the entry it answers shared questions from. The manager restarts;
+        the installed owner then runs the exact argv status printed, through
+        the real command. Round 2 refused this for "no retained-ending
+        capability": the selection forwarded none of it."""
+        self.complete(over=True, second=True)
+
+    def ended_by_the_installed_command(self, world, held, deployment, attempt, result, failure, restart, engine, acted):
+        import io
+        import shlex
+        from contextlib import redirect_stdout
+        from unittest import mock
+        from baton_v12.integration import queue, reconciliation
+        from baton_v12.job_manager import projection, scheduler, sweep, temp_space_ledger
+        from baton_v12.job_manager.integration_capacity import integration_capacity_of, failed_integration_of
+        from baton_v12.worker_manager.attempts import attempt_runtime_of
+        from tests.job_manager import fixtures
+        from tests.tools import test_stage_execution as stage_fixture
+        from tools import instance, job_manager, job_observation, stack_command, stopped_settlement
+
+        stage_execution = stage_fixture.stage_execution
+        result_id, lease_id = result["managed_result_id"], "managed-lease:" + attempt
+        # THE COMPOSITION UNDER TEST: two bound Jobs, and the driven one is
+        # NOT the entry the selection asks its shared questions of.
+        selection = deployment._integration_operations
+        self.assertIsInstance(selection, stage_execution._PerJobIntegration)
+        self.assertEqual(sorted(selection.held), ["job-0", "job-a"])
+        self.assertIsNot(selection.shared, selection.held["job-a"])
+        self.assertEqual(scheduler.allocation_of(held.job, attempt)["stage_id"], "job-a/integration")
+        # THE MANAGER RESTARTS: a new composition over the same stores finds
+        # the stopped apply as the records left it and starts nothing.
+        deployment = restart()
+        before = acted()
+        for _ in range(2):
+            sweep(held.job, held.composed, now=fixtures.NOW)
+        self.assertEqual(acted(), before)   # no second apply start, no second stop
+        self.assertEqual(queue.lease_of(deployment.integration, lease_id)["state"], "live")
+        self.assertEqual(integration_capacity_of(held.job, result_id)["root"]["lifecycle"], "open")
+        self.assertNotEqual(scheduler.allocation_of(held.job, attempt)["allocation_state"], "released")
+        # STATUS PRINTS THE COMPLETE COMMAND: the attempt and THIS instance.
+        places = world.installed_places
+        document = projection.status(held.job, held.composed, observed_at=fixtures.NOW)
+        shown = next(one for job in document["jobs"] for one in job["stages"] if one["kind"] == "integration")
+        [exit] = shown["temp_space_exits"]
+        self.assertEqual(exit["command"], ["baton-v12-stack", "attempt", "end-integration", "--attempt", attempt, "--instance", places["instance"]])
+        self.assertEqual(sorted(exit), ["command", "label", "text"])
+        facts = job_observation._stage_line(shown, fixtures.NOW)["facts"]
+        self.assertEqual(facts[facts.index("Exit (end): " + exit["text"]) + 1], "Run exactly as shown: " + shlex.join(exit["command"]))
+        # Round 4 (G3a; review r3, C-a, `settle_failed_apply`): THE MANAGER'S
+        # OWN REFUSALS CARRY THAT SAME ARGV, as `exits` -- the failure
+        # settlement asked before the runtime is retired, and the refused
+        # poll of the stopped apply -- so nothing reads it out of a sentence.
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import owner_settlement as owned
+        from baton_v12.job_manager.submission import job_of
+        row, _allocation = owned.select(held.job, {"job_id": "job-a", "phase": shown["stage_id"], "attempt_id": attempt})
+        # Round 8 (review r6, C-f): THE WRAPPED GATE KEEPS ITS `fix` AND ADDS THE ENDING; the settlement's own refusal has only the ending.
+        fix = temp_space_ledger.failure_of(held.job, attempt)["fix"]
+        kept = [] if fix is None else [("fix", shlex.split(fix))]
+        for ask, carried in ((lambda: held.composed.integrator.settle_failed_apply(row), []), (lambda: held.composed.conclude(row, job_of(held.job, "job-a")), kept)):
+            with self.assertRaises(ContractRefusal) as refused:
+                ask()
+            self.assertEqual([(one["label"], one["command"]) for one in refused.exception.exits], [*carried, ("end", exit["command"])])
+            self.assertEqual(refused.exception.exits[-1], exit)
+            self.assertIn("To end it, as the installed owner run exactly: " + shlex.join(exit["command"]), refused.exception.message)
+        self.capacity_refusals_carry(held, attempt, [exit])
+        # THE INSTALLED OWNER RUNS IT, verbatim. (SIMULATED: the engine and
+        # the credential provider the command's own composition is given,
+        # as everywhere in this module; the stores, the Authority, the
+        # coordinator, the owner authentication and the command are real.)
+        instance.publish(places["deployment"], world.published_document)
+        held.composed.close()
+        composing = mock.patch.object(stopped_settlement, "_composed", side_effect=lambda config, jobs, control: stage_execution.operations_from(
+            config, jobs, control, engine_run=engine, credential_provider=lambda *_: world.secret, clock=lambda: fixtures.NOW, checkout=world.checkout))
+
+        def owner_runs():
+            output = io.StringIO()
+            with composing, redirect_stdout(output), mock.patch.object(job_manager, "_utc_clock", return_value=lambda: fixtures.NOW):
+                self.assertEqual(stack_command.main(list(exit["command"][1:])), 0)
+            return json.loads(output.getvalue())
+
+        settled = owner_runs()
+        # REPLAY-SAFE: the same printed command answers the same receipt.
+        self.assertEqual(owner_runs(), settled)
+        # ANOTHER RESTART reads what the command left, from the records.
+        deployment = restart()
+        # CESSATION, NO PUBLICATION, THE LEASE AND THE CAPACITY RELEASED.
+        runtime = attempt_runtime_of(held.control, attempt)
+        self.assertEqual((runtime["execution_runtime"], runtime["cleanup"]), ("destroyed", "retained"))
+        self.assertEqual(temp_space_ledger.verdict_of(held.job, attempt), "over")
+        coordinator = deployment.integration
+        self.assertIsNone(reconciliation.publication_of(coordinator, result_id, "apply"))
+        lease = queue.lease_of(coordinator, lease_id)
+        self.assertEqual((lease["state"], lease["ending"]), ("released", {"outcome": "entry-refused"}))
+        self.assertEqual(queue.target_of(coordinator, result["canonical_target_id"])["state"], "open")
+        after = integration_capacity_of(held.job, result_id)
+        member = next(one for one in after["members"] if one["phase"] == "apply")
+        self.assertEqual((after["root"]["lifecycle"], member["state"], member["outcome"], member["exclusion"]), ("ended", "ended", "failed", "runtime-destroyed"))
+        allocation = scheduler.allocation_of(held.job, attempt)
+        self.assertEqual((allocation["allocation_state"], allocation["release_reason"]), ("released", "managed-integration-failed"))
+        account = failed_integration_of(held.job, after["root"]["stage_id"], after["root"]["episode"])
+        self.assertTrue(account["settled"])
+        self.assertEqual(account["evidence"]["temp_space"], {"classification": "temp-space", "source": failure["source"], "verdict": "over"})
+        self.assertEqual((settled["integration_failure"], settled["allocation"]), (account, allocation))
+        self.assertEqual(_git_run(["git", "--git-dir=" + world.managed_target, "rev-parse", "refs/heads/main"])["stdout"].strip(), world.base)
+        # The serving manager changes nothing more, and the exit is gone.
+        before = acted()
+        for _ in range(2):
+            sweep(held.job, held.composed, now=fixtures.NOW)
+        self.assertEqual((acted(), integration_capacity_of(held.job, result_id)), (before, after))
+        self.assertEqual(world.states(held.job, held.composed)["integration"], "exceptional")
+        document = projection.status(held.job, held.composed, observed_at=fixtures.NOW)
+        shown = next(one for job in document["jobs"] for one in job["stages"] if one["kind"] == "integration")
+        self.assertNotIn("temp_space_exits", shown)
+
+    def capacity_refusals_carry(self, held, attempt, ending):
+        """Round 4 (G3a): the capacity owner's own proof of a stopped
+        execution (`_stopped_over_temp_space`) refuses with its remedy as
+        `exits`: the owner's ending for an apply whose runtime is not yet
+        retired (`ending`, as status shows it), and the structured statement
+        that no command is needed where the manager's next pass does it."""
+        from unittest import mock
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import integration_capacity, temp_space_ledger
+        ask = lambda phase: integration_capacity._stopped_over_temp_space(held.job, held.control, {"execution_attempt_id": attempt, "phase": phase})
+        with self.assertRaises(ContractRefusal) as unretired:
+            ask("apply")
+        self.assertIn("its runtime is not recorded destroyed", unretired.exception.message)
+        self.assertEqual(unretired.exception.exits, ending)
+        self.assertIn(temp_space_ledger.integration_exit_said(ending), unretired.exception.message)
+        with self.assertRaises(ContractRefusal) as swept:
+            ask("prepare")
+        needed = "no command is needed: the manager's next sweep retires it and asks this settlement again"
+        self.assertEqual(swept.exception.exits, [{"label": "automatic", "command": None, "text": needed}])
+        self.assertTrue(swept.exception.message.endswith("N" + needed[1:]), swept.exception.message)
+        with mock.patch.object(temp_space_ledger, "verdict_of", lambda *_: None), self.assertRaises(ContractRefusal) as unmeasured:
+            ask("apply")
+        needed = "no command is needed: the serving manager measures it on its next read"
+        self.assertEqual(unmeasured.exception.exits, [{"label": "automatic", "command": None, "text": needed}])
+        self.assertTrue(unmeasured.exception.message.endswith("N" + needed[1:]), unmeasured.exception.message)
+
+    def settled_after_failure(self, world, held, deployment, attempt, result, failure):
+        """05R r2 (review r1, finding 3): THE MANAGED APPLY'S EXIT. Before the
+        owner's settlement the lease is live and the root open -- the state
+        that had no way out. The one command status prints for the stopped
+        attempt (`run settle-attempt`) then proves cessation and no
+        publication, releases the lease and the capacity, and replays."""
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.integration import queue, reconciliation
+        from baton_v12.job_manager import owner_settlement, scheduler, temp_space_ledger
+        from baton_v12.job_manager.integration_capacity import integration_capacity_of, failed_integration_of
+        from baton_v12.worker_manager.attempts import attempt_runtime_of
+        from tests.job_manager import fixtures
+        from tools import job_observation
+        from baton_v12.job_manager import projection, sweep
+
+        result_id, lease_id = result["managed_result_id"], "managed-lease:" + attempt
+        self.assertEqual(queue.lease_of(deployment.integration, lease_id)["state"], "live")
+        before = integration_capacity_of(held.job, result_id)
+        self.assertEqual(before["root"]["lifecycle"], "open")
+        self.assertEqual(next(one for one in before["members"] if one["phase"] == "apply")["state"], "admitted")
+        self.assertNotEqual(scheduler.allocation_of(held.job, attempt)["allocation_state"], "released")
+        # THE ACTIONABLE OWNER COMMAND, structured: on the manager's refusal,
+        # in the status document and on the status line, one argv and the same.
+        # Round 3 (G3): THIS world's stores are inside no installed instance,
+        # so the exit prints NO command (one without the instance would
+        # address whichever installation ran it) and says that none exists.
+        # The complete command, printed and run, is the two-Job case
+        # (`ended_by_the_installed_command`).
+        exits = [{"label": "end", "command": None,
+                  "text": "end this stopped integration attempt: a direct integration keeps a held target's block and "
+                          "evidence, a managed apply releases its lease and its capacity once no publication is proved. "
+                          + temp_space_ledger.NO_INTEGRATION_EXIT}]
+        document = projection.status(held.job, held.composed, observed_at=fixtures.NOW)
+        shown = next(one for job in document["jobs"] for one in job["stages"] if one["kind"] == "integration")
+        self.assertEqual(shown["temp_space_exits"], exits)
+        facts = job_observation._stage_line(shown, fixtures.NOW)["facts"]
+        at = facts.index("Exit (end): " + exits[0]["text"])
+        self.assertFalse(any(fact.startswith("Run exactly as shown: ") and "end-integration" in fact for fact in facts[at:]))
+        from baton_v12.job_manager.submission import job_of
+        row, _allocation = owner_settlement.select(held.job, {"job_id": "job-a", "phase": shown["stage_id"], "attempt_id": attempt})
+        with self.assertRaises(ContractRefusal) as refused:
+            held.composed.conclude(row, job_of(held.job, "job-a"))
+        self.assertEqual(refused.exception.exits, exits)
+        self.assertIn(temp_space_ledger.NO_INTEGRATION_EXIT, refused.exception.message)
+        self.assertNotIn("run exactly", refused.exception.message)
+        self.assertIn("its lease and its capacity are kept until it is settled as failed", refused.exception.message)
+        # NEGATIVE: NOTHING IS RELEASED ON AN UNPROVED CESSATION OR BESIDE A
+        # PUBLICATION. The runtime is stopped but not yet retired, so the
+        # failure settlement on its own refuses and the lease stays live;
+        # with a publication on record it refuses for inspection.
+        self.assertIn(attempt_runtime_of(held.control, attempt)["execution_runtime"], ("quiescent", "running"))
+        with self.assertRaises(ContractRefusal) as early:
+            held.composed.integrator.settle_failed_apply(row)
+        self.assertIn("not destroyed; its lease and its capacity are kept until the owner's ending has retired it. "
+                      + temp_space_ledger.NO_INTEGRATION_EXIT, early.exception.message)
+        self.assertNotIn("Run this exact settlement again", early.exception.message)
+        # Round 4 (G3a): AND THAT REMEDY IS THE REFUSAL'S OWN MEMBER, the same
+        # structure status shows -- here the statement that no command exists.
+        self.assertEqual(early.exception.exits, exits)
+        self.capacity_refusals_carry(held, attempt, exits)
+        self.assertEqual(queue.lease_of(deployment.integration, lease_id)["state"], "live")
+        self.assertEqual(integration_capacity_of(held.job, result_id), before)
+        # THE OWNER RUNS EXACTLY THAT COMMAND: `attempt end-integration` is
+        # this settlement with `ending` set and its request id derived.
+        operands = {"job_id": "job-a", "phase": shown["stage_id"], "attempt_id": attempt, "operation_id": "end-integration:" + attempt,
+                    "ending": "direct-integration"}
+        actor, binding = {"participant": "baton.slaw"}, {"runtime_digest": "sha256:" + "0" * 64}
+        from unittest import mock
+        with mock.patch.object(reconciliation, "publication_of", lambda *_: {"state": "intended"}):
+            with self.assertRaises(ContractRefusal) as published:
+                owner_settlement.settle(held.job, held.control, held.composed, operands, actor, binding)
+        self.assertIn("has a target publication, so its lease is kept and the target stays fenced", published.exception.message)
+        # Round 4 (G3a): "no supported command" is carried as an exit too.
+        self.assertEqual(published.exception.exits, [{"label": "none", "command": None,
+                                                      "text": "No supported command settles this: inspect the target and the retained publication"}])
+        self.assertEqual(queue.lease_of(deployment.integration, lease_id)["state"], "live")
+        self.assertEqual(integration_capacity_of(held.job, result_id)["root"]["lifecycle"], "open")
+        self.assertNotEqual(scheduler.allocation_of(held.job, attempt)["allocation_state"], "released")
+        # CUT AFTER EACH COMMITTED STEP: the process dies right after the
+        # entry was refused, then after the member was ended, then after the
+        # capacity was released, each time before the receipt. Every run of
+        # the same command resumes from the records, and no step acts twice.
+        from baton_v12.job_manager import integration_capacity
+        for owner, name, lease_state, member_state, root_state in (
+                (queue, "refuse_entry", "released", "admitted", "open"),
+                (integration_capacity, "end_integration_execution", "released", "ended", "open"),
+                (integration_capacity, "settle_failed_integration", "released", "ended", "ended")):
+            original = getattr(owner, name)
+
+            def died(*given, **named):
+                original(*given, **named)
+                raise ContractRefusal("refused", "precondition", "selected process loss after " + name)
+
+            with self.subTest(cut=name), mock.patch.object(owner, name, died):
+                with self.assertRaises(ContractRefusal) as lost:
+                    owner_settlement.settle(held.job, held.control, held.composed, operands, actor, binding)
+                self.assertIn("selected process loss after " + name, lost.exception.message)
+                cut = integration_capacity_of(held.job, result_id)
+                self.assertEqual((queue.lease_of(deployment.integration, lease_id)["state"],
+                                  next(one for one in cut["members"] if one["phase"] == "apply")["state"],
+                                  cut["root"]["lifecycle"]), (lease_state, member_state, root_state))
+        # The same command again, once nothing stands in its way, finishes.
+        settled = owner_settlement.settle(held.job, held.control, held.composed, operands, actor, binding)
+        # CESSATION: the exact runtime destroyed, its final measurement durable.
+        runtime = attempt_runtime_of(held.control, attempt)
+        self.assertEqual((runtime["execution_runtime"], runtime["cleanup"]), ("destroyed", "retained"))
+        self.assertEqual(temp_space_ledger.verdict_of(held.job, attempt), "over")
+        # NO PUBLICATION, and the target is exactly where it was.
+        self.assertIsNone(reconciliation.publication_of(deployment.integration, result_id, "apply"))
+        self.assertEqual(deployment.reconciliation_profile.revision(deployment.given["integration_target"], "refs/heads/main"), world.base)
+        # THE LEASE IS RELEASED as a refused entry and the target is open.
+        lease = queue.lease_of(deployment.integration, lease_id)
+        self.assertEqual((lease["state"], lease["ending"]), ("released", {"outcome": "entry-refused"}))
+        entry = next(one for one in queue.entries_of(deployment.integration, result["canonical_target_id"]) if one["entry_id"] == "managed-entry:" + attempt)
+        self.assertEqual(entry["state"], "refused")
+        self.assertEqual(entry["settlement"]["detail"]["temp_space"], {"classification": "temp-space", "source": failure["source"], "verdict": "over"})
+        self.assertEqual(queue.target_of(deployment.integration, result["canonical_target_id"])["state"], "open")
+        # THE CAPACITY IS RELEASED behind an ended, failed member.
+        after = integration_capacity_of(held.job, result_id)
+        member = next(one for one in after["members"] if one["phase"] == "apply")
+        self.assertEqual((after["root"]["lifecycle"], member["state"], member["outcome"], member["exclusion"]), ("ended", "ended", "failed", "runtime-destroyed"))
+        allocation = scheduler.allocation_of(held.job, attempt)
+        self.assertEqual((allocation["allocation_state"], allocation["release_reason"]), ("released", "managed-integration-failed"))
+        account = failed_integration_of(held.job, after["root"]["stage_id"], after["root"]["episode"])
+        self.assertTrue(account["settled"])
+        self.assertEqual(account["evidence"], {"temp_space": {"classification": "temp-space", "source": failure["source"], "verdict": "over"},
+                                               "runtime_id": runtime["runtime_id"], "execution_runtime": "destroyed"})
+        self.assertEqual(settled["integration_failure"], account)
+        self.assertEqual(settled["allocation"], allocation)
+        # REPLAY-SAFE: the same command answers the same receipt, and each
+        # step run again on its own changes nothing.
+        self.assertEqual(owner_settlement.settle(held.job, held.control, held.composed, operands, actor, binding), settled)
+        stage = {"attempt_id": attempt, "job_id": "job-a"}
+        self.assertEqual(held.composed.integrator.settle_failed_apply(stage), account)
+        self.assertEqual(integration_capacity_of(held.job, result_id), after)
+        self.assertEqual(queue.lease_of(deployment.integration, lease_id), lease)
+        for _ in range(2):
+            sweep(held.job, held.composed, now=fixtures.NOW)
+        self.assertEqual(world.states(held.job, held.composed)["integration"], "exceptional")
+        # Settled, the exit is no longer offered: nothing is left to end.
+        document = projection.status(held.job, held.composed, observed_at=fixtures.NOW)
+        shown = next(one for job in document["jobs"] for one in job["stages"] if one["kind"] == "integration")
+        self.assertNotIn("temp_space_exits", shown)
+        self.assertEqual(deployment.reconciliation_profile.revision(deployment.given["integration_target"], "refs/heads/main"), world.base)
+
+    def complete(self, cut=None, failed=False, timed_out=False, denied=None, changed=None, over=False, second=False):
         import subprocess
         import sys
         import time
@@ -98,6 +395,7 @@ class AnOrdinaryManagedIntegration(unittest.TestCase):
         from baton_v12.job_manager import sweep
         from baton_v12.job_manager.integration_capacity import integration_capacity_of
         from baton_v12.integration import reconciliation
+        from baton_v12.worker_manager.attempts import attempt_runtime_of as attempts_of
 
         case = OneManagedPreparationCompletes("run")
         self.addCleanup(case.doCleanups)
@@ -123,7 +421,54 @@ class AnOrdinaryManagedIntegration(unittest.TestCase):
                     "integration_target_reference": "refs/heads/main", "schema": "baton.v12.stage-execution-deployment/2",
                     "job_bindings": [{"job_id": "job-a", "job_work_id": world.work, "review_work_id": world.work,
                                       "line_declared_base": world.base, "canonical_target_id": "target-1", "source_worker_id": "implementation-worker"}]}
+            if second:
+                world.managed_target = target
+                world._managed_configuration.update(second_job(world))
             return world._managed_configuration
+
+        def second_job(world):
+            """05R round 3: A SECOND, REAL BOUND JOB (its own Work in this
+            Authority, its own source tree, task and producer), bound under
+            an id that sorts before `job-a`; and the instance layout the
+            installed owner command reads, made before any store is opened.
+            The fixture is `EachJobBindsItsOwnDeploymentAndLine`'s own."""
+            import copy
+            import pathlib
+            from tools import instance
+            two = stage_fixture.EachJobBindsItsOwnDeploymentAndLine
+            for name in ("SECOND_PRODUCER", "SECOND_REVIEWER"):
+                setattr(world, name, getattr(two, name))
+            for name in ("second_job_material", "vcs_at", "manifest_for", "task_for", "task_document_for", "bound_worker"):
+                setattr(world, name, MethodType(getattr(two, name), world))
+            world.second_job_material()
+            places = world.installed_places = instance.layout(world.root)
+            pathlib.Path(places["stores"]).mkdir(mode=0o700)
+            os.rename(world.authority_path, places["authority_store"])
+            world.authority_path = world.config["authority_store"] = places["authority_store"]
+            world.job_path, world.control_path = places["job_store"], places["control_store"]
+            pathlib.Path(places["distro"]).mkdir()
+            pathlib.Path(places["command"]).write_text("simulated installed runtime")
+            instance.publish(places["instance"], instance.emit(world.root, authority_uuid=world.config["authority_uuid"],
+                identity={"fixture": True}, runtime=instance.manifest(places["distro"]), now=1))
+            instance.publish(places["install_inputs"], {"owner_participant": "baton.approver"})
+            composing = world.composed_document
+
+            def published(**members):
+                world.published_document = composing(**members)
+                return world.published_document
+            world.composed_document = published
+            workers = composing(line_declared_base=world.base)["workers"]
+            producer = copy.deepcopy(next(one for one in workers if one["role"] == "implementation"))
+            producer["worker_id"] = "implementation-worker-0"
+            world.bound_worker(producer, stage_fixture.SECOND_WORK)
+            producer["deployment"]["participant"] = world.SECOND_PRODUCER
+            producer["deployment"]["principal"] = world.principals[world.SECOND_PRODUCER]
+            producer["deployment"]["nominated_source"] = world.second_source
+            return {"workers": [producer] + workers,   # first: the fixture's by-role readers keep the last
+                    "job_bindings": world._managed_configuration["job_bindings"] + [
+                        {"job_id": "job-0", "job_work_id": stage_fixture.SECOND_WORK, "review_work_id": stage_fixture.SECOND_WORK,
+                         "line_declared_base": world.second_base, "canonical_target_id": "target-1",
+                         "source_worker_id": "implementation-worker-0"}]}
 
         def adopted(world, held, prepared):
             deployment = held.composed.deployment
@@ -207,6 +552,16 @@ class AnOrdinaryManagedIntegration(unittest.TestCase):
                 self.assertNotIn(deployment.given["integration_target"], mounts.values())
                 starts.append(phases["apply"]["execution_attempt_id"])
                 event_homes.append(next(source for target, source in mounts.items() if target.endswith('/events')))
+                if over:
+                    # LABELLED SIMULATION at the engine boundary: a runaway
+                    # apply container that fills its delivered temp space and
+                    # never answers. No body is launched; the bytes are real.
+                    from baton_v12.worker_manager import temp_space
+                    runaway = os.path.join(mounts["/scratch"], temp_space.TEMP_PREFIX + "runaway")
+                    os.mkdir(runaway)
+                    with open(os.path.join(runaway, "big"), "wb") as stream:
+                        stream.write(os.urandom(1 << 20))
+                    return answer
                 code = r'''
 import functools, json, sys
 sys.path.insert(0, sys.argv[1])
@@ -231,6 +586,15 @@ def traced_handle(*args):
         raise
 baton_worker.handle = traced_handle
 mounts = json.loads(sys.argv[2])
+# 05R: bind the `/scratch` and verifier mounts the composed vector carries, as
+# the container would, and ONLY those (`worker_temp.emulate_mounts`, LABELLED
+# SIMULATED MOUNTS): a vector without them leaves the adapter refusing.
+# The adapter imports `source_profiles` under the name the image gives it.
+import os
+sys.path.insert(0, os.path.join(sys.argv[1], "..", "python", "src", "baton_v12"))
+import claude_agent  # first: the harness installs its default after this import
+from tests.manager import worker_temp
+worker_temp.emulate_mounts(mounts)
 baton_worker.INPUT_ROOT = mounts['/input']
 baton_worker.OUTPUT_ROOT = mounts['/output']
 integration_entry.ManagedApplyAgent = functools.partial(integration_entry.ManagedApplyAgent,
@@ -249,6 +613,8 @@ sys.exit(integration_entry.main(launch_place=launch, command_root=command, event
             # apply process itself executes the real ordinary entry/workload.
             operations = deployment._integration_operations
             parent = operations.operations if hasattr(operations, "operations") else operations
+            if isinstance(parent, stage_fixture.stage_execution._PerJobIntegration):
+                parent = parent.held["job-a"]   # the driven Job's own entry (two bound Jobs)
             from baton_v12.worker_manager.oci import EnginePort
             parent._worker.engine = EnginePort(engine)
             deployment._engine_run = engine
@@ -330,6 +696,29 @@ sys.exit(integration_entry.main(launch_place=launch, command_root=command, event
                 admission_patch.start()
                 self.addCleanup(admission_patch.stop)
             judged, reports = set(), []
+            if over:
+                from tools import single_worker
+                from baton_v12.job_manager import temp_space_ledger
+                stops = []
+                real_reservation = single_worker._TempSpaceOwner.reservation
+
+                def lowered(owner, attempt_id):
+                    # The reservation the Job store holds, lowered for this
+                    # case so one megabyte is over it.
+                    found = real_reservation(owner, attempt_id)
+                    return found if found is None or attempt_id not in starts else dict(found, bytes=4096)
+
+                def watched(argv, **options):
+                    if argv[1] == "stop" and starts:
+                        stops.append((argv[-1], temp_space_ledger.failure_of(held.job, starts[0]) is not None))
+                    return engine(argv, **options)
+
+                for patch in (mock.patch.object(single_worker._TempSpaceOwner, "reservation", lowered),
+                              mock.patch.object(single_worker, "TEMP_SPACE_MEASURE_SECONDS", 0)):
+                    patch.start()
+                    self.addCleanup(patch.stop)
+                parent._worker.engine = EnginePort(watched)
+                deployment._engine_run = watched
             def reopen():
                 nonlocal deployment
                 retired = held.composed
@@ -365,6 +754,8 @@ sys.exit(integration_entry.main(launch_place=launch, command_root=command, event
                         judged.add(key)
                 result = reconciliation.managed_result_of(deployment.integration, prepared["managed_result_id"])
                 state = world.states(held.job, held.composed)["integration"]
+                if over and starts and temp_space_ledger.failure_of(held.job, starts[0]) is not None and stops:
+                    break
                 if state == "exceptional" or (state == "completed" and integration_capacity_of(held.job, result["managed_result_id"])["root"]["lifecycle"] == "ended"):
                     break
                 time.sleep(0.01)
@@ -377,6 +768,56 @@ sys.exit(integration_entry.main(launch_place=launch, command_root=command, event
                     sweep(held.job, held.composed, now=fixtures.NOW)
                 self.assertEqual(world.states(held.job, held.composed)["integration"], "completed")
                 self.assertEqual(deployment.authority.receipt(result["derived_proposal_id"], "integration"), receipt)
+            if over:
+                from baton_v12.job_manager import projection
+                from tools import job_observation
+                failure = temp_space_ledger.failure_of(held.job, starts[0])
+                self.assertEqual((failure["classification"], failure["source"]), ("temp-space", "manager-measured"))
+                if second:
+                    # An INSTALLED instance has the setting's own command, and it names that instance.
+                    self.assertIn(" pool set-temp-space --instance " + world.installed_places["instance"] + " --bytes ", failure["fix"])
+                else:
+                    self.assertIsNone(failure["fix"])
+                self.assertIn("the manager measured", failure["detail"])
+                # Recorded FIRST, then the exact apply container ordered stopped.
+                self.assertEqual(len(starts), 1)
+                self.assertTrue(stops and all(recorded for _runtime, recorded in stops), stops)
+                self.assertEqual(attempts_of(held.control, starts[0])["runtime_id"], stops[0][0])
+                self.assertIn(attempts_of(held.control, starts[0])["execution_runtime"], ("quiescent", "destroyed"))
+                # No target effect, and nothing further is asked of the attempt.
+                self.assertEqual(effects, [])
+                self.assertEqual(deployment.reconciliation_profile.revision(deployment.given["integration_target"], "refs/heads/main"), world.base)
+                before = len(stops)
+                for _ in range(3):
+                    sweep(held.job, held.composed, now=fixtures.NOW)
+                self.assertEqual(len(starts), 1)
+                self.assertEqual(len(stops), before)
+                # THE INTEGRATION STATUS LINE SAYS SO, from the Job store alone.
+                self.assertEqual(world.states(held.job, held.composed)["integration"], "exceptional")
+                document = projection.status(held.job, held.composed, observed_at=fixtures.NOW)
+                stage = next(one for job in document["jobs"] for one in job["stages"] if one["kind"] == "integration")
+                self.assertEqual(stage["temp_space_failure"], failure)
+                facts = job_observation._stage_line(stage, fixtures.NOW)["facts"]
+                self.assertIn("Temp space: FAILED (capacity, manager-measured): " + failure["detail"], facts)
+                if not second:
+                    self.assertIn("Remedy for the next Run: none; no supported command changes this", facts)
+                if second:
+                    def restart():
+                        nonlocal deployment
+                        held.composed.close()
+                        held.job.close()
+                        held.control.close()
+                        held.job, held.control, held.composed = world.serving()
+                        world._composed = held.composed
+                        deployment = held.composed.deployment
+                        deployment._integration_operations.held["job-a"]._worker.engine = EnginePort(watched)
+                        deployment._engine_run = watched
+                        return deployment
+                    self.ended_by_the_installed_command(world, held, deployment, starts[0], result, failure, restart, watched,
+                                                        lambda: (list(starts), list(stops)))
+                    return
+                self.settled_after_failure(world, held, deployment, starts[0], result, failure)
+                return
             diagnostics = {"reports": [one for one in reports if one.get("started") or one.get("spoken")][-4:],
                            "logs": [log.read().decode(errors="replace") for log in logs],
                            "events": [[(file.name, file.read_text()) for file in Path(home).glob("*.json")] for home in event_homes],

@@ -358,8 +358,47 @@ def _launch_count(store, recovery_id, episode):
     return len(_launched_commands(store, recovery_id, episode))
 
 
+# Job 05K round 9 (review r8 C-f): THE GATED LAUNCH, WHICH MAKES THE INTENT-TO-GROUP
+# WINDOW ACCOUNTABLE.
+#
+# An intent with no group used to hold for ever: a manager that died between recording
+# the intent and recording its child's group left a launch nothing could ever speak for,
+# and since design K runs this recovery for every failed resume, that one death held the
+# Run with no exit. Probing afterwards cannot close it -- the child's numbers were never
+# written down -- so the launcher closes it BEFORE the command exists.
+#
+# A launcher that declares this protocol in its intent starts the child HELD AT A GATE:
+# the child reads its own standard input for a release line before it executes the
+# command, and the launcher writes that line only AFTER the group record committed. So:
+#
+#   * a group is always recorded before the command it accounts for exists; and
+#   * an intent with no group is a launch whose command NEVER EXECUTED. Its release was
+#     never written, and the only process that could write it is the manager that held
+#     the gate's write end -- which closes when that manager dies, at which the held
+#     child reads end-of-input and exits without executing anything.
+#
+# THE SECOND HALF IS ONLY TRUE ONCE THAT MANAGER CAN NO LONGER WRITE THE RELEASE, and
+# that is the kernel's answer, not this record's: the caller must hold this line's
+# restoration exclusion (`exclusion_held`), which every executor and every settlement
+# holds for the whole span of its launches and which the kernel releases only when the
+# holder is gone. Without the exclusion an intent with no group still holds, exactly as
+# before, and so does every intent that does not declare the gate (a legacy record).
+GATED_LAUNCH = "released-after-group"
+
+
+def _gated_intent(store, recovery_id, episode, ordinal):
+    """Whether this launch's recorded INTENT declares the gated protocol."""
+    operation_id = _launch_id(recovery_id, episode, ordinal, "intent")
+    intent = store.operation_record(operation_id)
+    if intent is None:
+        return False
+    _, answered = store.replay(operation_id, intent["signature"],
+                               kind=RESTORE_LAUNCH_KIND)
+    return type(answered) is dict and answered.get("observed") == {"gate": GATED_LAUNCH}
+
+
 def _effects_ended(store, recovery_id, episode, cessation, what, *,
-                   unlaunched_is_settled=False):
+                   unlaunched_is_settled=False, exclusion_held=False):
     """Refuse unless EVERY launch this episode recorded has positively ended.
 
     W257624, review 2026-09-26T04:06:15Z [P1]. This is the check the completion did not
@@ -387,6 +426,16 @@ def _effects_ended(store, recovery_id, episode, cessation, what, *,
     probe is unknown -- neither is ended, and both HOLD on BOTH paths. The refusal is
     NON-DURABLE so the episode stays claimed, the line stays `writing` and nothing is
     admitted.
+
+    EXCEPT A GATED INTENT UNDER THE EXCLUSION (Job 05K round 9, `GATED_LAUNCH`). A
+    launch whose intent declares the gate executes its command only after its group
+    record committed, so an intent with no group is a command that never existed --
+    once the manager that could still release it is gone. `exclusion_held` is the
+    caller's statement that it holds this line's restoration exclusion, taken from the
+    kernel: only the settlement passes it, for the episode it settles and for the
+    earlier settlement attempts it walks, all of which launched under that same
+    exclusion. Such a launch is accounted as never started. Anywhere else, and for any
+    intent that does not declare the gate, the hold above stands unchanged.
     """
     launches = _launched_commands(store, recovery_id, episode)
     if not launches:
@@ -399,6 +448,8 @@ def _effects_ended(store, recovery_id, episode, cessation, what, *,
             f"this act is held rather than releasing a line whose effects are unknown")
     for ordinal, group in launches:
         if group is None:
+            if exclusion_held and _gated_intent(store, recovery_id, episode, ordinal):
+                continue
             raise ContractRefusal(
                 "refused", "precondition",
                 f"{what}'s episode {episode} launch {ordinal} recorded an intent with "
@@ -4858,7 +4909,8 @@ def _retired_settlement_label(episode):
     return f"settlement-{episode}"
 
 
-def _settlement_attempt(store, recovery_id, episode, cessation, what):
+def _settlement_attempt(store, recovery_id, episode, cessation, what, *,
+                        exclusion_held=False):
     """Prove every PRIOR settlement-validation attempt stopped, then name a fresh one.
 
     W257624, review 2026-09-26T05:08:54Z [P2]. The settlement validated through a runner
@@ -4893,7 +4945,8 @@ def _settlement_attempt(store, recovery_id, episode, cessation, what):
     if _launch_count(store, recovery_id, retired):
         prior.append({"attempt": retired,
                       "launches": _effects_ended(store, recovery_id, retired,
-                                                 cessation, what)})
+                                                 cessation, what,
+                                                 exclusion_held=exclusion_held)})
     attempt = 1
     while True:
         label = _settlement_label(episode, attempt)
@@ -4901,7 +4954,8 @@ def _settlement_attempt(store, recovery_id, episode, cessation, what):
             return label, prior
         prior.append({"attempt": label,
                       "launches": _effects_ended(store, recovery_id, label,
-                                                 cessation, what)})
+                                                 cessation, what,
+                                                 exclusion_held=exclusion_held)})
         attempt += 1
 
 
@@ -5043,8 +5097,11 @@ def settle_restoration_execution(store, *, attempt_id, generation, profile,
         # means "nothing started" for an executor that records before it starts.
         _proved_coverage(owner, episode, what)
         # THE EFFECTS HALF, OUTSIDE EVERY TRANSACTION and inside the exclusion.
+        # Job 05K round 9: `exclusion_held` IS THE LOCK THIS BODY RUNS UNDER. It is what
+        # lets a gated intent with no group be read as a command that never existed
+        # (`GATED_LAUNCH`): the executor that could have released it is gone.
         accounted = _effects_ended(store, recovery_id, episode, cessation, what,
-                                   unlaunched_is_settled=True)
+                                   unlaunched_is_settled=True, exclusion_held=True)
         # THE RETAINED INPUT OBJECT, NOT A SUCCESSFUL RESTORATION.
         #
         # Review 2026-09-26T04:58:07Z [P2]. This asked for `current=True`, which is a
@@ -5063,7 +5120,7 @@ def settle_restoration_execution(store, *, attempt_id, generation, profile,
         # "they are only reads" is exactly the assumption that was wrong before.
         # EVERY PRIOR SETTLEMENT ATTEMPT ACCOUNTED FOR BEFORE A NEW ONE IS NAMED.
         own_episode, prior_attempts = _settlement_attempt(
-            store, recovery_id, episode, cessation, what)
+            store, recovery_id, episode, cessation, what, exclusion_held=True)
         validated = profile.validate(
             line["line_path"], checkpoint["evidence"],
             runner=launcher(_launch_recorder(store, recovery_id, own_episode)))

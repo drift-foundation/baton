@@ -105,6 +105,7 @@ def _read(job_store, *, authority_uuid, incarnation, clock, control_store, obser
         raise ValueError('an observation factory requires a control store')
     with ExitStack() as stack:
         jobs = stack.enter_context(JobStore.open_readonly(job_store, authority_uuid=authority_uuid, incarnation=incarnation, clock=clock))
+        live_jobs = jobs
         before = warm.mark(job_store) if warm is not None and job_ids is None else None
         jobs = load_jobs(jobs, job_ids)
         if before is not None:
@@ -130,6 +131,11 @@ def _read(job_store, *, authority_uuid, incarnation, clock, control_store, obser
             authority = load_authority(authority)
         except (OSError, Refusal, ContractRefusal):
             pass  # The catalog reports the unavailable owner's evidence.
+        # 05S round 4 (T1): the cancel and re-run pair of a verifier-directory
+        # refusal is printed only where `job replace-run` would accept the Run,
+        # asked NOW, of the store itself and this read's Authority; never kept.
+        from .projection import temp_space_exits_now
+        document = temp_space_exits_now(document, live_jobs, authority)
         recovery = _recovery_evidence(document, control)
         document = project_views.catalog(document, authority_store, authority_uuid, jobs, control, authority, recovery)
         if instance_id is not None:
@@ -266,6 +272,11 @@ class _Observing:
         """W102482 (00A): each non-current attempt's retained cause records."""
         return self._operations.attempt_cause_history(stage)
 
+    def provider_sessions(self, stage):
+        """Job 05K: each attempt's resumed-or-fresh label."""
+        from ..worker_manager.session_continuity import labels_of
+        return labels_of(self._control, stage)
+
     def review_rounds(self, store, job_id, stages, *, gathered=None):
         from .run_progress import review_rounds
         return review_rounds(store, self._control, job_id, stages, gathered=gathered)
@@ -332,6 +343,14 @@ class _ReadOnly:
 
     canonical = True
 
+    # 05S (review r5 finding 6): THIS BARE READER HOLDS NO INSTALLED TEMP-SPACE
+    # POLICY AND SAYS SO. It was the one `_Observing` reader that answered
+    # `temp_space_unassessed`; a status read with a control store and no
+    # observation factory showed a ready stage as an ordinary queue it had
+    # never assessed. Class constants: nothing here can ever resolve a policy.
+    temp_space = None
+    temp_space_unassessed = True
+
     def __init__(self, control):
         self._control = control
         # NO PORT, because none of the three members below reaches one: the
@@ -366,6 +385,11 @@ class _ReadOnly:
     def attempt_cause_history(self, stage):
         """W102482 (00A): each non-current attempt's retained cause records."""
         return self._operations.attempt_cause_history(stage)
+
+    def provider_sessions(self, stage):
+        """Job 05K: each attempt's resumed-or-fresh label."""
+        from ..worker_manager.session_continuity import labels_of
+        return labels_of(self._control, stage)
 
     def review_rounds(self, store, job_id, stages, *, gathered=None):
         from .run_progress import review_rounds

@@ -55,7 +55,7 @@ the stage alone would let the new round replay the old round's record.
 from ..contracts import ContractRefusal
 from ..contracts.errors import name_value
 from ..worker_manager import boundaries
-from . import episodes, schema, submission
+from . import documents, episodes, schema, submission
 from .store import job_signature
 
 __all__ = ["ASSIGNMENT_MEMBERS", "EVIDENCE_MEMBERS", "EVIDENCE_OPTIONAL",
@@ -714,6 +714,19 @@ def _pending_endings(store):
             if held is None or held["settlement"] is not None:
                 continue
             if (stage_id, episode["episode"]) in superseded:
+                continue
+            if episode["ended_state"] in documents.RESUME_ENDINGS:
+                # Job 05K (design K): THE COMMITTED RESUME DISCARD IS THE END
+                # OF THIS OBLIGATION. An attempt whose resume failed is ended
+                # as an abandoned correction: nothing of it is frozen,
+                # collected or published, so there is no result for a
+                # settlement to name. Its episode is ended `resume-discarded`
+                # only after the abandonment, the gate discharge and the
+                # line's restore are all committed
+                # (`episodes.discard_resumed`), and that committed act is the
+                # record that nothing is owed any more. Nothing is written or
+                # relabelled here; the intent stays as history, exactly as for
+                # the superseded holds above.
                 continue
             pending.append(held["intent"])
     return pending

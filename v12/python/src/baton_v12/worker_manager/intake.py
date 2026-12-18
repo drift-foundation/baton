@@ -83,6 +83,7 @@ __all__ = ["collect_operation", "intake_operation", "request_intake",
            "authorize_refused_session_cleanup",
            "GATE_DISCHARGE_KIND", "QUIESCENCE_GATE", "RUNTIME_ABSENT",
            "discharge_quiescence_gate", "gate_discharge_of", "settle_fenced_unstarted",
+           "replay_pre_attach_fence",
            "release_prelaunch_review", "finish_prelaunch_unfenced",
            "CLEANUP_ENDINGS", "CLEANUP_RECEIPT", "cleanup_of"]
 
@@ -4132,6 +4133,36 @@ def fence_pre_attach_abandonment(store, port, *, attempt_id, reason):
     return {"intent": intent["document"], "fenced": fenced}
 
 
+def replay_pre_attach_fence(store, port, *, attempt_id):
+    """05S: CARRY AN ALREADY DECLARED PRE-ATTACH FENCE TO THE AUTHORITY AGAIN.
+
+    `fence_pre_attach_abandonment` commits its declaration -- which moves the
+    axis to `cancel-requested` -- BEFORE its external call, so a manager that
+    died between the two left an attempt that reads `cancel-requested` while
+    the Authority still holds its assignment live. A recovery that only
+    settled from there (`settle_fenced_unstarted`) discharged a gate the
+    Authority never installed and left the assignment held for ever. This is
+    the resumed call that operation's own text promises: the SAME authority
+    operation with the SAME reason, read off the committed declaration, so it
+    replays by its own identities and decides nothing new.
+
+    Answers the fence, or None when there is nothing to replay: no fixed
+    assignment, an attached runtime (the attached abandonment's), or no
+    declaration. Nothing is declared here -- a fresh fence is
+    `fence_pre_attach_abandonment`'s own act, with its own eligibility. A
+    declaration this manager cannot own (`_abandonment_declaration`: another
+    kind, attempt, assignment, runtime or signature) is refused, not
+    reported as an absence."""
+    boundaries.identity(attempt_id, "a runtime attempt id")
+    attempt = _attempt_of(store._connection, attempt_id)
+    if _fixed_assignment(attempt) is None or attempt["runtime_id"] is not None:
+        return None
+    declared = _abandonment_declaration(store, attempt, attempt_id)
+    if declared is None:
+        return None
+    return fence_pre_attach_abandonment(store, port, attempt_id=attempt_id, reason=declared["document"]["reason"])
+
+
 UNSTARTED_DISCHARGE_KIND = "authority.discharge-quiescence-unstarted"
 
 
@@ -4307,6 +4338,21 @@ def settle_fenced_unstarted(store, port, *, attempt_id):
                     "ended_before_start": True, "cleanup": "complete", "lines": lines, "settled_at": now}
         settled = store.transact(operation_id, attempts.UNSTARTED_SETTLE_KIND, signature, act)
     return dict(settled, discharge=_discharge_unstarted(store, port, attempt, expect))
+
+
+def unstarted_settlement_of(store, *, attempt_id):
+    """Job 05K round 9: the committed never-started settlement of this
+    attempt (`settle_fenced_unstarted`), or None. A read: the line its writer
+    held was returned untouched, at the checkpoint it held."""
+    boundaries.identity(attempt_id, "a runtime attempt id")
+    operation_id = attempts._unstarted_settle_operation_id(_attempt_of(store._connection, attempt_id))
+    record = store.operation_record(operation_id)
+    if record is None:
+        return None
+    if record["kind"] != attempts.UNSTARTED_SETTLE_KIND or record["state"] != "committed":
+        raise ContractRefusal("integrity", "schema",
+                              f"attempt {name_value(attempt_id)}'s never-started settlement record disagrees")
+    return store.replay(operation_id, record["signature"], kind=attempts.UNSTARTED_SETTLE_KIND)[1]
 
 
 def _discharge_unstarted(store, port, attempt, expect):

@@ -242,9 +242,11 @@ def malformed(document, place):
                     "is addressed absolutely or it is addressed differently "
                     "from wherever a command happened to run")
     if "channel" in document and document["channel"] not in CHANNELS:
+        # 061 round 8: NO COMMAND IS NAMED. Every command reads this file first, the one that records a channel
+        # included, so the recipe this used to print was refused by the selector it was to repair.
         return (str(place) + " names channel " + repr(document["channel"])
-                + "; a channel is one of " + ", ".join(CHANNELS)
-                + " (`just channel <instance> dev|release` records one)")
+                + "; a channel is one of " + ", ".join(CHANNELS) + ". No command reads this file until it names one, the "
+                "command that records a channel included: edit " + str(place) + " and set \"channel\" to one of them")
     runtime = document["runtime"]
     if type(runtime) is not dict or type(runtime.get("digest")) is not str \
             or type(runtime.get("files")) is not int or runtime["files"] < 1:
@@ -287,12 +289,11 @@ def read(place):
     try:
         document = json.loads(place.read_bytes())
     except FileNotFoundError:
-        from tools import command_errors
+        from tools import instance_name
         raise InstanceRefusal(
-            "there is no instance at " + str(place) + ". `"
-            + command_errors.installed_line(["instance", "bootstrap", "--inputs", "<inputs.json>",
-                                             "--destination", "<absolute destination>"])
-            + "` prepares one and writes its instance.json there.")
+            "there is no instance at " + str(place) + ". `" + instance_name.form(instance_name.INSTALLER_COMMAND)[1]
+            + "` prepares one under its project's name, at <instances root>/<project>/instance, and writes its "
+            "instance.json there.")
     except (ValueError, OSError) as failure:
         raise InstanceRefusal(str(place) + " could not be read as an instance ("
                               + type(failure).__name__ + "), so nothing was "

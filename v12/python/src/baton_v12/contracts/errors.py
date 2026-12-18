@@ -55,6 +55,35 @@ SECRET_LEAK_MESSAGE = (
 # row's size is this contract's decision rather than a raising site's.
 MESSAGE_LIMIT = 4096
 
+# 05R round 8 (owner ruling 2026-12-17): A REFUSAL THAT CARRIES ITS COMMANDS AS
+# DATA BOUNDS ITS OWN SENTENCE. A raising site writes the complete command in
+# its sentence and hands the same command to the constructor as an exit (the
+# one exit shape: `label`, `command` as the argv, `text`). A command longer
+# than this is then NAMED in the sentence, not printed, and a sentence still
+# over `MESSAGE_LIMIT` is cut there. Nothing is lost by either: `exits`
+# carries every command whole, and a reader prints an exit on its own line.
+# No raising site bounds a command itself. A refusal handed no exits is what
+# it always was: an over-long message is that site's defect, and asserts.
+_SAID_LIMIT = 1024
+_CUT = " [...] (this sentence is cut at its bound; the refusal's exits carry each command whole)"
+
+
+def _sentence(message, exits, live):
+    if type(exits) is not list or any(type(one) is not dict for one in exits):
+        raise AssertionError(_defect("a refusal's exits are a list of exit documents (label, command, text)", live))
+    import shlex
+    for one in exits:
+        command, label = one.get("command"), one.get("label")
+        if type(command) is not list or not command or any(type(word) is not str for word in command):
+            continue
+        line = shlex.join(command)
+        if len(line) > _SAID_LIMIT:
+            named = (f"the command this refusal carries as its `{label if type(label) is str else 'command'}` exit "
+                     f"(too long to print in this sentence)")
+            message = message.replace(f"`{line}`", named).replace(line, named)
+    return message if len(message) <= MESSAGE_LIMIT else message[:MESSAGE_LIMIT - len(_CUT)] + _CUT
+
+
 # The bound on a caller-supplied diagnostic LABEL. Larger, because a label is
 # this package's own prose naming the operand a rule is about, and a bound below
 # what we legitimately write breaks us rather than a caller.
@@ -242,7 +271,7 @@ class ContractRefusal(Exception):
     edge is a pair that can already have been recorded wrong.
     """
 
-    def __init__(self, category, code, message, *, durable=False):
+    def __init__(self, category, code, message, *, durable=False, exits=None):
         super().__init__(message)
         # §13 (W6630), and the snapshot is taken HERE because the pair
         # assertions below are diagnostics too.
@@ -309,6 +338,12 @@ class ContractRefusal(Exception):
             raise AssertionError(_defect(
                 f"a refusal message is text; this is "
                 f"{type_name_of(message)}", live))
+        if exits is not None:
+            # 05R round 8: the commands this refusal carries, as its own
+            # member, and its sentence bounded over them (`_sentence`).
+            message = _sentence(message, exits, live)
+            self.exits = [dict(one) for one in exits]
+            self.args = (message,)
         try:
             message.encode("utf-8")
         except UnicodeEncodeError:

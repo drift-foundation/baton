@@ -69,6 +69,12 @@ sys.path.insert(0,sys.argv[1])
 sys.path.insert(0,os.path.join(sys.argv[1], "..", "python", "src", "baton_v12"))
 import baton_worker
 mounts=json.loads(sys.argv[2]);kind=sys.argv[3];scratch=sys.argv[4]
+# 05R: bind the `/scratch` and verifier mounts the composed vector carries, as
+# the container would, and ONLY those (`worker_temp.emulate_mounts`, LABELLED
+# SIMULATED MOUNTS): a vector without them leaves the adapter refusing.
+import claude_agent  # first: the harness installs its default after this import
+from tests.manager import worker_temp
+worker_temp.emulate_mounts(mounts)
 baton_worker.INPUT_ROOT=mounts['/input'];baton_worker.OUTPUT_ROOT=mounts['/output']
 launch=next(source for target,source in mounts.items() if target.endswith('launch.json'))
 command=next(source for target,source in mounts.items() if target.endswith('/command'))
@@ -462,9 +468,16 @@ class World(ServingContextCase):
         observed.update(self.preparation_terminals)
         return observed
 
-    def child_diagnostics(self):
+    def child_diagnostics(self, *, ended=False):
         children = []
         for runtime, (process, log) in self.engine.processes.items():
+            if ended:
+                # 05R: a child whose exchange already ended is on its way out;
+                # its exit status is read after it, within a bound, not raced.
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
             log.flush()
             position = log.tell()
             log.seek(0)
@@ -515,7 +528,7 @@ class World(ServingContextCase):
                        and observed["terminal"]["ending"] != "answered"}
             if refused:
                 self.fail(json.dumps({"failure": "preparation did not answer", "tick": self.tick_count,
-                                      "preparation": refused, "children": self.child_diagnostics()}, sort_keys=True))
+                                      "preparation": refused, "children": self.child_diagnostics(ended=True)}, sort_keys=True))
             if state == "exceptional":
                 break
             if state == "completed":

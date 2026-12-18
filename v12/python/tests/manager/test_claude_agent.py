@@ -2317,7 +2317,7 @@ class TheRecipeIsInspectableWithoutADaemon(unittest.TestCase):
                       if one.strip() and not one.strip().startswith("#")]
 
     def test_the_provider_version_is_pinned(self):
-        self.assertIn("ARG CLAUDE_VERSION=2.1.339", self.lines)
+        self.assertIn("ARG CLAUDE_VERSION=2.1.351", self.lines)
 
     def test_the_entrypoint_is_the_reference_worker_with_the_agent_injected(
             self):
@@ -5783,7 +5783,9 @@ class ResearchFindings(LineCase):
         self.provider_call = mock.Mock(side_effect=deliver)
         for name, fn in (("_provider_selection", lambda: self.selection),
                          ("_scratch", lambda: self.scratch),
-                         ("_child_environments", lambda _: {"provider": {}}),
+                         # 05R: research preflights its environments before Git
+                         # and hands each Git child the provider's disk TMPDIR.
+                         ("_child_environments", lambda _: {"provider": {"TMPDIR": self.scratch}}),
                          ("_provider", self.provider_call)):
             patcher = mock.patch.object(self.agent, name, fn)
             patcher.start()
@@ -5864,7 +5866,7 @@ class ResearchFindings(LineCase):
 
     def test_recursive_listing_is_byte_bounded_before_blob_reads(self):
         with self.assertRaisesRegex(TaskRefusal, "byte bound"):
-            claude_agent._research_git(self.source, ["ls-tree", "HEAD"], 1, time.monotonic()+1)
+            claude_agent._research_git(self.source, ["ls-tree", "HEAD"], 1, time.monotonic()+1, {})
         self.provider_call.assert_not_called()
 
 

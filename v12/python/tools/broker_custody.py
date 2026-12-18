@@ -8,9 +8,13 @@ set of known locations and answers each with the copy's path and the exact fix.
 It never crawls a home directory and never prints a credential value.
 
 KNOWN LOCATIONS. The instances root is `~/baton-instances` (BATON_INSTANCES_ROOT
-overrides it). Its instance directories are its immediate, non-symlink
-subdirectories `I`; an instance named explicitly (`--instance`) is added even
-when it lives elsewhere. For each:
+overrides it), resolved and validated once by `tools.instance_name`. Its
+instance directories are its immediate, non-symlink subdirectories `I`; an
+instance named explicitly (`--instance`) is added even when it lives elsewhere.
+Each location under `I` is reached by that module's one walk (Job 061, review
+r3 N3), so the scan follows nothing a recipe may not: a location behind the
+retired `current` link or a link named like a timestamp is NOT read, and is
+reported as its own fault instead of passing for clean. For each:
 
   registries   every `credential_sources` registry named by a worker of
                `I/instance/deployment.json`, and `I/config/credential-sources.json`
@@ -31,17 +35,21 @@ FAULTS.
                "after the attempt has ended, rm -- <path>"; a credential slot
                says whether its attempt is still live, from the manager's
                read-only `credential-state/<attempt>.json` lifecycle record
+  not followed a known location that leads through a retired name, or an
+               instances root that is not valid; nothing behind it was read
 """
 
 import glob
 import json
 import os
+import shlex
 from pathlib import Path
 
 try:
-    from . import credential_broker, user_credentials
+    from . import credential_broker, instance_name, user_credentials
 except ImportError:                                        # run as a script
     import credential_broker
+    import instance_name
     import user_credentials
 
 __all__ = ["INSTANCES_ROOT_ENV", "Fault", "custody_faults", "instance_registries", "instances_root", "refresh_capable"]
@@ -63,7 +71,8 @@ class Fault:
 
 
 def instances_root():
-    return Path(os.environ.get(INSTANCES_ROOT_ENV) or DEFAULT_INSTANCES_ROOT).expanduser()
+    """The validated real instances root (`instance_name.instances_root`); raises its Refusal for one that is not."""
+    return Path(instance_name.instances_root())
 
 
 def _json(path):
@@ -108,10 +117,14 @@ def refresh_capable(path):
     return identity[0] if identity and identity[1] else None
 
 
-def _deployment_of(instance_dir):
+def _deployment_of(instance_dir, unfollowed):
     # 04S: a release team's destination holds its deployment directly
     # (`I/deployment.json`); an installation under `I/instance/` is read first.
-    for place in (os.path.join(instance_dir, "instance", "deployment.json"), os.path.join(instance_dir, "deployment.json")):
+    for parts in (("instance", "deployment.json"), ("deployment.json",)):
+        place, met = instance_name.inside(instance_dir, parts)
+        if place is None:
+            unfollowed.add(met)
+            continue
         document = _json(place)
         if type(document) is dict:
             return document
@@ -131,31 +144,51 @@ def instance_registries(instance_json):
                    if type(one.get("credential_sources")) is str})
 
 
-def _instance_dirs(root, extra):
+def _instance_dirs(root, extra, unfollowed):
+    """The real instance directories: the immediate real subdirectories of real `root` (None: none), and each
+    `extra` one by its real path. 061 N3: neither is reached through a retired link."""
     found = []
     try:
-        found = sorted(str(one) for one in root.iterdir() if one.is_dir() and not one.is_symlink())
+        found = sorted(str(one) for one in Path(root).iterdir() if one.is_dir() and not one.is_symlink()) if root else []
     except OSError:
         pass
     for one in extra:
-        if one and os.path.realpath(one) not in {os.path.realpath(seen) for seen in found}:
-            found.append(one)
+        real = instance_name.real_directory(os.path.join(os.getcwd(), one)) if one else None
+        if one and real is None:
+            unfollowed.add(str(one))
+        elif one and real not in found:
+            found.append(real)
     return found
 
 
-def _locations(instance_dir):
+def _locations(instance_dir, unfollowed):
     """(registries, copy candidates) of one instance directory; fixed globs only."""
-    deployment = _deployment_of(instance_dir)
+    deployment = _deployment_of(instance_dir, unfollowed)
     workers = _workers(deployment)
     registries = {one["credential_sources"] for one in workers if type(one.get("credential_sources")) is str}
-    config = os.path.join(instance_dir, "config")
-    if os.path.isfile(os.path.join(config, "credential-sources.json")):
-        registries.add(os.path.join(config, "credential-sources.json"))
+    config, met = instance_name.inside(instance_dir, ("config",))
     candidates = []
     homes = {}
-    for name in FILES:
-        candidates += glob.glob(os.path.join(glob.escape(config), name))
-        candidates += glob.glob(os.path.join(glob.escape(config), "*", name))
+    if config is None:
+        unfollowed.add(met)
+    else:
+        if os.path.isfile(os.path.join(config, "credential-sources.json")):
+            registries.add(os.path.join(config, "credential-sources.json"))
+        try:
+            below = sorted(os.listdir(config))
+        except OSError:
+            below = []
+        for name in FILES:
+            candidates.append(os.path.join(config, name))
+            for entry in below:
+                # A real directory is scanned whatever its name; only a link is something to follow or not.
+                under = os.path.join(config, entry)
+                place, met = (instance_name.inside(config, (entry, name)) if os.path.islink(under)
+                              else instance_name.inside(under, (name,)))
+                if place is None:
+                    unfollowed.add(met)
+                else:
+                    candidates.append(place)
     for worker in workers:
         if type(worker.get("credential_home")) is str:
             for one in glob.glob(os.path.join(glob.escape(worker["credential_home"]), "credentials", "*", "*")):
@@ -225,9 +258,18 @@ def custody_faults(root, *, instances=None, extra_instances=()):
     """Every second copy of a shared-root account found in the known locations (see the module text)."""
     root = os.path.realpath(os.path.expanduser(str(root)))
     accounts = _shared_accounts(root)
-    faults, seen = [], set()
-    for instance_dir in _instance_dirs(instances_root() if instances is None else Path(instances), extra_instances):
-        registries, candidates, homes = _locations(instance_dir)
+    faults, seen, unfollowed = [], set(), set()
+    try:
+        homes_root = str(instances_root()) if instances is None else instance_name.real_directory(os.path.join(os.getcwd(), str(instances)))
+        if homes_root is None:
+            unfollowed.add(str(instances))
+    except instance_name.Refusal as refusal:
+        homes_root = None
+        faults.append(Fault(os.environ.get(INSTANCES_ROOT_ENV) or DEFAULT_INSTANCES_ROOT, "not followed",
+                            refusal.why + " Its instances were NOT scanned",
+                            "; ".join(label + ": " + line for label, line in refusal.exits)))
+    for instance_dir in _instance_dirs(homes_root, extra_instances, unfollowed):
+        registries, candidates, homes = _locations(instance_dir, unfollowed)
         for registry in registries:
             for entry in _registry_entries(registry):
                 path = entry["path"]
@@ -273,4 +315,11 @@ def custody_faults(root, *, instances=None, extra_instances=()):
                                else "; whether its attempt has ended is not recorded here")
                     fix = f"after the attempt has ended, rm -- {candidate}"
                 faults.append(Fault(candidate, "copy", detail, fix))
+    for met in sorted(unfollowed):
+        # 061 N3: NOT FOLLOWED AND NOT CLEAN. What is behind a retired name was not read, so it is not reported
+        # as free of copies; the installation there is scanned at its real directory.
+        faults.append(Fault(met, "not followed",
+                            "this known location leads through a retired name (`current` or a timestamp), which "
+                            "nothing follows (061), so what is behind it was NOT scanned for copies",
+                            "once nothing uses this path, remove it: rm -- " + shlex.quote(met)))
     return faults

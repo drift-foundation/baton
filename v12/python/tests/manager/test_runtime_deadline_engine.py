@@ -19,6 +19,7 @@ import uuid
 from baton_v12.worker_manager import (advance_deadline, deadline_cleanup_of,
     deadline_of, observe_deadline, request_runtime_start, runtime_lane)
 from baton_v12.worker_manager.oci import EnginePort, OciAdapter
+from . import scratch_fixture
 from .test_attempts import Agent
 from .test_lifecycle_composition import Lifecycle, POLICY, RETENTION, PROFILE, ADAPTER
 from .test_offers import NOW
@@ -114,7 +115,9 @@ class DeadlineDocker(Lifecycle, unittest.TestCase):
                       "policy_digest": POLICY, "adapter_digest": ADAPTER},
             assignment_roots=dict(roots), posture="execution", mounts=self.plan(roots),
             workspace_group=self.group, outputs=[], credential_delivery=delivery,
-            input_manifest_digest=self.input_digest, launch_delivery=self.launch(), interactive=True)
+            input_manifest_digest=self.input_digest, launch_delivery=self.launch(), interactive=True,
+            # 05R: the manager's own temp-space delivery; no execution start exists without it.
+            scratch_delivery=scratch_fixture.delivered(self, self.attempt))
         policy = {"policy_digest": POLICY, "policy_generation": 1, "duration_seconds": 1, "action": "cancel"}
         request_runtime_start(self.store, adapter, attempt_id=self.attempt, inputs=inputs, deadline_policy=policy)
         runtime_id = self.attempt_row()["runtime_id"]

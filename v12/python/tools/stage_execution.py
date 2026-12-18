@@ -51,7 +51,7 @@ from baton_v12.records import read_rows
 from baton_v12.worker_manager import source_boundary
 from baton_v12 import checkpoint_profiles
 from baton_v12.authority import MAX_SAFE_INTEGER, Authority, Refusal
-from baton_v12.contracts import ContractRefusal, digest, job_input_identity
+from baton_v12.contracts import ContractRefusal, MESSAGE_LIMIT, digest, job_input_identity
 from baton_v12.contracts.manifest import names_job_input
 from baton_v12.integration import (IntegrationStore, admit_accepted,
                                    continue_accepted, entries_of, lease_of, integration_profile,
@@ -272,6 +272,9 @@ DECLINE_CORRECTION = "decline"
 # point, and one tuple read before it exists is a module that cannot import.
 # `_held_judgments` compares the two sets so they cannot drift apart.
 _JUDGMENT_KINDS = ("verification", "review", "approval")
+# 05S round 6: the recorded cause of an integration attempt whose derived
+# result's judgment failed, and so what its FAILED Run says.
+JUDGMENT_FAILED = "failure reason unknown (judgment failed: %s)"
 _JUDGMENT_MEMBERS = ("worker_id", "deployment")
 # AND THE LAUNCH CONTRACT THEY REUSE. A judgment IS a review -- of a different
 # subject -- so these executions are configured under the accepted `review`
@@ -467,6 +470,20 @@ SEPARATION_CLASS = "provider-diverse"
 # How long the production Git runner waits for one bounded command. A profile
 # command that never returns is a serving loop that never ticks again.
 GIT_SECONDS = 300
+
+
+def _resume_exits(leave):
+    """Job 05K round 11: the two exits of a resume hold (cancel this Run,
+    then re-run its Job) AS DATA, in the one shape every refusal's exits have
+    (05L-D): `{label, command: <argv> | None, text}`. `leave` is
+    `account_identities.cancel_exit`'s answer; each complete command line it
+    quoted splits back into exactly the words it was built from, and a hold
+    that can print no command carries None and says why in `text`."""
+    import shlex
+    from baton_v12.job_manager import account_pause
+    from baton_v12.worker_manager.integration_retirement import _exit
+    return [_exit(one["label"], None if one["command"] is None else shlex.split(one["command"]), one["text"])
+            for one in account_pause.exits_of((), leave)[1:]]
 
 
 def _refuse(message, *, category="integrity", code="schema"):
@@ -1612,6 +1629,303 @@ class StageComposition:
             job_id=stage["job_id"], attempt_id=stage["attempt_id"],
             episode=stage["episode"])
 
+    def resume_document_for(self, stage, delivery, *, home_root=None, excluded=()):
+        """Job 05K: the best-effort resume decision an implementation or
+        design attempt is delivered beside its task (`provider-resume.json`),
+        journalled under the attempt first; `None` for every other role.
+        A review is always fresh. The source is the immediately preceding
+        episode of this stage (a correction, retry or owner continue), so a
+        replacement Run starts fresh; `home_root` is where its transcript is
+        proved."""
+        from baton_v12.job_manager import episodes
+        from baton_v12.worker_manager import session_continuity
+        if self.role not in session_continuity.ROLES or delivery is None:
+            return None
+        earlier = [one["attempt_id"] for one in episodes.episodes_of(self.deployment.jobs, stage["stage_id"])
+                   if one["episode"] < stage["episode"]]
+        # Review r3 F1: a Run whose stage and Job allowances were frozen
+        # before the resume allowance existed keeps them exactly, and so is
+        # never offered a resume its allowance could not also replace.
+        # Design K: nor is an attempt whose line could not be put back at a
+        # reviewed checkpoint if the resume failed (a first writer).
+        from baton_v12.job_manager import job_control
+        jobs, control, attempt_id = self.deployment.jobs, self.deployment.control, stage["attempt_id"]
+        frozen = None if job_control.resume_permitted(jobs, stage["job_id"]) else "allowance frozen before 05K"
+        if frozen is None and session_continuity.decision_of(control, attempt_id) is None:
+            frozen = session_continuity.unrestorable(control, attempt_id, self.deployment.generation_of(attempt_id))
+        if frozen is None and session_continuity.decision_of(control, attempt_id) is None:
+            # Round 9 (review r8 item 4): THE WRITER IS NAMED BEFORE IT DECIDES.
+            # This runs inside the attempt's host preparation window, in the
+            # manager process that holds it. A resume decided here and then
+            # interrupted by that manager's death is ended after the restart
+            # only behind proof that this process is gone
+            # (`resume_interrupted`), so an attempt whose preparing process
+            # cannot be named is never offered a resume.
+            from baton_v12.worker_manager import workspaces
+            process = manager_process()
+            standing = workspaces.standing_preparation(control, attempt_id)
+            if process is None or not standing:
+                frozen = "the preparing manager process could not be recorded"
+            for ordinal, _found in standing if process is not None else ():
+                session_continuity.record_preparer(control, attempt_id, ordinal, process)
+        # Review r4 F1: the Run's allowance for the one fresh successor is
+        # RESERVED before a resume is decided, so the walls already cover the
+        # successor this attempt may need; it is reconciled once at the ending.
+        return session_continuity.document_bytes(session_continuity.decide(
+            control, delivery=delivery, phase=self.role, names=earlier,
+            home_root=home_root, excluded=excluded, frozen=frozen,
+            reserve=lambda: job_control.reserve_resume(jobs, stage["job_id"], stage["stage_id"], attempt_id)))
+
+    def resume_interrupted(self, worker, stage):
+        """Round 9 (review r8 item 4; owner ruling 2026-12-16, split): END
+        the attempt whose resume was decided by a manager that died before it
+        started, so the next attempt runs fresh. `None` for every other
+        attempt, which this leaves exactly as it was. Round 10 (B2): when
+        the attempt IS such a resume but its writer is not proved ended, the
+        answer is the hold and its exits (`resume_unproved`), and nothing is
+        ended.
+
+        WHAT IS LEFT BY THAT DEATH: a journalled resume decision, a host
+        preparation window with neither a completion nor a release, a
+        partly composed input root, and no runtime -- none was ever asked
+        for. Nothing can continue that window (its writer is gone and an
+        input root is never completed by another process), so until Job 05T
+        the attempt is ended and its one fresh successor opened.
+
+        THE PROOF, all of it positive and none of it a deadline:
+
+          * the attempt NEVER STARTED: no runtime is attached and no
+            `runtime.start` was ever journalled, the same absence the
+            never-started settlement below proves again in its own
+            transaction. No container can exist, so the engine has nothing
+            to be asked;
+          * every standing window's WRITER IS ENDED: its recorded manager
+            process (`session_continuity.record_preparer`, named before it
+            decided) is not this process and the kernel does not show it
+            running (`manager_cessation`), and THIS process holds the
+            instance guard that manager held for its whole life
+            (`workspaces.held_manager_instance`), which the kernel gives to
+            one live manager only.
+
+        THE ENDING is existing owners' acts, each replayed from its record:
+        the manager's abandonment record ("resume discarded: interrupted by
+        restart"), the pre-attach fence and the never-started settlement
+        (the assignment ended at the Authority, the line writer revoked as
+        never-started so the line is back at the checkpoint it held, the
+        gate discharged), the dead writer's window closed, the episode ended
+        `resume-discarded` and the Run's reservation consumed. A cut
+        anywhere re-enters here from the abandonment record.
+
+        Answers the ending; the caller reports it and starts nothing."""
+        if self.role not in ("implementation", "design"):
+            return None
+        from baton_v12.job_manager import episodes, job_control
+        from baton_v12.worker_manager import session_continuity, workspaces
+        deployment = self.deployment
+        control, attempt_id = deployment.control, stage["attempt_id"]
+        decision = session_continuity.decision_of(control, attempt_id)
+        if decision is None or decision["mode"] != "resume":
+            return None
+        runtime = attempt_runtime_of(control, attempt_id)
+        held = session_continuity.abandoned_of(control, attempt_id)
+        if held is None:
+            standing = workspaces.standing_preparation(control, attempt_id)
+            if (runtime is None or runtime["runtime_id"] is not None or runtime["execution_runtime"] != "not-started"
+                    or not standing or workspaces.preparation_completed(control, attempt_id) is not None
+                    or worker._preparations.get(attempt_id) is not None):
+                return None
+            if (workspaces.held_manager_instance(worker.given["workspace_storage"]) is None
+                    or [ordinal for ordinal, _found in standing if manager_cessation(session_continuity.preparer_of(control, attempt_id, ordinal)) not in ("ended",)]):
+                return self.resume_unproved(stage)
+            held = session_continuity.abandon_interrupted(control, attempt_id)
+        elif held["reason"] != session_continuity.INTERRUPTED or runtime is None or runtime["runtime_id"] is not None:
+            return None
+        if runtime["execution_runtime"] == "not-started":
+            worker.fence_unstarted_attempt(stage, reason=held["declaration"])
+        settled = worker.settle_unstarted_attempt(stage)
+        workspaces.release_ceased_preparation(
+            control, worker.given["workspace_storage"], attempt_id,
+            f"{held['declaration']}: the manager process that was preparing attempt {attempt_id} is proved "
+            f"ended and the attempt never started")
+        ended = episodes.discard_resumed(deployment.jobs, control, stage_id=stage["stage_id"], attempt_id=attempt_id)
+        job_control.reconcile_resume(deployment.jobs, attempt_id, job_control.RESUME_CONSUMED)
+        return {"attempt_id": attempt_id, "outcome": review_driver.RESUME_DISCARDED,
+                "resume_discarded": held["reason"], "never_started": True,
+                "lines": settled["lines"], "episode": ended["episode"]}
+
+    def resume_unproved(self, stage):
+        """Round 10 (review r9 B2, owner decision A): THE HOLD OF A DECIDED
+        RESUME WHOSE PREPARING MANAGER IS NOT PROVED ENDED, with its exits.
+
+        The kernel proof is kept exactly: a writer recorded in another PID
+        namespace, a window with no recorded writer, a writer the kernel
+        still shows, or a manager without the instance guard proves nothing,
+        so nothing is ended here and the standing window is not taken over
+        (its owner refuses the start, `workspaces.admit_preparation`). What
+        this adds is that the hold is never a dead end: the two complete
+        installed commands that cancel THIS Run (`job cancel J --run R`) and
+        re-run its Job (`job replace-run J --expect-run R`), journalled once
+        as structured exits (`session_continuity.hold_unproved`) so status
+        and the TUI print each on its own line, and said by the refusal.
+
+        Answers `{"attempt_id", "held": True, "said"}`; the caller goes on to
+        the start, whose refusal `said` is appended to."""
+        from baton_v12.job_manager import account_pause, worker_lock
+        from baton_v12.worker_manager import session_continuity
+        from tools import account_identities
+        deployment, attempt_id = self.deployment, stage["attempt_id"]
+        leave = account_identities.cancel_exit(
+            deployment.jobs, worker_lock.selector_of(deployment.jobs), job_id=stage["job_id"], attempt_id=attempt_id,
+            worker_id=None, reason="the manager that was preparing this resume is not proved ended")
+        session_continuity.hold_unproved(deployment.control, attempt_id, _resume_exits(leave))
+        return {"attempt_id": attempt_id, "held": True, "said": (
+            "; this attempt's resume was decided by a manager process that is not proved ended, so the attempt is "
+            "held: it is neither started nor ended and its window is not taken over. To leave the hold, "
+            + account_pause.leave_said(leave))}
+
+    def naming_unjudged(self, stage, ending):
+        """`ending()`; its refusal at a proved resume's attribution judgement
+        (marked `unjudged` by its owner) is raised as `resume_unjudged`'s."""
+        try:
+            return ending()
+        except ContractRefusal as refused:
+            if getattr(refused, "unjudged", None) is not True:
+                raise
+            raise self.resume_unjudged(stage, refused) from refused
+
+    def resume_unjudged(self, stage, refused):
+        """Round 11 (review r10 item 9): the refusal of an ending that
+        stopped at a proved resume's ATTRIBUTION JUDGEMENT, with its exits.
+
+        The judgement could not be made, committed or verified, so the
+        ending stops there and is asked again on every tick. WHERE it
+        stopped is the refusal's own account (round 12, review r11): the
+        step before the observation refuses with nothing observed, the
+        frozen assessment refuses after the observation and the freeze, and
+        the words added here are true of both. A failure that passes (the journal could not be written) ends
+        there. One that does not (a judgement record that is not this
+        manager's own act) would otherwise hold the Run with nothing to run,
+        so the refusal carries the two complete Run-pinned commands every
+        resume hold has, as data (`exits`, journalled once for status by
+        `session_continuity.hold_unjudged`) and in its own words."""
+        from baton_v12.job_manager import account_pause, worker_lock
+        from baton_v12.worker_manager import session_continuity
+        deployment, attempt_id = self.deployment, stage["attempt_id"]
+        leave = account_identities.cancel_exit(
+            deployment.jobs, worker_lock.selector_of(deployment.jobs), job_id=stage["job_id"], attempt_id=attempt_id,
+            worker_id=None, reason="the model attribution of a resumed turn could not be judged")
+        exits = _resume_exits(leave)
+        session_continuity.hold_unjudged(deployment.control, attempt_id, exits)
+        said = ("; this resumed attempt's ending stops at its model attribution judgement and nothing of its result is "
+                "accepted without the committed, verified judgement; the manager asks again on every tick. To stop "
+                "instead, " + account_pause.leave_said(leave))
+        room = max(MESSAGE_LIMIT - len(said), 0)
+        message = refused.message if len(refused.message) <= room else refused.message[:max(room - 1, 0)] + "\u2026"
+        refusal = ContractRefusal(refused.category, refused.code, message + said, durable=refused.durable)
+        refusal.exits = exits
+        return refusal
+
+    def resume_abandoned(self, worker, stage, assignment):
+        """Job 05K (design K): finish the attempt whose failed resume this
+        manager abandoned, or `None` for every other attempt.
+
+        THE WHOLE OF A FAILED RESUME'S ENDING, and every step is an existing
+        owner's operation that replays:
+
+          1. THE DECLARATION. The manager's abandonment record
+             (`session_continuity.abandon`, journalled by the implementation
+             ending before anything of the answer was recorded) is declared
+             through the abandoned ending's own owner, `abandon_attempt`: the
+             generation is fenced, the exact runtime removed and proved
+             absent, its roots retained unread, and the quiescence gate the
+             fence installed discharged. Nothing is frozen, collected or
+             published.
+          2. THE RESTORE. `review_cycles.restore_abandoned_correction` proves
+             that committed abandonment and discharge, revokes the writer,
+             resets the checkout to the checkpoint the correction was based
+             on (validated before any write, proved clean afterwards) and
+             returns the line `correction-ready`.
+          3. THE EPISODE. `episodes.discard_resumed` ends this attempt's
+             episode `resume-discarded` -- only behind the completed restore
+             -- and the ordinary sweep opens exactly ONE fresh successor of
+             the same round over the restored line. The Run's reserved
+             allowance is consumed by it.
+
+        A cut anywhere re-enters here from the records: `conclude` asks this
+        first, before it looks for a terminal or a result, and a completed
+        restore is never repeated. A step that cannot finish yet refuses,
+        the registered ending stays owed and the next tick asks again; the
+        episode is not ended and no successor is opened over a line that is
+        not proved restored.
+        """
+        if self.role not in ("implementation", "design"):
+            return None
+        from baton_v12.job_manager import episodes, job_control
+        from baton_v12.worker_manager import session_continuity
+        deployment = self.deployment
+        control, attempt_id = deployment.control, stage["attempt_id"]
+        held = session_continuity.abandoned_of(control, attempt_id)
+        if held is None:
+            return None
+        generation = assignment["generation"]
+        restored = review_cycles.abandoned_correction_of(control, attempt_id=attempt_id, generation=generation)
+        if restored is None:
+            try:
+                worker.abandon_attempt(attempt_id=attempt_id, reason=held["declaration"], stage=stage)
+                restored = self._line_restored(attempt_id, generation)
+            except (ContractRefusal, checkpoint_profiles.ProfileRefusal) as refused:
+                # A profile's own refusal (the reset or its validation failed)
+                # is a condition of this recovery like the manager's are: the
+                # same sentence, the same retry, the same exit.
+                contract = isinstance(refused, ContractRefusal)
+                from baton_v12.job_manager import account_pause, worker_lock
+                leave = account_identities.cancel_exit(
+                    deployment.jobs, worker_lock.selector_of(deployment.jobs), job_id=stage["job_id"], attempt_id=attempt_id,
+                    worker_id=None, reason="the line of a discarded resume could not be restored")
+                # The exits travel STRUCTURED (status and the TUI print each
+                # command verbatim); the sentence below only repeats them.
+                session_continuity.hold_restore(control, attempt_id, _resume_exits(leave))
+                raise ContractRefusal(
+                    refused.category if contract else "refused", refused.code if contract else "precondition",
+                    f"{held['declaration']}: attempt {attempt_id!r} is not yet ended and its line is not "
+                    f"yet restored, so no fresh attempt is started ({refused.message if contract else refused}). "
+                    f"Nothing to run: the manager retries this on every tick. To stop instead, "
+                    + (account_pause.leave_said(leave) if leave.get("cancel") else self.correction_exit_for(stage)),
+                    durable=contract and refused.durable) from None
+        ended = episodes.discard_resumed(deployment.jobs, control, stage_id=stage["stage_id"], attempt_id=attempt_id)
+        job_control.reconcile_resume(deployment.jobs, attempt_id, job_control.RESUME_CONSUMED)
+        return {"attempt_id": attempt_id, "outcome": review_driver.RESUME_DISCARDED,
+                "resume_discarded": held["reason"], "restored": restored["operation_id"],
+                "checkpoint_id": restored["checkpoint_id"], "episode": ended["episode"]}
+
+    def _line_restored(self, attempt_id, generation):
+        """The abandoned correction's completed restore, performed by its
+        existing owner and by nothing else.
+
+        `restore_abandoned_correction` holds a restoration whose execution
+        was claimed and never completed -- a manager that died inside it, or
+        a reset that failed half way -- until that execution is POSITIVELY
+        settled. `settle_restoration_execution` is that owner's own
+        settlement (the kernel's answer that no executor lives, every
+        recorded launch ended, the retained checkpoint still the one the
+        recovery is about); behind it the restore is asked ONCE more and
+        takes the next execution through its ordinary admission. A
+        settlement that refuses leaves the restore's own refusal standing.
+        """
+        deployment = self.deployment
+        operands = dict(attempt_id=attempt_id, generation=generation, profile=deployment.profile,
+                        launcher=restoration_launcher, cessation=restoration_cessation())
+        try:
+            return review_cycles.restore_abandoned_correction(
+                deployment.control, retention_policy_digest=deployment.retention_policy_digest, **operands)
+        except ContractRefusal as held:
+            try:
+                review_cycles.settle_restoration_execution(deployment.control, **operands)
+            except ContractRefusal:
+                raise held from None
+        return review_cycles.restore_abandoned_correction(
+            deployment.control, retention_policy_digest=deployment.retention_policy_digest, **operands)
+
     def correction_exit_for(self, stage):
         """Job 05H: the exit every correction-delivery refusal names, filled
         in for this stage's Job and Run: `job cancel <J> --reason <reason>`,
@@ -2169,7 +2483,9 @@ class StageComposition:
             ending.settle_ending(deployment.jobs, stage, assignment=assignment, evidence=self._evidence(retired, None, discharge))
             return retired
         if self.role in ("implementation", "design"):
-            answered = review_driver.end_implementation(
+            # Job 05K round 11: an ending stopped at a proved resume's
+            # attribution judgement names the owner's exits (`resume_unjudged`).
+            answered = self.naming_unjudged(stage, lambda: review_driver.end_implementation(
                 deployment.control, worker.port, context["adapter"],
                 deployment.publication_for(assignment["participant"]),
                 # THE SEAM IS THE PRODUCER'S OWN SESSION, exactly as the
@@ -2199,7 +2515,12 @@ class StageComposition:
                 # from its manager/Authority owner, so anything supplied here
                 # would be the deployment asserting what the result proves.
                 proposal=None,
-                verifier=getattr(deployment, "private_verifier", None))
+                verifier=getattr(deployment, "private_verifier", None)))
+            if answered.get("outcome") == review_driver.RESUME_DISCARDED:
+                # Job 05K (design K): the ending stopped at a failed resume,
+                # with its abandonment record journalled and nothing else
+                # recorded. Everything that follows is `resume_abandoned`'s.
+                return self.resume_abandoned(worker, stage, assignment)
         elif capable and (
                 native_handoffs.was_asked(deployment.control, attempt_id)
                 or native_handoffs.declares_response(
@@ -2533,6 +2854,12 @@ class StageComposition:
                     f"receipt for it; an ending is acknowledged after its "
                     f"gate is discharged, not instead of it",
                     category="refused", code="precondition")
+        if self.role in ("implementation", "design"):
+            # Job 05K (review r4 F1): the allowance reserved for a resume
+            # that was KEPT is released here, exactly once. A resume that
+            # failed never reaches this line: `resume_abandoned` consumes it.
+            from baton_v12.job_manager import job_control
+            job_control.reconcile_resume(self.deployment.jobs, stage["attempt_id"], job_control.RESUME_RELEASED)
         ending.settle_ending(self.deployment.jobs, stage,
                              assignment=assignment,
                              evidence=self._evidence(answered, routed,
@@ -3621,8 +3948,9 @@ class Integration:
                 self._retire_direct(stage)
         return answered
 
-    def _direct_retirement_port(self, stage):
-        delivery, assignment = self._published(stage)
+    def _direct_retirement_port(self, stage, granted=None):
+        """`granted` (05R round 7c) is the coordinator's own lease, for an attempt whose delivery cannot be adopted."""
+        assignment = granted or self._published(stage)[1]
         if assignment is None:
             return None
         port = self.port_for(stage)
@@ -3634,6 +3962,30 @@ class Integration:
             port = self._constructed(stage, None, line_id=line["line_id"],
                 proposal_id=entry["proposal_id"], canonical_target_id=assignment["canonical_target_id"])
         return port
+
+    def _grant(self, stage):
+        """05R round 8: THE GRANT OF AN ACT THAT READS NO DELIVERY (the start's
+        reconciler, 05J's measurement and stop, a cancellation's fence, the
+        owner's ending), and ONE RULE for it. It is the assignment the
+        attempt's delivery publishes. A delivery that cannot be adopted, that
+        cannot be read, or that publishes no assignment is one case: the
+        grant is then the coordinator's own lease of this attempt. Answers
+        (the grant or None, why the delivery gave none or None)."""
+        from baton_v12.integration.queue import lease_for
+        try:
+            published, cause = self._published(stage)[1], "its delivery publishes no assignment"
+        except (ContractRefusal, OSError) as unread:
+            published, cause = None, getattr(unread, "message", None) or f"{type(unread).__name__}: {unread}"
+        if published is not None:
+            return published, None
+        job_id = _bound_id(self.deployment, stage)
+        target = _global(self.deployment, "canonical_target_id", "canonical target") if job_id is None else self.deployment.target_for(job_id)
+        return lease_for(self.deployment.integration, target, stage["attempt_id"]), cause
+
+    def _reconciling_port(self, stage):
+        """The port of such an act, over `_grant`; None for an attempt the coordinator granted nothing."""
+        granted = self._grant(stage)[0]
+        return None if granted is None else self._direct_retirement_port(stage, granted)
 
     def _retire_direct(self, stage):
         port = self._direct_retirement_port(stage)
@@ -3656,7 +4008,7 @@ class Integration:
         """
         if _prepares(self.deployment.given):
             return None
-        port = self._direct_retirement_port(stage)
+        port = self._reconciling_port(stage)
         if port is None:
             return None
         # Round 3: the reconciler's own answer, whole (`execution_runtime` is what the
@@ -3667,7 +4019,7 @@ class Integration:
         """Round 2 (C-b): the Authority fence of this integration attempt's cancellation, taken before it is journalled locally."""
         if _prepares(self.deployment.given):
             return None
-        port = self._direct_retirement_port(stage)
+        port = self._reconciling_port(stage)
         return None if port is None else port.fence_cancellation(stage["attempt_id"], reason)
 
     def resolve_start(self, stage):
@@ -3681,7 +4033,7 @@ class Integration:
             from baton_v12.worker_manager.integration_retirement import _refusal
             said, exits = owner_settlement._managed_recovery(stage, self.deployment.control, self._installed())
             raise _refusal("refused", "precondition", "a managed integration has no direct integration start to settle: " + said, exits)
-        port = self._direct_retirement_port(stage)
+        port = self._reconciling_port(stage)
         if port is None:
             from baton_v12.worker_manager.integration_retirement import _refusal, _remediation_exits
             raise _refusal("refused", "precondition", "this integration attempt has no published grant, so it submitted no start to settle"
@@ -3692,9 +4044,12 @@ class Integration:
         """Owner-selected ending, reconstructed from the exact retained grant."""
         if _prepares(self.deployment.given):
             return None
-        port = self._direct_retirement_port(stage)
-        if port is None:
+        granted, cause = self._grant(stage)
+        if granted is None:
             return None
+        port = self._direct_retirement_port(stage, granted)
+        if cause is not None:
+            return self._end_unadopted(stage, port, cause)
         row = attempt_runtime_of(self.deployment.control, stage["attempt_id"])
         if row["cleanup"] not in ("retained", "complete") and row["execution_runtime"] != "not-started":
             # 05L-D: Docker is asked first, by the start's journalled name, so the
@@ -3707,6 +4062,43 @@ class Integration:
                     _exit("inspect", [port.engine, "inspect", current["runtime_id"]], "inspect the exact runtime"),
                     _exit("stop", [port.engine, "stop", current["runtime_id"]], "stop the exact runtime")])
         return port.end_stopped(stage["attempt_id"], retention_policy_digest=self.deployment.retention_policy_digest, job_id=stage["job_id"])
+
+    def _end_unadopted(self, stage, port, cause):
+        """05R round 7c: THE OWNER'S ENDING OF AN ATTEMPT WHOSE DELIVERY GAVE NO GRANT
+        (`_grant`: it cannot be adopted or read, or publishes none; `port` is over the lease).
+
+        No dead end, and Docker decides: the start's reconciler asks Docker
+        for this attempt's container by its journalled name (05L-D, the one
+        mechanism). Stopped or gone, no writer remains and the attempt is
+        ended (`end_stopped`, which says what that ending is). Running, or
+        Docker not answering, the refusal carries the inspection by that
+        name, the removal of the exact recorded id, and this same ending to
+        repeat.
+        """
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import attempts, oci
+        from baton_v12.worker_manager.integration_retirement import BATON, _exit, _exits_of, _refusal
+        attempt = stage["attempt_id"]
+        row = attempts._require_attempt(self.deployment.control, attempt)
+
+        def unconfirmed(said, held=()):
+            # Round 8: read AFTER the reconciliation, so the first refusal already names the id it attached.
+            row = attempts._require_attempt(self.deployment.control, attempt)
+            name = oci._runtime_name(attempts._start_operation_id(row))
+            raise _refusal("refused", "precondition", f"Docker did not confirm that this attempt's container is stopped or gone ({said[:600]}), "
+                           "so the attempt is not ended. Once Docker shows it stopped or gone, repeat the same ending", [
+                *(held or [_exit("inspect", [port.engine, "inspect", name], "ask Docker about this attempt's container, by its journalled name")]),
+                *([] if row["runtime_id"] is None else [_exit("remove", [port.engine, "rm", "--force", row["runtime_id"]], "remove this attempt's exact container")]),
+                *temp_space_ledger.integration_exits(self.deployment.jobs, attempt)])
+
+        if row["cleanup"] not in ("retained", "complete"):
+            try:
+                port.reconcile_start(attempt, installed=self._installed(), job_id=stage["job_id"])
+            except ContractRefusal as unasked:
+                unconfirmed(unasked.message, [one for one in _exits_of(unasked) if (one.get("command") or [None])[0] != BATON])
+            if attempt_runtime_of(self.deployment.control, attempt)["execution_runtime"] not in ("not-started", "quiescent", "destroyed"):
+                unconfirmed("it is still running")
+        return port.end_stopped(attempt, retention_policy_digest=self.deployment.retention_policy_digest, job_id=stage["job_id"], unadopted=cause)
 
     def managed(self, stage, job):
         from . import integration_worker, integration_placement
@@ -3811,7 +4203,17 @@ class Integration:
                                       "content_digest": preparation["collected"]["manifest_digest"]})
             if profile.revision(target, reference) != result["target_revision"]:
                 _refuse("the dedicated target changed before the managed apply start")
-        answered = active.poll(stage, job)
+        try:
+            answered = active.poll(stage, job)
+        except ContractRefusal as refused:
+            # 05R: an apply the manager stopped over its temp space answers
+            # nothing, so every poll of it is refused; the refusal names the
+            # owner's exit, as its own member (`settle_failed_apply`).
+            if not self.stopped_apply(stage):
+                raise
+            raise integration_worker.with_exits(
+                refused, deployment.jobs, attempt, "This is a managed apply: its lease and its capacity are kept until it is "
+                "settled as failed, which proves its runtime gone and nothing published.") from refused
         if answered is None:
             return {"outcome": "pending"}
         if not answered["succeeded"]:
@@ -3850,6 +4252,149 @@ class Integration:
         discharge_quiescence_gate(self.deployment.control, worker.port, attempt_id=attempt,
                                   retention_policy_digest=worker.given["retention_policy_digest"])
         begin_integration_ending(self.deployment.jobs, orchestration_id="integration:" + attempt, reason="managed integration settled")
+
+    def enforce_temp_space(self, stage):
+        """05R: THE SERVING READ'S MEASUREMENT AND STOP OF A DIRECT INTEGRATION
+        ATTEMPT, by 05J's own function over the port's stores (the one
+        `IntegrationRuntimePort.refresh` runs first too). Answers None, or the
+        refusal the measurement or the stop raised, for the read to raise once
+        its reconciliation was still made.
+
+        Round 8: IT READS NO DELIVERY (`_grant`), so an attempt whose delivery
+        cannot be read is measured and, failed, stopped like any other. What
+        fails such an attempt, and what answers anything else this raises (a
+        store error, an I/O error), is the sweep's one per-attempt boundary
+        (`projection.unserved`), not a catch here."""
+        try:
+            port = self._reconciling_port(stage)
+            if port is not None:
+                port.temp_space_enforced(stage["attempt_id"])
+        except ContractRefusal as refused:
+            return refused
+        return None
+
+    def fence_failed(self, stage):
+        """05R: HOLD THE GRANT OF A DIRECT INTEGRATOR THE MANAGER STOPPED OVER
+        ITS TEMP SPACE, on the serving read that stopped it. Answers None, or
+        one sentence saying why the hold could not be made this time (it is
+        asked again on every read, and `end_stopped` makes it before it ends
+        anything). Never raises: it must not replace the read's own answer.
+
+        ONE JOB-STORE READ for an attempt that did not fail; a failed one is
+        answered by its port, reconstructed from the retained grant."""
+        import sqlite3
+        from baton_v12.job_manager import temp_space_ledger
+        try:
+            if _prepares(self.deployment.given) or not stage.get("attempt_id") \
+                    or temp_space_ledger.failure_of(self.deployment.jobs, stage["attempt_id"]) is None:
+                return None
+            port = self._direct_retirement_port(stage)
+            return None if port is None else port.temp_space_fenced(stage)
+        except (ContractRefusal, OSError, sqlite3.Error) as unfinished:
+            return getattr(unfinished, "message", None) or str(unfinished) or type(unfinished).__name__
+
+    def stopped_apply(self, stage):
+        """05R: whether this stage's attempt is a MANAGED APPLY THE MANAGER
+        FAILED ON ITS TEMP SPACE (the Job store's own terminal row): the one
+        managed attempt the owner's ending command settles
+        (`settle_failed_apply`)."""
+        from baton_v12.job_manager import temp_space_ledger
+        if not _prepares(self.deployment.given) or not stage.get("attempt_id"):
+            return False
+        try:
+            return temp_space_ledger.failure_of(self.deployment.jobs, stage["attempt_id"]) is not None
+        except ContractRefusal:
+            return False  # an id no reservation was ever made under
+
+    def settle_failed_apply(self, stage):
+        """05R: THE FAILURE SETTLEMENT OF A MANAGED APPLY THE MANAGER STOPPED
+        OVER ITS TEMP SPACE, as one step of the owner's ordinary stopped-Run
+        settlement (`run settle-attempt`, the command status prints for it).
+        Answers the settled failed account, or None when this stage has
+        nothing of the kind (a direct integration, or no temp-space failure).
+
+        WHY IT EXISTS (review r1, finding 3). Such an apply answered nothing:
+        it has no collected report, so `apply_managed`'s own failure branch
+        never ran, its `managed-lease` stayed live on the target and its
+        capacity root stayed open -- and the owner's settlement, having
+        retired the stopped runtime, was then refused the release for ever
+        (`integration_capacity.releasable`).
+
+        WHAT IT PROVES BEFORE IT RELEASES ANYTHING, each from an owner's own
+        record: CESSATION (the control store records this exact runtime
+        destroyed; the caller's settlement has just retired it) and the
+        manager's final measurement (`_stopped_over_temp_space`); NO PUBLICATION (the
+        coordinator holds no apply publication for this result -- its intent
+        is journalled before any target effect, so its absence behind a
+        destroyed runtime is the proof the target was not touched; one that
+        exists is refused for inspection and the lease stays held).
+
+        THEN, IN ORDER, AND EVERY STEP REPLAYS: the entry is refused under
+        its own live grant (the lease ends `entry-refused`, the target stays
+        open for the next entry), the apply member is ended `failed` behind
+        the destroyed runtime, and the failed account is retained and the
+        root's capacity released (`settle_failed_integration`). A pass cut
+        anywhere resumes from the records when the same command is run again."""
+        deployment, attempt = self.deployment, stage["attempt_id"]
+        if not self.stopped_apply(stage):
+            return None
+        from baton_v12.integration import queue
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.job_manager.integration_capacity import (
+            integration_capacity_of, end_integration_execution, settle_failed_integration)
+
+        failure = temp_space_ledger.failure_of(deployment.jobs, attempt)
+        result_id, entry_id, lease_id = "integration:" + attempt, "managed-entry:" + attempt, "managed-lease:" + attempt
+        member = next((one for one in integration_capacity_of(deployment.jobs, result_id)["members"] if one["phase"] == "apply"), None)
+        if member is None or member["state"] == "planned" or member["execution_attempt_id"] != attempt:
+            return None
+        runtime = attempt_runtime_of(deployment.control, attempt)
+        # Round 3 (G3): "run this settlement again" IS A COMMAND, so it is
+        # printed whole (the owner's ending, naming this instance), or the
+        # refusal says that no supported command exists for this store.
+        #
+        # Round 4 (G3a): AND IT IS CARRIED AS THE REFUSAL'S `exits`, as argv,
+        # beside the sentence -- as is the statement that no supported
+        # command settles the two cases below it. `temp_space_ledger.refused`
+        # raises every one of them, so none is prose alone.
+        ending = temp_space_ledger.integration_exits(deployment.jobs, attempt)
+        again = temp_space_ledger.integration_exit_said(ending)
+        if runtime is None or runtime["execution_runtime"] != "destroyed":
+            raise temp_space_ledger.refused(
+                "refused", "precondition",
+                f"managed apply {attempt} failed on its temp space and its runtime is recorded "
+                f"{None if runtime is None else runtime['execution_runtime']}, not destroyed; its lease and its "
+                f"capacity are kept until the owner's ending has retired it. {again}", ending)
+        verdict = temp_space_ledger.verdict_of(deployment.jobs, attempt)
+        if verdict is None:
+            raise temp_space_ledger.refused(
+                "refused", "precondition",
+                f"managed apply {attempt} failed on its temp space and its final measurement is not recorded "
+                f"yet; its lease and its capacity are kept. {again}", ending)
+        if reconciliation.publication_of(deployment.integration, result_id, "apply") is not None:
+            none = "No supported command settles this: inspect the target and the retained publication"
+            raise temp_space_ledger.refused(
+                "refused", "precondition",
+                f"managed apply {attempt} failed on its temp space and has a target publication, so its lease "
+                f"is kept and the target stays fenced until it is inspected. " + none, temp_space_ledger.no_command_exits(none))
+        granted = queue.lease_of(deployment.integration, lease_id)
+        if granted is None:
+            none = "No supported command settles this"
+            raise temp_space_ledger.refused(
+                "refused", "precondition",
+                f"managed apply {attempt} has no lease record, so there is nothing to prove its target entry "
+                f"by. " + none, temp_space_ledger.no_command_exits(none + ": the apply has no lease record to prove its target entry by"))
+        if granted["state"] != "released":
+            queue.refuse_entry(deployment.integration, settlement={
+                "reason": "managed apply failed",
+                "detail": {"temp_space": {"classification": failure["classification"], "source": failure["source"],
+                                          "verdict": verdict}, "runtime_id": runtime["runtime_id"]}},
+                **{name: granted[name] for name in ("canonical_target_id", "entry_id", "lease_id", "fence")})
+        if member["state"] != "ended":
+            end_integration_execution(deployment.jobs, deployment.control, execution_attempt_id=attempt,
+                                      outcome="failed", exclusion="runtime-destroyed")
+        return settle_failed_integration(deployment.jobs, deployment.control, orchestration_id=result_id, phase="apply",
+                                         coordinator=deployment.integration)
 
     def _run(self, stage, job):
         deployment = self.deployment
@@ -4019,6 +4564,15 @@ class Integration:
             # hold `admit_accepted` has always owned is what answers a marker
             # this execution does not have.
             port.refresh(stage["attempt_id"])
+            # 05R: THE TEMP-SPACE RECORD IS ASKED BEFORE ANY SETTLEMENT OR
+            # REPLAY OF ONE. Both operations below can settle this attempt's
+            # result (the receipt, the target finalization, the lease
+            # release), and neither may do so for an integrator the manager
+            # recorded failed, whose usage is unresolved, or whose writer has
+            # ceased without a durable final measurement that says `within`
+            # (taken here, unpaced, when the store has none). The refusal
+            # leaves the grant LIVE, or held: the target stays fenced.
+            port.temp_space_gate(stage, "settling or publishing its integration result")
             if port.may_continue(assignment, delivery):
                 return continue_accepted(
                     deployment.integration, control, deployment.jobs,
@@ -4239,6 +4793,17 @@ class Integration:
                     deployment.sessions["approval"],
                     result_id=held["result_id"])
             except ContractRefusal as pending:
+                # 05S round 7 (owner 2026-12-17): A RESULT WHOSE JUDGING IS
+                # GIVEN UP IS HELD, and this integration with it: the answer a
+                # result that cannot go on already gets, so the stage reads
+                # exceptional and its Run FAILED with this cause and the exits
+                # every FAILED Run has. THE DECISION IS NOT MADE HERE and is
+                # not read from the refusal: it is `judgment_given_up`, the
+                # same read the stage's own observation and status make.
+                given_up = judgment_given_up(deployment.given, deployment.control, held["result_id"], deployment.jobs)
+                if given_up is not None:
+                    return {"outcome": "held", "entry": None, "assignment": None,
+                            "observed": {"reason": JUDGMENT_FAILED % given_up}}
                 return {"outcome": "pending", "entry": None,
                         "assignment": None,
                         "observed": {"result_id": held["result_id"],
@@ -4320,6 +4885,13 @@ class Integration:
             # DIRECT branch's own first-tick answer. A reconciled import also
             # has no delivery, which is why the two are told apart above by the
             # coordinator's own custody record rather than by this absence.
+            #
+            # 05R round 8: AND A MISSING ASSIGNMENT IS AN UNREADABLE ONE once a
+            # runtime of the attempt may be running. It is refused here as an
+            # unadoptable delivery is, so the sweep's one per-attempt boundary
+            # fails the attempt the same way (`projection.unserved`).
+            if row["execution_runtime"] not in single_worker.TempSpaceEnforcement._TEMP_NO_WRITER:
+                _refuse("its delivery publishes no assignment", category="refused", code="precondition")
             return account
         profile = deployment.integration_profile
         expected = {"canonical_target_id": target_id,
@@ -4460,6 +5032,13 @@ class Integration:
         if held["state"] in ("held", "blocked"):
             document["state"] = "held"
             return account
+        if held["state"] == "published":
+            # 05S round 7: a published result whose judging is given up is
+            # held, and says why. The one read the tick makes too.
+            given_up = judgment_given_up(deployment.given, deployment.control, result_id, deployment.jobs)
+            if given_up is not None:
+                document["state"], document["judgment_failed"] = "held", JUDGMENT_FAILED % given_up
+                return account
         if held["state"] != "imported":
             # prepared, awaiting-evidence, published or authorized: real work
             # is in flight and no completion is claimable.
@@ -4708,6 +5287,21 @@ class _PerJobPublication:
 
     publish = _refuse_selection
     published_of = _refuse_selection
+
+
+class Unattributed(str):
+    """05S round 4 (T2): why a never-started judgment's reservation stays
+    held when retained dispatches could not be identified: the reservation's
+    OWN cause (this text: no identified dispatch composes it), carrying
+    `unattributed`, EVERY such dispatch as {"place", "cause"}. None of them is
+    said to be this attempt's -- that is what could not be read -- and none
+    is dropped: the recovery journals the list beside the cause
+    (`temp_space_ledger.unstarted_refused`) and status prints all of it."""
+
+    def __new__(cls, why, unattributed):
+        held = super().__new__(cls, why)
+        held.unattributed = [dict(one) for one in unattributed]
+        return held
 
 
 class StageDeployment:
@@ -5376,23 +5970,30 @@ class StageDeployment:
         if preparing and pending != source:
             os.rename(pending, source)
         answers = {}
+        def unsettled(execution):
+            state = attempt_runtime_of(self.control, execution.intent["attempt_id"])
+            return state is not None and state["runtime_id"] is not None and state["cleanup"] not in ("complete", "retained")
+
         for kind, one in configured.items():
-            key = (result_id, kind)
-            if key not in self.judges:
-                self.judges[key] = single_worker.JudgmentExecution(
-                    one["deployment"], self.control, self.authority,
-                    self.judgment_providers[one["worker_id"]], worker_id=one["worker_id"],
-                    subject=dict(subject, kind=kind), source=source, engine_run=self._engine_run, clock=self.judgment_clock,
-                    # W156162: THE SAME NARROW READER the pooled workers and the
-                    # integration port are composed with. A derived judgment
-                    # runs a real container over a real candidate, and it was
-                    # the one execution in this deployment that received no Job
-                    # context at all.
-                    execution_context=single_worker.job_execution_reader(self.jobs),
-                    # 05U: a judge takes no pool reservation, so its fresh admission and its delivery are gated here.
-                    admission_gate=account_identities.gate(self.jobs, one["deployment"], worker_id=one["worker_id"],
-                                                           role="derived-result judgment"))
-            answers[kind] = self.judges[key].poll()
+            execution = self._judge(result_id, kind, one, subject, source)
+            try:
+                answers[kind] = execution.poll()
+            except ContractRefusal:
+                if single_worker.judgment_failure(self.control, one["deployment"], execution.subject, execution.intent["attempt_id"], self.jobs) is None:
+                    raise                                   # a wait: this judge is asked again
+                # 05S round 7: ONE GIVEN-UP JUDGMENT GIVES THE RESULT'S JUDGING
+                # UP. No further judge is started. One that already has a
+                # runtime is polled to its own settled ending first, so no
+                # runtime is left behind with nobody to end it; whoever asked
+                # reads `judgment_given_up`, which waits for that too.
+                for other, served in configured.items():
+                    another = self._judge(result_id, other, served, subject, source)
+                    if other != kind and unsettled(another):
+                        try:
+                            another.poll()
+                        except ContractRefusal:
+                            pass
+                raise
         if any(answer is None for answer in answers.values()):
             _refuse("the derived candidate awaits its configured judges' frozen reports",
                     category="refused", code="precondition")
@@ -5414,6 +6015,173 @@ class StageDeployment:
                 self.sessions[kind].approve(dict(operands, approval_id=evidence_id, disposition="approved",
                                                  policy_generation=subject["policy_generation"]))
         return answers
+
+    def _judge(self, result_id, kind, one, subject, source):
+        """ONE configured judge's execution over one dispatched subject,
+        composed once per (result, kind) and held for this process.
+
+        05S: ONE COMPOSITION, TWO CALLERS. `judge_result` polls it; the
+        temp-space recovery of a never-started judgment (`fenced_judgments`)
+        composes THE SAME execution from the retained dispatch after a
+        restart, so the attempt identity it derives is the one the first
+        dispatch reserved under -- an identity derived from the subject, the
+        worker and its configuration, never read from a row."""
+        key = (result_id, kind)
+        if key not in self.judges:
+            self.judges[key] = single_worker.JudgmentExecution(
+                one["deployment"], self.control, self.authority,
+                self.judgment_providers[one["worker_id"]], worker_id=one["worker_id"],
+                subject=dict(subject, kind=kind), source=source, engine_run=self._engine_run, clock=self.judgment_clock,
+                # W156162: THE SAME NARROW READER the pooled workers and the
+                # integration port are composed with. A derived judgment
+                # runs a real container over a real candidate, and it was
+                # the one execution in this deployment that received no Job
+                # context at all.
+                execution_context=single_worker.job_execution_reader(self.jobs),
+                # 05U: a judge takes no pool reservation, so its fresh admission and its delivery are gated here.
+                admission_gate=account_identities.gate(self.jobs, one["deployment"], worker_id=one["worker_id"],
+                                                       role="derived-result judgment"))
+        return self.judges[key]
+
+    def judgment_given_up(self, result_id):
+        return judgment_given_up(self.given, self.control, result_id, self.jobs)
+
+    # 05S: a retained dispatch document is read whole or not at all.
+    _MAX_DISPATCH_BYTES = 16 * 1024 ** 2
+
+    def fenced_judgments(self, wanted):
+        """05S (review r5 finding 3): THE JUDGMENT EXECUTIONS AMONG `wanted`
+        (attempt ids) THAT NOBODY WILL START AGAIN, recomposed from this
+        deployment's own retained dispatches. Answers two maps: {attempt id:
+        (execution, reason)} for those it can end, and {attempt id: why} for
+        those IT CANNOT RECOMPOSE, so a reservation it must leave held is
+        reported with its cause instead of skipped.
+
+        WHY A RECOMPOSITION. A derived judgment has no stage row and no
+        scheduler allocation; the only thing that ever drove it is
+        `judge_result`, re-entered while its Job's integration stage is
+        live. Ending it needs the judge's OWN composition (its participant's
+        session, its claimed offer, its configuration): no pool worker can
+        describe an attempt it was not claimed against. After a restart that
+        composition exists nowhere -- so it is rebuilt here from what the
+        first dispatch left on disk (`result-judgments/<result>/subject.json`,
+        pinned before any judge was composed) and the configuration, exactly
+        as `judge_result` builds it (`_judge`).
+
+        WHO IS OVER, POSITIVELY. Only a dispatch whose judged Job is FENCED
+        (cancelled, or past its deadline): the manager drives nothing of a
+        fenced Job again, so no poll will start this judge. A Job that is
+        still live keeps its judges -- a never-started one of those is about
+        to be started by its own poll, and is in neither map. Neither age
+        nor a missing runtime decides anything.
+
+        WHAT CANNOT BE RECOMPOSED. The identity covers the judge's worker,
+        participant, profile, policy and input, so a judge reconfigured since
+        (an upgrade does it) no longer composes the attempt that reserved."""
+        from baton_v12.job_manager import cancellation
+        wanted = {one for one in wanted if one.startswith("judgment-")}
+        found, kept, known = {}, {}, set()
+        root = os.path.join(self.given["state_root"], "result-judgments")
+        # A dispatch that could not be read, or whose identity could not be
+        # derived, names no attempt -- and delays no other (S1). Round 4 (T2):
+        # EVERY ONE IS KEPT, its path and its own cause ({"place", "cause"}),
+        # AND NONE IS ATTRIBUTED: which attempt it was dispatched for is
+        # exactly what could not be read. Each reservation no readable dispatch
+        # composes is held with the whole list beside its own cause
+        # (`Unattributed`), never with one of them as its own.
+        # The directory itself unreadable is the caller's, for every one of them.
+        unread = []
+        try:
+            names = sorted(os.listdir(root)) if wanted else ()
+        except FileNotFoundError:
+            names = ()
+        for name in names:
+            home = os.path.join(root, name)
+            place = os.path.join(home, "subject.json")
+            try:
+                subject = self._dispatched_subject(place)
+                if subject is None:
+                    continue
+                if digest(subject["result_id"])[7:] != name:
+                    _refuse("it records another result than its directory names", category="integrity", code="schema")
+                executions = dict(self.judgment_executions(subject["job_id"]) or {})
+            except Exception as failure:                   # noqa: BLE001 -- kept as the cause below
+                unread.append({"place": place, "cause": single_worker.failure_cause(failure)})
+                continue
+            job_id, source = subject["job_id"], os.path.join(home, "source")
+            for kind, one in executions.items():
+                # 05S round 3 (S1): THE IDENTITY IS DERIVED INSIDE THIS
+                # DISPATCH'S OWN ISOLATION. It digests the whole retained
+                # subject, so a document `digest` refuses (a floating-point
+                # policy generation does it) names no attempt at all: that is
+                # this dispatch's cause, kept like one that could not be
+                # read, and every other dispatch is still answered on this pass.
+                try:
+                    attempt_id = "judgment-" + single_worker.judgment_identity(one["deployment"], dict(subject, kind=kind), one["worker_id"])
+                except Exception as failure:               # noqa: BLE001 -- kept as the cause below
+                    unread.append({"place": place, "cause": f"the attempt identity of its {kind} judgment could not be derived: "
+                                                            f"{single_worker.failure_cause(failure)}"})
+                    continue
+                if attempt_id not in wanted:
+                    continue
+                known.add(attempt_id)
+                try:
+                    fence = cancellation.fence_of(self.jobs, job_id)
+                    if fence is None:
+                        continue
+                    if os.path.islink(source) or not os.path.isdir(source):
+                        kept[attempt_id] = f"its retained judgment snapshot {source} is gone, so its {kind} judge cannot be recomposed"
+                        continue
+                    execution = self._judge(subject["result_id"], kind, one, subject, source)
+                    if execution.intent["attempt_id"] != attempt_id:
+                        _refuse("the judge this process holds for that result is another attempt's", category="refused", code="precondition")
+                    ended = "was cancelled" if fence.get("trigger", "operator") == "operator" else "expired"
+                    found[attempt_id] = (execution, (
+                        f"Job {job_id} {ended} at {fence['requested_at']}, so its derived-result "
+                        f"{kind} judgment, which never started, will not be started"))
+                except Exception as failure:               # noqa: BLE001 -- this attempt's own cause
+                    kept[attempt_id] = f"its {kind} judge could not be recomposed: " + single_worker.failure_cause(failure)
+        for attempt_id in wanted - known:
+            kept[attempt_id] = (Unattributed(
+                f"no retained judgment dispatch that could be identified composes this attempt, and {len(unread)} could not be "
+                f"identified, so whether one of them is its own is unknown; each is listed with its own cause and is attributed "
+                f"to no attempt", unread) if unread else
+                                "no retained judgment dispatch composes this attempt under the current configuration: the judge's "
+                                "worker, participant, profile, policy or input changed since it reserved, or its dispatch is gone; it can "
+                                "be ended only under the configuration it was dispatched with")
+        return found, kept
+
+    def _dispatched_subject(self, place):
+        """One retained judgment dispatch (`judge_result` wrote it, 0444,
+        before composing any judge): the subject document, or None when there
+        is none. One that cannot be read, or is not that document, refuses:
+        it is an attempt's own binding, so its loss is reported, not skipped."""
+        def unusable(what):
+            _refuse(f"it is not a retained judgment dispatch ({what})", category="integrity", code="schema")
+        try:
+            descriptor = os.open(place, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                unusable("not a regular file")
+            raw = b""
+            while len(raw) <= self._MAX_DISPATCH_BYTES:
+                more = os.read(descriptor, 1024 ** 2)
+                if not more:
+                    break
+                raw += more
+        finally:
+            os.close(descriptor)
+        if len(raw) > self._MAX_DISPATCH_BYTES:
+            unusable("too large")
+        try:
+            held = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            held = None
+        if type(held) is not dict or type(held.get("job_id")) is not str or type(held.get("result_id")) is not str:
+            unusable("no subject document")
+        return held
 
     def judgment_subject(self, result_id, *, managed=False):
         """The exact immutable subject a judgment is dispatched about.
@@ -5950,6 +6718,163 @@ class StageExecution:
             result.integrator.deployment = deployment
         return result
 
+    def temp_space_tick(self):
+        """05J's per-tick sweep of every pooled worker (the scheduler's), and
+        then 05S's recovery of the reservations no pooled worker can end."""
+        pooled = self.__dict__.get("pooled")
+        if pooled is None:
+            return None                     # a partially constructed deployment serves nothing yet
+        answered = pooled.temp_space_tick()
+        self.recover_unstarted_temp_space()
+        return answered
+
+    def recover_unstarted_temp_space(self, *, paced=True):
+        """05S (review r5 finding 3): THE REACHABLE RECOVERY OF A NEVER-STARTED
+        JUDGMENT'S OR ANALYSIS'S TEMP-SPACE RESERVATION.
+
+        05J built the exit (`single_worker.release_unstarted_temp_space`:
+        fence at the Authority, settle with the positive never-started
+        proof, release) and reached it only from stale settlement -- which
+        selects an attempt by its scheduler allocation, and a derived
+        judgment and a failure analysis have none. So their reservation,
+        made before the runtime and orphaned by a manager that died before
+        the start, was held for ever once nobody polled them again.
+
+        THIS IS THE ENTRY POINT THAT REACHES THEM: `manager.sweep` asks
+        `temp_space_tick` on every tick, the first tick of a restarted
+        manager included (`manager.reconcile` sweeps), and this pass reads
+        the Job store's own ledger for reservations with NO allocation and
+        NO release -- and for endings this recovery began and has not
+        carried (`unstarted_owed`) -- whose attempt the control store records
+        with no runtime (`not-started`; or `cancel-requested` / `destroyed`,
+        the states a crash inside the exit leaves). For each it asks the two
+        owners that can recompose such an attempt's OWN composition and
+        positively know its driver is over -- `StageDeployment.fenced_judgments` (the judged
+        Job is fenced) and `RecoveryAnalysis.delivered_analyses` (the
+        failure's owner item is delivered) -- and runs the exit through that
+        composition. Everything else is left alone: an attempt whose driver
+        may still start it keeps its reservation.
+
+        A FAILURE IS ONE ATTEMPT'S, IS JOURNALLED WITH ITS CAUSE, AND NEVER
+        FAILS THE TICK (05S review r1: C-a, C-c, C-d). Whatever goes wrong --
+        the Authority's own `Refusal`, a store, a directory this manager may
+        not list, a dispatch that is gone or binds another attempt, a judge
+        reconfigured since -- ends neither the pass nor another attempt's
+        recovery: the composition journals it
+        (`temp_space_ledger.unstarted_refused`), and so does this pass for an
+        attempt it could not bring that far. Status lists the held
+        reservation with that cause and the statement that no command
+        exists, and the next pass tries again.
+
+        WHAT ONE ATTEMPT'S ISOLATION COVERS (05S round 3, S1): every step
+        that touches one retained dispatch or one attempt -- reading and
+        parsing its document, deriving the identity it reserved under,
+        reading its runtime record, recomposing it, fencing, settling,
+        releasing and reading the outcome back. So a malformed dispatch
+        beside a healthy one costs the healthy one nothing, not a pass: it
+        is ended on this pass, and the malformed one is journalled against
+        the reservation no readable dispatch composes. WHAT IT CANNOT COVER,
+        because nothing then tells one attempt from another: the directory of
+        retained dispatches itself unlistable, which is every held
+        judgment's recorded cause and no analysis's; and a Job store that
+        cannot be read, which leaves nothing to name an attempt by or to
+        journal in and answers one `refused` act without an attempt.
+
+        Paced like every other temp-space pass
+        (`TEMP_SPACE_MEASURE_SECONDS`); the first pass of a process always
+        runs. Answers one document per attempt it acted on: {attempt_id,
+        outcome, why}. The outcome is `released` when the ledger records the
+        reservation CLOSED (what admission counts and status shows; S3),
+        `held` when the ending was carried and the hold is still counted,
+        `refused` otherwise."""
+        import time
+        from baton_v12.job_manager import temp_space_ledger
+        last = self.__dict__.get("_temp_unstarted_at")
+        if paced and last is not None and time.monotonic() - last < single_worker.TEMP_SPACE_MEASURE_SECONDS:
+            return []
+        self._temp_unstarted_at = time.monotonic()
+        deployment, analysis = self.deployment, self.recovery_analysis
+        control = getattr(deployment, "control", None) or getattr(analysis, "control", None)
+        cause = single_worker.failure_cause
+        found, kept, wanted = {}, {}, set()
+        try:
+            jobs = self.pooled.store
+            # Unreleased with no allocation; AND every ending this recovery
+            # began and has not carried, whatever became of its reservation
+            # (05J's settlement releases a settled attempt's bytes itself).
+            asked = {attempt_id for attempt_id, _held, allocation in temp_space_ledger.unreleased(jobs) if allocation is None}
+            asked |= set(temp_space_ledger.unstarted_owed(jobs))
+            listed = temp_space_ledger.unstarted(jobs)
+        except Exception as failure:                       # noqa: BLE001 -- no attempt can be named, and nothing journalled
+            return [{"attempt_id": None, "outcome": "refused", "why": "the temp-space ledger could not be read: " + cause(failure)}]
+        for attempt_id in sorted(one for one in asked if one.startswith(("judgment-", "analysis-"))):
+            if control is None:
+                kept[attempt_id] = "this deployment configures no judgment or analysis worker, so none can say whether it started or end it"
+                continue
+            try:
+                state = attempt_runtime_of(control, attempt_id)
+                unstarted = state is not None and state["runtime_id"] is None \
+                    and state["execution_runtime"] in ("not-started", "cancel-requested", "destroyed")
+            except Exception as failure:                   # noqa: BLE001 -- this attempt's own cause
+                kept[attempt_id] = "the control store could not say whether it ever started: " + cause(failure)
+                continue
+            if state is None:
+                kept[attempt_id] = "the control store holds no record of it, so whether it ever started is unknown"
+            elif unstarted:
+                wanted.add(attempt_id)
+        for prefix, owner in (("judgment-", deployment and deployment.fenced_judgments),
+                              ("analysis-", analysis and analysis.delivered_analyses)):
+            asked = {one for one in wanted if one.startswith(prefix)}
+            if asked and owner is None:
+                kept.update(dict.fromkeys(asked, f"this deployment configures no {prefix[:-1]} worker that could end it"))
+            elif asked:
+                try:
+                    over, unable = owner(asked)
+                except Exception as failure:               # noqa: BLE001 -- every one of them, and not the other kind
+                    over, unable = {}, dict.fromkeys(asked, f"the retained {prefix[:-1]} records could not be read, so whether "
+                                                            f"it may be ended is unknown: {cause(failure)}")
+                found.update(over)
+                kept.update(unable)
+
+        def journalled(attempt_id, why):
+            try:
+                temp_space_ledger.unstarted_refused(jobs, attempt_id, why and str(why), getattr(why, "unattributed", None))
+            except Exception:                              # noqa: BLE001 -- the store cannot take it now; the next pass asks again
+                pass
+
+        # An obstacle that is gone (its configuration is back, its own
+        # driver started it) is no longer listed.
+        for one in listed:
+            if one["reason"] is None and one["attempt_id"] not in kept and one["attempt_id"] not in found:
+                journalled(one["attempt_id"], None)
+        acts = []
+        for attempt_id in sorted(found):
+            execution, reason = found[attempt_id]
+            try:
+                recover, intent = execution.operations.recover_unstarted_temp_space, execution.intent
+            except Exception as failure:                   # noqa: BLE001 -- this attempt's own cause
+                kept[attempt_id] = "its own composition could not be opened: " + cause(failure)
+                continue
+            try:
+                recover(intent, reason=reason)
+                # 05S round 3 (S3): THE LEDGER'S ANSWER, which is admission's
+                # and status's too. The release row alone is not it: a release
+                # that left bytes behind (`reclaimed` False) whose remainder
+                # has since been observed gone IS closed, and an ending carried
+                # on this pass says so -- `held` only while the hold is counted.
+                closed = temp_space_ledger.closed(jobs, attempt_id)
+            except ContractRefusal as refusal:             # journalled where it was met, whatever it was
+                acts.append({"attempt_id": attempt_id, "outcome": "refused", "why": refusal.message})
+                continue
+            except Exception as failure:                   # noqa: BLE001 -- this attempt's own cause, journalled below
+                kept[attempt_id] = "its recovery failed outside its own refusal: " + cause(failure)
+                continue
+            acts.append({"attempt_id": attempt_id, "why": None, "outcome": "released" if closed else "held"})
+        for attempt_id, why in kept.items():
+            journalled(attempt_id, why)
+            acts.append({"attempt_id": attempt_id, "outcome": "refused", "why": why})
+        return sorted(acts, key=lambda one: one["attempt_id"])
+
     def __getattr__(self, name):
         # THE POOLED SURFACE IS STILL THE SURFACE for everything a stage does
         # not change: `recover`, `attach`, `drain`, `binding_intent`, `admit`,
@@ -6305,19 +7230,40 @@ class StageExecution:
         ITS START'S JOURNALLED CONTAINER NAME, through the one reconciler; the
         label listing every other kind uses is never reached for it. Every
         other stage is refreshed exactly as before.
+
+        05R, on that same read (the two were merged in 05R round 6; neither
+        replaces the other): A DIRECT INTEGRATION ATTEMPT IS MEASURED AND, OVER
+        ITS TEMP SPACE, STOPPED FIRST (`Integration.enforce_temp_space`, 05J's
+        rule for the serving read: the measurement stands alone, so a refusal
+        of the reconciliation cannot prevent it and a refusal of its own is
+        raised only after the reconciliation was still made), and the hold a
+        failed, confirmed-stopped integrator's grant owes is made afterwards
+        whatever the read answered (`Integration.fence_failed`: the integrator
+        had the target writable, and a failed stage is `exceptional` and is
+        not driven again, so nothing later would do it). The read's own
+        answer or refusal is unchanged.
         """
-        if stage.get("kind") == "integration" and self.integrator is not None and self.deployment is not None \
-                and not _prepares(self.deployment.given):
-            try:
-                into = {}
-                if self._cancel_before_reconciling(stage, into=into):
-                    # Round 2 (item 5): the cancellation was committed and reconciled by that same call.
-                    return into.get("reconciled") or {"execution_runtime": attempt_runtime_of(self.deployment.control, stage["attempt_id"])["execution_runtime"]}
-                return self.integrator.reconcile_start(stage)
-            except ContractRefusal as refused:
-                self._name_this_instance(refused)
-                raise
-        return self.pooled.refresh_runtime(stage)
+        try:
+            if stage.get("kind") == "integration" and self.integrator is not None and self.deployment is not None \
+                    and not _prepares(self.deployment.given):
+                enforcement = self.integrator.enforce_temp_space(stage)
+                try:
+                    into = {}
+                    if self._cancel_before_reconciling(stage, into=into):
+                        # Round 2 (item 5): the cancellation was committed and reconciled by that same call.
+                        answer = into.get("reconciled") or {"execution_runtime": attempt_runtime_of(self.deployment.control, stage["attempt_id"])["execution_runtime"]}
+                    else:
+                        answer = self.integrator.reconcile_start(stage)
+                except ContractRefusal as refused:
+                    self._name_this_instance(refused)
+                    raise
+                if enforcement is not None:
+                    raise enforcement
+                return answer
+            return self.pooled.refresh_runtime(stage)
+        finally:
+            if stage.get("kind") == "integration" and self.integrator is not None:
+                self.integrator.fence_failed(stage)
 
     def _name_this_instance(self, refused):
         """Round 4: EVERY BATON COMMAND A TICK'S REFUSAL CARRIES NAMES THIS INSTANCE.
@@ -6888,6 +7834,72 @@ def _issuing_domain():
     return {"pid_namespace": local, "boot": boot}
 
 
+def manager_process():
+    """Job 05K round 9: THIS manager process as its kernel identifies it, or
+    None when that cannot be read: the process number, its own start instant
+    and the local domain (`_issuing_domain`) the two are meaningful in. The
+    same members a restoration launch records for its child, for the same
+    reason: a number alone is recycled, and outside its domain means nothing."""
+    import os
+
+    domain = _issuing_domain()
+    if domain is None:
+        return None
+    try:
+        started = _process_started(os.getpid())
+    except (OSError, ValueError, IndexError):
+        return None
+    return {"pid": os.getpid(), "started": started, **domain}
+
+
+def manager_cessation(record):
+    """Job 05K round 9: whether a recorded manager process (`manager_process`)
+    has ENDED, asked of the kernel that owns it: `ended`, `running` or
+    `unknown`. It signals nothing.
+
+      * `running`: it is this very process, or a process with that number and
+        that start instant lives in this domain.
+      * `ended`: in this PID namespace and boot no process has that number, or
+        the one that has it started at another instant (a recycled number); or
+        the record is of this PID namespace under an EARLIER BOOT, whose
+        processes no longer exist.
+      * `unknown`: the record is not a process identity, this domain cannot be
+        read, the record was minted in another PID namespace (this kernel view
+        cannot be asked about it), or the read failed. Never treated as ended
+        by this answer alone."""
+    import os
+
+    if type(record) is not dict:
+        return "unknown"
+    pid, started = record.get("pid"), record.get("started")
+    if type(pid) is not int or type(started) is not int:
+        return "unknown"
+    here = _issuing_domain()
+    if here is None or record.get("pid_namespace") != here["pid_namespace"]:
+        return "unknown"
+    if record.get("boot") != here["boot"]:
+        return "ended" if type(record.get("boot")) is str and record["boot"] else "unknown"
+    try:
+        now = _process_started(pid)
+    except (ProcessLookupError, FileNotFoundError):
+        return "ended"
+    except (OSError, ValueError, IndexError):
+        return "unknown"
+    return "running" if now == started else "ended"
+
+
+# Job 05K round 9: the gate a restoration child is held at (`restoration_launcher`).
+# `read` takes exactly one line from standard input and nothing past it, so whatever
+# the command is given after the release is still there for it; anything but the
+# release -- end-of-input above all, which is what a dead launcher leaves -- exits
+# without executing the command. `exec` keeps the process, its session and its group.
+_GATE_RELEASE = b"baton-launch-released\n"
+_GATE = ["/bin/sh", "-c",
+         'IFS= read -r released || exit 125; '
+         '[ "$released" = baton-launch-released ] || exit 125; exec "$@"',
+         "baton-gated-launch"]
+
+
 def restoration_launcher(record):
     """A Git runner whose external work is ACCOUNTED FOR BEFORE IT EXISTS.
 
@@ -6914,6 +7926,18 @@ def restoration_launcher(record):
     three -- and its consumer HOLDS on it rather than releasing. That is why step one
     exists: the window produces an unknown that fails closed instead of silence that
     reads as safety.
+
+    AN INTENT WITH NO GROUP NO LONGER HOLDS FOR EVER (Job 05K round 9, review r8 C-f),
+    because THE COMMAND DOES NOT EXIST UNTIL ITS GROUP IS RECORDED. The child is started
+    HELD AT A GATE (`_GATE`): a POSIX shell that reads one release line from its own
+    standard input and only then replaces itself with the command -- the same process,
+    so the recorded group, leader and start instant are the command's own. The release
+    is written after step three committed, and by nobody else: the pipe's only writer is
+    this manager, so if it dies first the held shell reads end-of-input and exits having
+    executed nothing. The intent says so (`review_cycles.GATED_LAUNCH`), and a settlement
+    that holds the line's restoration exclusion -- the kernel's answer that this manager
+    is gone -- reads such an intent as a command that never started. Without that
+    exclusion it holds as before.
 
     WHAT IT CANNOT ACCOUNT FOR, stated in the contract rather than discovered: a child
     that calls `setsid` leaves the recorded session. Git does not, and a launcher that
@@ -6946,8 +7970,8 @@ def restoration_launcher(record):
                 "a restoration launch cannot be accounted for: this deployment cannot "
                 "read its own PID namespace and boot identity, so a recorded process "
                 "number could never be compared against the domain that issued it")
-        record("intent", None)
-        child = subprocess.Popen(list(argv), stdin=subprocess.PIPE,
+        record("intent", {"gate": review_cycles.GATED_LAUNCH})
+        child = subprocess.Popen(_GATE + list(argv), stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  start_new_session=True)
         try:
@@ -6979,7 +8003,9 @@ def restoration_launcher(record):
             # propagates with the intent standing and the execution stays held.
             _reap_group(child)
             raise
-        out, err = child.communicate(input=input, timeout=GIT_SECONDS)
+        # THE RELEASE, and its position is the whole of the gate: after the group
+        # record committed and never before. The command's own input follows it.
+        out, err = child.communicate(input=_GATE_RELEASE + (input or b""), timeout=GIT_SECONDS)
         return {"returncode": child.returncode,
                 "stdout": out.decode("utf-8", "replace"),
                 "stderr": err.decode("utf-8", "replace")}
@@ -7764,17 +8790,22 @@ class _PerJobIntegration:
 
     canonical = True
 
-    def __init__(self, held):
+    def __init__(self, held, stage_of=None):
         self.held = dict(held)
         self.shared = self.held[sorted(self.held)[0]]
         self.port = self.shared.port
+        # 05R round 3 (G1): how an act that names only an ATTEMPT finds the
+        # stage, and so the Job, it belongs to (`_allocated_stage` over the
+        # Job store this deployment was composed with).
+        self._stage_of = stage_of
 
     @property
     def control(self):
         return self.shared.control
 
     def for_snapshot(self, snapshot, *, control=None):
-        return type(self)({key: held.for_snapshot(snapshot, control=control) for key, held in self.held.items()})
+        return type(self)({key: held.for_snapshot(snapshot, control=control) for key, held in self.held.items()},
+                          stage_of=self._stage_of)
 
     @property
     def _worker(self):
@@ -7846,33 +8877,174 @@ class _PerJobIntegration:
     def refresh_runtime(self, stage):
         return self._serving(stage).refresh_runtime(stage)
 
+    # -- 05R round 3 (G1): EVERY OTHER CAPABILITY OF THE ONE-JOB OBJECT ------
+    #
+    # THE RULE. Whatever the one-Job integration operations answer
+    # (`single_worker._Operations`, behind `PreparationAdmission`), this
+    # answers too, and `FORWARDED` below says which way for every public
+    # name. The stage execution discovers a worker's endings, settlements
+    # and temp-space hooks by name (`getattr(operations, ..., None)`), so a
+    # name missing here read as "this worker has no such capability": the
+    # owner's ending of a second Job's integration was refused for a
+    # capability the worker has, and the scheduler reserved no temp space
+    # with the allocation because it found no policy to reserve under.
+    # `test_stage_execution.TheMultiJobIntegrationForwardsEveryCapability`
+    # holds this list against the one-Job class, name for name.
+
+    def _owning(self, stage=None, attempt_id=None):
+        """The held operations of the Job a stage, or a bare attempt, belongs
+        to. An attempt is resolved through its recorded allocation; one this
+        deployment cannot place is refused rather than served under whichever
+        Job's operands happen to be first."""
+        if stage is not None and stage.get("job_id") is not None:
+            return self._serving(stage)
+        attempt_id = attempt_id if attempt_id is not None else (stage or {}).get("attempt_id")
+        found = None if self._stage_of is None or attempt_id is None else self._stage_of(attempt_id)
+        if found is None:
+            from baton_v12.job_manager import temp_space_ledger
+            none = "No supported command changes this: the act is one for an attempt of a Job this deployment binds"
+            raise temp_space_ledger.refused(
+                "refused", "precondition",
+                f"attempt {attempt_id!r} has no recorded allocation naming a stage of a Job this deployment "
+                f"binds ({sorted(self.held)}), so its integration operands cannot be selected; an attempt is "
+                f"never served under another Job's Work and input. " + none, temp_space_ledger.no_command_exits(none))
+        return self._serving(found)
+
+    # the answers about this deployment's one worker, store and storage
+
+    @property
+    def events(self):
+        return self.shared.events
+
+    @property
+    def recovery_analysis(self):
+        return self.shared.recovery_analysis
+
+    @property
+    def recovery_verification(self):
+        return self.shared.recovery_verification
+
+    @property
+    def recovery_publication(self):
+        return self.shared.recovery_publication
+
+    def review_rounds(self, store, job_id, stages, *, gathered=None):
+        return self.shared.review_rounds(store, job_id, stages, gathered=gathered)
+
+    def superseded_attempts(self, store, job_id, stages):
+        return self.shared.superseded_attempts(store, job_id, stages)
+
+    @property
+    def temp_space(self):
+        """05J's policy the scheduler reserves this worker's temp space under,
+        in the allocation's own transaction. ONE WORKER, ONE WORKSPACE
+        STORAGE, ONE JOB STORE: every held entry answers the same policy, so
+        it is asked of one of them (the rule of the shared half above)."""
+        return self.shared.temp_space
+
+    def temp_space_sweep(self):
+        """05J's reclaim before each reservation. It walks the Job store's
+        unreleased reservations by attempt id over this worker's one
+        storage, so one entry's sweep is every bound Job's."""
+        return self.shared.temp_space_sweep()
+
+    def temp_space_tick(self):
+        return self.shared.temp_space_tick()
+
+    # and the ones about one Job's stage or attempt
+
+    def verifier_diagnostics(self, stage):
+        return self._owning(stage).verifier_diagnostics(stage)
+
+    def attempt_cause_history(self, stage):
+        return self._owning(stage).attempt_cause_history(stage)
+
+    def provider_sessions(self, stage):
+        # Batch rc.11: 05K's per-stage reader, forwarded by the stage's Job like its siblings.
+        return self._owning(stage).provider_sessions(stage)
+
+    def release_unstarted_temp_space(self, stage, *, reason):
+        return self._owning(stage).release_unstarted_temp_space(stage, reason=reason)
+
+    def recover_unstarted_temp_space(self, stage, *, reason):
+        # Batch rc.11: 05S's recovery act, forwarded by the stage's Job like `release_unstarted_temp_space`.
+        return self._owning(stage).recover_unstarted_temp_space(stage, reason=reason)
+
+    def temp_space_failure_refused(self, stage):
+        return self._owning(stage).temp_space_failure_refused(stage)
+
+    def settle_ended_attempt(self, *, stage, retire_stopped=False):
+        return self._owning(stage).settle_ended_attempt(stage=stage, retire_stopped=retire_stopped)
+
+    def recover_failed_input(self, *, stage, **arguments):
+        return self._owning(stage).recover_failed_input(stage=stage, **arguments)
+
     # -- 05L-D round 3 (item 5): THE CANCELLATION PATH. With one bound Job the
     # deployment holds the operations object itself, which has all of these;
     # with several it holds this, which had none, so a cancellation refused
     # "composes no cancellation capability" before any fence and the attempt
-    # kept its capacity. A stop names an attempt and no stage: the control
-    # store, the participant and the Authority port are the shared entry's,
-    # and its adapter describes the attempt by what the attempt was delivered.
-    # The stage-scoped ones are served under the stage's own Job, like `claim`.
+    # kept its capacity. The stage-scoped ones are served under the stage's
+    # own Job, like `claim`. A stop names an attempt and no stage: the control
+    # store, the participant and the Authority port are every entry's alike,
+    # and (05R, merged in its round 6) the entry asked is the attempt's own
+    # Job's, found by its recorded allocation, so an attempt this deployment
+    # cannot place is refused with its structured exit instead of being
+    # stopped under another Job's operands.
 
     def cancel_attempt(self, *, attempt_id, reason):
-        return self.shared.cancel_attempt(attempt_id=attempt_id, reason=reason)
+        return self._owning(attempt_id=attempt_id).cancel_attempt(attempt_id=attempt_id, reason=reason)
 
     def fence_unstarted_attempt(self, stage, *, reason):
-        return self._serving(stage).fence_unstarted_attempt(stage, reason=reason)
-
-    def settle_unstarted_attempt(self, stage):
-        return self._serving(stage).settle_unstarted_attempt(stage)
-
-    def settle_prelaunch_custody(self, stage, *, reason):
-        return self._serving(stage).settle_prelaunch_custody(stage, reason=reason)
+        return self._owning(stage).fence_unstarted_attempt(stage, reason=reason)
 
     def retire_ceased_writer(self, stage):
-        return self._serving(stage).retire_ceased_writer(stage)
+        return self._owning(stage).retire_ceased_writer(stage)
+
+    def settle_prelaunch_custody(self, stage, *, reason):
+        return self._owning(stage).settle_prelaunch_custody(stage, reason=reason)
+
+    def settle_unstarted_attempt(self, stage):
+        return self._owning(stage).settle_unstarted_attempt(stage)
+
+    def abandon_attempt(self, *, attempt_id, reason, stage, seconds=None, reclaim=None):
+        return self._owning(stage, attempt_id).abandon_attempt(
+            attempt_id=attempt_id, reason=reason, stage=stage, seconds=seconds, reclaim=reclaim)
 
     def close(self):
         for _job_id, one in sorted(self.held.items()):
             one.close()
+
+    # Every public name of the one-Job operations, and how it is answered
+    # here: `shared` (one worker, one control store, one storage), `stage`
+    # (through `_serving`, by the stage's Job) or `attempt` (the same, for an
+    # act that names only an attempt). `close` and `for_snapshot` act on
+    # every entry.
+    FORWARDED = {
+        "canonical": "shared", "control": "shared", "port": "shared", "events": "shared",
+        "recovery_analysis": "shared", "recovery_verification": "shared", "recovery_publication": "shared",
+        "canonical_operation": "shared", "receipt_of": "shared", "binding_intent": "shared", "recover": "shared",
+        "attach": "shared", "drain": "shared", "review_rounds": "shared", "superseded_attempts": "shared",
+        "temp_space": "shared", "temp_space_sweep": "shared", "temp_space_tick": "shared",
+        "admit": "stage", "claim": "stage", "settle_offer": "stage", "launch": "stage", "dispatch": "stage",
+        "conclude": "stage", "observe": "stage", "refresh_runtime": "stage", "verifier_diagnostics": "stage",
+        "attempt_cause_history": "stage", "provider_sessions": "stage", "release_unstarted_temp_space": "stage",
+        "recover_unstarted_temp_space": "stage",
+        "temp_space_failure_refused": "stage", "settle_ended_attempt": "stage", "recover_failed_input": "stage",
+        "fence_unstarted_attempt": "stage", "retire_ceased_writer": "stage", "settle_prelaunch_custody": "stage",
+        "settle_unstarted_attempt": "stage", "abandon_attempt": "stage", "cancel_attempt": "attempt",
+        "close": "every", "for_snapshot": "every"}
+
+
+def _allocated_stage(job_store, attempt_id):
+    """The submitted stage an attempt's recorded allocation names, with its
+    Job, or None: the scheduler's own answer to "whose attempt is this"."""
+    from baton_v12.job_manager import submission
+
+    recorded = allocation_of(job_store, attempt_id)
+    if recorded is None:
+        return None
+    row = submission.stage_row(job_store, recorded["stage_id"])
+    return None if row is None else dict(row, attempt_id=attempt_id, episode=recorded["episode"])
 
 
 def _integration_ports(given, supplied):
@@ -8417,6 +9589,57 @@ class PreparationRuntime:
         delivery, orphan = worker._credential(attempt, state, roots)
         return worker._adapter(roots, delivery, orphan, worker._adopted(stage))
 
+    def ended_over_temp_space(self, held):
+        """05R: END A PREPARATION THE MANAGER FAILED ON ITS TEMP SPACE; answers
+        whether it did (False: this preparation has no such failure).
+
+        WHY IT IS AUTOMATIC, when a stopped apply waits for the owner: a
+        preparation builds a private candidate. It holds no target lease and
+        mounts no target, so nothing needs reconciling, and this is the same
+        automatic ending the phase already has for a known failed start.
+        Without it every poll is refused by the temp-space gate, the parent
+        defers for ever and its reservation is never returned.
+
+        THE ORDINARY OWNERS, IN THE STOPPED-ATTEMPT ORDER, EACH REPLAYABLE:
+        the exact container is stopped (05J's stop, asked again while the
+        engine has not confirmed it) and measured for the last time; the
+        stopped runtime is retired with its credential and launch deliveries
+        (`settle_ended_attempt`); and the child's own Authority assignment is
+        ended. The caller ends the membership and settles the parent."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import assignment_of
+        from . import integration_worker
+
+        attempt = held["execution_attempt_id"]
+        try:
+            if temp_space_ledger.failure_of(self.deployment.jobs, attempt) is None:
+                return False
+        except ContractRefusal:
+            return False  # an id no reservation was ever made under
+        operations = self._operations(held)
+        worker, stage = operations._worker, self._stage(held)
+        state = attempt_runtime_of(self.deployment.control, attempt)
+        if state is None or state["runtime_id"] is None:
+            return False  # nothing ran: its start failure or its first start is answered by their own owners
+        if state["cleanup"] not in ("retained", "complete"):
+            report = worker._temp_space_stopped(attempt)
+            if not report["confirmed"] or not worker._temp_space_final(attempt):
+                from baton_v12.job_manager import temp_space_ledger
+                raise temp_space_ledger.refused(
+                    "refused", "precondition",
+                    f"managed preparation {attempt} failed on its temp space and "
+                    + ("its final measurement is not recorded yet" if report["confirmed"] else
+                       "the engine has not confirmed its container stopped")
+                    + ("" if not report["why"] else f" ({report['why']})")
+                    + "; its membership and its parent's reservation are kept. No command is needed: the next "
+                      "sweep asks again", temp_space_ledger.automatic_exits("no command is needed: the next sweep asks again"))
+            operations.settle_ended_attempt(stage=stage, retire_stopped=True)
+        fixed = integration_worker._admissible(assignment_of(self.deployment.control, attempt))
+        if self.authority.assignment_of(fixed["work_ref"]["work_id"]) == fixed:
+            worker.session.end({"expect": fixed, "operation_id": "preparation.end-over-temp-space:" + attempt})
+        worker._temp_space_settled(attempt)
+        return True
+
     def poll(self, held, parent, job, execution):
         from baton_v12.integration import managed_execution, reconciliation
         from baton_v12.job_manager.integration_capacity import end_integration_execution
@@ -8429,8 +9652,10 @@ class PreparationRuntime:
         view = operations.observe(stage)
         state = view["runtime"]
         if state is None or state["cleanup"] not in ("complete", "retained"):
-            if view["start_failure"] is not None or view["preparation_failure"] is not None:
-                _refuse("the managed preparation failed preparation or start", category="refused", code="precondition")
+            ended = view["start_failure"] if view["start_failure"] is not None else view["preparation_failure"]
+            if ended is not None:
+                # 05R round 7 (F6): with the remedy the child's record holds, on every admission that meets it.
+                raise single_worker.recorded_remedy(ContractRefusal("refused", "precondition", "the managed preparation failed preparation or start"), ended)
             if state is None or state["runtime_id"] is None:
                 self.gate(held, parent)  # 05U round 3 (U2): delivered only under the admitted identity
                 execution.start(held["orchestration_id"], attempt,
@@ -8620,7 +9845,7 @@ def _integration_operations(given, worker, provider, control_store, authority,
         raise
     if len(held) == 1:
         return held[0][1]
-    return _PerJobIntegration(dict(held))
+    return _PerJobIntegration(dict(held), stage_of=lambda attempt_id: _allocated_stage(job_store, attempt_id))
 
 
 
@@ -9556,6 +10781,62 @@ class RecoveryAnalysis:
         return held.poll()
 
 
+    def delivered_analyses(self, wanted):
+        """05S (review r5 finding 3): THE ANALYSIS EXECUTIONS AMONG `wanted`
+        (attempt ids) THAT NOBODY WILL START AGAIN, as {attempt id:
+        (execution, reason)}, and {attempt id: why} for those whose records
+        or composition refused, or whose failure is over while nothing BINDS
+        the attempt to it (no dispatch, one naming another attempt, or no
+        failure at all): those are reported and never fenced, because only
+        the committed dispatch says whose attempt this is.
+
+        BOUND BY THE JOB MANAGER'S OWN RECORDS, never by the id's spelling
+        alone: the failure key the id derives from holds a committed
+        dispatch naming exactly this attempt. AND POSITIVELY OVER: the
+        failure's owner item is DELIVERED (the Job was cancelled, the
+        analysis expired or ended), after which `advance_recovery` never
+        re-enters this attempt's execution -- so no poll will start it. An
+        analysis still in flight is not answered and keeps its reservation.
+
+        THE EXECUTION IS THE ATTEMPT'S OWN COMPOSITION: the one this process
+        launched, when it holds it, else one composed from the same
+        configured deployment and the intent's Job TO END THE ATTEMPT ONLY.
+        That one carries no workload document and is neither polled nor
+        kept: fencing and settling a never-started attempt read none, and
+        the fence is what makes a later start impossible."""
+        from baton_v12.job_manager import failure_analysis
+        found, kept = {}, {}
+        for attempt_id in sorted(wanted):
+            if not attempt_id.startswith("analysis-"):
+                continue
+            key = "sha256:" + attempt_id[len("analysis-"):]
+            try:
+                disposition = failure_analysis.recovery_disposition(self._jobs, key)
+                if disposition not in (None, "delivered"):
+                    continue
+                dispatched = failure_analysis.dispatch_of(self._jobs, key)
+                bound = None if dispatched is None else dispatched["analysis_attempt_id"]
+                if disposition is None or bound != attempt_id:
+                    kept[attempt_id] = (
+                        f"the Job store holds no failure {key} for it to analyse" if disposition is None else
+                        f"failure {key} was delivered to the owner, but "
+                        + ("the Job store holds no analysis dispatch that binds this attempt to it" if bound is None else
+                           f"its analysis dispatch binds another attempt, {bound}")) + "; it is not fenced on a guess"
+                    continue
+                item = failure_analysis.owner_item_of(self._jobs, key)
+                execution = self._executions.get(attempt_id) or AnalysisExecution(
+                    self.given["deployment"], self.control, self._authority, self._provider,
+                    attempt_id=attempt_id, job_id=dispatched["job_id"], document=b"",
+                    engine_run=self._engine_run, clock=self._clock,
+                    execution_context=single_worker.job_execution_reader(self._jobs))
+                found[attempt_id] = (execution, (
+                    f"the recovery analysis of failure {key} was delivered to the owner as "
+                    f"{item['outcome']} and this analysis attempt, which never started, will not be started"))
+            except Exception as failure:                   # noqa: BLE001 -- this attempt's own cause
+                kept[attempt_id] = "its analysis worker could not be recomposed: " + single_worker.failure_cause(failure)
+        return found, kept
+
+
 def factory(job_store, control_store):
     """The `module:attribute` entry point `tools.job_manager` already loads.
 
@@ -9699,6 +10980,40 @@ class StageObservation:
                     integration_root=os.path.join(self.given['state_root'], INTEGRATION_HOME),
                     workspace_group=configured_workspace_group(self.control))
                 return Integration(context).observe(stage)
+
+
+def judgment_given_up(given, control, result_id, jobs=None):
+    """05S round 7 (owner 2026-12-17): WHY THIS RESULT'S JUDGING IS GIVEN UP,
+    or None while it is not. READ ONLY, and from records alone, so the
+    integration's tick, the stage's own observation and a status reader answer
+    alike: the result's retained dispatch names its judges' attempts (as
+    `fenced_judgments` derives them), and ONE FUNNEL says whether one of them
+    ended in anything but a valid success once its runtime had ceased
+    (`single_worker.judgment_failure`: refused, nothing frozen, frozen but
+    not completed, no valid report). Nothing is given up while another judge
+    of the result still has a runtime whose ending is not settled: that one
+    is polled to its ending first (`judge_result`), so no runtime is left with
+    nobody to end it. A dispatch or a record that cannot be read gives
+    nothing up."""
+    try:
+        # The reader keeps no state of its own: the class is all it reads.
+        subject = StageDeployment._dispatched_subject(StageDeployment, os.path.join(given["state_root"], "result-judgments", digest(result_id)[7:], "subject.json"))
+        if subject is None or subject.get("result_id") != result_id:
+            return None
+        judges = {kind: (one, "judgment-" + single_worker.judgment_identity(one["deployment"], dict(subject, kind=kind), one["worker_id"]))
+                  for kind, one in ((given.get("result_judgment_workers") or {}).get(subject["job_id"]) or {}).items()}
+        causes = {kind: single_worker.judgment_failure(control, one["deployment"], dict(subject, kind=kind), attempt_id, jobs)
+                  for kind, (one, attempt_id) in judges.items()}
+    except Exception:                                      # noqa: BLE001 -- what cannot be read decides nothing
+        return None
+    failed = sorted(kind for kind, cause in causes.items() if cause is not None)
+    if not failed:
+        return None
+    for kind, (_one, attempt_id) in judges.items():
+        state = attempt_runtime_of(control, attempt_id)
+        if causes[kind] is None and state is not None and state["runtime_id"] is not None and state["cleanup"] not in ("complete", "retained"):
+            return None
+    return f"the {failed[0]} judge: {causes[failed[0]]}"
 
 
 def observation_from(document, job_store, control_store, *, checkout=None):

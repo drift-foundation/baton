@@ -279,6 +279,33 @@ class _RefreshCrashSafety:
         self.assertTrue(self.provider.accepts(_access_of(self.kind, delivered)))
         self.assert_no_refresh_token(delivered)
 
+    def test_a_refresh_stays_in_the_account_directory_it_opened(self):
+        """Job 06F. The account directory is reached through a link that is moved while the refresh runs: the lock,
+        marker and rotated login all stay where the login was read, and the other directory is never touched."""
+        first, second, link = (os.path.join(self.root, one) for one in ("first", "second", "link"))
+        for place in (first, second):
+            os.mkdir(place, 0o700)
+        os.rename(self.source, os.path.join(first, "login.json"))
+        self._private(os.path.join(second, "login.json"), "another account, never read")
+        os.symlink(first, link)
+
+        def moved(**kwargs):
+            os.unlink(link)
+            os.symlink(second, link)
+            return self.provider.refresh(**kwargs)
+
+        self.clock.advance(self.lifetime)
+        delivered = credential_broker.access_only(
+            os.path.join(link, "login.json"), format=f"{self.kind}-oauth-broker", min_validity_seconds=7200, refresher=moved,
+            token_endpoint=ENDPOINT, client_id=CLIENT, clock=self.clock)
+        self.assertTrue(self.provider.accepts(_access_of(self.kind, delivered)))
+        self.assertEqual(sorted(os.listdir(first)), ["login.json", "login.json.broker-lock"])
+        with open(os.path.join(first, "login.json"), "rb") as stream:
+            self.assertEqual(_access_of(self.kind, stream.read()), _access_of(self.kind, delivered))
+        self.assertEqual(os.listdir(second), ["login.json"])
+        with open(os.path.join(second, "login.json")) as stream:
+            self.assertEqual(stream.read(), "another account, never read")
+
     def test_a_spent_grant_without_an_answer_demands_relogin(self):
         self.clock.advance(self.lifetime)
         honest = self.provider.refresh

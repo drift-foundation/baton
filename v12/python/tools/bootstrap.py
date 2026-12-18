@@ -1206,11 +1206,12 @@ def _grant_owner_labels(places, authority_uuid, *, stream):
 
 def commands(places, configured):
     """The exact exports `just start` needs, ready to paste."""
+    import shlex                                     # 061 N2: each value is one quoted shell word
     return "\n".join([
-        'export BATON_V12_JOB_STORE="%s"' % places["job_store"],
-        'export BATON_V12_CONTROL_STORE="%s"' % places["control_store"],
-        'export BATON_V12_AUTHORITY_UUID="%s"' % configured["authority_uuid"],
-        'export BATON_V12_STAGE_EXECUTION_CONFIG="%s"' % places["configuration"]])
+        "export BATON_V12_JOB_STORE=" + shlex.quote(places["job_store"]),
+        "export BATON_V12_CONTROL_STORE=" + shlex.quote(places["control_store"]),
+        "export BATON_V12_AUTHORITY_UUID=" + shlex.quote(configured["authority_uuid"]),
+        "export BATON_V12_STAGE_EXECUTION_CONFIG=" + shlex.quote(places["configuration"])])
 
 
 def record_of(document):
@@ -1917,7 +1918,9 @@ def prepare(document, *, stream=sys.stdout, opener=None, installing=False):
         # all four in its own selector, so telling an operator who is
         # installing to export them and run `just start` from the checkout
         # would be advice for the deployment they did not ask for.
-        print("\nNow export these and run `just start` from v12/:\n",
+        # 061 (review r2, R3): the recipe by the checkout's absolute justfile, so the line runs from anywhere.
+        from tools import instance_name
+        print("\nNow export these and run `" + instance_name.command(["start"]) + "`:\n",
               file=stream)
         print(commands(places, configured), file=stream)
     return {"places": places, "configuration": configured,
@@ -2086,12 +2089,23 @@ def default_distro(named):
     return checkout() if stack_command.frozen() else None
 
 
+def fixed_form():
+    """(label, line): THIS COMMAND'S FIXED FORM, which a refusal prints with its words left to fill in.
+
+    061 round 7 (owner 2026-12-17): a refusal says what is wrong and prints the form; no command is rebuilt from
+    what was typed. Round 8: it is the installer's entry in THE ONE TABLE, `instance_name.FORMS`, which every
+    refusal that names this command prints, and filled in it installs, from a bundle too."""
+    from tools import instance_name
+
+    return instance_name.form(instance_name.INSTALLER_COMMAND)
+
+
 def release_repository_source(named, no_repositories):
     """04S: where repositories are cloned from, or a refusal naming both fixes.
 
     Frozen, the default "checkout" is the bundle, which is no repository; a
     release user names the team's repository or installs without one."""
-    from tools import command_errors, stack_command
+    from tools import stack_command
 
     if no_repositories:
         return None
@@ -2099,9 +2113,7 @@ def release_repository_source(named, no_repositories):
         raise BootstrapRefusal(
             "this is an installed bundle, not a repository checkout, so there is "
             "nothing to clone this instance's repositories from. Name the "
-            "repository with `" + command_errors.installed_line(
-                ["instance", "bootstrap", "--inputs", "<inputs.json>", "--destination",
-                 "<absolute destination>", "--repository-source", "<repository>"])
+            "repository with `" + fixed_form()[1]
             + "`, or install without repositories with `--no-repositories`. "
             "Nothing was changed.")
     return repository_source(named)
@@ -2574,22 +2586,44 @@ def admit(destination, distro):
             + tree + ", and the whole point of an installed instance is "
             "that development in that checkout cannot change a running Job.")
     custody(places, destination)
+    # 061 (review r2, R3): the build recipe by the checkout's absolute justfile, so the line runs from anywhere.
+    from tools import instance_name
     if not distro:
         raise BootstrapRefusal(
             "installing into " + destination + " needs a built runtime; name "
-            "it with --distro, or build one with `just build` from v12/.")
+            "it with --distro, or build one with `" + instance_name.command(["build"]) + "`.")
     if not Path(distro).is_dir():
         raise BootstrapRefusal(
             "there is no built runtime at " + str(distro)
-            + ". Build one with `just build` from v12/ first.")
+            + ". Build one with `" + instance_name.command(["build"]) + "` first.")
     # AND THE RUNTIME IS DIGESTIBLE AND SUITABLE BEFORE ANYTHING IS COPIED.
     # [K3]: the identity was asked of the INSTALLED command, so a digestible
     # but unsuitable runtime got as far as a composed Authority, a created
     # destination and a copied distro before being refused -- leaving all of it
     # behind. It is asked of the SOURCE command instead, before any effect.
-    runtime = instance.manifest(distro)
+    try:
+        runtime = instance.manifest(distro)
+    except instance.InstanceRefusal as refusal:
+        # 061 round 6b: SAID IN THIS COMMAND'S OWN VOICE. A runtime directory that is empty, or holds what cannot be
+        # digested, raised through `main` as a traceback; it is a refusal, in one line, with the way on.
+        raise _unusable_runtime(refusal) from None
     identity = _identity_of(Path(distro) / "baton-v12-stack", runtime, distro)
     return places, runtime, identity
+
+
+def _unusable_runtime(refusal):
+    """The refusal for a `--distro` directory that is no runtime, with the command that supplies one: from a
+    checkout the build, and where it writes; from an installed bundle, which builds nothing, the bundle itself."""
+    from tools import instance_name, stack_command
+
+    if stack_command.frozen():
+        fix = ("Leave --distro out to install the bundle this command runs from, or name the `distro` directory of "
+               "another unpacked release.")
+    else:
+        justfile = instance_name.source_justfile()
+        built = ", which writes " + os.path.join(os.path.dirname(justfile), "python", "build", "out", "distro") if justfile else ""
+        fix = "Build one with `" + instance_name.command(["build"]) + "`" + built + ", and name that directory as the DISTRO."
+    return BootstrapRefusal(str(refusal) + ". Nothing was installed or changed. " + fix)
 
 
 def custody(places, destination):
@@ -2768,6 +2802,10 @@ DEPLOYED_JUSTFILE = """\
 # NOT A LOGIN SHELL. A deployed command must not depend on whoever's
 # profile happens to be readable where it runs; the first live run of
 # this interface printed a profile permission error before every recipe.
+#
+# EVERY OPERAND IS ONE QUOTED WORD (Job 061, review r3 N2): `quote()` hands
+# bash the path of this directory and a recipe's argument as data, so nothing
+# in a directory name or an argument is ever read as shell.
 set shell := ["bash", "-euo", "pipefail", "-c"]
 set quiet
 
@@ -2779,28 +2817,28 @@ default: status
 
 # The scheduler and its snapshot publisher. Repeatable.
 start:
-	"{{{{COMMAND}}}}" {start} --instance "{{{{INSTANCE}}}}"
+	{{{{quote(COMMAND)}}}} {start} --instance {{{{quote(INSTANCE)}}}}
 
 # Only the processes this deployment owns. Stores and evidence are retained.
 stop:
-	"{{{{COMMAND}}}}" {stop} --instance "{{{{INSTANCE}}}}"
+	{{{{quote(COMMAND)}}}} {stop} --instance {{{{quote(INSTANCE)}}}}
 
 # Process health, snapshot freshness, observed Jobs, the runtime boundary.
 status:
-	"{{{{COMMAND}}}}" status --instance "{{{{INSTANCE}}}}"
+	{{{{quote(COMMAND)}}}} status --instance {{{{quote(INSTANCE)}}}}
 
 # The read-only monitor. INTERVAL is seconds between refreshes; Ctrl-C leaves
 # it, and leaving it does not stop scheduling -- that is `just stop`.
 monitor INTERVAL="5":
-	"{{{{COMMAND}}}}" monitor --instance "{{{{INSTANCE}}}}" --interval "{{{{INTERVAL}}}}"
+	{{{{quote(COMMAND)}}}} monitor --instance {{{{quote(INSTANCE)}}}} --interval {{{{quote(INTERVAL)}}}}
 
 # What this deployment's repositories actually are. Read-only.
 repository:
-	"{{{{COMMAND}}}}" {repository} --instance "{{{{INSTANCE}}}}"
+	{{{{quote(COMMAND)}}}} {repository} --instance {{{{quote(INSTANCE)}}}}
 
 # What this build IS: frozen, platform, packaged assets, digests.
 identity:
-	"{{{{COMMAND}}}}" identity
+	{{{{quote(COMMAND)}}}} identity
 """
 
 
@@ -3129,6 +3167,16 @@ def _removed(place, leaf, parent, handle, identity, what):
     return "unwound " + place
 
 
+def operating_instructions(places):
+    """The commands a finished bootstrap prints. 061 N2: each operand is one quoted shell word, so a line pasted
+    into a shell runs what it shows whatever the destination is called."""
+    import shlex
+    return ["    cd " + shlex.quote(places["destination"]) + " && just status",
+            "    just --justfile " + shlex.quote(places["justfile"]) + " start        # from anywhere",
+            "\nor the command directly, which is the same program:\n",
+            "    " + shlex.quote(places["command"]) + " status --instance " + shlex.quote(places["instance"])]
+
+
 def deployed_justfile(places, identity=None):
     """The text of the destination's own justfile.
 
@@ -3141,8 +3189,12 @@ def deployed_justfile(places, identity=None):
         identity = {"cli_spelling": cli_renames.SPELLING}
     verbs = {verb: " ".join(cli_renames.spoken_by(identity, [verb]))
              for verb in ("start", "stop", "repository")}
-    return DEPLOYED_JUSTFILE.format(destination=places["destination"],
-                                    justfile=places["justfile"], **verbs)
+    def word(path):
+        # 061 N2: one quoted shell word, so the comment's command can be pasted. A path a comment line cannot
+        # hold (a line break or another control character) is not written into it at all.
+        import shlex
+        return shlex.quote(path) if path.isprintable() else "<its path>"
+    return DEPLOYED_JUSTFILE.format(destination=word(places["destination"]), justfile=word(places["justfile"]), **verbs)
 
 
 def rewrite_justfile(places, identity, stream=None):
@@ -4228,13 +4280,8 @@ def install(destination, distro, document, *, stream=sys.stdout, now=None,
     print("justfile      " + places["justfile"], file=stream)
     print("\nThe deployment is operated from the destination, and needs "
           "nothing else:\n", file=stream)
-    print("    cd " + places["destination"] + " && just status", file=stream)
-    print("    just --justfile " + places["justfile"] + " start"
-          "        # from anywhere", file=stream)
-    print("\nor the command directly, which is the same program:\n",
-          file=stream)
-    print("    " + places["command"] + " status --instance "
-          + places["instance"], file=stream)
+    for line in operating_instructions(places):
+        print(line, file=stream)
     return selector
 
 
@@ -4307,48 +4354,111 @@ def _identity_of(command, runtime=None, distro=None):
     return said
 
 
-def main(argv=None, *, stream=None, runner=None):
-    # Resolved per call (as `pool.main` does), so the installed dispatcher's
-    # and a caller's redirected stdout see what this prints.
-    stream = sys.stdout if stream is None else stream
-    parser = command_errors.ArgumentParser(
-        prog="bootstrap",
+class _Once(argparse.Action):
+    """An option that is given once: a second one is refused, never the one that silently wins. A flag, which
+    takes no value (`nargs=0`), is given once too (round 8)."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error(option_string + " is given twice; each option is taken once")
+        if values == "":
+            parser.error(option_string + " needs a value")
+        setattr(namespace, self.dest, True if self.nargs == 0 else values)
+
+
+class _Parser(command_errors.ArgumentParser):
+    """The installer's parser. EVERY REFUSAL OF WHAT WAS TYPED PRINTS THE COMMAND'S FIXED FORM (061 round 8), the
+    parser's own included: an unknown or abbreviated option, a repeated one, a missing value."""
+
+    def error(self, message):
+        label, line = fixed_form()
+        super().error(message + ". " + label[:1].upper() + label[1:] + ": `" + line + "`.")
+
+
+def arguments():
+    """The installer's own parser. 061 (owner 2026-12-17, round 6): AN OPTION IS TAKEN ONLY IN FULL AND ONLY ONCE,
+    so `--dest` is no spelling of `--destination` and no later option replaces an earlier one. The recipe's reading
+    of its EXTRA operand (`instance_name.INSTALLER`) is this table, held to it by tests/tools/test_deploy.py."""
+    parser = _Parser(
+        prog="bootstrap", allow_abbrev=False,
         description="Prepare the v12 stack's one-time deployment.")
-    parser.add_argument("--inputs", default=None,
+    parser.add_argument("--inputs", default=None, action=_Once,
                         help="the " + SCHEMA + " document naming this "
                              "deployment's production selections")
     # 04S (owner 2026-12-15): the minimal valid document, printed rather than
     # left for a release user to reconstruct from STACK.md.
-    parser.add_argument("--example-inputs", action="store_true",
+    parser.add_argument("--example-inputs", default=None, action=_Once, nargs=0,
                         help="print a minimal valid inputs document (an empty pool; "
                              "`pool add-worker` adds workers after installation) and exit")
-    parser.add_argument("--destination", default=None,
-                        help="an absolute external destination to install into; "
-                             "the instance.json emitted there selects every "
-                             "lifecycle command")
-    parser.add_argument("--distro", default=None,
+    parser.add_argument("--project", default=None, action=_Once,
+                        help="install an instance for this project, into <destination>/<project>/instance; the name is "
+                             "one directory name (lowercase letters, digits, `.`, `_` and `-`), and the instance.json "
+                             "emitted there selects every lifecycle command")
+    parser.add_argument("--destination", default=None, action=_Once,
+                        help="the FOLDER the project's directory is placed in: BATON_INSTANCES_ROOT, else "
+                             "~/baton-instances, unless named here. It is never the instance directory itself")
+    parser.add_argument("--distro", default=None, action=_Once,
                         help="the built one-folder runtime to install; omitted "
                              "from an installed bundle, that bundle")
-    parser.add_argument("--repository-source", default=None,
+    parser.add_argument("--repository-source", default=None, action=_Once,
                         help="the checkout this deployment's repositories are "
                              "cloned from; the default is the one containing "
                              "this distribution's own v12/justfile, and an "
                              "installed bundle has none, so name it there")
-    parser.add_argument("--channel", choices=("dev", "release"), default="dev",
+    parser.add_argument("--channel", choices=("dev", "release"), default=None, action=_Once,
                         help="Job 04A: the release channel recorded in the "
-                             "emitted instance.json; `release` instances deploy "
+                             "emitted instance.json (default dev); `release` instances deploy "
                              "certified releases only")
-    parser.add_argument("--no-repositories", action="store_true",
+    parser.add_argument("--no-repositories", default=None, action=_Once, nargs=0,
                         help="install without preparing any repository, which "
                              "leaves a deployment that schedules and never "
                              "reconciles")
+    return parser
+
+
+def placed(taken):
+    """The instance directory this command installs into, or None to compose in place.
+
+    061 (owner 2026-12-17, round 6): "destination must be a folder in which project name is used to place it".
+    `--project` is what installs; `--destination` only names the folder, and the instance is always
+    `<destination>/<project>/instance`. The one check is `instance_name.placement`, which the source recipe
+    keeps too. Round 7 (owner 2026-12-17): its refusal says what is wrong, and what is printed with it is THIS
+    COMMAND'S FIXED FORM, its words left to fill in; nothing that was typed is put back into a command."""
+    from tools import instance_name
+
+    if taken.project is None and taken.destination is None:
+        return None
+    try:
+        return instance_name.placement(taken.project or "", taken.destination)
+    except instance_name.Refusal as refusal:
+        # An installed refusal is ONE line (`command_errors.diagnostic`), so each command stands between backticks.
+        exits = refusal.exits + [fixed_form()]
+        raise BootstrapRefusal(refusal.why + "".join(" " + label[:1].upper() + label[1:] + ": `" + line + "`." for label, line in exits)) from None
+
+
+def main(argv=None, *, stream=None, runner=None):
+    # Resolved per call (as `pool.main` does), so the installed dispatcher's
+    # and a caller's redirected stdout see what this prints.
+    stream = sys.stdout if stream is None else stream
+    parser = arguments()
     taken = parser.parse_args(argv)
     if taken.example_inputs:
+        # 061 round 7: IT PRINTS A DOCUMENT AND INSTALLS NOTHING, so it is given alone. Beside an installation's
+        # options it answered with success and no installation.
+        if any(value is not None for name, value in vars(taken).items() if name != "example_inputs"):
+            parser.error("--example-inputs prints an example inputs document and installs nothing; give it alone")
         from tools import pool_apply
         return pool_apply.example_inputs(stream)
     if not taken.inputs:
         parser.error("the following arguments are required: --inputs (print a minimal one with --example-inputs)")
-    taken.distro = default_distro(taken.distro)
+    # 061 round 6 (owner 2026-12-17): EACH TYPED PATH IS RESOLVED ONCE, HERE, where the command was typed, to its
+    # full path. Every later step is handed that path and none resolves it again, and nothing expands a `~`: an
+    # unquoted one was the shell's, and a quoted one is a directory called `~`.
+    # (`--destination` is resolved by the one check of where an installation goes, `placed`.)
+    for typed in ("inputs", "distro", "repository_source"):
+        if getattr(taken, typed):
+            setattr(taken, typed, os.path.realpath(os.path.join(os.getcwd(), getattr(taken, typed))))
+    taken.distro, taken.channel = default_distro(taken.distro), taken.channel or "dev"
     try:
         try:
             document = json.loads(Path(taken.inputs).read_bytes())
@@ -4359,13 +4469,15 @@ def main(argv=None, *, stream=None, runner=None):
             raise BootstrapRefusal(taken.inputs + " is not one JSON document: "
                                    + str(failure))
         credential_preflight(document)
-        if taken.destination:
+        # 061 round 6: where this installs is settled once, here, and every later step is handed that directory.
+        destination = placed(taken)
+        if destination:
             # THE DESTINATION'S OWN LAYOUT IS WHAT THE DEPLOYMENT IS COMPOSED
             # INTO, so the configuration this writes already names the stores
             # the instance will select.
             from tools import instance
 
-            places = instance.layout(taken.destination)
+            places = instance.layout(destination)
             document = dict(document, state_root=places["destination"])
             # THE ROUTING SELECTION IS PROVED BEFORE THE FIRST EFFECT (review
             # 2026-11-20T20-53-37Z R4a). `prepare` holds the whole document,
@@ -4388,14 +4500,14 @@ def main(argv=None, *, stream=None, runner=None):
             # This used to compose the Authority and write the configuration
             # and only then discover there was no runtime to install -- so a
             # missing `--distro` left a half-prepared destination behind.
-            admitted = admit(taken.destination, taken.distro)
+            admitted = admit(destination, taken.distro)
             # BEFORE `prepare`, because `nominate_source` proves each worker's
             # source directory with an lstat and an O_DIRECTORY|O_NOFOLLOW
             # open: a configuration naming repositories that do not exist yet
             # is refused there, before an Authority is composed.
             prepared_repositories = prepare_repositories(
                 document, places, stream=stream, runner=runner, source=source)
-        if not taken.destination:
+        if not destination:
             # W321608: A REPEAT PROVISIONS WHAT IT NAMES. The workers a
             # reconfiguration adds need their nominated sources cloned from
             # the instance's own target before anything serves them.
@@ -4437,8 +4549,8 @@ def main(argv=None, *, stream=None, runner=None):
             prepare_worker_sources(document, places, stream=stream,
                                    runner=runner, source=source)
         prepared = prepare(document, stream=stream,
-                           installing=bool(taken.destination))
-        if not taken.destination:
+                           installing=bool(destination))
+        if not destination:
             # READY, READ-ONLY: what the repeat just configured must be a
             # deployment whose every root a manager can see; a report with a
             # line in it is a refusal, not a warning.
@@ -4450,11 +4562,11 @@ def main(argv=None, *, stream=None, runner=None):
                         "  " + name + " for " + who + " at " + place + " "
                         + why for who, name, place, why in said)
                     + "\nNothing here repairs a root it did not make.")
-        if taken.destination:
+        if destination:
             # THE IDENTITY `prepare` RESOLVED, not one the input named: the
             # input names none, and the selector installed at the destination
             # has to select the Authority that was actually composed.
-            install(taken.destination, taken.distro,
+            install(destination, taken.distro,
                     dict(document, authority_uuid=prepared["authority_uuid"]),
                     stream=stream, admitted=admitted, channel=taken.channel)
         else:

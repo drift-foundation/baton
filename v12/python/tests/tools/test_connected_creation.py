@@ -124,7 +124,7 @@ class ConnectedCreationCase(test_bootstrap.ValidFixture):
                 bootstrap, "_identity_of",
                 lambda command, runtime=None, distro=None: said):
             code = bootstrap.main(
-                ["--inputs", inputs, "--destination", self.state,
+                ["--inputs", inputs, *test_bootstrap.placing(self.state),
                  "--distro", self.stand_in_runtime(), "--no-repositories"],
                 stream=out)
         self.assertEqual(code, 0, out.getvalue())
@@ -279,7 +279,7 @@ class TheNativeRoutingThroughTheRealInstaller(ConnectedCreationCase):
         Path(inputs).write_text(json.dumps(document))
         out = io.StringIO()
         code = bootstrap.main(
-            ["--inputs", inputs, "--destination", self.state,
+            ["--inputs", inputs, *test_bootstrap.placing(self.state),
              "--distro", self.stand_in_runtime(), "--no-repositories"],
             stream=out)
         said = out.getvalue()
@@ -404,7 +404,7 @@ class TheInstallerInputIsOwnedOrRefused(ConnectedCreationCase):
                 bootstrap, "_identity_of",
                 lambda command, runtime=None, distro=None: said):
             code = bootstrap.main(
-                ["--inputs", inputs, "--destination", self.state,
+                ["--inputs", inputs, *test_bootstrap.placing(self.state),
                  "--distro", self.stand_in_runtime(), "--no-repositories"],
                 stream=out)
         return code, out.getvalue()
@@ -788,7 +788,7 @@ class TheReusableInstanceServesDefinedJobs(ConnectedCreationCase):
                 bootstrap, "_identity_of",
                 lambda command, runtime=None, distro=None: said):
             code = bootstrap.main(
-                ["--inputs", inputs, "--destination", self.state,
+                ["--inputs", inputs, *test_bootstrap.placing(self.state),
                  "--distro", self.stand_in_runtime(),
                  "--repository-source", self.SOURCE],
                 stream=out, runner=self.git(issued))
@@ -2068,7 +2068,7 @@ class AFreshInstallNeedsNoManualStep(ConnectedCreationCase):
         with mock.patch.object(bootstrap, "_identity_of",
                                lambda command, runtime=None, distro=None: said):
             code = bootstrap.main(
-                ["--inputs", inputs, "--destination", self.state,
+                ["--inputs", inputs, *test_bootstrap.placing(self.state),
                  "--distro", runtime, "--no-repositories"], stream=out)
         return code, out.getvalue()
 

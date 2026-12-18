@@ -920,6 +920,332 @@ class ReplaceRunCommand(TestCase):
         # The printed command replays rather than repeats.
         self.assertEqual(json.loads(run_printed(printed[1], 'Fresh Run after the refused correction'))['run_id'], answer['run_id'])
 
+    def verifier_refused(self, kind, damage, during=None):
+        """05S: a Job's real selected Run whose `kind` attempt meets a damaged
+        verifier directory (`damage`: 'invalid' at the delivery, 'missing' at
+        the mount proof before the start is journalled), under `during` (a
+        context the refusal is completed in). (case, held, first, the refused
+        attempt, the failure it recorded). The damage is a simulation."""
+        import contextlib
+        import os
+        from baton_v12.worker_manager import attempt_preparation_failure_of, temp_space
+        from tests.tools.test_parked_work_nomination import JoinedNomination
+
+        deliver = temp_space.deliver
+
+        def invalid(storage, scratch, attempt_id, *given):
+            with open(os.path.join(scratch, temp_space.VERIFIER_DIRECTORY), 'w'):
+                pass
+            return deliver(storage, scratch, attempt_id, *given)
+
+        def missing(storage, scratch, attempt_id, *given):
+            answered = deliver(storage, scratch, attempt_id, *given)
+            os.rmdir(os.path.join(scratch, temp_space.VERIFIER_DIRECTORY))
+            return answered
+
+        case = JoinedNomination('runTest')
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        held = case.deployment()
+        case.capture_pair()
+        first = case.start()
+        case.adopted(held)
+        if kind == 'review':
+            done = case.driven(held, case.job)
+            self.assertEqual(case.turn(held, 'implementation', done['attempt_id'], case.job), 0)
+        with mock.patch.object(temp_space, 'deliver', dict(invalid=invalid, missing=missing)[damage]), during or contextlib.nullcontext():
+            case.driven(held, case.job, kind=kind, want='exceptional')
+        refused = episodes.live_of(held['jobs'], case.job + '/' + kind)['attempt_id']
+        self.assertEqual(held['composed'].authority.job_runs(first['work_id'])['selected_job_id'], case.job)
+        return case, held, first, refused, attempt_preparation_failure_of(held['control'], refused)['failure']
+
+    def exits_read(self, case, refused, authority=True):
+        """The refused attempt's stage and its exits as a REAL status read
+        prints them (`read_status` over the instance's stores; with or
+        without the Authority)."""
+        document = self.status_read(case, authority)
+        stage = next(one for job in document['jobs'] if job['job_id'] == case.job for one in job['stages'] if one['attempt_id'] == refused)
+        return stage, stage['temp_space_exits']
+
+    def status_read(self, case, authority=True):
+        """One REAL status read of the instance's stores, whole."""
+        from baton_v12.job_manager import reading
+        from tests.tools.test_connected_startup import fixtures
+        return reading.read_status(case.owned['job_store'], authority_uuid=case.owned['authority_uuid'], incarnation='05S-reader',
+                                   clock=lambda: fixtures.NOW, control_store=case.owned['control_store'],
+                                   **({'authority_store': case.owned['authority_store']} if authority else {}))
+
+    def run_printed(self, line, code=0):
+        import contextlib
+        import shlex
+        from tools import stack_command
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            answered = stack_command.cli(shlex.split(line)[1:])
+        self.assertEqual(answered, code, err.getvalue() + out.getvalue())
+        return out.getvalue() if code == 0 else err.getvalue() + out.getvalue()
+
+    def succeeded(self, case, held, first, refused, cancel, replace):
+        """The printed pair, RUN AS PRINTED, to a successor the Authority
+        selects, which launches and acts; pasted again it replays."""
+        import json
+        from baton_v12.job_manager import temp_space_ledger
+        from tools import single_worker
+        self.run_printed(cancel)
+        with mock.patch.object(single_worker, 'TEMP_SPACE_MEASURE_SECONDS', 0):
+            case.ticked(held, rounds=3)
+        self.assertTrue(temp_space_ledger.closed(held['jobs'], refused), 'the manager emptied the scratch itself')
+        answer = json.loads(self.run_printed(replace))
+        self.launched(case, held, first, answer, refused)
+        self.assertEqual(held['composed'].authority.job_runs(first['work_id'])['selected_job_id'], answer['run_id'])
+        self.assertEqual(json.loads(self.run_printed(replace))['run_id'], answer['run_id'])
+        return answer
+
+    def test_05S_both_printed_commands_of_a_verifier_directory_refusal_open_a_successor_run(self):
+        """05S review r1, item 5: THE PRINTED EXIT, RUN AS PRINTED, against the
+        Job's real selected Run. An implementation's verifier directory is
+        invalid at the delivery, or gone at the mount proof before its start
+        is journalled. Status carries two complete commands; each is run
+        VERBATIM through the installed router: `job cancel` reaches a terminal
+        cancellation, and `job replace-run` admits a successor the Authority
+        selects, which launches and acts. Real owners, instance and CLI; the
+        provider, the engine and the damaged directory are simulations.
+
+        Round 4 (T1), THE PAIR IS PRINTED BECAUSE `job replace-run`'s OWN
+        CHECKS ACCEPT, each time it is printed: by the refusal (the function
+        the command refuses on, `run_replacement.acceptance`, refuses
+        nothing), and by each real status read, which asks again. A reader
+        with no Authority prints no command and says why. Once the Job was
+        re-run the same read prints none for the replaced Run, in the words
+        the command itself then refuses a new request with."""
+        from baton_v12.job_manager import run_replacement, status
+        from baton_v12.worker_manager import temp_space
+        from tests.tools.test_connected_startup import fixtures
+
+        # For each kind of attempt of a Run: its implementation attempt and,
+        # after a completed implementation, its review attempt. (No
+        # integration attempt exists in either Run.)
+        for damage, kind in (('invalid', 'implementation'), ('missing', 'implementation'), ('invalid', 'review')):
+            with self.subTest(damage=damage, kind=kind):
+                case, held, first, refused, failed = self.verifier_refused(kind, damage)
+                accepted = run_replacement.acceptance(held['jobs'], held['composed'].authority, work_id=first['work_id'], run=case.job)
+                self.assertEqual((accepted['selection'], accepted['refusals']), (None, []))
+                stage, (cancel, replace) = self.exits_read(case, refused)
+                self.assertEqual((stage['kind'], cancel['label'], replace['label']), (kind, 'cancel', 're-run'))
+                # The refusal printed exactly this pair, and nothing withheld.
+                self.assertTrue(failed['message'].endswith(f": run `{cancel['command']}` and, once the Run has ended, `{replace['command']}`"))
+                self.assertNotIn(temp_space.VERIFIER_AGAIN, failed['message'])
+                # NO AUTHORITY, NO COMMAND: the bare projection and a status
+                # read without the Authority store print none, and say why.
+                bare = status(held['jobs'], held['composed'], observed_at=fixtures.NOW)
+                bare = next(one for job in bare['jobs'] if job['job_id'] == case.job for one in job['stages'] if one['attempt_id'] == refused)
+                for unevaluated in (bare['temp_space_exits'], self.exits_read(case, refused, authority=False)[1]):
+                    self.assertEqual([(one['label'], one['command'], one['text']) for one in unevaluated], [('none', None, temp_space.EXITS_UNEVALUATED)])
+                answer = self.succeeded(case, held, first, refused, cancel['command'], replace['command'])
+                # THE JOB WAS RE-RUN: the replaced Run is no longer the Job's
+                # current Run, so the same read prints no command for it, and a
+                # NEW request for it is refused by the command in those words.
+                gone, = self.exits_read(case, refused)[1]
+                moved = f"--expect-run {case.job} is not the current Run of Job"
+                self.assertEqual((gone['label'], gone['command']), ('none', None))
+                self.assertTrue(gone['text'].startswith(temp_space.EXITS_REFUSED + ': ' + moved), gone['text'])
+                self.assertIn(f"(current: {answer['run_id']}). {temp_space.EXITS_AGAIN}", gone['text'])
+                again = replace['command'].replace(replace['command'].split('--request-id ')[1].split()[0], str(uuid4()))
+                # ONE FUNCTION: the command refuses on the very answer the read printed.
+                with mock.patch.object(run_replacement, 'acceptance', wraps=run_replacement.acceptance) as asked:
+                    said = self.run_printed(again, code=1)
+                self.assertEqual([(call.kwargs['run'], call.kwargs['work_id']) for call in asked.call_args_list], [(case.job, first['work_id'])])
+                self.assertIn(moved, said)
+                self.assertIn(f"(current: {answer['run_id']})", said)
+
+    def test_05S_a_retained_review_whose_run_is_not_the_jobs_current_run_gets_no_command(self):
+        """05S round 4, T1 (review r3, item 3): A RETAINED REVIEW WITH A
+        SELECTION MISMATCH. A review attempt's verifier directory is invalid
+        while the Authority answers that ANOTHER Run is the Job's current Run
+        (SIMULATED: that one answer of the worker's session; the damaged
+        directory; the provider and engine). `job replace-run --expect-run`
+        refuses such a Run for its selection whatever else is true of it, so
+        the refusal prints NO command and says so in the command's own
+        sentence -- where round 3 printed the pair because the attempt held an
+        allocation and no integration was attempted.
+
+        AND THAT ANSWER IS NOT KEPT EITHER: the journal holds the pair and its
+        Run, and a real status read, for which this Run IS the Job's current
+        Run, prints the pair and it runs to a successor. From then on the
+        mismatch is real, and the same read prints none."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+        from tools import single_worker
+
+        answered, elsewhere = single_worker._AuthoritySession.job_runs, str(uuid4())
+        moved = mock.patch.object(single_worker._AuthoritySession, 'job_runs',
+                                  lambda session, work: dict(answered(session, work), selected_job_id=elsewhere))
+        case, held, first, refused, failed = self.verifier_refused('review', 'invalid', during=moved)
+        said = failed['message']
+        self.assertEqual((failed['kind'], failed['category'], failed['code']), ('refusal', 'integrity', 'path'))
+        self.assertIn("is not an ordinary directory, so the verifier's disk TMPDIR cannot be delivered", said)
+        mismatch = f"--expect-run {case.job} is not the current Run of Job {first['work_id']} (current: {elsewhere})"
+        self.assertIn(f". {temp_space.VERIFIER_NO_COMMAND}: {mismatch}. {temp_space.VERIFIER_AGAIN}: `", said)
+        self.assertTrue(said.endswith(' status --instance ' + case.selector + '`'), said)
+        for unproved in (' job cancel ', 'replace-run ' + first['work_id'], '--request-id', temp_space.VERIFIER_EXIT):
+            self.assertNotIn(unproved, said)
+        record = temp_space_ledger.verifier_refusal_of(held['jobs'], refused, said)
+        self.assertEqual([one['label'] for one in record['exits']], ['cancel', 're-run'])
+        # NOT KEPT: this Run is the Job's current Run, so the read prints the pair.
+        stage, (cancel, replace) = self.exits_read(case, refused)
+        self.assertEqual((stage['kind'], [cancel, replace]), ('review', record['exits']))
+        answer = self.succeeded(case, held, first, refused, cancel['command'], replace['command'])
+        # NOW THE MISMATCH IS REAL, and the same read prints none.
+        gone, = self.exits_read(case, refused)[1]
+        self.assertEqual((gone['label'], gone['command']), ('none', None))
+        self.assertEqual(gone['text'], f"{temp_space.EXITS_REFUSED}: --expect-run {case.job} is not the current Run of Job {first['work_id']} "
+                                       f"(current: {answer['run_id']}). {temp_space.EXITS_AGAIN}")
+
+    def test_05S_a_read_that_fails_prints_no_command_and_is_not_kept_as_a_refusal(self):
+        """05S round 4, T1 (review r3, D): A TRANSIENT READ ERROR IS NO
+        VERDICT. A retained review attempt's verifier directory is invalid
+        while `job replace-run`'s acceptance cannot be read (SIMULATED: that
+        one function raises a disk error; the damaged directory; the
+        provider and engine).
+
+        NOW: the refusal keeps its classification and cause, prints NO
+        command, says the answer could not be read and is not kept, and names
+        the status command that asks again. A status read that still cannot
+        ask prints none either, with its own cause. NOTHING RECORDED SAYS
+        "none applies": what the journal holds is the pair and its Run.
+
+        THEN, once the read works: the same status read prints the pair --
+        exactly the journalled one -- and both commands, RUN AS PRINTED,
+        cancel the Run and open the successor the Authority selects."""
+        from baton_v12.job_manager import run_replacement, temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+
+        unreadable = lambda: mock.patch.object(run_replacement, 'acceptance', side_effect=OSError('disk I/O error'))
+        case, held, first, refused, failed = self.verifier_refused('review', 'invalid', during=unreadable())
+        said = failed['message']
+        self.assertEqual((failed['kind'], failed['category'], failed['code']), ('refusal', 'integrity', 'path'))
+        self.assertIn("is not an ordinary directory, so the verifier's disk TMPDIR cannot be delivered", said)
+        self.assertIn(temp_space.VERIFIER_UNREAD + ' (OSError: disk I/O error). ' + temp_space.VERIFIER_AGAIN + ': `', said)
+        self.assertTrue(said.endswith(' status --instance ' + case.selector + '`'), said)
+        for unproved in ('job cancel', 'replace-run ' + first['work_id'], '--expect-run', '--request-id', 'No supported command applies', temp_space.VERIFIER_EXIT):
+            self.assertNotIn(unproved, said)
+        # THE JOURNAL HOLDS THE PAIR AND ITS RUN, bound to this refusal: no verdict.
+        held_record = temp_space_ledger.verifier_refusal_of(held['jobs'], refused, said)
+        self.assertEqual([one['label'] for one in held_record['exits']], ['cancel', 're-run'])
+        self.assertTrue(all(one['command'] for one in held_record['exits']))
+        # A status read that cannot ask either prints none, and says so.
+        with unreadable():
+            unread, = self.exits_read(case, refused)[1]
+        self.assertEqual((unread['label'], unread['command']), ('none', None))
+        self.assertEqual(unread['text'], temp_space.EXITS_UNREAD + ': OSError: disk I/O error. ' + temp_space.EXITS_AGAIN)
+        # ELIGIBILITY PROVEN: the next read prints the journalled pair.
+        stage, (cancel, replace) = self.exits_read(case, refused)
+        self.assertEqual((stage['kind'], [cancel, replace]), ('review', held_record['exits']))
+        self.assertIn(' job cancel ', cancel['command'])
+        self.assertIn(' --expect-run ' + case.job + ' ', replace['command'])
+        self.succeeded(case, held, first, refused, cancel['command'], replace['command'])
+
+    def test_05S_a_transient_error_in_the_first_job_lookup_still_records_the_refusal_and_status_asks_again(self):
+        """05S round 5 (review r4, item 3): THE FIRST READ OF THE COMPLETION
+        IS ISOLATED TOO. An attempt's verifier directory is invalid while the
+        lookup of its Run's Job -- the first read the completion makes of the
+        Job store, before `job replace-run`'s acceptance is asked -- fails
+        with a transient error (SIMULATED: that one read raises, for the
+        duration of the completion only; the damaged directory; the provider
+        and engine). Round 4 let that error leave the completion, so the
+        attempt ended on a disk error and no verifier refusal was recorded.
+
+        NOW: the attempt's recorded failure IS the verifier refusal, with its
+        classification and cause; it prints NO command, says the answer could
+        not be read (with the error) and is not kept, and names the status
+        command that asks again. The journal holds the pair -- composed from
+        the Job the attempt's own stage names, without reading -- and its Run.
+
+        THEN, once the read works: a real status read prints exactly that
+        pair, and both commands, RUN AS PRINTED, cancel the Run and open the
+        successor the Authority selects."""
+        import sqlite3
+        from baton_v12.job_manager import account_pause, temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+        from tools import single_worker
+
+        for kind, fault in (('implementation', sqlite3.OperationalError('disk I/O error')), ('review', OSError('the store went away'))):
+            with self.subTest(kind=kind):
+                completes, asked = single_worker._TempSpaceOwner.new_run, []
+
+                def unreadable(owner, *given, completes=completes, asked=asked, fault=fault):
+                    with mock.patch.object(account_pause, 'job_of_run', side_effect=fault) as lookup:
+                        try:
+                            return completes(owner, *given)
+                        finally:
+                            asked.append(lookup.call_count)
+
+                case, held, first, refused, failed = self.verifier_refused(
+                    kind, 'invalid', during=mock.patch.object(single_worker._TempSpaceOwner, 'new_run', unreadable))
+                self.assertEqual(asked, [1], 'one completion; its first lookup failed and nothing was read for the pair after it')
+                said, cause = failed['message'], f"{type(fault).__name__}: {fault}"
+                # RECORDED, AS THE VERIFIER REFUSAL IT IS.
+                self.assertEqual((failed['kind'], failed['category'], failed['code']), ('refusal', 'integrity', 'path'))
+                self.assertIn("is not an ordinary directory, so the verifier's disk TMPDIR cannot be delivered", said)
+                self.assertIn(f"{temp_space.VERIFIER_UNREAD} ({cause}). {temp_space.VERIFIER_AGAIN}: `", said)
+                self.assertTrue(said.endswith(' status --instance ' + case.selector + '`'), said)
+                for unproved in ('job cancel', 'replace-run ' + first['work_id'], '--expect-run', '--request-id', 'No supported command applies', temp_space.VERIFIER_EXIT):
+                    self.assertNotIn(unproved, said)
+                # THE JOURNAL HOLDS THE PAIR AND ITS RUN, bound to this refusal: no verdict.
+                record = temp_space_ledger.verifier_refusal_of(held['jobs'], refused, said)
+                self.assertEqual([one['label'] for one in record['exits']], ['cancel', 're-run'])
+                # RE-EVALUATED LATER: the read works now, and prints the journalled pair.
+                stage, (cancel, replace) = self.exits_read(case, refused)
+                self.assertEqual((stage['kind'], stage['state'], [cancel, replace]), (kind, 'exceptional', record['exits']))
+                self.assertIn(f" job cancel {first['work_id']} --run {case.job} --instance {case.selector} ", cancel['command'])
+                self.assertIn(f" job replace-run {first['work_id']} --instance {case.selector} --expect-run {case.job} --request-id ", replace['command'])
+                self.succeeded(case, held, first, refused, cancel['command'], replace['command'])
+
+    def test_05S_a_failure_to_read_the_journalled_commands_again_is_said_in_place_and_the_rest_of_status_is_read(self):
+        """05S round 5 (review r4, D): AN I/O ERROR REREADING THE JOURNALLED
+        EXITS DOES NOT ABORT STATUS. A real status read evaluates a
+        verifier-directory refusal by reading its journalled commands again
+        from the live Job store. That read fails (SIMULATED: the live read
+        of the entry raises a disk error; the damaged directory; the provider
+        and engine). Round 4 let the error leave `read_status`.
+
+        NOW the read answers, whole: the refusal's own line says that the
+        journalled commands could not be read again, with the error, prints
+        no command and says status asks again -- and every other member of
+        the document is what an undisturbed read gives. NOT KEPT: the next
+        read prints the pair, and both commands run to a successor."""
+        import sqlite3
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.records import Records
+        from baton_v12.worker_manager import temp_space
+
+        case, held, first, refused, failed = self.verifier_refused('implementation', 'invalid')
+        undisturbed = self.status_read(case)
+        read, raised = temp_space_ledger.verifier_refusal, []
+
+        def unreadable(store, refusal):
+            if isinstance(store._connection, Records):
+                return read(store, refusal)        # the read's own detached snapshot: no I/O
+            raised.append(refusal)
+            raise sqlite3.OperationalError('disk I/O error')
+
+        with mock.patch.object(temp_space_ledger, 'verifier_refusal', unreadable):
+            document = self.status_read(case)
+        record = temp_space_ledger.verifier_refusal_of(held['jobs'], refused, failed['message'])
+        self.assertEqual(raised, [record['refusal']])
+        mine = lambda held: next(one for job in held['jobs'] if job['job_id'] == case.job for one in job['stages'] if one['attempt_id'] == refused)
+        self.assertEqual(mine(document)['temp_space_exits'], [{'label': 'none', 'command': None, 'text': (
+            f"{temp_space.EXITS_UNREAD_JOURNAL}: OperationalError: disk I/O error. {temp_space.EXITS_AGAIN}")}])
+        # THE REST OF STATUS: everything but that one line is the undisturbed read's.
+        self.assertEqual(mine(undisturbed)['temp_space_exits'], record['exits'])
+        mine(document)['temp_space_exits'] = mine(undisturbed)['temp_space_exits']
+        self.assertEqual(document, undisturbed)
+        self.assertGreater(len(document), 3, sorted(document))
+        # NOT KEPT: the next read prints the pair, and it works.
+        stage, (cancel, replace) = self.exits_read(case, refused)
+        self.assertEqual([cancel, replace], record['exits'])
+        self.succeeded(case, held, first, refused, cancel['command'], replace['command'])
+
     def test_01L_S6c_job_withdraw_replacement_replays_the_old_wire(self):
         """Owner ruling 2026-12-15: `job withdraw-replacement J --expect-run R`
         withdraws the unadmitted replacement; the old wire's operands replay

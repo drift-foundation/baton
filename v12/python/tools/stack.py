@@ -151,6 +151,19 @@ def log_path(root, name):
     return Path(root) / (name + ".log")
 
 
+def _lifecycle(verb):
+    """061 (review r2, R3): lifecycle `verb` as a command that runs from any directory and reaches THIS stack:
+    the checkout's v12 justfile for a source run, the instance's own justfile for an installed one."""
+    from tools import instance, instance_name, stack_command
+    if not stack_command.frozen():
+        return instance_name.command([verb])
+    try:
+        justfile = os.path.join(os.path.dirname(instance.own_selector()), "justfile")
+    except instance.InstanceRefusal:
+        justfile = instance_name.Blank("<instance-directory>/justfile")
+    return "just --justfile " + instance_name.shown(justfile) + " " + verb
+
+
 def lock_path(root):
     return Path(root) / LOCK
 
@@ -347,8 +360,8 @@ def admission(root, *, wait=ADMISSION_SECONDS, sleep=time.sleep,
                     raise StackRefusal(
                         "another v12 stack lifecycle operation holds %s and "
                         "did not release it within %gs; nothing was started or "
-                        "stopped. Run `just status` to see what is there."
-                        % (lock_path(root), wait))
+                        "stopped. Run `%s` to see what is there."
+                        % (lock_path(root), wait, _lifecycle("status")))
                 sleep(0.05)
         try:
             yield
@@ -648,9 +661,9 @@ def _await_ready(root, mark, expecting, *, started, require_snapshot,
                     % ready_seconds
                     + ("" if not inherited else
                        " pid %d was ALREADY running when this start arrived, so "
-                       "it is not this start's to take away; run `just stop` and "
-                       "then `just start` if it is stuck."
-                       % inherited[0]["pid"])
+                       "it is not this start's to take away; run `%s` and "
+                       "then `%s` if it is stuck."
+                       % (inherited[0]["pid"], _lifecycle("stop"), _lifecycle("start")))
                     + " Its log says:\n" + _log_tail(root, pending[0]["name"]))
             raise StackRefusal(
                 "every process is running and acknowledged, but no valid, "
@@ -1209,8 +1222,14 @@ def _print_job_outcomes(published, stream):
     jobs, earlier = job_archive.current_runs(published["document"])
     if published["document"].get("project_filter"):
         print(project_views.filter_label(published["document"], published["document"]["project_filter"]), file=stream)
+    # 05S review r1: what no listed stage carries -- temp space an ended attempt
+    # left behind, and never-started attempts whose ending was refused.
+    unattached = job_observation.temp_space_unattached_lines(published["document"]) + job_observation.temp_space_unstarted_lines(published["document"])
+    for line in unattached:
+        print("  " + line, file=stream)
     if not jobs:
-        print("  No Jobs observed" + ("; idle" if published["state"] == "fresh" and published["canonical"] else "; current workload unknown"), file=stream)
+        print("  No Jobs observed" + ("; not idle: the temp space listed above is not settled" if unattached
+                                      else "; idle" if published["state"] == "fresh" and published["canonical"] else "; current workload unknown"), file=stream)
     for job in jobs:
         observed = job_observation.job_view(published["document"], job, fault_sentence=fault_sentence, labels=project_views.labels(published["document"], job))
         print("Job " + observed["job_name"] + " | " + observed["project_name"] + " | " + observed["team_name"] + ": " + observed["labelled_headline"], file=stream)

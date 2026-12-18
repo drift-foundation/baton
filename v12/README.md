@@ -27,8 +27,12 @@ and `J`/`R` are a Job's display ID and a Run's UUID.
    [INSTALL.md](INSTALL.md#unpack-and-install-the-worker-images).
 3. **Bootstrap the instance.** `baton-v12-stack instance bootstrap --example-inputs`
    prints the minimal inputs document;
-   `baton-v12-stack instance bootstrap --inputs inputs.json --destination /abs/instance --repository-source /abs/project --channel release`
-   installs the unpacked runtime and clones your project repository into the instance.
+   `baton-v12-stack instance bootstrap --inputs inputs.json --project <project> --repository-source /abs/project --channel release`
+   installs the unpacked runtime into `~/baton-instances/<project>/instance` and clones your project
+   repository into the instance (`--destination <folder>` places the project's directory in another
+   folder than `~/baton-instances`; it is never the instance directory itself). The instance is
+   named by its project and keeps that path for its whole life
+   ([INSTALL.md](INSTALL.md#where-state-goes)).
 4. **Provider accounts.** With no broker yet,
    `baton-v12-stack account add claude-acme --instance I --request-id <new-uuid>` creates
    the broker root and runs `claude auth login` (or `codex login --device-auth` for a
@@ -71,16 +75,17 @@ and `J`/`R` are a Job's display ID and a Run's UUID.
 
 ### A second instance on the same machine
 
-A second team can run its own instance beside an existing one on the same machine:
+A second team can run its own instance beside an existing one on the same machine. Each instance is
+named by the project it serves:
 
 ```
 ~/baton-instances/
-    <first>/                             the first instance
-    <team>-<ts>/                         the second team's instance
+    <project>/                           the first instance
+    <other-project>/                     the second team's instance
 ```
 
 1. Unpack a release and run its bundle's `baton-v12-stack instance bootstrap --inputs <inputs.json>
-   --destination ~/baton-instances/<team>-<ts>/instance --channel release --repository-source <team repository>`
+   --project <other-project> --channel release --repository-source <team repository>`
    (an installed bundle installs itself when `--distro` is omitted, and refuses without
    `--repository-source` or `--no-repositories`), with a worker pool capped so both instances'
    combined load fits the provider accounts.
@@ -89,7 +94,7 @@ A second team can run its own instance beside an existing one on the same machin
    (it registers the existing login without logging in again), and run
    `baton-v12-stack account check --instance <instance.json>`; it must list the same broker accounts.
 3. The team operates its own stack and TUI, always naming its instance explicitly
-   (`--instance ~/baton-instances/<team>-<ts>/instance/instance.json`).
+   (`--instance ~/baton-instances/<other-project>/instance/instance.json`).
 
 **Credentials.** Subscription OAuth refresh tokens rotate on every refresh, so each provider
 account must have exactly one refresher. Instances on one broker root serialize refreshes per

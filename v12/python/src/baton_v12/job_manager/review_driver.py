@@ -962,6 +962,30 @@ def end_implementation(control, port, adapter, publication, *, attempt_id,
     _acting_for(control, port, attempt_id)
     if not recovering:
         _quiesced(control, adapter, attempt_id)
+        # Job 05K (design K): A FAILED RESUME IS DECIDED HERE, BEFORE ANYTHING
+        # ABOUT ITS RESULT IS RECORDED OR READ. The runtime is positively
+        # quiescent, so the worker's `provider.session` ledger in the log room
+        # is complete; the disposition is not observed, nothing is frozen and
+        # the line is not opened. An attempt that was decided to resume and
+        # whose resumed turn that ledger does not prove gets this manager's
+        # abandonment record (`session_continuity.abandon`), and THIS ENDING
+        # STOPS: it is not the ending of a turn that produced a result. The
+        # composition ends the attempt as an abandoned correction, restores
+        # the line and owes one fresh successor (`RESUME_DISCARDED`). That is
+        # also why it is decided before the next line: the abandoned ending
+        # admits only an attempt whose worker disposition is unrecorded and
+        # whose output is still open.
+        from ..worker_manager import session_continuity
+        # Round 9 (review r8 item 9): AND SO IS A PROVED RESUME WHOSE MODEL
+        # ATTRIBUTION THIS HOST WOULD REJECT. Judged here, over the envelope
+        # the quiescent worker left, because here the attempt can still end
+        # as an abandoned correction; after the freeze its only ending would
+        # be an attribution hold, and a resume never holds a Run.
+        abandoned = (session_continuity.abandon(control, attempt_id)
+                     or session_continuity.abandon_rejected(control, attempt_id, generation))
+        if abandoned is not None:
+            return {"attempt_id": attempt_id, "outcome": RESUME_DISCARDED,
+                    "resume_discarded": abandoned["reason"]}
     observe(control, attempt_id=attempt_id, axis="worker_disposition",
             value=disposition)
     # STEP THREE, AND ITS POSITION IS THE WHOLE OF W105982. The worker wrote
@@ -1209,6 +1233,11 @@ PUBLISHABLE = ("completed",)
 # signature, so the ordinary ending and both resume entries have to spell it
 # identically or the replay refuses as a different operation.
 _NO_CANDIDATE = "implementation produced no candidate to review"
+
+# Job 05K (design K): the answer of an implementation ending that stopped at
+# a failed resume. Nothing was recorded, frozen, published or cleaned up; the
+# composition finishes it as an abandoned correction.
+RESUME_DISCARDED = "resume-discarded"
 
 
 def _publishable(disposition):

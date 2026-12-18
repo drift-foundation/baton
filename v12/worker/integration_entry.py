@@ -57,21 +57,40 @@ TARGET_TARGET = "/target"
 
 
 class ManagedApplyAgent:
-    def __init__(self, *, bundle_root=contract.BUNDLE_TARGET, output_root=None, scratch=None):
+    """05R: THE MANAGED APPLY RUNS ON THE ATTEMPT'S DELIVERED TEMP SPACE.
+
+    It used to materialize the candidate under `tempfile`'s default, which in
+    the image is the 64 MiB `noexec` tmpfs `/tmp`, and start Git and the
+    post-import command with no `TMPDIR` at all. `temp` is the adapter whose
+    `delivered_temp` is 05J's delivery (`claude_agent.ClaudeAgent`, composed
+    here when none is given, exactly as `_delivered` composes its agent). The
+    execution directory is on the reserved disk temp space and every child
+    carries the disk `TMPDIR`. A missing delivery raises the adapter's
+    `TempSpaceRefusal`, which `baton_worker` reports with the `temp-space`
+    reason, before anything is read or started. This worker enforces nothing:
+    the manager measures the attempt's use and stops its container.
+
+    `scratch` is a test seam naming the execution directory; the image names
+    none."""
+
+    def __init__(self, *, bundle_root=contract.BUNDLE_TARGET, output_root=None, scratch=None, temp=None):
         self.bundle_root = bundle_root
         self.output_root = output_root or baton_worker.OUTPUT_ROOT
         self.scratch = scratch
+        self.temp = temp
 
     def consider(self, seen, request):
         return {"decision": "accept", "reason": "execute the explicitly managed apply purpose"}
 
     def work(self, seen, declared):
-        import tempfile
-        if self.scratch is None:
-            with tempfile.TemporaryDirectory(prefix="managed-apply-") as home:
-                request, report = workload.managed_apply(self.bundle_root, seen, os.path.join(home, "execution"))
-        else:
-            request, report = workload.managed_apply(self.bundle_root, seen, self.scratch)
+        temp = self.temp
+        if temp is None:
+            from claude_agent import ClaudeAgent
+
+            temp = ClaudeAgent()
+        home, environment = workload.delivered_temp(temp, "managed apply")
+        request, report = workload.managed_apply(
+            self.bundle_root, seen, os.path.join(home, "execution") if self.scratch is None else self.scratch, environment)
         found = [one for one in declared if one["name"] == request["output_name"] and one["type"] == "directory-result"]
         if len(found) != 1:
             raise workload.WorkloadRefusal("the managed apply report needs its declared directory output")

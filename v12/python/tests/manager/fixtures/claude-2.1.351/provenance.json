@@ -1,0 +1,22 @@
+{
+  "kind": "host CLI help capture (Job 068), not turn output and not a worker-image observation",
+  "cli_build": "2.1.351",
+  "captured": "2026-12-17",
+  "source": "the host's Claude Code 2.1.351 native build (binary sha256 cfd667c3c11e5d8678bc2230a69553bd3941332fb163b201dca7187584440850); worker/Dockerfile.claude installs the same version from npm (@anthropic-ai/claude-code@2.1.351). This is the host's help, not the image's: nothing checks the image's own help output. The owner checks new images with an ordinary Run after pool install-images",
+  "commands": {
+    "version.txt": "claude --version",
+    "help.txt": "claude --help (stdout not a terminal: 80-column wrapping)"
+  },
+  "model_called": false,
+  "login_or_credential_read": false,
+  "evidences": "option names and their help text for this build, including --effort <level> (low, medium, high, xhigh, max)",
+  "does_not_evidence": "the worker image's own help output; the --output-format json result members, the modelUsage key a model reports (the worker's reported identity), authentication; the effort level actually served",
+  "files": {
+    "version.txt": {
+      "sha256": "27b2cf4cc48d79d4c58f42d48d9ff0a77760ed552064000e3972be06d1e671a8"
+    },
+    "help.txt": {
+      "sha256": "100f8f9208f95af0f67577fd789889a5d55b699ae68ba9fe1af8b3d2dad8e354"
+    }
+  }
+}

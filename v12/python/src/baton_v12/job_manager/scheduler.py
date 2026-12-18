@@ -63,8 +63,12 @@ WORKER_MEMBERS = ("worker_id", "lane", "participant", "profile_name",
                   "profile_digest", "eligible_kinds")
 SELECTION_OUTCOMES = ("initial", "preferred", "fallback")
 LIVE_STATES = ("reserved", "recovery-required")
+# Job 05K: `resume-discarded` is written only after the attempt was ended as
+# an abandoned correction -- its runtime proved gone, its cleanup retained --
+# and its line restored (`episodes.discard_resumed`), so its capacity returns
+# here.
 RELEASE_ENDINGS = frozenset({"abandoned-after-restart", "declined", "expired",
-                             "claim-refused", "settlement-expired"})
+                             "claim-refused", "settlement-expired", "resume-discarded"})
 
 
 def _refuse(message, *, durable=False):
@@ -2378,13 +2382,49 @@ def require_run_dispatch(store, job_id):
                 _refuse('replacement awaits its exact acting-Run transfer')
 
 
+def replacement_lineage(store, prior):
+    """The Runs a replacement of `prior` answers for: its lineage and every
+    publication recovery of one of them. One reading, for the barrier and for
+    `run_replacement.acceptance`."""
+    from . import publication_recovery
+    jobs = set(job_control.run_lineage_in(store._connection, prior))
+    jobs.update(job['job_id'] for job in submission.job_rows(store) if publication_recovery.prior_job_in(store._connection, job['job_id']) in jobs)
+    return jobs
+
+
+def integration_holds(store, stage, integration_account=None):
+    """THE INTEGRATION RULE OF A REPLACEMENT, for one stage: [(kind, attempt)],
+    one for each attempt of an integration `stage` that holds or held a
+    scheduler allocation and whose disposition does not let a successor
+    launch. With no `integration_account` to read a disposition from, every
+    such attempt holds ('integration disposition unavailable'): that is what
+    the `job replace-run` command meets, since it is handed none.
+
+    ONE RULE, TWO READERS (05S round 4, T1): `replacement_barrier` holds on
+    these, and `run_replacement.acceptance` -- what decides whether the cancel
+    and re-run pair is printed at all -- refuses on the same ones."""
+    from . import episodes
+    found = []
+    if stage['kind'] != 'integration':
+        return found
+    for episode in episodes.episodes_of(store, stage['stage_id']):
+        if allocation_of(store, episode['attempt_id']) is None:
+            continue
+        if integration_account is None:
+            found.append(('integration disposition unavailable', episode['attempt_id']))
+            continue
+        account = integration_account(episodes.attempting(stage, episode))
+        if account is not None:
+            found.append(('committed integration prevents successor launch' if account['committed'] else 'integration requires reconciliation', episode['attempt_id']))
+    return found
+
+
 def replacement_barrier(store, authority, control, binding, *, integration_account=None):
     """Read exact outstanding owners; absence or a stop request is not cessation."""
     from . import admission_drain, run_replacement, publication_recovery, publication_execution
     from ..worker_manager import owner_phase_start as custody
     work_id, prior = binding['work_id'], binding['predecessor']
-    jobs = set(job_control.run_lineage_in(store._connection, prior))
-    jobs.update(job['job_id'] for job in submission.job_rows(store) if publication_recovery.prior_job_in(store._connection, job['job_id']) in jobs)
+    jobs = replacement_lineage(store, prior)
     holds = []
     def hold(kind, identity):
         holds.append(dict(kind=kind, identity=identity))
@@ -2397,17 +2437,8 @@ def replacement_barrier(store, authority, control, binding, *, integration_accou
         if run_replacement.final_disposition_in(store._connection, job_id) is not None:
             hold('final disposition prevents successor launch', job_id)
         for stage in submission.stages_of(store, job_id):
-            if stage['kind'] == 'integration':
-                from . import episodes
-                for episode in episodes.episodes_of(store, stage['stage_id']):
-                    if allocation_of(store, episode['attempt_id']) is None:
-                        continue
-                    if integration_account is None:
-                        hold('integration disposition unavailable', episode['attempt_id'])
-                        continue
-                    account = integration_account(episodes.attempting(stage, episode))
-                    if account is not None:
-                        hold('committed integration prevents successor launch' if account['committed'] else 'integration requires reconciliation', episode['attempt_id'])
+            for kind, attempt in integration_holds(store, stage, integration_account):
+                hold(kind, attempt)
             for allocation in allocation_rows(store, stage['stage_id']):
                 if allocation['allocation_state'] != 'released' or settlement_pending(store, allocation['assignment_id']):
                     hold('allocation requires settlement', allocation['assignment_id'])

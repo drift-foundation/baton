@@ -31,12 +31,18 @@ from baton_v12.worker_manager import (ControlStore, attempt_logs,
                                       exchange, launch, oci, source_boundary,
                                       workspaces)
 
-from . import input_roots
+from . import input_roots, scratch_fixture
 from baton_v12.worker_manager.oci import (ENGINES, LABEL_PREFIX,
                                           MAX_DIAGNOSTIC, RESTRICTIONS,
-                                          ROOT_NAMES, EnginePort, OciAdapter,
+                                          ROOT_NAMES, EnginePort,
                                           destroy_vector, inspect_vector,
-                                          list_vector, run_vector, stop_vector)
+                                          list_vector, stop_vector)
+
+# 05R: every execution start delivers its attempt scratch, so this module's
+# starts do too (`scratch_fixture`); the classes ABOUT the delivery and its
+# absence name `oci.run_vector` / `oci.OciAdapter` themselves.
+run_vector = scratch_fixture.run_vector
+OciAdapter = scratch_fixture.Adapter
 
 # A sentinel for "the fixture's own authorized root", so a case can ask for
 # the default and a case can ask for none, and the two are different requests.
@@ -232,7 +238,11 @@ class TheVectorsAreClosedAndOrdered(Configured):
                 # a layout delivery -- see
                 # `tests/manager/test_verifier_topology.py` -- and this
                 # ordinary vector is argv-identical to before that Work.
-                self.assertEqual(len(argv), 51)
+                # 05R: 55 WITH THE TWO SCRATCH BINDS every execution start now
+                # carries (the attempt scratch and the verifier's temp), which
+                # are asserted exactly; the rest is still the 51.
+                self.assertEqual(len(argv), 55)
+                self.assertEqual(len(scratch_fixture.without(argv)), 51)
                 self.assertEqual(
                     len([one for one in argv if one == "--tmpfs"]),
                     len(source_boundary.SCRATCH_MOUNTS) + 1)
@@ -796,6 +806,31 @@ class Adapting(Configured):
                                            if launch_delivery is False
                                            else launch_delivery),
                           **extra)
+
+
+class AnExecutionStartWithoutItsScratchNeverReachesTheEngine(Adapting):
+    """05R (the 05J round-3 review, item 6): the refusal at the OCI boundary,
+    through the adapter's own `start`, for a composition that omitted the
+    delivery. Zero `run` vectors, and the sentence says no command fixes it."""
+
+    def test_the_start_is_refused_and_no_container_is_created(self):
+        adapter = self.adapter(answer(stdout=""), answer(stdout="runtime-1\n"))
+        adapter.scratch_delivery = None
+        with self.assertRaises(ContractRefusal) as refused:
+            adapter.start({"labels": dict(LABELS), "operation_id": "runtime.start:1"})
+        self.assertIn(oci.MISSING_SCRATCH, refused.exception.message)
+        self.assertIn("No supported command fixes this", refused.exception.message)
+        # 05R round 4 (G3a): and the adapter's own start keeps it as the exit.
+        self.assertEqual(refused.exception.exits, [{"label": "none", "command": None,
+                                                    "text": oci.MISSING_SCRATCH[oci.MISSING_SCRATCH.index("No supported command"):]}])
+        self.assertFalse([one for one in self.engine.vectors if one[1:2] == ["run"]], self.engine.vectors)
+
+    def test_the_same_start_with_its_delivery_runs_with_both_binds(self):
+        adapter = self.adapter(answer(stdout=""), answer(stdout="runtime-1\n"))
+        adapter.start({"labels": dict(LABELS), "operation_id": "runtime.start:1"})
+        started = [one for one in self.engine.vectors if one[1:2] == ["run"]]
+        self.assertEqual(len(started), 1)
+        self.assertEqual([one for one in started[0] if "/scratch" in one], scratch_fixture.operands())
 
 
 class TheRootThatWasProvedIsTheRootThatIsMounted(Adapting):
@@ -1825,7 +1860,7 @@ class TheManagersProvedRootsSurviveToTheUse(Configured):
         """No second resolution: what the adapter uses is what was proved."""
         roots = self.allocated()
 
-        made = oci.OciAdapter(
+        made = OciAdapter(
             "docker", oci.EnginePort(lambda argv: {"status": 0, "stdout": "",
                                                    "stderr": ""}),
             identity={"image_digest": "sha256:" + "5" * 64,
@@ -1842,7 +1877,7 @@ class TheManagersProvedRootsSurviveToTheUse(Configured):
         """A copied dict loses provenance and is re-resolved at start."""
         roots = self.allocated()
 
-        made = oci.OciAdapter(
+        made = OciAdapter(
             "docker", oci.EnginePort(lambda argv: {"status": 0, "stdout": "",
                                                    "stderr": ""}),
             identity={"image_digest": "sha256:" + "5" * 64,
@@ -2423,18 +2458,94 @@ class TheScratchDeliveryIsOneWritableDiskBind(Configured):
         options.update(overrides)
         return run_vector("docker", **options)
 
+    def assert_no_command(self, refusal, remedy=None):
+        """05R round 4 (G3a): the remedy NO SUPPORTED COMMAND EXISTS is the
+        refusal's structured exit too (`[{label, argv, command, text}]`, no
+        argv), stating the sentence the message ends with."""
+        remedy = oci._SCRATCH_REMEDY if remedy is None else remedy
+        self.assertEqual(refusal.exits, [{"label": "none", "command": None, "text": remedy}])
+        self.assertTrue(refusal.message.endswith(remedy), refusal.message)
+        self.assertTrue(remedy.startswith("No supported command fixes this"), remedy)
+
     def test_the_bind_is_composed_writable_at_the_constant_target(self):
         argv = self.vector()
         self.assertIn(f"type=bind,source={os.path.realpath(self.place)},"
                       f"target=/scratch,readonly=false", argv)
 
-    def test_absent_means_absent(self):
-        argv = self.vector(scratch_delivered=None)
+    def test_an_execution_start_without_it_is_refused_for_every_role(self):
+        """05R: absent is a refusal, never an omission (was `absent means
+        absent`, which let a start fall back to the tmpfs `/tmp`)."""
+        with self.assertRaises(ContractRefusal) as refused:
+            self.vector(scratch_delivered=None)
+        said = str(refused.exception)
+        self.assertEqual(refused.exception.message, oci.MISSING_SCRATCH)
+        for word in ("/scratch", "/scratch-verifier", "every role", "No supported command fixes this", "scratch_delivery"):
+            self.assertIn(word, said)
+        self.assert_no_command(refused.exception, oci.MISSING_SCRATCH[oci.MISSING_SCRATCH.index("No supported command"):])
+
+    def assert_verifier_split(self, refusal):
+        """rc.11 batch (owner option C, 2026-12-17): THE VERIFIER REMEDY IS SPLIT BY ROLE. This
+        composer serves every role, so it raises 05S's refusal (a phase attempt's exit is a new
+        Run, which the worker composition names); an integration attempt states that no
+        supported command repairs it, as its sentence and its `none` exit (`_for_integration`)."""
+        from baton_v12.worker_manager import temp_space
+        self.assertEqual((refusal.category, refusal.code, refusal.temp_space_new_run), ("integrity", "path", True))
+        self.assertTrue(refusal.message.endswith(temp_space.VERIFIER_EXIT), refusal.message)
+        said = temp_space._for_integration(refusal)
+        self.assertIn("No supported command", said.message)
+        self.assertEqual(said.exits, [{"label": "none", "command": None, "text": temp_space.NO_DELIVERY_COMMAND}])
+
+    def test_both_binds_are_composed_or_neither_start_exists(self):
+        """05R: the scratch and the verifier bind travel together."""
+        argv = self.vector()
+        self.assertEqual([one for one in argv if "/scratch" in one], scratch_fixture.operands(self.place))
+        os.rmdir(os.path.join(self.place, ".baton-verifier-tmp"))
+        with self.assertRaisesRegex(ContractRefusal, "carries no verifier temp directory") as refused:
+            self.vector()
+        # 05R round 2: and it says what ends it (rc.11 batch: by role).
+        self.assert_verifier_split(refused.exception)
+
+    def test_a_consent_runtime_still_composes_neither(self):
+        argv = run_vector("docker", image_digest=IMAGE, labels=LABELS,
+                          assignment_roots=ROOTS, posture="consent", name="baton-op-1")
         self.assertFalse([one for one in argv if "/scratch" in one])
 
     def test_a_missing_directory_refuses(self):
-        with self.assertRaisesRegex(ContractRefusal, "not a directory"):
+        with self.assertRaisesRegex(ContractRefusal, "not a directory") as refused:
             self.vector(scratch_delivered=os.path.join(self.place, "absent"))
+        # 05R round 2: no dead end -- the refusal states that no command fixes it.
+        self.assertIn("No supported command fixes this", refused.exception.message)
+        self.assertIn("`temp_space.deliver`", refused.exception.message)
+        self.assert_no_command(refused.exception)
+
+    def test_a_delivery_that_is_not_one_canonical_path_refuses_with_the_same_remedy(self):
+        """05R round 3 (G3; review r2 F6): the shared path owner
+        (`canonical_source`) says what is wrong with a spelling and no more.
+        Reached for THIS delivery, each of its refusals -- a relative path,
+        a `..`, the engine's own separator, a value that is not text --
+        carries the delivery's remedy: no command fixes it, and what does."""
+        for place, said in ((os.path.relpath(self.place), "which is not an absolute path"),
+                            (os.path.join(self.place, "..", "elsewhere"), "traverses with `..`"),
+                            (self.place + ":ro", "carries a colon"),
+                            (7, "")):
+            with self.subTest(place=place):
+                with self.assertRaises(ContractRefusal) as refused:
+                    self.vector(scratch_delivered=place)
+                self.assertIn(said, refused.exception.message)
+                self.assertTrue(refused.exception.message.endswith(oci._SCRATCH_REMEDY), refused.exception.message)
+                self.assert_no_command(refused.exception)
+                self.assertIn("No supported command fixes this", refused.exception.message)
+                self.assertIn("`temp_space.deliver`", refused.exception.message)
+
+    def test_a_verifier_directory_that_is_a_link_refuses_with_the_same_remedy(self):
+        """05R round 2: a link at the verifier's name is not the delivery's
+        directory, and the refusal carries the no-command remedy too."""
+        os.rmdir(os.path.join(self.place, ".baton-verifier-tmp"))
+        os.symlink(self.place, os.path.join(self.place, ".baton-verifier-tmp"))
+        # rc.11 batch: 05S says which it is (something that is not a directory holds the name).
+        with self.assertRaisesRegex(ContractRefusal, "holds something that is not a directory") as refused:
+            self.vector()
+        self.assert_verifier_split(refused.exception)
 
     def test_a_consent_runtime_takes_no_scratch(self):
         with self.assertRaisesRegex(ContractRefusal, "consent runtime"):

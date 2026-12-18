@@ -1,0 +1,42 @@
+{
+  "projection_of": "codex debug models --bundled",
+  "members_kept": [
+    "slug",
+    "default_reasoning_level",
+    "supported_reasoning_levels[].effort",
+    "service_tiers[].id"
+  ],
+  "models": [
+    {
+      "slug": "gpt-6.3-astra",
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+        "persistent"
+      ],
+      "service_tiers": [
+        "priority"
+      ]
+    },
+    {
+      "slug": "gpt-6-astra",
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "service_tiers": [
+        "priority"
+      ]
+    }
+  ]
+}

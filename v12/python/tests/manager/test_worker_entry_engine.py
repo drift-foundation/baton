@@ -48,6 +48,7 @@ from baton_v12.worker_manager.oci import EnginePort, OciAdapter
 from baton_v12.worker_manager.worker_entry import ChannelPort, converse
 
 from . import input_roots
+from . import scratch_fixture  # 05R: an execution start delivers its attempt scratch
 from .test_lifecycle_composition import Lifecycle, reachable
 
 WORK_REF = {"authority_uuid": "43c55d4b" + "0" * 24,
@@ -190,6 +191,9 @@ class OneRealContainerAnswersTheTransport(Lifecycle):
                      "writable": True}],
             workspace_group=self.group,
             launch_delivery=delivery,
+            # 05R: the manager's own temp-space delivery, on real storage;
+            # no execution start exists without it.
+            scratch_delivery=scratch_fixture.delivered(self, self.attempt),
             interactive=True)
         started = adapter.start({
             "labels": self.labels_for(), "operation_id": f"start:{self.attempt}",
@@ -287,12 +291,29 @@ class OneRealContainerAnswersTheTransport(Lifecycle):
         mounts = {one["Destination"]: one for one in container["Mounts"]}
         # The launch delivery prepared for the configured group also brings
         # the attempt log room and the private response room (fa0d95de5).
+        # 05R (review r2, item 10): AND THE TWO SCRATCH BINDS every execution
+        # start carries -- the attempt's disk TMPDIR at `/scratch` and the
+        # verifier's at `/scratch-verifier` -- so the daemon's own mount
+        # table shows SEVEN mounts, both scratch binds writable, each from
+        # the directory the manager's temp-space delivery made.
+        from baton_v12.worker_manager import oci, temp_space
+        self.assertEqual((oci.SCRATCH_TARGET, oci.VERIFIER_TEMP_TARGET), ("/scratch", "/scratch-verifier"))
         self.assertEqual(set(mounts), {"/input", "/output", "/run/baton/launch.json",
-                                       attempt_logs.LOG_TARGET, worker_response.ROOT})
+                                       attempt_logs.LOG_TARGET, worker_response.ROOT,
+                                       oci.SCRATCH_TARGET, oci.VERIFIER_TEMP_TARGET})
+        self.assertEqual(len(container["Mounts"]), 7, container["Mounts"])
         for target in ("/input", "/run/baton/launch.json"):
             self.assertFalse(mounts[target]["RW"], mounts[target])
-        for target in ("/output", attempt_logs.LOG_TARGET, worker_response.ROOT):
+        for target in ("/output", attempt_logs.LOG_TARGET, worker_response.ROOT,
+                       oci.SCRATCH_TARGET, oci.VERIFIER_TEMP_TARGET):
             self.assertTrue(mounts[target]["RW"], mounts[target])
+        scratch = scratch_fixture.delivered(self, self.attempt)     # the same delivery `running` bound
+        self.assertEqual(os.path.realpath(mounts[oci.SCRATCH_TARGET]["Source"]), os.path.realpath(scratch))
+        self.assertEqual(os.path.realpath(mounts[oci.VERIFIER_TEMP_TARGET]["Source"]),
+                         os.path.realpath(os.path.join(scratch, temp_space.VERIFIER_DIRECTORY)))
+        for target in (oci.SCRATCH_TARGET, oci.VERIFIER_TEMP_TARGET):
+            self.assertEqual(mounts[target]["Type"], "bind", mounts[target])
+            self.assertTrue(os.path.isdir(mounts[target]["Source"]), mounts[target])
         self.assertEqual(mounts["/output"]["Source"], roots["workspace"])
         self.assertEqual(os.path.realpath(mounts[attempt_logs.LOG_TARGET]["Source"]),
                          os.path.realpath(delivery.logs.log_root))
@@ -376,7 +397,8 @@ class OneRealContainerAnswersTheTransport(Lifecycle):
                      "writable": False},
                     {"source": roots["workspace"], "target": "/output",
                      "writable": True}],
-            workspace_group=self.group, launch_delivery=delivery)
+            workspace_group=self.group, launch_delivery=delivery,
+            scratch_delivery=scratch_fixture.delivered(self, self.attempt))  # 05R
         started = adapter.start({
             "labels": self.labels_for(),
             "operation_id": f"quiet:{self.attempt}",

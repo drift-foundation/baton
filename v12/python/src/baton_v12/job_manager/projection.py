@@ -105,12 +105,149 @@ def replaceable(entry):
             in documents.REPLACEABLE_ENDINGS)
 
 
+# 05R round 8: what the per-attempt boundary names (`<what> failed: <cause>`).
+OBSERVING, REFRESHING = "observing this attempt", "the runtime read of this attempt"
+
+
 def _temp_space_failure(store, attempt_id):
     from . import temp_space_ledger
     try:
         return temp_space_ledger.failure_of(store, attempt_id)
     except ContractRefusal:
         return None  # an id no reservation was ever made under
+
+
+def _temp_space_exits(store, attempt_id, observed):
+    """05S: what ends an attempt whose verifier directory was missing or
+    invalid, read for THE FAILURE THIS ATTEMPT RECORDED and no other (05S
+    review r1): the exits journalled for exactly that refusal, or, when the
+    start was already journalled, the one statement that no command does.
+
+    Round 4 (T1): THIS READ HOLDS NO AUTHORITY, SO IT PRINTS NO COMMAND. The
+    journal keeps the cancel and re-run pair, not whether it applies; a
+    reader that can ask (`temp_space_exits_now`) puts the pair in."""
+    from . import temp_space_ledger
+    from ..worker_manager import temp_space
+    recorded = observed.get("start_failure") or observed.get("preparation_failure") or {}
+    message = (recorded.get("failure") or {}).get("message")
+    if type(message) is not str:
+        return None
+    if observed.get("start_failure") and temp_space.VERIFIER_STARTED in message:
+        return [{"label": "none", "command": None, "text": temp_space.VERIFIER_STARTED}]
+    try:
+        held = temp_space_ledger.verifier_refusal_of(store, attempt_id, message)
+    except ContractRefusal:
+        return None
+    return None if held is None else _exits_unevaluated(held)
+
+
+def _exits_unevaluated(held):
+    """One journalled verifier-directory refusal as a reader WITHOUT the
+    Authority shows it: its commands withheld, the reason said, and the
+    record's identity (`refusal`) for the reader that evaluates. A record
+    that carries no command (none could name the instance) says so itself and
+    is shown as it is: there is nothing to evaluate."""
+    from ..worker_manager import temp_space
+    if not any(one["command"] for one in held["exits"]):
+        return [dict(one) for one in held["exits"]]
+    return [{"label": "none", "command": None, "text": temp_space.EXITS_UNEVALUATED, "refusal": held["refusal"]}]
+
+
+def temp_space_exits_now(document, store, authority):
+    """05S round 4 (T1): THE COMMANDS OF EVERY VERIFIER-DIRECTORY REFUSAL IN
+    `document`, EVALUATED BY THIS READ. A status read that holds the Authority
+    asks `run_replacement.acceptance` -- the standing checks of `job
+    replace-run` itself -- for each Run that carries withheld commands, and:
+
+    - prints the journalled cancel and re-run pair when nothing refuses;
+    - says that no supported command applies now, with that function's own
+      sentences, when it refuses;
+    - says that this read could not tell, with the cause, when the read
+      failed (or `authority` is None: the Authority could not be opened);
+    - round 5: says that the journalled commands could not be read again,
+      with the cause, when THAT read failed.
+
+    Neither failure leaves this function: each is the line of the one refusal
+    it concerns, and the rest of status is read as it was.
+
+    NOTHING IS KEPT. The answer is this read's and the next read asks again,
+    so a Run that becomes replaceable shows its commands from then on, one
+    that stops being (its Job was re-run) stops showing them, and a failed
+    read is never remembered as a refusal. The document is not changed in
+    place (it may be another reader's too)."""
+    from . import account_pause, run_replacement, temp_space_ledger
+    from ..worker_manager import temp_space
+    answers = {}
+
+    def answer(run):
+        if run not in answers:
+            try:
+                if authority is None:
+                    raise OSError("the Authority could not be read")
+                work = account_pause.job_of_run(store, run)
+                answers[run] = (temp_space.EXITS_REFUSED, ["Run " + str(run) + " names no Job in this store"] if work is None else
+                                run_replacement.acceptance(store, authority, work_id=work, run=run)["refusals"])
+            except Exception as failure:                    # noqa: BLE001 -- no answer is not a refusal
+                answers[run] = (temp_space.EXITS_UNREAD, [getattr(failure, "message", None) or f"{type(failure).__name__}: {failure}"])
+        return answers[run]
+
+    def now(run, exits):
+        refusal = next((one.get("refusal") for one in exits if isinstance(one, dict) and one.get("refusal")), None)
+        try:
+            held = None if refusal is None else temp_space_ledger.verifier_refusal(store, refusal)
+        except Exception as failure:                        # noqa: BLE001 -- said in place; the rest of status is read
+            # Round 5: THE JOURNALLED COMMANDS THEMSELVES COULD NOT BE READ
+            # AGAIN. That is this refusal's line, with its cause, and no
+            # command; nothing else in the document depends on it.
+            return [{"label": "none", "command": None, "text": temp_space.EXITS_UNREAD_JOURNAL + ": " + (
+                getattr(failure, "message", None) or f"{type(failure).__name__}: {failure}") + ". " + temp_space.EXITS_AGAIN}]
+        if held is None:
+            return exits
+        said, why = answer(run)
+        if not why:
+            return held["exits"]
+        return [{"label": "none", "command": None, "text": said + ": " + "; and ".join(why) + ". " + temp_space.EXITS_AGAIN}]
+
+    jobs, changed = [], False
+    for job in document.get("jobs") or ():
+        stages = [stage if not stage.get("temp_space_exits") else dict(stage, temp_space_exits=now(job["job_id"], stage["temp_space_exits"]))
+                  for stage in job.get("stages") or ()]
+        if any(fresh is not stage for fresh, stage in zip(stages, job.get("stages") or ())):
+            job, changed = dict(job, stages=stages), True
+        jobs.append(job)
+    return dict(document, jobs=jobs) if changed else document
+
+
+def unserved(store, attempt_id, what, fault, *, record=False):
+    """05R round 8 (owner ruling 2026-12-17): THE ONE PER-ATTEMPT BOUNDARY.
+
+    WHATEVER RAISES WHILE ONE ATTEMPT IS SERVED FAILS THAT ATTEMPT AND NO
+    OTHER, whatever its class: a refusal, an `OSError` of a delivery or
+    assignment read, a store error, a defect. The attempt fails with `<what>
+    failed: <cause>`, as the terminal failure every reader already knows
+    (05J's row, source `manager-unmeasurable`): status shows the cause with
+    the ordinary exits, the serving read orders its container stopped, the
+    gate refuses every further act of it, and every other attempt of the same
+    tick is served as if nothing had happened.
+
+    RECORDED ONCE, BY THE SWEEP (`record`; the first record stands). A read
+    (a projection, status) answers the same document and writes nothing.
+
+    NOTHING IS CONTAINED THAT IS NOT RECORDED. Answers None for an attempt
+    that holds no live temp-space reservation: there is no record to fail it
+    on, so the fault stays the caller's to raise, as it always was."""
+    from . import temp_space_ledger
+    try:
+        failed = temp_space_ledger.failure_of(store, attempt_id)
+        if failed is not None or all(held != attempt_id for held, _ in temp_space_ledger.live(store._connection)):
+            return failed
+    except ContractRefusal:
+        return None
+    cause = getattr(fault, "message", None) or f"{type(fault).__name__}: {fault}"
+    detail = f"{what} failed: {cause}"
+    if record:
+        return temp_space_ledger.fail(store, attempt_id, "manager-unmeasurable", detail, None)
+    return temp_space_ledger.failure(attempt_id, "manager-unmeasurable", detail, None)
 
 
 def _temp_space_enforcement(store, attempt_id):
@@ -159,6 +296,20 @@ def _temp_space_remainders(store, jobs):
             held["remainders"] = [*held.get("remainders", ()), dict(one, of="earlier" if owner is not None else "other")]
             stage["temp_space_enforcement"] = held
     return []
+
+
+def _temp_space_unstarted(store):
+    """05S (review r5 finding 3): EVERY REFUSED, NOT YET CARRIED RECOVERY OF A
+    NEVER-STARTED ATTEMPT (`temp_space_ledger.unstarted`),
+    for status's optional top-level `temp_space_unstarted`. Such an attempt
+    -- a derived judgment, a failure analysis -- belongs to no stage, so it
+    is published once, at the top, whatever is selected: a reservation a
+    stage may be waiting on is never held without its cause being shown."""
+    from . import temp_space_ledger
+    try:
+        return sorted(temp_space_ledger.unstarted(store), key=lambda held: held["attempt_id"])
+    except (ContractRefusal, KeyError, TypeError, ValueError):
+        return []
 
 
 def _observed_state(entry):
@@ -221,6 +372,14 @@ def _observed_state(entry):
     # where it suppresses the automatic act those three would otherwise earn.
     integrated = observed.get("integration")
     if type(integrated) is dict:
+        # 05R: AN INTEGRATION ATTEMPT THE MANAGER RECORDED OVER ITS TEMP SPACE
+        # HAS STOPPED TOO, and owes no automatic act: without this an apply
+        # whose container the manager stopped reads `answering` for ever and
+        # every sweep asks for a conclusion the temp-space gate refuses. An
+        # account already `completed` or `held` is the document's own answer
+        # and is not unmade by a later reading.
+        if integrated.get("state") not in ("completed", "held") and entry.get("temp_space_failure") is not None:
+            return "exceptional"
         return _integrating(integrated, observed.get("runtime"))
     # 05J: AN ATTEMPT THE MANAGER RECORDED OVER ITS TEMP SPACE HAS STOPPED,
     # and it is read before the ending: an answered terminal beside the
@@ -924,11 +1083,19 @@ def stage_states(store, operations, stages=None, snapshot=None):
             cancellation_targets=snapshot["cancellation_targets"].get(
                 owned["stage"]["job_id"], []),
             control=snapshot["controls"].get(owned["stage"]["job_id"]),
-            observed=(delegation.observation_of(
-                operations, owned["attempt"],
-                publication_recovery.stage_job(store, owned["stage"], owned["job"]))
-                if live is not None else delegation.unobserved()))
+            observed=delegation.unobserved())
         entry = held[stage_id]
+        if live is not None:
+            try:
+                entry["observed"] = delegation.observation_of(
+                    operations, owned["attempt"], publication_recovery.stage_job(store, owned["stage"], owned["job"]))
+            except Exception as fault:                       # noqa: BLE001
+                # 05R round 8: the one per-attempt boundary (`unserved`). The
+                # attempt is failed and stands unobserved; the sweep records it.
+                entry["temp_space_failure"] = unserved(store, live["attempt_id"], OBSERVING, fault)
+                if entry["temp_space_failure"] is None:
+                    raise
+                entry["unserved"] = fault
         _admit_acceptance(store, entry, live)
         if entry["cancellation"] is not None and entry["stage"]["kind"] in CANCEL_RETIRED_HOLDS \
                 and cancellation_held_ending(entry):
@@ -1518,9 +1685,52 @@ def status(store, operations, *, observed_at, job_ids=None):
             # stage's current attempt, with its classification, from the Job
             # store alone (nothing a worker can write or delete).
             if entry.get("attempt"):
-                failed = _temp_space_failure(store, entry["attempt"]["attempt_id"])
+                failed = own_failure = entry.get("temp_space_failure") or _temp_space_failure(store, entry["attempt"]["attempt_id"])
+                if failed is None and ((entry.get("managed_failure") or {}).get("evidence") or {}).get("temp_space"):
+                    # 05R: the integration failed on its PREPARATION child's
+                    # temp space: that attempt's own recorded failure is why.
+                    failed = _temp_space_failure(store, entry["managed_failure"]["execution_attempt_id"])
                 if failed is not None:
                     stage["temp_space_failure"] = failed
+                    # 05R: A FAILED INTEGRATION ATTEMPT IS ENDED BY THE OWNER
+                    # (its target lease is not released on the manager's own
+                    # word), so its status carries the exact command, as a
+                    # structured exit, until its allocation is released.
+                    #
+                    # Round 3 (G3): ONLY WHEN THE FAILED ATTEMPT IS THIS
+                    # STAGE'S OWN. A failure of its PREPARATION child is
+                    # settled by the manager itself, and between that
+                    # settlement's recorded account and its release the
+                    # parent's allocation is still held: an owner's ending
+                    # advertised then would name an attempt the command does
+                    # not end. Status says instead that no command is needed.
+                    #
+                    # Round 4 (G3a, G3b): AND ONCE THAT SETTLEMENT HAS RELEASED
+                    # THE PARENT, THE EXIT IS THE JOB'S RE-RUN, read from the
+                    # records on every status. The settlement's own refusal
+                    # says it once, to the sweep that performed it; a manager
+                    # that died right after settling never reported it, and
+                    # no later sweep launches an exceptional stage. So status
+                    # is where that remedy is durable: the same structured
+                    # exit (`rerun_exits`), the same argv, whoever asks.
+                    allocated = stage.get("allocation") or entry.get("allocation") or {}
+                    if stage.get("kind") == "integration":
+                        from . import temp_space_ledger
+                        if allocated.get("allocation_state") not in (None, "released"):
+                            stage["temp_space_exits"] = (
+                                temp_space_ledger.integration_exits(store, entry["attempt"]["attempt_id"])
+                                if own_failure is not None else temp_space_ledger.automatic_settlement_exits())
+                        elif own_failure is None and allocated.get("allocation_state") == "released":
+                            stage["temp_space_exits"] = temp_space_ledger.rerun_exits(
+                                store, job["job_id"], entry["managed_failure"]["execution_attempt_id"])
+                # 05S: the exits of an attempt that ended on a missing or
+                # invalid verifier directory, as the manager journalled them.
+                # That is a recorded failure, so only a stage that reads
+                # `exceptional` is asked for them.
+                # Batch rc.11: an integration stage whose exits 05R set above keeps them.
+                exits = _temp_space_exits(store, entry["attempt"]["attempt_id"], entry["observed"]) if entry["state"] == "exceptional" else None
+                if exits is not None and "temp_space_exits" not in stage:
+                    stage["temp_space_exits"] = exits
                 # Round 7: and what the enforcement journal says of it --
                 # unresolved measurements, the stop, the final measurement
                 # and any bytes a release left behind.
@@ -1545,6 +1755,13 @@ def status(store, operations, *, observed_at, job_ids=None):
                 history = read_history(stage)
                 if history:
                     stage = documents.stage_status(**stage, attempt_cause_history=history)
+            # Job 05K: each attempt's best-effort resume label, read from the
+            # same control store; optional and additive like the above.
+            read_sessions = getattr(operations, "provider_sessions", None)
+            if read_sessions is not None:
+                sessions = read_sessions(stage)
+                if sessions:
+                    stage = documents.stage_status(**stage, provider_sessions=sessions)
             from . import worker_inbox
             cursors = {one["attempt_id"]: worker_inbox.fetched_of(store, job["job_id"], one["attempt_id"]) for one in stage["episodes"]}
             cursors = {attempt: number for attempt, number in cursors.items() if number is not None}
@@ -1687,6 +1904,7 @@ def status(store, operations, *, observed_at, job_ids=None):
     if selected is not None:
         jobs = [job for job in jobs if job['job_id'] in selected]
     unattached = _temp_space_remainders(store, jobs)
+    unstarted = _temp_space_unstarted(store)
     return documents.status(
         schema=version, observed_at=observed_at,
         incarnation=store.incarnation,
@@ -1695,7 +1913,8 @@ def status(store, operations, *, observed_at, job_ids=None):
         # this store received receipts for, and saying so is the difference
         # between "nothing is running" and "nobody looked".
         canonical=operations.canonical, jobs=jobs, **({"work_archives": work_archives} if work_archives else {}),
-        **({"temp_space_remainders": unattached} if unattached else {}))
+        **({"temp_space_remainders": unattached} if unattached else {}),
+        **({"temp_space_unstarted": unstarted} if unstarted else {}))
 
 
 def _decision_records(store, job_id):
@@ -1720,7 +1939,12 @@ def _decision_records(store, job_id):
         if item is not None or decision is not None:
             records.append(dict(kind="recovery", phase=failure["stage_id"], failure_key=key,
                                 state="pending" if decision is None else decision["disposition"],
-                                expected=retained_recovery.expected_facts(store, key), decision=decision))
+                                expected=retained_recovery.expected_facts(store, key), decision=decision,
+                                # 05S round 6: an analysis that was given up says so
+                                # where its Run's failure is shown (`item`: the owner
+                                # item's outcome and its reason), present only then.
+                                **({"item": {"outcome": item["outcome"], "why": item["why"]}}
+                                   if item is not None and item["outcome"] == "analysis-failed" else {})))
     latest_publication = {}
     for record in main_thread._records(store, publication_recovery.DECISION_KIND, job_id):
         latest_publication[record["attempt_id"]] = record
@@ -1834,6 +2058,8 @@ def _stage_status(entry, held):
         # Integration's held state projects as exceptional but is not a terminal
         # failure. Do not mask the earlier canonical failure guards.
         owner_start_required=_owner_start_after_answer(entry, held),
+        # 05S round 6: a held integration whose result's judging was given up says why.
+        **({"judgment_failed": observed["integration"]["judgment_failed"]} if (observed.get("integration") or {}).get("judgment_failed") else {}),
         integration_hold=((observed.get("integration") or {}).get("target_hold")
                           if live is not None and not (entry.get("managed_failure") or {}).get("settled")
                           and observed.get("start_failure") is None and observed.get("preparation_failure") is None

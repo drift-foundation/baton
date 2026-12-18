@@ -28,6 +28,7 @@ makes the pre-exposure refusals mean what they say.
 """
 
 import copy
+import json
 import os
 import shutil
 import tempfile
@@ -36,7 +37,7 @@ import unittest
 from unittest import mock
 
 from baton_v12.contracts import ContractRefusal
-from baton_v12.integration import driver, oci_delivery, runtime
+from baton_v12.integration import driver, execution, oci_delivery, runtime
 from baton_v12.worker_manager import source_boundary
 from baton_v12.worker_manager.attempts import attempt_runtime_of
 
@@ -559,6 +560,7 @@ class TheWholeIntegrationRunsThroughThisPort(PortCase):
     def setUp(self):
         super().setUp()
         self.running = True
+        self.on_run = None
         self.engine_calls = []
         self.reviewed = self.producer.evidence()["paths"][0]
         self.harness = "harness.py"
@@ -596,7 +598,8 @@ class TheWholeIntegrationRunsThroughThisPort(PortCase):
 
         self.engine_calls.append(list(argv))
         if argv[1] == "ps":
-            return {"status": 0, "stdout": "", "stderr": ""}
+            # `listed`: what a label listing answers (05R round 7, K: a container this attempt's start did not name).
+            return {"status": 0, "stdout": getattr(self, "listed", ""), "stderr": ""}
         if argv[1] in ("run", "create"):
             # 05L-D: what Docker keeps about the container it created: its name and labels.
             self.container_name = argv[argv.index("--name") + 1]
@@ -617,6 +620,11 @@ class TheWholeIntegrationRunsThroughThisPort(PortCase):
                                           "State": {"Running": self.running, "Status": "running" if self.running else "exited"},
                                           "Mounts": mounts}),
                     "stderr": ""}
+        if argv[1] == "run" and self.on_run is not None:
+            # 05R: what the container does BEFORE its start returns to the
+            # manager (`_finishes_on_start`), once.
+            body, self.on_run = self.on_run, None
+            body()
         return {"status": 0, "stdout": "runtime-" + ATTEMPT, "stderr": ""}
 
     def delivery(self):
@@ -638,7 +646,15 @@ class TheWholeIntegrationRunsThroughThisPort(PortCase):
             launch_root=self.launch_root, workspace_group=self.owner.group,
             required_tests=self.world.required)
 
-    def keep_going(self):
+    def keep_going(self, port=None):
+        """The deployment's later tick, in its own order (`StageExecution`):
+        the serving read, the temp-space gate, then the continuation. 05R
+        round 3: the continuation settles nothing the Job store holds no
+        `within` final measurement for, so a case that skipped the gate
+        would be refused exactly as a deployment that skipped it."""
+        held = port or self.port()
+        held.refresh(ATTEMPT)
+        held.temp_space_gate(self.stage(), "settling or publishing its integration result")
         return driver.continue_accepted(
             self.world.coordinator, self.world.manager, self.world.jobs,
             self.world.authority_read, self.world.sessions["verify"],
@@ -752,6 +768,797 @@ class TheWholeIntegrationRunsThroughThisPort(PortCase):
         self.assertEqual(
             attempt_runtime_of(self.world.manager,
                                ATTEMPT)["execution_runtime"], "running")
+
+    def test_05r_the_start_reserves_delivers_and_binds_the_attempts_temp_space(self):
+        """05R: the integrator gets 05J's temp space the way every worker does:
+        reserved in the Job store, delivered into its provisioned scratch, and
+        bound with the verifier's directory -- before the engine runs it."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import oci, temp_space
+        from tests.manager import scratch_fixture
+        self.assertIsNone(temp_space_ledger.reservation_of(self.world.jobs, ATTEMPT))
+        held, answer = self.started()
+        self.assertEqual(answer["outcome"], "running")
+        scratch = os.path.join(self.owner.storage, ATTEMPT, "scratch")
+        [run] = [one for one in self.engine_calls if one[1] == "run"]
+        self.assertEqual([one for one in run if oci.SCRATCH_TARGET in one.split("target=")[-1]],
+                         scratch_fixture.operands(scratch))
+        reserved = temp_space_ledger.reservation_of(self.world.jobs, ATTEMPT)
+        self.assertEqual((reserved["attempt_id"], reserved["bytes"]), (ATTEMPT, temp_space.MIN_BYTES))
+        self.assertIn((ATTEMPT, temp_space.MIN_BYTES), temp_space_ledger.live(self.world.jobs._connection))
+        with open(os.path.join(scratch, temp_space.DOCUMENT), encoding="utf-8") as reading:
+            delivered = json.load(reading)
+        self.assertEqual((delivered["attempt_id"], delivered["bytes"], delivered["command"]),
+                         (ATTEMPT, reserved["bytes"], reserved["command"]))
+        self.assertTrue(os.path.isdir(os.path.join(scratch, temp_space.VERIFIER_DIRECTORY)))
+
+    def test_05r_a_storage_that_cannot_hold_it_refuses_the_start_with_the_remedy(self):
+        """05R: no silent fallback. A shortage starts no runtime and says what
+        holds the space and what to do."""
+        from baton_v12.worker_manager import temp_space
+        held = self.port()
+        held.prepare(self.stage(), None)
+        with mock.patch.object(temp_space, "shortage", return_value="worker temp space on /x is short: wait or free disk space"):
+            with self.assertRaises(ContractRefusal) as refused:
+                held._temp_space(ATTEMPT)
+        self.assertIn("worker temp space on /x is short", refused.exception.message)
+        self.assertFalse(os.path.exists(os.path.join(self.owner.storage, ATTEMPT, "scratch", temp_space.DOCUMENT)))
+
+    def assert_no_command(self, refused, said):
+        """Round 4 (G3c): the remedy NO SUPPORTED COMMAND EXISTS is the
+        refusal's sentence AND its structured exit, with no argv to run."""
+        from baton_v12.worker_manager import temp_space
+        self.assertIn(said, refused.message)
+        self.assertIn(temp_space.NO_DELIVERY_COMMAND, refused.message)
+        self.assertEqual(refused.exits, [{"label": "none", "command": None, "text": temp_space.NO_DELIVERY_COMMAND}])
+        self.assertEqual([one for one in self.engine_calls if one[1] == "run"], [])
+
+    def _malformed_verifier(self, kind):
+        """Round 4 (G3c; review r3, item 9): something else standing at the
+        verifier's name in the attempt's scratch is a delivery the manager
+        does not make, and the start's refusal says that no supported
+        command repairs it, as its exit too."""
+        from baton_v12.worker_manager import temp_space
+        held = self.port()
+        held.prepare(self.stage(), None)
+        verifier = os.path.join(self._scratch(), temp_space.VERIFIER_DIRECTORY)
+        if kind == "file":
+            with open(verifier, "w", encoding="utf-8") as stream:
+                stream.write("not a directory")
+        else:
+            os.symlink(self.root, verifier)
+        with self.assertRaises(ContractRefusal) as refused:
+            held._temp_space(ATTEMPT)
+        self.assert_no_command(refused.exception, verifier + " is not an ordinary directory. ")
+        # AND THROUGH THE DEPLOYMENT'S OWN START: the same remedy, nothing runs.
+        with self.assertRaises(ContractRefusal) as started:
+            self.admit(held)
+        self.assertIn(temp_space.NO_DELIVERY_COMMAND, started.exception.message)
+        self.assertEqual(started.exception.exits, refused.exception.exits)
+        self.assertEqual([one for one in self.engine_calls if one[1] == "run"], [])
+
+    def test_05r_a_file_at_the_verifiers_name_refuses_the_start_and_says_no_command_repairs_it(self):
+        self._malformed_verifier("file")
+
+    def test_05r_a_link_at_the_verifiers_name_refuses_the_start_and_says_no_command_repairs_it(self):
+        self._malformed_verifier("link")
+
+    def test_05r_a_scratch_that_cannot_be_adopted_refuses_the_start_and_says_no_command_repairs_it(self):
+        """Round 4 (G3c): the scratch the home provisioned is adopted, never
+        created; a non-directory standing at its name refuses the same way."""
+        held = self.port()
+        held.prepare(self.stage(), None)
+        scratch, home = self._scratch(), os.path.dirname(self._scratch())
+        mode = os.stat(home).st_mode & 0o7777
+        os.chmod(home, 0o700)
+        self.addCleanup(os.chmod, home, mode)
+        os.rmdir(scratch)
+        with open(scratch, "w", encoding="utf-8") as stream:
+            stream.write("not a directory")
+        with self.assertRaises(ContractRefusal) as refused:
+            held._temp_space(ATTEMPT)
+        self.assert_no_command(refused.exception, "is not an ordinary directory; links and special files are refused. ")
+
+    # -- 05R: the manager's enforcement over a direct integration -----------
+
+    def _scratch(self):
+        return os.path.join(self.owner.storage, ATTEMPT, "scratch")
+
+    def _filled(self, name="worker", size=1 << 20):
+        """LABELLED SIMULATION of a runaway integrator: real bytes in the
+        attempt's delivered scratch; no body is launched."""
+        from baton_v12.worker_manager import temp_space
+        written = os.path.join(self._scratch(), temp_space.TEMP_PREFIX + name)
+        os.mkdir(written)
+        with open(os.path.join(written, "big"), "wb") as stream:
+            stream.write(os.urandom(size))
+        return written
+
+    def _lowered(self):
+        """The reservation the Job store holds, lowered for this case so one
+        megabyte is over it; the measurement and the stop are the product's."""
+        from tools import single_worker
+        real = single_worker._TempSpaceOwner.reservation
+
+        def lowered(owner, attempt_id):
+            found = real(owner, attempt_id)
+            return found if found is None else dict(found, bytes=4096)
+
+        self.enterContext(mock.patch.object(single_worker._TempSpaceOwner, "reservation", lowered))
+
+    def _stops(self):
+        """Every stop the manager orders through the engine, with whether the
+        terminal failure was ALREADY a Job-store row when it was ordered; the
+        container's life ends with it, as an engine's stop ends it."""
+        from baton_v12.job_manager import temp_space_ledger
+        order = []
+        real_stop = integration_worker.OciAdapter.stop
+
+        def stop(adapter, request):
+            order.append((request["runtime_id"], temp_space_ledger.failure_of(self.world.jobs, ATTEMPT) is not None))
+            self.running = False
+            return real_stop(adapter, request)
+
+        self.enterContext(mock.patch.object(integration_worker.OciAdapter, "stop", stop))
+        return order
+
+    def _unpaced(self):
+        from tools import single_worker
+        self.enterContext(mock.patch.object(single_worker, "TEMP_SPACE_MEASURE_SECONDS", 0))
+
+    def _grant(self, answer):
+        from baton_v12.integration import entries_of, lease_of, target_of
+        [entry] = [one for one in entries_of(self.world.coordinator, self.world.target)
+                   if one["entry_id"] == answer["assignment"]["entry_id"]]
+        return (entry["state"], lease_of(self.world.coordinator, answer["assignment"]["lease_id"])["state"],
+                target_of(self.world.coordinator, self.world.target)["state"])
+
+    INSTALLED = "/installed/instance.json"
+
+    def assert_exits(self, refused, installed=False):
+        """THE OWNER'S EXIT IS ITS OWN MEMBER, AND IT IS COMPLETE OR EXPLICITLY
+        ABSENT (round 3, G3). This world's Job store is inside no installed
+        instance, so the exit prints NO command -- one that left the instance
+        out would address whichever installation ran it -- and says so in the
+        member and in the sentence. `installed` is the case under
+        `_installed()`: one argv naming the attempt and the instance, and the
+        same command verbatim in the sentence. Nothing is extracted from
+        prose either way."""
+        import shlex
+        from baton_v12.job_manager import temp_space_ledger
+        [exit] = refused.exits
+        self.assertEqual(exit["label"], "end")
+        self.assertNotIn("add --instance", refused.message)
+        if installed:
+            argv = ["baton-v12-stack", "attempt", "end-integration", "--attempt", ATTEMPT, "--instance", self.INSTALLED]
+            self.assertEqual((exit["command"], sorted(exit)), (argv, ["command", "label", "text"]))
+            self.assertIn("run exactly: " + shlex.join(argv), refused.message)
+            self.assertNotIn(temp_space_ledger.NO_INTEGRATION_EXIT, refused.message + exit["text"])
+        else:
+            self.assertIsNone(exit["command"])
+            self.assertTrue(exit["text"].endswith(temp_space_ledger.NO_INTEGRATION_EXIT))
+            self.assertIn(temp_space_ledger.NO_INTEGRATION_EXIT, refused.message)
+            self.assertNotIn("end-integration --attempt", refused.message)
+
+    def _installed(self):
+        """LABELLED SIMULATION: this Job store answered as one inside an
+        installed instance (`worker_lock.selector_of`), from after its start
+        (the temp-space setting reads the same answer and has no such
+        instance to read); the real installed layout, with the printed argv
+        run through the real command, is
+        `test_stage_execution.OrdinaryTerminalLifecycle.test_05r_*`."""
+        from baton_v12.job_manager import worker_lock
+        self.enterContext(mock.patch.object(worker_lock, "selector_of", lambda store: self.INSTALLED))
+
+    def test_05r_nothing_is_removed_before_the_final_measurement_and_the_settlement(self):
+        """05R: a live integrator keeps every byte; a positively stopped one
+        is measured first (the final measurement is a Job-store row) and
+        STILL keeps every byte until its attempt has settled -- the bytes are
+        the evidence (05J rule X). `DirectCredentialEndings` shows the
+        emptying and the release at retirement."""
+        from baton_v12.job_manager import temp_space_ledger
+        held, _answer = self.started()
+        written = self._filled(size=4096)
+        enforced = held._temp_enforcement()
+        self.assertIsNone(enforced._temp_space_settled(ATTEMPT))
+        self.assertIsNone(temp_space_ledger.final_of(self.world.jobs, ATTEMPT))
+        self.running = False
+        self.assertIsNotNone(held.refresh(ATTEMPT))
+        self.assertEqual(held._temp_space_last_word(ATTEMPT, "its ending"), "within")
+        final = temp_space_ledger.final_of(self.world.jobs, ATTEMPT)
+        self.assertEqual(final["outcome"], "within")
+        self.assertGreaterEqual(final["total"], 4096)
+        self.assertIsNone(enforced._temp_space_settled(ATTEMPT))
+        self.assertTrue(os.path.isfile(os.path.join(written, "big")))
+        self.assertIn(ATTEMPT, [one[0] for one in temp_space_ledger.live(self.world.jobs._connection)])
+
+    def test_05r_the_manager_measures_records_and_stops_an_integrator_over_its_bound(self):
+        """Review r1, findings 1 and 2. On its ordinary runtime read the
+        manager measures the attempt's WHOLE scratch itself (05J's read, not
+        a copy of it), records the terminal failure in the Job store BEFORE
+        the stop, orders the exact container stopped, and takes the final
+        measurement. Nothing is then started, settled or published for it:
+        the grant goes under the interrupted hold, the target stays FENCED,
+        and the refusal carries the owner's exit as a structured argv."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+        self._unpaced()
+        held, answer = self.started()
+        # Within the reservation: nothing is judged and nothing is stopped.
+        self.assertIsNotNone(held.refresh(ATTEMPT))
+        self.assertIsNone(temp_space_ledger.failure_of(self.world.jobs, ATTEMPT))
+        self.assertFalse([one for one in self.engine_calls if one[1] == "stop"])
+        held.temp_space_gate(self.stage(), "settling or publishing its integration result")
+        # A link planted under a temporary root's name is never entered, and
+        # bytes OUTSIDE any `baton-tmp-` root count too (root-renaming gains
+        # nothing: the whole scratch is the measured unit).
+        before = temp_space.attempt_usage(self.owner.storage, ATTEMPT).total
+        os.symlink("/usr", os.path.join(self._scratch(), temp_space.TEMP_PREFIX + "planted"))
+        self.assertLess(temp_space.attempt_usage(self.owner.storage, ATTEMPT).total - before, 1 << 16)
+        renamed = os.path.join(self._scratch(), "not-a-temp-root")
+        os.mkdir(renamed)
+        with open(os.path.join(renamed, "big"), "wb") as stream:
+            stream.write(os.urandom(1 << 20))
+        self.assertGreaterEqual(temp_space.attempt_usage(self.owner.storage, ATTEMPT).total, 1 << 20)
+        self._lowered()
+        order = self._stops()
+        held.refresh(ATTEMPT)
+        self.assertEqual(order, [("runtime-" + ATTEMPT, True)])
+        failed = temp_space_ledger.failure_of(self.world.jobs, ATTEMPT)
+        self.assertEqual((failed["classification"], failed["source"], failed["fix"]), ("temp-space", "manager-measured", None))
+        self.assertIn("the manager measured", failed["detail"])
+        self.assertIn(attempt_runtime_of(self.world.manager, ATTEMPT)["execution_runtime"], runtime.QUIESCENT_STATES)
+        self.assertEqual(temp_space_ledger.verdict_of(self.world.jobs, ATTEMPT), "over")
+        # The serving read stopped it; the grant is still exactly as it was.
+        self.assertEqual(self._grant(answer), ("leased", "live", "open"))
+        # PUBLICATION IS BLOCKED, and the gate holds the grant: the target is
+        # blocked under the live lease, never released as untouched.
+        with self.assertRaises(ContractRefusal) as refused:
+            held.temp_space_gate(self.stage(), "settling or publishing its integration result")
+        self.assertIn("ended on a terminal temp-space (capacity) failure, so settling or publishing its "
+                      "integration result is refused", refused.exception.message)
+        self.assertIn("its container is confirmed stopped", refused.exception.message)
+        self.assertIn("its target stays fenced until its effects are reconciled", refused.exception.message)
+        self.assert_exits(refused.exception)
+        self.assertEqual(self._grant(answer), ("held", "live", "blocked"))
+        # Asked again (a replayed tick, a restarted manager): the same
+        # refusal, no second stop, the same hold.
+        with self.assertRaises(ContractRefusal) as again:
+            self.port().temp_space_gate(self.stage(), "settling or publishing its integration result")
+        self.assert_exits(again.exception)
+        self.assertEqual(order, [("runtime-" + ATTEMPT, True)])
+        self.assertEqual(self._grant(answer), ("held", "live", "blocked"))
+        # And the failed attempt starts no runtime again.
+        with self.assertRaises(ContractRefusal) as restarted:
+            held._temp_space(ATTEMPT)
+        self.assertIn("starting or restarting its runtime is refused", restarted.exception.message)
+        self.assert_exits(restarted.exception)
+        self.assertEqual(len([one for one in self.engine_calls if one[1] == "run"]), 1)
+
+    def test_05r_every_exit_of_an_installed_instance_is_the_complete_command_naming_it(self):
+        """Round 3 (G3; review r2 concern): the printed exit names the
+        SELECTED instance on every refusal that carries it -- the gate, the
+        replayed gate and the refused restart here; an ending whose final
+        measurement cannot be recorded below; the coordinator's own record
+        check in `test_execution.ASettlementStandsBehindTheFinalTempSpaceMeasurement`."""
+        self._unpaced()
+        held, answer = self.started()
+        self._installed()
+        self.assertEqual(self.worker_turn(), 0)
+        self._filled()
+        self._lowered()
+        self._stops()
+        held.refresh(ATTEMPT)
+        for ask in (lambda: held.temp_space_gate(self.stage(), "settling or publishing its integration result"),
+                    lambda: self.port().temp_space_gate(self.stage(), "settling or publishing its integration result"),
+                    lambda: held._temp_space(ATTEMPT)):
+            with self.assertRaises(ContractRefusal) as refused:
+                ask()
+            self.assert_exits(refused.exception, installed=True)
+
+    def test_05r_the_integration_wrapper_adds_the_ending_to_the_gates_fix_and_never_replaces_it(self):
+        """05R round 8 (review r6, C-f): 05J's gate carries the failure's
+        complete `fix`; the integration wrapper ADDS the owner's `end` and
+        replaces nothing, for a direct integration and for a managed apply
+        (the same wrapper, `with_exits`). LABELLED SIMULATION of the recorded
+        failure's fix: the 3,987-character installed pool command, which the
+        sentence names and the exit carries whole. Asked again -- the same
+        port, a freshly composed one, the refused restart -- the exits are
+        identical."""
+        import shlex
+        from baton_v12.contracts import errors
+        from tools import single_worker
+        self._unpaced()
+        held, _answer = self.started()
+        self._installed()
+        self.assertEqual(self.worker_turn(), 0)
+        self._filled()
+        self._lowered()
+        self._stops()
+        held.refresh(ATTEMPT)
+        tail = "/distro/baton-v12-stack pool set-temp-space --instance /srv/instance.json --bytes"
+        fix = "/" + "d" * (3987 - 1 - len(tail)) + tail + " 8388608"
+        recorded = single_worker._TempSpaceOwner.failure
+        self.enterContext(mock.patch.object(single_worker._TempSpaceOwner, "failure",
+                                            lambda owner, attempt_id: dict(recorded(owner, attempt_id), fix=fix)))
+        end = ["baton-v12-stack", "attempt", "end-integration", "--attempt", ATTEMPT, "--instance", self.INSTALLED]
+        said = []
+        for ask in (lambda: held.temp_space_gate(self.stage(), "settling or publishing its integration result"),
+                    lambda: self.port().temp_space_gate(self.stage(), "settling or publishing its integration result"),
+                    lambda: held._temp_space(ATTEMPT)):
+            with self.assertRaises(ContractRefusal) as refused:
+                ask()
+            refusal = refused.exception
+            self.assertEqual([(one["label"], one["command"]) for one in refusal.exits], [("fix", shlex.split(fix)), ("end", end)])
+            self.assertLessEqual(len(refusal.message), errors.MESSAGE_LIMIT)
+            self.assertNotIn(fix, refusal.message)
+            self.assertIn("run exactly: the command this refusal carries as its `fix` exit (too long to print in this sentence)", refusal.message)
+            self.assertIn("To end it, as the installed owner run exactly: " + shlex.join(end), refusal.message)
+            said.append(refusal.exits)
+        self.assertEqual(said, [said[0]] * 3)
+        # THE MANAGED APPLY'S WRAPPING is this same function over the same gate refusal.
+        with self.assertRaises(ContractRefusal) as gate:
+            held._temp_enforcement()._temp_space_gate(ATTEMPT, "settling or publishing its integration result")
+        wrapped = integration_worker.with_exits(gate.exception, self.world.jobs, ATTEMPT, "This is a managed apply: its lease and its capacity are kept until it is settled as failed.")
+        self.assertEqual(([one["label"] for one in gate.exception.exits], wrapped.exits), (["fix"], said[0]))
+
+    def test_05r_every_denial_over_a_recorded_failed_start_says_the_records_exits(self):
+        """05R round 8 (review r6, item 9): ONE PATH (`_denied_over`). LABELLED
+        SIMULATION of the Worker Manager's records: a failed start with a
+        runtime id, one without, and a failed preparation, each holding the
+        exits its first refusal carried. Every denial over one says exactly
+        those exits, however often it is asked; a record that holds none
+        leaves the denial without any."""
+        from baton_v12 import worker_manager
+        none = [{"label": "none", "command": None, "text": "no supported command repairs this delivery"}]
+        fix = [{"label": "fix", "command": ["baton-v12-stack", "pool", "set-temp-space", "--bytes", "8388608"], "text": "set a valid setting"}]
+        for started, prepared, exits in (({"runtime_id": "runtime-1", "failure": {"exits": none}}, None, none),
+                                         ({"runtime_id": None, "failure": {"exits": none}}, None, none),
+                                         (None, {"failure": {"exits": fix}}, fix),
+                                         ({"runtime_id": None, "failure": {}}, None, None)):
+            with self.subTest(started=started, prepared=prepared), \
+                    mock.patch.object(worker_manager, "attempt_start_failure_of", lambda control, attempt: started), \
+                    mock.patch.object(worker_manager, "attempt_preparation_failure_of", lambda control, attempt: prepared):
+                for _again in range(2):
+                    with self.assertRaises(ContractRefusal) as denied:
+                        integration_worker._denied_over(object(), "prepare-1", "the managed preparation failed its start")
+                    self.assertEqual((denied.exception.category, denied.exception.code, getattr(denied.exception, "exits", None)), ("policy", "denied", exits))
+
+    def test_05r_an_installed_ending_that_cannot_record_its_measurement_repeats_the_complete_command(self):
+        from tools import single_worker
+        held, _answer = self.started()
+        self._installed()
+        self.running = False
+        with mock.patch.object(single_worker._TempSpaceOwner, "finalize", lambda *_: None):
+            held.refresh(ATTEMPT)
+            with self.assertRaises(ContractRefusal) as ending:
+                held.end_stopped(ATTEMPT, retention_policy_digest=self.policy_digest)
+        self.assertIn("No other command is needed: repeat the same ending, as the installed owner run exactly: ",
+                      ending.exception.message)
+        self.assert_exits(ending.exception, installed=True)
+
+    def test_05r_unmeasurable_usage_blocks_publication_at_once_and_fails_after_three_reads(self):
+        """Review r1, finding 1: UNMEASURABILITY IS NOT A WAY TO KEEP RUNNING.
+        The first read that cannot measure blocks every settlement and
+        publication; the third consecutive one records the terminal failure
+        (`manager-unmeasurable`) and the exact container is ordered stopped,
+        exactly as for an overage."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+        self._unpaced()
+        held, answer = self.started()
+        order = self._stops()
+        with mock.patch.object(temp_space, "attempt_usage", return_value=None):
+            held.refresh(ATTEMPT)
+            self.assertEqual(temp_space_ledger.strikes(self.world.jobs, ATTEMPT), 1)
+            self.assertIsNone(temp_space_ledger.failure_of(self.world.jobs, ATTEMPT))
+            self.assertEqual(order, [])
+            with self.assertRaises(ContractRefusal) as unresolved:
+                held.temp_space_gate(self.stage(), "settling or publishing its integration result")
+            self.assertIn("could not be measured (1 of 3 consecutive measurements before it fails closed), so "
+                          "settling or publishing its integration result is held", unresolved.exception.message)
+            self.assertIn("No command is needed", unresolved.exception.message)
+            # Round 4 (G3a): "no command is needed" is the refusal's exit too.
+            [exit] = unresolved.exception.exits
+            self.assertEqual((exit["label"], exit["command"]), ("automatic", None))
+            self.assertIn("no command is needed: the manager measures again", exit["text"])
+            # The gate read nothing: one moment is one strike.
+            self.assertEqual(temp_space_ledger.strikes(self.world.jobs, ATTEMPT), 1)
+            held.refresh(ATTEMPT)
+            self.assertEqual((temp_space_ledger.strikes(self.world.jobs, ATTEMPT), order), (2, []))
+            held.refresh(ATTEMPT)
+        failed = temp_space_ledger.failure_of(self.world.jobs, ATTEMPT)
+        self.assertEqual((failed["classification"], failed["source"], failed["fix"]), ("temp-space", "manager-unmeasurable", None))
+        self.assertEqual(order, [("runtime-" + ATTEMPT, True)])
+        self.assertIn(attempt_runtime_of(self.world.manager, ATTEMPT)["execution_runtime"], runtime.QUIESCENT_STATES)
+        self.assertEqual(temp_space_ledger.verdict_of(self.world.jobs, ATTEMPT), "unmeasurable")
+        with self.assertRaises(ContractRefusal) as refused:
+            held.temp_space_gate(self.stage(), "settling or publishing its integration result")
+        self.assert_exits(refused.exception)
+        self.assertEqual(self._grant(answer), ("held", "live", "blocked"))
+
+    def test_05r_a_measurement_that_succeeds_closes_the_strike_run(self):
+        """The bound is on CONSECUTIVE failures: an honest walk that lost a
+        race twice and then succeeds leaves the attempt running and
+        publishable."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+        self._unpaced()
+        held, answer = self.started()
+        order = self._stops()
+        with mock.patch.object(temp_space, "attempt_usage", return_value=None):
+            held.refresh(ATTEMPT)
+            held.refresh(ATTEMPT)
+        self.assertEqual(temp_space_ledger.strikes(self.world.jobs, ATTEMPT), 2)
+        held.refresh(ATTEMPT)
+        self.assertEqual(temp_space_ledger.strikes(self.world.jobs, ATTEMPT), 0)
+        held.temp_space_gate(self.stage(), "settling or publishing its integration result")
+        self.assertEqual((order, self._grant(answer)), ([], ("leased", "live", "open")))
+
+    def _stopped_whatever_its_axis(self, recorded):
+        """Review r1, finding 1: EVERY ATTACHED RUNTIME IS STOPPED, whatever
+        its axis says. The control store's own axis is moved (its accepted
+        transitions) to a state that can still name an executing container;
+        the manager's read orders that exact container stopped all the same."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import attempts
+        self._unpaced()
+        held, answer = self.started()
+        for value in recorded:
+            attempts.observe(self.world.manager, attempt_id=ATTEMPT, axis="execution_runtime", value=value)
+        self.assertEqual(attempt_runtime_of(self.world.manager, ATTEMPT)["execution_runtime"], recorded[-1])
+        self._filled()
+        self._lowered()
+        order = self._stops()
+        try:
+            held.refresh(ATTEMPT)
+        except ContractRefusal:
+            pass    # the observation's own answer; the enforcement ran first
+        self.assertEqual(order, [("runtime-" + ATTEMPT, True)])
+        stop = temp_space_ledger.stop_of(self.world.jobs, ATTEMPT)
+        self.assertEqual((stop["intended"], stop["confirmed"]), ("runtime-" + ATTEMPT, "runtime-" + ATTEMPT))
+        self.assertEqual(temp_space_ledger.verdict_of(self.world.jobs, ATTEMPT), "over")
+        with self.assertRaises(ContractRefusal) as refused:
+            held.temp_space_gate(self.stage(), "settling or publishing its integration result")
+        self.assert_exits(refused.exception)
+        self.assertEqual(self._grant(answer)[2], "blocked")
+
+    def test_05r_a_cancel_requested_runtime_over_its_bound_is_stopped(self):
+        self._stopped_whatever_its_axis(["cancel-requested"])
+
+    def test_05r_a_stopping_runtime_over_its_bound_is_stopped(self):
+        self._stopped_whatever_its_axis(["cancel-requested", "stopping"])
+
+    def test_05r_an_uncertain_runtime_over_its_bound_is_stopped(self):
+        self._stopped_whatever_its_axis(["uncertain"])
+
+    def test_05r_the_stop_names_the_attached_id_and_looks_no_container_up_by_its_labels(self):
+        """05R round 7 (K, owner ruling 2026-12-17; review r5): 05R KEEPS NO
+        CONTAINER IDENTIFICATION OR RECONCILIATION OF ITS OWN. Docker is the
+        source of truth and one mechanism asks it: 05L-D's reconciler finds
+        the start's container by its journalled name and attaches its id.
+        The manager's stop of an integrator over its temp space names that
+        exact id and nothing else.
+
+        LABELLED SIMULATION at the engine boundary: a DIFFERENTLY NAMED
+        container carries this attempt's labels (`listed`: what any label
+        listing would answer). It is never listed, never attached and never
+        stopped; the stop records nothing about the runtime in the control
+        store (no `uncertain`, no axis at all), and 05L-D's reconciler then
+        records what Docker answers for the start's own name."""
+        from baton_v12.job_manager import temp_space_ledger
+        self._unpaced()
+        held, _answer = self.started()
+        self.listed = "foreign-with-the-same-labels\n"
+        self._filled()
+        self._lowered()
+        order = self._stops()
+        before, mark = attempt_runtime_of(self.world.manager, ATTEMPT), len(self.engine_calls)
+        self.assertEqual((before["runtime_id"], before["execution_runtime"]), ("runtime-" + ATTEMPT, "running"))
+        held.temp_space_enforced(ATTEMPT)
+        asked = self.engine_calls[mark:]
+        self.assertEqual(order, [("runtime-" + ATTEMPT, True)])
+        self.assertEqual([one for one in asked if one[1] == "ps"], [], "no container is looked for by its labels")
+        self.assertEqual({one[-1] for one in asked if one[1] in ("stop", "rm", "kill")}, {"runtime-" + ATTEMPT})
+        self.assertEqual(temp_space_ledger.stop_of(self.world.jobs, ATTEMPT)["confirmed"], "runtime-" + ATTEMPT)
+        self.assertEqual(attempt_runtime_of(self.world.manager, ATTEMPT), before, "the stop recorded nothing about the runtime")
+        # THE RECONCILER RECORDS IT, from Docker's answer for the start's journalled name.
+        mark = len(self.engine_calls)
+        self.assertEqual(held.reconcile_start(ATTEMPT)["execution_runtime"], "quiescent")
+        self.assertEqual([one for one in self.engine_calls[mark:] if one[1] == "ps"], [])
+        self.assertEqual(attempt_runtime_of(self.world.manager, ATTEMPT)["execution_runtime"], "quiescent")
+
+    def test_05r_a_start_the_reconciler_has_not_attached_is_not_identified_by_its_labels(self):
+        """05R round 7 (K): the other half. A start whose runtime 05L-D's
+        reconciler has not attached yet names no id (LABELLED SIMULATION: the
+        enforcement reads the control store's row as it stands before the
+        attachment). The manager's judgment is recorded, and NOTHING IS
+        LOOKED UP OR STOPPED BY LABELS -- the differently named container
+        with this attempt's labels is untouched and no `uncertain` is written
+        ahead of the reconciliation. On the read after the reconciler has
+        attached the start's own container, that exact id is stopped."""
+        from baton_v12.job_manager import temp_space_ledger
+        from tools import single_worker
+        self._unpaced()
+        held, _answer = self.started()
+        self.listed = "foreign-with-the-same-labels\n"
+        self._filled()
+        self._lowered()
+        order = self._stops()
+        before, mark = attempt_runtime_of(self.world.manager, ATTEMPT), len(self.engine_calls)
+        real = single_worker.attempt_runtime_of
+        unattached = lambda store, attempt_id: dict(real(store, attempt_id), runtime_id=None, execution_runtime="start-requested")
+        with mock.patch.object(single_worker, "attempt_runtime_of", unattached):
+            held.temp_space_enforced(ATTEMPT)
+        self.assertIsNotNone(temp_space_ledger.failure_of(self.world.jobs, ATTEMPT))
+        self.assertEqual(order, [])
+        self.assertEqual([one for one in self.engine_calls[mark:] if one[1] in ("ps", "stop", "rm", "kill")], [])
+        self.assertEqual(attempt_runtime_of(self.world.manager, ATTEMPT), before, "nothing was recorded ahead of the reconciliation")
+        # THE RECONCILER ATTACHES THE START'S OWN CONTAINER (here it already
+        # had), and the next read stops that id.
+        self.assertEqual(held.reconcile_start(ATTEMPT)["execution_runtime"], "running")
+        held.temp_space_enforced(ATTEMPT)
+        self.assertEqual(order, [("runtime-" + ATTEMPT, True)])
+        self.assertEqual([one for one in self.engine_calls[mark:] if one[1] == "ps"], [])
+
+    def test_05r_a_ceased_integrator_is_measured_unpaced_before_its_result_is_settled(self):
+        """Review r1, finding 2: AFTER CESSATION THE MEASUREMENT IS UNPACED
+        AND THE TERMINAL RECORD IS CHECKED BEFORE SETTLEMENT. The serving
+        read's pacing says "not due", so no final measurement exists when the
+        result is about to be settled; the gate takes it there and then, and
+        settlement proceeds only on a durable `within`."""
+        from baton_v12.job_manager import temp_space_ledger
+        from tools import single_worker
+        held, answer = self.started()
+        self.assertEqual(self.worker_turn(), 0)
+        self.enterContext(mock.patch.object(single_worker._TempSpaceOwner, "due", lambda owner, attempt_id: False))
+        self.running = False
+        self.assertIsNotNone(held.refresh(ATTEMPT))
+        self.assertIsNone(temp_space_ledger.final_of(self.world.jobs, ATTEMPT))
+        held.temp_space_gate(self.stage(), "settling or publishing its integration result")
+        final = temp_space_ledger.final_of(self.world.jobs, ATTEMPT)
+        self.assertEqual((final["outcome"], temp_space_ledger.verdict_of(self.world.jobs, ATTEMPT)), ("within", "within"))
+        self.assertEqual(self.keep_going()["outcome"], "integrated")
+
+    def test_05r_a_finished_integrator_over_its_bound_is_never_published(self):
+        """Review r1, finding 2: a COMPLETE result behind a writer that ended
+        over its bound is not settled. The unpaced final measurement says
+        `over`, the failure is recorded, and the grant is held with the
+        target fenced: no receipt, no finalization, no release."""
+        from baton_v12.job_manager import temp_space_ledger
+        from tools import single_worker
+        held, answer = self.started()
+        self.assertEqual(self.worker_turn(), 0)
+        self._filled()
+        self._lowered()
+        self.enterContext(mock.patch.object(single_worker._TempSpaceOwner, "due", lambda owner, attempt_id: False))
+        self.running = False
+        held.refresh(ATTEMPT)
+        self.assertIsNone(temp_space_ledger.failure_of(self.world.jobs, ATTEMPT))
+        with mock.patch.object(driver, "_integrate_receipt", side_effect=AssertionError("a receipt was written")):
+            with self.assertRaises(ContractRefusal) as refused:
+                held.temp_space_gate(self.stage(), "settling or publishing its integration result")
+        self.assert_exits(refused.exception)
+        self.assertEqual(temp_space_ledger.final_of(self.world.jobs, ATTEMPT)["outcome"], "over")
+        self.assertEqual(temp_space_ledger.failure_of(self.world.jobs, ATTEMPT)["source"], "manager-measured")
+        self.assertEqual(self._grant(answer), ("held", "live", "blocked"))
+        self.assertFalse([one for one in self.engine_calls if one[1] == "stop"])
+
+    def test_05r_a_final_measurement_the_store_cannot_take_keeps_the_evidence_and_the_fence(self):
+        """Review r1, finding 2: WHEN PERSISTENCE FAILS, NOTHING IS SETTLED
+        AND NOTHING IS REMOVED. The Job store cannot take the final
+        measurement (LABELLED SIMULATION: its journalling answers "not
+        written"), so the gate refuses, the ending refuses with the owner's
+        command, every byte and the reservation stay, and the lease stays
+        live. Once the store takes the row, the same asks pass."""
+        from baton_v12.job_manager import temp_space_ledger
+        from tools import single_worker
+        held, answer = self.started()
+        self.assertEqual(self.worker_turn(), 0)
+        written = self._filled(size=4096)
+        self.running = False
+        with mock.patch.object(single_worker._TempSpaceOwner, "finalize", lambda *_: None):
+            held.refresh(ATTEMPT)
+            with self.assertRaises(ContractRefusal) as refused:
+                held.temp_space_gate(self.stage(), "settling or publishing its integration result")
+            self.assertIn("final temp-space measurement could not be recorded in the Job store, so settling or "
+                          "publishing its integration result is held and its temporary space is kept as it is",
+                          refused.exception.message)
+            # Round 4 (G3a): "no command is needed" is the gate's exit too.
+            [exit] = refused.exception.exits
+            self.assertEqual((exit["label"], exit["command"]), ("automatic", None))
+            self.assertIn("no command is needed: the manager records it when this is asked again", exit["text"])
+            with self.assertRaises(ContractRefusal) as ending:
+                held.end_stopped(ATTEMPT, retention_policy_digest=self.policy_digest)
+            self.assertIn("final temp-space measurement could not be taken or recorded, so its ending is held",
+                          ending.exception.message)
+            self.assert_exits(ending.exception)
+            self.assertIsNone(held._temp_enforcement()._temp_space_settled(ATTEMPT))
+        self.assertTrue(os.path.isfile(os.path.join(written, "big")))
+        self.assertIsNone(temp_space_ledger.final_of(self.world.jobs, ATTEMPT))
+        self.assertIn(ATTEMPT, [one[0] for one in temp_space_ledger.live(self.world.jobs._connection)])
+        self.assertEqual(self._grant(answer), ("leased", "live", "open"))
+        self.assertEqual(attempt_runtime_of(self.world.manager, ATTEMPT)["cleanup"], "pending")
+        # The store takes the row: the same gate passes and the result settles.
+        held.temp_space_gate(self.stage(), "settling or publishing its integration result")
+        self.assertEqual(temp_space_ledger.verdict_of(self.world.jobs, ATTEMPT), "within")
+        self.assertEqual(self.keep_going()["outcome"], "integrated")
+
+    # -- 05R round 3 (G2): the FIRST inspection, on both start paths --------
+
+    def _finishes_on_start(self, *, fill=None):
+        """LABELLED SIMULATION of an integrator that is done before its start
+        returns: the recorded engine's `run` performs the REAL worker turn
+        (and, for an overage, writes real bytes in the delivered scratch) and
+        the container is gone, so the manager's own first observation of this
+        runtime is a stopped one. No later tick, no serving read."""
+        def body():
+            self.assertEqual(self.worker_turn(), 0)
+            if fill is not None:
+                self.filled = self._filled(size=fill)
+            self.running = False
+        self.on_run = body
+
+    def _first_start(self):
+        """The first admission: the deployment's own two calls, in order."""
+        return self.started()[1]
+
+    def _retained_start(self):
+        """THE OTHER START PATH (`driver.admit_accepted` over a retained
+        delivery): a first admission that granted the lease and published the
+        assignment and was interrupted before any runtime started (LABELLED
+        SIMULATION: the port's `run` raises once), then a restarted manager's
+        admission, which starts the runtime itself and never reaches
+        `execution.integrate_next`."""
+        first = self.port()
+        first.prepare(self.stage(), None)
+        with mock.patch.object(IntegrationRuntimePort, "run", side_effect=RuntimeError("stopped before the start")):
+            with self.assertRaises(RuntimeError):
+                self.admit(first)
+        self.assertEqual(attempt_runtime_of(self.world.manager, ATTEMPT)["execution_runtime"], "not-started")
+        self.assertEqual(self._granted(), ("leased", "live", "open"))
+        again = self.port()
+        again.prepare(self.stage(), None)
+        with mock.patch.object(execution, "integrate_next", side_effect=AssertionError("the first-start path ran")):
+            return self.admit(again)
+
+    def _granted(self):
+        return self._grant({"assignment": runtime.published_assignment(self.delivery())})
+
+    def _receipts(self):
+        """Every Authority receipt written, with the Job store's verdict on
+        the attempt's temp space AT THE MOMENT it was written."""
+        from baton_v12.job_manager import temp_space_ledger
+        seen = []
+        real = driver._integrate_receipt
+
+        def receipt(session, basis):
+            seen.append(temp_space_ledger.verdict_of(self.world.jobs, ATTEMPT))
+            return real(session, basis)
+
+        self.enterContext(mock.patch.object(driver, "_integrate_receipt", receipt))
+        return seen
+
+    def _settles_measured_on_its_start(self, start):
+        from baton_v12.job_manager import temp_space_ledger
+        self._finishes_on_start(fill=4096)
+        receipts = self._receipts()
+        answer = start()
+        self.assertEqual(answer["outcome"], "integrated")
+        final = temp_space_ledger.final_of(self.world.jobs, ATTEMPT)
+        self.assertEqual(final["outcome"], "within")
+        self.assertGreaterEqual(final["total"], 4096)
+        # The receipt was written BEHIND the durable final measurement.
+        self.assertEqual(receipts, ["within"])
+        self.assertEqual(self._grant(answer), ("integrated", "released", "open"))
+        self.assertEqual(len([one for one in self.engine_calls if one[1] == "run"]), 1)
+
+    def _over_on_its_start(self, start):
+        from baton_v12.job_manager import temp_space_ledger
+        self._lowered()
+        self._finishes_on_start(fill=1 << 20)
+        receipts = self._receipts()
+        with self.assertRaises(ContractRefusal) as refused:
+            start()
+        self.assertIn("ended on a terminal temp-space (capacity) failure, so settling or publishing its "
+                      "integration result is refused", refused.exception.message)
+        self.assert_exits(refused.exception)
+        self.assertEqual(temp_space_ledger.final_of(self.world.jobs, ATTEMPT)["outcome"], "over")
+        failed = temp_space_ledger.failure_of(self.world.jobs, ATTEMPT)
+        self.assertEqual((failed["classification"], failed["source"]), ("temp-space", "manager-measured"))
+        # NOTHING WAS SETTLED OR PUBLISHED: no receipt, the complete result
+        # is still only a file, and the grant is held with the target fenced.
+        self.assertEqual(receipts, [])
+        self.assertEqual(self._granted(), ("held", "live", "blocked"))
+        # The next tick (a restarted manager) settles nothing either, and
+        # starts nothing again.
+        with self.assertRaises(ContractRefusal) as again:
+            self.keep_going()
+        self.assert_exits(again.exception)
+        self.assertEqual((receipts, self._granted()), ([], ("held", "live", "blocked")))
+        self.assertEqual(len([one for one in self.engine_calls if one[1] == "run"]), 1)
+
+    def _unrecorded_on_its_start(self, start):
+        from baton_v12.job_manager import temp_space_ledger
+        from tools import single_worker
+        self._finishes_on_start(fill=4096)
+        receipts = self._receipts()
+        with mock.patch.object(single_worker._TempSpaceOwner, "finalize", lambda *_: None):
+            with self.assertRaises(ContractRefusal) as refused:
+                start()
+            self.assertIn("final temp-space measurement could not be recorded in the Job store, so settling or "
+                          "publishing its integration result is held and its temporary space is kept as it is",
+                          refused.exception.message)
+            # Round 4 (G3a): "no command is needed" is the gate's exit too.
+            [exit] = refused.exception.exits
+            self.assertEqual((exit["label"], exit["command"]), ("automatic", None))
+            self.assertIn("no command is needed: the manager records it when this is asked again", exit["text"])
+            self.assertIsNone(temp_space_ledger.final_of(self.world.jobs, ATTEMPT))
+            self.assertEqual((receipts, self._granted()), ([], ("leased", "live", "open")))
+            # THE RECORD CHECK AT THE SETTLEMENT ITSELF: a caller that
+            # reached it without the gate is refused from the Job store's
+            # rows alone, and nothing is settled.
+            with self.assertRaises(ContractRefusal) as direct:
+                execution.settle_observed(self.world.coordinator, self.world.manager, self.delivery(),
+                                          runtime.published_assignment(self.delivery()), jobs=self.world.jobs)
+            self.assertIn("has no durable final temp-space measurement that says within", direct.exception.message)
+            self.assertIn("No command is needed", direct.exception.message)
+            self.assertEqual((receipts, self._granted()), ([], ("leased", "live", "open")))
+        self.assertTrue(os.path.isfile(os.path.join(self.filled, "big")))
+        self.assertIn(ATTEMPT, [one[0] for one in temp_space_ledger.live(self.world.jobs._connection)])
+        # The store takes the row on the next tick and the SAME result
+        # settles, once, behind it.
+        self.assertEqual(self.keep_going()["outcome"], "integrated")
+        self.assertEqual(receipts, ["within"])
+
+    def _unmeasurable_on_its_start(self, start):
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+        self._finishes_on_start()
+        receipts = self._receipts()
+        with mock.patch.object(temp_space, "attempt_usage", return_value=None):
+            with self.assertRaises(ContractRefusal) as refused:
+                start()
+            self.assertIn("so settling or publishing its integration result is held", refused.exception.message)
+            self.assertEqual(temp_space_ledger.strikes(self.world.jobs, ATTEMPT), 1)
+            self.assertEqual((receipts, self._granted()), ([], ("leased", "live", "open")))
+        self.assertEqual(self.keep_going()["outcome"], "integrated")
+        self.assertEqual(receipts, ["within"])
+
+    def test_05r_a_first_start_that_leaves_the_integrator_stopped_settles_behind_its_measurement(self):
+        """Review r2, F2/C-a: the FIRST admission reads and settles the
+        result straight after the start. An integrator already stopped then
+        is measured there and then, and the receipt is written only behind
+        the Job store's `within` row."""
+        self._settles_measured_on_its_start(self._first_start)
+
+    def test_05r_a_retained_start_that_leaves_the_integrator_stopped_settles_behind_its_measurement(self):
+        self._settles_measured_on_its_start(self._retained_start)
+
+    def test_05r_a_first_start_over_its_bound_on_the_first_inspection_settles_nothing(self):
+        """Review r2, F2: an overage found by the manager's FIRST inspection
+        (no serving read ever saw this runtime live) is recorded, and the
+        complete result is neither settled nor published."""
+        self._over_on_its_start(self._first_start)
+
+    def test_05r_a_retained_start_over_its_bound_on_the_first_inspection_settles_nothing(self):
+        self._over_on_its_start(self._retained_start)
+
+    def test_05r_a_first_start_whose_final_measurement_cannot_be_recorded_settles_nothing(self):
+        """Review r2, F2: the Job store cannot take the final measurement on
+        the FIRST inspection (LABELLED SIMULATION: its journalling answers
+        "not written"). Nothing is settled, by the port or by the
+        coordinator's own record check, and the evidence stays."""
+        self._unrecorded_on_its_start(self._first_start)
+
+    def test_05r_a_retained_start_whose_final_measurement_cannot_be_recorded_settles_nothing(self):
+        self._unrecorded_on_its_start(self._retained_start)
+
+    def test_05r_a_first_start_that_cannot_be_measured_on_the_first_inspection_settles_nothing(self):
+        self._unmeasurable_on_its_start(self._first_start)
+
+    def test_05r_a_retained_start_that_cannot_be_measured_on_the_first_inspection_settles_nothing(self):
+        self._unmeasurable_on_its_start(self._retained_start)
 
     def test_the_start_mounts_this_attempts_own_credential_slot(self):
         """W110774 review 2026-09-08T02:29:59Z [P1]: the composed start
@@ -1302,8 +2109,14 @@ class DirectCredentialEndings(unittest.TestCase):
             settlement={"reason": "test-refusal", "detail": {}})
         port.retire(ATTEMPT, retention_policy_digest=self.case.policy_digest)
         self.ended()
+        # 05R: retirement reclaimed the stopped integrator's temp space and
+        # recorded the release; replaying the retirement changes nothing.
+        from baton_v12.job_manager import temp_space_ledger
+        self.assertIsNotNone(temp_space_ledger.reservation_of(self.case.world.jobs, ATTEMPT))
+        self.assertNotIn(ATTEMPT, [one[0] for one in temp_space_ledger.live(self.case.world.jobs._connection)])
         self.case.port().retire(ATTEMPT, retention_policy_digest=self.case.policy_digest)
         self.ended()
+        self.assertNotIn(ATTEMPT, [one[0] for one in temp_space_ledger.live(self.case.world.jobs._connection)])
 
     def test_refresh_capable_login_refuses_through_port(self):
         import json
@@ -1323,6 +2136,44 @@ class DirectCredentialEndings(unittest.TestCase):
         self.assertEqual(len(self.fences), 1)
         self.case.port().end_stopped(ATTEMPT, retention_policy_digest=self.case.policy_digest)
         self.assertEqual(self.order, ["fence", "destroy"])
+
+    def test_05r_ending_an_integrator_that_failed_its_temp_space_keeps_the_target_fenced(self):
+        """Review r1, findings 1 and 2: THE OWNER'S EXIT, AND WHAT IT LEAVES.
+        The integrator ended over its bound. `attempt end-integration`
+        (`end_stopped`) requires the final measurement, puts the live grant
+        under the interrupted hold BEFORE it ends anything, abandons the held
+        lease and retires the runtime -- and the target STAYS BLOCKED with
+        its evidence: the stopped writer's effects are not reconciled by
+        ending it. Only then is the scratch emptied and the reservation
+        released; the same command again changes nothing."""
+        from baton_v12.integration import entries_of, lease_of, target_of
+        from baton_v12.job_manager import temp_space_ledger
+        from tools import single_worker
+        case = self.case
+        port, started = case.started()
+        written = case._filled()
+        case._lowered()
+        self.enterContext(mock.patch.object(single_worker._TempSpaceOwner, "due", lambda owner, attempt_id: False))
+        case.running = False
+        port.refresh(ATTEMPT)
+        self.assertIsNone(temp_space_ledger.final_of(case.world.jobs, ATTEMPT))
+        before = case.target_state()
+        ended = port.end_stopped(ATTEMPT, retention_policy_digest=case.policy_digest)
+        self.assertEqual(ended["lease_state"], "abandoned")
+        self.ended()
+        self.assertEqual(self.order, ["fence", "destroy"])
+        self.assertEqual(temp_space_ledger.final_of(case.world.jobs, ATTEMPT)["outcome"], "over")
+        self.assertEqual(temp_space_ledger.failure_of(case.world.jobs, ATTEMPT)["source"], "manager-measured")
+        self.assertEqual(target_of(case.world.coordinator, case.world.target)["state"], "blocked")
+        self.assertEqual(entries_of(case.world.coordinator, case.world.target)[0]["state"], "held")
+        self.assertEqual(lease_of(case.world.coordinator, started["assignment"]["lease_id"])["state"], "abandoned")
+        self.assertEqual(before, case.target_state())
+        # Settled: the evidence was measured first, and is now emptied.
+        self.assertFalse(os.path.exists(written))
+        self.assertNotIn(ATTEMPT, [one[0] for one in temp_space_ledger.live(case.world.jobs._connection)])
+        self.assertEqual(case.port().end_stopped(ATTEMPT, retention_policy_digest=case.policy_digest), ended)
+        self.assertEqual(self.order, ["fence", "destroy"])
+        self.assertEqual(target_of(case.world.coordinator, case.world.target)["state"], "blocked")
 
     def test_success_requires_pass_and_never_fences(self):
         port, started = self.case.started()

@@ -106,6 +106,7 @@ OWNERS = {
 	# suspicion explains nothing.
 	("ContractRefusal", "message"): ASSERTED,
 	("ContractRefusal", "durable"): ASSERTED,
+	("ContractRefusal", "exits"): ASSERTED,
 	# -- W6630: §13 -----------------------------------------------------
 	#
 	# The WALK owns its own operand by construction: it descends only into

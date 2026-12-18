@@ -405,13 +405,21 @@ class ContractAcrossReleases(_SharedRoot):
         with self.assertRaises(user_credentials.SourceRefusal) as caught:
             self.deliver("team-a")
         self.assertIn(f"requires broker contract {newer} or newer", str(caught.exception))
-        self.assertIn("just deploy <instance> <version>", str(caught.exception))
+        # 061 review r4 (owner ruling 2026-12-17): THE RULING, NOT A SOURCE RECIPE. This refusal is read by a release
+        # team's installed bundle, which has no checkout and no upgrade in place.
+        ruling = ("No command upgrades a release installation in place (owner ruling 2026-12-17): a team moves to a later "
+                  "release by exporting its Jobs and loading them into a fresh installation of that release (`job export`, "
+                  "then `job load`; Job 06C), and those two commands are not built yet.")
+        self.assertIn(f"The fix is a release whose broker contract is at least {newer}. " + ruling, str(caught.exception))
+        self.assertNotIn("just ", str(caught.exception))
+        self.assertNotIn(" deploy ", str(caught.exception))
         self.assertNotIn(self.root, str(caught.exception))
         for argv in (("refresh",), ("login", self.account), ("status",), ("check",)):
             code, text = self.run_tool(broker_accounts, "--root", self.root, *argv, clock=self.clock)
             self.assertEqual(code, 2, text)
             self.assertIn("broker contract: REFUSED", text)
-            self.assertIn("just deploy <instance> <version>", text)
+            self.assertIn(ruling, text)
+            self.assertNotIn(" deploy ", text)
         code, text = self.run_tool(provider_checks, "--credential-sources", self.registries["team-b"])
         self.assertEqual(code, 1, text)
         self.assertIn("broker contract: REFUSED", text)
@@ -527,11 +535,76 @@ class SecondCopyGuard(_SharedRoot):
         _private(os.path.join(self.tmp, "a-state", "credentials", "credentials", "attempt-1", "codex"), derivative.decode())
         # Outside every known location: never crawled, never a fault.
         _private(os.path.join(self.tmp, "home", ".codex", "auth.json"), self.source_bytes().decode())
-        os.symlink(place, os.path.join(self.instances, "current"))
+        # 061: a <project> link naming an installation kept at an older directory is not a second instance.
+        os.symlink(place, os.path.join(self.instances, "acme"))
         self.assertEqual(self.faults(), [])
         code, text = self.run_tool(broker_accounts, "--root", self.root, "check")
         self.assertEqual(code, 0, text)
         self.assertIn("0 second copies found; nothing to do", text)
+
+    def test_discovery_follows_no_retired_link_and_reports_what_it_did_not_read(self):
+        """061 review r3 (N3, D): the scan read `I/instance/deployment.json` through an `instance` that links to
+        `../current/instance`, globbed through a `config` like it, and compared an extra instance by a path
+        resolved through the retired link. It takes the walk that validates the instances root now: a location behind a retired name
+        is NOT read and is reported as not followed, never as clean, and an installation is scanned at its real
+        directory, whatever that is called."""
+        real = self.instance("20261201T000000Z", deployment={"credential_sources": self.registries["team-a"]})
+        copy = os.path.join(real, "config", "20261101T000000Z", "auth.json")       # a real directory of any name is scanned
+        _private(copy, self.source_bytes().decode())
+        os.symlink("20261201T000000Z", os.path.join(self.instances, "current"))
+        os.symlink("20261201T000000Z", os.path.join(self.instances, "acme"))        # the project link
+        self.assertEqual([(fault.kind, fault.path) for fault in self.faults()], [("copy", copy)])
+        broken = self.instance("broken")
+        os.rmdir(os.path.join(broken, "instance"))
+        os.symlink("../current/instance", os.path.join(broken, "instance"))
+        os.symlink("../current/config", os.path.join(broken, "config"))
+        opened = []
+        real_open = os.open
+        with mock.patch.object(os, "open", lambda path, *rest, **more: (opened.append(str(path)), real_open(path, *rest, **more))[1]):
+            faults = self.faults()
+        self.assertEqual(sorted((fault.kind, fault.path) for fault in faults),
+                         sorted([("copy", copy), ("not followed", os.path.join(broken, "instance")),
+                                 ("not followed", os.path.join(broken, "config"))]))
+        self.assertEqual([path for path in opened if "/broken/" in path and "/broken/deployment.json" not in path], [])
+        unread = [fault for fault in faults if fault.kind == "not followed"][0]
+        self.assertIn("was NOT scanned for copies", unread.detail)
+        self.assertNotIn("ln -s", unread.fix)            # rule B: no link names a directory by its path
+        self.assertIn("rm -- " + os.path.join(broken, "config"), unread.fix)
+        code, text = self.run_tool(broker_accounts, "--root", self.root, "check")
+        self.assertEqual(code, 1, text)
+        self.assertIn("CUSTODY not followed: " + os.path.join(broken, "instance") + ":", text)
+        shutil.rmtree(broken)
+        # An instance named explicitly: by its real path it is scanned, a timestamp directory included; by a
+        # path through the retired link it is not followed.
+        elsewhere = os.path.join(self.tmp, "elsewhere", "20261202T000000Z")
+        stray = os.path.join(elsewhere, "config", "auth.json")
+        _private(stray, self.source_bytes().decode())
+        os.symlink("20261202T000000Z", os.path.join(self.tmp, "elsewhere", "current"))
+        found = broker_custody.custody_faults(self.root, extra_instances=[elsewhere, real])    # `real` is not scanned twice
+        self.assertEqual([(fault.kind, fault.path) for fault in found], [("copy", copy), ("copy", stray)])
+        os.unlink(copy)
+        found = broker_custody.custody_faults(self.root, extra_instances=[os.path.join(self.tmp, "elsewhere", "current")])
+        self.assertEqual([(fault.kind, fault.path) for fault in found],
+                         [("not followed", os.path.join(self.tmp, "elsewhere", "current"))])
+
+    def test_an_instances_root_through_a_retired_name_is_not_scanned_and_says_so(self):
+        """061 review r3 (N1): the root is resolved and validated once, by `tools.instance_name`. One that leads
+        through `current` is refused there, so the scan reads nothing under it and reports that with the fix."""
+        real = self.instance("20261201T000000Z")
+        _private(os.path.join(real, "config", "auth.json"), self.source_bytes().decode())
+        os.symlink("20261201T000000Z", os.path.join(self.instances, "current"))
+        self.assertEqual([fault.kind for fault in self.faults()], ["copy"])
+        for root in (self.instances + "/current/..", os.path.join(self.instances, "current"), "instances"):
+            with self.subTest(root=root), mock.patch.dict(os.environ, {broker_custody.INSTANCES_ROOT_ENV: root}):
+                (fault,) = self.faults()
+                self.assertEqual((fault.kind, fault.path), ("not followed", root))
+                self.assertIn("Its instances were NOT scanned", fault.detail)
+                self.assertIn("export BATON_INSTANCES_ROOT=", fault.fix)
+        # Reached through an ordinary link, the root is that link's real directory.
+        os.symlink(self.instances, os.path.join(self.tmp, "alias"))
+        with mock.patch.dict(os.environ, {broker_custody.INSTANCES_ROOT_ENV: os.path.join(self.tmp, "alias")}):
+            self.assertEqual(str(broker_custody.instances_root()), self.instances)
+            self.assertEqual([fault.kind for fault in self.faults()], ["copy"])
 
     def test_another_root_naming_the_same_account_is_refused_with_its_fix(self):
         other = os.path.join(self.tmp, "old-broker", self.account, "auth.json")

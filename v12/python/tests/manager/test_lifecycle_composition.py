@@ -78,7 +78,8 @@ from baton_v12.worker_manager.oci import (LABEL_PREFIX, EnginePort,
 from baton_v12.worker_manager.workspaces import (assignment_workspace,
                                                  compose_input_root)
 
-from . import input_roots
+from . import disk_roots, input_roots
+from . import scratch_fixture  # 05R: an execution start delivers its attempt scratch
 from .test_offers import (NOW, PRINCIPAL, PROFILE, ROUTE, SCOPE, FakeSession,
                           decision, fake_claim_signature)
 
@@ -202,7 +203,12 @@ class Lifecycle:
         # Set by `claimed`, which is where the manifest is actually minted.
         self.input_digest = None
         self.addCleanup(self.remove_everything)
-        self.home = tempfile.mkdtemp(prefix="v12-w6636-")
+        # 05R: ON REAL STORAGE. The ordinary dogfood launcher now delivers the
+        # attempt's temp space into `<storage>/<attempt>/scratch`
+        # (`test_dogfood_retry_engine` runs it over this fixture's storage),
+        # and `temp_space.deliver` refuses a scratch on a memory filesystem,
+        # which is what `tempfile`'s default is on a host whose `/tmp` is one.
+        self.home = tempfile.mkdtemp(prefix="v12-w6636-", dir=disk_roots.disk_backed_root())
         self.addCleanup(forcibly_remove, self.home)
         self.storage = os.path.join(self.home, "storage")
         os.makedirs(self.storage)
@@ -500,6 +506,13 @@ class Lifecycle:
             outputs=list(outputs or ()),
             credential_delivery=credential_delivery, interactive=interactive,
             input_manifest_digest=self.input_digest,
+            # 05R: THE ATTEMPT'S TEMP-SPACE DELIVERY, the manager's own
+            # (`temp_space.deliver`) on real storage and one per attempt, so
+            # the adapter that starts and every adapter that later observes
+            # or ends this attempt compose the same two binds. No execution
+            # start exists without it; a consent runtime mounts nothing.
+            scratch_delivery=(scratch_fixture.delivered(self, self.attempt)
+                              if posture == "execution" else None),
             launch_delivery=(self.launch() if launch_delivery is False
                              else launch_delivery))
 
@@ -1494,10 +1507,20 @@ class Composition(Lifecycle):
         held = self.inspected(self.attempt_row()["runtime_id"])
         binds = {one["Destination"]: one for one in held["Mounts"]}
 
+        # 05R: and the attempt's disk scratch with the verifier's temp, the
+        # two binds every execution start carries; both are asserted exactly.
         self.assertEqual(sorted(binds), sorted([
             "/input", "/workspace", "/run/baton/credentials/registry",
             launch.LAUNCH_TARGET, attempt_logs.LOG_TARGET,
-            worker_response.ROOT]), sorted(binds))
+            worker_response.ROOT, oci.SCRATCH_TARGET,
+            oci.VERIFIER_TEMP_TARGET]), sorted(binds))
+        scratch = scratch_fixture.delivered(self, self.attempt)
+        self.assertEqual(
+            [os.path.realpath(binds[target]["Source"]) for target in
+             (oci.SCRATCH_TARGET, oci.VERIFIER_TEMP_TARGET)],
+            [scratch, os.path.join(scratch, ".baton-verifier-tmp")])
+        self.assertTrue(binds[oci.SCRATCH_TARGET]["RW"])
+        self.assertTrue(binds[oci.VERIFIER_TEMP_TARGET]["RW"])
         self.assertFalse(binds["/input"]["RW"])
         self.assertTrue(binds[attempt_logs.LOG_TARGET]["RW"])
         self.assertTrue(binds[worker_response.ROOT]["RW"])
@@ -1544,7 +1567,12 @@ class Composition(Lifecycle):
                    os.path.realpath(roots["workspace"]),
                    os.path.realpath(adapter.launch_delivery.place),
                    os.path.realpath(adapter.launch_delivery.logs.log_root),
-                   os.path.realpath(self.response_room(adapter))]
+                   os.path.realpath(self.response_room(adapter)),
+                   # 05R: the attempt's delivered scratch and its verifier
+                   # directory, and still nothing else.
+                   scratch_fixture.delivered(self, self.attempt),
+                   os.path.join(scratch_fixture.delivered(self, self.attempt),
+                                ".baton-verifier-tmp")]
         self.assertEqual(sorted(sources), sorted(allowed), sources)
         # NAMED EXPLICITLY, because "the list is short" is not the same
         # statement as "these exact things are not in it".

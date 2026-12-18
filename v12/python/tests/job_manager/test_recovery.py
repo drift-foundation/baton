@@ -557,10 +557,13 @@ class EndingsOutsideTheReplaceableSet(JobManagerCase):
         # an offer ending -- the offer was accepted, the claim was taken and a
         # container ran -- so the two asserts above, which are what conflating
         # them cost, are deliberately untouched.
+        # Job 05K adds a third vocabulary the same way: `resume-discarded`
+        # ends an attempt that was claimed and ran, so it is no offer ending.
+        from baton_v12.job_manager.documents import RESUME_ENDINGS
         self.assertLessEqual(frozenset(REPLACEABLE_ENDINGS),
                              frozenset(EPISODE_ENDINGS)
-                             | frozenset(EXCLUSION_ENDINGS))
-        self.assertFalse(frozenset(EXCLUSION_ENDINGS)
+                             | frozenset(EXCLUSION_ENDINGS) | frozenset(RESUME_ENDINGS))
+        self.assertFalse((frozenset(EXCLUSION_ENDINGS) | frozenset(RESUME_ENDINGS))
                          & frozenset(TERMINAL_OFFER_STATES))
 
 

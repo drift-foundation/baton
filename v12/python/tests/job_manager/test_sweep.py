@@ -12,6 +12,7 @@ through; and an ordinary refusal leaves the act owed instead of recording one.
 """
 
 import json
+import shlex
 import subprocess
 import unittest
 
@@ -189,6 +190,29 @@ class Delegation(SweepCase):
 
 class Refusals(SweepCase):
 
+    EXITS = [{"label": "end", "command": ["baton-v12-stack", "attempt", "end-integration", "--attempt", "attempt 1", "--instance", "/installed/instance.json"],
+              "text": "end this stopped integration attempt"}]
+
+    def test_05r_a_deferred_acts_report_keeps_the_refusals_exits_as_argv(self):
+        """05R round 4 (G3a; review r3, C-a, `manager.py` reconciliation): a
+        refusal that carries its remedy as `exits` reaches the sweep's own
+        document with them -- the argv, word for word, not only the sentence
+        (a refusal that carries none gains no member: the case below). The
+        durable deferral row keeps the pair and the message, as before."""
+        self.submit(submission(jobs=[job("job-a")]))
+        sweep(self.jobs, self.acts, now=NOW)
+        refusal = ContractRefusal("refused", "precondition", "held. To end it, as the installed owner run exactly: " + shlex.join(self.EXITS[0]["command"]))
+        refusal.exits = self.EXITS
+        self.acts.refuse("job-a/implementation", "claim", refusal)
+        report = sweep(self.jobs, self.acts, now=LATER)
+        self.assertEqual(self.outcomes(report), [("job-a/implementation", "claim", "deferred")])
+        detail = report["acts"][0]["detail"]
+        self.assertEqual(detail["exits"], self.EXITS)
+        self.assertIsNot(detail["exits"][0], self.EXITS[0])
+        self.assertEqual((detail["category"], detail["code"], detail["message"]), ("refused", "precondition", refusal.message))
+        [row] = projection.deferral_of(self.jobs, "job-a/implementation")
+        self.assertEqual((row["category"], row["code"], row["message"]), ("refused", "precondition", refusal.message))
+
     def test_an_ordinary_refusal_defers_the_act_and_records_nothing(self):
         # `submit_claim` refuses an offer the worker has not accepted yet.
         # That is the honest state of the world, not a failure to record.
@@ -201,6 +225,8 @@ class Refusals(SweepCase):
         self.assertEqual(self.outcomes(report),
                          [("job-a/implementation", "claim", "deferred")])
         self.assertEqual(report["acts"][0]["detail"]["code"], "precondition")
+        # 05R round 4: a refusal that carries no exits gains no such member.
+        self.assertNotIn("exits", report["acts"][0]["detail"])
         self.assertEqual(sorted(receipts_of(self.jobs,
                                             "job-a/implementation", 1)),
                          ["admit"])

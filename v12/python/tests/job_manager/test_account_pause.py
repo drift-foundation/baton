@@ -5,10 +5,18 @@ engine or broker is involved: the installed case registers an account whose
 broker root does not exist at all, and proves nothing outside the Job store
 changes.
 """
+import base64
+import contextlib
+import errno
+import hashlib
 import io
 import json
 import os
+import re
 import shlex
+import shutil
+import time
+import unittest
 from pathlib import Path
 from unittest import mock
 
@@ -759,7 +767,7 @@ class ReplayBindsIdentity(_PauseCase):
         self.assertEqual(len(account_pause._records(self.jobs, account_pause.ADMISSION_KIND)), 2)
 
 
-class ProvenPerDelivery(_PauseCase):
+class _DeliveryCase(_PauseCase):
     """Round 4 (rule U2'): one selection, proven per delivery. The canonical
     account selection is decided once and journalled; EVERY delivery asks the
     gate with the mapping as the registry resolves it then, and materializes
@@ -786,6 +794,14 @@ class ProvenPerDelivery(_PauseCase):
         account_command._publish_private(self.registry, {
             "schema": "baton.user-credential-sources/1", "broker_root": str(self.broker),
             "sources": [dict(account_command._entry(self.broker, account), reference="team-alias")]})
+
+    def at(self, account):
+        """The journalled target of a broker account of this fixture (Job 06F): its exact source, in a directory that does not exist."""
+        from tools import account_command
+        from tools import user_credentials
+        entry = account_command._entry(self.broker, account)
+        return ["broker", account, os.path.realpath(entry["path"]), "absent/absent", user_credentials.examine("endpoint", entry["token_endpoint"], "e"),
+                user_credentials.examine("client", entry["client_id"], "c")]
 
     def plain_of(self, content="plain-fixture-bearer"):
         """Point the same reference at a PLAIN (unbrokered) source file, by hand. A fixture value, not a credential."""
@@ -828,7 +844,8 @@ class ProvenPerDelivery(_PauseCase):
         cause of the hold, publishes the same list, and its `detail` is prose only."""
         from tests.tools import test_cli_help as cli
         self.assertEqual(type(exits), list)
-        self.assertEqual(([one["label"] for one in exits][-2:], {one["label"] for one in exits[:-2]}), (["cancel", "re-run"], {"restore"}))
+        self.assertEqual([one["label"] for one in exits][-2:], ["cancel", "re-run"])
+        self.assertLessEqual({one["label"] for one in exits[:-2]}, {"restore"})  # round 3: only when restoring continues
         for one in exits:
             self.assertEqual(sorted(one), ["command", "label", "text"])
             self.assertFalse([mark for mark in ("`", "baton-v12-stack", "--instance") if mark in one["text"]], one["text"])
@@ -858,6 +875,10 @@ class ProvenPerDelivery(_PauseCase):
         return [fact for one in exits for fact in (["Exit (" + one["label"] + "): " + one["text"]]
                                                    + ([job_observation.COMMAND_FACT + one["command"]] if one["command"] else []))]
 
+
+class ProvenPerDelivery(_DeliveryCase):
+    """Round 4 (rule U2'): one selection, proven per delivery, over the fixture of `_DeliveryCase`."""
+
     def test_an_alias_pointed_at_a_paused_account_after_the_reservation_delivers_nothing(self):
         """The reviewer's case. Reserved while the alias named claude-team;
         codex-solo is paused; the alias is then pointed at codex-solo. Both
@@ -877,7 +898,7 @@ class ProvenPerDelivery(_PauseCase):
         self.assertEqual((decided["attempt_id"], decided["pooled"], decided["role"], decided["worker_id"], decided["accounts"],
                           decided["unresolved"], decided["at"], decided["bound"]),
                          (attempt, True, "implementation stage", "impl-a", ["claude-team"], [], fixtures.NOW,
-                          [["operator-file", "team-alias", ["broker", "claude-team"]]]))
+                          [["operator-file", "team-alias", self.at("claude-team")]]))
         self.assertEqual(account_pause._records(self.jobs, account_pause.WAIT_KIND), [])
         self.assertEqual(account_pause.admission_of(self.jobs, attempt), decided)
         self.alias_of("codex-solo")
@@ -983,7 +1004,7 @@ class ProvenPerDelivery(_PauseCase):
                                                   unresolved=[], at=fixtures.NOW))
         from tools import credential_broker
         self.assertEqual((sorted(record["actual"]), record["actual"]["account"], record["accounts"]),
-                         (["account", "format"], "codex-solo", ["codex-solo"]))
+                         (["account", "client_id", "format", "source", "token_endpoint"], "codex-solo", ["codex-solo"]))
         self.assertIn(record["actual"]["format"], credential_broker.BROKER_FORMATS)
         self.assertTrue(account_pause.undelivered(self.jobs, attempt))
         # VISIBLE IN `job status`: WAITING on the Run, with that remedy.
@@ -1177,7 +1198,7 @@ class ProvenPerDelivery(_PauseCase):
     def held_at_the_read(self, bound, provider, reference, actual):
         """Both reads of the pair are held, journalled once as a hold at materialization with what it resolves to now."""
         before = len(self.waits())
-        for resolve in (bound, bound.resolve_file):
+        for resolve in (bound.resolve_file, bound):
             with self.assertRaises(account_pause.Held) as caught:
                 resolve(provider, reference)
             self.assertFalse(caught.exception.durable)
@@ -1257,7 +1278,7 @@ class ProvenPerDelivery(_PauseCase):
             self.assertIn("the selection this attempt was admitted with binds no such pair; nothing is delivered from it", refusal.message)
         decided, = account_pause._records(self.jobs, account_pause.ADMISSION_KIND)  # decided once, with its binding
         self.assertEqual(decided["bound"],
-                         [["operator-file", "ref-r", ["broker", "claude-team"]], ["operator-file", "ref-s", ["broker", "codex-solo"]]])
+                         [["operator-file", "ref-r", self.at("claude-team")], ["operator-file", "ref-s", self.at("codex-solo")]])
         self.assertFalse(self.broker.exists())  # no brokered source was ever opened
 
     def test_the_same_reference_name_under_another_provider_masks_nothing(self):
@@ -1403,12 +1424,14 @@ class ProvenPerDelivery(_PauseCase):
         self.registering(("operator-file", "team-alias", source))
         provider = self.composed(self.reader())
         attempt = self.reserved()["attempt_id"]
-        for name, damage in (("deleted", self.registry.unlink), ("not a registry", lambda: self.registry.write_text("{"))):
+        unreadable = dict(unexaminable="the credential source registry could not be read (the credential source registry is one JSON"
+                          " document and this one is not (JSONDecodeError))")  # Job 06F round 5: examined once, its cause kept
+        for name, damage, actual in (("deleted", self.registry.unlink, None), ("not a registry", lambda: self.registry.write_text("{"), unreadable)):
             with self.subTest(name):
                 bound = provider.for_attempt(attempt)  # THE GATE
                 damage()
-                record, refusal = self.held_at_the_read(bound, "operator-file", "team-alias", None)
-                self.assertIn("this attempt was admitted with a source for ", refusal.message)
+                record, refusal = self.held_at_the_read(bound, "operator-file", "team-alias", actual)
+                self.assertIn("this attempt was admitted with a source for " if actual is None else unreadable["unexaminable"], refusal.message)
                 self.assertEqual([one["reference"] for one in record["unresolved"]], ["team-alias"])
                 self.held_at_the_gate(provider, attempt)
                 self.assertEqual(account_pause.held_attempts(self.jobs)[0]["attempt_id"], attempt)
@@ -1440,7 +1463,7 @@ class ProvenPerDelivery(_PauseCase):
         provider = self.composed(self.reader())
         attempt = self.reserved()["attempt_id"]
         bound = provider.for_attempt(attempt)  # THE GATE
-        journalled = [["operator-file", "shared", ["broker", "claude-team"]], ["other-file", "shared", ["unresolved"]]]
+        journalled = [["operator-file", "shared", self.at("claude-team")], ["other-file", "shared", ["unresolved"]]]
         self.registering(("operator-file", "shared", "codex-solo"), ("other-file", "shared", kept))  # BOTH, in one pass
         said = self.held_at_the_gate(
             provider, attempt, "reference operator-file:shared was admitted as broker account claude-team and now resolves to broker "
@@ -1523,7 +1546,7 @@ class ProvenPerDelivery(_PauseCase):
         again = provider.for_attempt(attempt)
         decided, = self.resolved_documents()
         self.assertEqual((decided["accounts"], decided["unresolved"], decided["bound"]),
-                         (["codex-solo"], [], [journalled[0], ["other-file", "shared", ["broker", "codex-solo"]]]))
+                         (["codex-solo"], [], [journalled[0], ["other-file", "shared", self.at("codex-solo")]]))
         self.assertEqual(again("operator-file", "shared"), "admitted-fixture-bearer")
         self.assertFalse(account_pause.undelivered(self.jobs, attempt))
 
@@ -1592,6 +1615,123 @@ class ProvenPerDelivery(_PauseCase):
                          "plain source " + str(source) + " (file ")
         self.assertIn("and now resolves to plain source " + str(source) + " (absent)", self.waits()[-1]["advice"])
 
+    # -- Job 06F round 4 (class A): a plain file that cannot be examined is neither a file nor absent --
+
+    @contextlib.contextmanager
+    def unexaminable(self, source):
+        """While this lasts the plain file can be neither asked about nor opened (PermissionError), as under a parent
+        directory closed to this user; nothing inside the block lifts it."""
+        def refusing(real):
+            def asked(path, *given, **named):
+                if isinstance(path, (str, os.PathLike)) and os.fspath(path) == str(source):
+                    raise PermissionError(13, "fixture: denied")
+                return real(path, *given, **named)
+            return asked
+
+        with mock.patch.object(os, "lstat", refusing(os.lstat)), mock.patch.object(os, "open", refusing(os.open)):
+            yield
+
+    def test_a_plain_file_that_cannot_be_examined_is_held_at_admission_and_nothing_is_recorded(self):
+        """Before round 4 a file that could not be asked about was journalled as `absent`, which every later pass
+        under the same denial matched. It is held at admission with the cause instead; cancel and re-run are the exits."""
+        source = self.source("plain-source", "admitted-fixture-bearer")
+        self.selecting(claude=("operator-file", "team-alias"))
+        self.registering(("operator-file", "team-alias", source))
+        provider = self.composed(self.reader())
+        attempt = self.reserved()["attempt_id"]
+        with self.unexaminable(source):
+            for _ in range(3):
+                with self.assertRaises(account_pause.Held) as caught:
+                    provider.for_attempt(attempt)
+            self.plain_cause_shown(attempt, f"plain source {source} could not be examined (PermissionError)", caught.exception.message)
+            record = self.waits()[-1]
+            self.assertEqual((account_pause._records(self.jobs, account_pause.ADMISSION_KIND), len(self.waits())), ([], 1))
+            self.assertEqual([one["label"] for one in record["exits"]], ["cancel", "re-run"])
+            self.both_exits(record["exits"], caught.exception.message, attempt=attempt,
+                            cause=account_pause.held_attempts(self.jobs)[0]["wait"]["causes"][0])
+        self.assertEqual(provider.for_attempt(attempt)("operator-file", "team-alias"), "admitted-fixture-bearer")
+        self.assertEqual((self.waits()[-1]["cause"], account_pause.admission_of(self.jobs, attempt)["bound"][0][2][0]), ("cleared", "plain"))
+
+    def unexaminable_later(self, content):
+        """Admitted as the file it is (`content`) or as absent (None): under a later denial neither is matched. The
+        read and every gate pass are held with the cause (never the reader's ordinary refusal), however often they are
+        asked, and the attempt continues once the file can be examined again."""
+        source = Path(self.root, "config", "plain-source")
+        if content is not None:
+            self.source("plain-source", content)
+        self.selecting(claude=("operator-file", "team-alias"))
+        self.registering(("operator-file", "team-alias", source))
+        provider = self.composed(self.reader())
+        attempt = self.reserved()["attempt_id"]
+        bound = provider.for_attempt(attempt)
+        self.assertEqual(account_pause.admission_of(self.jobs, attempt)["bound"][0][2][2] == "absent", content is None)
+        with self.unexaminable(source):
+            for _ in range(2):
+                with self.assertRaises(account_pause.Held) as caught:
+                    bound("operator-file", "team-alias")
+            self.assertIn("could not be examined (PermissionError)", caught.exception.message)
+            for _ in range(2):
+                with self.assertRaises(account_pause.Held) as caught:
+                    provider.for_attempt(attempt)
+            self.assertIn(f"now resolves to a source that cannot be examined (plain source {source} could not be examined "
+                          "(PermissionError))", caught.exception.message)
+            self.plain_cause_shown(attempt, f"plain source {source} could not be examined (PermissionError)", caught.exception.message)
+            self.assertEqual([one["label"] for one in self.waits()[-1]["exits"]], ["restore", "cancel", "re-run"])
+        again = provider.for_attempt(attempt)  # the restore exit is real: examinable again, the same attempt continues
+        self.assertEqual(self.waits()[-1]["cause"], "cleared")
+        return again
+
+    def test_a_plain_file_that_cannot_be_examined_later_is_held_at_the_read_and_at_the_gate(self):
+        self.assertEqual(self.unexaminable_later("admitted-fixture-bearer")("operator-file", "team-alias"), "admitted-fixture-bearer")
+
+    def test_a_plain_file_admitted_as_absent_is_not_matched_by_one_that_cannot_be_examined(self):
+        self.unexaminable_later(None)
+
+    def plain_cause_shown(self, attempt, cause, message):
+        """Round 5 (class A): the cause is said unchanged in the refusal, the journalled advice and the WAITING view."""
+        from tools import job_observation
+        record, shown = self.waits()[-1], account_pause.held_attempts(self.jobs)
+        for text in (message, record["advice"], shown[0]["wait"]["detail"]):
+            self.assertIn(cause, text)
+        self.assertTrue([line for line in job_observation.wait_facts(dict(capacity_wait=shown[0]["wait"])) if cause in line])
+        self.both_exits(record["exits"], message, attempt=attempt, cause=shown[0]["wait"]["causes"][0])
+
+    def test_a_plain_file_that_opens_and_cannot_be_asked_what_it_is_is_held_at_the_read(self):
+        """Round 5 (class A, C-a): the open succeeds and `fstat` of the descriptor fails (EIO). Before round 5 the
+        reader's own check made that an ordinary refusal; the one examination makes it a hold with its cause, at
+        every retry, and the same attempt delivers once the file can be asked again."""
+        source = self.source("plain-source", "admitted-fixture-bearer")
+        self.selecting(claude=("operator-file", "team-alias"))
+        self.registering(("operator-file", "team-alias", source))
+        provider = self.composed(self.reader())
+        attempt = self.reserved()["attempt_id"]
+        bound = provider.for_attempt(attempt)
+        opened, real_open, real_fstat, real_close = set(), os.open, os.fstat, os.close
+
+        def opening(path, *given, **named):
+            fd = real_open(path, *given, **named)
+            if isinstance(path, (str, os.PathLike)) and os.fspath(path) == str(source):
+                opened.add(fd)
+            return fd
+
+        def closing(fd):
+            opened.discard(fd)
+            return real_close(fd)
+
+        def fstat(fd):
+            if fd in opened:
+                raise OSError(errno.EIO, "fixture: I/O error")
+            return real_fstat(fd)
+
+        cause = "could not be examined (OSError)"
+        with mock.patch.object(os, "open", opening), mock.patch.object(os, "fstat", fstat), mock.patch.object(os, "close", closing):
+            for _ in range(3):
+                with self.assertRaises(account_pause.Held) as caught:
+                    bound("operator-file", "team-alias")
+            self.plain_cause_shown(attempt, cause, caught.exception.message)
+        self.assertEqual(provider.for_attempt(attempt)("operator-file", "team-alias"), "admitted-fixture-bearer")
+        self.assertEqual(self.waits()[-1]["cause"], "cleared")
+
     # -- Round 8 (P1; A1, F1): a current binding of NO PAIR is a change of every journalled pair --
 
     def replayed(self, **slots):
@@ -1631,9 +1771,9 @@ class ProvenPerDelivery(_PauseCase):
         self.assertEqual(journalled, [["operator-file", "team-alias", ["plain", str(source), str(admitted.st_dev) + ":" + str(admitted.st_ino)]]])
         aside = Path(self.root, "config", "aside")
         os.rename(source, aside)  # inode X, kept so that it can be put back
-        self.registering()        # THE REGISTRY IS EMPTIED
+        self.registering()        # THE REGISTRY IS EMPTIED: one the reader refuses, so held with that cause (Job 06F round 5)
         was = "reference operator-file:team-alias was admitted as plain source " + str(source) + " (file " + journalled[0][2][2] + ")"
-        self.held_at_the_gate(provider, attempt, was + " and now resolves to no source")
+        self.held_at_the_gate(provider, attempt, was + " and now resolves to a source that cannot be examined (the registry ", "names at least one source")
         # A REPLAY THAT READS NO PAIR (current binding {}): held, by the pair it no longer names.
         with self.assertRaises(account_pause.Held) as caught:
             self.replayed().for_attempt(attempt)
@@ -1716,7 +1856,7 @@ class ProvenPerDelivery(_PauseCase):
         attempt = self.reserved()["attempt_id"]
         provider.for_attempt(attempt)  # THE GATE
         journalled = account_pause.admission_of(self.jobs, attempt)["bound"]
-        self.assertEqual(journalled, [["operator-file", "team-alias", ["broker", "claude-team"]]])
+        self.assertEqual(journalled, [["operator-file", "team-alias", self.at("claude-team")]])
         said = "reference operator-file:team-alias was admitted as broker account claude-team and now resolves to no source"
         self.assertIn(said, self.empty_passes(attempt, accounts=["claude-team"]).message)  # the same accounts as a whole, and no pair
         with self.assertRaises(account_pause.Held) as caught:
@@ -1794,6 +1934,863 @@ class ProvenPerDelivery(_PauseCase):
         with self.assertRaises(account_pause.Held) as caught:
             provider.for_attempt("attempt-nobody-gated")
         self.assertIn("it would start a new attempt on a paused account: account claude-team is paused", caught.exception.message)
+
+
+class _ExactBrokerSource:
+    """Job 06F (security): A BROKER PAIR IS BOUND TO ITS EXACT SOURCE, not to
+    its account's name: the resolved account directory, that directory's own
+    device and inode, and the login file's name in it. Real private account
+    directories in two broker roots, with fixture logins that are never live
+    tokens; the real registry reader and the real broker; no provider is
+    called. Each substitution below was delivered before Job 06F."""
+
+    kind = account = file = None
+    waits, held_at_the_read, held_at_the_gate = (
+        ProvenPerDelivery.waits, ProvenPerDelivery.held_at_the_read, ProvenPerDelivery.held_at_the_gate)
+
+    def setUp(self):
+        super().setUp()
+        self.one, self.two = Path(self.root, "root-one"), Path(self.root, "root-two")
+        for root in (self.one, self.two):
+            self.login(root / self.account / self.file, root.name)
+        self.registers(self.one)
+
+    def login(self, place, mark, valid=5 * 86400):
+        """One account's fixture login, whose access token says which source it came from."""
+        from tests.tools import test_credential_broker as shapes
+        now, mark = time.time(), mark.replace("-", "")
+        document = (shapes._claude_source("sk-ant-oat01-fixture-" + mark, "fixture-refresh", now + valid) if self.kind == "claude"
+                    else shapes._codex_source(shapes._jwt(dict(exp=int(now) + valid, from_=mark)), "fixture-refresh", now))
+        place.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        place.write_text(json.dumps(document))
+        place.chmod(0o600)
+
+    def registers(self, root, *, file=None, named=True, **refresh):
+        """The registry, by hand: the worker's one reference at this root's account (and at this file of it, and
+        this token endpoint or client id)."""
+        from tools import account_command
+        entry = dict(account_command._entry(root, self.account), reference="team-alias", **refresh)
+        entry["path"] = str(Path(root, self.account, file or self.file))
+        account_command._publish_private(self.registry, dict(
+            {"schema": "baton.user-credential-sources/1", "sources": [entry]}, **({"broker_root": str(root)} if named else {})))
+
+    def target(self, root, file=None):
+        from tools import account_command, user_credentials
+        entry = account_command._entry(root, self.account)
+        return list(user_credentials.broker_target(str(Path(root, self.account, file or self.file)), entry["token_endpoint"], entry["client_id"]))
+
+    def reader(self):
+        """A reader whose refresh capability records every grant it is asked for and answers none (no provider)."""
+        from tools import credential_broker, user_credentials
+        self.grants = []
+
+        def refresh(**asked):
+            self.grants.append((asked["token_endpoint"], asked["client_id"]))
+            raise credential_broker.BrokerRefusal("fixture: no refresh is answered")
+
+        return user_credentials.UserCredentialSources(str(self.registry), max_bearer=4096, refresher=refresh)
+
+    def admitted(self, *, legacy=False):
+        """(provider, attempt, the provider of one gate pass). `legacy`: journalled as a build before 06F did, by name."""
+        provider = self.composed(self.reader())
+        attempt = self.reserved()["attempt_id"]
+        if legacy:
+            account_pause.admit_unpooled(self.jobs, attempt_id=attempt, role="pool worker", worker_id="impl-a", accounts=[self.account],
+                                         bind_role=False, bound={("operator-file", "team-alias"): ("broker", self.account)})
+            self.assertEqual(self.bound(attempt), ["broker", self.account])
+        return provider, attempt, provider.for_attempt(attempt)
+
+    def bound(self, attempt):
+        return account_pause.admission_of(self.jobs, attempt)["bound"][0][2]
+
+    def delivers(self, bound, mark):
+        """The access-only login of exactly this source, never its refresh token."""
+        delivered = json.loads(bound.resolve_file("operator-file", "team-alias"))
+        if self.kind == "claude":
+            self.assertEqual(delivered["claudeAiOauth"]["accessToken"], "sk-ant-oat01-fixture-" + mark.replace("-", ""))
+            self.assertNotIn("refreshToken", delivered["claudeAiOauth"])
+        else:
+            claims = delivered["tokens"]["access_token"].split(".")[1]
+            self.assertEqual(json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))["from_"], mark.replace("-", ""))
+            self.assertEqual(delivered["tokens"]["refresh_token"], "")
+
+    def exits_hold(self, attempt):
+        """The refusal is no dead end: both complete commands (cancel this Run, re-run its Job) are journalled and shown."""
+        self.both_exits(self.waits()[-1]["exits"], attempt=attempt, cause=account_pause.held_attempts(self.jobs)[0]["wait"]["causes"][0])
+
+    def test_the_same_account_name_under_another_broker_root_is_another_source(self):
+        """Reproduction 1. The registry is rewritten onto another broker root and the account keeps its name."""
+        provider, attempt, bound = self.admitted()
+        self.delivers(bound, "root-one")
+        self.registers(self.two)
+        record, refusal = self.held_at_the_read(bound, "operator-file", "team-alias", dict(account=self.account, source=self.target(self.two)[2]))
+        self.assertIn("another source of the broker account this attempt was admitted with; nothing is delivered from it", refusal.message)
+        self.assertNotIn(str(self.two), refusal.message.split("; this hold is journalled")[0])  # the reader itself stays opaque
+        self.exits_hold(attempt)
+        said = (f"reference operator-file:team-alias was admitted as broker account {self.account} ({self.target(self.one)[2]}, directory "
+                f"{self.target(self.one)[3]}) and now resolves to broker account {self.account} ({self.target(self.two)[2]}, directory "
+                f"{self.target(self.two)[3]})")
+        gate = self.held_at_the_gate(provider, attempt, said)
+        self.assertIn(said, gate["advice"])
+        self.exits_hold(attempt)
+        self.registers(self.one)  # RESTORED: the same attempt continues
+        self.delivers(provider.for_attempt(attempt), "root-one")
+        self.assertEqual((self.waits()[-1]["cause"], self.bound(attempt)), ("cleared", self.target(self.one)))
+
+    def moved_before_the_open(self, *, legacy):
+        """Reproduction 2. The registry never changes: the broker root is a link, moved after the reader compared the
+        source and before the broker opened it."""
+        from tools import credential_broker
+        opening = credential_broker.access_only
+        self.pointed(self.one)
+        self.registers(self.broker)
+        provider, attempt, bound = self.admitted(legacy=legacy)
+
+        def moved(*args, **given):
+            self.pointed(self.two)
+            return opening(*args, **given)
+
+        with mock.patch.object(credential_broker, "access_only", moved):
+            with self.assertRaises(account_pause.Held) as caught:
+                bound.resolve_file("operator-file", "team-alias")
+        self.assertIn("is another directory now, not the directory this attempt was admitted with; nothing is delivered from it",
+                      caught.exception.message)
+        self.assertEqual(self.waits()[-1]["actual"]["directory"], self.target(self.two)[3])
+        self.exits_hold(attempt)
+        self.assertEqual([one.name for one in (self.two / self.account).iterdir()], [self.file])  # not even a lock file
+        self.pointed(self.one)
+        self.delivers(provider.for_attempt(attempt), "root-one")
+
+    def test_a_root_link_moved_after_the_comparison_delivers_nothing_of_the_other_root(self):
+        self.moved_before_the_open(legacy=False)
+
+    def test_the_same_under_a_binding_by_name(self):
+        self.moved_before_the_open(legacy=True)
+
+    def pointed(self, root):
+        if self.broker.is_symlink():
+            self.broker.unlink()
+        self.broker.symlink_to(root)
+
+    def test_a_root_link_moved_after_the_open_still_delivers_the_admitted_source(self):
+        """The broker opens the account directory ONCE: a link moved while it waits for the lock changes nothing it reads."""
+        import fcntl
+        from tools import credential_broker
+        self.pointed(self.one)
+        self.registers(self.broker)
+        _, _, bound = self.admitted()
+        locking = fcntl.flock
+        with mock.patch.object(credential_broker.fcntl, "flock", lambda *given: (self.pointed(self.two), locking(*given))[1]):
+            self.delivers(bound, "root-one")
+
+    def test_another_login_file_of_the_same_account_directory_is_another_source(self):
+        """Reproduction 3. `broker_root` is optional: dropped, it no longer holds the file name either."""
+        self.login(self.one / self.account / "other-login.json", "other")
+        provider, attempt, bound = self.admitted()
+        self.registers(self.one, file="other-login.json", named=False)
+        self.held_at_the_read(bound, "operator-file", "team-alias", dict(account=self.account, source=self.target(self.one, "other-login.json")[2]))
+        self.held_at_the_gate(provider, attempt, self.target(self.one, "other-login.json")[2])
+        self.exits_hold(attempt)
+        self.registers(self.one, named=False)  # dropping the optional member alone changes no source
+        self.delivers(provider.for_attempt(attempt), "root-one")
+
+    def edited_refresh(self, *, legacy, **edited):
+        """Job 06F round 2. The login needs a refresh; after the gate the registry's token endpoint or client id is
+        edited. No grant may be sent with the edited values: the read is held, and so is every later gate pass."""
+        self.login(self.one / self.account / self.file, "stale", valid=600)
+        provider, attempt, bound = self.admitted(legacy=legacy)
+        self.registers(self.one, **edited)
+        record, refusal = self.held_at_the_read(self.as_file(bound), "operator-file", "team-alias", {})
+        self.assertEqual(self.grants, [])  # the refresh token went nowhere, least of all to the edited endpoint
+        self.assertIn("under another token endpoint or client id; nothing is delivered from it", refusal.message)
+        self.exits_hold(attempt)
+        said = [refusal.message]
+        if not legacy:
+            gate = self.held_at_the_gate(provider, attempt, "token endpoint ", "client id ")
+            # Round 3: told apart by a digest of the whole value, never by the value itself (item 6, C-e).
+            value = next(iter(edited.values()))
+            self.assertIn(hashlib.sha256(value.encode()).hexdigest()[:24], gate["advice"])
+            said.append(gate["advice"])
+            self.exits_hold(attempt)
+        said.append(json.dumps(self.waits()) + json.dumps(account_pause._records(self.jobs, account_pause.ADMISSION_KIND)))
+        for one in said:
+            self.assertNotIn("query-secret", one)
+            self.assertNotIn("fragment-secret", one)
+            self.assertNotIn("c" * 300, one)
+        self.registers(self.one)  # RESTORED: the grant goes to the admitted endpoint with the admitted client id
+        with self.assertRaises(Exception):
+            provider.for_attempt(attempt).resolve_file("operator-file", "team-alias")
+        from tools import account_command
+        admitted = account_command._entry(self.one, self.account)
+        self.assertEqual(self.grants, [(admitted["token_endpoint"], admitted["client_id"])])
+        self.assertEqual(self.waits()[-1]["cause"], "cleared")
+
+    def test_an_edited_token_endpoint_receives_no_refresh_token(self):
+        self.edited_refresh(legacy=False, token_endpoint="https://edited.invalid/oauth/token")
+
+    def test_an_edited_client_id_is_another_source(self):
+        self.edited_refresh(legacy=False, client_id="edited-client")
+
+    def test_an_edited_token_endpoint_under_a_binding_by_name_is_held_at_its_own_read(self):
+        self.edited_refresh(legacy=True, token_endpoint="https://edited.invalid/oauth/token")
+
+    def test_a_long_edited_client_id_is_held_with_a_bounded_diagnostic(self):
+        """Round 3 (C-e): 4,200 characters are a valid client id; the hold says a digest, never the whole value."""
+        self.edited_refresh(legacy=False, client_id="c" * 4200)
+
+    def test_an_endpoints_query_and_fragment_are_never_recorded_or_said(self):
+        """Round 3 (item 6): an endpoint may carry a secret in its query or fragment: only scheme, host and path are
+        said, and a digest of the whole value tells two apart."""
+        self.edited_refresh(legacy=False, token_endpoint="https://user:pw@edited.invalid/oauth/token?k=query-secret#fragment-secret")
+        for one in account_pause._records(self.jobs, account_pause.ADMISSION_KIND):
+            self.assertNotIn("pw@", json.dumps(one))
+
+    @contextlib.contextmanager
+    def denied(self, root=None):
+        """Round 4 (class A). While this lasts the account directory can be neither examined nor opened: every stat and
+        open of it answers PermissionError, as under a parent directory closed to this user. NOTHING INSIDE THE BLOCK
+        LIFTS IT, so every retry there meets the same denial."""
+        root = root or self.one
+        places = {os.path.realpath(root / self.account), os.path.abspath(root / self.account)}
+
+        def refusing(real):
+            def asked(path, *given, **named):
+                if isinstance(path, (str, os.PathLike)) and (
+                        os.path.abspath(os.fspath(path)) in places or (named.get("dir_fd") is not None and os.fspath(path) == self.account)):
+                    raise PermissionError(13, "fixture: denied")
+                return real(path, *given, **named)
+            return asked
+
+        with mock.patch.object(os, "stat", refusing(os.stat)), mock.patch.object(os, "lstat", refusing(os.lstat)), \
+                mock.patch.object(os, "open", refusing(os.open)):
+            yield
+
+    @contextlib.contextmanager
+    def fstat_fails(self, root=None):
+        """Round 5 (class A, C-a): the account directory OPENS, and asking the open descriptor what it is fails
+        (EIO). Nothing inside the block lifts it."""
+        root = root or self.one
+        places = {os.path.realpath(root / self.account), os.path.abspath(root / self.account)}
+        opened, real_open, real_fstat, real_close = set(), os.open, os.fstat, os.close
+
+        def opening(path, *given, **named):
+            fd = real_open(path, *given, **named)
+            if isinstance(path, (str, os.PathLike)) and (
+                    os.path.abspath(os.fspath(path)) in places or (named.get("dir_fd") is not None and os.fspath(path) == self.account)):
+                opened.add(fd)
+            return fd
+
+        def fstat(fd):
+            if fd in opened:
+                raise OSError(errno.EIO, "fixture: I/O error")
+            return real_fstat(fd)
+
+        def closing(fd):
+            opened.discard(fd)
+            return real_close(fd)
+
+        with mock.patch.object(os, "open", opening), mock.patch.object(os, "fstat", fstat), mock.patch.object(os, "close", closing):
+            yield
+
+    def admissions(self):
+        return account_pause._records(self.jobs, account_pause.ADMISSION_KIND)
+
+    def failures(self):
+        """Round 5 (class A): EVERY EXAMINATION FAILURE, as `(name, registry edit, condition kept on, cause said)`.
+        The edit is entries to change, or "unreadable" (the mapping itself cannot be read); the condition is not
+        lifted inside the block, so every retry meets it again."""
+        digest = lambda value: hashlib.sha256(value.encode()).hexdigest()[:24]
+        yield "directory denied (lstat/stat/open EACCES)", {}, self.denied, "could not be examined (PermissionError)"
+        yield "directory opened, fstat fails", {}, self.fstat_fails, "could not be examined (OSError)"
+        for endpoint in ("https:/broken", "https://[broken", "https://edited.invalid:port/oauth/token", "https://:443/oauth/token"):
+            yield (f"endpoint {endpoint}", dict(token_endpoint=endpoint), contextlib.nullcontext,
+                   f"the token endpoint of broker account {self.account} is not an https URL with a host (sha256 {digest(endpoint)})")
+        yield "client id not text", dict(client_id=7), contextlib.nullcontext, f"the client id of broker account {self.account} is not text"
+        yield ("unresolved mapping: the registry cannot be read", "unreadable", contextlib.nullcontext,
+               "could not be read (the credential source registry is one JSON document and this one is not (JSONDecodeError))")
+
+    def failing(self, edit, write):
+        """Apply a registry edit of `failures` through `write(**entries)`."""
+        if edit == "unreadable":
+            self.registry.write_text("{")
+        else:
+            write(**edit)
+
+    def held_with_cause(self, attempt, cause, said=()):
+        """The hold of `attempt` says `cause` UNCHANGED in its journalled advice, in its WAITING detail and status
+        line, and in every refusal message `said`; its exits end with the complete cancel and re-run commands."""
+        from tools import job_observation
+        record, shown = self.waits()[-1], account_pause.held_attempts(self.jobs)
+        self.assertEqual((record["delivered"], [one["attempt_id"] for one in shown]), (False, [attempt]))
+        self.assertIn(cause, record["advice"])
+        self.assertIn(cause, shown[0]["wait"]["detail"])
+        self.assertTrue([line for line in job_observation.wait_facts(dict(capacity_wait=shown[0]["wait"])) if cause in line])
+        for message in said:
+            self.assertIn(cause, message)
+        self.both_exits(record["exits"], *said, attempt=attempt, cause=shown[0]["wait"]["causes"][0])
+        return record
+
+    FAILURES = ("directory_denied", "directory_fstat_fails", "endpoint_one_slash", "endpoint_unclosed_bracket",
+                "endpoint_port_not_a_number", "endpoint_without_a_host", "client_id_not_text", "registry_unreadable")
+    POINTS = ("admission", "the_gate", "the_second_decision", "the_read")
+
+    def table(self, row, point):
+        """Round 5 (class A): THE TABLE, one test per examination failure x point (admission, gate, second
+        decision, read), each provider. Each is a hold whose cause is said unchanged in the advice and the WAITING
+        view, never an ordinary refusal or a ValueError, however often retried; no grant is sent; once the cause is
+        gone the same attempt continues on its admitted source."""
+        name, edit, condition, cause = list(self.failures())[self.FAILURES.index(row)]
+        getattr(self, "at_" + point)(edit, condition, cause)
+        self.assertEqual(self.grants, [])
+
+    for _row in FAILURES:
+        for _point in POINTS:
+            locals()[f"test_{_row}_is_held_at_{_point}_with_its_cause"] = (lambda row, point: lambda self: self.table(row, point))(_row, _point)
+    del _row, _point
+
+    def at_admission(self, edit, condition, cause):
+        """Held right there: nothing is admitted, so no restore that cannot work is offered (cancel and re-run)."""
+        provider = self.composed(self.reader())
+        attempt = self.reserved()["attempt_id"]
+        before, admitted = len(self.waits()), len(self.admissions())
+        self.failing(edit, lambda **entries: self.registers(self.one, **entries))
+        with condition():
+            for _ in range(3):
+                with self.assertRaises(account_pause.Held) as caught:
+                    provider.for_attempt(attempt)
+            self.assertEqual((len(self.admissions()), len(self.waits())), (admitted, before + 1))  # nothing admitted; said once
+            record = self.held_with_cause(attempt, cause, [caught.exception.message])
+            self.assertEqual(([one["label"] for one in record["exits"]], record["fix"], record["admitted"]), (["cancel", "re-run"], None, False))
+        self.registers(self.one)
+        self.delivers(provider.for_attempt(attempt), "root-one")
+        self.assertEqual((self.waits()[-1]["cause"], self.bound(attempt)), ("cleared", self.target(self.one)))
+
+    def at_the_gate(self, edit, condition, cause):
+        provider, attempt, bound = self.admitted()
+        self.failing(edit, lambda **entries: self.registers(self.one, **entries))
+        with condition():
+            self.held_at_the_gate(provider, attempt, cause)
+            with self.assertRaises(account_pause.Held) as caught:
+                provider.for_attempt(attempt)
+            self.held_with_cause(attempt, cause, [caught.exception.message])
+        self.registers(self.one)  # the restore exit is real
+        self.delivers(provider.for_attempt(attempt), "root-one")
+        self.assertEqual((self.waits()[-1]["cause"], self.bound(attempt)), ("cleared", self.target(self.one)))
+
+    def at_the_read(self, edit, condition, cause):
+        provider, attempt, bound = self.admitted()  # THE GATE passed
+        self.failing(edit, lambda **entries: self.registers(self.one, **entries))
+        with condition():
+            for _ in range(3):
+                with self.assertRaises(account_pause.Held) as caught:
+                    bound.resolve_file("operator-file", "team-alias")
+                self.assertFalse(caught.exception.durable)
+            self.assertEqual(self.waits()[-1]["proof"], "refused at materialization, before any byte was delivered")
+            self.held_with_cause(attempt, cause, [caught.exception.message])
+        self.registers(self.one)
+        self.delivers(provider.for_attempt(attempt), "root-one")
+
+    def at_the_second_decision(self, edit, condition, cause):
+        self.second_decision(edit, condition, cause)
+
+    def test_a_target_that_could_not_be_examined_never_matches_itself(self):
+        """Round 5 (class A), the comparison: what `examine` could not examine is a `Hold`, which equals nothing,
+        itself included, and its binding target matches no target."""
+        from tools import user_credentials
+        hold = user_credentials.examine("endpoint", "https://[broken", "the token endpoint")
+        target = user_credentials.broker_target(str(self.one / self.account / self.file), "https://[broken", "client")
+        self.assertEqual((type(hold), hold == hold, account_pause.UNEXAMINABLE), (user_credentials.Hold, False, user_credentials.UNEXAMINABLE))
+        self.assertEqual(target[0], account_pause.UNEXAMINABLE)
+        for other in (target, self.target(self.one), ["broker", self.account]):
+            self.assertFalse(account_pause.same_target(target, other))
+            self.assertFalse(account_pause.same_target(other, target))
+
+    def long_values(self, **edited):
+        """Round 4 (class B), the reviewer's case: a valid 1,345-character broker root and a 4,200-character edit.
+        The read and the gate hold with a bounded diagnostic: long values are said shortened with a digest, and
+        every command is whole."""
+        from baton_v12.contracts import errors
+        deep = Path(self.root, *(["d" * 200] * 6))
+        deep = deep / ("e" * (1345 - len(str(deep)) - 1))
+        self.assertEqual(len(str(deep)), 1345)
+        self.login(deep / self.account / self.file, "deep")
+        self.registers(deep)
+        provider, attempt, bound = self.admitted()
+        self.delivers(bound, "deep")
+        self.registers(deep, **edited)
+        record, refusal = self.held_at_the_read(self.as_file(bound), "operator-file", "team-alias", {})
+        gate = self.held_at_the_gate(provider, attempt)
+        with self.assertRaises(account_pause.Held) as caught:
+            provider.for_attempt(attempt)
+        source = self.target(deep)[2]
+        for message in (refusal.message, caught.exception.message):
+            self.assertLessEqual(len(message), errors.MESSAGE_LIMIT)
+            # Whole, each of these was past the bound (an AssertionError before round 4): the long source is said
+            # by head, tail, length and digest, and the edited value by its own digest.
+            self.assertIn(f"{source[:64]}...{source[-32:]} ({len(source)} characters, sha256 {hashlib.sha256(source.encode()).hexdigest()[:16]})",
+                          message)
+            self.assertNotIn(source, message)
+            self.assertIn(hashlib.sha256(next(iter(edited.values())).encode()).hexdigest()[:24], message)
+            self.assertNotIn(next(iter(edited.values())), message)
+        self.both_exits(record["exits"], refusal.message, attempt=attempt)
+        self.both_exits(gate["exits"], caught.exception.message, attempt=attempt,
+                        cause=account_pause.held_attempts(self.jobs)[0]["wait"]["causes"][0])
+        self.registers(deep)
+        self.delivers(provider.for_attempt(attempt), "deep")
+        return deep
+
+    def test_a_long_root_and_a_long_edited_client_id_hold_with_a_bounded_diagnostic(self):
+        self.long_values(client_id="c" * 4200)
+
+    def test_a_long_root_and_a_long_edited_endpoint_hold_with_a_bounded_diagnostic(self):
+        self.long_values(token_endpoint="https://edited.invalid/" + "p" * 4177)
+
+    def test_a_long_root_moved_to_another_long_root_holds_with_a_bounded_diagnostic(self):
+        """Two 1,345-character sources in one diagnostic, and a registry path of the same length beside them."""
+        from baton_v12.contracts import errors
+        deep = [Path(self.root, mark * 200, *([mark * 200] * 5)) for mark in "fg"]
+        deep = [one / ("e" * (1345 - len(str(one)) - 1)) for one in deep]
+        for one in deep:
+            self.login(one / self.account / self.file, one.parts[-2][:1] * 4)
+        self.registers(deep[0])
+        provider, attempt, bound = self.admitted()
+        self.registers(deep[1])
+        record, refusal = self.held_at_the_read(self.as_file(bound), "operator-file", "team-alias", {})
+        gate = self.held_at_the_gate(provider, attempt)
+        with self.assertRaises(account_pause.Held) as caught:
+            provider.for_attempt(attempt)
+        sources = [self.target(one)[2] for one in deep]
+        for message in (refusal.message, caught.exception.message):
+            self.assertLessEqual(len(message), errors.MESSAGE_LIMIT)
+            # Each source is said whole (the diagnostic fits) or by head, tail, length and digest: never cut short.
+            self.assertTrue(all(one in message for one in sources) or all(
+                f"{one[:64]}...{one[-32:]} ({len(one)} characters, sha256 {hashlib.sha256(one.encode()).hexdigest()[:16]})" in message
+                for one in sources), message)
+        self.both_exits(record["exits"], refusal.message, attempt=attempt)
+        self.both_exits(gate["exits"], caught.exception.message, attempt=attempt,
+                        cause=account_pause.held_attempts(self.jobs)[0]["wait"]["causes"][0])
+        self.registers(deep[0])
+        self.delivers(provider.for_attempt(attempt), "ffff")
+
+    def test_a_replacement_root_under_another_contract_is_held_not_refused(self):
+        """Round 3 (C-b). The root link is moved before the broker opens it, to a root whose contract this release
+        does not implement: the directory is proven first, so it is a hold with its exits, not an ordinary refusal."""
+        (self.two / "broker-contract.json").write_text(json.dumps(
+            {"schema": "baton.broker-root-contract/1", "version": 99, "compatible_with": 99}))
+        (self.two / "broker-contract.json").chmod(0o600)
+        self.moved_before_the_open(legacy=False)
+
+    def test_two_roots_whose_account_links_meet_are_two_sources(self):
+        """Round 3 (C-c). Each root's account is a link to ONE directory. The root is part of the source, so the
+        registry moved to the other root is held, and the contract read and stamped is the admitted root's."""
+        shared = Path(self.root, "shared")
+        for root in (self.one, self.two):
+            shutil.rmtree(root / self.account)
+            (root / self.account).symlink_to(shared)
+        self.login(shared / self.file, "shared")
+        provider, attempt, bound = self.admitted()
+        self.assertTrue(self.bound(attempt)[2].startswith(os.path.realpath(self.one)))
+        self.registers(self.two)
+        self.held_at_the_read(self.as_file(bound), "operator-file", "team-alias", dict(source=self.target(self.two)[2]))
+        self.held_at_the_gate(provider, attempt, self.target(self.two)[2])
+        self.exits_hold(attempt)
+        self.registers(self.one)
+        self.delivers(provider.for_attempt(attempt), "shared")
+
+    def test_a_hold_inside_a_first_home_initialization_offers_no_restore(self):
+        """Round 3 (C-d, C-f; owner KISS 2026-12-17). The seeded provider home writes its `initializing` receipt
+        before the credential is read; a hold there leaves it, and restoring the mapping cannot continue the attempt
+        (the home then refuses). So that hold, and every later gate hold of the attempt, offers only cancel and
+        re-run. The REAL home initialization, driven as the launch path drives it."""
+        from baton_v12.worker_manager import provider_home
+        home, state = Path(self.root, "home"), Path(self.root, "home-state")
+        home.mkdir(mode=0o700)
+        state.mkdir(mode=0o700)
+        provider, attempt, bound = self.admitted()
+
+        def initialize():
+            getattr(bound, "materializing_into_receipt", lambda: None)()  # what the launch path says first
+            bound.resolve_file("operator-file", "team-alias")
+
+        self.registers(self.two)
+        with self.assertRaises(account_pause.Held) as caught:
+            provider_home.initialize_credential(str(home), str(state), "codex/auth.json", initialize)
+        record = self.waits()[-1]
+        self.assertEqual(([one["label"] for one in record["exits"]], record["fix"]), (["cancel", "re-run"], None))
+        self.assertNotIn("restore", caught.exception.message.split("; this hold is journalled")[1].split("; or cancel")[0].replace(
+            "restoring the mapping does not continue", ""))
+        gate = self.held_at_the_gate(provider, attempt)
+        self.assertEqual([one["label"] for one in gate["exits"]], ["cancel", "re-run"])
+        self.exits_hold(attempt)
+        # WHY: restored, the home itself refuses to continue its interrupted initialization.
+        self.registers(self.one)
+        with self.assertRaises(provider_home.HomeRefusal):
+            provider_home.initialize_credential(str(home), str(state), "codex/auth.json", initialize)
+
+    def test_a_hold_outside_a_receipt_offers_restore_and_restoring_continues(self):
+        """The same hold before any receipt (or while refreshing a ready home): restoring continues, so it is offered."""
+        provider, attempt, bound = self.admitted()
+        self.registers(self.two)
+        self.held_at_the_read(self.as_file(bound), "operator-file", "team-alias", {})
+        self.assertEqual([one["label"] for one in self.waits()[-1]["exits"]], ["restore", "cancel", "re-run"])
+        self.registers(self.one)
+        self.delivers(provider.for_attempt(attempt), "root-one")
+
+    def test_two_long_waits_a_long_root_and_long_edits_are_bounded_in_every_final_output(self):
+        """Round 5 (class B), THE COMPOSITION: a 1,345-character broker root, a 4,200-character edited client id
+        and endpoint, and the phase already waiting on a 5,000-character unresolved cause whose advice embeds a
+        complete `pool remove-worker` command, joined. Every FINAL output (the Held messages, the journalled
+        advice, the attempt's WAITING, the joined WAITING and each status line) is within the bound; every
+        backticked command in any of them is one of the complete commands; the exits carry every command whole."""
+        from baton_v12.contracts import errors
+        from tools import job_observation
+        deep = Path(self.root, *(["d" * 200] * 6))
+        deep = deep / ("e" * (1345 - len(str(deep)) - 1))
+        self.login(deep / self.account / self.file, "deep")
+        self.registers(deep)
+        provider, attempt, bound = self.admitted()
+        self.registers(deep, client_id="c" * 4200, token_endpoint="https://edited.invalid/" + "p" * 4177)
+        _, read = self.held_at_the_read(self.as_file(bound), "operator-file", "team-alias", {})
+        read_advice = self.waits()[-1]["advice"]
+        self.held_at_the_gate(provider, attempt)
+        with self.assertRaises(account_pause.Held) as caught:
+            provider.for_attempt(attempt)
+        record = self.waits()[-1]
+        remove = f"baton-v12-stack pool remove-worker impl-b --instance {self.selector} --request-id " + "9" * 36
+        unresolved = dict(reference="r" * 1500, why="w" * 2500, fix=None,
+                          advice=f"take worker impl-b out of the pool with `{remove}` and add it again on a registered account; " + "x" * 1000)
+        existing = account_pause.waiting(["impl-b"], {}, {"impl-b": [unresolved]}, self.selector,
+                                         attempt=dict(attempt_id="attempt-other", role="pool worker", worker_id="impl-b"))
+        held = account_pause.held_attempts(self.jobs)[0]["wait"]
+        both = account_pause.joined(existing, held)
+        commands = {remove, *(one["command"] for one in record["exits"])}
+        outputs = [read.message, caught.exception.message, read_advice, record["advice"]]
+        for wait in (existing, held, both):
+            outputs += [wait["reason"], wait["detail"], *job_observation.wait_facts(dict(capacity_wait=wait))]
+            outputs += [one[key] for one in wait["causes"] for key in ("reason", "detail")]
+        self.assertGreater(len(remove) + len(unresolved["why"]) + len(held["detail"]), errors.MESSAGE_LIMIT)
+        for text in outputs:
+            self.assertLessEqual(len(text), errors.MESSAGE_LIMIT)
+            for command in re.findall(r"`([^`\n]+)`", text):
+                self.assertTrue(command in commands or len(command) < 64, command)  # never a part of a command
+        self.assertIn(f"`{remove}`", both["causes"][0]["detail"])  # within the bound alone, so said whole
+        self.assertEqual([one["exits"] for one in both["causes"][1:]], [record["exits"]])
+        self.both_exits(record["exits"], caught.exception.message, attempt=attempt, cause=both["causes"][1])
+        self.registers(deep)
+        self.delivers(provider.for_attempt(attempt), "deep")
+
+    def second_decision(self, change, condition=contextlib.nullcontext, cause=None):
+        """Item 7 (round 3). `team-alias` is bound to its exact source and `other-file:shared` is unresolved. In ONE
+        pass the bound pair changes (`change`) while the other resolves: nothing is decided again and neither is
+        delivered. Restored, the second decision keeps the admitted source exactly. Round 5: `change` may be an
+        examination failure of `failures` (`cause` said, `condition` kept on)."""
+        from tools import account_command
+        kept = Path(self.root, "config", "kept-source")
+        kept.write_text("kept-fixture-bearer")
+        kept.chmod(0o600)
+        self.deployment = dict(credential_sources=str(self.registry), credential_profile={
+            "p": dict(provider="operator-file", reference="team-alias"), "q": dict(provider="other-file", reference="shared")})
+
+        def registry(**edited):
+            entry = dict(account_command._entry(edited.pop("root", self.one), self.account), reference="team-alias", **edited)
+            sources = [entry] + ([dict(path=str(kept), provider="other-file", reference="shared")] if resolved else [])
+            account_command._publish_private(self.registry, {"schema": "baton.user-credential-sources/1", "sources": sources})
+
+        resolved = False
+        registry()
+        provider, attempt, bound = self.admitted()
+        journalled = account_pause.admission_of(self.jobs, attempt)["bound"]
+        self.assertEqual([one[2][0] for one in journalled], ["broker", "unresolved"])
+        resolved = True
+        self.failing(change, registry)
+        resolved_documents = lambda: [one for one in account_pause._records(self.jobs, account_pause.ADMISSION_KIND)
+                                      if one["operation_id"].endswith(":resolved")]
+        with condition():
+            self.held_at_the_gate(provider, attempt, "reference operator-file:team-alias was admitted as broker account " + self.account)
+            if cause:
+                with self.assertRaises(account_pause.Held) as caught:
+                    provider.for_attempt(attempt)
+                self.held_with_cause(attempt, cause, [caught.exception.message])
+            self.assertEqual((resolved_documents(), account_pause.admission_of(self.jobs, attempt)["bound"]), ([], journalled))
+            with self.assertRaises(account_pause.Held):
+                bound.resolve_file("other-file", "shared")
+        registry()
+        again = provider.for_attempt(attempt)
+        decided, = resolved_documents()
+        self.assertEqual((decided["bound"][0], decided["bound"][1][2][0]), (journalled[0], "plain"))
+        self.assertEqual(again("other-file", "shared"), "kept-fixture-bearer")
+        self.delivers(again, "root-one")
+
+    def test_the_second_decision_never_adopts_the_same_account_under_another_root(self):
+        self.second_decision(dict(root=self.two))
+
+    def test_the_second_decision_never_adopts_an_edited_token_endpoint(self):
+        self.second_decision(dict(token_endpoint="https://edited.invalid/oauth/token"))
+
+    @staticmethod
+    def as_file(bound):
+        """The file read alone: the directory is proven by the broker, past which the text form of a Codex login never goes."""
+        return mock.Mock(side_effect=bound.resolve_file, resolve_file=bound.resolve_file)
+
+    def test_a_replaced_account_directory_and_a_link_in_place_of_the_login_deliver_nothing(self):
+        from tools import user_credentials
+        provider, attempt, bound = self.admitted()
+        place = self.one / self.account
+        place.rename(self.one / "kept")
+        self.login(place / self.file, "replacement")
+        self.held_at_the_read(self.as_file(bound), "operator-file", "team-alias", dict(directory=self.target(self.one)[3]))
+        self.held_at_the_gate(provider, attempt, self.target(self.one)[3])
+        shutil.rmtree(place)
+        self.held_at_the_read(self.as_file(bound), "operator-file", "team-alias", dict(directory=self.target(self.one)[3]))
+        (self.one / "kept").rename(place)  # the admitted directory itself is back
+        bound = provider.for_attempt(attempt)
+        (place / self.file).unlink()
+        (place / self.file).symlink_to(self.two / self.account / self.file)
+        with self.assertRaises(user_credentials.SourceRefusal) as caught:  # the reader's ordinary refusal: never followed
+            bound.resolve_file("operator-file", "team-alias")
+        self.assertIn("the broker source could not be opened", str(caught.exception))
+
+    def test_a_refreshed_or_renewed_login_is_the_same_source(self):
+        """The broker and `account login` replace the login FILE by rename, so its inode is never the binding: the
+        attempts already admitted on the account keep running."""
+        provider, attempt, bound = self.admitted()
+        self.login(self.one / self.account / "staged", "renewed")
+        os.replace(self.one / self.account / "staged", self.one / self.account / self.file)
+        self.delivers(bound, "renewed")
+        self.delivers(provider.for_attempt(attempt), "renewed")
+        self.assertEqual(self.waits(), [])
+
+    def test_a_binding_by_name_keeps_running_and_each_read_is_held_to_its_own_gate_pass(self):
+        """A selection journalled before 06F cannot say which source it was admitted with. It is neither rewritten nor
+        held for being old; its read is held to the exact source the gate of that same pass validated."""
+        provider, attempt, bound = self.admitted(legacy=True)
+        self.delivers(bound, "root-one")
+        self.registers(self.two)  # after that gate
+        self.held_at_the_read(bound, "operator-file", "team-alias", dict(source=self.target(self.two)[2]))
+        self.login(self.one / self.account / "other-login.json", "other")
+        self.registers(self.one, file="other-login.json", named=False)
+        with self.assertRaises(account_pause.Held):
+            bound.resolve_file("operator-file", "team-alias")
+        self.registers(self.one)
+        self.delivers(provider.for_attempt(attempt), "root-one")
+        self.assertEqual((self.bound(attempt), self.waits()[-1]["cause"]), (["broker", self.account], "cleared"))
+
+    def test_an_account_not_logged_in_at_admission_is_taken_up_at_its_own_path_once_it_is(self):
+        """`account login` creates the directory, so an absent one is bound by its exact path: no login strands the attempt."""
+        from tools import user_credentials
+        shutil.rmtree(self.one / self.account)
+        provider, attempt, bound = self.admitted()
+        self.assertTrue(self.bound(attempt)[3].endswith("/absent"))
+        with self.assertRaises(user_credentials.SourceRefusal) as caught:  # nothing there: the ordinary refusal
+            bound.resolve_file("operator-file", "team-alias")
+        self.assertNotIsInstance(caught.exception, user_credentials.SelectionChanged)
+        self.login(self.one / self.account / self.file, "late")
+        with self.assertRaises(account_pause.Held):  # this pass validated no directory
+            bound.resolve_file("operator-file", "team-alias")
+        self.delivers(provider.for_attempt(attempt), "late")
+        self.registers(self.two)
+        self.held_at_the_gate(provider, attempt, self.target(self.two)[2])
+
+
+class TheExactClaudeSourceIsBound(_ExactBrokerSource, _DeliveryCase):
+    kind, account, file = "claude", "claude-team", ".credentials.json"
+
+
+class TheExactCodexSourceIsBound(_ExactBrokerSource, _DeliveryCase):
+    kind, account, file = "codex", "codex-solo", "auth.json"
+
+    def launching(self, provider, attempt):
+        """Round 4 (C-f follow-up). THE REAL WORKER CALLBACK: `_SingleWorker._credential` on its launch path, over the
+        real seeded Codex rule, a real held provider home (`provider_home.HomeMount`) and the manager's real credential
+        home. Only the engine is absent: nothing is started over the delivery. The one thing stood in for is the
+        deployment's configured workspace group (reading it needs a control store): this process's own gid."""
+        from types import SimpleNamespace
+        from baton_v12 import provider_policy
+        from baton_v12.worker_manager import credentials, provider_home
+        from tools import single_worker
+        homes = os.path.join(os.path.realpath(self.root), "provider-homes")
+        held = dict(authority_uuid="fixture-authority", job_id="one", worker_id="impl-a", attempt_id=attempt)
+        provider_home.acquire(homes, **held)
+        mount = provider_home.HomeMount(homes, **held)
+        manager = credentials.CredentialHome(os.path.join(os.path.realpath(self.root), "manager"))
+        mock.patch.object(credentials, "_reader_group", return_value=os.getgid()).start()  # stopped by the case's `stopall`
+        worker = SimpleNamespace(
+            given={"credential_resolution": [{"slot": provider_policy.credential_slot("codex"), "provider": "operator-file",
+                                              "reference": "team-alias"}],
+                   "provider_contract": {"selection": {"provider": "codex"},
+                                         "adapter": {"credential": {"mode": "seeded-refreshed", "path": "codex/auth.json"}}}},
+            credential_home=manager, credential_provider=provider, group=os.getgid(), _provider_mount=lambda launched: mount)
+        worker._proved_provider = lambda attempt_id: single_worker._SingleWorker._proved_provider(worker, attempt_id)
+
+        def launch():
+            delivery, orphan = single_worker._SingleWorker._credential(worker, attempt, {"execution_runtime": "not-started"}, None,
+                                                                       starting=True)
+            self.addCleanup(lambda: delivery.state == "torn-down" or manager.tear_down(delivery))
+            return delivery, manager
+
+        receipt = lambda: json.loads(Path(provider_home.location(homes, mount.identity), "credential.json").read_text())["state"]
+        return launch, receipt, Path(mount.boundary()[0], "codex", "auth.json")
+
+    def moving(self):
+        """The broker root is a link moved after the gate of a launch passed and before the broker opens it."""
+        from tools import credential_broker
+        opening = credential_broker.access_only
+        return mock.patch.object(credential_broker, "access_only", lambda *args, **given: (self.pointed(self.two), opening(*args, **given))[1])
+
+    def test_the_real_worker_callback_offers_no_restore_inside_a_first_home_initialization(self):
+        """C-f, at the worker. The launch path's own callback writes the home's `initializing` receipt and then
+        materializes; the hold met there, and every later hold of the attempt, offers only cancel and re-run, because
+        restoring the mapping makes the same callback refuse (the home keeps its interrupted initialization)."""
+        self.pointed(self.one)
+        self.registers(self.broker)
+        provider, attempt, _ = self.admitted()
+        launch, receipt, leaf = self.launching(provider, attempt)
+        with self.moving(), self.assertRaises(account_pause.Held) as caught:
+            launch()
+        record = self.waits()[-1]
+        self.assertEqual((receipt(), leaf.exists(), record["proof"]),
+                         ("initializing", False, "refused at materialization, before any byte was delivered"))
+        self.assertEqual(([one["label"] for one in record["exits"]], record["fix"], record["restorable"]), (["cancel", "re-run"], None, False))
+        self.assertIn(account_pause.UNRESTORABLE, caught.exception.message)
+        self.both_exits(record["exits"], caught.exception.message, attempt=attempt,
+                        cause=account_pause.held_attempts(self.jobs)[0]["wait"]["causes"][0])
+        with self.assertRaises(account_pause.Held) as again:  # the launch asked again: now its gate holds, the same way
+            launch()
+        self.assertEqual([one["label"] for one in self.waits()[-1]["exits"]], ["cancel", "re-run"])
+        self.both_exits(self.waits()[-1]["exits"], again.exception.message, attempt=attempt)
+        # WHY no restore is offered: restored, the worker's own callback refuses the interrupted initialization.
+        self.pointed(self.one)
+        with self.assertRaises(ContractRefusal) as refused:
+            launch()
+        self.assertNotIsInstance(refused.exception, account_pause.Held)
+        self.assertIn("credential recovery required", refused.exception.message)
+        self.assertEqual((receipt(), leaf.exists()), ("initializing", False))
+
+    def test_the_real_worker_callback_offers_restore_while_refreshing_a_ready_home_and_restoring_continues(self):
+        """The other side, at the same callback: the home is ready and the launch only refreshes its login leaf. A
+        hold there leaves the home as it was, so restore is offered, and restoring continues the same attempt."""
+        self.pointed(self.one)
+        self.registers(self.broker)
+        provider, attempt, _ = self.admitted()
+        launch, receipt, leaf = self.launching(provider, attempt)
+        delivery, manager = launch()  # the first initialization completes
+        seeded = leaf.read_bytes()
+        self.assertEqual((receipt(), json.loads(seeded)["tokens"]["refresh_token"]), ("ready", ""))
+        manager.tear_down(delivery)
+        with self.moving(), self.assertRaises(account_pause.Held) as caught:
+            launch()
+        record = self.waits()[-1]
+        self.assertEqual(([one["label"] for one in record["exits"]], "restorable" in record), (["restore", "cancel", "re-run"], False))
+        self.both_exits(record["exits"], caught.exception.message, attempt=attempt)
+        self.assertEqual((receipt(), leaf.read_bytes()), ("ready", seeded))  # the ready home is as it was
+        self.pointed(self.one)
+        launch()
+        self.assertEqual((self.waits()[-1]["cause"], receipt(), leaf.read_bytes()), ("cleared", "ready", seeded))
+
+
+class TheHoldDiagnosticIsBounded(unittest.TestCase):
+    """Job 06F round 5 (class B): ONE bound (`account_pause.bounded`), applied to each FINAL output after it is
+    composed (the `Held` message, the journalled advice, every WAITING observation and status line), never to
+    pieces. Past the bound long values are shortened with a digest and prose is cut; a backticked command stays
+    whole, or is not printed at all (it is carried whole as a structured exit)."""
+
+    cancel = "baton-v12-stack job cancel work:one --run one --instance /srv/instance.json --reason 'credential mapping changed'"
+
+    def held(self, message):
+        return account_pause.Held("refused", "precondition", message).message
+
+    def test_a_message_within_the_bound_with_no_long_value_is_said_as_it_is(self):
+        said = "the mapping changed: put it back; or cancel this Run with `" + self.cancel + "`"
+        self.assertEqual(self.held(said), said)
+
+    def test_a_long_value_is_said_as_head_tail_length_and_digest_and_the_same_value_inside_a_command_is_whole(self):
+        from baton_v12.contracts import errors
+        root, other = "/srv/" + "r" * 1340, "/srv/" + "o" * 1340
+        fix = "baton-v12-stack account add claude-team --broker-root " + root + " --instance /srv/instance.json --request-id 1"
+        message = (f"reference a:b was admitted as broker account claude-team ({root}/claude-team/.credentials.json, directory 1:2) and "
+                   f"now resolves to broker account claude-team ({other}/claude-team/.credentials.json, directory 3:4); "
+                   f"`{fix}` restores it; or cancel this Run with `{self.cancel}`")
+        self.assertGreater(len(message), errors.MESSAGE_LIMIT)
+        said = self.held(message)
+        self.assertLessEqual(len(said), errors.MESSAGE_LIMIT)
+        self.assertIn(f"`{fix}` restores it; or cancel this Run with `{self.cancel}`", said)
+        for value, directory in ((root + "/claude-team/.credentials.json", "1:2"), (other + "/claude-team/.credentials.json", "3:4")):
+            self.assertIn(f"({value[:64]}...{value[-32:]} ({len(value)} characters, sha256 {hashlib.sha256(value.encode()).hexdigest()[:16]}), "
+                          f"directory {directory})", said)
+        self.assertEqual((said.count(root), said.count(other), said.count(" [...] ")), (1, 0, 0))  # whole only inside the command
+        # The same long value in a diagnostic within the bound is said whole: a path is identified by its spelling.
+        short = f"reference a:b now resolves to {root}/claude-team/.credentials.json; or cancel this Run with `{self.cancel}`"
+        self.assertEqual(self.held(short), short)
+
+    def test_prose_past_the_bound_is_cut_and_every_command_is_still_whole(self):
+        from baton_v12.contracts import errors
+        pairs = "; ".join(f"reference operator-file:alias-{at} was admitted as broker account claude-{at} and now resolves to no source"
+                          for at in range(200))
+        replace = self.cancel.replace("cancel", "replace-run")
+        said = self.held(f"it changed ({pairs}) and this attempt continues; or cancel this Run with `{self.cancel}` and, once it has "
+                         f"ended, re-run the Job with `{replace}`")
+        self.assertLessEqual(len(said), errors.MESSAGE_LIMIT)
+        self.assertGreater(len(said), errors.MESSAGE_LIMIT - 64)  # cut to the bound, not below it
+        self.assertTrue(said.startswith("it changed (reference operator-file:alias-0 was admitted as broker account claude-0"))
+        # The cut keeps the words that lead in to the command after it.
+        self.assertEqual(said.count(" [...] "), 1)
+        self.assertTrue(said.endswith(f"and now resolves to no source) and this attempt continues; or cancel this Run with `{self.cancel}` "
+                                      f"and, once it has ended, re-run the Job with `{replace}`"))
+
+    def test_a_command_that_cannot_fit_is_not_printed_in_part(self):
+        from baton_v12.contracts import errors
+        selector = "/srv/" + "i" * 3000 + "/instance.json"
+        cancel, replace = (f"baton-v12-stack job {verb} work:one --instance {selector} --reason changed" for verb in ("cancel", "replace-run"))
+        said = self.held(f"it changed; or cancel this Run with `{cancel}` and, once it has ended, re-run the Job with `{replace}`")
+        self.assertLessEqual(len(said), errors.MESSAGE_LIMIT)
+        self.assertEqual((said.count(selector), said.count(account_pause.UNPRINTED)), (1, 1))  # one whole, one named as unprinted
+        self.assertNotIn("i" * 3000 + "...", said)
+        # And the journalled exits, which no message bounds, keep both whole.
+        exits = account_pause.exits_of([], dict(cancel=cancel, replace=replace))
+        self.assertEqual([one["command"] for one in exits[-2:]], [cancel, replace])
+
+    def test_the_journalled_advice_and_the_status_detail_are_bounded_by_their_own_constructors(self):
+        """Not by the caller that journals the hold: `_journal_wait` bounds `advice`, `_changed` bounds `detail` and
+        keeps the ending that says where the exits are."""
+        from baton_v12.contracts import errors
+        exits = account_pause.exits_of([], dict(cancel=self.cancel, replace=self.cancel.replace("cancel", "replace-run")))
+        advice = "no supported command restores it: " + "; ".join(f"reference operator-file:alias-{at} changed" for at in range(400))
+        record = dict(attempt_id="attempt-1", job_id="one", stage_id=None, failure_key=None, role="pool worker", worker_id="impl-a",
+                      accounts=["claude-team"], unresolved=[], cause="identity", fix=None, advice=advice, delivered=False,
+                      proof="refused before the runtime start", exits=exits,
+                      expected=dict(role="pool worker", worker_id="impl-a", accounts=["claude-team"], unresolved=[], at="2026-09-02T00:00:00.000Z"))
+        journalled = []
+        store = mock.Mock(transact=lambda wait_id, kind, signature, perform: journalled.append(perform(None)), _now=lambda: "now")
+        with mock.patch.object(account_pause, "_records", return_value=[]):
+            account_pause._journal_wait(store, record)
+        self.assertGreater(len(advice), errors.MESSAGE_LIMIT)
+        self.assertLessEqual(len(journalled[0]["advice"]), errors.MESSAGE_LIMIT)
+        self.assertEqual(journalled[0]["exits"], exits)  # every command whole
+        wait = account_pause._changed(dict(record, advice=advice), "/srv/instance.json")
+        self.assertLessEqual(len(wait["detail"]), errors.MESSAGE_LIMIT)
+        self.assertTrue(wait["detail"].endswith("; or cancel this Run and re-run the Job (never a dead end): each exit is printed for this cause"))
+        self.assertEqual(wait["causes"][0]["exits"], exits)
+
+    def test_no_text_however_long_is_an_assertion(self):
+        from baton_v12.contracts import errors
+        for text in ("x" * 20000, "word " * 20000, "`" * 9000, "a" * 300 + " " + "b " * 5000):
+            for command in ("", " `b b b`", " `" + "x" * 5000 + "`", " `c`" * 3000):
+                for said in (text + command, command + text, command * 3):
+                    self.assertLessEqual(len(account_pause.bounded(said)), errors.MESSAGE_LIMIT)
+                    self.assertLessEqual(len(self.held(said)), errors.MESSAGE_LIMIT)
+
+    def test_the_word_for_what_could_not_be_examined_is_one_word(self):
+        """One examination (`user_credentials.examine`) answers what could not be examined as `("unexaminable",
+        cause)`; the gate recognizes only that, by its first member, whatever the cause says."""
+        from tools import user_credentials
+        self.assertEqual(account_pause.UNEXAMINABLE, user_credentials.UNEXAMINABLE)
+        for target in (("unexaminable", "x could not be examined (PermissionError)"), user_credentials.Hold("y").target()):
+            self.assertEqual(account_pause.unexamined(target), target[1])
+        for target in (("broker", "claude-team", "/srv/unexaminable/x", "1:2/3:4", "e", "c"), ("plain", "/srv/x", "absent"),
+                       ("broker", "claude-team"), ("unresolved",)):
+            self.assertIsNone(account_pause.unexamined(target))
+        self.assertEqual(account_pause.unexamined_of({("p", "r"): ("unexaminable", "why"), ("q", "s"): ("unresolved",)}),
+                         ["reference p:r: why"])
 
 
 class HeldAttempts(_PauseCase):

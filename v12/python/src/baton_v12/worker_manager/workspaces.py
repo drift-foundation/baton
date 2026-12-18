@@ -3355,6 +3355,40 @@ def release_preparation(control, holding, why):
     return released
 
 
+def release_ceased_preparation(control, place, assignment_id, why):
+    """Job 05K round 9 (review r8 item 4): close this attempt's standing
+    windows whose WRITER IS PROVED ENDED, without claiming they completed.
+
+    `release_preparation` closes a window from its own writer's unwinding and
+    leaves the one case nothing in that process can speak for: a manager that
+    died mid-write. This is that case's reconciliation, "by establishing
+    that the earlier writer ended -- rather than taken over". Two facts are
+    this module's own and are proved here: THIS PROCESS IS THE ONE MANAGER of
+    the instance (it holds the instance guard, a kernel lock the writer's
+    manager held for its whole life, so that manager no longer holds it),
+    and the window is not one this store's own live act is writing. The
+    caller names, in `why`, the kernel evidence that the recorded writer
+    process is gone. Nothing is adopted: the window is closed, never
+    continued, and no completion is recorded."""
+    from .store import manager_signature
+
+    if held_manager_instance(place) is None:
+        _denied("a dead writer's preparation window is closed by the one active "
+                "manager of its instance; this process does not hold the instance guard")
+    released = []
+    for ordinal, _found in standing_preparation(control, assignment_id):
+        if any(type(one) is PreparationOwnership and (one.attempt, one.ordinal) == (assignment_id, ordinal)
+               for one in _mints_of(control)):
+            _denied(f"host preparation {ordinal} of attempt {name_value(assignment_id)} is "
+                    f"held by a live act of this manager; its own writer releases it")
+        document = {"attempt_id": assignment_id, "ordinal": ordinal,
+                    "why": boundaries.text(why, "a preparation release reason")}
+        released.append(control.transact(_released_id(assignment_id, ordinal), PREPARATION_RELEASED_KIND,
+                                         manager_signature(PREPARATION_RELEASED_KIND, document),
+                                         lambda _connection, document=document: dict(document)))
+    return released
+
+
 def standing_preparation(control, assignment_id):
     """Preparation ownerships of this attempt that carry no completion.
 

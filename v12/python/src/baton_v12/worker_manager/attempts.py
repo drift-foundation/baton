@@ -1892,7 +1892,7 @@ def _no_preparation_ending(store, attempt_id):
 
 
 def request_runtime_start(store, adapter, *, attempt_id, inputs=None,
-                          deadline_policy=None, govern=None, settle=None):
+                          deadline_policy=None, govern=None, settle=None, serialize=None):
     """Commit a signed start operation, THEN call the adapter with it.
 
     Review [P1] in the frozen host: an axis label is not an effectively-once
@@ -2050,7 +2050,18 @@ def request_runtime_start(store, adapter, *, attempt_id, inputs=None,
         return documents.runtime_start_requested(attempt_id=attempt_id,
                                                  operation_id=operation_id)
 
-    store.transact(operation_id, "runtime.start", signature, act)
+    # Job 05K (review r3 F4): `serialize` is a context this attempt's
+    # `start-requested` transition commits INSIDE. The composition passes the
+    # per-Job provider HOME's own lock, under which a session transcript is
+    # carried into that HOME only while this axis still reads `not-started`:
+    # a carry in flight therefore finishes before the transition commits, and
+    # one that begins afterwards reads `start-requested` and places nothing.
+    if serialize is not None:
+        boundaries.capability(serialize, "a start serialization context")
+        with serialize():
+            store.transact(operation_id, "runtime.start", signature, act)
+    else:
+        store.transact(operation_id, "runtime.start", signature, act)
     if not reserved:
         # A REPLAYING OR LOSING CALLER DOES NOT LAUNCH. Somebody else's act is
         # what this identity answers, so there is nothing here to start -- and
@@ -2303,13 +2314,67 @@ def refuse_runtime_preparation(store, *, attempt_id, refusal, adapter=None):
             f"failed-start record; that account of the act it followed stands, "
             f"and a preparation ending is not written over it")
     plan, asked = _identification(store, adapter, attempt_id)
-    raise ContractRefusal(
+    ended = ContractRefusal(
         refusal.category, refusal.code,
         _grown(refusal.message,
                asked + _record_preparation_failure(store, attempt_id,
                                                    _refusal_failure(refusal),
                                                    plan)),
         durable=refusal.durable)
+    # 05R round 5 (item 9, G3a): AND ITS REMEDY IS NOT LOST EITHER. A refusal
+    # that carries structured exits (`[{label, command, text}]`: a
+    # temp-space delivery's `none`, a pool setting's `fix` argv) is recorded
+    # with them (`_refusal_failure`) and re-raised with them, so the report of
+    # this ending carries the remedy as the structure its boundary raised.
+    # THEY ARE READ BACK FROM THE RECORD THAT STANDS, which is what makes a
+    # replay say what the first pass said: a caller asked again over this
+    # ending reads the same member (`failure.exits` of
+    # `attempt_preparation_failure_of`). Only where no record holds any -- it
+    # could not be written, or it predates this member -- are they the
+    # refusal's own.
+    exits = _standing_exits(store, attempt_id) or _carried_exits(refusal)
+    if exits:
+        ended.exits = exits
+    raise ended
+
+
+def _carried_exits(refusal):
+    """05R round 5: a refusal's structured exits as a record can hold them,
+    or None.
+
+    CARRIED, NOT INTERPRETED. The exits are the remedy the raising boundary
+    built (`[{label, command, text}]`, `command` the argv), and this manager restates them
+    whole: it reads no member of one and decides nothing from one, so it
+    keeps only what makes a value recordable at all -- a non-empty list of
+    documents, plain JSON, bounded, and sayable under §13 for the reason
+    `_sayable` holds a message to it. Anything else is not recorded as a
+    remedy, and the sentence in the refusal's message is then its whole
+    surviving account. What is answered is a copy."""
+    exits = getattr(refusal, "exits", None)
+    if type(exits) is not list or not exits or any(type(one) is not dict for one in exits):
+        return None
+    try:
+        said = json.dumps(exits, sort_keys=True, allow_nan=False)
+        check_no_durable_secret(said, what="a refused preparation's remedy")
+    except (TypeError, ValueError, ContractRefusal):
+        return None
+    return json.loads(said) if len(said) <= _MAX_EXITS else None
+
+
+# A complete command is one bounded line (`temp_space._MAX_COMMAND`) carried
+# as its words and as its shell line, beside a sentence.
+_MAX_EXITS = 32768
+
+
+def _standing_exits(store, attempt_id):
+    """05R round 5: the exits this attempt's standing preparation ending
+    holds, or None (no record, an unreadable one, or one with none)."""
+    try:
+        record = attempt_preparation_failure_of(store, attempt_id)
+    except ContractRefusal:
+        return None
+    exits = None if record is None else record["failure"].get("exits")
+    return [dict(one) for one in exits] if type(exits) is list and exits else None
 
 
 def _identification(store, adapter, attempt_id):
@@ -2624,9 +2689,19 @@ def _identified_within(store, connection, attempt_id, plan):
 
 
 def _refusal_failure(refusal):
-    """A refused start, as the record's typed failure."""
-    return {"kind": "refusal", "category": refusal.category,
-            "code": refusal.code, "message": refusal.message}
+    """A refused start, as the record's typed failure.
+
+    05R round 5 (item 9, G3a): WITH ITS REMEDY, when the refusal carries one
+    as structured exits. The record is what a later reader -- a replayed
+    launch, a status -- has of this ending, and a remedy kept only on the
+    exception was gone with the process that raised it. A refusal with no
+    exits records exactly the four members it always did."""
+    failure = {"kind": "refusal", "category": refusal.category,
+               "code": refusal.code, "message": refusal.message}
+    exits = _carried_exits(refusal)
+    if exits:
+        failure["exits"] = exits
+    return failure
 
 
 def _fault_failure(fault):
@@ -2831,12 +2906,24 @@ def _start_failed(store, adapter, attempt_id, refusal, *, submitted=True,
     `uncertain` -- rather than a code carried on an exception, and that record
     survives the process this refusal is raised in.
     """
-    return ContractRefusal(refusal.category, refusal.code,
+    said = ContractRefusal(refusal.category, refusal.code,
                            refusal.message
                            + _settled_and_recorded(
                                store, adapter, attempt_id,
                                _refusal_failure(refusal),
                                submitted=submitted, operation=operation))
+    # C-f (05S review r1): and what the refusal says of its own remedy, as a
+    # fact beside its words, is the same refusal's still.
+    for name in ("temp_space_fix", "temp_space_new_run"):
+        if hasattr(refusal, name):
+            setattr(said, name, getattr(refusal, name))
+    # 05R round 4 (G3a): AND NEITHER IS ITS REMEDY. A refusal that carries
+    # structured exits (`[{label, command, text}]`) keeps them through
+    # this settlement, so what reaches the manager's report is the same
+    # remedy the boundary raised, never only the sentence.
+    if getattr(refusal, "exits", None):
+        said.exits = [dict(one) for one in refusal.exits]
+    return said
 
 
 def _settled_and_recorded(store, adapter, attempt_id, failure, *,

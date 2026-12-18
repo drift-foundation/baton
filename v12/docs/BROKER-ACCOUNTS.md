@@ -19,7 +19,7 @@ and says so. No output carries credential contents.
 `--request-id O` is a fresh UUID you generate: the same id with the same
 arguments prints the original result and changes nothing, the same id with
 other arguments refuses, and a refused request keeps no receipt (receipts live
-under `<destination>/config/account-requests/`). `account pause` and
+under `<destination>/<project>/instance/config/account-requests/`). `account pause` and
 `account resume` follow the same rule, with the instance's Job store journal as
 their receipt. An id is used once across all `account` verbs: `pause` and
 `resume` refuse an id that `add`, `remove` or `refresh` already used, those
@@ -45,7 +45,7 @@ also refuse (exit 1) while a second copy exists.
 
 An instance names its root in its credential-source registry
 (`baton.user-credential-sources/1`): the registry its workers name, else
-`<destination>/config/credential-sources.json`. `account add` writes it (0600,
+`<destination>/<project>/instance/config/credential-sources.json`. `account add` writes it (0600,
 atomic, proved whole before it is published); do not hand-edit it:
 
 ```json
@@ -125,10 +125,18 @@ several instances is nearly exhausted, pause it for the instances that can wait:
   hands over is held to the recorded selection in the same registry read,
   pair by pair: each credential reference of the worker (provider and
   reference together) is recorded with exactly what it resolved to when the
-  attempt was validated, which is a broker account, or a plain source file
+  attempt was validated, which is a broker account (its login file's path
+  with links resolved and which account directory it is, by device and inode,
+  not only the account's name, and the token endpoint and client id its
+  refresh goes to, recorded as scheme, host and path plus a digest, never a
+  query or fragment; Job 06F), or a plain source file
   (its real path and which file it is, by device and inode; never its
   contents), or nothing. A reference pointed at another account (also at the
-  account another reference of the same worker uses), switched from a broker
+  account another reference of the same worker uses), at an account of the
+  same name under another broker root, at another login file in the same
+  account directory, or through a link that was moved, an account whose
+  token endpoint or client id was edited in the registry (no refresh is
+  sent to the edited endpoint), switched from a broker
   account to a plain source file or back, pointed at another plain file, or
   whose plain file was replaced by another file at the same path delivers
   nothing and is held the same way, even when it changes at the last moment
@@ -138,7 +146,25 @@ several instances is nearly exhausted, pause it for the instances that can wait:
   names the reference again. To restore a replaced plain file, put the same
   file back (a new file with the same contents is another file); editing
   your own plain file in place keeps it the same file and is accepted as
-  your update. A held attempt is never stuck: its wait always prints a
+  your update. A token refresh or `account login` keeps the account the same
+  source, because the account directory stays; moving a broker root or
+  recreating an account directory does not, so do that when no attempt is
+  waiting to start, or use the second way out below. Attempts admitted by a
+  release before Job 06F recorded the account's name only and keep running
+  under it. An account directory or plain file that cannot be examined (for
+  example a parent directory closed to the Baton user), a token endpoint
+  that is not an https URL with a host, a client id that is not text and a
+  registry that cannot be read are never treated as a match and never
+  recorded; the wait says why, in the message and in the WAITING view: an
+  attempt that meets one when it is first validated waits there, says the
+  cause and prints the cancel and re-run commands, and starts by itself once
+  the source can be examined; one that meets it later is held the same way
+  until the source can be examined again. In a message that would otherwise be too long, very long paths and other
+  values are shortened (beginning, end, length and a digest); the printed
+  commands are always whole. A way to restore is printed only when restoring lets the
+  attempt continue: a hold met while a Codex provider home was first being
+  set up cannot be continued that way, so it prints only the cancel and
+  re-run commands. A held attempt is never stuck: its wait always prints a
   second way out next to the restore, the two complete commands that cancel
   the held Run (`job cancel J --run R`) and then re-run the Job
   (`job replace-run`). Each command is printed on its own line after
@@ -244,7 +270,8 @@ is an owner DECISION; a pause is a choice to wait, so the Run shows WAITING. A
 worker that is both locked and paused is locked.
 
 The default endpoints and client ids were read from the installed CLIs
-(Claude Code 2.1.346, Codex 0.174.0). The owner's live check (03B rollout,
+(Claude Code 2.1.346, Codex 0.174.0; the same constants are present in
+2.1.351 and 0.178.0). The owner's live check (03B rollout,
 section 5) confirms them; until then, treat them as verified offline only.
 
 Exit status is 0 when nothing needs attention, 1 when an account failed or
@@ -254,8 +281,9 @@ contains a token value.
 Example:
 
 ```sh
-S=~/baton-instances/<ts>/instance/distro/baton-v12-stack
-I=~/baton-instances/<ts>/instance/instance.json
+# <project>: your project's name
+S="$HOME/baton-instances/<project>/instance/distro/baton-v12-stack"
+I="$HOME/baton-instances/<project>/instance/instance.json"
 "$S" account list --instance "$I"
 "$S" account refresh --instance "$I" --request-id "$(uuidgen)"
 "$S" account login claude-main --instance "$I"
@@ -306,11 +334,14 @@ Rules every release follows:
    whatever its `version`; so releases with contracts 1 and 2 share one root.
 2. A root whose `compatible_with` > `N` is a **newer, incompatible contract**:
    delivery and the `account` verbs refuse, before the source is
-   opened, with the fix: upgrade that instance to a release whose broker contract
-   is at least `compatible_with` (unpack that release and run its
-   `baton-v12-stack instance upgrade-runtime --instance I --distro <its distro>`
-   with the stack stopped). The refusing release never writes the
-   source, the markers or the contract file.
+   opened. The fix is a release whose broker contract is at least
+   `compatible_with`. **This page gives no upgrade command.** No command
+   upgrades a release installation in place (owner ruling 2026-12-17). A team
+   moves to a later release by exporting its Jobs and loading them into a
+   fresh installation of that release (`job export`, then `job load`), and
+   those two commands are not in this release yet. Do not move or copy the
+   instance directory to make the new one; its records hold absolute paths.
+   The refusing release never writes the source, the markers or the contract file.
 3. Before it writes a source (a refresh or a login), a release stamps the
    contract file, only ever raising `version` to its own and `compatible_with`
    to its own floor (`BROKER_CONTRACT_COMPATIBLE`, currently 1). A delivery that
@@ -332,7 +363,9 @@ fix. It reads only these **known locations** and never crawls a home directory:
 
 - The instances root `~/baton-instances` (`BATON_INSTANCES_ROOT` overrides it):
   its immediate, non-symlink subdirectories `I`, plus an instance named with
-  `--instance` (its destination and the destination's parent).
+  `--instance` (its destination and the destination's parent). A `<project>`
+  link naming an installation kept at an older directory name is skipped; the
+  directory it points to is read once, as itself.
 - Registries: every `credential_sources` named by a worker of
   `I/instance/deployment.json` (or, for a destination holding its deployment
   directly, `I/deployment.json`), and `I/config/credential-sources.json`.
@@ -374,7 +407,8 @@ accounts (see also the [operator README](../README.md#a-second-instance-on-the-s
    `broker contract: ...` (not REFUSED), no `CUSTODY` line and no account
    needing login.
 2. **Install.** Unpack the release and run its `bootstrap` with
-   `--destination ~/baton-instances/<team>-<ts>`. Cap the worker pool so both
+   `--project <project>`, where `<project>` is the team's project name; it installs
+   into `~/baton-instances/<project>/instance`. Cap the worker pool so both
    instances' combined concurrency fits the four accounts.
 3. **Point it at the shared root.** For each shared account run
    `baton-v12-stack account add <account> --instance <team instance.json> --request-id <new-uuid>`
@@ -388,7 +422,7 @@ accounts (see also the [operator README](../README.md#a-second-instance-on-the-s
    and no `CUSTODY` line. Run it for our instance again; it now also scans the
    new instance.
 5. **Operate.** The team names its instance explicitly on every command
-   (`--instance .../instance.json`); `current` stays ours. Neither instance ever
+   (`--instance ~/baton-instances/<project>/instance/instance.json`). Neither instance ever
    runs `claude auth login` or `codex login` outside `account add` / `account login`.
 6. **Upgrades.** Either instance may run any release whose broker contract is
    compatible with the root. A release that refuses the root's contract names the

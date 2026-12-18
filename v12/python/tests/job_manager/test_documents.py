@@ -296,7 +296,8 @@ class TheExclusionEndingIsItsOwnClosedVocabulary(unittest.TestCase):
         self.assertLessEqual(
             frozenset(documents.REPLACEABLE_ENDINGS),
             frozenset(documents.EPISODE_ENDINGS)
-            | frozenset(documents.EXCLUSION_ENDINGS))
+            | frozenset(documents.EXCLUSION_ENDINGS)
+            | frozenset(documents.RESUME_ENDINGS))  # Job 05K: a discarded resume is replaced too
 
     def test_the_manager_offer_vocabulary_is_unchanged_by_it(self):
         """The assert this deviation exists to keep: every episode ending is a

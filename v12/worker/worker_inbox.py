@@ -329,6 +329,9 @@ def resume_argv(argv, program, session, prompt):
     prefix = argv[:-1]
     if program == 'codex':
         index = prefix.index('exec')
+        if prefix[index + 1:index + 2] == ['resume']:
+            # Job 05K: a turn that already resumed its thread continues it.
+            return prefix[:-1] + [session, prompt]
         return prefix[:index + 1] + ['resume'] + prefix[index + 1:] + [session, prompt]
     if '--session-id' in prefix:
         prefix[prefix.index('--session-id')] = '--resume'

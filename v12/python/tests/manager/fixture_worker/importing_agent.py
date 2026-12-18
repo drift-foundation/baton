@@ -51,6 +51,17 @@ class ImportingAgent:
         # contract's constant, and a test that could only run against absolute
         # container paths is a test that never runs.
         self.bundle_root = bundle_root or contract.BUNDLE_TARGET
+        self._temp = None
+
+    def delivered_temp(self, what):
+        """05R: the real adapter's delivered temp space, unchanged. This double
+        stands in for the PROVIDER TURN only; the workload's own children (the
+        accepted verification) get the delivery the accepted image has."""
+        if self._temp is None:
+            from claude_agent import ClaudeAgent
+
+            self._temp = ClaudeAgent()
+        return self._temp.delivered_temp(what)
 
     def invoke_provider(self, *, prompt, room, seen=None, outcomes=None):
         """Import the approved rows into `room`, and report what was done.

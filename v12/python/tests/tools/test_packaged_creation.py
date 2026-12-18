@@ -131,7 +131,7 @@ class PackagedCreationCase(connected.ConnectedCreationCase):
         inputs = os.path.join(self.root, "operator-inputs.json")
         Path(inputs).write_text(json.dumps(document, indent=1, sort_keys=True))
         done = self.ran("instance", "bootstrap", "--inputs", inputs,
-                        "--destination", self.state,
+                        *connected.test_bootstrap.placing(self.state),
                         "--distro", str(self.distro), "--no-repositories")
         self.assertEqual(done.returncode, 0, done.stderr or done.stdout)
         self.owned = instance_identity(self.state)

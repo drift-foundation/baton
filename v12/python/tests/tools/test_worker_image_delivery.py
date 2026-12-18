@@ -194,7 +194,7 @@ class WorkerDelivery(unittest.TestCase):
         marker = json.loads((SOURCE / 'worker/verifier-layout-marker.json').read_text())
         self.assertEqual(installed['schema'], 'baton.v12.worker-images/1')
         self.assertEqual(installed['context_sha256'], identity)
-        expected = {'claude': ('a', '2.1.339'), 'codex': ('c', '0.174.0')}
+        expected = {'claude': ('a', '2.1.351'), 'codex': ('c', '0.178.0')}
         self.assertEqual(set(installed['providers']), set(record['providers']))
         for provider, entry in installed['providers'].items():
             self.assertEqual(entry, {'reference': 'baton-v12-worker:' + provider + '-' + identity[:16],

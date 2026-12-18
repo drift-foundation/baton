@@ -16,8 +16,16 @@ cd v12
 just setup                                            # the prepared Python environment
 sha=$(git rev-parse HEAD)                             # a committed commit of this checkout
 just build "$sha"                                     # runtime + worker images into staged/snapshots/
-just bootstrap /abs/inputs.json /abs/instance /abs/staged-build/distro
+just bootstrap /abs/inputs.json "<project>" /abs/staged-build/distro
 ```
+
+The second operand is your project's name, and the installation goes to the project's own directory,
+`~/baton-instances/<project>/instance`: a real directory with no timestamp in its name and no link
+selecting it. The destination of an installation is the folder the project's directory is placed in
+(`BATON_INSTANCES_ROOT`, else `~/baton-instances`, or `--destination <folder>` in the fourth operand),
+and the instance is always `<destination>/<project>/instance`: nothing replaces the project's placement
+(owner ruling 2026-12-17). The instance keeps that path, and every later build or release is deployed
+into it ([Stack guide](STACK.md#name-the-installation-by-its-project)).
 
 The release root is `BATON_RELEASE_ROOT` (default `~/opt/baton`); `just build`
 prints the staged build's directory. Then continue at step 4 of the [operator README](../README.md#getting-started). Plain `just build`
@@ -43,8 +51,8 @@ Building those images is not documented yet; that is a known gap.
 > install-images`, kept under `<release root>/worker-images/`) and deploy passes `upgrade-runtime
 > --worker-images` the plan moving every provider worker to them at its same CLI build ([Stack
 > guide](STACK.md)). A target without `worker-context/` (a commit from before 04T) is refused
-> for an instance with provider workers, naming the commands to do it by hand. A store conversion
-> is still the new runtime's `upgrade` (deploy refuses and prints that command). The clean-install gate (a fresh container installing the archive and completing one Job)
+> for an instance with provider workers, naming the commands to do it by hand. A release that needs a store conversion
+> is not deployed in place: deploy refuses before stopping anything, and the path across it is `job export` and `job load` (Job 06C, not built yet; owner ruling 2026-12-17). The clean-install gate (a fresh container installing the archive and completing one Job)
 > is not yet part of `just release`.
 
 ### What a release is
@@ -100,7 +108,7 @@ is a debugging aid, not a release step.
 ### Channels
 
 Each instance records its channel in `instance.json` (`bootstrap --channel`, or later
-`just channel <instance> dev|release`); a selector without the member is read as `dev`:
+`just channel <project> dev|release`); a selector without the member is read as `dev`:
 
 - `dev` — may deploy any staged build (the Baton development instance).
 - `release` — accepts certified releases only, and upgrades only when its operators choose.
@@ -113,15 +121,48 @@ Deploying to one instance never stops, restarts or upgrades another.
 | --- | --- |
 | `just build <sha>` | Builds the exact commit into `staged/`. |
 | `just release <version> [--retest]` | Refuses unless `main` is clean and committed; runs (or reuses) a green full `just test-all` of that tree, builds it, writes `releases/<version>/` read-only with manifest and checksums, and prints the `git tag` command for the owner to run. |
-| `just deploy <instance> <version\|staged-id>` | Verifies the checksum, refuses while anything is executing, then stop → `upgrade-runtime` → start, and checks `identity` against the manifest. When the target realizes a different worker adapter, it first builds the target's worker images and passes `upgrade-runtime` the `--worker-images` plan. Refuses a staged build on a `release` instance, and refuses a version older than the stores' schema (naming the converter). |
+| `just deploy <project> <version\|staged-id>` | Upgrades the instance in place, the only upgrade path: verifies the checksum, refuses while anything is executing, then stop → `upgrade-runtime` → start, and checks `identity` against the manifest. Take the snapshot first (below). When the target realizes a different worker adapter, it first builds the target's worker images and passes `upgrade-runtime` the `--worker-images` plan. Refuses a staged build on a `release` instance, and refuses a version older than the stores' schema (naming the converter). |
 | `just releases` | Lists versions, which instance runs which, and compatibility. |
 | `just batch-evidence <log> <checkout>` | Debug: records a `just test-all` run as evidence for the tree it tested. |
-| `just channel <instance> dev\|release` | Records an instance's channel. |
+| `just channel <project> dev\|release` | Records an instance's channel. |
+| `just instance <project>` | Checks the project name as every recipe does and prints the instance's real directory. Changes nothing. |
 
-The release root is `BATON_RELEASE_ROOT` (default `~/opt/baton`); instances are looked up under
-`BATON_INSTANCES_ROOT` (default `~/baton-instances`).
+The release root is `BATON_RELEASE_ROOT` (default `~/opt/baton`); a relative one is read once, as the
+directory it names where you typed the command, and nothing but your shell expands a `~`. Instances are looked up by
+project name under `BATON_INSTANCES_ROOT` (default `~/baton-instances`). An installation kept at an
+older timestamp directory is named by the `<project>` link beside it, and `just releases` lists it
+by project with the directory it is kept at. A recipe takes the project name and nothing else:
+never a path, and never a directory of the checkout (owner ruling 2026-12-17). `just promote` and
+the `current` link are retired: no recipe follows `current`, and the one link a recipe follows is a
+project's link to a timestamp directory beside it
+([Stack guide](STACK.md#name-the-installation-by-its-project)). A refusal says what is wrong (a word
+that is no project name is an `invalid project name`, with why) and prints the recipe's fixed form
+with its words to fill in, by absolute path, so it runs from the repository root; nothing you typed
+is put back into a printed command, and nothing renames an installation. `just releases` reports a
+retired link that is still there. `BATON_INSTANCES_ROOT` must be absolute as typed. Every path you
+type is resolved once, where you typed it, to its full path, which every later step then uses;
+nothing expands a `~` (unquoted it was your shell's, quoted it is a directory called `~`).
 
-Rollback is `just deploy <instance> <older-version>`, within the store-schema limit above.
+An upgrade is a check of the name, a snapshot, then the deploy, in place
+([Stack guide](STACK.md#upgrade-in-place-just-deploy)):
+
+```sh
+PROJECT=acme VERSION=12.0.0-rc.11
+INSTANCE=$(just instance "$PROJECT") &&
+"$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json" \
+  --output "$(dirname "$INSTANCE")/snapshots/$(date -u +%F)-pre-$VERSION" &&
+just deploy "$PROJECT" "$VERSION"
+```
+
+The check comes first: `just instance` validates the instances root and the project name as
+`just deploy` does and prints the instance's real path, so a name or root that would be refused is
+refused before the snapshot, and the `&&` chain stops before the deploy when the snapshot fails.
+Both recipes read `BATON_INSTANCES_ROOT` from the environment; set it once with
+`export BATON_INSTANCES_ROOT=/absolute/path` when your instances are not under `~/baton-instances`.
+
+Rollback is `just deploy <project> <older-version>`, within the store-schema limit above. Past that
+limit the way back is the snapshot taken before the deploy; no command restores one yet, so the
+[Stack guide](STACK.md#upgrade-in-place-just-deploy) says what a restore by hand must cover.
 
 
 ## Release qualification and tester-only inputs

@@ -306,8 +306,9 @@ class Fixture(unittest.TestCase):
         return release.release(version, base=self.base, repository=self.repository, stream=self.stream,
                                run=self.run, **operands)
 
-    def instance(self, name="20261201T000000Z", *, channel=None, schemas=SCHEMAS, homes=None):
-        """A stopped stand-in instance with real SQLite stores carrying schema versions."""
+    def instance(self, name="acme", *, channel=None, schemas=SCHEMAS, homes=None):
+        """A stopped stand-in instance with real SQLite stores carrying schema versions. 061: it is
+        installed where a fresh bootstrap puts it, at <instances root>/<project>/instance."""
         homes = homes or self.top / "instances"
         destination = homes / name / "instance"
         places = instance.layout(str(destination))

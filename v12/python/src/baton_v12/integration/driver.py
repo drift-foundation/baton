@@ -1622,7 +1622,7 @@ def admit_accepted(store, manager, jobs, authority, verification, reviewer,
                            entry_id=entry_id, fence=held["fence"])
                 port.run(delivery, assignment)
                 answer = execution.settle_observed(store, manager, delivery,
-                                                   assignment)
+                                                   assignment, jobs=jobs)
     else:
         answer = execution.integrate_next(
             store, manager, jobs, authority, port,
@@ -1900,7 +1900,7 @@ def continue_accepted(store, manager, jobs, authority, verification, reviewer,
                 "observed": runtime.observed_delivery(delivery, composed),
                 "authority_receipt": None, "receipts": receipts}
 
-    answer = execution.settle_observed(store, manager, delivery, composed)
+    answer = execution.settle_observed(store, manager, delivery, composed, jobs=jobs)
     return _authority_completed(
         store, manager, answer, integrator, basis, delivery, receipts,
         canonical_target_id=canonical_target_id, entry_id=entry_id,

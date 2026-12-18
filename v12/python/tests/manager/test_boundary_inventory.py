@@ -63,6 +63,7 @@ from baton_v12.worker_manager.offers import certified_profile
 from baton_v12.worker_manager import (attempts, lanes, review_cycles,
                                       source_boundary, workspaces)
 
+from . import scratch_fixture
 from .test_handshake import acp_profile
 from .test_output import (AUTHORITY, COMPLETION, JOB, POLICY, OutputCase)
 from .test_offers import (FakeSession, PRINCIPAL, PROFILE, ROUTE, SCOPE,
@@ -2219,6 +2220,7 @@ FAMILY_OWNERS = {
     "owner_phase_start.py": ("owner_phase_start.py:prepare", "authenticated Job owner Start selection, committed line/review records"),
     "implementation_recovery.py": ("implementation_recovery.py:prepare", "owner Start selection and retained manager custody; protocol_residue checks workspace inputs"),
     "provider_home.py": ("provider_home.py:acquire", "admitted provider home identity; acquire/check_placement and credential delivery own filesystem access"),
+    "session_continuity.py": ("session_continuity.py:_write", "Job 05K: Baton's own decision, settled, abandonment and held-restore records over an admitted attempt; the worker's ledger passes _ledger's closed event shape and a transcript passes provider_home._validated_transcript"),
     "mount_reservations.py": ("mount_reservations.py:reserve", "Baton-composed runtime mount vectors and committed reservations"),
     "private_verifier.py": ("private_verifier.py:validate_binding", "Baton request/custody/service handoffs; external request/result documents pass request/result and validate_binding"),
     "image_receipts.py": ("image_receipts.py:_retain", "Baton selection and observations; valid plus exact runtime labels precede retention"),
@@ -2311,6 +2313,7 @@ ADAPTER_HANDOFFS = {
     "intake.py:retain_removal_terminal": ("adapter.get", "intake.py:retain_removal_terminal"),  # local dict, not an injected engine
     "attempts.py:_observed": ("adapter.observe.image_observation", "image_receipts.py:_retain"),
     "owner_phase_start.py:discharge_review_gate": ("route_fenced", "owner_phase_start.py:discharge_review_gate"),  # answer is not consumed
+    "session_continuity.py:_ledger": ("_session", "session_continuity.py:_session"),  # 05K: the module's own id validator, not an injected session
     "writer_trust.py:Proof._json": ("engine run", "oci.py:EnginePort.__call__"),
     "writer_trust.py:Proof._observe": ("engine run _local_option_regions", "oci.py:EnginePort.__call__"),
 }
@@ -2517,6 +2520,14 @@ PREPARATION_OWNERS = {
     ("caller", "workspaces.py:release_preparation", "control"): _PREPARATION_STORE,
     ("caller", "workspaces.py:release_preparation", "holding"):
         "the ownership the opening admission answered; only the act that HOLDS it may say its writer ended, so a caller without one is refused rather than believed",
+    # Job 05K round 9: the reconciliation of a DEAD writer's window. `place` only
+    # selects which instance guard this process must already HOLD, and
+    # `assignment_id` only derives the record identities asked about.
+    ("caller", "workspaces.py:release_ceased_preparation", "control"): _PREPARATION_STORE,
+    ("caller", "workspaces.py:release_ceased_preparation", "place"):
+        "resolved by `held_manager_instance`, which answers only the guard THIS process holds for that root; a place whose guard is not held refuses, so the operand can select nothing this manager does not already exclusively own",
+    ("caller", "workspaces.py:release_ceased_preparation", "assignment_id"):
+        "the attempt whose standing windows are closed; every record identity is DERIVED from it and a window this store's live act holds refuses, so a value naming no window closes nothing rather than reaching another attempt's",
     ("caller", "workspaces.py:admit_preparation", "control"): _PREPARATION_STORE,
     ("caller", "workspaces.py:admit_preparation", "execution"):
         "the caller's OWN execution identity, compared for EQUALITY against the standing window's: it can only let the same execution continue its own act, so a wrong or absent value refuses rather than widening. An unnamed caller never matches, which is why absence is stricter here rather than permissive",
@@ -11155,6 +11166,12 @@ class EveryProbeProvesItArrived(BoundaryCase):
             worker_manager.request_runtime_start(store, FakeAdapter(self), attempt_id="attempt-1", settle=object())
         probe("attempts.py:request_runtime_start", "settle", "an integration start's settlement", settled, domain="caller")
 
+        def serialized():
+            # Job 05K: the context the `start-requested` transition commits inside.
+            activated()
+            worker_manager.request_runtime_start(store, FakeAdapter(self), attempt_id="attempt-1", serialize=object())
+        probe("attempts.py:request_runtime_start", "serialize", "a start serialization context", serialized, domain="caller")
+
         def planning(member):
             def run():
                 activated()
@@ -11203,6 +11220,19 @@ class EveryProbeProvesItArrived(BoundaryCase):
             mine = workspaces.admit_preparation(store, "attempt-1", "preparing", "execution-one")
             workspaces.release_preparation(store, mine, S)
         probe("workspaces.py:release_preparation", "why", "a preparation release reason", releasing, domain="caller")
+
+        def ceased():
+            # Job 05K round 9: the same reason, on the dead writer's reconciliation.
+            place = os.path.join(self.root, "stage-b-ceased")
+            os.makedirs(place)
+            workspaces.configure_workspace_storage(store, place)
+            workspaces._mints_of(store).discard(workspaces.admit_preparation(store, "attempt-1", "preparing", "execution-one"))
+            guard = workspaces.hold_manager_instance(store, place)
+            try:
+                workspaces.release_ceased_preparation(store, place, "attempt-1", S)
+            finally:
+                guard.release()
+        probe("workspaces.py:release_ceased_preparation", "why", "a preparation release reason", ceased, domain="caller")
 
     def dynamic_table_probes(self):
         """W384870: the rows `_one_by_attempt` reads for its two callers.
@@ -11576,6 +11606,9 @@ class EveryProbeProvesItArrived(BoundaryCase):
               lambda: intake.settle_fenced_unstarted(store, port, attempt_id=SURROGATE))
         probe("intake.py:settle_fenced_unstarted", "port", gate,
               lambda: intake.settle_fenced_unstarted(store, object(), attempt_id="attempt-1"))
+        # Job 05K round 9: its committed record's reader owns its attempt too.
+        probe("intake.py:unstarted_settlement_of", "attempt_id", aid,
+              lambda: intake.unstarted_settlement_of(store, attempt_id=SURROGATE))
         # Work 03Q: the pre-launch custody settlements own their attempt.
         for name in ("release_prelaunch_review", "finish_prelaunch_unfenced"):
             probe(f"intake.py:{name}", "attempt_id", aid, (lambda fn: lambda: fn(store, attempt_id=SURROGATE))(getattr(intake, name)))
@@ -11583,6 +11616,9 @@ class EveryProbeProvesItArrived(BoundaryCase):
               lambda: intake.fence_pre_attach_abandonment(store, port, attempt_id=SURROGATE, reason="why"))
         probe("intake.py:fence_pre_attach_abandonment", "reason", "an abandonment reason",
               lambda: intake.fence_pre_attach_abandonment(store, port, attempt_id="attempt-1", reason=SURROGATE))
+        # 05S: the resumed pre-attach fence owns its attempt, and reads the rest off the declaration.
+        probe("intake.py:replay_pre_attach_fence", "attempt_id", aid,
+              lambda: intake.replay_pre_attach_fence(store, port, attempt_id=SURROGATE))
         probe("intake.py:abandon_attempt", "attempt_id", aid,
               lambda: intake.abandon_attempt(store, port, FakeAdapter(self), attempt_id=SURROGATE, reason="why",
                                              retention_policy_digest=RETENTION_POLICY, seconds=1, reclaim=None, govern=None))
@@ -13954,6 +13990,10 @@ WITNESSES.update({
 
 
 WITNESSES[("adopted", "review_cycles.py:consumption_subject", "line_writers")] = "test_consumption_requires_one_live_writer_before_delegating"
+# Job 05K round 9: a dead writer's preparation window is closed by the one live manager.
+for _operand in ("control", "place", "assignment_id"):
+    WITNESSES[("caller", "workspaces.py:release_ceased_preparation", _operand)] = "test_a_dead_writers_window_is_closed_only_by_the_one_live_manager"
+del _operand
 # W384870 S1 correction (review 2026-10-30T08:20:12Z): the two restoration
 # entries are outside the base lifecycle class the blanket witness runs; each
 # profile owner has its own negative witness that reaches the entry.
@@ -15957,10 +15997,11 @@ class StatedRules(BoundaryCase):
                 show()
         self.assertEqual(os.listdir(os.path.join(elsewhere, "attempt-1", "scratch")), ["theirs.o"])
         # THE TALLY TAKES NO CALLER VALUE: its one feeder is the walk, with
-        # the lstat the kernel answered for an entry under a pinned descriptor.
+        # the lstat the kernel answered for an entry under a pinned descriptor,
+        # with that descriptor and the name it listed.
         source = pathlib.Path(temp_space.__file__).read_text(encoding="utf-8")
         self.assertEqual(source.count("._add("), 1)
-        self.assertIn("        tally._add(found)\n", source)
+        self.assertIn("        tally._add(found, current, name)\n", source)
         self.assertFalse(hasattr(temp_space._Tally, "add"))
 
     def test_stopped_settlement_preview_stated_owners(self):
@@ -16145,6 +16186,47 @@ class StatedRules(BoundaryCase):
         workspaces.release_preparation(self.store, mine, "the writer returned")
         self.assertEqual(workspaces.standing_preparation(self.store,
                                                         "attempt-1"), [])
+
+    def test_a_dead_writers_window_is_closed_only_by_the_one_live_manager(self):
+        """WITNESS (Job 05K round 9): the reconciliation of a dead writer's window.
+
+        Closed, never continued: only by the process that holds the instance guard,
+        never a window this store's own live act is writing, and only the windows
+        of the attempt it names.
+        """
+        from baton_v12.worker_manager import workspaces
+
+        storage = os.path.join(self.root, "ceased-window-storage")
+        os.makedirs(storage)
+        workspaces.configure_workspace_storage(self.store, storage)
+        mine = workspaces.admit_preparation(self.store, "attempt-1", "preparing", "execution-one")
+        other = workspaces.admit_preparation(self.store, "attempt-2", "preparing another", "execution-two")
+        self.assertIsNone(workspaces.held_manager_instance(storage))
+        with self.assertRaises(ContractRefusal) as refused:
+            workspaces.release_ceased_preparation(self.store, storage, "attempt-1", "unproved")
+        self.assertIn("does not hold the instance guard", str(refused.exception))
+        guard = workspaces.hold_manager_instance(self.store, storage)
+        try:
+            # A window a live act of this manager holds is its own writer's to release.
+            with self.assertRaises(ContractRefusal) as refused:
+                workspaces.release_ceased_preparation(self.store, storage, "attempt-1", "still writing")
+            self.assertIn("held by a live act of this manager", str(refused.exception))
+            self.assertEqual(len(workspaces.standing_preparation(self.store, "attempt-1")), 1)
+            # THE DEAD WRITER: its ownership died with its process, and only the
+            # journal's window is left.
+            workspaces._mints_of(self.store).discard(mine)
+            self.assertEqual(workspaces.release_ceased_preparation(self.store, storage, "attempt-3", "nothing stands"), [])
+            [released] = workspaces.release_ceased_preparation(self.store, storage, "attempt-1", "its writer's process ended")
+            self.assertEqual((released["attempt_id"], released["ordinal"], released["why"]),
+                             ("attempt-1", 1, "its writer's process ended"))
+            self.assertEqual(workspaces.standing_preparation(self.store, "attempt-1"), [])
+            self.assertIsNone(workspaces.preparation_completed(self.store, "attempt-1"))
+            self.assertEqual(workspaces.release_ceased_preparation(self.store, storage, "attempt-1", "again"), [])
+            # The other attempt's live window is untouched.
+            self.assertEqual(len(workspaces.standing_preparation(self.store, "attempt-2")), 1)
+            workspaces.release_preparation(self.store, other, "the writer returned")
+        finally:
+            guard.release()
 
     def test_only_the_same_execution_or_a_proved_ending_takes_a_window(self):
         """WITNESS: the execution identity an adoption is compared against.
@@ -17152,7 +17234,7 @@ class StatedRules(BoundaryCase):
                             posture="execution",
                             workspace_group=self.configured_group())
             operands.update(spoiled)
-            return oci.OciAdapter(
+            return scratch_fixture.Adapter(  # 05R: an execution start delivers its scratch
                 "docker",
                 # AN EMPTY LISTING, which is what "nothing already carries
                 # these labels" looks like to this adapter -- the duplicate
@@ -17385,7 +17467,7 @@ class StatedRules(BoundaryCase):
                         workspace_group=self.configured_group(),
                         name="baton-op-1")
         operands.update(overrides)
-        return oci.run_vector("docker", **operands)
+        return scratch_fixture.run_vector("docker", **operands)  # 05R: an execution start delivers its scratch
 
     # -- W6634: the assignment-scoped credential lifecycle -------------------
 

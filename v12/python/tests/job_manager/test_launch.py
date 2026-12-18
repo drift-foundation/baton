@@ -14,6 +14,7 @@ once, permanently, on the one path nobody watches. The cases below drive that
 exact restart.
 """
 
+import shlex
 import unittest
 
 from baton_v12.contracts import ContractRefusal
@@ -300,6 +301,27 @@ class AFailedStartIsContainedAndExceptional(JobManagerCase):
                         records=False)
         with self.assertRaises(RuntimeError):
             sweep(self.jobs, self.acts, now=SOON)
+
+    def test_05r_a_refused_launchs_report_keeps_the_refusals_exits_as_argv(self):
+        """05R round 4 (G3a; review r3, C-a, `manager.py` launch): the launch
+        document of a refused start carries the refusal's `exits` -- the
+        complete command as its own words -- beside its pair and message, on
+        the first tick and on every tick that asks again."""
+        exits = [{"label": "re-run", "command": ["baton-v12-stack", "job", "replace-run", "05R", "--instance", "/installed/instance.json", "--expect-run", "job-a",
+                                              "--request-id", "0d0f6b0e-4d6f-4b53-9f0e-9a0d6d1d7a11", "--reason", "integration preparation ended on a temp-space failure"],
+                  "text": "run the Job again as a new Run"}]
+        refusal = ContractRefusal("policy", "denied", "ended on its temp space. To run the Job again, as the installed owner run exactly: " + shlex.join(exits[0]["command"]))
+        refusal.exits = exits
+        self.acts.starts(STAGE, refusal)
+        for _tick in range(2):
+            report = sweep(self.jobs, self.acts, now=SOON)
+            [launch] = [one for one in report["started"] if one["stage_id"] == STAGE]
+            self.assertEqual(launch["outcome"], "deferred")
+            self.assertEqual(launch["detail"], {"category": "policy", "code": "denied", "message": refusal.message, "exits": exits})
+        # A refusal that carries none has no such member.
+        self.acts.starts(STAGE, ContractRefusal("refused", "precondition", "the workspace is not ready yet"))
+        [launch] = [one for one in sweep(self.jobs, self.acts, now=SOON)["started"] if one["stage_id"] == STAGE]
+        self.assertEqual(sorted(launch["detail"]), ["category", "code", "message"])
 
     def test_an_ordinary_refusal_defers_and_the_next_tick_asks_again(self):
         self.acts.starts(STAGE, ContractRefusal(

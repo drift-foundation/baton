@@ -38,6 +38,7 @@ from baton_v12.contracts import (ContractRefusal, forget_secret, live_secret,
 from baton_v12.worker_manager import ControlStore
 
 from . import input_roots
+from . import scratch_fixture  # 05R: execution starts deliver their scratch
 from . import disk_roots
 from baton_v12.worker_manager import (credentials, launch, oci,
                                       workspaces,
@@ -141,7 +142,7 @@ class CredentialCase(unittest.TestCase):
             def __call__(self, argv):
                 return {"status": 0, "stdout": "runtime-1\n", "stderr": ""}
 
-        return oci.OciAdapter(
+        return scratch_fixture.Adapter(
             "docker", Engine(), identity=dict(IDENTITY),
             assignment_roots={"inputs": self.inputs,
                               "workspace": self.workspace},
@@ -776,7 +777,7 @@ class TheWorkerSeesOnlyTheFixedRoot(CredentialCase):
                 # W33936: an execution vector names the configured group.
                 "workspace_group": self.group}
         body.update(overrides)
-        return oci.run_vector("docker", **body)
+        return scratch_fixture.run_vector("docker", **body)
 
     def labels(self, **overrides):
         from baton_v12.worker_manager import documents
@@ -901,7 +902,7 @@ class TheWorkerSeesOnlyTheFixedRoot(CredentialCase):
             credentials.resolved_delivery(("api",), profile=PROFILE),
             attempt_id=BEARER, workspace_group=self.group,
         credential_provider=self.provider())
-        built = oci.OciAdapter(
+        built = scratch_fixture.Adapter(
             "docker", Engine(), identity=dict(IDENTITY),
             assignment_roots={"inputs": self.inputs,
                               "workspace": self.workspace},
@@ -1064,7 +1065,7 @@ class OneOrderedTeardownOnEveryEnding(CredentialCase):
                 return {"status": 1, "stdout": "", "stderr": "declined"}
 
         delivered = self.delivery()
-        built = oci.OciAdapter(
+        built = scratch_fixture.Adapter(
             "docker", Engine(), identity=dict(IDENTITY),
             assignment_roots={"inputs": self.inputs,
                               "workspace": self.workspace},
@@ -1104,7 +1105,7 @@ class OneOrderedTeardownOnEveryEnding(CredentialCase):
                 return {"status": 1, "stdout": "", "stderr": "declined"}
 
         delivered = self.delivery()
-        built = oci.OciAdapter(
+        built = scratch_fixture.Adapter(
             "docker", Engine(), identity=dict(IDENTITY),
             assignment_roots={"inputs": self.inputs,
                               "workspace": self.workspace},
@@ -1130,7 +1131,7 @@ class OneOrderedTeardownOnEveryEnding(CredentialCase):
                 return {"status": 0, "stdout": "  \n", "stderr": ""}
 
         delivered = self.delivery()
-        built = oci.OciAdapter(
+        built = scratch_fixture.Adapter(
             "docker", Engine(), identity=dict(IDENTITY),
             assignment_roots={"inputs": self.inputs,
                               "workspace": self.workspace},
@@ -1155,7 +1156,7 @@ class OneOrderedTeardownOnEveryEnding(CredentialCase):
                 return {"status": 0, "stdout": "runtime-2\n", "stderr": ""}
 
         delivered = self.delivery()
-        built = oci.OciAdapter(
+        built = scratch_fixture.Adapter(
             "docker", Engine(), identity=dict(IDENTITY),
             assignment_roots={"inputs": self.inputs,
                               "workspace": self.workspace},
@@ -1184,7 +1185,7 @@ class OneOrderedTeardownOnEveryEnding(CredentialCase):
                 raise AssertionError("a start with no document reached a run")
 
         delivered = self.delivery()
-        built = oci.OciAdapter(
+        built = scratch_fixture.Adapter(
             "docker", Engine(), identity=dict(IDENTITY),
             assignment_roots={"inputs": self.inputs,
                               "workspace": self.workspace},
@@ -1221,7 +1222,7 @@ class OneOrderedTeardownOnEveryEnding(CredentialCase):
                 raise AssertionError("a start with no document reached a run")
 
         delivered = self.delivery()
-        built = oci.OciAdapter(
+        built = scratch_fixture.Adapter(
             "docker", Engine(), identity=dict(IDENTITY),
             assignment_roots={"inputs": self.inputs,
                               "workspace": self.workspace},
@@ -1269,7 +1270,7 @@ class OneOrderedTeardownOnEveryEnding(CredentialCase):
                     attempt_id="attempt-1",
                     workspace_group=self.group,
                     credential_provider=lambda _p, _r: BEARER)
-                built = oci.OciAdapter(
+                built = scratch_fixture.Adapter(
                     "docker", Engine(), identity=dict(IDENTITY),
                     assignment_roots={"inputs": self.inputs,
                                       "workspace": self.workspace},
@@ -1309,7 +1310,7 @@ class OneOrderedTeardownOnEveryEnding(CredentialCase):
                 return {"status": 0, "stdout": "", "stderr": ""}
 
         delivered = self.delivery()
-        built = oci.OciAdapter(
+        built = scratch_fixture.Adapter(
             "docker", Engine(), identity=dict(IDENTITY),
             assignment_roots={"inputs": self.inputs,
                               "workspace": self.workspace},
@@ -1336,7 +1337,7 @@ class OneOrderedTeardownOnEveryEnding(CredentialCase):
                 raise AssertionError("an invalid vector reached the engine")
 
         delivered = self.delivery()
-        built = oci.OciAdapter(
+        built = scratch_fixture.Adapter(
             "docker", Engine(), identity=dict(IDENTITY),
             assignment_roots={"inputs": self.inputs,
                               "workspace": self.workspace},
@@ -1381,7 +1382,7 @@ class OneOrderedTeardownOnEveryEnding(CredentialCase):
                         "stderr": ""}
 
         delivered = self.delivery()
-        built = oci.OciAdapter(
+        built = scratch_fixture.Adapter(
             "docker", Engine(), identity=dict(IDENTITY),
             assignment_roots={"inputs": self.inputs,
                               "workspace": self.workspace},
@@ -1896,7 +1897,7 @@ class RecoveryIsDrivenAgainstTheLiveRuntime(CredentialCase):
         self.vectors = []
 
     def built(self, engine, delivery=None):
-        return oci.OciAdapter(
+        return scratch_fixture.Adapter(
             "docker", engine, identity=dict(IDENTITY),
             assignment_roots={"inputs": self.inputs,
                               "workspace": self.workspace},

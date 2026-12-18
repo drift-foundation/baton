@@ -368,8 +368,12 @@ class ExecutionCase(CoordinatorCase):
                    in admission._RECEIPT_DISPOSITIONS.items()}
             for name, one in proposals.items()}
         self.authority = _Authority(proposals, receipts, "revision-1")
+        # 05R: this Job store holds NO temp-space reservation for any attempt
+        # (LABELLED FAKE: the coordinator cases deliver no scratch), which is
+        # what the settlement's record check reads as "nothing to conclude".
         self.jobs = SimpleNamespace(_connection=lambda: None,
-                                    authority_uuid=UUID_A)
+                                    authority_uuid=UUID_A,
+                                    operation_record=lambda operation_id: None)
         self.job = {"job_id": "job-1", "submission_id": "submission-1",
                     "ordinal": 0, "input_digest": self.producer_job_input,
                     "policy_digest": "sha256:policy",
@@ -1026,7 +1030,7 @@ class AnUnansweredAttemptIsReportedAndLeftAlone(ExecutionCase):
             os.path.join(self.launch, "attempt-1"), attempt_id="attempt-1",
             workspace_group=self.group)
         again = execution.settle_observed(self.coordinator, self.manager,
-                                          delivery, answered["assignment"])
+                                          delivery, answered["assignment"], jobs=self.jobs)
         self.assertEqual(again["outcome"], "running")
         self.assertEqual(self.states()[0], ("entry-1", "leased"))
 
@@ -1040,7 +1044,7 @@ class AnUnansweredAttemptIsReportedAndLeftAlone(ExecutionCase):
         # port started it -- so this one only writes and stops.
         self.model(runs=False).run(delivery, answered["assignment"])
         again = execution.settle_observed(self.coordinator, self.manager,
-                                          delivery, answered["assignment"])
+                                          delivery, answered["assignment"], jobs=self.jobs)
         self.assertEqual(again["outcome"], "integrated")
         self.assertEqual(self.states()[0], ("entry-1", "leased"))
         self.assertEqual(lease_of(self.coordinator, "lease-1")["state"],
@@ -1076,6 +1080,117 @@ class AGrantThatEndedWhileTheModelRanCannotSettle(ExecutionCase):
         self.assertEqual(self.states()[0], ("entry-1", "held"))
         self.assertEqual(target_of(self.coordinator, TARGET)["state"],
                          "blocked")
+
+
+class ASettlementStandsBehindTheFinalTempSpaceMeasurement(ExecutionCase):
+    """05R round 3 (review r2, F2/C-a): THE THIRD PROOF OF A SETTLEMENT.
+
+    The model here writes its result and stops INSIDE the port's `run`, which
+    is the immediately quiescent integrator: `integrate_next` reads and
+    settles straight after it. An attempt the Job store reserved temp space
+    for is settled only behind that store's own durable final measurement
+    saying `within`; this is the coordinator's record check, with no runtime
+    port in between to have taken the measurement for it.
+
+    LABELLED FAKE: the producer revalidation stays the case's own; the
+    temp-space journal is a REAL `JobStore`'s (`temp_space_ledger`), read
+    through the one member the check reads (`operation_record`).
+    """
+
+    ATTEMPT = "attempt-1"
+
+    def setUp(self):
+        super().setUp()
+        from baton_v12.job_manager import JobStore, temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+        self.ledger = temp_space_ledger
+        place = os.path.join(self.root, "settlement-proof")
+        os.mkdir(place)
+        self.store = JobStore.open(os.path.join(place, "jobs.sqlite3"), authority_uuid=UUID_A, incarnation="t", clock=lambda: self.NOW)
+        self.addCleanup(self.store.close)
+        self.held = temp_space_ledger.reserve(self.store, self.ATTEMPT, temp_space.Policy(place, lambda: (temp_space.MIN_BYTES, None)))
+        self.jobs = SimpleNamespace(_connection=lambda: None, authority_uuid=UUID_A, operation_record=self.store.operation_record)
+
+    def unsettled(self, **model):
+        caught = self.refusal(self.integrate, self.model(**model))
+        self.assertEqual((caught.category, caught.code), ("policy", "denied"))
+        # NOTHING WAS SETTLED: the entry keeps its lease, the lease is live
+        # and the target was neither released for the next rank nor blocked.
+        self.assertEqual(self.states()[0], ("entry-1", "leased"))
+        self.assertEqual(lease_of(self.coordinator, "lease-1")["state"], "live")
+        return caught
+
+    def again(self):
+        delivery = runtime.adopt_delivery(os.path.join(self.launch, self.ATTEMPT), attempt_id=self.ATTEMPT, workspace_group=self.group)
+        return execution.settle_observed(self.coordinator, self.manager, delivery, runtime.published_assignment(delivery), jobs=self.jobs)
+
+    def test_an_integrated_claim_with_no_final_measurement_is_not_settled(self):
+        caught = self.unsettled()
+        self.assertIn("has no durable final temp-space measurement that says within (the Job store holds none)", caught.message)
+        self.assertIn("No command is needed: the manager measures it on its next read", caught.message)
+        # Round 4 (G3a): "no command is needed" is the refusal's exit too.
+        [exit] = caught.exits
+        self.assertEqual((exit["label"], exit["command"]), ("automatic", None))
+        self.assertIn("no command is needed: the manager measures it on its next read", exit["text"])
+        # The measurement becomes a row; the SAME result then settles.
+        self.ledger.finalize(self.store, self.ATTEMPT, "within", 0, self.held["bytes"], "quiescent")
+        self.assertEqual(self.again()["outcome"], "integrated")
+
+    def test_a_refused_claim_with_no_final_measurement_is_not_settled_either(self):
+        """A refusal is a settlement too: it ends the grant and frees the
+        target for the next rank."""
+        self.unsettled(outcome="refused")
+        self.ledger.finalize(self.store, self.ATTEMPT, "within", 0, self.held["bytes"], "quiescent")
+        self.assertEqual(self.again()["outcome"], "refused")
+        self.assertEqual(self.states()[0], ("entry-1", "refused"))
+
+    def test_a_final_measurement_over_the_reservation_settles_nothing(self):
+        """`over` with no failure row yet (the write was lost) is still a
+        failure: derived from the verdict and the reservation."""
+        self.ledger.finalize(self.store, self.ATTEMPT, "over", self.held["bytes"] + 1, self.held["bytes"], "quiescent")
+        self.assertIsNone(self.ledger.failure_of(self.store, self.ATTEMPT))
+        caught = self.unsettled()
+        self.assertIn("ended on a terminal temp-space (capacity) failure the manager recorded", caught.message)
+        self.assertEqual(self.refusal(self.again).code, "denied")
+
+    def test_a_recorded_capacity_failure_settles_nothing(self):
+        self.ledger.fail(self.store, self.ATTEMPT, "manager-measured", "the manager measured it over", None)
+        caught = self.unsettled()
+        self.assertIn("ended on a terminal temp-space (capacity) failure the manager recorded", caught.message)
+        # Round 4 (owner decision b, DESIGN ART-1b (4)): ending the attempt
+        # does NOT release the target; it stays blocked until reconciled.
+        self.assertIn("its target stays blocked until an operator has reconciled the target's effects, and ending the attempt does not release it", caught.message)
+        self.assertNotIn("until the owner ends the attempt", caught.message)
+        # G3: THIS Job store is inside no installed instance, so the refusal
+        # says no supported command exists and prints none.
+        [exit] = caught.exits
+        self.assertEqual((exit["label"], exit["command"]), ("end", None))
+        self.assertIn(self.ledger.NO_INTEGRATION_EXIT, caught.message)
+        self.assertNotIn("Status prints", caught.message)
+
+    def test_the_refusal_of_an_installed_store_carries_the_complete_ending_command(self):
+        """G3: the exit names the attempt AND the instance the Job store
+        belongs to (LABELLED SIMULATION: `worker_lock.selector_of` answers
+        as for a store under an installed instance's `db/`)."""
+        import shlex
+        from baton_v12.job_manager import worker_lock
+        self.ledger.fail(self.store, self.ATTEMPT, "manager-measured", "the manager measured it over", None)
+        with mock.patch.object(worker_lock, "selector_of", lambda store: "/installed/instance.json"):
+            caught = self.unsettled()
+        argv = ["baton-v12-stack", "attempt", "end-integration", "--attempt", self.ATTEMPT, "--instance", "/installed/instance.json"]
+        [exit] = caught.exits
+        self.assertEqual((exit["command"], sorted(exit)), (argv, ["command", "label", "text"]))
+        self.assertIn("To end it, as the installed owner run exactly: " + shlex.join(argv), caught.message)
+
+    def test_a_final_measurement_within_settles(self):
+        self.ledger.finalize(self.store, self.ATTEMPT, "within", 12, self.held["bytes"], "quiescent")
+        self.integrate()
+        self.assertEqual(self.states()[0], ("entry-1", "integrated"))
+
+    def test_the_job_store_is_a_required_operand_of_every_settlement(self):
+        import inspect
+        wanted = inspect.signature(execution.settle_observed).parameters["jobs"]
+        self.assertEqual((wanted.kind, wanted.default), (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.empty))
 
 
 class UnreadableOrForeignMaterialHoldsTheTarget(ExecutionCase):

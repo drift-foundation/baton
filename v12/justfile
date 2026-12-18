@@ -8,31 +8,16 @@ set quiet
 default:
 	just --justfile "{{justfile()}}" --list
 
-# Point ~/baton-instances/current at an installed UTC timestamp directory.
+# Retired (061, owner 2026-12-15): an instance is named by its project (~/baton-instances/<project>/) and upgraded in place.
 [positional-arguments]
-promote timestamp:
+promote *ARGS:
 	#!/usr/bin/env bash
 	set -euo pipefail
-	root="$HOME/baton-instances"
-	stamp="$1"
-	if [[ ! "$stamp" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; then
-	    echo "Expected an instance directory name like 20261206T232154Z" >&2
-	    exit 1
-	fi
-	target="$root/$stamp/instance"
-	if [[ -L "$root/$stamp" || ! -f "$target/instance.json" || ! -f "$target/justfile" || ! -x "$target/distro/baton-v12-stack" ]]; then
-	    echo "Incomplete v12 installation at $target" >&2
-	    exit 1
-	fi
-	if [[ -e "$root/current" && ! -L "$root/current" ]]; then
-	    echo "$root/current already exists as a regular file or directory" >&2
-	    exit 1
-	fi
-	tmp=$(mktemp -d -- "$root/.promote.XXXXXXXX")
-	trap 'rm -f -- "$tmp/current"; rmdir -- "$tmp"' EXIT
-	ln -s -- "$stamp" "$tmp/current"
-	mv -Tf -- "$tmp/current" "$root/current"
-	printf '%s -> %s\n' "$root/current" "$stamp"
+	# ONLY A REFUSAL. It selects and writes nothing; `tools.instance_name` prints
+	# the fixed forms of what replaced it, each command with this justfile by
+	# absolute path so it runs from wherever the operator is standing.
+	cd {{quote(justfile_directory())}}/python
+	exec python3 -m tools.instance_name promote
 
 # Retired (04S, owner 2026-12-15): provider accounts are the installed `account` noun.
 provider-checks *ARGS:
@@ -149,7 +134,7 @@ build OUT="build":
 	if [[ "{{OUT}}" =~ ^[0-9a-f]{7,40}$ && ! -e "{{OUT}}" ]]; then
 		cd "$(dirname "{{justfile()}}")/python"
 		PREPARED="$(python3 -m tools.environment interpreter)"
-		exec env PYTHONPATH=src:. "$PREPARED" -m tools.release build "{{OUT}}"
+		exec env PYTHONPATH=src:. "$PREPARED" -m tools.release build --where {{quote(invocation_directory())}} "{{OUT}}"
 	fi
 	cd "$(dirname "{{justfile()}}")/python"
 	PREPARED="$(python3 -m tools.environment interpreter)"
@@ -159,8 +144,9 @@ build OUT="build":
 		--distpath "{{OUT}}/out" --workpath "{{OUT}}/work" packaging/stack.spec
 
 # Job 04A releases (v12/README.md "Installation and releases"). The release
-# root is BATON_RELEASE_ROOT or ~/opt/baton; instances are found under
-# BATON_INSTANCES_ROOT or ~/baton-instances. Every refusal names its fix.
+# root is BATON_RELEASE_ROOT or ~/opt/baton, a relative one resolved once
+# where the command was typed (`--where`); instances are found under
+# BATON_INSTANCES_ROOT or ~/baton-instances, by project name (061). Every refusal names its fix.
 
 # Release main's clean HEAD as VERSION: full test-all (or reuse its green evidence), build, certify, print the tag command.
 release VERSION *FLAGS:
@@ -168,25 +154,39 @@ release VERSION *FLAGS:
 	set -euo pipefail
 	cd "$(dirname "{{justfile()}}")/python"
 	PREPARED="$(python3 -m tools.environment interpreter)"
-	exec env PYTHONPATH=src:. "$PREPARED" -m tools.release release "{{VERSION}}" {{FLAGS}}
+	exec env PYTHONPATH=src:. "$PREPARED" -m tools.release release --where {{quote(invocation_directory())}} "{{VERSION}}" {{FLAGS}}
 
-# Replace INSTANCE's runtime with a release VERSION or a staged build ID: stop, upgrade-runtime, start.
+# Upgrade INSTANCE (its project name) in place to a release VERSION or a staged build ID: stop, upgrade-runtime, start. Snapshot first (docs/STACK.md).
+[positional-arguments]
 deploy INSTANCE TARGET:
 	#!/usr/bin/env bash
 	set -euo pipefail
-	INSTANCE_HERE="{{INSTANCE}}"
-	if [[ -e "$INSTANCE_HERE" ]]; then INSTANCE_HERE="$(realpath -m "$INSTANCE_HERE")"; fi
-	cd "$(dirname "{{justfile()}}")/python"
+	# 061: INSTANCE REACHES THE RESOLVER AS TYPED, AND AS AN ARGUMENT. "$1" and
+	# "$2" are this script's positional arguments: an operand is never written
+	# into its source, so a name is only ever a name. INSTANCE is a project name
+	# under the instances root and nothing else: never a path, and never a
+	# directory of this checkout (`tools.instance_name`).
+	cd {{quote(justfile_directory())}}/python
 	PREPARED="$(python3 -m tools.environment interpreter)"
-	exec env PYTHONPATH=src:. "$PREPARED" -m tools.release deploy "$INSTANCE_HERE" "{{TARGET}}"
+	exec env PYTHONPATH=src:. "$PREPARED" -m tools.release deploy --where {{quote(invocation_directory())}} -- "$1" "$2"
+
+# Print the real instance directory project INSTANCE names. THE CHECK EVERY RECIPE MAKES OF A NAME, and nothing
+# else: the root and the name are validated as `deploy` validates them and nothing is read, started or changed.
+# A manual step that needs the instance's path takes it from here, after the check (docs/STACK.md, the upgrade).
+[positional-arguments]
+instance INSTANCE:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	cd {{quote(justfile_directory())}}/python
+	exec python3 -m tools.instance_name instance -- "$1"
 
 # List certified versions, staged builds, which instance runs which, and compatibility.
 releases:
 	#!/usr/bin/env bash
 	set -euo pipefail
-	cd "$(dirname "{{justfile()}}")/python"
+	cd {{quote(justfile_directory())}}/python
 	PREPARED="$(python3 -m tools.environment interpreter)"
-	exec env PYTHONPATH=src:. "$PREPARED" -m tools.release releases
+	exec env PYTHONPATH=src:. "$PREPARED" -m tools.release releases --where {{quote(invocation_directory())}}
 
 # Debug: record a `just test-all LOG` run as release evidence for CHECKOUT (`just release` does this itself).
 batch-evidence LOG CHECKOUT:
@@ -196,17 +196,18 @@ batch-evidence LOG CHECKOUT:
 	CHECKOUT_HERE="$(realpath -m "{{CHECKOUT}}")"
 	cd "$(dirname "{{justfile()}}")/python"
 	PREPARED="$(python3 -m tools.environment interpreter)"
-	exec env PYTHONPATH=src:. "$PREPARED" -m tools.release evidence "$LOG_HERE" "$CHECKOUT_HERE"
+	exec env PYTHONPATH=src:. "$PREPARED" -m tools.release evidence --where {{quote(invocation_directory())}} "$LOG_HERE" "$CHECKOUT_HERE"
 
 # Record INSTANCE's release channel: dev (any staged build) or release (certified releases only).
+[positional-arguments]
 channel INSTANCE CHANNEL:
 	#!/usr/bin/env bash
 	set -euo pipefail
-	INSTANCE_HERE="{{INSTANCE}}"
-	if [[ -e "$INSTANCE_HERE" ]]; then INSTANCE_HERE="$(realpath -m "$INSTANCE_HERE")"; fi
-	cd "$(dirname "{{justfile()}}")/python"
+	# 061: INSTANCE REACHES THE RESOLVER AS TYPED, AND AS AN ARGUMENT ("$1"),
+	# never as text of this script; see `deploy` above.
+	cd {{quote(justfile_directory())}}/python
 	PREPARED="$(python3 -m tools.environment interpreter)"
-	exec env PYTHONPATH=src:. "$PREPARED" -m tools.release channel "$INSTANCE_HERE" "{{CHANNEL}}"
+	exec env PYTHONPATH=src:. "$PREPARED" -m tools.release channel --where {{quote(invocation_directory())}} -- "$1" "$2"
 
 # Prepare the DEPLOYMENT this stack serves. ONE TIME, after `just setup`.
 #
@@ -223,63 +224,73 @@ channel INSTANCE CHANNEL:
 #
 # The input document's members are in v12/docs/STACK.md.
 # INSTALLING is the second half, and it is what makes a deployment
-# independent: name an absolute DESTINATION outside this checkout and the
-# DISTRO that `just build` produced, and the runtime is COPIED there beside the
+# independent: name the PROJECT, and the runtime is COPIED to
+# `<destination>/<project>/instance`, outside this checkout and beside the
 # deployment, with one `instance.json` that selects every lifecycle command
-# below. Without those two operands this composes the deployment in place and
-# installs nothing, which is the older form and still works.
-# EXTRA forwards operands to the helper verbatim -- `--no-repositories` when
-# you mean an installation that prepares none, or `--repository-source` when
-# the repositories should come from another checkout. The normal form is still
-# two operands.
-bootstrap INPUTS DESTINATION="" DISTRO="" EXTRA="":
+# below. PROJECT is one directory name and never a path (061). The destination
+# is the FOLDER the project's directory is placed in: the instances root
+# (BATON_INSTANCES_ROOT, else ~/baton-instances) unless EXTRA names another
+# with `--destination <folder>`; it never replaces the project's placement.
+# DISTRO is the runtime `just build` produced, and without one this builds it.
+# Without PROJECT this composes the deployment in place and installs nothing,
+# which is the older form and still works.
+# EXTRA holds the installer's other options as one operand --
+# `--no-repositories` when you mean an installation that prepares none, or
+# `--repository-source <checkout>` when the repositories should come from
+# another checkout. The normal form is still two operands.
+[positional-arguments]
+bootstrap INPUTS PROJECT="" DISTRO="" EXTRA="":
 	#!/usr/bin/env bash
 	set -euo pipefail
-	# AN OPTION IN A POSITIONAL SLOT IS REFUSED, NOT BOUND. [V3]: `just bootstrap
-	# inputs.json /srv/d --no-repositories` binds that option as DISTRO, so the
-	# recipe cheerfully looked for a runtime called `--no-repositories` and the
-	# option never reached the helper. `just` has no option forwarding; the
-	# operand order is the interface, so a mistake in it is said out loud.
-	for SLOT in "{{DESTINATION}}" "{{DISTRO}}"; do
-		if [[ "$SLOT" == -* ]]; then
-			echo "refused: '$SLOT' is an option in a positional slot." >&2
-			echo "  just bootstrap INPUTS DESTINATION [DISTRO] [EXTRA]" >&2
-			echo "  options go in EXTRA, after an empty DISTRO:" >&2
-			echo "  just bootstrap {{INPUTS}} {{DESTINATION}} \"\" \"$SLOT\"" >&2
-			exit 2
-		fi
-	done
-	# RESOLVED BEFORE THE `cd`, so a path you typed means what it says. The body
-	# runs from `python/`, and a relative operand resolved AFTER that would have
-	# quietly meant `v12/python/<what you typed>`.
+	# 061 (review r2, R2): EVERY OPERAND IS A POSITIONAL ARGUMENT OF THIS SCRIPT,
+	# never text written into its source, so a file path with shell syntax in it
+	# is only ever a word.
+	INPUTS="${1:-}" PROJECT="${2:-}" DISTRO="${3:-}" EXTRA_WORDS="${4:-}"
+	WHERE={{quote(invocation_directory())}}
+	JUSTFILE={{quote(justfile())}}
+	# 061 round 6 (owner 2026-12-17): EACH TYPED PATH IS RESOLVED ONCE, HERE,
+	# WHERE THE COMMAND WAS TYPED, to its full path, and only that full path is
+	# handed on: to the check below and to the installer. No
+	# later step resolves it again, and nothing expands a `~`: an unquoted one
+	# was your shell's, and a quoted one is a directory called `~`. `just` runs
+	# this body from `v12/` and the helper from `python/`, and a relative
+	# operand resolved in either would have quietly meant another file.
 	#
-	# ONLY WHAT WAS SUPPLIED. `realpath -m ""` is an error, and resolving the
-	# OPTIONAL distro unconditionally made `just bootstrap inputs.json` -- the
-	# form that installs nothing -- fail in the shell before Python ever ran.
-	# An empty operand is passed through untouched so the refusal comes from the
-	# helper, by name, as it does for every other missing selection.
-	INPUTS_HERE="{{INPUTS}}"
-	if [[ -n "{{INPUTS}}" ]]; then INPUTS_HERE="$(realpath -m "{{INPUTS}}")"; fi
-	DISTRO_HERE="{{DISTRO}}"
-	if [[ -n "{{DISTRO}}" ]]; then DISTRO_HERE="$(realpath -m "{{DISTRO}}")"; fi
+	# ONLY WHAT WAS SUPPLIED. `realpath -m ""` is an error; an empty operand is
+	# passed through untouched so the refusal comes from what reads it, by name.
+	# An option typed in the DISTRO slot is no path: the check below refuses it.
+	INPUTS_HERE="$INPUTS" DISTRO_HERE="$DISTRO"
+	if [[ -n "$INPUTS" ]]; then INPUTS_HERE="$(cd "$WHERE" && realpath -m -- "$INPUTS")"; fi
+	if [[ -n "$DISTRO" && "$DISTRO" != -* ]]; then DISTRO_HERE="$(cd "$WHERE" && realpath -m -- "$DISTRO")"; fi
+	# ONE CHECK OF THE WHOLE REQUEST, BEFORE ANYTHING IS BUILT
+	# (`tools.instance_name.bootstrap_request`). PROJECT is a project name: a
+	# path, `current`, a timestamp or any other word that is not one is refused.
+	# EXTRA is read by the installer's own option table: an option in full and
+	# once, an option typed in a positional slot ([V3]) refused, the
+	# recipe's own operands not taken from it. A refusal says everything that
+	# is wrong and prints the fixed form `just bootstrap <inputs.json> <project>`
+	# (round 7, owner 2026-12-17): no retry is rebuilt from what was typed.
+	#
+	# WHAT COMES BACK IS WHAT THE INSTALLER IS HANDED, as whole words: the
+	# validated folder and project of an installation, then EXTRA's options.
+	# Nothing typed in EXTRA reaches the installer but through that check, so
+	# nothing in it replaces the project's placement.
+	mapfile -d '' -t PASSED < <(cd {{quote(justfile_directory())}}/python && python3 -m tools.instance_name bootstrap --where "$WHERE" -- "$PROJECT" "$DISTRO_HERE" "$EXTRA_WORDS")
+	wait $! || exit 2
 	# TWO OPERANDS, NOT THREE. OWNER-STANDALONE-INTERFACE-20260916.md: "Finish
 	# the agreed two-argument bootstrap: it creates the bundled distro, databases
 	# and independent repositories." Naming a DISTRO is a development
 	# convenience; installing without one BUILDS the distribution here, so the
 	# owner never has to know where a build lands.
-	if [[ -n "{{DESTINATION}}" && -z "{{DISTRO}}" ]]; then
-		just --justfile "{{justfile()}}" build
-		DISTRO_HERE="$(dirname "{{justfile()}}")/python/build/out/distro"
+	if [[ -n "$PROJECT" && -z "$DISTRO" ]]; then
+		just --justfile "$JUSTFILE" build
+		DISTRO_HERE={{quote(justfile_directory())}}/python/build/out/distro
 	fi
-	cd "$(dirname "{{justfile()}}")/python"
+	cd {{quote(justfile_directory())}}/python
 	PREPARED="$(python3 -m tools.environment interpreter)"
 	INSTALLING=()
-	if [[ -n "{{DESTINATION}}" ]]; then
-		INSTALLING+=(--destination "{{DESTINATION}}" --distro "$DISTRO_HERE")
-	fi
-	EXTRA=()
-	if [[ -n "{{EXTRA}}" ]]; then read -r -a EXTRA <<< "{{EXTRA}}"; fi
-	exec env PYTHONPATH=src:. "$PREPARED" -m tools.bootstrap --inputs "$INPUTS_HERE" "${INSTALLING[@]}" "${EXTRA[@]}"
+	if [[ -n "$PROJECT" ]]; then INSTALLING+=(--distro "$DISTRO_HERE"); fi
+	exec env PYTHONPATH=src:. "$PREPARED" -m tools.bootstrap --inputs "$INPUTS_HERE" "${INSTALLING[@]}" "${PASSED[@]}"
 
 # Run the deployment setup's own checks. The memorable name for the command
 # the review specified, so nobody has to reconstruct it from a dossier.
@@ -355,14 +366,19 @@ test-packaging:
 # not this checkout's interpreter, not this checkout's sources -- which is what
 # lets work continue here while Jobs run. Without it, the older form runs from
 # source against BATON_V12_STACK_ROOT.
+[positional-arguments]
 start DESTINATION="":
 	#!/usr/bin/env bash
 	set -euo pipefail
-	if [[ -n "{{DESTINATION}}" ]]; then
+	if [[ -n "${1:-}" ]]; then
 		# THE DEPLOYED INTERFACE, from wherever this was run. The
 		# destination carries its own justfile and resolves every
 		# path from it; nothing here reaches into the deployment.
-		exec just --justfile "$(realpath -m "{{DESTINATION}}")/justfile" start
+		# 061: DESTINATION is the instance's project name and nothing else.
+		# It is this script's argument "$1", never its text
+		# (`tools.instance_name`).
+		FOUND="$(cd {{quote(justfile_directory())}}/python && python3 -m tools.instance_name start -- "$1")"
+		exec just --justfile "$FOUND/justfile" start
 	fi
 	cd "$(dirname "{{justfile()}}")/python"
 	PREPARED="$(python3 -m tools.environment interpreter)"
@@ -372,14 +388,19 @@ start DESTINATION="":
 #
 # Non-zero when an owned process could not be resolved -- stopping a supervisor
 # is not evidence that what it started has finished, and this says so.
+[positional-arguments]
 stop DESTINATION="":
 	#!/usr/bin/env bash
 	set -euo pipefail
-	if [[ -n "{{DESTINATION}}" ]]; then
+	if [[ -n "${1:-}" ]]; then
 		# THE DEPLOYED INTERFACE, from wherever this was run. The
 		# destination carries its own justfile and resolves every
 		# path from it; nothing here reaches into the deployment.
-		exec just --justfile "$(realpath -m "{{DESTINATION}}")/justfile" stop
+		# 061: DESTINATION is the instance's project name and nothing else.
+		# It is this script's argument "$1", never its text
+		# (`tools.instance_name`).
+		FOUND="$(cd {{quote(justfile_directory())}}/python && python3 -m tools.instance_name stop -- "$1")"
+		exec just --justfile "$FOUND/justfile" stop
 	fi
 	cd "$(dirname "{{justfile()}}")/python"
 	PREPARED="$(python3 -m tools.environment interpreter)"
@@ -387,14 +408,19 @@ stop DESTINATION="":
 
 # Process health, snapshot freshness, observed Jobs, the runtime boundary, the
 # prepared environment, and configuration gaps.
+[positional-arguments]
 status DESTINATION="":
 	#!/usr/bin/env bash
 	set -euo pipefail
-	if [[ -n "{{DESTINATION}}" ]]; then
+	if [[ -n "${1:-}" ]]; then
 		# NO ENVIRONMENT REPORT HERE: an installed deployment does not run under
 		# the checkout's virtual environment, so reporting on that environment
 		# would be answering a question nobody asked about it.
-		exec just --justfile "$(realpath -m "{{DESTINATION}}")/justfile" status
+		# 061: DESTINATION is the instance's project name and nothing else.
+		# It is this script's argument "$1", never its text
+		# (`tools.instance_name`).
+		FOUND="$(cd {{quote(justfile_directory())}}/python && python3 -m tools.instance_name status -- "$1")"
+		exec just --justfile "$FOUND/justfile" status
 	fi
 	cd "$(dirname "{{justfile()}}")/python"
 	# The ENVIRONMENT's own state first, under the ambient interpreter, because
@@ -414,15 +440,20 @@ status DESTINATION="":
 # answer to where a deployment's snapshot is. A large tick count rather than an
 # unbounded loop: the viewer owns its own bounded refresh, and Ctrl-C is the
 # documented way out.
+[positional-arguments]
 monitor DESTINATION="" INTERVAL="5":
 	#!/usr/bin/env bash
 	set -euo pipefail
-	if [[ -n "{{DESTINATION}}" ]]; then
+	if [[ -n "${1:-}" ]]; then
 		# THE DEPLOYED INTERFACE, from wherever this was run. The
 		# destination carries its own justfile and resolves every
 		# path from it; nothing here reaches into the deployment.
-		exec just --justfile "$(realpath -m "{{DESTINATION}}")/justfile" monitor "{{INTERVAL}}"
+		# 061: DESTINATION is the instance's project name and nothing else.
+		# It is this script's argument "$1", never its text
+		# (`tools.instance_name`).
+		FOUND="$(cd {{quote(justfile_directory())}}/python && python3 -m tools.instance_name monitor -- "$1")"
+		exec just --justfile "$FOUND/justfile" monitor "${2:-5}"
 	fi
 	cd "$(dirname "{{justfile()}}")/python"
 	PREPARED="$(python3 -m tools.environment interpreter)"
-	exec env PYTHONPATH=src:. "$PREPARED" -m tools.stack monitor --interval "{{INTERVAL}}"
+	exec env PYTHONPATH=src:. "$PREPARED" -m tools.stack monitor --interval "${2:-5}"

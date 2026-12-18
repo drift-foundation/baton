@@ -846,6 +846,198 @@ class TheReadmeQuotesJustRecipes(unittest.TestCase):
                               "README.md:4: just build takes 0..1 operands, not 2"])
 
 
+class TheDocsNameInstancesByProject(unittest.TestCase):
+    """061 (owner 2026-12-12, 2026-12-15, 2026-12-17): an instance is installed straight into
+    ~/baton-instances/<project>/instance and upgraded in place with `just deploy`. No page teaches the retired
+    timestamp directory, `just promote` or the `current` link; a page may name them only to say they are retired."""
+
+    PAGES = sorted({V12 / "INSTALL.md", V12 / "README.md", V12 / "python" / "DEPLOYMENT.md",
+                    V12 / "python" / "TESTING.md", *(V12 / "docs").rglob("*.md"),
+                    # The one page outside v12/ a release ships, declared in CONSUMED_INPUTS.
+                    V12.parent / "docs" / "V12-WORKER-INSTRUCTIONS.md"})
+    OLD = re.compile(r"just promote|baton-instances/(?:<ts>|<team>-<ts>|current\b|[0-9]{8}T[0-9]{6}Z)|current -> instance")
+    PROJECT = re.compile(r"baton-instances\}?/(?:<project>|<other-project>|\$PROJECT)/instance\b")
+
+    def test_the_retired_convention_is_named_only_as_retired(self):
+        self.assertGreater(len(self.PAGES), 20)
+        problems, named = [], 0
+        for page in self.PAGES:
+            # A fenced command belongs to the paragraph that introduces it.
+            for paragraph in page.read_text().replace(":\n\n```", ":\n```").split("\n\n"):
+                if self.OLD.search(paragraph):
+                    named += 1
+                    if "retired" not in paragraph:
+                        problems.append(page.name + ": " + self.OLD.search(paragraph).group(0) + " :: " + paragraph[:120])
+        self.assertEqual(problems, [], "\n".join(problems))
+        self.assertGreaterEqual(named, 2, "the legacy case is no longer documented")
+
+    def test_the_check_flags_the_old_forms(self):
+        for text in ("run `just promote TIMESTAMP` after bootstrap", "S=~/baton-instances/<ts>/instance/distro/x",
+                     "--destination ~/baton-instances/<team>-<ts>/instance", "just --justfile ~/baton-instances/current/instance/justfile status",
+                     "baton-instances/20261206T232154Z/instance", "{instance/, current -> instance}"):
+            self.assertIsNotNone(self.OLD.search(text), text)
+        for text in ("~/opt/baton/releases/current -> <version>", "staged/snapshots/<ts>-baton-<sha8>/",
+                     "~/baton-instances/<project>/instance", "ln -s -- 20261206T232154Z \"$HOME/baton-instances/<project>\""):
+            self.assertIsNone(self.OLD.search(text), text)
+
+    def test_every_install_example_is_the_project_path(self):
+        """A fresh bootstrap goes to <project>/instance: every instance path a page shows is that path, and every
+        `just bootstrap` destination is the project's name (rule B: a recipe takes no path)."""
+        stack = (V12 / "docs" / "STACK.md").read_text()
+        assigned = [line for page in ("docs/STACK.md", "docs/RELEASING.md", "docs/BROKER-ACCOUNTS.md", "INSTALL.md")
+                    for line in (V12 / page).read_text().splitlines()
+                    if re.match(r"^(INSTANCE|instance_dir|S|I)=", line)]
+        self.assertGreaterEqual(len(assigned), 8)
+        for line in assigned:
+            self.assertTrue(self.PROJECT.search(line) or line.startswith('S="$INSTANCE/')
+                            or line in ('INSTANCE=$(just instance "$PROJECT") &&', 'INSTANCE=$(just instance "<project>")',
+                                        'instance_dir="$instances_dir/$project/instance"       # where this one is installed'), line)
+        # Review r5 (follow-up): where a page says where the project is installed, it honors BATON_INSTANCES_ROOT,
+        # as the recipe beside it does.
+        self.assertEqual(stack.count('INSTANCE="${BATON_INSTANCES_ROOT:-$HOME/baton-instances}/$PROJECT/instance"    # where it is installed\n'), 3)
+        self.assertNotIn('"$HOME/baton-instances/', stack)
+        installs = [line.split() for line in stack.splitlines() if line.startswith("just bootstrap ")]
+        installs = [words for words in installs if len(words) > 3 and not words[3].startswith("#")]
+        self.assertGreaterEqual(len(installs), 6)
+        for words in installs:
+            self.assertEqual(words[3], '"$PROJECT"', " ".join(words))
+        self.assertEqual(stack.count('PROJECT="<project>"'), 3)
+        self.assertIn('just bootstrap /abs/inputs.json "<project>" /abs/staged-build/distro\n', (V12 / "docs" / "RELEASING.md").read_text())
+        for page in ("docs/STACK.md", "docs/RELEASING.md", "docs/QUICKSTART.md", "README.md", "INSTALL.md"):
+            for line in (V12 / page).read_text().splitlines():
+                found = re.match(r"^(?:cd v12 && )?just (deploy|channel|start|stop|status|monitor) (\S+)", line)
+                self.assertTrue(found is None or "/" not in found.group(2), page + ": a source recipe is shown a path: " + line)
+        self.assertNotIn("/srv/baton-v12", stack)
+        # Round 6 (owner 2026-12-17): THE DESTINATION IS THE FOLDER, and the project's name places the installation
+        # in it. No page shows `--destination` an instance directory, or a path with the project in it; the
+        # installed command is shown `--project`, and each page that shows an install states the rule.
+        pages = ("docs/STACK.md", "docs/RELEASING.md", "docs/BROKER-ACCOUNTS.md", "docs/DESIGN.md", "README.md", "INSTALL.md")
+        destinations = [found for page in pages for found in re.findall(r"--destination[ =](\"\S+?\"|[^\s`,;)\"]+)", (V12 / page).read_text())]
+        self.assertGreaterEqual(len(destinations), 5)
+        for found in destinations:
+            self.assertNotRegex(found, r"instance\b|<project>|\$PROJECT|\$project\b", found)
+        self.assertEqual(sorted(set(destinations)), ['"$instances_dir"', "/srv/baton-instances", "<folder>"])
+        for page in ("README.md", "INSTALL.md", "docs/BROKER-ACCOUNTS.md"):
+            self.assertRegex((V12 / page).read_text(), r"--project (<project>|\"\$project\")", page)
+        for page in ("docs/STACK.md", "docs/RELEASING.md", "docs/DESIGN.md", "INSTALL.md"):
+            self.assertIn("`<destination>/<project>/instance`", (V12 / page).read_text(), page)
+        # Round 8 (review r7): EVERY PATH A PAGE SHOWS UNDER THE DESTINATION HAS THE PROJECT AND `instance` IN IT. The
+        # lock, the repositories, a worker's storage and the instance's own files were shown directly under
+        # `<destination>`, which is the folder; a path so named is refused, since bootstrap prepares the other.
+        shown = [(page, found) for page in pages + ("docs/PROVIDER-CHECKS.md", "docs/QUICKSTART.md")
+                 for found in re.findall(r"<destination>/[^`\s|)]*", (V12 / page).read_text())]
+        self.assertGreaterEqual(len(shown), 15)
+        for page, found in shown:
+            self.assertTrue(found.startswith("<destination>/<project>/instance"), page + ": " + found)
+        for path in ("/.bootstrap.lock", "/state/…", "/repo/target.git", "/repo/workspace", "/repo/source-<worker_id>", "/workers/<worker_id>/storage"):
+            self.assertIn("`<destination>/<project>/instance" + path + "`", stack.replace("\n", " "), path)
+        self.assertIn("**Nothing expands a `~`**", stack)
+        self.assertIn("**Every path you type is resolved once**", stack)
+        named = [found for page in ("docs/RELEASING.md", "docs/BROKER-ACCOUNTS.md", "README.md")
+                 for found in re.findall(r"just bootstrap \S+ (\S+)", (V12 / page).read_text())]
+        self.assertEqual(named, ['"<project>"'])
+
+    def test_an_upgrade_is_a_snapshot_and_just_deploy_in_place(self):
+        recipes = just_recipes(V12 / "justfile")
+        self.assertEqual(recipes["deploy"], (2, 2))
+        self.assertEqual(recipes["instance"], (1, 1))          # the check alone: it prints the instance's directory
+        self.assertEqual(recipes["promote"], (0, None))        # kept only to refuse, naming the project form
+        for page in ("docs/STACK.md", "docs/RELEASING.md"):
+            text = (V12 / page).read_text()
+            # Guarded: a failed snapshot never reaches the deploy (run in test_deploy).
+            # Round 8 (review r7, item 2 and C-a): THE NAME IS CHECKED FIRST, by the recipe that makes the deploy's
+            # own check and prints the instance's real path; then the snapshot; then the deploy. Nothing in the
+            # block reads the instances root, so both recipes read the one in the environment, and the page says
+            # to export it (run in test_deploy, against the real recipe).
+            self.assertIn('snapshots/$(date -u +%F)-pre-$VERSION" &&\njust deploy "$PROJECT" "$VERSION"\n', text, page)
+            self.assertIn('\nINSTANCE=$(just instance "$PROJECT") &&\n"$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json" \\\n', text, page)
+            self.assertIn("export BATON_INSTANCES_ROOT=/absolute/path", text, page)
+            self.assertNotIn("realpath", text, page)
+            self.assertNotIn('BATON_INSTANCES_ROOT="$ROOT"', text, page)
+            self.assertEqual([words for _, words in just_quotes(V12 / page) if "current" in " ".join(words)], [], page)
+        stack = (V12 / "docs" / "STACK.md").read_text()
+        quoted = [words for _, words in just_quotes(V12 / "docs" / "STACK.md") if words[0] in ("deploy", "channel", "releases", "promote")]
+        self.assertGreaterEqual(len(quoted), 8)
+        for words in quoted:
+            least, most = recipes[words[0]]
+            self.assertTrue(len(words) == 1 or least <= len(words) - 1 <= (most if most is not None else 99), words)
+        self.assertIn("### Name the installation by its project", stack)
+        self.assertIn("#### Upgrade in place: `just deploy`", stack)
+        self.assertIn('ln -s -- 20261206T232154Z "${BATON_INSTANCES_ROOT:-$HOME/baton-instances}/<project>"', stack)
+        self.assertIn("No command restores a snapshot yet", stack)
+        self.assertIn("keeps no `-wal` or `-shm` file, so\nthere is none to restore", stack)
+        # Review r2 (item 2): a shipped page may not name a source recipe, and the installed `upgrade` it named
+        # in round 2 cannot run as written (it needs the new and the old executable at once, and its snapshot
+        # is not named -pre-<version>). So the shipped pages say plainly that they give NO upgrade command
+        # and name neither that one nor a bare `instance upgrade-runtime`. Round 4: the owner ruled on decision C
+        # (2026-12-17): no command upgrades a release installation in place; a team moves to a later release by
+        # `job export` and `job load` (Job 06C, not built yet). The pages say that instead of "decision pending".
+        for page in (V12 / "docs" / "BROKER-ACCOUNTS.md", V12 / "INSTALL.md", V12 / "README.md"):
+            shipped = page.read_text()
+            self.assertNotIn("upgrade-runtime", shipped, page.name)
+            self.assertNotIn("baton-v12-stack upgrade ", shipped, page.name)
+        broker = (V12 / "docs" / "BROKER-ACCOUNTS.md").read_text()
+        flat = lambda text: " ".join(text.split())                                      # noqa: E731
+        ruled = ("(owner ruling 2026-12-17). A team moves to a later release by exporting its Jobs and loading them "
+                 "into a fresh installation of that release (`job export`, then `job load`), and those two commands "
+                 "are not in this release yet.")
+        self.assertIn("**This page gives no upgrade command.** No command upgrades a release installation in place "
+                      + ruled, flat(broker))
+        self.assertIn("This guide gives no command that upgrades it in place " + ruled, flat((V12 / "INSTALL.md").read_text()))
+        for page in (V12 / "docs" / "BROKER-ACCOUNTS.md", V12 / "INSTALL.md", V12 / "docs" / "STACK.md"):
+            self.assertNotIn("decision pending", page.read_text(), page.name)
+        # Review r3: the packaged converting `upgrade` could not reach its own snapshot. The guide no longer
+        # prescribes it and says what the owner ruled instead.
+        self.assertNotIn("Store conversion: the new runtime's `upgrade`", stack)
+        self.assertNotIn('baton-v12-stack" upgrade ', stack)
+        self.assertNotIn("--worker-images \"$PLAN\"", stack)
+        self.assertIn("#### A release that needs a store conversion", stack)
+        self.assertIn("(#a-release-that-needs-a-store-conversion)", stack)
+        self.assertIn("No upgrade in place crosses a store conversion, and this guide gives no command for one (owner "
+                      "ruling 2026-12-17).", flat(stack))
+        self.assertIn("`job export`, then `job load` (Job 06C). Those two commands are not built yet.", flat(stack))
+        # Rule B (owner 2026-12-17): the guide states that a recipe takes the project name and never a path, the
+        # one link a recipe follows, and the safe link removal.
+        self.assertIn("**No recipe takes a path** (owner ruling 2026-12-17). A word with a `/` in it is refused as it "
+                      "stands, and so is `..`: nothing in it is tidied, resolved or followed.", flat(stack))
+        self.assertIn("An instance kept under another directory is selected by pointing `BATON_INSTANCES_ROOT` at the "
+                      "directory that holds its project directory, and then by its project name.", flat(stack))
+        self.assertIn("**This is the one link a recipe follows**: a link directly under the instances root, under a "
+                      "project name, whose target is exactly the name of a timestamp directory beside it that holds an "
+                      "installation.", flat(stack))
+        self.assertNotIn("a path through the project link", flat(stack))
+        self.assertNotIn("has a slash", flat(stack) + flat((V12 / "docs" / "RELEASING.md").read_text()))
+        self.assertNotIn("selector before it follows any link", flat(stack))
+        self.assertIn('pgrep -af -- "$LINK/"; [ $? -eq 1 ] && [ -L "$LINK" ] && rm -- "$LINK"', stack)
+        self.assertNotIn("|| rm", stack)
+        self.assertIn("`BATON_INSTANCES_ROOT` must be absolute as you typed it.", stack)
+        # Review r3 (N1, N4): the guide states the project name, the validated root and that nothing names `current`.
+        from tools import instance_name
+        for page in (stack, (V12 / "docs" / "DESIGN.md").read_text()):
+            self.assertIn("`" + instance_name.NAME.pattern + "`", page)
+        self.assertIn("lowercase letters, digits, `.`, `_` and `-`", flat((V12 / "INSTALL.md").read_text()))
+        self.assertIn("The root is resolved once to its real path, one component at a time, before anything under it "
+                      "is read", flat(stack))
+        # Round 7 (owner 2026-12-17: "we don't need rename feature, we can just say 'invalid name and explain why'"):
+        # no page offers a rename or a migration of an installation, the guide states the one sentence a refusal
+        # says with the pattern the code holds, and that a refusal prints the fixed form and nothing that was typed.
+        self.assertIn("`current` is not a project name, and neither is a timestamp (`20261206T232154Z`); a real directory "
+                      "named `current` is refused too, like any other invalid name.", flat(stack))
+        self.assertIn("`invalid project name '<word>': <why> (a project name is one directory name matching "
+                      + instance_name.PATTERN + ", not 'current')`", flat(stack))
+        self.assertEqual(instance_name.invalid("Acme"), "invalid project name 'Acme': it does not start with a lowercase letter or a digit "
+                         "(a project name is one directory name matching " + instance_name.PATTERN + ", not 'current')")
+        self.assertIn("Nothing you typed is put back into a printed command", flat(stack))
+        self.assertIn("Nothing renames or moves an installation (owner ruling 2026-12-17).", flat(stack))
+        for page in ("docs/STACK.md", "docs/RELEASING.md", "docs/DESIGN.md", "INSTALL.md", "README.md", "docs/QUICKSTART.md", "docs/BROKER-ACCOUNTS.md"):
+            text = (V12 / page).read_text()
+            for gone in ("mv -- ", "ln -s -- <project>", "Rename it", "renamed installation", "to run instead", "is not refused again", "prints both exports"):
+                self.assertNotIn(gone, text, page)
+        self.assertIn("the whole word, and is not `current`. There is no path selector", flat((V12 / "docs" / "DESIGN.md").read_text()))
+        self.assertNotIn("may point at a real\ndirectory that has such a name", stack)
+        self.assertNotIn("### Select the current installation", stack)
+
+
 def just_problems(path, recipes):
     problems = []
     for number, words in just_quotes(path):
@@ -981,3 +1173,119 @@ class TheUserVocabularyIsJobAndRun(unittest.TestCase):
                     if isinstance(held, ast.Constant) and type(held.value) is str and FORMER.search(held.value):
                         found.append(page.name + ":" + str(held.lineno) + ": " + held.value.strip()[:80])
         self.assertEqual(found, [])
+
+
+class EveryPrintedRecipeRunsFromTheRepositoryRoot(unittest.TestCase):
+    """061 review r2 (R3): every `just ...` line a tool prints runs from the repository root.
+
+    The repository root has its own justfile (v11's `start`, `stop` and `status`, and no `deploy`, `releases`
+    or `setup`), so a bare `just deploy ...` printed by a v12 tool is a dead end there, and a bare `just stop`
+    reaches another product. One function makes every such line, `tools.instance_name.command`, naming the
+    v12 justfile by absolute path; this reads all of `tools/`, finds every recipe handed to it, asks `just
+    --show` for each FROM THE REPOSITORY ROOT, and holds the remaining bare mentions to a named list."""
+
+    TOOLS = V12 / "python" / "tools"
+    JUSTFILE = V12 / "justfile"
+    MAKERS = ("_just", "command", "_lifecycle")
+    # Bare `just <recipe>` text that is not a line for the operator to run where they stand, and why.
+    BARE = {
+        ("bootstrap.py", "bootstrap"): "a comment inside the DEPLOYED justfile's own text",
+        ("bootstrap.py", "status"): "printed and written as `cd <destination> && just status`: the directory is given",
+        ("bootstrap.py", "stop"): "a comment inside the DEPLOYED justfile's own text",
+        ("instance_name.py", "promote"): "names the retired recipe it refuses; no line to run",
+        ("instance_name.py", "bootstrap"): "names the recipe whose DESTINATION it refuses; the line to run follows it, by absolute justfile",
+        # Round 4 (review r3): the product package is read too. These two say where to stand, and that directory
+        # holds the deployed justfile whose `start` and `stop` they mean; the reviewer ruled them acceptable.
+        ("job_manager/cost_tier.py", "start"): "printed as `just stop`, then `just start`, in this instance's directory",
+        ("job_manager/cost_tier.py", "stop"): "printed as `just stop`, then `just start`, in this instance's directory",
+    }
+    PACKAGE = V12 / "python" / "src" / "baton_v12"
+
+    def setUp(self):
+        import shutil
+        self.just = shutil.which("just")
+        if self.just is None:
+            raise AssertionError("`just` is not on PATH; this case asks `just --show` for every printed recipe.")
+        self.root = V12.parent                      # the repository root: only the directory the lines are run in
+        self.recipes = set(just_recipes(self.JUSTFILE)) | set(just_recipes(V12 / "python" / "justfile"))
+
+    def constants(self, tree):
+        """Every string constant that is not a docstring."""
+        docs = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body \
+                    and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant):
+                docs.add(id(node.body[0].value))
+        return [node for node in ast.walk(tree)
+                if isinstance(node, ast.Constant) and type(node.value) is str and id(node) not in docs]
+
+    def test_no_tool_prints_a_bare_recipe_line(self):
+        bare = re.compile(r"(?<![\w./-])just (?!--justfile\b)([a-z][a-z-]*)\b")
+        found = {}
+        pages = [(page.name, page) for page in sorted(self.TOOLS.glob("*.py"))]
+        pages += [(str(page.relative_to(self.PACKAGE)), page) for page in sorted(self.PACKAGE.rglob("*.py"))]
+        self.assertGreater(len(pages), 150)
+        for name, page in pages:
+            for node in self.constants(ast.parse(page.read_text())):
+                for match in bare.finditer(node.value):
+                    if match.group(1) in self.recipes:
+                        found.setdefault((name, match.group(1)), node.lineno)
+        self.assertEqual(sorted(found), sorted(self.BARE), found)
+
+    def test_the_authority_store_names_the_source_deploy_as_a_line_that_runs_from_the_root(self):
+        """Review r3 (dead end): a store this build cannot open said `just deploy INSTANCE <version>`, which the
+        repository root's own justfile does not have. The package knows no checkout, so it prints the same line
+        the one maker prints from an installed bundle, and both of its refusals carry it."""
+        from baton_v12.authority import store
+        from tools import instance_name
+        with mock.patch.object(instance_name, "source_justfile", return_value=None):
+            self.assertEqual(store.SOURCE_DEPLOY, instance_name.command(["deploy", instance_name.PROJECT, instance_name.Blank("<version>")]))
+        source = (self.PACKAGE / "authority" / "store.py").read_text()
+        self.assertEqual(source.count("{SOURCE_DEPLOY}"), 2)
+        self.assertNotIn("just deploy", source)
+        line = store.SOURCE_DEPLOY.replace(instance_name.CHECKOUT, str(V12.parent)).replace(" deploy ", " --show deploy ")
+        done = subprocess.run(["bash", "-c", line.split(" <")[0]], capture_output=True, text=True, timeout=60, cwd=str(self.root))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("deploy INSTANCE TARGET", done.stdout)
+
+    def test_every_recipe_a_tool_prints_is_shown_from_the_repository_root(self):
+        from tools import instance_name
+        named = set(instance_name.VERBS) | {"bootstrap", "releases"}
+        for page in sorted(self.TOOLS.glob("*.py")):
+            tree = ast.parse(page.read_text())
+            # A maker is the module's own top-level function of that name, or `instance_name`'s (imported under
+            # that name, or as `maker`): a nested helper
+            # that happens to be called `command` (an installed line's, in job_cancellation) makes no recipe line.
+            own = {one.name for one in tree.body if isinstance(one, ast.FunctionDef)}
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                if not ((isinstance(func, ast.Name) and func.id in self.MAKERS and func.id in own)
+                        or (isinstance(func, ast.Attribute) and func.attr in self.MAKERS and getattr(func.value, "id", None) in ("instance_name", "maker"))):
+                    continue
+                words = node.args[0].elts if node.args and isinstance(node.args[0], (ast.List, ast.Tuple)) else node.args
+                if words and isinstance(words[0], ast.Constant) and type(words[0].value) is str:
+                    named.add(words[0].value)
+        # The makers are really used: the release tool alone prints all of these.
+        self.assertLessEqual({"build", "deploy", "release", "releases", "setup", "start", "channel", "batch-evidence",
+                              "test-all", "test-group", "stop", "status"}, named)
+        self.assertTrue(str(self.JUSTFILE).startswith("/"))
+        self.assertEqual(instance_name.command(["releases"]), "just --justfile " + str(self.JUSTFILE) + " releases")
+        for recipe in sorted(named):
+            line = instance_name.command(["--show", recipe])
+            self.assertTrue(line.startswith("just --justfile " + str(self.JUSTFILE) + " "), line)
+            done = subprocess.run(["bash", "-c", line], capture_output=True, text=True, timeout=60, cwd=str(self.root))
+            self.assertEqual(done.returncode, 0, (recipe, done.stderr))
+            self.assertIn(recipe, done.stdout)
+
+    def test_an_installed_bundle_prints_the_path_to_fill_in(self):
+        """A frozen bundle has no checkout beside it, so the same maker prints the justfile as a placeholder
+        rather than a bare recipe that would reach whichever justfile is nearest."""
+        from tools import instance_name
+        with mock.patch.object(instance_name, "source_justfile", return_value=None):
+            self.assertEqual(instance_name.command(["deploy", instance_name.PROJECT, instance_name.Blank("<version>")]),
+                             "just --justfile <baton-checkout>/v12/justfile deploy <project> <version>")
+            # Only the maker's own fill-in words are bare; the same text from an operator is an operand, and quoted.
+            self.assertEqual(instance_name.command(["deploy", "<project>", "my<dev>.json"]),
+                             "just --justfile <baton-checkout>/v12/justfile deploy '<project>' 'my<dev>.json'")

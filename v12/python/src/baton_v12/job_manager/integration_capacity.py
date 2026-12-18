@@ -1629,6 +1629,55 @@ def failed_integration_of(store, stage_id, episode):
     return dict(account, settled=settled)
 
 
+def _stopped_over_temp_space(store, control, member):
+    """05R: THE PROOF THAT A MANAGED PREPARATION OR APPLY ENDED ON THE
+    MANAGER'S OWN TERMINAL TEMP-SPACE FAILURE, as the evidence of its failed
+    account; None when the Job store holds no such failure for this execution.
+
+    EVERY MEMBER IS THE MANAGER'S RECORD AND NONE IS A WORKER'S: the terminal
+    capacity row (`temp_space_ledger.failure_of`), the durable last word taken
+    after the writer ceased (`verdict_of`: the final measurement, or the final
+    unmeasurable strike -- without it the attempt is not settled), and the
+    exact runtime the control store records DESTROYED. A stopped execution
+    published no report, so nothing of its output is read here. For an apply,
+    that the target was not published and the grant was ended unchanged is
+    proved by the caller, beside this, exactly as for a reported failure; a
+    preparation never holds a grant."""
+    from . import temp_space_ledger
+
+    attempt, phase = member["execution_attempt_id"], member["phase"]
+    failure = temp_space_ledger.failure_of(store, attempt)
+    if failure is None:
+        return None
+    verdict = temp_space_ledger.verdict_of(store, attempt)
+    if verdict is None:
+        # Round 4 (G3a): every remedy here is carried as the refusal's `exits`
+        # too -- the owner's command as argv, or the structured statement
+        # that none is needed.
+        needed = "no command is needed: the serving manager measures it on its next read"
+        raise temp_space_ledger.refused(
+            "refused", "precondition",
+            f"managed {phase} {name_value(attempt)} failed on its temp space and its final measurement is "
+            f"not recorded yet; nothing of it is settled until the manager has measured it after its "
+            f"runtime stopped. N" + needed[1:], temp_space_ledger.automatic_exits(needed))
+    with control.snapshot():
+        runtime = attempt_runtime_of(control, attempt)
+    if runtime is None or runtime["execution_runtime"] != "destroyed" or runtime["runtime_id"] is None:
+        # Round 3 (G3): what ends the wait is said whole. An apply is retired
+        # by the owner's ending (the complete command, or that none exists
+        # for this store); a preparation by the manager's own next sweep.
+        needed = "no command is needed: the manager's next sweep retires it and asks this settlement again"
+        exits = temp_space_ledger.integration_exits(store, attempt) if phase == "apply" else temp_space_ledger.automatic_exits(needed)
+        raise temp_space_ledger.refused(
+            "refused", "precondition",
+            f"managed {phase} {name_value(attempt)} failed on its temp space and its runtime is not recorded "
+            f"destroyed; a failed {phase} is settled only behind a runtime positively gone. "
+            + (temp_space_ledger.integration_exit_said(exits) if phase == "apply" else "N" + needed[1:]), exits)
+    return {"temp_space": {"classification": failure["classification"], "source": failure["source"],
+                           "verdict": verdict},
+            "runtime_id": runtime["runtime_id"], "execution_runtime": runtime["execution_runtime"]}
+
+
 def settle_failed_integration(store, control, *, orchestration_id, phase, coordinator=None):
     """Retain an owned failure before cancelling plans and releasing capacity."""
     from ..worker_manager.attempts import attempt_start_failure_of
@@ -1647,12 +1696,21 @@ def settle_failed_integration(store, control, *, orchestration_id, phase, coordi
         start = attempt_start_failure_of(control, attempt)
         if start is not None and start["runtime_id"] is not None and member["outcome"] == "failed":
             evidence = {"start_operation_id": start["start_operation_id"], "runtime_id": start["runtime_id"]}
+        elif phase == "prepare" and member["outcome"] == "failed" \
+                and (stopped := _stopped_over_temp_space(store, control, member)) is not None:
+            # 05R: a preparation the manager stopped produced no candidate,
+            # so the coordinator holds no measured phase to read.
+            evidence = stopped
         else:
             if coordinator is None:
                 _refuse("the failed integration has no owned measured phase")
             result = reconciliation.managed_result_of(coordinator, orchestration_id)
             measured = result["phases"].get(phase)
-            if measured is None or measured["task"]["execution_attempt_id"] != attempt:
+            # 05R: AN APPLY THE MANAGER STOPPED OVER ITS TEMP SPACE COLLECTED
+            # NOTHING, so it has no measured phase to prove a failure with. Its
+            # proof is the manager's own (`_stopped_over_temp_space`), never a report.
+            stopped = _stopped_over_temp_space(store, control, member) if phase == "apply" and measured is None else None
+            if stopped is None and (measured is None or measured["task"]["execution_attempt_id"] != attempt):
                 _refuse("the failed integration phase belongs to another execution")
             if phase == "prepare":
                 if result["state"] != "blocked":
@@ -1665,7 +1723,7 @@ def settle_failed_integration(store, control, *, orchestration_id, phase, coordi
                 lease = lease_of(coordinator, "managed-lease:" + attempt)
                 if reconciliation.publication_of(coordinator, orchestration_id, "apply") is not None or entry is None or entry["state"] != "refused" or lease is None or lease["state"] != "released" or lease["ending"] != {"outcome": "entry-refused"}:
                     _refuse("the failed apply has not settled its unchanged target entry and lease")
-                evidence = reconciliation.managed_apply_failure_evidence(coordinator, control, orchestration_id, entry["settlement"]["detail"])
+                evidence = stopped if stopped is not None else reconciliation.managed_apply_failure_evidence(coordinator, control, orchestration_id, entry["settlement"]["detail"])
             else:
                 evidence = {"phase_digest": managed_execution.digest(measured)}
         account = {"orchestration_id": orchestration_id, "parent": _failed_parent(store, root), "phase": phase,

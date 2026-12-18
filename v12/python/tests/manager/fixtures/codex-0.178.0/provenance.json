@@ -1,0 +1,30 @@
+{
+  "kind": "host CLI help capture (Job 068), not turn output and not a worker-image observation",
+  "cli_build": "0.178.0",
+  "captured": "2026-12-17",
+  "source": "the host's npm install of @openai/codex@0.178.0 (the package and version worker/Dockerfile.codex pins); linux-x64 musl binary sha256 fd1a66f8a2b9da897fab5da8918ed8fa34c821e16ab15c1ecf3dc82dce89d3f4. This is the host's help, not the image's: nothing checks the image's own help output. The owner checks new images with an ordinary Run after pool install-images",
+  "commands": {
+    "version.txt": "codex --version",
+    "exec-help.txt": "codex exec --help",
+    "exec-resume-help.txt": "codex exec resume --help",
+    "bundled-models.projection.json": "codex debug models --bundled, with an empty HOME and CODEX_HOME (no login present, no refresh); two models and four members kept, raw output sha256 64d913c365e4aeceadf0e7325df540e98b3bf926237c77e2304c54c03685fcac"
+  },
+  "model_called": false,
+  "login_or_credential_read": false,
+  "evidences": "option and subcommand names and their help text for this build; the reasoning levels, default level and service tier ids of the catalog shipped in this binary (a logged-in CLI may refresh it, so the served default is not evidenced)",
+  "does_not_evidence": "the worker image's own help output; exec --json frame shapes, the turn.completed usage member set, whether a turn with the deprecated -c level override still completes, authentication; the reasoning level or service tier actually served",
+  "files": {
+    "version.txt": {
+      "sha256": "fb05a2aa790bbc83f990d0fe46fd8b24e4630ad3ec7c95d42dccbd7a32529c15"
+    },
+    "exec-help.txt": {
+      "sha256": "1a988791a3a34197fbfd00bec7fd9fa064d233bc12e10526b2ae2db433a85dd5"
+    },
+    "exec-resume-help.txt": {
+      "sha256": "cddf1084257eac3d681bb439835a36129454921fbcd43a5a3865a92e860b345c"
+    },
+    "bundled-models.projection.json": {
+      "sha256": "23868bbeda0ff9c1f9380f6493e056892d7627853ed89753b66e9640fd9d9cad"
+    }
+  }
+}

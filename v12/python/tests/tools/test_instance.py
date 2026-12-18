@@ -839,7 +839,7 @@ class TheDeploymentCarriesItsOwnJustfile(Fixture):
         from tools import bootstrap
 
         self.bootstrap = bootstrap
-        self.destination = str(self.root / "deployment")
+        self.destination = str(self.root / "deployment" / "instance")
         self.places = instance.layout(self.destination)
         self.text = bootstrap.deployed_justfile(self.places)
 
@@ -861,7 +861,7 @@ class TheDeploymentCarriesItsOwnJustfile(Fixture):
         self.assertIn('INSTANCE := HERE / "instance.json"', self.text)
         for line in self.text.splitlines():
             if line.startswith("\t"):
-                self.assertIn("{{COMMAND}}", line, line)
+                self.assertIn("{{quote(COMMAND)}}", line, line)     # 061 N2: one quoted word, never shell source
                 self.assertNotIn("$PWD", line, line)
 
     def test_the_instance_selector_is_still_what_selects(self):
@@ -870,7 +870,7 @@ class TheDeploymentCarriesItsOwnJustfile(Fixture):
         verifies the runtime and still refuses another instance's selector."""
         for line in self.text.splitlines():
             if line.startswith("\t") and "identity" not in line:
-                self.assertIn('--instance "{{INSTANCE}}"', line, line)
+                self.assertIn('--instance {{quote(INSTANCE)}}', line, line)
 
     def test_it_is_not_a_login_shell(self):
         """The first live run printed a profile permission error before every
@@ -913,8 +913,8 @@ class TheDeploymentCarriesItsOwnJustfile(Fixture):
         recipe names an old spelling."""
         import shlex
         from tools import cli_renames, stack_command
-        commands = [shlex.split(line.replace("{{COMMAND}}", "c").replace("{{INSTANCE}}", "i")
-                                .replace("{{INTERVAL}}", "5"))[1:]
+        commands = [shlex.split(line.replace("{{quote(COMMAND)}}", "c").replace("{{quote(INSTANCE)}}", "i")
+                                .replace("{{quote(INTERVAL)}}", "5"))[1:]
                     for line in self.text.splitlines() if line.startswith("\t")]
         self.assertEqual(sorted(argv[0] if argv[0] != "instance" else " ".join(argv[:2]) for argv in commands),
                          ["identity", "instance repository", "instance start", "instance stop", "monitor", "status"])
@@ -930,7 +930,7 @@ class TheDeploymentCarriesItsOwnJustfile(Fixture):
         keeps the verbs it serves, so a rollback or an old build still runs."""
         old = self.bootstrap.deployed_justfile(self.places, {"frozen": True})
         for verb in ("start", "stop", "repository"):
-            self.assertIn('"{{COMMAND}}" ' + verb + ' --instance', old)
+            self.assertIn('{{quote(COMMAND)}} ' + verb + ' --instance', old)
         self.assertNotIn("instance start", old)
 
     def test_existing_material_at_that_name_is_refused(self):
@@ -1450,7 +1450,7 @@ class TheDeploymentCarriesItsOwnJustfile(Fixture):
                 mock.patch.object(instance, "create",
                                   side_effect=OSError("the disk went away")):
             code = self.bootstrap.main(
-                ["--inputs", str(inputs), "--destination", self.destination,
+                ["--inputs", str(inputs), "--destination", str(self.root), "--project", "deployment",
                  "--distro", str(source), "--no-repositories"], stream=out)
         printed = out.getvalue()
         self.assertEqual(code, 2, printed)
@@ -1521,7 +1521,7 @@ class TheDeploymentCarriesItsOwnJustfile(Fixture):
                                   side_effect=OSError("the disk went away")), \
                 mock.patch.object(os, "unlink", refusing):
             code = self.bootstrap.main(
-                ["--inputs", str(inputs), "--destination", self.destination,
+                ["--inputs", str(inputs), "--destination", str(self.root), "--project", "deployment",
                  "--distro", str(source), "--no-repositories"], stream=out)
         printed = out.getvalue()
         self.assertEqual(code, 2, printed)
@@ -1571,7 +1571,7 @@ class TheDeploymentCarriesItsOwnJustfile(Fixture):
                                   side_effect=TypeError("a bug in here")):
             with self.assertRaises(TypeError):
                 self.bootstrap.main(
-                    ["--inputs", str(inputs), "--destination", self.destination,
+                    ["--inputs", str(inputs), "--destination", str(self.root), "--project", "deployment",
                      "--distro", str(source), "--no-repositories"],
                     stream=io.StringIO())
 

@@ -1269,17 +1269,75 @@ manager's, held in its Job store.
   something or met a different obstacle, until it reads the scratch back empty
   and has committed that pass. No Baton command removes
   such a remainder; status says so and names the directory to clear by hand.
-  A NEVER-STARTED attempt whose reservation no allocation will end has one exit,
-  reached from stale recovery: the existing pre-attachment fence ends its
-  assignment at the Authority so no start can commit, the existing unstarted
-  settlement proves positive never-start, and then the reservation is released.
-  Neither age nor a missing runtime id alone releases anything.
+  A NEVER-STARTED attempt whose reservation no allocation will end has one exit:
+  the existing pre-attachment fence ends its assignment at the Authority so no
+  start can commit, the existing unstarted settlement proves positive
+  never-start, and then the reservation is released. Neither age nor a missing
+  runtime id alone releases anything. The exit is reached from stale recovery
+  and, for an attempt with no allocation (judgment, analysis), from the
+  manager's own tick and restart (Job 05S): the manager reads its ledger for
+  such reservations, and ends one only through that attempt's own composition,
+  rebuilt from its retained dispatch, and only when whoever would start it is
+  positively over (the judged Job is fenced; the analysed failure's owner item
+  is delivered). An attempt whose driver may still start it is left alone. The
+  intent is journalled before the fence and the outcome after both owners
+  answered; a manager that died in between left the control store ahead of the
+  Authority, so the declared fence and the settlement's gate discharge are
+  carried again by their own identities, whether or not the settled attempt's
+  bytes were already released. Every step taken for one attempt or one retained
+  dispatch runs inside that attempt's own isolation: reading and parsing the
+  dispatch, deriving the attempt identity from it, reading the attempt's runtime
+  record, rebuilding its composition, the fence, the settlement, the release and
+  reading the outcome back. Whatever refuses or breaks there (the Authority, a
+  store, the dispatch, the composition) is journalled for that attempt with its
+  cause, does not fail the tick and does not delay another attempt: a healthy
+  attempt beside a malformed dispatch is ended on the same pass. A dispatch that
+  cannot be read, or from which no identity can be derived, names no attempt and
+  is attributed to none: which attempt it was dispatched for is what could not be
+  read. Every such dispatch is kept, with its path and its own cause. A held
+  never-started judgment that no identified dispatch composes is recorded with
+  that as its own cause and, beside it, the whole list of unidentified dispatches,
+  which is not shortened to fit the bounded cause; status prints the list with the
+  reservation and says that it is attributed to no attempt. Once a dispatch can be
+  identified again its attempt reports its own cause and the others list only
+  what is still unidentified.
+  Two failures are wider than one attempt, because nothing then tells attempts
+  apart: a directory of retained dispatches that cannot be listed is the recorded
+  cause of every held never-started judgment (and of no analysis); and while the
+  Job store itself cannot be read or written, no attempt can be named and nothing
+  can be journalled, so the next pass asks again. Every status that reads the Job
+  store, text status with no Job listed included, shows the attempt, whether its
+  reservation is still held, the cause, and that no command exists because the
+  manager repeats the recovery itself. A reservation is held until the ledger
+  records it closed (its scratch read back empty, or the bytes a release left
+  behind observed gone): until then it is shown as held, as admission counts it,
+  and afterwards as closed, and the recovery's own answer says the same. The
+  TUI's Job list gives these notices at most three lines and never its last list
+  row: when they do not all fit whole, the first line says how many there are,
+  how many are shown and that `:workers` prints each one whole, and a shown one
+  leads with its attempt and cause and ends in an ellipsis when cut. That first
+  line is the longest wording that fits the terminal whole, so no count and never
+  the `:workers` pointer is cut, at the smallest supported terminal included. With
+  no line to spare, one head line carries the marker whole (how many notices, and
+  `:workers`) and gives up its own text for it: the label filter or the search
+  text first (the one not being typed, when both are shown), else the project
+  filter line, never the title and its counts. An attempt
+  that cannot be bound to its own composition (its judge was reconfigured since,
+  its dispatch is gone, unreadable or names another attempt) is never fenced on a
+  guess; it is listed the same way and stays held until it can be bound again
+  (ending it under another configuration is Job 069).
 - STATUS. A stage waiting for temp space shows `WAITING` naming the attempts it
   waits for, with the installed policy (storage, bytes, the complete command)
   and the actual live reservations (each at the bytes it was made with and what
   the manager measured it using), read from the Job store, also by read-only
   status. Space that live attempts occupy, and that ended attempts hold until
-  they are reclaimed, comes back; a shortage it covers is `WAITING`. A stage
+  they are reclaimed, comes back; a shortage it covers is `WAITING`. Bytes that
+  are also linked from outside a scratch do not come back when it is emptied
+  and are not counted as space that will. A measurement is a walk, not a
+  snapshot, so a file with several links is counted as coming back only when
+  every link was met inside the scratch and none of them changed while it was
+  measured (the inode's change time); one that moved meanwhile is left out, which
+  can only understate what comes back. A stage
   whose attempt has unresolved measurements, a stop ordered and not confirmed,
   or bytes left in its scratch after settlement says so, from the same rows.
   EVERY REMAINDER IS LISTED, whichever attempt left it, with the ABSOLUTE PATH
@@ -1289,8 +1347,9 @@ manager's, held in its Job store.
   under every stage that has not ended, or the last one when all have; and all
   of them in the reason of a stage that waits for temp space.
   Only a
-  setting the storage could not hold even then is a `DECISION`. A reader that
-  holds no installed policy says the assessment is unavailable to it. A remedy
+  setting the storage could not hold even then is a `DECISION`. Every reader
+  that holds no installed policy, read-only status with or without a control
+  store included, says the assessment is unavailable to it. A remedy
   comes only from manager-owned policy and is printed verbatim as its own
   command line, apart from every sentence, or the line says that none exists;
   never a placeholder, never worker text.
@@ -1302,12 +1361,362 @@ condition. Nothing is truncated. A build, verify or review worker whose
 `/scratch`, delivery document or verifier mount is missing or invalid refuses
 before any child; there is no fallback to the 64 MiB `noexec` `/tmp`. Delivery
 proves the scratch is disk that permits exec and makes the verifier directory,
-and the runtime composer refuses a scratch delivered without it. The runtime
+and the mount is proved before the start is journalled and again by the runtime
+composer. A verifier directory found missing or invalid at delivery or before the
+start is journalled ends the attempt, whose scratch the manager empties itself
+(Job 05S). For a phase attempt its exit is to cancel the Run and re-run its Job,
+which gets a new scratch. An integration attempt or its preparation child states
+instead that no supported command repairs it, and the owner ends that attempt
+(Job 05R; owner ruling 2026-12-17, rc.11 batch). The two complete installed commands are printed only when `job
+replace-run` would accept the Run, and one function decides that for the command
+and for everyone who prints it: the command's own standing checks, on which the
+command itself refuses. They are that the Run is the Job's current Run, that no
+integration of it was attempted (the command reads no integration's disposition),
+and that its frozen project source and resolution exist. Whether the Run has
+ended is not among them: the printed cancel is what ends it, and the command
+answers that itself. The refusal asks the function when it is made. It prints the
+pair if the function accepts. If the function refuses, it names no command and
+says that no supported command applies now, with the function's own reason, and
+names the status command that asks again. To do this the refusal reads the
+instance selector, then the Run's Job, then the function. A failure of any of
+these reads, the first included, never replaces the refusal: the attempt's
+recorded failure is still the verifier refusal with its own classification and
+cause, it names no command, and it gives the failed read's cause. No answer is
+recorded. What is journalled with the refusal is the pair, as structured exits
+bound to that refusal's exact text. When the Run's Job could not be read, the
+pair is composed from the Job the attempt's own stage names, without reading, so
+it is journalled all the same and the refusal names the status command that asks
+again. When no pair can be composed (the selector could not be read, the instance
+has none, or the stage names no Job), none is journalled and the refusal says so
+instead of promising a later evaluation; such a refusal has no command in status
+afterwards (Job 06A).
+
+All of that is a phase attempt's. A failure-analysis attempt and a derived-result
+judgment attempt are no phase of a Run, and one that ends in anything but a valid
+success is given up (owner 2026-12-17). One function decides this, from the Worker
+Manager's own records alone, and the manager's tick, the stage's observation and
+status all read its answer, so they agree. It gives up, naming the cause:
+
+- **refused**: a recorded preparation or start failure, a refused temp space or
+  verifier directory included, once the record shows no runtime that could still
+  run. The cause is the recorded one, with its own classification;
+- **nothing frozen**: the runtime ended and froze no result (a judge that faulted,
+  one whose container is gone with no answer written, an attempt the manager ended
+  on its temp space);
+- **frozen, not completed**: the result was frozen `unable`, `plan-rejected` or
+  `cancelled`;
+- **completed with a missing or malformed report**: the frozen result carries no
+  valid analysis report about the same failure evidence, or no closed verdict about
+  the dispatched candidate in accepted custody.
+
+A valid success is the only other ending: a valid analysis report, or a valid
+verdict (one that does not accept the result is still a valid success of the
+attempt, and is not given up). Except for the refused shape, nothing is given up
+until Docker has shown the attempt's runtime stopped or gone and the attempt's
+ending is settled. Until then the attempt is asked again, and that is a wait, never
+a failure; nothing is inferred from age or from one refused tick. An analysis is
+concluded whatever its exchange says. A judge that did not answer has nothing to
+conclude, so once Docker shows its runtime stopped the manager ends it with the
+existing settlement of a stopped runtime. A completed judgment held for its model
+attribution is not given up: it waits for the owner's acceptance, as every held
+result does.
+
+A given-up attempt has ended and its temp space reservation is released. No
+command is composed, promised or journalled for it, and nothing is read to compose
+one. The Run it is about shows FAILED with the cause `failure reason unknown
+(analysis failed: <cause>)`, or `failure reason unknown (judgment failed: the
+<kind> judge: <cause>)` for a judgment. Its exits are the ones every FAILED Run
+already has, built from the Run's own Job and never from the attempt's Work, which
+is the analyst's or the judge's. For an analysis, the recovery tick delivers the
+finite ending `analysis-failed` at once, without waiting for a deadline and without
+refusing again (a result frozen `cancelled` is the existing `analysis-cancelled`
+ending), and the owner's recovery decision on that failure (`recovery-item`,
+`recovery-decide`) admits the successor Run. For a judgment, no further judge of
+the same result is started, every judge that has a runtime is polled to its own
+settled ending, and then the integration that asked is held and its observation
+carries the cause. That Run is one whose integration was attempted, so `job
+replace-run` refuses it like any such Run (Job 06A). A managed integration's
+judgments are not given up this way yet: a failed one is refused again at each
+tick, as before.
+
+Status shows journalled exits only while the refusal they were journalled for is
+the failure its attempt recorded: the attempt is its stage's current one, the
+stage is exceptional, and the recorded start or preparation failure has exactly
+that text. The journal is written before the failure is recorded, so a manager
+that died in between leaves an entry no failure names. The attempt may then start
+and succeed, and that entry is shown nowhere.
+
+Every status read that holds the Authority asks the function again for each
+entry it shows: it prints the pair when the function accepts, the reason when it
+refuses and the cause when that read fails. To print the pair it reads the
+journalled commands again; when that read fails, the entry's own line says so
+with the cause and no command, and the rest of status is read as it was. A reader
+that holds no Authority prints no command and says so. So a failed read is never
+kept as a refusal and never aborts status, a Run that becomes replaceable shows
+its commands from then on, and a Run whose Job was re-run stops showing them.
+
+A Run whose integration was attempted is refused by the function, so it has no
+exit after such a refusal today (settling it is Job 06A). The pair is run to a successor Run through the installed commands for an
+implementation attempt and for a review attempt of a Job's current Run; for any
+other phase attempt it is printed on the same rule and not separately run. One lost after
+the start was journalled, in the instant before the runtime composer proves it
+again, has no exit today either: nothing settles a journalled start that made no
+container, so a cancel does not complete, a re-run is refused and the reservation
+stays held (settling such a start is Job 06A). That refusal keeps its
+classification, names no command and says that no supported command completes the
+recovery. The runtime
 `/tmp` and `/dev/shm` remain small private `noexec` tmpfs mounts for adapter
 bookkeeping only; no tool is directed there. OWNER SPLIT 2026-12-16: the runtime
 composer's refusal of any execution start with no scratch bind at all, guarded
 `TMPDIR` for integration and managed apply, and the research preflight are Job
 05R (requires 05J); 05J delivers build, verify and review workers.
+
+**ART-1b. The same temp space for integration, managed apply and research
+(owner 2026-12-16, Job 05R; requires ART-1a).** ART-1a's delivery, reservation,
+measurement, stop and settlement are reused unchanged; this pins where they also
+apply and what an integration's failure does to its target. ENFORCEMENT IS THE
+MANAGER'S (owner 2026-12-16: a worker is not trusted to enforce its own bound):
+these roles are given the binds and a disk `TMPDIR` and refuse when the delivery
+is missing; they do not poll, measure or kill. There is one enforcement and it
+is ART-1a's: a composition that is not an ordinary worker (the direct
+integration port) borrows those functions and re-implements none of them, so
+the two cannot drift.
+
+(1) THE RUNTIME COMPOSER REFUSES, FOR EVERY ROLE: an execution start that
+carries no attempt-scratch delivery is refused before the engine is asked to
+create anything, and a delivery without the verifier's directory, or whose
+verifier directory is a link, is refused the same way, so no execution runtime
+of any role exists without both the `/scratch` and the `/scratch-verifier`
+binds. Each refusal states that no supported command fixes it and what the
+starting composition must pass, because the omission is the composition's and
+no operator setting supplies a bind. A verifier directory that is missing or
+invalid, or is a link, is split by role (owner ruling 2026-12-17, rc.11 batch):
+for an integration attempt or its preparation child the refusal states that no
+supported command repairs it, with the `none` exit, and the owner ends the
+attempt; for a phase attempt its exit is a new Run (Job 05S, above). A consent runtime mounts nothing and is
+unaffected.
+
+(2) INTEGRATION ATTEMPTS ARE MEASURED AND STOPPED LIKE EVERY OTHER ATTEMPT.
+The integration manager reserves the attempt's temp bytes in the Job store (the
+scheduler's reservation when one exists, otherwise its own act before the
+runtime), delivers the document and the verifier directory into the scratch its
+assignment home provisioned, and binds it. The serving read measures the
+attempt's WHOLE scratch (no link followed, no mount crossed; what a directory
+is called changes nothing) against that reservation, paced as ART-1a paces it.
+Over the reservation, the terminal capacity failure is a Job-store row BEFORE
+the exact container is ordered stopped through the engine. UNMEASURABLE IS NOT
+A WAY TO KEEP RUNNING: each read that cannot measure is a journalled strike;
+while a strike run is open nothing of the attempt is started, settled or
+published; a measurement that succeeds closes the run; and the third
+consecutive strike is the same terminal failure (source `manager-unmeasurable`)
+with the same stop. THE STOP IS ORDERED FOR EVERY RUNTIME NOT POSITIVELY
+STOPPED, whatever its recorded state: `running` and `uncertain`, and equally
+`cancel-requested`, `stopping` and `start-requested`; the engine's own answer
+is journalled, and an order the engine did not confirm is repeated on the next
+read. THE STOP KEEPS NO CONTAINER IDENTIFICATION OR RECONCILIATION OF ITS OWN
+(owner ruling 2026-12-17; Docker is the source of truth and one mechanism asks
+it): an integration start's container is found by its journalled name, and its
+runtime recorded, by the start's reconciler and by nothing else. The stop names
+the exact id that reconciler attached; it lists nothing by labels and writes no
+runtime state. A start not attached yet is stopped on the read after it is.
+A SWEEP NEVER FAILS FOR ONE ATTEMPT, AND THERE IS ONE BOUNDARY FOR IT (owner
+rulings 2026-12-17). Whatever raises while the manager's sweep serves one
+attempt -- its observation or its runtime read; a refusal, an I/O error of a
+delivery or assignment read, a store error, a defect -- fails THAT attempt with
+the same terminal failure, `<what> failed: <cause>`, recorded once, and the
+tick goes on to every other Job's stages. The read's own declared conditions
+stay what they were (a refusal of the runtime read is a reason to ask again;
+an engine that could not be reached is not an answer). Nothing is contained
+that is not recorded: a fault of an attempt that holds no temp-space
+reservation to fail it on still raises. Status, a read, shows the same failure
+and writes nothing. The failed attempt has the exit every failed integration
+attempt has, and no recovery path of its own. IT NEVER RUNS UNENFORCED: the
+measurement and the stop read no delivery, so the attempt goes on being
+measured and, failed, is ordered stopped by the next serving read. A direct
+integration's delivery that cannot be adopted, cannot be read, or publishes no
+assignment while a runtime of the attempt may be running is ONE case, and such
+an observation raises. What reads no delivery still runs for it, composed over
+the coordinator's own lease of the attempt: that measurement and stop, the
+start's reconciler and a cancellation's fence. THE OWNER'S ENDING IS NOT HELD BY THE DELIVERY EITHER
+(owner rulings: no dead ends; Docker is the source of truth). The hold of the
+grant reads the delivery and cannot be made, so `attempt end-integration` has
+the reconciler ask Docker for the attempt's container by its journalled name.
+Stopped or gone, no writer remains and that stop stands in for the fence: the
+entry is refused and its lease released, so the target is open to the next
+attempt; the attempt is retired by its exact runtime id; and the delivery stays
+where it is, recorded in the entry's settlement and in the command's answer as
+unaccounted with its cause, nothing measured or claimed of it. Running, or
+Docker not answering, the ending refuses with the inspection by that name, the
+removal of the exact recorded id and the same ending to repeat, as exits.
+A target ALREADY HELD when its delivery breaks is ended by the same command on
+the same confirmation: the held lease is abandoned, the runtime retired and the
+delivery recorded as unaccounted with its cause in the command's answer; the
+target stays blocked with its held entry, as (4) says of every held target.
+
+(3) NOTHING OF A FAILED OR UNRESOLVED INTEGRATION IS PUBLISHED. The temp-space
+record is asked before a start or restart, before the coordinator settles a
+result (the Authority receipt, the target finalization and the lease release,
+and any replay of them), and before an ending or retirement. ONCE THE WRITER
+HAS CEASED THE MEASUREMENT IS UNPACED: the final measurement is taken at that
+ask if the store has none, and settlement proceeds only on a durable `within`.
+THIS HOLDS ON EVERY START PATH, the first inspection included: an integrator
+that is already stopped when its start returns (a first admission, or an
+admission over a delivery a restart retained) is measured by that start, before
+its caller reads the result; and the coordinator's settlement is itself a
+record check, so a claim, integrated or refused, is settled only when the Job
+store holds the attempt's `within` final measurement, whichever path reached
+the settlement. An attempt the Job store reserved nothing for was delivered no
+temp space and has nothing to conclude.
+A final measurement the Job store cannot take settles nothing, removes nothing
+and releases nothing: the scratch is the evidence and is kept, with its
+reservation, until the row is written (ART-1a's rule, unchanged), and the
+target's lease stays live.
+
+(4) THE TARGET STAYS FENCED UNTIL ITS EFFECTS ARE RECONCILED. A direct
+integrator has the canonical target writable, so one the manager stopped may
+have left base bytes, candidate bytes or a mixture. On the read that confirms
+it stopped, its grant goes under the accepted interrupted hold: the target is
+blocked under the live lease and the delivery is retained. Ending the attempt
+(below) abandons that held lease and retires the runtime, and the target
+REMAINS blocked with its held entry until an operator reconciles it; it is
+never released as untouched. The integration stage is exceptional and owed no
+automatic act (an account already completed or held keeps its own answer).
+
+(5) MANAGED APPLY runs as an ordinary worker attempt, so its reservation,
+delivery, measurement, stop and gates are ART-1a's. An apply the manager
+stopped answers nothing, so it has no report to settle a failure with; its
+failure settlement is the owner's ending (below) and is replay-safe: it retires
+the stopped runtime, PROVES CESSATION (the control store records that exact
+runtime destroyed, and the Job store holds the manager's final measurement) and
+PROVES NO PUBLICATION (the coordinator holds no apply publication for the
+result; its intent is journalled before any target effect, and the apply
+runtime never mounts the target), then refuses the entry under its own live
+grant (the lease ends `entry-refused` and the target is open for the next
+entry), ends the apply member `failed` behind the destroyed runtime, retains
+the failed account with that evidence, and releases the capacity. A
+publication on record refuses instead: the lease is kept and the target stays
+fenced for inspection. A MANAGED PREPARATION the manager stopped is ended by the
+manager itself, as its known failed start already is: it builds a private
+candidate, holds no lease and mounts no target, so nothing waits for the owner.
+The stop is confirmed and the final measurement recorded, the runtime is
+retired, the child's own assignment is ended, its member ends `failed`, the
+never-admitted apply is cancelled, and the capacity is released; a pass cut
+anywhere resumes from the records. The parent stage is exceptional and status
+shows the child's recorded failure. Inside the runtime the approved candidate is
+materialized in a fresh directory on the attempt's disk temp space, and its Git
+children and the post-import command carry the disk `TMPDIR`; a missing
+delivery ends the attempt as `TempSpaceRefusal` before anything is read or
+started.
+
+(6) THE OWNER'S EXIT IS ONE COMPLETE COMMAND, STRUCTURED. An integration
+attempt that failed its temp space is ended by the owner with `baton-v12-stack
+attempt end-integration --attempt <attempt> --instance <instance.json>` (the
+request id is derived from the attempt, so running it twice is one act). THE
+PRINTED COMMAND ALWAYS NAMES THE INSTANCE the Job store belongs to: the
+command's own default is the instance of whichever installation runs it, so an
+exit without it, copied from another instance's status, would address the wrong
+installation. A Job store inside no installed instance has no such command, and
+the exit then says exactly that (`command` is null and the text
+states that no supported command exists); nothing incomplete is printed. It
+ends a direct integration as (4) says and settles a managed apply as (5) says.
+The command travels as an exit of its own, `{label, command, text}`, where
+`command` is the argv (a list of the command's exact words): on the manager's
+refusals as `exits`, and in the status document as the stage's
+`temp_space_exits` (while its allocation is held), which status prints quoted
+for a shell (`shlex.join`), verbatim on its own line after the recorded failure
+and its remedy. No reader extracts a
+command from a sentence. THE OWNER'S ENDING IS ADVERTISED ONLY FOR THE STAGE'S
+OWN FAILED ATTEMPT: when the failed attempt is the stage's preparation child,
+which the manager settles itself, status carries no ending for the parent even
+while that settlement is unfinished (its account recorded, the parent's
+allocation not yet released); it carries the explicit statement that no command
+is needed and that the next sweep finishes it.
+
+EVERY REMEDY THESE RULES STATE IS THAT SAME STRUCTURE, END TO END. A refusal
+that names a remedy carries it as `exits` beside its message, and the sentence
+is said from the exit, never the reverse. THERE IS ONE EXIT SHAPE AND ONE
+CONSTRUCTOR OF IT IN AN INSTANCE (`integration_retirement._exit`), which these
+rules and an integration start's settlement both use: `{label, command, text}`
+and `fill` for a template, where `command` is the argv (the command's complete
+words, naming the instance) and every reader prints it as those words quoted
+for a shell. Every reader of an exit -- the refusal's own (`_exits_of`), the
+manager's report, the command's printed lines and status -- reads that one
+shape, whichever rule raised it. A remedy that is not a command has a null
+`command` and a `label` saying which kind -- `none` (no supported command exists: a temp-space or
+scratch delivery that cannot be made, a failed apply with a publication on
+record, an attempt of no bound Job) or `automatic` (none is needed: the
+manager measures, retires or settles on its next pass). The commands are the
+owner's ending (`end`), the Job's re-run after a preparation that ended on its
+temp space (`re-run`: `job replace-run <job> --instance <instance.json>
+--expect-run <run> --request-id <derived from the attempt> --reason ...`), the
+ordinary settlement an ending points to (`settle`) and the pool's own repair
+(`fix`: the complete `pool set-temp-space --instance <instance.json> --bytes
+<n>`). THE POOL REPAIR IS AN EXIT BEFORE ANY DELIVERY TOO, built where the
+setting is validated and where the shortage is assessed: a setting that is not
+a valid size and a setting document that cannot be read name the default, a
+storage that cannot hold the setting names the largest setting it admits now,
+and each refuses the scheduler's admission and an attempt's own reservation
+with that argv (A REFUSAL THAT CARRIES ITS COMMANDS AS EXITS BOUNDS ITS OWN
+SENTENCE, in its constructor and nowhere else: a command too long for the
+sentence is named there instead of printed, a sentence still over the bound is
+cut at it, and the exit always carries the command whole; the refusal of a
+failed attempt's further launch is one of these, and an integration's wrapping
+of it ADDS the owner's ending to its `fix`, never replaces it) -- or with `none`
+and the reason, where no command exists (the
+deployment is not an installed instance; less than the setting's floor
+remains). No path reduces an exit to its sentence: a wrapper that re-raises a
+refusal (the runtime start's settlement, the adapter's refused start, a
+preparation's ending) keeps its exits, and every denial over a recorded failed
+start or preparation, with or without a runtime identity on it, says the
+exits that record holds; the manager's sweep report carries them
+in the `detail` of the launch, exchange, reconciliation and cancellation
+documents; and the owner's command reads them back from the answer the serving
+manager recorded for it, so it is refused with the same argv whichever process
+performed it. EVERY EXIT IS A FUNCTION OF THE RECORDS, so a replay says what
+the first pass said: a failed start's and a failed preparation's durable
+record holds its refusal's exits beside its message (`failure.exits`), a launch
+report that observed such a record states its exits from the record, and a
+launch asked again over that ending -- by a manager that stopped between the
+record and its report -- therefore reports the same exits however that pass
+itself ended, and so does every later admission of a parent whose managed
+preparation ended that way; a settlement interrupted after its failed account was
+written resumes with the same re-run exit, and once that settlement has
+released the parent the status document carries the re-run as the stage's
+`temp_space_exits` on every read -- a manager that stopped right after
+settling reported nothing, and status is where the remedy is durable. The
+worker image and the single-attempt launcher, which are not the manager's
+response path and hold no instance to name, state their remedy in their own
+sentence.
+
+(6a) EVERY BOUND JOB HAS THE SAME CAPABILITIES. In a deployment that binds
+several Jobs the one integration worker serves each stage under its own Job's
+operands, and everything the one-Job integration operations answer is answered
+for every bound Job, through the entry of the Job the stage or the attempt
+belongs to: the temp-space policy the scheduler reserves under in the
+allocation's transaction (so a shortage rolls the allocation and the
+reservation back together for any Job), the sweep and tick hooks, the endings
+and settlements the owner's command drives, and the cancellations. A capability
+is never present for one bound Job and absent for another, and an attempt no
+bound Job owns is refused rather than served under another Job's operands.
+
+(7) INSIDE THE INTEGRATION RUNTIME the temp space is preflighted before ANY
+child: the target's Git revision read, the provider and the verification. A
+missing delivery is a refusal with the whole sentence in the result detail and
+no child; the Git read, like every other child, is given the disk `TMPDIR`.
+THE VERIFIER'S TMPDIR IS PINNED BEFORE THE PROVIDER AND NEVER RE-PROVED AFTER
+IT: the accepted verification revalidates that original object and mount (the
+held descriptor, the same device and inode at the name, the same mount) and
+empties whatever was left in it before it starts; a name that now reaches
+anything else is a temp-space refusal, the integration is held, and no
+verification runs. RESEARCH preflights its temp space (verifier mount, delivery
+document, disk root) before its first Git operation, and its source read is
+given the disk `TMPDIR`.
+
+(8) Each of these roles has a test through the installed entry point, in a
+process with no test-harness default, showing that a missing delivery refuses
+before any child; the integration one runs the real Git reader. The limits are
+ART-1a's: measured and reserved, not a kernel quota; nothing a worker can
+write is read back as the record; there is no fallback.
 
 ### Uniform worker response — owner selection 2026-12-04
 
@@ -1488,6 +1897,155 @@ continuation checkpoint: accepted facts, remaining outcome, exact owned paths,
 candidate/evidence, current token/runtime/claim and pending obligations. Never reset
 an active context or launch a duplicate consumer to obtain more room. Ordinary
 end-of-turn is not evidence of provider exhaustion.
+
+**Best-effort session resume — owner ruling 2026-12-16 (Job 05K; relaxes CTX-2,
+CTX-3 and CTX-4 for this path only).** "Best effort resume, meaning we keep the
+session ID (attempts store who worked on it) then provide the session ID back. If
+fails, oh well too bad but we tried." Every implementation and design attempt
+under a selected provider policy records its provider session id (Claude
+`session_id`, Codex `thread_id`) with its worker in a settled record. The next
+implementation or design attempt of the same Job line whose line could be restored if
+the resume failed (below) resumes the session of the IMMEDIATELY preceding attempt,
+never an older one: in the same worker's retained per-Job HOME,
+or, after a same-vendor worker change (tier escalation, reassignment), after the
+manager carries exactly that one transcript into the new worker's HOME. A different
+vendor, or a preceding attempt with no settled session, starts fresh with that
+reason. Resume is decided only on proof: the source attempt's runtime has provably
+ceased while it still holds its HOME, both HOMEs are locked and identity-verified,
+the destination is not yet started, and exactly one provenance- and
+content-validated transcript (no links, no aliases, opened no-follow) is found; the
+decision carries its digest and the worker resumes only when its HOME holds exactly
+those bytes. **Owner ruling 2026-12-16 (review round 6): what is carried or resumed is
+an allowlist.** Of a provider HOME exactly one file ever reaches another HOME, the
+decided session's transcript; and that transcript is resumed or carried only when every
+member name of every record, at any depth, is on the documented per-provider list of
+names known to hold no credential (`provider_home.ALLOWED_MEMBERS`). A name that is
+not listed is not judged by what it looks like: the transcript is not vouched for and
+the attempt starts fresh (a transcript is never edited). Every physical line of a
+transcript is exactly one JSON object, with nothing before or after it but its one line
+feed; a blank or whitespace-only line, padding, or any other value is refused like any
+malformed record, by the decision's digest and by the transfer alike. A carried transcript is one
+regular single-link file, opened no-follow and bounded in size; it is validated whole
+and compared with the decided digest OUTSIDE the destination HOME (staged in the
+manager's own directory beside it) and only then renamed in. One that is invalid, of
+another session, oversized or changed leaves that HOME exactly as it was. The resumed
+turn is sent the same inputs a fresh correction gets (task, handoff, findings and
+attachments).
+
+**Resume in place, restore on failure — owner ruling 2026-12-16 (design K, Job 05K;
+supersedes the half-bound probe, the same-attempt restart and the resume over a copy
+of the workspace of earlier review rounds).** One container per attempt. A resume is
+an ORDINARY attempt on the Job's ordinary line, with the same mount, the same
+container and the same full provider-turn bound as a fresh one; its only difference is
+the provider session it is handed. Nothing of the workspace is copied, swapped or set
+aside for it. A resume that is proved ends like any attempt. It is proved only when
+the turn, and a response repair of it, ended with a complete, successful, non-error
+provider result in the requested session, a valid response and an attribution the
+worker accepted. Any other ending (refusal, wrong or missing id, timeout, launch error,
+error result, failed repair, attribution the worker did not accept, a lost ledger) is a
+failed resume and takes exactly these steps, each an existing owner's journalled act:
+
+1. *The manager's abandonment record.* Once the runtime is quiescent, and before the
+   worker's answer is recorded, its output frozen or anything in its workspace read,
+   the manager decides from the provider-session ledger in the attempt's log room and
+   journals, once, that this attempt is abandoned: "resume discarded: <reason>".
+2. *The abandoned ending.* The manager declares that reason through the same owner an
+   operator's declaration uses (`intake.abandon_attempt`): the generation is fenced,
+   the exact runtime removed and proved absent, its roots retained unread, and the
+   quiescence gate discharged. Nothing is published. There is no second family of
+   evidence: the restore's proof is what it always required.
+3. *The restore.* `restore_abandoned_correction` returns the line to the frozen
+   checkpoint the correction was based on, validated before any write and proved clean
+   afterwards. An execution of it that a dead manager or a failed reset left unfinished
+   is first positively settled by its own settlement, then retried.
+4. *One fresh successor.* Only behind the completed restore the episode ends
+   `resume-discarded`, and the stage opens exactly ONE fresh successor attempt of the
+   same correction round over the restored line, with its own container and its own full
+   bound. It is decided fresh (a discarded conversation is never tried again), is not a
+   correction round, does not count toward the SCH-3c no-progress streak (neither the
+   discarded resume nor its successor grows it) and keeps the tier. Status and the TUI
+   show two rows.
+
+A manager that dies at any point of this replays the recorded steps to the same single
+outcome. While a line cannot be restored (the resume destroyed its repository, or left
+entries the reset cannot remove) the episode stays open, no successor runs over a line
+that is not proved restored, every tick tries again, and status prints the owner's
+exits (cancel the Run, re-run the Job) as complete commands. This is what any attempt
+that damages its line costs; a resume adds nothing to it.
+
+A resume is offered only when its failure could be undone by that restore: the attempt
+is a correction whose line is based on a frozen checkpoint with a current
+changes-requested verdict. A first writer, a retry of one, and an owner continue after
+a correction-round hold (a new phase on a checkpoint whose verdict no longer schedules
+a correction) start fresh: "no reviewed checkpoint to restore the line to".
+
+**Stopgap, owner ruling 2026-12-16; the reconciliation itself is Job 05T.** A resume
+interrupted by a worker or manager restart has no special case. A restarted worker
+never dispatches a second turn and answers the discard, "interrupted by restart". A
+resumed attempt whose runtime is gone without any answer follows the existing owner
+paths for its own ending, like any attempt, and the next attempt runs fresh. Every
+provider invocation's start is persisted before it is dispatched, so a turn that died
+unreported is shown as incomplete, never as a measured total. Two manager deaths are
+ended by the restarted manager itself, because nothing else can end them (review r8,
+round 9). A manager that dies after deciding a resume and before starting the attempt
+leaves a host preparation no process can continue: behind proof that the attempt never
+started (no runtime was ever requested) and that the manager process that was preparing
+it has ended (its kernel identity, recorded before it decided, and the instance guard
+only the one live manager holds), the attempt is ended "resume discarded: interrupted
+by restart", its line returns untouched, and exactly one fresh successor runs. Without
+that proof (the recorded manager is of another PID namespace, is still shown by the
+kernel, or was never recorded) nothing is ended or taken over (owner decision A,
+2026-12-17): the attempt is held, and the hold is never a dead end. Its refusal and
+status carry two complete installed commands as structured exits (each command an argv,
+in the shape every refusal's exits have), each naming this Run:
+`job cancel J --run R` and, once that has ended, `job replace-run J --expect-run R`. A
+manager that dies between a restore command's recorded launch intent and its recorded
+process group leaves a child that never executed: the child waits at a gate only the
+launcher opens, after the group is recorded, so the restarted manager, holding the
+restoration's exclusion, settles that launch and the restore runs again.
+
+Attribution is bound to the manager's decision and the worker's settled ledger: a claim
+of `resumed` needs both. A proved resume whose attribution the HOST would reject is
+discarded like any failed resume (owner ruling 2026-12-16): the host judges the turn
+over the worker's envelope before the answer is recorded, journals the discard, the
+line is restored and one fresh successor runs. That judgement is made once (owner
+decision B, 2026-12-17): it is journalled before the answer is observed with the digest
+of the evidence it read, replayed after a restart, and is both the discard decision and
+the outcome recorded with the frozen result, so evidence that reads differently later
+changes neither. The commit is the step: a judgement that cannot be made, journalled or
+verified fails the ending before the answer is observed, nothing is read a second time,
+and the next tick asks again. The record is verified against its signed operands on
+every read, and a proved resume is never assessed without it; a record that is not this
+manager's own act, or is of other evidence than the frozen result, is refused and never
+read as an acceptance. While that ending is refused, the refusal and status carry the
+same two Run-pinned commands as structured exits. The owner's answered recovery of an
+attempt whose runtime is gone has no step before the observation and, only when the
+journal has no judgement record at all, is judged once with its frozen result. Whether a
+record exists is read apart from its value: every present record is verified, a `null`
+one included, and a judgement missing after its commit is refused before the ordinary
+observation. A fresh attempt's host-rejected
+attribution is held as before, and so is a launched-image hold on a proved resume. An
+attempt's own
+lifetime is the ordinary one (one provider turn). The extra attempt is paid for by a
+versioned allowance, `resume-allowance/1`, recorded beside a Run's controls when they
+are admitted: each resumed attempt reserves one provider-turn bound plus cleanup on that
+Run's stage and Job walls when the resume is decided, and the reservation is reconciled
+exactly once at the attempt's ending (kept by a `resume-discarded` ending, whose
+successor uses it; returned by any other). Controls admitted before the allowance
+existed are never changed: such a Run decides every attempt fresh ("allowance frozen
+before 05K").
+
+On this path the transcript is a cache, not a protected generation: CTX-3's immutable
+generation and single-use admission do not apply, and the reviewed checkpoint plus the
+correction inputs remain the accepted state (CTX-4). CTX-2's evidence bar is a complete,
+successful provider result in the requested session, bound in attribution to the
+manager's decision; nothing else is reported as a resume. When an attempt settles, its
+record keeps the worker, requested and actual session, outcome and its reason
+(resultless attempts too) and per-invocation cost, time and tokens, each marked
+measured, incomplete or unavailable; status, attempt detail and the TUI read only that
+record. Reviews always start fresh and are labelled so. On by default for every
+implementation and design worker; the legacy qualified-context path is unchanged. Tier
+and escalation rules are unchanged; only the conversation carries.
 
 ## 10. Scheduling, parallelism and dependencies
 
@@ -1707,7 +2265,7 @@ epoch invalidation and exactly-once continuation across the phase boundary.
 - **Review:** a fresh review assignment uses a reviewer whose tier is at least the tier of the attempt being reviewed; SCH-3b ranks within that set. An untiered or unknown reviewer meets no floor and is never picked for a tiered Run (05Q). When the reviewed attempt's tier was recorded under another catalog version (or it has none), the two are never compared: the review's floor is the instance's start tier, so an untiered, unknown or unasked tier-0 reviewer is not picked for it either.
 - **Recording:** each attempt records its tier and why it was chosen (start, escalation or owner), and the Job records its starting and final tier.
 
-Tiers never override hard rules or the SCH-3b floor, and stickiness for context reuse is unchanged. Escalating to a new worker starts a fresh context.
+Tiers never override hard rules or the SCH-3b floor, and stickiness for context reuse is unchanged. Escalating to a new worker starts a fresh context, except that a same-vendor worker change tries the best-effort session resume of §9 (owner 2026-12-16, Job 05K).
 
 **SCH-3c reasoning levels and the start tier (owner 2026-12-16, Job 05Q).**
 - **A worker is a model at a reasoning level.** `pool add-worker` (and `pool compose-worker`) take an optional `--reasoning-level LEVEL` next to `--model`; `--reasoning-level` with a precomposed `--worker FILE` is refused (recompose it). The provider selection carries it as the optional member `reasoning_level` (omitted when unset, so an existing selection keeps its bytes and digest, and an unset option is not part of a request receipt's operands, so a receipt from before the option still replays), and the adapters pass it on every fresh and resumed turn: Codex `-c model_reasoning_effort="LEVEL"`, Claude `--effort LEVEL`, after the model argument. An omitted level is the provider's default level, and the worker is that pair; status and `pool check` show it as `model@level`, distinguishing a configured level from the provider's default. A level is what Baton requested: no provider confirms the level it served, so attempt detail says "not confirmed by the provider".
@@ -1772,7 +2330,7 @@ explicit owner reassignment under SCH-3a and safe resolution of the old offer or
 
 **SCH-6a. Worker lock (owner 2026-12-16, Job 02Y).** The operator may lock one worker (`pool lock W --instance I --reason TEXT --request-id ID`) or every worker that delivers one account (`pool lock --account ACCOUNT ...`), for an exhausted subscription or a provider outage, and release it with `pool unlock W` / `pool unlock --account ACCOUNT` (`--instance I --request-id ID`). The lock is instance state, journalled in the instance's one Job store, so it covers every team and project of that instance (never another instance). It survives restart and replays by request id; reusing an id with other operands is refused. An account lock is recorded as an account lock: it may be taken before the account's first worker exists, a worker added later on that account is locked too, and unlocking the account leaves a worker's own lock in place. Each lock records its free-text reason, instant and authenticated owner. A locked worker gets no new admission, bound or not; its live allocations finish, and the lock receipt names each live stage with the existing `run settle-attempt` and `run reassign-worker` commands that move it off. Reassignment onto a locked worker is refused. A ready stage whose bound worker is locked, or whose every eligible worker is locked (others closed or retired), is a DECISION (05B) naming the lock and its `pool unlock` command, plus `run reassign-worker` for a bound role; it is never QUEUED or WAITING. Status, `pool check` and the TUI workers page show LOCKED with reason, time and who locked it. Status classifies a stage over the same eligible set reservation uses, including the serving deployment's exclusions: the scheduler keeps ONE current, versioned exclusion set per stage (a change, a reversal or clearing it is the next version; an unchanged set writes nothing). A reservation publishes its set inside its own writer transaction, with its admission or, for a refusal, with an observation of that refusal before the writer lock is released, so sets commit in decision order: a concurrent publisher cannot starve admission, an older refusal never overwrites a newer decision's set, and a failed publication never masks the refusal. A printed command is one act, runnable verbatim and safe to paste: the installed executable, the instance's selector, real operands, shell-quoted, and a request id derived from that act (a reassignment's from the binding's current revision, so a later move is a new id); alternatives are never joined into one line with `;` or `|`, but listed and shown one per line, and the steps one worker needs together (every lock holding it, and its closure where closure stops it; a bound role or an addressed answer needs the unlock alone) are joined with `&&`. Display never escapes a command; a viewer too narrow for it splits it only between shell words with ` \` continuations, and when even one quoted word is wider than the screen it hard-wraps the command at the screen edge, by display cells (wide characters count two, combining marks none), under a note saying it is one command whose lines join with nothing between them. An addressed answer is never offered a role reassignment. A request id reused with other operands is refused with the same requested command under a fresh id. Where no supported command exists, or the store is not inside an installed instance so none can name it, only the explanation is printed; the stage is still a DECISION with its cause. A lock is not a pool generation: unlocking recomposes and recertifies nothing. A lock never touches the broker, its token refresh or any credential. Not part of this rule (parked): automatic locking on observed exhaustion, and permanent cancellation of a subscription.
 
-**SCH-6b. Account pause for one instance (owner 2026-12-16, Job 05U).** To conserve a subscription that several instances and the copilot share, the operator may pause one broker account for one instance (`account pause ACCOUNT --instance I --request-id O`, optional `--reason TEXT`) and end the pause with `account resume ACCOUNT --instance I --request-id O`, without stopping the instance, removing or re-accounting a worker, or removing the account. The pause is that instance's scheduling state, journalled in its one Job store with the authenticated owner and instant, so it survives restart, is safe while the stack is serving, and never touches the broker root, a credential, the registry or another instance. It replays by request id; an id reused with other operands is refused with the requested command under a fresh id. Pausing a paused account and resuming an unpaused one change nothing and say so. A pause is recorded for the account, so a worker added later on it is covered. While an account is paused, no new attempt is admitted on a worker that delivers it, bound or not; attempts already running finish normally and nothing is recomposed. A pause is a WAIT, never a decision, because the account exists and one command frees it: a ready stage whose only candidates (its bound worker, its addressed reviewer, or every worker open to a first assignment) are paused shows WAITING with `account <A> is paused`, who paused it and when, and the exact `account resume` command, in status, the viewer and the TUI; it is never DECISION and never a silent QUEUED. When other candidates exist the scheduler uses them under its unchanged rules (independence, required provider diversity, tiers, SCH-3b rank), and may then legitimately wait for their capacity; that wait names each paused account with its resume beside the capacity cause, because either frees it. A worker that is both paused and locked is locked (SCH-6a decides); a stage with a merely paused candidate waits, since resuming is enough. `account list`, `account check`, `pool drain-status` and the TUI workers page show PAUSED with actor, time and the resume command; a pause is the operator's choice and is never counted as an account fault. The installed `job status J` lists, for the Job's current Runs (read from the Authority's Run selection whether or not a nomination exists, so a replacement Run is read; the nomination is never used in its place, and a selection that cannot be read is reported as UNKNOWN with the command that lists every Run, never as no wait), each phase that waits on a pause (`waiting`: the Run, WAITING, `account <A> is paused`, the resume command), and a Run whose design is approved but whose code phase waits on a pause reads WAITING, not "design approved". ACCOUNT is the broker account, not a label: a worker's credential reference may be an alias and a worker composed without a provider contract carries no pool identity, so the canonical broker accounts of each configured execution (every pool worker, the analysis worker and each judge; the broker directory its registered source lives in) are resolved outside the store and frozen in the Job store journal by the serving deployment when it composes and by every fresh pause; the pool document and its generation do not change. A mapping that cannot be resolved (no registry, an unreadable registry, an unregistered reference) refuses a fresh pause before anything is recorded, naming every such worker and reference with its own remedy. The remedy is proven or it is not a command: `account add REFERENCE` is named only where it would write exactly the missing `operator-file` reference into the one registry that worker reads (it answers already registered when the account's directory is registered under another reference, and it writes one registry); otherwise the refusal says that no supported command resolves the mapping and what to do (remove and re-add a pool worker; correct the deployment for an analyst or a judge). A worker frozen with an unresolved mapping is held by every open pause, as its own cause with its own fix. Every fresh physical attempt (ID-4) passes the pause at its own admission (owner 2026-12-16, round 3). An attempt that takes no pool reservation of its own (a recovery analysis, a derived-result judgment, and a managed integration preparation child, which runs inside its parent stage's reservation and is still its own attempt) passes one journalled admission in the same store before anything of it exists: a pause recorded first admits nothing and is a WAIT naming the resume; an admission recorded first is a running attempt that finishes. That admission binds the role, the actual worker id and the canonical broker accounts as resolved at that moment. One selection, proven per delivery (owner 2026-12-16, round 4): an attempt's canonical account selection is decided once and journalled, by that admission for an unpooled attempt and by its reservation for a pooled one (the worker's mapping frozen when the reservation was journalled; a reservation older than any frozen mapping binds its first delivery). Every delivery, pooled or not, asks the same gate again with the worker's mapping as the registry resolves it at that moment, and the credential it materializes is held to the journalled selection pair by pair, in the same registry read that selects the source (owner 2026-12-16, round 6, replacing round 5's per-reference rule). The gate binds each `(provider, reference)` pair the worker selects to the exact target its own just-validated registry read resolved: the broker account; for a plain source the real path and the device and inode of the file (which file it is, never a byte of it); or unresolved. That binding is journalled with the selection (member `bound`); a pooled attempt's selection is its reservation's and is journalled, with the binding, by the first delivery pass that validates it. The reader must then find, for the pair it is asked for, the same broker account, or the same real path and the same file by the device and inode of the descriptor it actually opened. So neither an alias re-pointed after the admission (to another account, to the account of another reference of the same worker, between a brokered and a plain source, or behind a reference name another provider also uses), nor one plain file replaced by another, nor a frozen snapshot that disagrees with the registry can deliver anything else. A pair the registry no longer names, a pair the selection never bound, an admitted plain file that is gone, and a registry that is missing or unreadable are the same change and are held, not ended. Only a pair bound as unresolved that still resolves to nothing remains the reader's ordinary refusal, by the exact pair; if it comes to resolve it is held until the selection is decided again. That second decision obeys the merge rule (owner 2026-12-17, round 7): it may only give targets to pairs the journalled binding holds as unresolved. It is made only when the pass names exactly the journalled pairs and every pair journalled with a target still has that identical target, and it journals the journalled binding with only the formerly unresolved pairs replaced; otherwise nothing is decided again and the pass is held (a binding of no pair is a binding (owner 2026-12-17, round 8): it is journalled as an empty list, never as no binding; whenever the selection journalled a binding, a later pass's binding is compared with it as a map in which a missing or empty binding names no pair, at the gate, at the second decision and at the read, so a read that finds no pair is a change of every journalled pair, is held, and never discards an admitted target such as the plain file's path and inode) with every changed pair stated, so a redirected account or a replaced plain file is never adopted together with a pair that newly resolves. Every later pass of the gate is held to the same binding, so a change the accounts as a whole do not show is one stable wait that names each changed pair, what it was admitted as and what it resolves to now. A selection journalled without a binding is never rewritten and is held to the binding of the gate's own read of that pass. A plain file the owner rewrites in place keeps its inode: that is the owner's own update and is accepted (owner 2026-12-17). No credential hold is a dead end (owner 2026-12-17, round 7; cancel is the acceptable worst case): the hold at the read and the hold at the gate, including a rotated plain file whose admitted inode is gone, a plain file that was absent when the attempt was validated, and an admitted file that vanished, each state both exits in the hold itself, in its journalled record and in the Run's WAITING view: restore the admitted target (the proven command, or the plain statement that no supported command restores it and what was admitted), or cancel the held Run and re-run the Job, as two complete commands (`job cancel J --run R --instance I --reason ...`, then `job replace-run J --instance I --expect-run R --request-id ID --reason ...`) that name the instance, the Job and the held Run and replay when pasted twice. The cancel names the Run it was printed for (owner 2026-12-17, round 8), so pasting it again after the Job was re-run answers the old Run's cancellation and never reaches the successor Run. Commands never travel inside prose (owner 2026-12-17, round 8): the journalled record and the status cause carry the exits as a structured list `exits` of `{label: restore | cancel | re-run, command, text}`, where `command` is one complete shell command or null and `text`, like the cause's `detail`, is prose with no command in it; every reader prints each command verbatim on its own line (as it prints a `fix`) and may escape only prose, so a command quoted for a selector containing an apostrophe or a space pastes and parses exactly as printed. A refusal in that read is journalled there, with what the reference resolves to now and the proof that no byte was delivered, before the hold is raised; the held attempt keeps its launch document and is asked again. Cleanup, recovery or adapter construction that reaches an attempt whose runtime never started materializes no credential at all. A journalled launch intent does not skip this: only a runtime the control store already holds, which is positive durable evidence that the delivery happened, is not asked, because nothing is delivered to it again; a crash after the intent is asked like any other delivery. A role, worker or account mapping that differs from the selection is refused before anything is prepared or delivered. The one selection that may be decided a second time is one that bound an unresolved mapping, which delivers nothing: when it resolves, it is decided once, against the pauses open then. Every refusal of this gate, a pause or a changed mapping, before or after dispatch, is an ordinary wait and never an ending. It journals proven non-delivery and a diagnostic that the Run shows as WAITING in the status document, `job status`, the viewer and the TUI with the admitted and the actual identity and its remedy: a command proven to restore the admitted mapping, or the plain statement that no supported command does and what to restore. The next ask that passes journals the clearance before it delivers, so the diagnostic ends with its cause and the attempt continues. A recovery analysis whose delivery was refused after its dispatch intent is therefore not an unknown launch: on that proof the recovery pass re-enters the same execution, and at its Job deadline it ends as the owner's `analysis-expired` item saying that nothing was delivered. A repair command's request id is fresh for each recurrence (the first id of that repair with no kept receipt), so a reference that goes missing again is never answered by replaying the receipt of its last repair; and `account add` and `account remove` re-freeze the workers' accounts in the Job store journal, so a worker held for an unresolved mapping is released by its repair without a restart. A refused admission records, in the refusal's own transaction, what the attempt waits on; while a pause still holds it and the attempt is still owed, the Run shows WAITING with `account <A> is paused` and the exact resume on the phase it belongs to (the failed phase for its analysis, the integration phase for a judgment or a preparation), in the status document, `job status`, the viewer and the TUI. That observation is derived on read from the pause journal, never from a refusal's prose, and a resume ends it with no further write. A recovery analysis still counts its queue time: at its Job deadline it ends as the owner's item, paused or not (REC-8). WAITING is decided over the eligibility reservation itself uses (deployment exclusions, a tier re-pick, an addressed answer regardless of binding and closure, locks, closure, and an underway Run during a drain), also in a Job-scoped read. A WAITING observation publishes its causes as a list, each with its own fix, and renderers show every cause with its own command. The instance selector a refusal prints is resolved before the reservation transaction opens (DB-1). Request ids are one namespace across every `account` verb: `pause` and `resume` refuse an id a file-receipt verb used, and a fresh `add`, `remove` or `refresh` refuses an id the Job store journal holds (and refuses when that store exists but cannot be read, or when its path cannot be shown absent: an inaccessible path is said apart from an absent store and is never read as one); each names the requested command under a fresh id. Two different verbs first using one id at the same instant are not serialised against each other: request ids are random UUIDs (owner ruling 2026-12-16). Only a fresh pause reads the registry, so registry damage blocks neither resume nor a replay. Not part of this rule (parked): pausing automatically on observed exhaustion, a pause that expires by itself, and one pause spanning several instances.
+**SCH-6b. Account pause for one instance (owner 2026-12-16, Job 05U).** To conserve a subscription that several instances and the copilot share, the operator may pause one broker account for one instance (`account pause ACCOUNT --instance I --request-id O`, optional `--reason TEXT`) and end the pause with `account resume ACCOUNT --instance I --request-id O`, without stopping the instance, removing or re-accounting a worker, or removing the account. The pause is that instance's scheduling state, journalled in its one Job store with the authenticated owner and instant, so it survives restart, is safe while the stack is serving, and never touches the broker root, a credential, the registry or another instance. It replays by request id; an id reused with other operands is refused with the requested command under a fresh id. Pausing a paused account and resuming an unpaused one change nothing and say so. A pause is recorded for the account, so a worker added later on it is covered. While an account is paused, no new attempt is admitted on a worker that delivers it, bound or not; attempts already running finish normally and nothing is recomposed. A pause is a WAIT, never a decision, because the account exists and one command frees it: a ready stage whose only candidates (its bound worker, its addressed reviewer, or every worker open to a first assignment) are paused shows WAITING with `account <A> is paused`, who paused it and when, and the exact `account resume` command, in status, the viewer and the TUI; it is never DECISION and never a silent QUEUED. When other candidates exist the scheduler uses them under its unchanged rules (independence, required provider diversity, tiers, SCH-3b rank), and may then legitimately wait for their capacity; that wait names each paused account with its resume beside the capacity cause, because either frees it. A worker that is both paused and locked is locked (SCH-6a decides); a stage with a merely paused candidate waits, since resuming is enough. `account list`, `account check`, `pool drain-status` and the TUI workers page show PAUSED with actor, time and the resume command; a pause is the operator's choice and is never counted as an account fault. The installed `job status J` lists, for the Job's current Runs (read from the Authority's Run selection whether or not a nomination exists, so a replacement Run is read; the nomination is never used in its place, and a selection that cannot be read is reported as UNKNOWN with the command that lists every Run, never as no wait), each phase that waits on a pause (`waiting`: the Run, WAITING, `account <A> is paused`, the resume command), and a Run whose design is approved but whose code phase waits on a pause reads WAITING, not "design approved". ACCOUNT is the broker account, not a label: a worker's credential reference may be an alias and a worker composed without a provider contract carries no pool identity, so the canonical broker accounts of each configured execution (every pool worker, the analysis worker and each judge; the broker directory its registered source lives in) are resolved outside the store and frozen in the Job store journal by the serving deployment when it composes and by every fresh pause; the pool document and its generation do not change. A mapping that cannot be resolved (no registry, an unreadable registry, an unregistered reference) refuses a fresh pause before anything is recorded, naming every such worker and reference with its own remedy. The remedy is proven or it is not a command: `account add REFERENCE` is named only where it would write exactly the missing `operator-file` reference into the one registry that worker reads (it answers already registered when the account's directory is registered under another reference, and it writes one registry); otherwise the refusal says that no supported command resolves the mapping and what to do (remove and re-add a pool worker; correct the deployment for an analyst or a judge). A worker frozen with an unresolved mapping is held by every open pause, as its own cause with its own fix. Every fresh physical attempt (ID-4) passes the pause at its own admission (owner 2026-12-16, round 3). An attempt that takes no pool reservation of its own (a recovery analysis, a derived-result judgment, and a managed integration preparation child, which runs inside its parent stage's reservation and is still its own attempt) passes one journalled admission in the same store before anything of it exists: a pause recorded first admits nothing and is a WAIT naming the resume; an admission recorded first is a running attempt that finishes. That admission binds the role, the actual worker id and the canonical broker accounts as resolved at that moment. One selection, proven per delivery (owner 2026-12-16, round 4): an attempt's canonical account selection is decided once and journalled, by that admission for an unpooled attempt and by its reservation for a pooled one (the worker's mapping frozen when the reservation was journalled; a reservation older than any frozen mapping binds its first delivery). Every delivery, pooled or not, asks the same gate again with the worker's mapping as the registry resolves it at that moment, and the credential it materializes is held to the journalled selection pair by pair, in the same registry read that selects the source (owner 2026-12-16, round 6, replacing round 5's per-reference rule). The gate binds each `(provider, reference)` pair the worker selects to the exact target its own just-validated registry read resolved: for a broker account its exact source (Job 06F: the account's name; the login file's path under the broker root with the root's links resolved, so two roots whose account links meet stay two sources; the device and inode of the root and of the account directory as the broker opens them, where only a directory that does not exist is absent; a source that cannot be examined or parsed (a directory or plain file that answers anything but itself or its absence, also after it opened, a token endpoint that is not an https URL with a host, a client id that is not text, a registry that cannot be read) is no identity at all: ONE examination answers either a comparable identity or a hold with its cause, and every point (admission, the gate, the second decision, the read, the broker's opened descriptors) asks it and holds with that cause, which the advice and the WAITING view say unchanged; it is never recorded and equals nothing, itself included; an attempt whose source cannot be examined at admission is held right there with the cause and the cancel and re-run commands, and is admitted by the first pass that can examine it (owner 2026-12-17, Job 06F rounds 4 and 5); and the token endpoint and client id its refresh token is sent to and as (owner 2026-12-17, Job 06F round 2), each recorded and said bounded, the endpoint as scheme, host and path only, never its user, query or fragment, with a digest of the whole value that tells two apart; not the file's inode, because the broker and `account login` replace the file by rename at every refresh); for a plain source the real path and the device and inode of the file (which file it is, never a byte of it); or unresolved. That binding is journalled with the selection (member `bound`); a pooled attempt's selection is its reservation's and is journalled, with the binding, by the first delivery pass that validates it. The reader must then find, for the pair it is asked for, the same broker source, or the same real path and the same file by the device and inode of the descriptor it actually opened. The broker opens the broker root and the account directory once, compares both descriptors with the binding before it reads the root's contract or reads or creates anything in the account directory, and does everything else (the contract, the lock, the marker, the login, a refreshed login) through those descriptors, so the same account name under another broker root, another file of the same account directory, a link moved between the comparison and the read, or an edited token endpoint or client id (no refresh is sent with it) delivers nothing else (Job 06F). Two bindings say less and are held to what they say, so nothing in flight stops: one journalled by an earlier build names the account only, and one whose account directory did not exist yet (`absent`; `account login` creates it) names its path. Neither is rewritten, and each read is held to the exact source the gate of its own pass validated. A restore exit is printed only when restoring lets the attempt continue (owner 2026-12-17, KISS): a hold met inside a provider home's first credential initialization, whose receipt the home keeps, and every later hold of that attempt print only cancel and re-run. Every FINAL output of a credential hold (the refusal message, the journalled advice, each WAITING observation as composed or joined, and each printed WAITING line) is bounded once, after it is composed, never in pieces: one within the message bound is said as it is; in one past it a value longer than 256 characters is said as its head, its tail, its length and a digest of the whole, prose still past the bound is cut with a mark, and every command it quotes (in backticks) is printed whole or not at all, while the journalled exits always carry every command whole (Job 06F round 5). `account add` is offered as the repair only when the source it would register is the admitted one; when no registry names a broker root the printed command names the admitted root (`--broker-root`). So neither an alias re-pointed after the admission (to another account, to the account of another reference of the same worker, between a brokered and a plain source, or behind a reference name another provider also uses), nor one plain file replaced by another, nor a frozen snapshot that disagrees with the registry can deliver anything else. A pair the registry no longer names, a pair the selection never bound, an admitted plain file that is gone, and a registry that is missing or unreadable are the same change and are held, not ended. Only a pair bound as unresolved that still resolves to nothing remains the reader's ordinary refusal, by the exact pair; if it comes to resolve it is held until the selection is decided again. That second decision obeys the merge rule (owner 2026-12-17, round 7): it may only give targets to pairs the journalled binding holds as unresolved. It is made only when the pass names exactly the journalled pairs and every pair journalled with a target still has that identical target, and it journals the journalled binding with only the formerly unresolved pairs replaced; otherwise nothing is decided again and the pass is held (a binding of no pair is a binding (owner 2026-12-17, round 8): it is journalled as an empty list, never as no binding; whenever the selection journalled a binding, a later pass's binding is compared with it as a map in which a missing or empty binding names no pair, at the gate, at the second decision and at the read, so a read that finds no pair is a change of every journalled pair, is held, and never discards an admitted target such as the plain file's path and inode) with every changed pair stated, so a redirected account or a replaced plain file is never adopted together with a pair that newly resolves. Every later pass of the gate is held to the same binding, so a change the accounts as a whole do not show is one stable wait that names each changed pair, what it was admitted as and what it resolves to now. A selection journalled without a binding is never rewritten and is held to the binding of the gate's own read of that pass. A plain file the owner rewrites in place keeps its inode: that is the owner's own update and is accepted (owner 2026-12-17). No credential hold is a dead end (owner 2026-12-17, round 7; cancel is the acceptable worst case): the hold at the read and the hold at the gate, including a rotated plain file whose admitted inode is gone, a plain file that was absent when the attempt was validated, and an admitted file that vanished, each state both exits in the hold itself, in its journalled record and in the Run's WAITING view: restore the admitted target (the proven command, or the plain statement that no supported command restores it and what was admitted), or cancel the held Run and re-run the Job, as two complete commands (`job cancel J --run R --instance I --reason ...`, then `job replace-run J --instance I --expect-run R --request-id ID --reason ...`) that name the instance, the Job and the held Run and replay when pasted twice. The cancel names the Run it was printed for (owner 2026-12-17, round 8), so pasting it again after the Job was re-run answers the old Run's cancellation and never reaches the successor Run. Commands never travel inside prose (owner 2026-12-17, round 8): the journalled record and the status cause carry the exits as a structured list `exits` of `{label: restore | cancel | re-run, command, text}`, where `command` is one complete shell command or null and `text`, like the cause's `detail`, is prose with no command in it; every reader prints each command verbatim on its own line (as it prints a `fix`) and may escape only prose, so a command quoted for a selector containing an apostrophe or a space pastes and parses exactly as printed. A refusal in that read is journalled there, with what the reference resolves to now and the proof that no byte was delivered, before the hold is raised; the held attempt keeps its launch document and is asked again. Cleanup, recovery or adapter construction that reaches an attempt whose runtime never started materializes no credential at all. A journalled launch intent does not skip this: only a runtime the control store already holds, which is positive durable evidence that the delivery happened, is not asked, because nothing is delivered to it again; a crash after the intent is asked like any other delivery. A role, worker or account mapping that differs from the selection is refused before anything is prepared or delivered. The one selection that may be decided a second time is one that bound an unresolved mapping, which delivers nothing: when it resolves, it is decided once, against the pauses open then. Every refusal of this gate, a pause or a changed mapping, before or after dispatch, is an ordinary wait and never an ending. It journals proven non-delivery and a diagnostic that the Run shows as WAITING in the status document, `job status`, the viewer and the TUI with the admitted and the actual identity and its remedy: a command proven to restore the admitted mapping, or the plain statement that no supported command does and what to restore. The next ask that passes journals the clearance before it delivers, so the diagnostic ends with its cause and the attempt continues. A recovery analysis whose delivery was refused after its dispatch intent is therefore not an unknown launch: on that proof the recovery pass re-enters the same execution, and at its Job deadline it ends as the owner's `analysis-expired` item saying that nothing was delivered. A repair command's request id is fresh for each recurrence (the first id of that repair with no kept receipt), so a reference that goes missing again is never answered by replaying the receipt of its last repair; and `account add` and `account remove` re-freeze the workers' accounts in the Job store journal, so a worker held for an unresolved mapping is released by its repair without a restart. A refused admission records, in the refusal's own transaction, what the attempt waits on; while a pause still holds it and the attempt is still owed, the Run shows WAITING with `account <A> is paused` and the exact resume on the phase it belongs to (the failed phase for its analysis, the integration phase for a judgment or a preparation), in the status document, `job status`, the viewer and the TUI. That observation is derived on read from the pause journal, never from a refusal's prose, and a resume ends it with no further write. A recovery analysis still counts its queue time: at its Job deadline it ends as the owner's item, paused or not (REC-8). WAITING is decided over the eligibility reservation itself uses (deployment exclusions, a tier re-pick, an addressed answer regardless of binding and closure, locks, closure, and an underway Run during a drain), also in a Job-scoped read. A WAITING observation publishes its causes as a list, each with its own fix, and renderers show every cause with its own command. The instance selector a refusal prints is resolved before the reservation transaction opens (DB-1). Request ids are one namespace across every `account` verb: `pause` and `resume` refuse an id a file-receipt verb used, and a fresh `add`, `remove` or `refresh` refuses an id the Job store journal holds (and refuses when that store exists but cannot be read, or when its path cannot be shown absent: an inaccessible path is said apart from an absent store and is never read as one); each names the requested command under a fresh id. Two different verbs first using one id at the same instant are not serialised against each other: request ids are random UUIDs (owner ruling 2026-12-16). Only a fresh pause reads the registry, so registry damage blocks neither resume nor a replay. Not part of this rule (parked): pausing automatically on observed exhaustion, a pause that expires by itself, and one pause spanning several instances.
 
 A stopped instance may explicitly replace one configured provider worker’s image and CLI build while retaining its Runs. Match the selected image’s installed adapter and entrypoint to the provider contract. New admissions for affected stages use the selected worker profile. Existing attempts remain bound to their original generation, and an interrupted replacement is safe to retry. A reserved or recovery-required allocation on the selected worker holds replacement before any write and identifies the stage and attempt to the operator. Other workers keep their configured images.
 
@@ -3614,9 +4172,9 @@ installed commands only, and every refusal names its fix.
   operand after the verb. The broker root is the one the instance registry
   names (`broker_root`), else `--broker-root` on the first `account add`, else
   `BATON_BROKER_ROOT`, else `~/.config/baton/broker`. The registry is the one
-  the instance's workers name, else `<destination>/config/credential-sources.json`.
+  the instance's workers name, else `<destination>/<project>/instance/config/credential-sources.json`.
   `account add` and `account remove` are its only writers (SEC-6). A request's
-  receipt is kept under `<destination>/config/account-requests/`; it holds the
+  receipt is kept under `<destination>/<project>/instance/config/account-requests/`; it holds the
   selection, exit code and printed lines, never credential material. The
   `account pause` and `account resume` (SCH-6b, Job 05U) are scheduling state,
   not registry or broker state: their receipt is the instance's Job store
@@ -3626,7 +4184,7 @@ installed commands only, and every refusal names its fix.
   (`python3 tools/provider_checks.py --live`).
 - **Installed refusals (S1).** A refusal reachable from the installed bundle
   names the installed command line (the running executable when frozen), never
-  a source-only recipe. Frozen, `instance bootstrap --destination` installs the
+  a source-only recipe. Frozen, `instance bootstrap --project` installs the
   running bundle when `--distro` is omitted, and refuses without
   `--repository-source` or `--no-repositories`, because a bundle is no
   repository.
@@ -3638,7 +4196,7 @@ installed commands only, and every refusal names its fix.
   same CLI build and marker, else it refuses); registry and
   `<provider>=operator-file:<ACCOUNT>` slot from the registered account;
   participant `worker.<W>`; the instance-owned task document
-  `<destination>/config/task.json`, written once from the first worker's
+  `<destination>/<project>/instance/config/task.json`, written once from the first worker's
   `--verification`; the instance-owned record `config/pool-record/` (FINDING,
   PLAN), written once and bound with root `baton-instance` (`--record` keeps
   the repository binding for a development instance); `--images`, `--network`
@@ -3726,6 +4284,49 @@ adapter policies together. The installed build validates the prior pins and the
 incoming build qualifies every replacement before publication. An interrupted change
 can be resumed from the incoming build. New launches use the selected policies;
 historical attempt identities and stage submissions remain inspectable.
+
+**Instance location (owner 2026-12-12, 2026-12-15, 2026-12-17; Job 061).** An
+instance is named by the project it serves and is installed directly at
+`~/baton-instances/<project>/instance`, with its snapshots beside it at
+`<project>/snapshots/<date>-pre-<version>/`. It is a real directory: no
+timestamp in its name and no `current` link selecting it. Records hold absolute
+instance paths, so an instance never moves: an upgrade replaces the runtime in
+place (`just deploy`), and there is no instance directory per version. An
+installation made under an older directory name keeps that real path and is
+named by a `<project>` symlink beside it. **The destination of an installation
+is the folder its project's directory is placed in** (owner 2026-12-17): the
+instances root (`BATON_INSTANCES_ROOT`, else `~/baton-instances`) unless
+`--destination <folder>` names another, and the instance is always
+`<destination>/<project>/instance`, so a project name is one valid directory
+name. The installer (`instance bootstrap --project <project>`) and the source
+recipe keep that rule by one check; no operand, abbreviation or repeated option
+replaces the project's placement, and an installer option is taken only in full
+and only once. A source recipe that takes an
+instance, `just bootstrap` for its project included, takes the bare project
+name and nothing else (owner 2026-12-17): a project name is
+`^[a-z0-9][a-z0-9._-]{0,62}\Z`, the whole word, and is not `current`. There is
+no path selector, so nothing in the word is tidied, resolved or followed, and
+any other word is refused as an invalid project name, with why; nothing renames
+an installation (owner 2026-12-17). The instance is
+`<instances root>/<project>/instance`, where `<project>` is a real directory or
+that one link: a link whose target is exactly the name of a timestamp directory
+directly under the root that holds an installation. A link to anything else is
+refused, and nothing names `current`. An instance kept elsewhere is selected by setting the instances
+root. The instances root is absolute, is resolved once, one component at a
+time, and is refused when its path or a link on it names `current` or a
+timestamp, before anything under it is read.
+Baton never expands a `~`: an unquoted one is the shell's, and a quoted one is a
+directory called `~`. The entry point that takes a typed path resolves it once,
+where it was typed, to a full path; every later step is handed that path, and
+no component resolves typed text again (owner 2026-12-17). A refusal of these
+commands says what is wrong and prints the command's fixed form with its words
+to fill in; no retry is rebuilt from what the operator typed (owner 2026-12-17).
+The forms are one table, the installer's own command included, and each is
+complete: filled in, it runs. A manual step that needs an instance's path takes
+it from `just instance <project>`, which makes the recipes' check of the root
+and the name and changes nothing, so the name is validated before the step runs.
+Every command Baton prints or writes into a generated script passes each operand
+as one quoted shell word.
 
 
 **DEP-3.** Store/document evolution has explicit compatibility and migration

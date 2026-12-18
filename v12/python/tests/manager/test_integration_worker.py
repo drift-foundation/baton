@@ -1495,6 +1495,9 @@ class TheEndingIsConservative(WorldCase):
 
     def test_an_agent_that_answers_something_else_is_held(self):
         class Elsewhere:
+            # 05R: the real adapter's delivery; this double replaces the turn only.
+            delivered_temp = staticmethod(self.agent.delivered_temp)
+
             def invoke_provider(self, *, prompt, room, seen=None, outcomes=None):
                 return "not this deployment's document"
 
@@ -1629,6 +1632,21 @@ class TheRevisionReaderIsReadOnly(unittest.TestCase):
             self.assertEqual(environment[name], "/dev/null")
         for name in ("ANTHROPIC_API_KEY", "GIT_DIR", "GIT_WORK_TREE"):
             self.assertNotIn(name, environment)
+
+    def test_05r_the_query_carries_the_guarded_temp_space_it_is_given(self):
+        """05R (review r1, finding 4): the composer the delivered temp space
+        answered is applied to THIS child's composed environment, so the
+        revision read has the disk `TMPDIR` and still nothing ambient."""
+        seen = []
+
+        def run(argv, **options):
+            seen.append(dict(options["env"]))
+            return subprocess.run(argv, **options)
+
+        found = workload.git_revision(self.place, run=run, environment=lambda env: dict(env, TMPDIR="/scratch-verifier"))
+        self.assertEqual(found, self.head())
+        [environment] = seen
+        self.assertEqual(environment, dict(workload.revision_environment(), TMPDIR="/scratch-verifier"))
 
     def test_a_tree_with_no_history_refuses_rather_than_inventing_one(self):
         elsewhere = os.path.join(self.root, "not-a-repository")

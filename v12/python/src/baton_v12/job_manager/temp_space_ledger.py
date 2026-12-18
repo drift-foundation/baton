@@ -90,11 +90,31 @@ replayed ending -- never from process memory:
   reason, so status lists each remainder where an operator can find it
   (`remaining`).
 
+- the UNSTARTED RECOVERY (05S; `unstarted_intended`, `unstarted_refused`,
+  `unstarted_carried`, `unstarted`): that the manager set out to end a
+  NEVER-STARTED attempt whose reservation no allocation will end (fence,
+  settle, release), each time that recovery was refused for a different
+  reason, and that its ending WAS CARRIED to both owners (the Authority's
+  fence and gate discharge, the control store's settlement). The carried row
+  is the ending's outcome and the release row is the reservation's: 05J's
+  settlement releases a settled attempt's bytes on its own evidence (no
+  writer can exist), so an ending half-carried at the Authority is found by
+  its intent with no carried row (`unstarted_owed`), whatever became of the
+  reservation. An intended recovery that is refused and not yet carried is
+  what status lists (`unstarted`), so neither a held reservation nor a
+  half-ended attempt is ever silent.
+
+- the VERIFIER EXIT (05S; `verifier_refused`, `verifier_exits_of`): that an
+  attempt ended because its verifier temp directory was missing or invalid,
+  with its exits as data (label, complete command or None, plain text), so
+  status prints each command verbatim on its own line.
+
 EVERY INTEGRITY REFUSAL HERE SAYS WHAT TO DO (`_broken`): each names a
 runnable fix, or says plainly that none exists inside Baton and what the
 operator does instead.
 """
 
+import hashlib
 import json
 import os
 import shlex
@@ -111,6 +131,8 @@ __all__ = ["KIND", "RELEASE_KIND", "FAILED_KIND", "CLASSIFICATION", "admit", "re
            "finalize", "final_of", "concluded", "remainders", "remainder_ended", "enforcement_of", "emptied",
            "active", "closed", "verdict_of", "judgment", "owed_failure", "remaining",
            "settlement_intended", "settlement_recorded", "settlement_of", "emptying_intended", "emptying_of",
+           "unstarted_intended", "unstarted_refused", "unstarted_carried", "unstarted_owed", "unstarted_of", "unstarted",
+           "verifier_refused", "verifier_exits_of", "verifier_refusal", "verifier_refusal_of",
            "NO_STORE_FIX", "NO_CALLER_FIX", "READ_AGAIN_FIX"]
 
 KIND = "temp-space.reserve"
@@ -136,6 +158,12 @@ SETTLEMENT_INTENDED_KIND = "temp-space.failure-settlement-intended"
 # Round 8: the manager set out to empty a settled attempt's scratch (written before the first removal).
 EMPTYING_INTENDED_KIND = "temp-space.emptying-intended"
 SETTLEMENT_KIND = "temp-space.failure-settled"
+# 05S: the recovery of a never-started attempt's allocation-less reservation
+# (intent, then each refusal whose reason changed; the outcome is the release).
+UNSTARTED_INTENDED_KIND = "temp-space.unstarted-recovery-intended"
+UNSTARTED_REFUSED_KIND = "temp-space.unstarted-recovery-refused"
+UNSTARTED_CARRIED_KIND = "temp-space.unstarted-recovery-carried"
+VERIFIER_REFUSED_KIND = "temp-space.verifier-refused"
 MAX_WHY = 512
 # What each integrity refusal of this ledger tells its reader to do (`_broken`).
 NO_STORE_FIX = ("No Baton command repairs or rewrites a Job-store row, so none fixes this: stop this instance's "
@@ -154,6 +182,8 @@ MAX_FAILURE_DETAIL = 2048
 SNAPSHOT_LIVE = "temp_space_live"
 SNAPSHOT_FAILED = "temp_space_failed"
 SNAPSHOT_ENDED = "temp_space_ended"
+SNAPSHOT_UNSTARTED = "temp_space_unstarted"
+SNAPSHOT_VERIFIER = "temp_space_verifier_refused"
 LIVE_ALLOCATIONS = ("reserved", "recovery-required")
 
 
@@ -274,8 +304,25 @@ def blocking(connection, attempt_id, policy):
     every other live reservation, else the refusal sentence naming the
     blocking attempts and the remedy. A read: it reserves nothing."""
     size, command = policy.setting()
-    return sizing.shortage(policy.storage, size, command,
-                           live(connection, exclude=attempt_id))
+    short = sizing.shortage(policy.storage, size, command,
+                            live(connection, exclude=attempt_id))
+    return None if short is None else str(short)
+
+
+def _short(storage, size, command, holders):
+    """05R round 5 (C-a): None when `storage` can hold `size` more temp bytes
+    beside `holders`, else THE SHORTAGE AS THE REFUSAL AN ADMISSION OR A
+    RESERVATION RAISES: the assessment's own sentence, and its remedy as the
+    refusal's structured exits (the complete `pool set-temp-space` command as
+    argv, or `none` with the reason no command exists). A setting that is not
+    a valid size, or a setting document that cannot be read, refuses before
+    this with its own exits (`sizing._size`, `sizing.configured`); both are
+    carried by whoever carries the refusal -- the scheduler's allocation, the
+    manager's report (`manager._reason`), a preparation's recorded ending."""
+    short = sizing.shortage(storage, size, command, holders)
+    if short is None:
+        return None
+    return ContractRefusal("refused", "precondition", str(short), exits=getattr(short, "exits", None) or None)
 
 
 def admit(store, connection, attempt_id, policy):
@@ -287,11 +334,9 @@ def admit(store, connection, attempt_id, policy):
     if store.operation_record(_operation(KIND, attempt_id)) is not None:
         return reservation_of(store, attempt_id)
     size, command = policy.setting()
-    short = sizing.shortage(policy.storage, size, command,
-                            live(connection, exclude=attempt_id))
-    if short is not None:
-        refusal = ContractRefusal("refused", "precondition", short)
-        refusal.temp_space = short
+    refusal = _short(policy.storage, size, command, live(connection, exclude=attempt_id))
+    if refusal is not None:
+        refusal.temp_space = refusal.message
         raise refusal
     held = {"attempt_id": attempt_id, "bytes": size, "command": command}
     return store.journal_within(connection, _operation(KIND, attempt_id), KIND,
@@ -308,10 +353,9 @@ def reserve(store, attempt_id, policy):
     held = {"attempt_id": attempt_id, "bytes": size, "command": command}
 
     def perform(connection):
-        short = sizing.shortage(policy.storage, size, command,
-                                live(connection, exclude=attempt_id))
-        if short is not None:
-            raise ContractRefusal("refused", "precondition", short)
+        refusal = _short(policy.storage, size, command, live(connection, exclude=attempt_id))
+        if refusal is not None:
+            raise refusal
         return held
 
     return store.transact(_operation(KIND, attempt_id), KIND,
@@ -595,6 +639,195 @@ def settlement_of(store, attempt_id):
             "settled": _document(store, _operation(SETTLEMENT_KIND, attempt_id))}
 
 
+def unstarted_intended(store, attempt_id, reason):
+    """05S: journal, BEFORE ANYTHING IS FENCED, that the manager set out to
+    end this never-started attempt and release the reservation no allocation
+    will end (`reason` is what it tells the fence). The first record stands."""
+    if type(reason) is not str or not reason.strip():
+        raise _broken("an unstarted temp-space recovery says why the attempt is ended", NO_CALLER_FIX)
+    return _journal(store, UNSTARTED_INTENDED_KIND, _operation(UNSTARTED_INTENDED_KIND, attempt_id),
+                    {"attempt_id": attempt_id, "reason": reason[:MAX_WHY]})
+
+
+def _refusals(store, attempt_id):
+    """This attempt's recorded unstarted-recovery refusals, in order."""
+    found = []
+    while True:
+        held = _document(store, f"{_operation(UNSTARTED_REFUSED_KIND, attempt_id)}:{len(found) + 1}")
+        if held is None:
+            return found
+        found.append(held)
+
+
+def unstarted_refused(store, attempt_id, why, unattributed=None):
+    """05S: journal that this attempt's unstarted recovery WAS REFUSED and
+    why, in the refusing owner's words. One row per CHANGE of reason, so a
+    recovery refused for the same reason on every tick costs one row and
+    status always shows the current obstacle. Recorded with no intent when the
+    attempt's own composition could not even be rebuilt: nothing was fenced.
+    `why` None says that such an obstacle IS GONE, so it is no longer listed.
+    Answers the standing row, None when there is none.
+
+    Round 4 (T2): `unattributed` is EVERY RETAINED DISPATCH NOBODY COULD
+    IDENTIFY ([{place, cause}]) while this attempt's own was not found: kept
+    whole beside `why`, each with its own cause, and attributed to no
+    attempt. `why` is bounded; this list is not shortened to fit it."""
+    if why is not None and (type(why) is not str or not why.strip()):
+        raise _broken("a refused unstarted temp-space recovery says why it was refused", NO_CALLER_FIX)
+    if unattributed is not None and (why is None or type(unattributed) is not list or any(
+            type(one) is not dict or set(one) != {"place", "cause"} or any(type(one[key]) is not str or not one[key] for key in one)
+            for one in unattributed)):
+        raise _broken("the unidentified dispatches beside a refused unstarted recovery are each a place and its cause", NO_CALLER_FIX)
+    why, passes = why and str(why)[:MAX_WHY], _refusals(store, attempt_id)
+    beside = [{"place": one["place"], "cause": one["cause"][:MAX_WHY]} for one in unattributed or ()]
+    if passes and (passes[-1]["why"], passes[-1].get("unattributed") or []) == (why, beside) or not passes and why is None:
+        return passes[-1] if passes else None
+    count = len(passes) + 1
+    return _journal(store, UNSTARTED_REFUSED_KIND, f"{_operation(UNSTARTED_REFUSED_KIND, attempt_id)}:{count}",
+                    {"attempt_id": attempt_id, "pass": count, "why": why, **({"unattributed": beside} if beside else {})})
+
+
+def unstarted_carried(store, attempt_id):
+    """05S: journal that this never-started attempt's ending WAS CARRIED: its
+    fence and its gate discharge answered at the Authority and its
+    settlement is committed in the control store (or it had ended before any
+    start and owed neither). The outcome of `unstarted_intended`; the first
+    record stands. The reservation's own outcome is the release row."""
+    return _journal(store, UNSTARTED_CARRIED_KIND, _operation(UNSTARTED_CARRIED_KIND, attempt_id),
+                    {"attempt_id": attempt_id})
+
+
+def unstarted_of(store, attempt_id):
+    """This attempt's unstarted recovery: {intended, refused, carried}, the
+    intent document, the newest refusal and the outcome, each None when
+    there is none."""
+    passes = _refusals(store, attempt_id)
+    return {"intended": _document(store, _operation(UNSTARTED_INTENDED_KIND, attempt_id)),
+            "refused": passes[-1] if passes else None,
+            "carried": _document(store, _operation(UNSTARTED_CARRIED_KIND, attempt_id))}
+
+
+def _kind_rows(connection, kind):
+    return [json.loads(row["result"]) for row in read_rows(
+        connection, "operations", columns=("operation_id", "result"),
+        equal=(("kind", kind), ("state", "committed")))]
+
+
+def _recoveries(connection):
+    """05S: the rows of its four journal kinds, by kind, IN ONE READ: every
+    status takes them, and a fixed cost is still a cost."""
+    found = {UNSTARTED_REFUSED_KIND: [], UNSTARTED_CARRIED_KIND: [], UNSTARTED_INTENDED_KIND: [], VERIFIER_REFUSED_KIND: []}
+    for row in read_rows(connection, "operations", columns=("kind", "result"),
+                         equal=(("state", "committed"),), within=(("kind", tuple(found)),)):
+        found[row["kind"]].append(json.loads(row["result"]))
+    return found
+
+
+def _verifier_operation(attempt_id, message):
+    return _operation(VERIFIER_REFUSED_KIND, attempt_id) + ":" + hashlib.sha256(message.encode("utf-8")).hexdigest()
+
+
+def verifier_refused(store, attempt_id, message, exits):
+    """05S (review r5 finding 7): journal the exits of one refusal of a missing
+    or invalid verifier directory: each {label, command (one complete line, or
+    None), text}. The first record of a refusal stands.
+
+    Round 4 (T1), WHAT IS JOURNALLED IS THE COMMANDS, NEVER WHETHER THEY
+    APPLY: the cancel and re-run pair as it would be printed. Whether `job
+    replace-run` would accept the Run is asked again by every reader
+    (`projection.temp_space_exits_now`), so no answer of one moment -- least
+    of all a read that failed -- outlives it. Round 6: only a PHASE attempt
+    has exits to journal; an attempt that is no phase of a Run is given up
+    and composes none.
+
+    BOUND TO THE ONE REFUSAL THEY BELONG TO (05S review r1): the identity is
+    the attempt AND `message`, the refusal about to be recorded as the
+    attempt's failure. They are journalled before that record, so a manager
+    that dies in between leaves exits no failure names; a later, unrelated
+    ending of the same attempt has another message and never finds them."""
+    if type(message) is not str or not message:
+        raise _broken("the exits of a refused verifier directory name the refusal they belong to", NO_CALLER_FIX)
+    if type(exits) is not list or not exits or any(
+            type(one) is not dict or set(one) != {"label", "command", "text"} or type(one["label"]) is not str
+            or type(one["text"]) is not str or not (one["command"] is None or (
+                type(one["command"]) is str and one["command"] and one["command"].isprintable())) for one in exits):
+        raise _broken("a refused verifier directory carries its exits, each a label, one complete command or none, and its text",
+                      NO_CALLER_FIX)
+    operation_id = _verifier_operation(attempt_id, message)
+    return _journal(store, VERIFIER_REFUSED_KIND, operation_id, {"attempt_id": attempt_id, "refusal": operation_id, "exits": exits})
+
+
+def verifier_exits_of(store, attempt_id, message):
+    """The exits of this attempt's refused verifier directory, or None.
+    `message` is the failure RECORDED for the attempt: exits journalled for
+    any other refusal are not its."""
+    held = verifier_refusal(store, _verifier_operation(attempt_id, message))
+    return None if held is None else [dict(one) for one in held["exits"]]
+
+
+def verifier_refusal_of(store, attempt_id, message):
+    """The whole journalled record of this attempt's refusal `message`
+    ({attempt_id, refusal, exits}), or None."""
+    return verifier_refusal(store, _verifier_operation(attempt_id, message))
+
+
+def verifier_refusal(store, refusal):
+    """One journalled verifier-directory refusal by its identity (its
+    `refusal` member), or None."""
+    if isinstance(store._connection, Records):
+        held = next((row for row in store._connection.tables.get(SNAPSHOT_VERIFIER, ()) if row["refusal"] == refusal), None)
+    else:
+        held = _document(store, refusal)
+    return None if held is None else dict(held, exits=[dict(one) for one in held["exits"]])
+
+
+def unstarted_owed(store):
+    """05S: the attempts whose unstarted recovery is INTENDED AND NOT
+    CARRIED, sorted: what every recovery pass takes up again, whether or not
+    the reservation is still held. Two reads, whatever their number."""
+    connection = store._connection
+    carried = {held["attempt_id"] for held in _kind_rows(connection, UNSTARTED_CARRIED_KIND)}
+    return sorted(held["attempt_id"] for held in _kind_rows(connection, UNSTARTED_INTENDED_KIND)
+                  if held["attempt_id"] not in carried)
+
+
+def unstarted(store):
+    """05S: EVERY NEVER-STARTED ATTEMPT WHOSE RECOVERY WAS REFUSED AND IS NOT
+    CARRIED YET, each as {attempt_id, bytes (reserved), released (whether the
+    reservation's CLOSURE is on record: a release that left a remainder is
+    still counted by every admission, so it is not one), reason (why the manager set out to
+    end it; None when it could not rebuild the attempt's composition, so set
+    out to end nothing), why (the CURRENT refusal)}: the reservations a stage may be
+    waiting on that no ending will release until the recovery succeeds, and
+    the attempts whose ending some owner still refuses. This is what status
+    lists. One that was carried since is not listed, whatever was refused
+    before. Over a status snapshot, the rows `snapshot` read."""
+    connection = store._connection
+    if isinstance(connection, Records):
+        return [dict(row) for row in connection.tables.get(SNAPSHOT_UNSTARTED, ())]
+    return _unstarted(connection, _recoveries(connection))
+
+
+def _unstarted(connection, recoveries):
+    """`unstarted` over the real store's `_recoveries`, with a few more reads
+    only when some recovery was refused, whatever the number of attempts."""
+    refused = {}
+    for held in sorted(recoveries[UNSTARTED_REFUSED_KIND], key=lambda one: one["pass"]):
+        refused[held["attempt_id"]] = held
+    if not refused:
+        return []
+    carried = {held["attempt_id"] for held in recoveries[UNSTARTED_CARRIED_KIND]}
+    over = _closures(connection)
+    reserved = {held["attempt_id"]: held["bytes"] for held in _kind_rows(connection, KIND)}
+    intended = {held["attempt_id"]: held["reason"] for held in recoveries[UNSTARTED_INTENDED_KIND]}
+    return [{"attempt_id": attempt_id, "bytes": reserved[attempt_id], "released": attempt_id in over,
+             "reason": intended.get(attempt_id), "why": held["why"],
+             **({"unattributed": held["unattributed"]} if held.get("unattributed") else {})}
+            for attempt_id, held in sorted(refused.items())
+            if held["why"] is not None and attempt_id in reserved and attempt_id not in carried
+            and (attempt_id in intended or attempt_id not in over)]
+
+
 def remainder_ended(store, attempt_id, observed):
     """Journal that the bytes a release left behind were OBSERVED GONE
     (`observed` says how), which closes the remainder."""
@@ -786,6 +1019,141 @@ def failure_of(store, attempt_id):
     return _failure(row)
 
 
+# 05R round 3 (G3): what an exit says when no command can be printed for it.
+NO_INTEGRATION_EXIT = ("No supported command exists for it here: this Job store is not inside an installed instance, "
+                       "and the ending (`attempt end-integration`) acts only on the installed instance it names")
+AUTOMATIC_SETTLEMENT = ("no command is needed, and none ends it: the failed attempt is this integration's own "
+                        "preparation, which the manager settles itself; its next sweep finishes that settlement "
+                        "and releases the Run's worker")
+
+
+def exit_of(label, text, argv=None):
+    """05R round 4 (G3a), round 6: ONE EXIT, in the one shape every exit of
+    this instance has -- `{"label", "command", "text"}`, built by the one
+    constructor (`integration_retirement._exit`, through `sizing._exit`).
+    `command` is the complete ARGV (the words a reader runs, exactly), or
+    None for a remedy that is not a command; `text` is prose."""
+    return sizing._exit(label, text, argv)
+
+
+def line_of(exit):
+    """Round 6: an exit's command as the ONE SHELL LINE every reader prints
+    for it (`shlex.join` of its argv), or None when it names no command."""
+    return None if exit["command"] is None else shlex.join(exit["command"])
+
+
+def with_exits(refusal, exits):
+    """The same refusal, carrying its exits as its own member (`exits`)."""
+    return sizing._with_exits(refusal, exits)
+
+
+def integration_exits(store, attempt_id):
+    """05R: THE OWNER'S EXIT FROM AN INTEGRATION ATTEMPT THE MANAGER STOPPED
+    OVER ITS TEMP SPACE, STRUCTURED: `[{"label", "command", "text"}]`.
+
+    ONE EXISTING OWNER COMMAND ENDS BOTH KINDS (`attempt end-integration`):
+    a direct integration is ended through its grant and a held target keeps
+    its block and its evidence; a managed apply is settled as failed once its
+    cessation and the absence of any publication are proved, and its lease
+    and its capacity are released. It derives a stable request id from the
+    attempt, so running it twice is one act.
+
+    THE COMMAND IS COMPLETE (round 3, G3): it names the attempt AND the
+    instance this Job store belongs to (`--instance <its instance.json>`,
+    `worker_lock.selector_of`). The command's own default is the instance
+    of whichever installation runs it, so an exit that left the instance out
+    would, copied from another instance's status, address the wrong
+    installation. A STORE OUTSIDE ANY INSTALLED INSTANCE HAS NO SUCH
+    COMMAND, and the exit says exactly that: `command` is None and `text`
+    states that no supported command exists.
+
+    `command` is the argv, the command as its own words, so no reader
+    extracts it from a sentence; a reader prints it quoted for a shell,
+    verbatim on its own line (`line_of`); `text` is prose only. The first word is the installed
+    command (`baton-v12-stack`, or the running bundle's executable)."""
+    from . import worker_lock
+    if type(attempt_id) is not str or not attempt_id:
+        raise ContractRefusal("refused", "payload", "an integration exit names one attempt")
+    text = ("end this stopped integration attempt: a direct integration keeps a held target's block and "
+            "evidence, a managed apply releases its lease and its capacity once no publication is proved")
+    selector = worker_lock.selector_of(store)
+    if selector is None:
+        return [exit_of("end", text + ". " + NO_INTEGRATION_EXIT)]
+    return [exit_of("end", text, [worker_lock.executable(), "attempt", "end-integration", "--attempt", attempt_id, "--instance", selector])]
+
+
+def integration_exit_said(exits):
+    """The same exit as ONE SENTENCE of a refusal: the complete command, or
+    plainly that none exists. One wording, whoever raises the refusal."""
+    command = line_of(exits[0])
+    return ("To end it, as the installed owner run exactly: " + command) if command else NO_INTEGRATION_EXIT
+
+
+def automatic_settlement_exits():
+    """05R round 3 (G3): what status shows INSTEAD of an owner's exit while
+    the manager's own settlement of a failed PREPARATION is unfinished: the
+    explicit statement that no command is needed, as the same structure."""
+    return automatic_exits(AUTOMATIC_SETTLEMENT)
+
+
+def automatic_exits(text):
+    """05R round 4 (G3a): the remedy NO COMMAND IS NEEDED, as an exit: the
+    manager does it itself, and `text` says when."""
+    return [exit_of("automatic", text)]
+
+
+def no_command_exits(text):
+    """05R round 4 (G3a): the remedy NO SUPPORTED COMMAND EXISTS, as an exit."""
+    return [exit_of("none", text)]
+
+
+def refused(category, code, message, exits):
+    """05R round 4 (G3a): ONE REFUSAL WITH ITS REMEDY, as a sentence of its
+    message AND as its `exits` member (`with_exits`), so a
+    refusal raised here states no remedy it does not also carry."""
+    return ContractRefusal(category, code, message, exits=exits)
+
+
+# 05R round 4: why a Job is run again after a preparation's temp-space failure.
+PREPARATION_FAILED = "integration preparation ended on a temp-space failure"
+NO_RERUN_INSTANCE = ("No supported command can be printed for a new Run here: this Job store is not inside an installed "
+                     "instance, so none can name it")
+NO_RERUN_JOB = "No supported command can be printed for a new Run: this attempt names no Run of a Job in this store"
+
+
+def rerun_exits(store, run_id, attempt_id, why=PREPARATION_FAILED):
+    """05R round 4 (G3a, G3b): HOW THE OWNER RUNS A JOB AGAIN after one of
+    its integration attempts ended for good, STRUCTURED like every exit:
+    `job replace-run <job> --instance <its instance.json> --expect-run <the
+    ended Run> --request-id <derived from the attempt> --reason <why>`, or,
+    with `command` None, plainly why none can be printed.
+
+    A PURE FUNCTION OF THE RECORDS: the Job is read from the store, the
+    instance is the store's own, and the request id is derived from the
+    attempt alone. So every pass that asks -- the settlement that ended the
+    preparation and any replay of it after an interruption -- emits the SAME
+    exit, and a paste of either is one act."""
+    import uuid
+    from . import account_pause, worker_lock
+    text = "run the Job again as a new Run: " + why
+    selector, job = worker_lock.selector_of(store), account_pause.job_of_run(store, run_id)
+    if selector is None:
+        return [exit_of("re-run", text + ". " + NO_RERUN_INSTANCE)]
+    if job is None:
+        return [exit_of("re-run", text + ". " + NO_RERUN_JOB)]
+    request = uuid.UUID(bytes=uuid.uuid5(uuid.NAMESPACE_URL, "baton:05R:replace-run:" + attempt_id).bytes, version=4)
+    return [exit_of("re-run", text, [worker_lock.executable(), "job", "replace-run", job, "--instance", selector,
+                                            "--expect-run", run_id, "--request-id", str(request), "--reason", why])]
+
+
+def rerun_exit_said(exits):
+    """The same exit as one sentence of a refusal."""
+    command = line_of(exits[0])
+    if command:
+        return "To run the Job again, as the installed owner run exactly: " + command
+    return NO_RERUN_INSTANCE if NO_RERUN_INSTANCE in exits[0]["text"] else NO_RERUN_JOB
+
+
 def failures(connection):
     """Every recorded terminal capacity failure."""
     return [_failure(row) for row in read_rows(connection, "operations", columns=("operation_id", "result"),
@@ -793,13 +1161,17 @@ def failures(connection):
 
 
 def snapshot(connection):
-    """The two instance-wide tables a detached status snapshot carries: the
-    ACTUAL live reservations and the recorded failures, read from the real
-    store inside the snapshot's read transaction."""
+    """The instance-wide tables a detached status snapshot carries: the
+    ACTUAL live reservations, the recorded failures, the enforcement journal
+    and (05S) the refused unstarted recoveries and verifier directories, read
+    from the real store inside the snapshot's read transaction."""
+    recoveries = _recoveries(connection)
     return {SNAPSHOT_LIVE: [{"attempt_id": attempt, "bytes": held} for attempt, held in live(connection)],
             SNAPSHOT_ENDED: [{"attempt_id": attempt} for attempt in ended(connection)],
             SNAPSHOT_FAILED: failures(connection),
-            SNAPSHOT_ENFORCED: _enforced(connection)}
+            SNAPSHOT_ENFORCED: _enforced(connection),
+            SNAPSHOT_UNSTARTED: _unstarted(connection, recoveries),
+            SNAPSHOT_VERIFIER: recoveries[VERIFIER_REFUSED_KIND]}
 
 
 def _enforced(connection):

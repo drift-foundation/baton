@@ -102,7 +102,7 @@ class ReleaseTarballInstall(packaging.Fixture):
         self.assertEqual(record["context_sha256"], identity)
         self.assertEqual(record["requests"], {request: {"context": str(context.resolve())}})
         marker = json.loads((worker_context_fixture.SOURCE / "worker/verifier-layout-marker.json").read_text())
-        expected = {"claude": "2.1.339", "codex": "0.174.0"}
+        expected = {"claude": "2.1.351", "codex": "0.178.0"}
         self.assertEqual(sorted(record["providers"]), sorted(expected))
         for provider, entry in record["providers"].items():
             tag = "baton-v12-worker:" + provider + "-" + identity[:16]

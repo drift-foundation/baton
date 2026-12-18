@@ -120,7 +120,7 @@ class ValidFixture(Helpers, _stage_case.ServingCase if _stage_case else unittest
         chosen.start()
         self.addCleanup(chosen.stop)
         super().setUp()
-        self.state = os.path.join(self.root, "bootstrap-deployment")
+        self.state = os.path.join(self.root, "bootstrap-deployment", "instance")
         # AN INSTANCE THAT IS ALREADY INSTALLED, and Jobs added to it.
         # OWNER-FRESH-INSTALL-20260916.md: the Authority identity is generated
         # at install and persisted at the destination, so a worker document --
@@ -422,7 +422,7 @@ class ARepeatProvisionsTheWorkerSourcesItNames(ValidFixture):
 
     def fresh_instance(self, issued, *, repositories=True):
         """An instance-only install with its repositories prepared."""
-        destination = os.path.join(self.root, "instance")
+        destination = os.path.join(self.root, "acme", "instance")
         distro = os.path.join(self.root, "built")
         os.makedirs(os.path.join(distro, "_internal", "rpds"))
         Path(distro, "baton-v12-stack").write_text("the launcher")
@@ -441,7 +441,7 @@ class ARepeatProvisionsTheWorkerSourcesItNames(ValidFixture):
         inputs = os.path.join(self.root, "inputs.json")
         Path(inputs).write_text(json.dumps(document))
         out = io.StringIO()
-        argv = ["--inputs", inputs, "--destination", destination,
+        argv = ["--inputs", inputs, *placing(destination),
                 "--distro", distro]
         argv += ["--repository-source", self.SOURCE] if repositories \
             else ["--no-repositories"]
@@ -2130,6 +2130,14 @@ class WhatItTELLSYouToDoNext(ValidFixture):
         self.assertIn("no Job was submitted", said)
 
 
+def placing(destination):
+    """061 round 6: the installer's words for instance directory `destination`, which is always
+    `<folder>/<project>/instance`: the folder as `--destination` and the project as `--project`."""
+    home, last = os.path.split(destination)
+    assert last == "instance", destination
+    return ["--destination", os.path.dirname(home), "--project", os.path.basename(home)]
+
+
 def guide_example():
     """The no-Job input document THIS GUIDE offers, parsed out of it.
 
@@ -2323,7 +2331,7 @@ class TheINSTALLED_INSTANCE_SERVES_THE_SAME_WAY(unittest.TestCase):
     def install(self, name="destination"):
         from tools import instance as instances
 
-        destination = os.path.join(self.root, name)
+        destination = os.path.join(self.root, name, "instance")
         self.places = instances.layout(destination)
         document = dict(guide_example())
         document.pop("state_root", None)
@@ -2341,7 +2349,7 @@ class TheINSTALLED_INSTANCE_SERVES_THE_SAME_WAY(unittest.TestCase):
                 bootstrap, "_identity_of",
                 lambda command, runtime=None, distro=None: said):
             code = bootstrap.main(
-                ["--inputs", inputs, "--destination", destination,
+                ["--inputs", inputs, *placing(destination),
                  "--distro", self.stand_in_runtime(), "--no-repositories"],
                 stream=out)
         self.assertEqual(code, 0, out.getvalue())
@@ -2470,7 +2478,7 @@ class TheINSTALLED_INSTANCE_SERVES_THE_SAME_WAY(unittest.TestCase):
         document.pop("state_root", None)
         Path(inputs).write_text(json.dumps(document))
         out = io.StringIO()
-        code = bootstrap.main(["--inputs", inputs, "--destination", destination,
+        code = bootstrap.main(["--inputs", inputs, *placing(destination),
                                "--distro", self.stand_in_runtime(),
                                "--no-repositories"], stream=out)
         self.assertEqual(code, 2, out.getvalue())
@@ -3061,7 +3069,7 @@ class TheInstallerOperandNeverReachesTheManager(ValidFixture):
         SUBSTITUTED -- this Work performs no version-control mutation."""
         import types
 
-        destination = os.path.join(self.root, "installed")
+        destination = os.path.join(self.root, "installed", "instance")
         distro = os.path.join(self.root, "built")
         os.makedirs(os.path.join(distro, "_internal", "rpds"))
         Path(distro, "baton-v12-stack").write_text("the launcher")
@@ -3120,8 +3128,7 @@ class TheInstallerOperandNeverReachesTheManager(ValidFixture):
         out = io.StringIO()
         with mock.patch.object(bootstrap, "_identity_of",
                                lambda command, runtime=None, distro=None: said):
-            code = bootstrap.main(["--inputs", inputs, "--destination",
-                                   destination, "--distro", distro,
+            code = bootstrap.main(["--inputs", inputs, *placing(destination), "--distro", distro,
                                    "--repository-source", self.SOURCE],
                                   stream=out, runner=runner)
         self.assertEqual(code, 0, out.getvalue())
@@ -3408,7 +3415,7 @@ class TheInstallPathRefusesBadBasesBeforeAnyEffect(ValidFixture):
     def test_a_fresh_multi_base_install_changes_NOTHING(self):
         import io as streams
 
-        destination = os.path.join(self.root, "never-installed")
+        destination = os.path.join(self.root, "never-installed", "instance")
         # A STAND-IN RUNTIME, so `admit` (which runs first and is not under
         # test) accepts and the probe reaches the repository preparation.
         distro = os.path.join(self.root, "built")
@@ -3446,7 +3453,7 @@ class TheInstallPathRefusesBadBasesBeforeAnyEffect(ValidFixture):
                 bootstrap, "_identity_of",
                 lambda command, runtime=None, distro=None: said):
             code = bootstrap.main(
-                ["--inputs", inputs, "--destination", destination,
+                ["--inputs", inputs, *placing(destination),
                  "--distro", distro, "--repository-source", self.SOURCE],
                 stream=out, runner=runner)
         self.assertEqual(code, 2, out.getvalue())
@@ -3492,7 +3499,7 @@ class CredentialCustodyPreflight(ValidFixture):
         if operation in ("bootstrap", "install"):
             args = ["--inputs", str(self.inputs)]
             if operation == "install":
-                args += ["--destination", str(Path(self.root, "new-instance")), "--no-repositories"]
+                args += ["--destination", str(self.root), "--project", "new-instance", "--no-repositories"]
             code = bootstrap.main(args, stream=out)
             if code:
                 raise bootstrap.BootstrapRefusal(out.getvalue())

@@ -4706,6 +4706,125 @@ class APreparationFailureEndsInTheOwnersJournal(PreparationCase):
         operations.close()
 
 
+class APreparationRefusalKeepsItsRemedyThroughTheRecordAndItsReplay(PreparationCase):
+    """05R round 5 (item 9, G3a): A REFUSED DELIVERY'S EXIT SURVIVES THE
+    PREPARATION ENDING. The temp-space delivery refuses with a structured
+    exit (`none`: no supported command; `fix`: the complete pool command as
+    argv). The preparation settlement re-raises it, journals it and, asked
+    again over the record, raises it once more: the manager's launch report
+    carries the SAME `detail.exits` each time, and the record holds them.
+
+    Everything is real but the engine (the fake `Engine`), the installed
+    setting and the size floor (SIMULATED, as `bounded` does elsewhere)."""
+
+    # An installed instance's own command, short of its byte value (SIMULATED
+    # paths; a word with a space proves the argv is its words, not a split).
+    WORDS = ["/opt/baton instance/distro/baton-v12-stack", "pool", "set-temp-space", "--instance", "/opt/baton instance/instance.json", "--bytes"]
+    COMMAND = "'/opt/baton instance/distro/baton-v12-stack' pool set-temp-space --instance '/opt/baton instance/instance.json' --bytes"
+
+    def refused(self, name, arrange):
+        from baton_v12.job_manager import manager, projection
+        engine = Engine()
+        job, control, operations, stage = self.offered(name, engine)
+        attempt_id = stage["attempt_id"]
+        arrange(attempt_id)
+        # THE STATE THE LAUNCH PASS DECIDED FROM, kept so the same pass can be
+        # asked again exactly as a manager that died before reporting would
+        # have been: `claimed`, read before the ending was written.
+        asked, honest = [], type(operations).launch
+
+        def launching(served, attempt, job_document):
+            if attempt["attempt_id"] == attempt_id and not asked:
+                asked.extend((projection.stage_states(job, operations), attempt, job_document))
+            return honest(served, attempt, job_document)
+
+        with mock.patch.object(type(operations), "launch", launching):
+            first = []
+            for _ in range(6):
+                report = reconcile(job, operations, now=fixtures.NOW)
+                first += [one for one in report["started"] if one["attempt_id"] == attempt_id]
+        self.assertEqual([one["outcome"] for one in first], ["refused"], first)
+        self.assertEqual(asked[0]["job-a/implementation"]["state"], "claimed")
+        recorded = attempt_preparation_failure_of(control, attempt_id)
+        self.assertIsNotNone(recorded)
+        self.assertIsNone(attempt_start_failure_of(control, attempt_id))
+        self.assertEqual(engine.starts, [], "nothing reached the engine")
+        self.assertEqual(self.staged(status(job, operations, observed_at=fixtures.NOW))["job-a/implementation"]["state"], "exceptional")
+        # ASKED AGAIN OVER THE RECORD, the deployment's launch raises the
+        # record's exits whatever this pass met on its way (LABELLED
+        # SIMULATION: the second preparation refuses another way, with no
+        # remedy of its own).
+        def otherwise(*_arguments, **_named):
+            raise ContractRefusal("refused", "precondition", "this pass met another refusal on its way")
+
+        with mock.patch.object(single_worker._SingleWorker, "_prepared", otherwise), self.assertRaises(ContractRefusal) as met:
+            operations.launch(asked[1], asked[2])
+        self.assertEqual(met.exception.message, "this pass met another refusal on its way")
+        self.assertEqual(getattr(met.exception, "exits", None), recorded["failure"].get("exits"))
+        # REPLAYED over the record by the manager's own launch pass, from the
+        # state it had decided from; and once more by a RESTARTED manager
+        # over the same stores, which has the record and nothing else.
+        again = [one for one in manager._launch(job, operations, asked[0]) if one["attempt_id"] == attempt_id]
+        operations.close()
+        job.close()
+        control.close()
+        resumed_job, resumed_control = self.stores(name + "-restarted")
+        resumed = self.operations(resumed_job, resumed_control, engine)
+        self.addCleanup(resumed.close)
+        again += [one for one in manager._launch(resumed_job, resumed, asked[0]) if one["attempt_id"] == attempt_id]
+        self.assertEqual([one["outcome"] for one in again], ["refused", "refused"], again)
+        self.assertEqual(engine.starts, [], "no replay started anything")
+        self.assertEqual(attempt_preparation_failure_of(resumed_control, attempt_id), recorded, "the first record stands")
+        return first[0]["detail"], [one["detail"] for one in again], recorded
+
+    def planted(self, attempt_id):
+        """Something that is not the manager's directory stands at the
+        verifier's name in the attempt's own scratch when it is adopted."""
+        from baton_v12.worker_manager import temp_space
+        honest = single_worker._SingleWorker._attempt_scratch
+
+        def adopted(worker, attempt):
+            place = honest(worker, attempt)
+            if attempt == attempt_id and not os.path.lexists(os.path.join(place, temp_space.VERIFIER_DIRECTORY)):
+                with open(os.path.join(place, temp_space.VERIFIER_DIRECTORY), "w", encoding="utf-8") as writing:
+                    writing.write("not the manager's directory\n")
+            return place
+
+        patched = mock.patch.object(single_worker._SingleWorker, "_attempt_scratch", adopted)
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def test_05r_a_delivery_with_no_supported_command_keeps_its_none_exit(self):
+        from baton_v12.worker_manager import temp_space
+        first, again, recorded = self.refused("remedy-none", self.planted)
+        exits = first.get("exits")
+        self.assertEqual(exits, [{"label": "none", "command": None, "text": temp_space.NO_DELIVERY_COMMAND}])
+        self.assertIn(temp_space.NO_DELIVERY_COMMAND, first["message"])
+        self.assertEqual(recorded["failure"].get("exits"), exits, "the record holds the exit, not only its sentence")
+        self.assertEqual([one.get("exits") for one in again], [exits, exits], "each replay says what the first pass said")
+
+    def test_05r_a_setting_that_is_not_a_valid_size_keeps_its_fix_argv(self):
+        import shlex
+        from baton_v12.worker_manager import temp_space
+
+        def unset(_attempt_id):
+            # SIMULATED: the installed setting answers a size below the floor
+            # when this attempt's temp space is reserved and delivered.
+            patched = mock.patch.object(single_worker, "temp_space_source", lambda store: (temp_space.MIN_BYTES - 1, self.COMMAND))
+            patched.start()
+            self.addCleanup(patched.stop)
+
+        first, again, recorded = self.refused("remedy-fix", unset)
+        exits = first.get("exits")
+        self.assertEqual([one["label"] for one in exits or ()], ["fix"], first)
+        self.assertEqual(shlex.join(self.WORDS), self.COMMAND)
+        self.assertEqual(exits[0]["command"], self.WORDS + [str(temp_space.DEFAULT_BYTES)])
+        self.assertEqual(sorted(exits[0]), ["command", "label", "text"])
+        self.assertIn(shlex.join(exits[0]["command"]), first["message"])
+        self.assertEqual(recorded["failure"].get("exits"), exits, "the record holds the argv, not only its sentence")
+        self.assertEqual([one.get("exits") for one in again], [exits, exits], "each replay says what the first pass said")
+
+
 class CredentialRestartProvesTheLiveRuntimeFirst(PreparationCase):
     """Review 2026-09-03T17:23:00Z [P1]: adoption compared a record with itself.
 
@@ -5891,20 +6010,39 @@ class AFaultedTerminalSurvivesTheContainerThatWroteIt(SingleWorkerCase):
         self.assertEqual(held["exchange"]["terminal"]["fault_code"], "agent")
         self.assertEqual(held["state"], "exceptional")
 
-    def test_an_arbitrary_defect_in_this_composition_escapes(self):
+    def test_an_arbitrary_defect_in_this_composition_fails_its_attempt_on_the_record_or_escapes(self):
         """AND THE OTHER HALF OF THE SAME RULE.
 
         Only what this deployment NAMED is translated. A defect in its own
         code is not an unreachable engine, must not be dressed as one, and
         must not become per-tick report data that `serve` discards on the next
-        successful tick. It escapes to whoever is running the loop.
+        successful tick.
+
+        05R round 8 (owner ruling 2026-12-17) SUPERSEDES THE ESCAPE WHERE THE
+        DEFECT CAN BE RECORDED. It is still none of those things: it fails the
+        attempt it was raised for, as that attempt's durable terminal failure
+        with its cause (`projection.unserved`, the sweep's one per-attempt
+        boundary), and the sweep returns. An attempt with no reservation to
+        record it on (LABELLED SIMULATION: the ledger answers none) keeps the
+        escape, to whoever is running the loop.
         """
-        job, _control, operations, engine, _agent, _attempt, _held = \
+        from baton_v12.job_manager import temp_space_ledger
+        job, _control, operations, engine, _agent, attempt_id, _held = \
             self.faulted("fault-defect")
         engine.raising = RuntimeError("this composition has a defect")
-        with self.assertRaises(RuntimeError) as raised:
-            sweep(job, operations, now=fixtures.NOW)
+        with mock.patch.object(temp_space_ledger, "live", return_value=[]):
+            with self.assertRaises(RuntimeError) as raised:
+                sweep(job, operations, now=fixtures.NOW)
         self.assertIn("this composition has a defect", str(raised.exception))
+        self.assertIsNone(temp_space_ledger.failure_of(job, attempt_id))
+        for _again in range(2):
+            report = sweep(job, operations, now=fixtures.NOW)
+            failed = temp_space_ledger.failure_of(job, attempt_id)
+            self.assertEqual((failed["source"], failed["detail"]), ("manager-unmeasurable",
+                             "the runtime read of this attempt failed: RuntimeError: this composition has a defect"))
+            refreshed = {one["attempt_id"]: one for one in report["refreshed"]}
+            self.assertEqual(refreshed[attempt_id]["detail"], {"category": "runtime-observation", "code": "fault"})
+            self.assertNotIn("this composition has a defect", json.dumps(report))
         engine.raising = None
         operations.close()
 

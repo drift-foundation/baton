@@ -27,6 +27,9 @@ from tools import broker_contract, instance, release, release_label, stack_comma
 from tools import worker_image_context, worker_image_install  # noqa: E402
 from tests.tools import release_fixture  # noqa: E402
 
+# 061 (review r2, R3): a printed source recipe names this checkout's v12 justfile by absolute path.
+JUST = "just --justfile " + str(_DISTRIBUTION.parent / "justfile") + " "
+
 Fixture = release_fixture.Fixture
 
 
@@ -48,7 +51,9 @@ class ABuildLandsInStaged(Fixture):
         clone = [c for c in self.run.calls if c[:2] == ["git", "clone"]][0]
         self.assertIn("--no-hardlinks", clone)
         self.assertEqual(list((self.base / "work").iterdir()), [])
-        self.assertIn("just deploy <instance> " + target.name, self.stream.getvalue())
+        # 061 round 7: the next command is the recipe's fixed form; the staged id is on the line above it.
+        self.assertIn("staged   " + target.name + " at " + str(target) + "\n", self.stream.getvalue())
+        self.assertIn("next     " + JUST + "deploy <project> <version|staged-id>   (a release: ", self.stream.getvalue())
 
     def test_the_protected_repository_is_only_read(self):
         before = release_fixture.git(self.repository, "status", "--porcelain")
@@ -77,7 +82,8 @@ class ABuildLandsInStaged(Fixture):
             return done
         with self.assertRaises(release.ReleaseRefusal) as refused:
             release.build(self.commit, base=self.base, repository=self.repository, stream=self.stream, run=dirty)
-        self.assertIn("just build " + self.commit, str(refused.exception))
+        self.assertIn("and rerun `" + JUST + "build <sha>`.", str(refused.exception))
+        self.assertIn("built from " + self.commit[:8], str(refused.exception))
         self.assertEqual(list((self.base / "staged" / "snapshots").iterdir()), [])
 
     def test_a_group_writable_caller_umask_does_not_reach_the_build_or_the_suite(self):
@@ -111,7 +117,7 @@ class ABuildLandsInStaged(Fixture):
         # each recipe's CLI build and marker, with no reference or digest.
         shipped = worker_image_install.read(target / "distro" / worker_image_install.RECORD)
         self.assertEqual({p: (e["reference"], e["digest"], e["cli_build"]) for p, e in shipped["providers"].items()},
-                         {"claude": (None, None, "2.1.339"), "codex": (None, None, "0.174.0")})
+                         {"claude": (None, None, "2.1.351"), "codex": (None, None, "0.178.0")})
         self.assertEqual(shipped["context_sha256"], record["worker_context"]["context_sha256"])
 
 
@@ -130,7 +136,7 @@ class TheBuildShipsWorkerImages(Fixture):
         self.assertEqual(shipped, {"schema": worker_image_install.SCHEMA, "context_sha256": identity,
                                    "providers": record["worker_images"]})
         marker = json.loads((_DISTRIBUTION.parent / "worker" / "verifier-layout-marker.json").read_text())
-        expected = {"codex": ("c", "0.174.0"), "claude": ("d", "2.1.339")}
+        expected = {"codex": ("c", "0.178.0"), "claude": ("d", "2.1.351")}
         for provider, entry in shipped["providers"].items():
             self.assertEqual(sorted(entry), ["cli_build", "digest", "marker", "reference"])
             self.assertEqual(entry["reference"], "baton-v12-worker:" + provider + "-" + identity[:16])
@@ -158,7 +164,7 @@ class TheBuildShipsWorkerImages(Fixture):
         with self.assertRaises(release.ReleaseRefusal) as refused:
             release.verify_staged(target)
         self.assertIn("worker/baton_worker.py", str(refused.exception))
-        self.assertIn("just build " + self.commit, str(refused.exception))
+        self.assertIn("rebuild commit " + self.commit + " with `" + JUST + "build <sha>`.", str(refused.exception))
 
     def test_a_failed_image_build_names_its_fix_and_stages_nothing(self):
         self.run.fail["docker"] = "engine said no"
@@ -166,7 +172,7 @@ class TheBuildShipsWorkerImages(Fixture):
             self.build()
         said = str(refused.exception)
         self.assertIn("worker image build failed", said)
-        self.assertIn("--no-images " + self.commit, said)
+        self.assertIn("rerun " + JUST + "build <sha> (or build without images, from v12/python: python3 -m tools.release build --no-images <sha>)", said)
         self.assertEqual(list((self.base / "staged" / "snapshots").iterdir()), [])
 
     def test_a_failed_context_names_its_fix_and_stages_nothing(self):
@@ -174,7 +180,7 @@ class TheBuildShipsWorkerImages(Fixture):
         with self.assertRaises(release.ReleaseRefusal) as refused:
             self.build()
         self.assertIn("worker-context of " + self.commit[:8], str(refused.exception))
-        self.assertIn("just build " + self.commit, str(refused.exception))
+        self.assertIn("then rerun `" + JUST + "build <sha>`.", str(refused.exception))
         self.assertFalse([c for c in self.run.calls if c[0] == "docker"])
         self.assertEqual(list((self.base / "staged" / "snapshots").iterdir()), [])
 
@@ -284,7 +290,7 @@ class TestAllEvidence(Fixture):
         with self.assertRaises(release.ReleaseRefusal) as refused:
             self.record(self.run_suite(drift=True))
         self.assertIn("source changed during the run", str(refused.exception))
-        self.assertIn("just release <version> --retest", str(refused.exception))
+        self.assertIn(JUST + "release <version> --retest", str(refused.exception))
 
     def test_a_failed_group_or_a_skip_outside_optional_skips_is_not_green(self):
         self.assertIsNone(self.record(self.run_suite(fail="beta")))
@@ -442,7 +448,7 @@ class OneReleaseCommand(Fixture):
     def test_a_malformed_version_is_refused_with_an_example(self):
         with self.assertRaises(release.ReleaseRefusal) as refused:
             self.release("v12")
-        self.assertIn("just release 12.0.0-rc.1", str(refused.exception))
+        self.assertIn(JUST + "release 12.0.0-rc.1", str(refused.exception))
 
     def test_a_version_is_cut_once(self):
         self.release()
@@ -452,7 +458,7 @@ class OneReleaseCommand(Fixture):
         release_fixture.git(self.repository, "commit", "--quiet", "-m", "next")
         with self.assertRaises(release.ReleaseRefusal) as refused:
             self.release()
-        self.assertIn("just release <next-version>", str(refused.exception))
+        self.assertIn(JUST + "release <next-version>", str(refused.exception))
 
     def test_current_points_at_the_highest_version(self):
         self.release("12.0.0")
@@ -610,25 +616,186 @@ class TheListing(Fixture):
     def test_releases_lists_versions_instances_and_compatibility(self):
         self.release()
         homes = self.top / "instances"
-        self.instance("20261201T000000Z", homes=homes)
-        self.instance("team-20261202T000000Z", channel="release", homes=homes,
+        self.instance("acme", homes=homes)
+        self.instance("other-team", channel="release", homes=homes,
                       schemas=dict(release_fixture.SCHEMAS, job_store=99))
-        os.symlink("20261201T000000Z", homes / "current")
         found = release.listing(base=self.base, environ={release.INSTANCES_ENV: str(homes)})
         self.assertEqual([r["version"] for r in found["releases"]], ["12.0.0-rc.1"])
         self.assertEqual(len(found["staged"]), 1)
+        # 061 review r3: a staged row says when it was built and which stores it serves, from its own BUILD.json
+        # (`built_at`; it was read as `created_at`, which no build record has, and the stores were dropped).
+        ((build_id, record),) = release.staged_builds(self.base)
+        self.assertEqual(found["staged"], [{"id": build_id, "commit": record["commit"], "built_at": record["built_at"],
+                                            "store_schema_versions": record["store_schema_versions"]}])
+        self.assertTrue(record["built_at"] and record["store_schema_versions"] == release_fixture.SCHEMAS, record)
         rows = {r["name"]: r for r in found["instances"]}
-        self.assertEqual(rows["20261201T000000Z"]["channel"], "dev")
-        self.assertTrue(rows["20261201T000000Z"]["current"])
-        self.assertEqual(rows["20261201T000000Z"]["compatibility"], {"12.0.0-rc.1": "ok"})
-        self.assertEqual(rows["team-20261202T000000Z"]["channel"], "release")
-        self.assertEqual(rows["team-20261202T000000Z"]["compatibility"], {"12.0.0-rc.1": "too-old"})
-        self.assertTrue(rows["20261201T000000Z"]["runs"].startswith("dev build"))
+        self.assertEqual(rows["acme"]["channel"], "dev")
+        self.assertEqual(rows["acme"]["directory"], "acme")
+        self.assertNotIn("current", rows["acme"])
+        self.assertEqual(rows["acme"]["compatibility"], {"12.0.0-rc.1": "ok"})
+        self.assertEqual(rows["other-team"]["channel"], "release")
+        self.assertEqual(rows["other-team"]["compatibility"], {"12.0.0-rc.1": "too-old"})
+        self.assertTrue(rows["acme"]["runs"].startswith("dev build"))
+        self.assertEqual(found["retired_links"], [])
+        self.assertEqual(rows["acme"]["project"], "acme")
         stream = io.StringIO()
         self.assertEqual(release.main(["--root", str(self.base), "releases"], stream=stream, run=self.run,
                                       environ={release.INSTANCES_ENV: str(homes)}), 0)
         self.assertIn("older than its stores", stream.getvalue())
         self.assertIn("broker contract 2", stream.getvalue())
+        self.assertIn("\n  acme  channel dev  runs dev build", stream.getvalue())
+        self.assertNotIn("(current)", stream.getvalue())
+        self.assertNotIn("retired", stream.getvalue())
+
+    def test_a_timestamp_installation_is_listed_by_its_project_link_and_current_is_reported(self):
+        """061: an installation kept at its timestamp directory is named by the <project> link beside it; the
+        retired `current` link marks nothing and is reported once with the command that removes it."""
+        self.release()
+        homes = self.top / "instances"
+        place = self.instance("20261201T000000Z", homes=homes)
+        os.symlink("20261201T000000Z", homes / "acme")
+        os.symlink("20261201T000000Z", homes / "current")
+        environ = {release.INSTANCES_ENV: str(homes)}
+        found = release.listing(base=self.base, environ=environ)
+        (row,) = found["instances"]
+        self.assertEqual((row["name"], row["directory"], row["instance"]), ("acme", "20261201T000000Z", str(place)))
+        self.assertNotIn("current", row)
+        self.assertEqual(found["retired_links"], [str(homes / "current")])
+        self.assertEqual(row["project"], "acme")
+        stream = io.StringIO()
+        self.assertEqual(release.main(["--root", str(self.base), "releases"], stream=stream, run=self.run,
+                                      environ=environ), 0)
+        self.assertIn("\n  acme (kept at 20261201T000000Z)  channel dev  runs dev build", stream.getvalue())
+        self.assertNotIn("(current)", stream.getvalue())
+        self.assertIn("  retired: " + str(homes / "current") + " is followed by no recipe (061): instances are named by "
+                      "project and upgraded in place.\n", stream.getvalue())
+        # Review r2: removed only after a search that RAN and found nothing; `pgrep ... || rm ...` removed it
+        # on a failed search too.
+        self.assertIn("\n      pgrep -af -- " + str(homes / "current") + "/; [ $? -eq 1 ] && [ -L " + str(homes / "current")
+                      + " ] && rm -- " + str(homes / "current") + "\n", stream.getvalue())
+        self.assertNotIn("|| rm", stream.getvalue())
+        self.assertNotIn("no project name yet", stream.getvalue())
+        # Without a project link the directory's own name is the listed name.
+        os.unlink(homes / "acme")
+        (row,) = release.listing(base=self.base, environ=environ)["instances"]
+        self.assertEqual((row["name"], row["directory"], row["project"]), ("20261201T000000Z", "20261201T000000Z", None))
+        # No recipe takes that name, so the listing says how to give it one.
+        stream = io.StringIO()
+        release.show(release.listing(base=self.base, environ=environ), stream)
+        self.assertIn("ln -s -- 20261201T000000Z " + str(homes) + "/<project>\n", stream.getvalue())
+
+    def test_an_installation_under_an_invalid_name_is_listed_as_that_and_nothing_renames_it(self):
+        """061 round 7 (owner 2026-12-17: "we don't need rename feature, we can just say 'invalid name and explain
+        why'"): an installation in a directory whose name is no project name is listed with that one sentence.
+        Nothing in the listing moves, renames or links it."""
+        self.release()
+        homes = self.top / "instances"
+        self.instance("Team_A", homes=homes)
+        self.instance("acme", homes=homes)
+        environ = {release.INSTANCES_ENV: str(homes)}
+        found = release.listing(base=self.base, environ=environ)
+        self.assertEqual([(row["name"], row["project"]) for row in found["instances"]], [("Team_A", None), ("acme", "acme")])
+        stream = io.StringIO()
+        release.show(found, stream)
+        self.assertIn("\n      invalid project name 'Team_A': it does not start with a lowercase letter or a digit (a project name is one "
+                      "directory name matching [a-z0-9][a-z0-9._-]{0,62}, not 'current'); no recipe selects it\n", stream.getvalue())
+        for word in ("mv ", "ln -s", "rename", "Team_A/", "<project>"):
+            self.assertNotIn(word, stream.getvalue())
+
+    def test_the_listing_is_the_same_walk_and_follows_no_retired_link(self):
+        """Review r2 (R1): discovery follows no link but a project's legacy link. A link named like a timestamp, a `<project>/current`
+        of the layout before and a project whose `instance` links through `current` are reported or left out,
+        never followed; each installation is listed once, at its real directory."""
+        self.release()
+        homes = self.top / "instances"
+        place = self.instance("20261201T000000Z", homes=homes)
+        other = self.instance("other", homes=homes)
+        os.symlink("20261201T000000Z", homes / "current")
+        os.symlink("20261201T000000Z", homes / "20261205T000000Z")
+        os.symlink("instance", homes / "other" / "current")
+        (homes / "broken").mkdir()
+        os.symlink("../current/instance", homes / "broken" / "instance")
+        environ = {release.INSTANCES_ENV: str(homes)}
+        found = release.listing(base=self.base, environ=environ)
+        self.assertEqual([(row["name"], row["project"], row["instance"]) for row in found["instances"]],
+                         [("20261201T000000Z", None, str(place)), ("other", "other", str(other))])
+        self.assertEqual(found["retired_links"], [str(homes / "20261205T000000Z"), str(homes / "current"),
+                                                  str(homes / "other" / "current")])
+        # A relative instances root is refused as it stands (round 7): nothing is resolved to say what it meant.
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            release.listing(base=self.base, environ={release.INSTANCES_ENV: "instances"})
+        self.assertIn("BATON_INSTANCES_ROOT='instances' is not an absolute path.", str(refused.exception))
+        self.assertTrue(str(refused.exception).endswith("\n    export BATON_INSTANCES_ROOT=<absolute-directory>"), str(refused.exception))
+
+
+class ARetiredLinkIsRemovedOnlyAfterASearchThatFoundNoUser(unittest.TestCase):
+    """Review r2 (data loss): the removal line `just releases` prints, and the one in STACK.md, PASTED into a
+    shell with a stand-in `pgrep`. The link goes only when the search ran and reported no process (exit 1): not
+    when it lists users (0), not when it fails (2, 3) and not when there is no `pgrep` at all (127).
+
+    Review r3 (data loss): and only while the path IS STILL A LINK. A regular file or a directory that has taken
+    the remembered path since is not the retired link, and is left alone whatever the search says."""
+
+    def setUp(self):
+        import tempfile
+        self.top = Path(tempfile.mkdtemp(prefix="retired-link-"))
+        self.addCleanup(shutil.rmtree, self.top, ignore_errors=True)
+        (self.top / "home" / "baton-instances" / "20261201T000000Z").mkdir(parents=True)
+        self.link = self.top / "home" / "baton-instances" / "current"
+
+    def pasted(self, text, code, replaced=None):
+        """Whether the link is still there after `text` ran with a `pgrep` that exits `code`. `replaced` is what
+        took the link's place before it ran: a "file" or a "directory"."""
+        if self.link.is_dir() and not self.link.is_symlink():
+            shutil.rmtree(self.link)
+        elif os.path.lexists(self.link):
+            os.unlink(self.link)
+        if replaced == "file":
+            self.link.write_text("kept")
+        elif replaced == "directory":
+            (self.link / "inside").mkdir(parents=True)
+        else:
+            os.symlink("20261201T000000Z", self.link)
+        tools = self.top / ("bin-" + str(code))
+        tools.mkdir(exist_ok=True)
+        for name in ("rm", "bash"):
+            os.symlink(shutil.which(name), tools / name) if not (tools / name).exists() else None
+        if code != 127:
+            (tools / "pgrep").write_text("#!/bin/sh\nexit " + str(code) + "\n")
+            (tools / "pgrep").chmod(0o755)
+        # On standard input and without `-e`: each line runs as it does at a prompt.
+        import subprocess
+        subprocess.run([str(tools / "bash")], input=text, text=True, capture_output=True, timeout=60, cwd=str(self.top),
+                       env={"HOME": str(self.top / "home"), "PATH": str(tools)})
+        return self.link.is_symlink()
+
+    def lines(self):
+        from tools import instance_name
+        yield "just releases", instance_name.removal(str(self.link)) + "\n"
+        text = (_DISTRIBUTION.parent / "docs" / "STACK.md").read_text()
+        found = [block for block in re.findall(r"```sh\n(.*?)```", text, re.S) if "pgrep" in block]
+        self.assertEqual(len(found), 1)
+        yield "STACK.md", found[0]
+
+    def test_only_a_search_that_ran_and_found_nothing_removes_the_link(self):
+        for source, text in self.lines():
+            self.assertNotIn("|| rm", text, source)
+            for code in (0, 2, 3, 127):
+                self.assertTrue(self.pasted(text, code), (source, code, "the link was removed"))
+            self.assertFalse(self.pasted(text, 1), (source, "the link is still there"))
+
+    def test_what_has_replaced_the_link_is_never_removed(self):
+        for source, text in self.lines():
+            self.assertIn(" && [ -L ", text, source)
+            self.assertFalse(self.pasted(text, 1, "file"))
+            self.assertEqual(self.link.read_text(), "kept", source)
+            self.assertFalse(self.pasted(text, 1, "directory"))
+            self.assertTrue((self.link / "inside").is_dir(), source)
+
+    def test_the_search_pattern_is_the_literal_path(self):
+        from tools import instance_name
+        self.assertEqual(instance_name.removal("/h/a.b+c/current"),
+                         "pgrep -af -- '/h/a\\.b\\+c/current/'; [ $? -eq 1 ] && [ -L /h/a.b+c/current ] && rm -- /h/a.b+c/current")
 
 
 class TheIdentityLabel(unittest.TestCase):
