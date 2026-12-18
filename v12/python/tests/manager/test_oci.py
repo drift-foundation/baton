@@ -825,6 +825,46 @@ class AnExecutionStartWithoutItsScratchNeverReachesTheEngine(Adapting):
                                                     "text": oci.MISSING_SCRATCH[oci.MISSING_SCRATCH.index("No supported command"):]}])
         self.assertFalse([one for one in self.engine.vectors if one[1:2] == ["run"]], self.engine.vectors)
 
+    def lost_verifier_start(self, integration_start=False):
+        """LABELLED SIMULATION: the verifier's directory is gone from this case's own
+        delivered scratch when the adapter's own `start` composes the vector (after
+        the manager journalled the start)."""
+        from baton_v12.worker_manager import temp_space
+        adapter = self.adapter(answer(stdout=""), answer(stdout="runtime-1\n"))
+        adapter.scratch_delivery = scratch_fixture.delivered(self)
+        adapter.integration_start = integration_start
+        os.rmdir(os.path.join(adapter.scratch_delivery, temp_space.VERIFIER_DIRECTORY))
+        with self.assertRaises(ContractRefusal) as refused:
+            adapter.start({"labels": dict(LABELS), "operation_id": "runtime.start:1"})
+        self.assertFalse([one for one in self.engine.vectors if one[1:2] == ["run"]], self.engine.vectors)
+        self.assertIn("the credential delivery is", refused.exception.message)
+        return refused.exception
+
+    def test_rc11_an_integration_start_states_05rs_remedy_for_a_lost_verifier_directory(self):
+        """rc.11 batch (owner option C; merge review r1, B1/B2): through the
+        adapter's own start, an INTEGRATION start's refusal says that no
+        supported command fixes it and that `temp_space.deliver` delivers the
+        scratch, after the credential settlement, with the `none` exit."""
+        from baton_v12.worker_manager import temp_space
+        refused = self.lost_verifier_start(integration_start=True)
+        self.assertEqual((refused.category, refused.code), ("policy", "denied"))
+        self.assertIn("carries no verifier temp directory " + temp_space.VERIFIER_DIRECTORY, refused.message)
+        self.assertIn("No supported command fixes this", refused.message)
+        self.assertIn("`temp_space.deliver`", refused.message)
+        for phase in (temp_space.VERIFIER_EXIT, temp_space.VERIFIER_STARTED, "re-run its Job"):
+            self.assertNotIn(phase, refused.message)
+        self.assertEqual(refused.exits, [{"label": "none", "command": None, "text": oci._SCRATCH_REMEDY}])
+
+    def test_rc11_a_phase_start_keeps_05ss_post_journal_refusal(self):
+        """rc.11 batch: a phase start (the default) keeps 05S's: the verifier
+        classification, `VERIFIER_STARTED`, and no promised re-run."""
+        from baton_v12.worker_manager import temp_space
+        refused = self.lost_verifier_start()
+        self.assertEqual((refused.category, refused.code, refused.temp_space_new_run), ("integrity", "path", False))
+        self.assertIn(temp_space.VERIFIER_STARTED, refused.message)
+        self.assertNotIn(temp_space.VERIFIER_EXIT, refused.message)
+        self.assertNotIn(oci._SCRATCH_REMEDY, refused.message)
+
     def test_the_same_start_with_its_delivery_runs_with_both_binds(self):
         adapter = self.adapter(answer(stdout=""), answer(stdout="runtime-1\n"))
         adapter.start({"labels": dict(LABELS), "operation_id": "runtime.start:1"})
@@ -2485,15 +2525,12 @@ class TheScratchDeliveryIsOneWritableDiskBind(Configured):
 
     def assert_verifier_split(self, refusal):
         """rc.11 batch (owner option C, 2026-12-17): THE VERIFIER REMEDY IS SPLIT BY ROLE. This
-        composer serves every role, so it raises 05S's refusal (a phase attempt's exit is a new
-        Run, which the worker composition names); an integration attempt states that no
-        supported command repairs it, as its sentence and its `none` exit (`_for_integration`)."""
+        composer serves every role, so it raises 05S's classified refusal; the adapter's own
+        `start` states the role's remedy (an integration start: no supported command, and
+        `temp_space.deliver`; `AnExecutionStartWithoutItsScratchNeverReachesTheEngine`)."""
         from baton_v12.worker_manager import temp_space
         self.assertEqual((refusal.category, refusal.code, refusal.temp_space_new_run), ("integrity", "path", True))
         self.assertTrue(refusal.message.endswith(temp_space.VERIFIER_EXIT), refusal.message)
-        said = temp_space._for_integration(refusal)
-        self.assertIn("No supported command", said.message)
-        self.assertEqual(said.exits, [{"label": "none", "command": None, "text": temp_space.NO_DELIVERY_COMMAND}])
 
     def test_both_binds_are_composed_or_neither_start_exists(self):
         """05R: the scratch and the verifier bind travel together."""

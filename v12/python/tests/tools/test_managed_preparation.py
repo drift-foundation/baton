@@ -1938,6 +1938,18 @@ class OneManagedPreparationCompletes(unittest.TestCase):
         exits, said = self.complete(undelivered=unverifiable)
         self.assertEqual((self.recorded_start is not None, (self.recorded_start or {}).get("runtime_id")), (True, None))
         self.assertEqual([(one["label"], one["command"]) for one in exits], [("none", None)])
+        # rc.11 batch (owner option C; merge review r1, B1/B2): THE REAL POST-JOURNAL REFUSAL of a
+        # preparation child states 05R's remedy, not a phase attempt's, in the recorded sentence and
+        # exit, and every replayed admission says that same exit (`complete` asserts the replay).
+        from baton_v12.worker_manager import oci
+        self.assertEqual(exits, [{"label": "none", "command": None, "text": oci._SCRATCH_REMEDY}])
+        recorded = self.recorded_start["failure"]["message"]
+        for stated in ("carries no verifier temp directory " + temp_space.VERIFIER_DIRECTORY, oci._SCRATCH_REMEDY, "`temp_space.deliver`",
+                       "the credential delivery is"):
+            self.assertIn(stated, recorded)
+        for phase in (temp_space.VERIFIER_EXIT, temp_space.VERIFIER_STARTED, "re-run its Job", "replace-run"):
+            self.assertNotIn(phase, recorded)
+            self.assertFalse([one for one in said if phase in one.get("message", "")], phase)
         self.assertTrue(any("the failed start initially identified no runtime" in one["message"] for one in said), [one["message"][:160] for one in said])
 
     POOL_WORDS = ["/opt/baton instance/distro/baton-v12-stack", "pool", "set-temp-space", "--instance", "/opt/baton instance/instance.json", "--bytes"]

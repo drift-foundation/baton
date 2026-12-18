@@ -2369,7 +2369,8 @@ class OciAdapter:
                  source_delivery=None, integration_delivery=None, context_delivery=None, provider_home_delivery=None,
                  scratch_delivery=None, context_execution=None,
                  workspace_group=None, network=NETWORK_NONE,
-                 interactive=False, resource_bounds=None, writer_trust=None, writer_instance=None, control_store=None, attempt_id=None):
+                 interactive=False, resource_bounds=None, writer_trust=None, writer_instance=None, control_store=None, attempt_id=None,
+                 integration_start=False):
         from ..job_manager import worker_resources
         if launch_delivery is not None \
                 and type(launch_delivery) is not launch.LaunchDelivery:
@@ -2428,6 +2429,12 @@ class OciAdapter:
         # composes exactly what it composed before still can. Validated at the
         # vector (`_scratch_mount`), where every path operand is.
         self.scratch_delivery = scratch_delivery
+        # rc.11 batch (owner option C, 2026-12-17): WHOSE remedy a verifier directory lost after the
+        # start was journalled states. An integration attempt or its preparation child is ended by
+        # the owner (05R: no supported command repairs the delivery); a phase attempt keeps 05S's.
+        if type(integration_start) is not bool:
+            _denied(f"an integration start is one or it is not; this is {name_value(integration_start)}")
+        self.integration_start = integration_start
         if scratch_delivery is not None and self.posture != "execution":
             _denied(f"an attempt-scratch delivery is composed for an "
                     f"execution runtime and this adapter is "
@@ -3523,7 +3530,15 @@ class OciAdapter:
         said = (f"the credential delivery is "
                 f"{settled['credentials']['lifecycle_state']} and the launch "
                 f"document is {settled['launch']['lifecycle_state']}")
-        if getattr(refusal, "temp_space_new_run", False) is True:
+        if getattr(refusal, "temp_space_new_run", False) is True and self.integration_start:
+            # rc.11 batch (owner option C): AN INTEGRATION START states 05R's remedy for
+            # it, as 05R's own composer refusal did: the sentence ends in what delivers
+            # the scratch (`_SCRATCH_REMEDY`, `temp_space.deliver`) and carries the `none`
+            # exit, then the credential settlement below, as every refused start does.
+            refusal = _no_command(ContractRefusal(refusal.category, refusal.code, (getattr(refusal, "temp_space_plain", None)
+                                                  or refusal.temp_space_cause) + ". " + _SCRATCH_REMEDY), _SCRATCH_REMEDY)
+            why = refusal.message
+        elif getattr(refusal, "temp_space_new_run", False) is True:
             # C-f (05S review r1): the verifier directory was lost after the
             # start was journalled. Its classification stays, and it no longer
             # names a re-run that would be refused.

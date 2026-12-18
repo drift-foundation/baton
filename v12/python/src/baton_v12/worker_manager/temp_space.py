@@ -240,11 +240,10 @@ def _verifier_refusal(message, plain=None):
 def _verifier_started(refusal, settled):
     """C-f (05S review r1): the same refusal met AFTER the start was
     journalled: its classification and cause unchanged, its exit replaced by
-    the statement that there is none, then what the adapter `settled`.
-    rc.11 batch (owner option C): that statement is its structured `none` exit too."""
+    the statement that there is none, then what the adapter `settled`."""
     said = ContractRefusal(refusal.category, refusal.code, f"{refusal.temp_space_cause}. {VERIFIER_STARTED}; {settled}")
     said.temp_space_fix, said.temp_space_new_run = None, False
-    return _with_exits(said, [_exit("none", VERIFIER_STARTED)])
+    return said
 
 
 def _for_integration(refused):

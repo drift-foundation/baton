@@ -5145,6 +5145,7 @@ STAGE_C_STATED = {
     ("caller", "oci.py:OciAdapter.__init__", "integration_delivery"):
         "posture rule at construction (`_denied` outside execution); exact type proved at the use point (`_integration_mounts`: IntegrationMountBoundary) because `integration` imports this package",
     ("caller", "oci.py:OciAdapter.__init__", "interactive"): "inline: `type(interactive) is not bool -> _denied`; `run_vector` accepts exactly True or False",
+    ("caller", "oci.py:OciAdapter.__init__", "integration_start"): "inline: `type(integration_start) is not bool -> _denied` (rc.11 batch: whose verifier remedy a post-journal refusal states)",
     ("caller", "oci.py:OciAdapter.__init__", "layout_delivery"): "inline: exactly source_boundary.LayoutDelivery when given (`_denied`)",
     ("caller", "oci.py:OciAdapter.__init__", "scratch_delivery"):
         "posture rule at construction; the path is owned at the vector (`_scratch_mount` -> `canonical_source`: `a host path`)",

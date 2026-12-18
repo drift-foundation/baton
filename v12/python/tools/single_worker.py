@@ -3366,6 +3366,8 @@ class _SingleWorker:
                       "adapter_digest": given["adapter_digest"]},
             assignment_roots=roots, posture="execution",
             writer_trust=given.get("writer_trust"), writer_instance=given.get("writer_instance"), control_store=self.control, attempt_id=attempt_id,
+            # rc.11 batch (owner option C): an integration preparation child states 05R's verifier remedy.
+            integration_start=self.given.get("launch_role") == "integration",
             # THE TWO ROOTS THIS MANAGER CREATED, unchanged by W71917. The
             # input root is still read-only at `/input` and the workspace
             # still writable at `/output`; what the nominated source adds is a

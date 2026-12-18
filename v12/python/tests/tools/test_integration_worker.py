@@ -843,6 +843,55 @@ class TheWholeIntegrationRunsThroughThisPort(PortCase):
     def test_05r_a_link_at_the_verifiers_name_refuses_the_start_and_says_no_command_repairs_it(self):
         self._malformed_verifier("link")
 
+    def test_rc11_a_verifier_directory_lost_after_the_start_is_journalled_states_05rs_remedy(self):
+        """rc.11 batch (owner option C; merge review r1, B1/B2). LABELLED
+        SIMULATION: the verifier's directory is gone from the delivered scratch
+        after delivery, so the REAL `OciAdapter.start` refuses the journalled
+        start in `run_vector` before the engine creates anything. An
+        integration start states 05R's remedy -- no supported command fixes
+        it, and `temp_space.deliver` is what delivers the scratch -- never a
+        phase attempt's (a new Run, or "a cancel does not complete"), in the
+        sentence and as the `none` exit, after its credential settlement; the
+        same remedy is RECORDED with the failed start and REPLAYED to the
+        next admission."""
+        from baton_v12.worker_manager import attempt_start_failure_of, oci, temp_space
+        held = self.port()
+        held.prepare(self.stage(), None)
+        honest = held._temp_space
+
+        def delivered(attempt_id):
+            place = honest(attempt_id)
+            os.rmdir(os.path.join(place, temp_space.VERIFIER_DIRECTORY))
+            return place
+
+        held._temp_space = delivered
+        none = [{"label": "none", "command": None, "text": oci._SCRATCH_REMEDY}]
+
+        def assert_05r(message, exits):
+            self.assertIn("carries no verifier temp directory " + temp_space.VERIFIER_DIRECTORY, message)
+            self.assertIn(oci._SCRATCH_REMEDY, message)
+            self.assertIn("`temp_space.deliver`", message)
+            for phase in (temp_space.VERIFIER_EXIT, temp_space.VERIFIER_STARTED, "re-run its Job", "replace-run"):
+                self.assertNotIn(phase, message)
+            self.assertEqual(exits, none)
+
+        with self.assertRaises(ContractRefusal) as refused:
+            self.admit(held)
+        assert_05r(refused.exception.message, refused.exception.exits)
+        self.assertIn("the credential delivery is", refused.exception.message)
+        self.assertEqual([one for one in self.engine_calls if one[1] == "run"], [])
+        recorded = attempt_start_failure_of(self.world.manager, ATTEMPT)
+        self.assertIsNotNone(recorded)
+        assert_05r(recorded["failure"]["message"], recorded["failure"].get("exits"))
+        # REPLAY: a restarted port is refused another start of this ended attempt, and
+        # names the owner's ending (05R); the recorded remedy is read back unchanged.
+        with self.assertRaises(ContractRefusal) as replayed:
+            self.port().prepare(self.stage(), None)
+        self.assertEqual([one["label"] for one in replayed.exception.exits], ["end"])
+        self.assertIn("attempt end-integration", replayed.exception.message)
+        self.assertEqual(attempt_start_failure_of(self.world.manager, ATTEMPT), recorded)
+        self.assertEqual([one for one in self.engine_calls if one[1] == "run"], [])
+
     def test_05r_a_scratch_that_cannot_be_adopted_refuses_the_start_and_says_no_command_repairs_it(self):
         """Round 4 (G3c): the scratch the home provisioned is adopted, never
         created; a non-directory standing at its name refuses the same way."""

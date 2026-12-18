@@ -1207,7 +1207,9 @@ class IntegrationRuntimePort:
             source_delivery=source, launch_delivery=launched,
             credential_delivery=credential, credential_home=self.credential_home,
             workspace_group=self.workspace_group, network=self.network,
-            integration_delivery=boundary)
+            integration_delivery=boundary,
+            # rc.11 batch (owner option C): an integration start states 05R's verifier remedy.
+            integration_start=True)
         self._live.pop(attempt_id, None)
 
         def settle(failure):
