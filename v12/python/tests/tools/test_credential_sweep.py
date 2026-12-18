@@ -156,8 +156,15 @@ class _StoreCase(test_attempts.AttemptCase):
             attempts.observe(self.store, attempt_id=attempt_id, axis="cleanup", value=cleanup)
         return delivery
 
-    def held(self, attempt_id):
-        return os.path.lexists(self.home.volatile_root(attempt_id)) or os.path.lexists(self.home.state_path(attempt_id))
+    def assert_kept(self, attempt_id):
+        self.assertTrue(os.path.isdir(self.home.volatile_root(attempt_id)), attempt_id)
+        self.assertTrue(os.path.isfile(self.home.state_path(attempt_id)), attempt_id)
+
+    def assert_ended(self, attempt_id):
+        # tear_down_orphan ends the lifecycle by removing both locations.
+        self.assertFalse(os.path.lexists(self.home.volatile_root(attempt_id)), attempt_id)
+        self.assertFalse(os.path.lexists(self.home.state_path(attempt_id)), attempt_id)
+        self.assertIsNone(self.home.read_state(attempt_id))
 
 
 class TheSweepRemovesOnlyWhatTheStoreShowsEnded(_StoreCase):
@@ -172,17 +179,18 @@ class TheSweepRemovesOnlyWhatTheStoreShowsEnded(_StoreCase):
         # A material whose attempt the store never knew is not evidence of an ending.
         stranger = credentials.CredentialHome(self.place)
         self.values.append("bearer-stranger-" + "1" * 32)
-        stranger.materialize(credentials.resolved_delivery(["api"], profile=PROFILE), attempt_id="attempt-unknown",
+        unknown = stranger.materialize(credentials.resolved_delivery(["api"], profile=PROFILE), attempt_id="attempt-unknown",
                              workspace_group=self.group, credential_provider=lambda *args: self.values[-1])
+        stranger.written_state("attempt-unknown", unknown.record(runtime_id="runtime-attempt-unknown"))
         report = credential_sweep.sweep(self.store, [self.place, self.home])
         self.assertEqual(sorted(report["removed"]), sorted([
             self.home.volatile_root("attempt-ended"), self.home.state_path("attempt-ended"),
             self.home.volatile_root("attempt-unstarted-settled"), self.home.state_path("attempt-unstarted-settled")]))
         self.assertEqual(report["failed"], [])
         for gone in ("attempt-ended", "attempt-unstarted-settled"):
-            self.assertFalse(self.held(gone))
+            self.assert_ended(gone)
         for kept in ("attempt-live", "attempt-unstarted-pending", "attempt-uncertain", "attempt-quiescent", "attempt-unknown"):
-            self.assertTrue(os.path.isdir(self.home.volatile_root(kept)), kept)
+            self.assert_kept(kept)
             self.assertIn(self.home.volatile_root(kept), [one["path"] for one in report["kept"]])
         text = json.dumps(report)
         for value in self.values:
@@ -195,7 +203,7 @@ class TheSweepRemovesOnlyWhatTheStoreShowsEnded(_StoreCase):
         os.rmdir(delivery.root)
         report = credential_sweep.sweep(self.store, [self.place])
         self.assertEqual(report["removed"], [self.home.state_path("attempt-half")])
-        self.assertFalse(self.held("attempt-half"))
+        self.assert_ended("attempt-half")
 
     def test_a_second_sweep_and_a_restarted_manager_remove_nothing_more(self):
         self.delivered("attempt-live", state=["running"])
@@ -207,7 +215,7 @@ class TheSweepRemovesOnlyWhatTheStoreShowsEnded(_StoreCase):
         with ControlStore.open_readonly(self.path, incarnation="manager-2", clock=lambda: test_attempts.NOW) as again:
             restarted = credential_sweep.sweep(again, [self.place])
         self.assertEqual(restarted["removed"], [])
-        self.assertTrue(os.path.isdir(self.home.volatile_root("attempt-live")))
+        self.assert_kept("attempt-live")
         # The live attempt ends later; the next pass removes it and only it.
         attempts.observe(self.store, attempt_id="attempt-live", axis="execution_runtime", value="destroyed")
         self.assertEqual(sorted(credential_sweep.sweep(self.store, [self.place])["removed"]),
@@ -290,7 +298,7 @@ class EveryEndingPathEndsTheCredential(_StoreCase):
         with mock.patch.object(single_worker.intake, "settle_ended_attempt", side_effect=self.ends("attempt-settled")), \
                 mock.patch.object(single_worker.workspaces, "release_adopted_workspace"):
             self.worker().settle_ended_attempt(stage={"attempt_id": "attempt-settled"})
-            self.assertFalse(self.held("attempt-settled"))
+            self.assert_ended("attempt-settled")
             # A replayed settlement finds nothing and still answers.
             self.worker().settle_ended_attempt(stage={"attempt_id": "attempt-settled"})
 
@@ -300,7 +308,7 @@ class EveryEndingPathEndsTheCredential(_StoreCase):
                 mock.patch.object(single_worker.workspaces, "settlement_roots", return_value={"workspace": self.storage}), \
                 mock.patch.object(single_worker.workspaces, "release_adopted_workspace"):
             self.worker().settle_ended_attempt(stage={"attempt_id": "attempt-retired"}, retire_stopped=True)
-        self.assertFalse(self.held("attempt-retired"))
+        self.assert_ended("attempt-retired")
 
     def test_a_refused_settlement_keeps_the_slot(self):
         self.delivered("attempt-refused", state=["running"])
@@ -309,24 +317,24 @@ class EveryEndingPathEndsTheCredential(_StoreCase):
                 mock.patch.object(single_worker.workspaces, "release_adopted_workspace"):
             with self.assertRaises(ContractRefusal):
                 self.worker().settle_ended_attempt(stage={"attempt_id": "attempt-refused"})
-        self.assertTrue(self.held("attempt-refused"))
+        self.assert_kept("attempt-refused")
 
     def test_abandonment_and_cancellation_end_the_credential(self):
         self.delivered("attempt-abandoned", state=["running"])
         worker = self.worker()
         worker._abandon_attempt_over = lambda opened, **kwargs: self.ends("attempt-abandoned")()
         worker.abandon_attempt(attempt_id="attempt-abandoned", reason="owner", stage={"attempt_id": "attempt-abandoned"})
-        self.assertFalse(self.held("attempt-abandoned"))
+        self.assert_ended("attempt-abandoned")
 
     def test_the_ordinary_ending_ends_it_and_a_held_ending_keeps_it(self):
         self.delivered("attempt-ending", state=["running"])
         worker = self.worker()
         worker._ending = lambda stage, job: {"state": "held"}
         worker.ending({"attempt_id": "attempt-ending"}, None)
-        self.assertTrue(self.held("attempt-ending"))
+        self.assert_kept("attempt-ending")
         worker._ending = lambda stage, job: self.ends("attempt-ending")()
         worker.ending({"attempt_id": "attempt-ending"}, None)
-        self.assertFalse(self.held("attempt-ending"))
+        self.assert_ended("attempt-ending")
 
     def test_a_start_failure_after_delivery_is_ended_by_the_prelaunch_settlements(self):
         self.delivered("attempt-unstarted")
@@ -340,7 +348,7 @@ class EveryEndingPathEndsTheCredential(_StoreCase):
             return act
         with mock.patch.object(single_worker.intake, "settle_fenced_unstarted", side_effect=settled("attempt-unstarted")):
             worker.settle_unstarted_attempt({"attempt_id": "attempt-unstarted"})
-        self.assertFalse(self.held("attempt-unstarted"))
+        self.assert_ended("attempt-unstarted")
         worker._assignment_ended = lambda expect: False
         worker.fence_unstarted_attempt = lambda stage, reason: None
         runtime = dict(attempts.attempt_runtime_of(self.store, "attempt-fenced"), assignment={})
@@ -348,7 +356,7 @@ class EveryEndingPathEndsTheCredential(_StoreCase):
                 mock.patch("baton_v12.worker_manager.intake.release_prelaunch_review", return_value=None), \
                 mock.patch.object(single_worker.intake, "settle_fenced_unstarted", side_effect=settled("attempt-fenced")):
             worker.settle_prelaunch_custody({"attempt_id": "attempt-fenced"}, reason="cancelled")
-        self.assertFalse(self.held("attempt-fenced"))
+        self.assert_ended("attempt-fenced")
 
     def test_a_runtime_observed_destroyed_ends_it_and_a_running_one_keeps_it(self):
         self.delivered("attempt-observed", state=["running"])
@@ -362,12 +370,12 @@ class EveryEndingPathEndsTheCredential(_StoreCase):
                 mock.patch.object(single_worker.workspaces, "assignment_workspace", return_value={}), \
                 mock.patch.object(single_worker, "reconcile_runtime", return_value={}):
             self.assertEqual(worker.refresh_runtime({"attempt_id": "attempt-observed"}), {"execution_runtime": "running"})
-            self.assertTrue(self.held("attempt-observed"))
+            self.assert_kept("attempt-observed")
         with mock.patch.object(single_worker, "attempt_runtime_of", side_effect=reads), \
                 mock.patch.object(single_worker.workspaces, "assignment_workspace", return_value={}), \
                 mock.patch.object(single_worker, "reconcile_runtime", side_effect=lambda *a, **k: self.ends("attempt-observed")()):
             self.assertEqual(worker.refresh_runtime({"attempt_id": "attempt-observed"}), {"execution_runtime": "destroyed"})
-        self.assertFalse(self.held("attempt-observed"))
+        self.assert_ended("attempt-observed")
 
 
 if __name__ == "__main__":

@@ -596,8 +596,18 @@ class HeldRestore(ClaudeRefusedResumeIsDiscarded):
         facts = job_observation.resume_held_facts(stage)
         self.assertEqual([one for one in facts if job_observation.is_command_fact(one)],
                          [job_observation.COMMAND_FACT + cancel, job_observation.COMMAND_FACT + rerun])
-        self.assertIn(cancel, message)
-        self.assertIn(rerun, message)
+        # The sentence repeats each command it can; one too long to repeat
+        # (a long instance selector) is NAMED there and the exits carry it
+        # whole (rc.11 batch D review, CORNER-LATER). Either way it is bounded.
+        from baton_v12.contracts.errors import MESSAGE_LIMIT, _SAID_LIMIT
+        self.assertLessEqual(len(message), MESSAGE_LIMIT)
+        for label, command in (("cancel", cancel), ("re-run", rerun)):
+            if len(command) <= _SAID_LIMIT:
+                self.assertIn(command, message)
+            else:
+                self.assertNotIn(command, message)
+                self.assertIn(f"the command this refusal carries as its `{label}` exit (too long to print in this sentence)", message)
+        self.held_message = message
         self.assertIsNotNone(session_continuity.abandoned_of(held.control, second))
         self.assertIsNotNone(intake.abandoned_gate_discharge_of(held.control, second))
         self.assertIsNone(review_cycles.abandoned_correction_of(held.control, attempt_id=second,
@@ -722,6 +732,24 @@ class ClaudeDeeplyNestedLeftoverHoldsWithABoundedCause(HeldRestore):
             cancellation.observed_from(held.control, entry["attempt"]["attempt_id"])))
         self.assertEqual(report["shutdown"], "complete", (report, last))
         self.assertEqual(self.implementations(held), [held.attempt_id, second])
+
+
+class ClaudeLongSelectorAndCauseHoldWithinTheRefusalBound(ClaudeDeeplyNestedLeftoverHoldsWithABoundedCause):
+    """rc.11 batch D review (CORNER-LATER). A long workspace path (the
+    shortened ENAMETOOLONG cause) AND a long instance selector (about 1,700
+    characters, in both exit commands): the sentence once repeated both
+    commands, reached about 4,554 characters and an AssertionError escaped
+    instead of the refusal. It now names the commands it cannot repeat, stays
+    within MESSAGE_LIMIT, and the structured exits keep each command whole
+    (`held_restore` asserts both), so the owner's cancel exit still works."""
+
+    SELECTOR = "/" + "/".join(f"{index:02d}-" + "s" * 200 for index in range(8)) + "/instance.json"
+
+    def test_a_long_cause_is_shortened_and_the_exits_still_work(self):
+        self.assertGreater(len(self.SELECTOR), 1600)
+        super().test_a_long_cause_is_shortened_and_the_exits_still_work()
+        self.assertIn("exit (too long to print in this sentence)", self.held_message)
+        self.assertNotIn(self.SELECTOR, self.held_message)
 
 
 class ClaudeResumeWhoseRepairDiesIsDiscarded(ClaudeRefusedResumeIsDiscarded):

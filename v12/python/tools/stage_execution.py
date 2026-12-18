@@ -1887,14 +1887,21 @@ class StageComposition:
                     worker_id=None, reason="the line of a discarded resume could not be restored")
                 # The exits travel STRUCTURED (status and the TUI print each
                 # command verbatim); the sentence below only repeats them.
-                session_continuity.hold_restore(control, attempt_id, _resume_exits(leave))
+                # rc.11 batch D review (CORNER-LATER): it hands the SAME exits
+                # to the refusal, so a command too long to repeat is named
+                # rather than printed and the sentence stays within
+                # MESSAGE_LIMIT for any workspace path or instance selector
+                # (05R round 8, `contracts.errors._sentence`); the exits
+                # themselves are never shortened.
+                exits = _resume_exits(leave)
+                session_continuity.hold_restore(control, attempt_id, exits)
                 raise ContractRefusal(
                     refused.category if contract else "refused", refused.code if contract else "precondition",
                     f"{held['declaration']}: attempt {attempt_id!r} is not yet ended and its line is not "
                     f"yet restored, so no fresh attempt is started ({_held_cause(refused)}). "
                     f"Nothing to run: the manager retries this on every tick. To stop instead, "
                     + (account_pause.leave_said(leave) if leave.get("cancel") else self.correction_exit_for(stage)),
-                    durable=contract and refused.durable) from None
+                    durable=contract and refused.durable, exits=exits) from None
         ended = episodes.discard_resumed(deployment.jobs, control, stage_id=stage["stage_id"], attempt_id=attempt_id)
         job_control.reconcile_resume(deployment.jobs, attempt_id, job_control.RESUME_CONSUMED)
         return {"attempt_id": attempt_id, "outcome": review_driver.RESUME_DISCARDED,
