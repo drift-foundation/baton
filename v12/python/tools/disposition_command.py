@@ -1345,7 +1345,7 @@ def main(argv=None):
     elsewhere.add_argument("--rationale", required=True)
     elsewhere.add_argument("--evidence-kind", required=True, choices=("main-commit", "work", "job"))
     elsewhere.add_argument("--evidence-reference", required=True,
-                           help="full lowercase commit hash, canonical full Job ID, or Run UUID")
+                           help="full lowercase commit hash, a Job ID (display such as 04J, or full), or Run UUID")
     elsewhere.add_argument("--expect-assignment", default=None,
                            help="JSON file naming the exact live assignment being ended")
     elsewhere.set_defaults(outcome="satisfied-elsewhere", proposal=None, expect_candidate_digest=None, root=None)

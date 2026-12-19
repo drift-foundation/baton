@@ -40,7 +40,7 @@ def invoke(arguments):
             code = (disposition_command.main(arguments) if found[0].new in (('job', 'close'), ('job', 'decisions'))
                     else stack_command.main(found[1]))
         except command_errors.CommandRefusal as refusal:
-            command_errors.diagnostic('refused: ' + str(refusal))
+            command_errors.diagnostic('refused: ' + str(refusal), file=err)
             code = 2
     return code, json.loads(out.getvalue()) if out.getvalue() else None, err.getvalue()
 

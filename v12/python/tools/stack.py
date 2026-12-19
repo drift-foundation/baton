@@ -1229,7 +1229,15 @@ def _print_job_outcomes(published, stream):
     unattached = job_observation.temp_space_unattached_lines(published["document"]) + job_observation.temp_space_unstarted_lines(published["document"])
     for line in unattached:
         print("  " + line, file=stream)
-    if not jobs:
+    # 07D: an open Job whose host Runs all ended has no Run row; it is listed by its own (PARKED) row.
+    from baton_v12.job_manager import work_views
+    ended = job_archive.host_ended_open_jobs(published["document"])
+    parked = [work for work in work_views.backlog(published["document"]) if work.get("work_id") in ended]
+    for work in parked:
+        seen = work_views.view(published["document"], work)
+        print("Job " + (seen["work_display"] + " " if seen.get("work_display") else "") + seen["job_name"] + " | "
+              + seen["project_name"] + " | " + seen["team_name"] + ": " + seen["headline"], file=stream)
+    if not jobs and not parked:
         print("  No Jobs observed" + ("; not idle: the temp space listed above is not settled" if unattached
                                       else "; idle" if published["state"] == "fresh" and published["canonical"] else "; current workload unknown"), file=stream)
     for job in jobs:

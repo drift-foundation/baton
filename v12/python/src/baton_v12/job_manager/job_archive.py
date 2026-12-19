@@ -445,6 +445,19 @@ def select(document, mode="visible"):
     return result
 
 
+def host_ended_open_jobs(document):
+    """07D (owner 2026-12-18): the open Jobs whose every Run is an ended host
+    Run (ended by the owner's end-host-run). Their Runs are history only: the Job is listed
+    by its own row (PARKED), never by a closed host Run."""
+    members = {}
+    for job in document.get("jobs", []):
+        if isinstance(job, dict) and run_work(job) is not None:
+            members.setdefault(run_work(job), []).append(job)
+    return {work.get("work_id") for work in document.get("works", []) if isinstance(work, dict) and work.get("status") == "open"
+            and members.get(work.get("work_id"))
+            and all(is_host_run(job) and job.get("lifecycle") == "closed" for job in members[work.get("work_id")])}
+
+
 def current_runs(document):
     """`(rows, earlier)`: ONE list row per Job, its current Run; older Runs only in detail.
 
@@ -465,7 +478,10 @@ def current_runs(document):
         if work is not None:
             groups.setdefault(work, []).append(job)
     current, earlier = {}, {}
+    ended = host_ended_open_jobs(document)
     for work, members in groups.items():
+        if work in ended:
+            continue  # 07D: listed by the Job's own row (work_views.backlog)
         latest = sorted(members, key=lambda job: str(job.get("created_at") or ""))
         # SCH-2h: an open host Run opened for the Job is its current Run.
         hosted = [job for job in latest if (job.get("host") or {}).get("run") and job.get("lifecycle") == "open"]
@@ -473,7 +489,7 @@ def current_runs(document):
                   or next((job for job in reversed(latest) if not job.get("superseded")), None) or latest[-1])
         current[work] = chosen["job_id"]
         earlier[chosen["job_id"]] = [job for job in reversed(latest) if job is not chosen]
-    rows = [job for job in jobs if run_work(job) is None or current[run_work(job)] == job["job_id"]]
+    rows = [job for job in jobs if run_work(job) is None or current.get(run_work(job)) == job["job_id"]]
     return rows, earlier
 
 

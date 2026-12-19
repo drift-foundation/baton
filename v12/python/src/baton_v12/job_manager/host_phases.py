@@ -411,7 +411,8 @@ def open_host_runs(store, work_id):
 
 def end_with_job(store, authority, job_id, *, reason, evidence, actor):
     """057 (owner ruling 2026-12-16): a MANUAL host Run has no worker to stop,
-    so closing or archiving its Job ends it. Each host phase still open is
+    so closing or archiving its Job ends it; 07D: so does `job end-host-run J`,
+    which keeps the Job open. Each host phase still open is
     finished `superseded` with the Job's outcome as its evidence and `reason`
     as its note, then the Run closes with `reason` as its comment; every step is
     one ordinary attributed host record, and an exact retry replays each.

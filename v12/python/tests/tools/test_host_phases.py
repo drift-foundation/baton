@@ -435,6 +435,9 @@ class HostPhases(unittest.TestCase):
         # Archived (and closed) Run: the archive view still leads with the objective.
         archived = copy.deepcopy(document)
         self.job(archived, run).update(archived=True, lifecycle='closed')
+        # Archiving needs a terminal outcome, so its Job is closed too (07D: an OPEN Job whose host Runs
+        # all ended is listed by its own PARKED row instead; test_terminal_job_archive.HostRunEnd).
+        next(one for one in archived['works'] if one['work_id'] == capture['work_id']).update(status='closed', archived=True)
         self.objective_shown(archived, run, objective, archive='all')
         # A Work absent from the snapshot is said, never silently omitted.
         absent = dict(copy.deepcopy(document), works=[])
@@ -446,7 +449,16 @@ class HostPhases(unittest.TestCase):
         self.manager('close-job', '--job', run, '--comment', 'Fixed on host')
         closed = project_views.catalog(self.status(), c.authority_path, c.config['authority_uuid'], jobs=c.job)
         self.assertEqual(self.view(closed, run)['headline'], 'CLOSED')
-        self.objective_shown(closed, run, objective)
+        # 07D (owner 2026-12-18): its Job is still open, so the TUI lists the Job by its own (PARKED)
+        # row, not the ended host Run; the Run's viewer detail still leads with the objective, and a
+        # TUI selection on the Run follows its Job's row.
+        detail = job_viewer.render_detail(job_viewer.Snapshot(closed, received_at=0.0), run, now=0.0)
+        self.assertIn(' '.join(('Objective (revision 1): ' + objective).split()), ' '.join(' '.join(detail).split()))
+        view = job_tui.view_of(job_viewer.Snapshot(closed, received_at=0.0, connected=True))
+        key = (c.config['authority_uuid'], capture['work_id'])
+        self.assertNotIn(run, view.ids())
+        self.assertIn(key, view.ids())
+        self.assertEqual(job_tui.settle(job_tui.State(job_id=run), view).job_id, key)
 
     def test_objective_is_terminal_safe_with_paragraphs_and_archived_host_run_keeps_identity(self):
         """04H R1: paragraphs survive and control characters are visible escapes, in TUI and viewer;

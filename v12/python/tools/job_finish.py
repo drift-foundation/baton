@@ -9,6 +9,9 @@ ruling 2026-12-16; 07A).
     job candidate J --diff FILE
                      write the accepted candidate's `git diff --binary base head`
                      to FILE; print base, head, author, trailers, paths, sha256
+    job end-host-run J
+                     end the Job's open MANUAL host Runs and keep the Job open
+                     (07D); reopen later with `job open-host-run J`
 
 Defaults: the instance is the command's own instance (--instance overrides);
 the participant is the installed owner binding; a request id is generated and
@@ -40,7 +43,7 @@ import uuid
 
 from tools import cli_renames, command_errors
 
-VERBS = ("finish", "archive", "restore", "decisions", "candidate")
+VERBS = ("finish", "archive", "restore", "decisions", "candidate", "end-host-run")
 _TRAILER = re.compile(r"\(([^()]*)\)\s*$")
 _FULL = re.compile(r"(?<![0-9a-f])([0-9a-f]{40}|[0-9a-f]{64})(?![0-9a-f])")
 _SHORT = re.compile(r"(?<![0-9A-Za-z])([0-9a-f]{7,39})(?![0-9A-Za-z])")
@@ -62,9 +65,15 @@ def _refuse(message):
 def parser_for(verb):
     parser = command_errors.ArgumentParser(prog=cli_renames.spelled(["job", verb]), description=_DESCRIPTIONS[verb])
     parser.add_argument("--instance", default=None, help="instance.json selector (default: this command's own instance)")
-    if verb not in ("decisions", "candidate"):
+    if verb not in ("decisions", "candidate", "end-host-run"):
         command_errors.request_id(parser, dest="operation_id")
+    if verb not in ("decisions", "candidate"):
         parser.add_argument("--json", action="store_true", help="print the JSON receipt instead of one human line")
+    if verb == "end-host-run":
+        # No --request-id: ending is keyed by the host Run itself, so a rerun
+        # finds nothing open and answers "already ..." (exit 0).
+        parser.add_argument("--reason", default=None,
+                            help="why the host Run ends (default: composed); also the finish note of an open host phase")
     if verb == "finish":
         parser.add_argument("--commit", default=None, metavar="C",
                             help="the main commit that delivered the Job, when it cannot be found from the Job's records; if main "
@@ -91,6 +100,8 @@ _DESCRIPTIONS = {
     "restore": "Bring an archived Job and all its Runs back to the default view; reopens nothing.",
     "decisions": "What owner act is due on one Job, agreeing with its status.",
     "candidate": "Write the accepted candidate's exact diff to a file (read-only); print its base, head, author, trailers, paths and sha256.",
+    "end-host-run": "End the Job's open MANUAL host Runs (an open host phase finishes superseded) and keep the Job open, "
+                    "so it shows PARKED again; its history and labels stay. Reopen later with job open-host-run J.",
 }
 
 
@@ -183,6 +194,49 @@ def archive(pin, rest, *, authority, selector, clock=None, restore=False):
 
 def restore(pin, rest, *, authority, selector, clock=None):
     return archive(pin, rest, authority=authority, selector=selector, clock=clock, restore=True)
+
+
+# -- end-host-run ---------------------------------------------------------------
+
+def end_host_run(pin, rest, *, authority, selector, clock=None):
+    """07D (owner 2026-12-18): end the Job's open MANUAL host Runs and keep
+    the Job open. A host Run has no worker to stop, so `job cancel` has nothing
+    to act on and `job close` would close the Job; this ends only the host Runs
+    (057's `host_phases.end_with_job`): an open host phase finishes
+    `superseded` and the Run closes, both attributed to the owner, history
+    kept. The Job, its phase and its labels are not touched, so a parked Job
+    shows PARKED again. A rerun finds nothing open and answers "already ..."."""
+    from baton_v12.job_manager import JobStore, host_phases
+    from tools import item_selector, job_command
+    from tools.manual_job import _owner_actor
+    args = parser_for("end-host-run").parse_args(rest)
+    clock = clock or _clock()
+    job = pin.display_id or pin.work_id
+    instance = ["--instance", selector["path"]]
+    work = authority.project_work(pin.work_id)
+    if work.get("status") == "closed":
+        from baton_v12.worker_manager.integration_retirement import _exit
+        refusal = command_errors.CommandRefusal(
+            "Job " + job + " is already closed (" + str(work.get("outcome")) + "); archiving it ends its open host Runs: `"
+            + cli_renames.spelled(["job", "archive", job, *instance]) + "`; nothing was done")
+        refusal.exits = [_exit("Archive", command_errors.installed_argv(["job", "archive", job, *instance]),
+                               "archive the closed Job, which ends its open host Runs")]
+        raise refusal
+    runs = job_command.runs_of(pin, selector, clock=clock)
+    if not runs["open_host"]:
+        return _say(dict(job=job, work_id=pin.work_id, ended=[], result="already no open host Run; the Job stays open"),
+                    as_json=args.json)
+    reason = args.reason or ("Ended by the owner with job end-host-run; Job " + job + " stays open (reopen with job open-host-run)")
+    evidence = ["Job " + job + " host Run ended; the Job stays open"]
+    closures = []
+    for run in runs["open_host"]:
+        item_selector.recheck(authority, pin)
+        with JobStore.open(selector["job_store"], authority_uuid=selector["authority_uuid"], incarnation="job-end-host-run",
+                           clock=clock) as jobs:
+            closures.append(host_phases.end_with_job(jobs, authority, run, reason=reason, evidence=evidence,
+                                                     actor=_owner_actor(selector, selector["path"])))
+    return _say(dict(job=job, work_id=pin.work_id, ended=runs["open_host"], closures=closures,
+                     result="ended host Run " + ", ".join(runs["open_host"]) + "; the Job stays open"), as_json=args.json)
 
 
 # -- the facts finish decides on ---------------------------------------------

@@ -123,18 +123,24 @@ def run(row, rest):
             if selector is None:
                 _refuse("`" + said + "` needs the instance that owns the Job: add --instance <instance.json>")
             return cli_renames.resolve(row)(pin, rest, authority=authority, selector=selector)
+        if row.new == ("job", "satisfied-elsewhere"):
+            # 06H: a display-ID Job citation records its canonical ID.
+            rest = cited_job(authority, pin, [*row.new, item, *rest], "--evidence-reference", selector=selector)[3:]
         if row.slot in ("work", "work?"):
             argv = words + rest + [row.flag or "--work", pin.work_id]
         elif row.slot == "run":
             explicit, rest = cli_renames._take(rest, "--run")
+            runs = runs_of(pin, selector) if selector is not None else dict(stage=[], host=[], open_host=[])
+            if explicit is None and len(runs["open_host"]) > 1:
+                # 07D: several open host Runs refuse like one, naming end-host-run and close, not only --run choices.
+                _host_run_refusal(pin, runs["open_host"], row.new, selector, others=runs["stage"], authority=authority)
             selected = current_run(pin, selector, verb=row.new, explicit=explicit, authority=authority)
             if selected is None:
                 _refuse("Job " + (pin.display_id or pin.work_id) + " has no Run yet, so `" + said + "` has nothing to act on; "
                         "schedule its first Run with `" + cli_renames.spelled(["job", "schedule", pin.display_id or pin.work_id])
                         + " --instance <instance.json> ...`")
-            runs = runs_of(pin, selector) if selector is not None else dict(stage=[], host=[])
             if selected in runs["host"]:
-                _host_run_refusal(pin, selected, row.new, selector, others=runs["stage"], authority=authority)
+                _host_run_refusal(pin, [selected], row.new, selector, others=runs["stage"], authority=authority)
             argv = words + rest + ["--job", selected]
         else:
             edge, _ = cli_renames._take(rest, "--edge")
@@ -174,6 +180,72 @@ def _label_selection(said, rest):
         missing = "--authority-uuid" if present == "--authority-store" else "--authority-store"
         _refuse(" ".join(said.split()[1:]) + " was given " + present + " without " + missing + "; name both, or --instance alone; see `"
                 + helped + "`")
+
+
+def _last(words, flag):
+    """(index, value) of FLAG's LAST `flag V` / `flag=V` -- the one argparse keeps -- or (None, None)."""
+    found = (None, None)
+    for index, word in enumerate(words):
+        if word == flag and index + 1 < len(words):
+            found = (index + 1, words[index + 1])
+        elif word.startswith(flag + "="):
+            found = (index, word.split("=", 1)[1])
+    return found
+
+
+def _replaced(words, flag, value):
+    """`words` with FLAG's effective (last) value replaced by `value`."""
+    index, _ = _last(words, flag)
+    out = list(words)
+    out[index] = value if out[index - 1] == flag and not out[index].startswith(flag + "=") else flag + "=" + value
+    return out
+
+
+def cited_job(authority, pin, words, flag, *, selector):
+    """06H: a `work` delivery citation names a Job as every job verb does. A
+    display ID (04J) in the flag's effective (last, as argparse reads it) value
+    is resolved here, once, and REPLACED in the argv by the canonical
+    <8 hex>-W<n> identity; from there on the command is exactly the one typed
+    with the full ID. A full ID is left unchanged. A display ID that names no
+    Job of this Authority, or names the Job being closed, refuses before
+    anything is recorded, carrying `job list` (with the owner's own selection)
+    and the retry template as argv."""
+    from baton_v12.contracts import ContractRefusal
+    from baton_v12.worker_manager.integration_retirement import _exit
+    kind = _last(words, "--evidence-kind")[1] or ("main-commit" if flag == "--evidence" else None)
+    reference = _last(words, flag)[1]
+    if kind != "work" or reference is None or item_selector._FULL_JOB.match(reference):
+        return words
+    # Every carried selector is printed attached (`--flag=VALUE`), so a dash-leading path replays.
+    selectors = ("--instance", "--authority-store", "--authority-uuid")
+    place = _last(words, "--instance")[1]
+    chosen = (["--instance=" + place] if place else
+              [one + "=" + str(_last(words, one)[1]) for one in selectors[1:]])
+    listing = _exit("list", command_errors.installed_argv(["job", "list", *chosen]), "list the Jobs of this Authority with their IDs")
+    typed, index = _replaced(words, flag, "<Job ID>"), 0
+    attached = []
+    while index < len(typed):
+        if typed[index] in selectors and index + 1 < len(typed):
+            attached.append(typed[index] + "=" + typed[index + 1])
+            index += 2
+        else:
+            attached.append(typed[index])
+            index += 1
+    retry = _exit("retry", command_errors.installed_argv(attached),
+                  "rerun naming the Job that delivered it, by display ID or full ID", ["<Job ID>"])
+    try:
+        cited = item_selector.job(authority, reference).work_id
+    except ContractRefusal as refusal:
+        refused = command_errors.CommandRefusal(flag + " " + reference + " names no Job of this instance (" + refusal.message
+                                                + "); nothing was closed")
+        refused.exits = [listing, retry]
+        raise refused from None
+    if cited == pin.work_id:
+        refused = command_errors.CommandRefusal(flag + " " + reference + " is Job " + cited + ", the Job being closed; a "
+                                                "satisfied-elsewhere citation names the other Job that delivered it; nothing was closed")
+        refused.exits = [listing, retry]
+        raise refused
+    return _replaced(words, flag, cited)
 
 
 @contextlib.contextmanager
@@ -315,21 +387,40 @@ def host_close_step(job, place):
                                 "--rationale", "<text>"])
 
 
-def _host_run_refusal(pin, run_, verb, selector, *, others=(), authority=None):
-    """A Run verb on a 045 host Run: it has no stages to cancel, mark or integrate."""
+def _host_run_refusal(pin, hosts, verb, selector, *, others=(), authority=None):
+    """A Run verb on 045 host Runs: they have no stages to cancel, mark or integrate.
+    07D: the refusal carries its exits as data; the first ends every open host Run and keeps the Job."""
+    from baton_v12.worker_manager.integration_retirement import _exit
     job = pin.display_id or pin.work_id
-    said = ("Run " + run_ + " is Job " + job + "'s host Run (MANUAL, no scheduled stages), so `" + cli_renames.spelled(list(verb))
-            + "` has nothing to act on; nothing was done. ")
+    said = (("Run " + hosts[0] + " is Job " + job + "'s host Run" if len(hosts) == 1 else
+             "Runs " + ", ".join(hosts) + " are Job " + job + "'s open host Runs") + " (MANUAL, no scheduled stages), so `"
+            + cli_renames.spelled(list(verb)) + "` has nothing to act on; nothing was done. ")
     work = authority.project_work(pin.work_id) if authority is not None else {}
+    instance = ["--instance", selector["path"]]
     if work.get("status") == "closed":
         # 057: the Job is already closed; archiving it ends the host Run. Never
         # point at a close that would refuse "already closed".
         from baton_v12.job_manager.job_archive import STEPS
-        _refuse(said + "Job " + job + " is already closed (" + str(work.get("outcome")) + "); archive it with `"
-                + STEPS["archive"].format(job=job).replace("INSTANCE", selector["path"]) + "`, which ends its open host Run")
-    _refuse(said + "Close the Job in one command, which finishes any open host phase (superseded), ends this host Run and "
-            "closes the Job: `" + host_close_step(job, selector["path"]) + "` (a fix delivered on main), or with another `--outcome`"
-            + (_run_choices(pin, verb, others) if others else ""))
+        refusal = command_errors.CommandRefusal(
+            said + "Job " + job + " is already closed (" + str(work.get("outcome")) + "); archive it with `"
+            + STEPS["archive"].format(job=job).replace("INSTANCE", selector["path"]) + "`, which ends its open host Run")
+        refusal.exits = [_exit("Archive", command_errors.installed_argv(["job", "archive", job, *instance]),
+                               "archive the closed Job, which ends its open host Run")]
+        raise refusal
+    end = ["job", "end-host-run", job, *instance]
+    close = ["job", "close", job, *instance, "--participant", "OWNER", "--request-id", "NEW-UUID",
+             "--outcome", "satisfying", "--evidence", "COMMIT", "--rationale", "TEXT"]
+    refusal = command_errors.CommandRefusal(
+        said + "To stop work on it and keep the Job open (it shows PARKED again; reopen later with `"
+        + cli_renames.spelled(["job", "open-host-run", job]) + "`), end the host Run: `" + cli_renames.spelled(end)
+        + "`. Close the Job in one command instead, which finishes any open host phase (superseded), ends this host Run and "
+        "closes the Job: `" + host_close_step(job, selector["path"]) + "` (a fix delivered on main), or with another `--outcome`"
+        + (_run_choices(pin, verb, others) if others else ""))
+    refusal.exits = [_exit("End", command_errors.installed_argv(end),
+                           "end every open host Run of the Job and keep the Job open (reopen later with job open-host-run)"),
+                     _exit("Close", command_errors.installed_argv(close), "or close the Job with the commit that delivered it",
+                           ["OWNER", "NEW-UUID", "COMMIT", "TEXT"])]
+    raise refusal
 
 
 def run_main(argv):
@@ -545,7 +636,7 @@ def _close_options(parser):
                              "satisfied-elsewhere one, with no Baton candidate; --outcome satisfying --evidence on a host Job "
                              "is recorded as satisfied-elsewhere (no Baton candidate)")
     parser.add_argument("--evidence-kind", default="main-commit", choices=("main-commit", "work", "job"),
-                        help="the kind of --evidence (as `job satisfied-elsewhere`)")
+                        help="the kind of --evidence (as `job satisfied-elsewhere`); work takes a Job ID, display (04J) or full")
 
 
 def run_closure_operation(operation_id, run_id):
@@ -656,6 +747,8 @@ def close(pin, rest, *, authority, selector, clock=None):
         _refuse("`job close` needs --instance <instance.json>: it composes the Run closure from that instance")
     parser = command_errors.ArgumentParser(prog=cli_renames.spelled(["job", "close"]) + " J")
     _close_options(parser)
+    # 06H: a display-ID `work` citation becomes its canonical Job ID in the argv, before anything else reads it.
+    rest = cited_job(authority, pin, ["job", "close", pin.display_id or pin.work_id, *rest], "--evidence", selector=selector)[3:]
     args = parser.parse_args(rest)
     job = pin.display_id or pin.work_id
     runs = runs_of(pin, selector, clock=clock)

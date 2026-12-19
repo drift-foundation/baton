@@ -571,6 +571,175 @@ class HostJobArchive(JobArchiveCase):
         self.assertNotIn("job close", err)
         self.assertIsNone(self.host(run)["closure"])
 
+class HostRunEnd(JobArchiveCase):
+    """07D (owner 2026-12-18): Jobs labelled `later` kept showing MANUAL OPEN
+    HOST because their host Runs were open, and `job cancel J` refused with
+    `job close` (or only `--run` choices) as its exits. `job end-host-run J`
+    ends every open host Run (an open host phase finishes superseded) and keeps
+    the Job open, so it shows PARKED again in the installed `status`, the
+    viewer, the TUI and `job status J`; `job open-host-run J` reopens it. Real
+    stores; every act and read goes through the installed dispatcher."""
+
+    satisfied_elsewhere = HostJobArchive.satisfied_elsewhere
+    host = HostJobArchive.host
+    COMMIT = HostJobArchive.COMMIT
+    PARKED = "PARKED — prerequisites complete; not nominated"
+
+    def setUp(self):
+        super().setUp()
+        # The deployment's recorded workspace group, which the installed `status` reads (owning API).
+        from baton_v12.worker_manager import ControlStore, configure_workspace_group
+        with ControlStore.open(self.owned["control_store"], incarnation="07d", clock=lambda: NOW) as control:
+            configure_workspace_group(control, self.config["workspace_group"])
+
+    def stack(self, *argv):
+        """(exit code, stdout, stderr) of one installed command line."""
+        import contextlib
+        from unittest import mock
+        from tools import stack, stack_command
+        out, err = io.StringIO(), io.StringIO()
+        lifecycle = stack.main  # the stack's own verbs bind sys.stdout when the module loads; hand them this stream
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.object(stack, "main", lambda argv=None, **named: lifecycle(argv, **dict(named, stream=out))):
+            code = stack_command.cli(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def ok(self, *argv):
+        code, out, err = self.stack(*argv)
+        self.assertEqual(code, 0, err + out)
+        return out
+
+    def open_host(self, statement="Host fix on main"):
+        """`job open-host-run J` through the dispatcher; the new host Run."""
+        return json.loads(self.ok("job", "open-host-run", self.display(1), "--instance", self.selector, "--request-id", str(uuid4()),
+                                  "--statement", statement, "--phase", "implementation"))["run"]["job_id"]
+
+    def labels(self):
+        with Authority.open_readonly(self.owned["authority_store"]) as authority:
+            return sorted(one["label"] if isinstance(one, dict) else one for one in authority.labels_of(self.captures[1]["work_id"]))
+
+    def viewer_row(self):
+        """The Job's row in the viewer list."""
+        lines = job_viewer.render_list(job_viewer.read_snapshot(self.read(), received_at=0), now=0, wall_now=0)
+        [line] = [one for one in lines if one.startswith("JOB " + self.display(1) + " ")]
+        return line
+
+    def tui(self):
+        return job_tui.view_of(job_viewer.Snapshot(self.read(), received_at=0, connected=True))
+
+    def key(self):
+        return (self.owned["authority_uuid"], self.captures[1]["work_id"])
+
+    def exits(self, err):
+        """(runnable, templates): the commands a refusal printed under it, each split back into its argv."""
+        import shlex
+        from tools import job_observation
+        found = [job_observation.split_command_fact(line.strip()) for line in err.splitlines() if job_observation.is_command_fact(line.strip())]
+        return ([shlex.split(command) for label, command in found if label == job_observation.COMMAND_FACT.rstrip()],
+                [shlex.split(command) for label, command in found if label != job_observation.COMMAND_FACT.rstrip()])
+
+    def cancel_names_end_and_close(self, runs):
+        """A3: `job cancel J` refuses, changes nothing, and prints end-host-run (runnable) and close (template)."""
+        job = self.display(1)
+        before = [self.host(run) for run in runs]
+        code, out, err = self.stack("job", "cancel", job, "--instance", self.selector, "--reason", "not now")
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("has nothing to act on; nothing was done", err)
+        for run in runs:
+            self.assertIn(run, err)
+        self.assertIn("Close the Job in one command", err)
+        [end], [close] = self.exits(err)
+        self.assertEqual(end, ["baton-v12-stack", "job", "end-host-run", job, "--instance", self.selector])
+        self.assertEqual(close, ["baton-v12-stack", "job", "close", job, "--instance", self.selector, "--participant", "OWNER",
+                                 "--request-id", "NEW-UUID", "--outcome", "satisfying", "--evidence", "COMMIT", "--rationale", "TEXT"])
+        self.assertIn("Template, not runnable as shown; first replace OWNER and NEW-UUID and COMMIT and TEXT", err)
+        self.assertEqual([self.host(run) for run in runs], before)
+        return end
+
+    def assert_parked(self, ended):
+        """A2: PARKED in the installed status, viewer, TUI and `job status J`; every ended Run closed, phase superseded."""
+        job = self.display(1)
+        for run in ended:
+            host = self.host(run)
+            self.assertEqual(host["closure"]["recorded_by"], "baton.slaw")
+            [phase] = host["phases"]
+            self.assertEqual((phase["state"], phase["finish"]["outcome"]), ("finished", "superseded"))
+        status = self.ok("status", "--instance", self.selector)
+        self.assertIn("Job " + job + " B | Fixture project | Fixture team: " + self.PARKED + "\n", status)
+        self.assertNotIn("HOST", status)
+        self.assertNotIn("No Jobs observed", status)
+        self.assertEqual(self.viewer_row().split("   ", 1)[1], self.PARKED)
+        ids = self.tui().ids()
+        self.assertIn(self.key(), ids)
+        self.assertFalse(set(ended) & set(ids))
+        shown = json.loads(self.ok("job", "status", job, "--instance", self.selector))
+        self.assertEqual((shown["work"]["status"], shown["work"]["phase"]), ("open", "parked"))
+
+    def assert_reopens(self, earlier):
+        """`job open-host-run J` reopens: HOST again everywhere; the ended Runs keep their records; a TUI selection follows."""
+        job = self.display(1)
+        before = {run: self.host(run) for run in earlier}
+        again = self.open_host("Back on the host")
+        self.assertNotIn(again, earlier)
+        self.assertIsNone(self.host(again)["closure"])
+        self.assertEqual({run: self.host(run) for run in earlier}, before)
+        self.assertIn("Job B | Fixture project | Fixture team: MANUAL OPEN   HOST", self.ok("status", "--instance", self.selector))
+        self.assertIn("HOST", self.viewer_row())
+        view = self.tui()
+        self.assertIn(again, view.ids())
+        self.assertEqual(job_tui.settle(job_tui.State(job_id=self.key()), view).job_id, again)
+        return again
+
+    def test_one_open_host_run_cancel_names_end_which_parks_the_job_and_reopen_works(self):
+        job = self.display(1)
+        self.ok("job", "label", job, "--instance", self.selector, "--label", "later", "--request-id", str(uuid4()))
+        labelled = self.labels()
+        self.assertIn("later", labelled)
+        run = self.open_host()
+        self.assertIn("MANUAL OPEN   HOST", self.ok("status", "--instance", self.selector))
+        end = self.cancel_names_end_and_close([run])
+        # The printed exit runs as printed through the installed dispatcher.
+        self.assertEqual(self.ok(*end[1:]).strip(), job + ": ended host Run " + run + "; the Job stays open")
+        self.assert_parked([run])
+        self.assertEqual(self.labels(), labelled)
+        self.assertEqual(self.host(run)["phases"][0]["finish"]["evidence"], ["Job " + job + " host Run ended; the Job stays open"])
+        # A1: a rerun finds nothing open, exits 0 and records nothing.
+        ended = self.host(run)
+        self.assertEqual(json.loads(self.ok(*end[1:], "--json"))["ended"], [])
+        self.assertEqual(self.host(run), ended)
+        # Reopen, then end again with a reason.
+        again = self.assert_reopens([run])
+        out = json.loads(self.ok("job", "end-host-run", job, "--instance", self.selector, "--reason", "Paused again", "--json"))
+        self.assertEqual(out["ended"], [again])
+        self.assertEqual(self.host(again)["closure"]["comment"], "Paused again")
+        self.assert_parked([run, again])
+        self.assertEqual(self.labels(), labelled)
+
+    def test_two_open_host_runs_cancel_names_end_which_ends_both_and_reopen_works(self):
+        job = self.display(1)
+        runs = sorted([self.open_host("First host fix"), self.open_host("Second host fix")])
+        end = self.cancel_names_end_and_close(runs)
+        code, out, err = self.stack("job", "cancel", job, "--instance", self.selector, "--reason", "not now")
+        self.assertIn("Runs " + ", ".join(runs) + " are Job " + job + "'s open host Runs", err)
+        self.assertEqual(sorted(json.loads(self.ok(*end[1:], "--json"))["ended"]), runs)
+        self.assert_parked(runs)
+        self.assertEqual(json.loads(self.ok(*end[1:], "--json"))["ended"], [])
+        self.assert_reopens(runs)
+
+    def test_a_closed_job_is_refused_naming_archive_as_its_exit(self):
+        job = self.display(1)
+        run = self.open_host()
+        self.satisfied_elsewhere()
+        code, out, err = self.stack("job", "end-host-run", job, "--instance", self.selector)
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("is already closed (satisfied-elsewhere)", err)
+        [archive], [] = self.exits(err)
+        self.assertEqual(archive, ["baton-v12-stack", "job", "archive", job, "--instance", self.selector])
+        self.assertIsNone(self.host(run)["closure"])
+        self.ok(*archive[1:])
+        self.assertIsNotNone(self.host(run)["closure"])
+
+
 def _keys(value):
     """Every mapping key in a JSON document, recursively."""
     if isinstance(value, dict):

@@ -141,5 +141,6 @@
   {"module": "job_capture_command", "argv": ["job", "revise"]},
   {"module": "job_finish", "argv": ["job", "finish"]},
   {"module": "job_finish", "argv": ["job", "candidate"]},
+  {"module": "job_finish", "argv": ["job", "end-host-run"]},
   {"module": "job_command", "argv": ["run", "close"]}
 ]

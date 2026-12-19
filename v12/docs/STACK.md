@@ -179,6 +179,21 @@ host Run and records the satisfied-elsewhere citation (SATISFIED):
 baton-v12-stack job close <J> --instance <instance.json> --participant <owner-participant> --request-id <new-uuid> --outcome satisfying --evidence <commit> --rationale <text>
 ```
 
+To stop host work on a Job without closing it (for example a Job labelled for
+later), end its host Run. Any open host phase finishes `superseded` and the
+host Run closes, both recorded and attributed to the owner; the Job, its phase
+and its labels are untouched, so a parked Job is listed as PARKED again;
+`--reason <text>` records why (default: composed). A
+rerun answers "already no open host Run" (exit 0); `job open-host-run <J>`
+reopens it later. `job cancel <J>` on a host Run refuses and prints this
+command. On a closed Job it refuses naming `job archive <J>`, which ends the
+host Run. The instance
+defaults to the command's own installed instance.
+
+```sh
+baton-v12-stack job end-host-run <J>
+```
+
 A closed Job then archives with one command, which also ends a host Run the
 Job still has open; only a Run with live worker stages blocks it:
 

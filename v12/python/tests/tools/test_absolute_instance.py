@@ -320,8 +320,8 @@ class AbsoluteInstance(unittest.TestCase):
             'job record cite', 'job record verify', 'attempt logs locators', 'attempt logs read', 'attempt logs follow',
             'view', 'admin writer-preflight', 'run credential-recovery-withdraw', 'run review-uncertainty-items',
             'scheduler serve', 'admin recovery-check', 'attempt diagnostics']))
-        self.assertEqual(len(checked), 120)
-        for must in ('account list', 'pool check', 'job status', 'status', 'instance start', 'admin run-store show'):
+        self.assertEqual(len(checked), 121)  # 07D: + job end-host-run
+        for must in ('account list', 'pool check', 'job status', 'status', 'instance start', 'admin run-store show', 'job end-host-run'):
             self.assertIn(must, checked)
 
     def test_a_template_and_a_dash_value_exit_parse_whole(self):

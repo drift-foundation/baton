@@ -4,6 +4,7 @@ The field UUID is a disposable fixture, not an operation on the field instance.
 """
 import io
 import json
+import shlex
 import unittest
 from unittest import mock
 
@@ -230,6 +231,7 @@ class OwnerCommentedClosure(unittest.TestCase):
             work = authority.capture_work(owner, project_uuid=project, source=owner.sources[0], display_name='Host only',
                                           objective='A Job managed entirely on the host.', operation_id=str(uuid.uuid4()))['work_id']
             authority.grant_capability('baton.slaw', 'close', scope=authority.project_work(work)['scope'])
+            self.captured_in = (owner, project)
         run = self.manager('open-host-run', '--work', work, '--request-id', str(uuid.uuid4()), '--statement', 'Host fix',
                            '--phase', 'implementation')['run']['job_id']
         return work, run
@@ -297,6 +299,157 @@ class OwnerCommentedClosure(unittest.TestCase):
         self.assertEqual(job_manager.main(['archive-work', '--instance', self.c.places['instance'], '--job', work, '--request-id', 'archive-057'],
                                          clock=lambda: fixtures.NOW, stream=out), 0)
         self.assertTrue(json.loads(out.getvalue())['archived'])
+
+    def delivering_job(self):
+        """06H: a second captured Job of the same project, the one a `work` citation names."""
+        import uuid
+        owner, project = self.captured_in
+        with Authority.open(self.c.authority_path, expected_authority_uuid=self.c.config['authority_uuid']) as authority:
+            return authority.capture_work(owner, project_uuid=project, source=owner.sources[0], display_name='Delivering',
+                                          objective='The Job that delivered it.', operation_id=str(uuid.uuid4()))['work_id']
+
+    def refusal_of(self, *argv):
+        """(exit code, stderr, the refusal's exits as data) from the installed dispatcher."""
+        from tools import command_errors
+        seen, original = [], command_errors.exit_lines
+        with mock.patch.object(command_errors, 'exit_lines', side_effect=lambda error: seen.append(error) or original(error)):
+            code, out, err = self.job(*argv)
+        self.assertEqual(out, '', err)
+        return code, err, getattr(seen[0], 'exits', None) if seen else None
+
+    def replay(self, exit_, value=None):
+        """Run one printed exit through the installed dispatcher, its placeholder (if any) filled with `value`."""
+        import contextlib
+        from tools import stack_command
+        self.assertEqual(exit_['command'][0], 'baton-v12-stack')
+        fill = (exit_.get('fill') or [None])[0]
+        argv = [word if fill is None else word.replace(fill, value) for word in exit_['command'][1:]]
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = stack_command.cli(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_close_cites_a_delivering_job_by_display_id_and_records_its_canonical_id(self):
+        """06H (owner 2026-12-17): `job close J --outcome satisfied-elsewhere --evidence 04J --evidence-kind work`
+        resolves the display ID like every other job verb and records the full Job ID."""
+        from baton_v12.authority import satisfied_elsewhere
+        work, run = self.host_only_job()
+        delivering = self.delivering_job()
+        shown = self.display_of(delivering)
+        self.assertNotEqual(shown, delivering)
+        code, out, err = self.host_close(work, 'satisfied-elsewhere', '--evidence', shown, '--evidence-kind', 'work')
+        self.assertEqual(code, 0, err)
+        answer = json.loads(out)
+        self.assertEqual(answer['job_closure']['delivery_evidence'], dict(schema=satisfied_elsewhere.SCHEMA, kind='work', reference=delivering))
+        with Authority.open_readonly(self.c.authority_path, expected_authority_uuid=self.c.config['authority_uuid']) as authority:
+            closed = authority.project_work(work)
+        self.assertEqual((closed['status'], closed['outcome']), ('closed', 'satisfied-elsewhere'))
+        self.assertEqual(satisfied_elsewhere.parse(closed['rationale'], work)[1]['reference'], delivering)
+        from baton_v12.job_manager import host_phases
+        self.assertIn('work ' + delivering, host_phases.report(self.c.job, run)['phases'][0]['finish']['evidence'])
+        # The same request with the full ID is the same request: it replays.
+        code, again, err = self.host_close(work, 'satisfied-elsewhere', '--evidence', delivering, '--evidence-kind', 'work')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(again)['job_closure']['closed'], answer['job_closure']['closed'])
+
+    def test_close_citing_an_unknown_or_its_own_job_refuses_with_runnable_exits(self):
+        work, run = self.host_only_job()
+        delivering = self.delivering_job()
+        for given, texts in (('ZZZ', ('--evidence ZZZ names no Job of this instance', 'nothing was closed')),
+                             (self.display_of(work), ('--evidence ' + self.display_of(work) + ' is Job ' + work, 'the Job being closed'))):
+            code, err, exits = self.refusal_of('close', work, '--instance', self.c.places['instance'], '--participant', 'baton.slaw',
+                                               '--request-id', self.CLOSE_OP, '--outcome', 'satisfied-elsewhere', '--rationale',
+                                               'Delivered by the other Job', '--evidence', given, '--evidence-kind', 'work')
+            self.assertEqual(code, 2, err)
+            for text in texts:
+                self.assertIn(text, err)
+            self.assertEqual([one['label'] for one in exits], ['list', 'retry'])
+            self.assertEqual(exits[0]['command'], ['baton-v12-stack', 'job', 'list', '--instance=' + self.c.places['instance']])
+            self.assertIn('--instance=' + self.c.places['instance'], exits[1]['command'])
+            self.assertIn('--evidence <Job ID>', ' '.join(exits[1]['command']))
+            self.assertIn('first replace <Job ID>', err)
+            self.assertIn(shlex.join(exits[1]['command']), err)
+            with Authority.open_readonly(self.c.authority_path, expected_authority_uuid=self.c.config['authority_uuid']) as authority:
+                self.assertEqual(authority.project_work(work)['status'], 'open')
+            from baton_v12.job_manager import host_phases
+            self.assertEqual(host_phases.report(self.c.job, run)['open_phases'], ['implementation'])
+        # Both exits run as printed: the listing, then the retry with the delivering Job's display ID.
+        code, listed, err = self.replay(exits[0])
+        self.assertEqual(code, 0, err)
+        self.assertIn(self.display_of(delivering), listed)
+        code, out, err = self.replay(exits[1], self.display_of(delivering))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)['job_closure']['delivery_evidence']['reference'], delivering)
+
+    def test_satisfied_elsewhere_verb_cites_a_job_by_display_id(self):
+        """A3 (review r2): every carried selector is printed `--flag=VALUE`, so a dash-leading
+        store path (`-archive.db`, a copy of the Authority, selected relative to its directory) replays."""
+        import os
+        import sqlite3
+        work, _ = self.host_only_job()
+        delivering = self.delivering_job()
+        here = os.path.dirname(self.c.authority_path)
+        with sqlite3.connect(self.c.authority_path) as source, sqlite3.connect(os.path.join(here, '-archive.db')) as copy:
+            source.backup(copy)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(here)
+        uuid_ = self.c.config['authority_uuid']
+        base = ['satisfied-elsewhere', self.display_of(work), '--authority-store=-archive.db', '--authority-uuid', uuid_,
+                '--participant', 'baton.slaw', '--request-id', self.CLOSE_OP, '--rationale', 'Delivered by the other Job',
+                '--evidence-kind', 'work']
+        for given, text in (('ZZZ', '--evidence-reference ZZZ names no Job of this instance'),
+                            (self.display_of(work), '--evidence-reference ' + self.display_of(work) + ' is Job ' + work)):
+            code, err, exits = self.refusal_of(*base, '--evidence-reference', given)
+            self.assertEqual(code, 2, err)
+            self.assertIn(text, err)
+            self.assertEqual([(one['label'], one.get('fill')) for one in exits], [('list', None), ('retry', ['<Job ID>'])])
+            self.assertEqual(exits[0]['command'], ['baton-v12-stack', 'job', 'list', '--authority-store=-archive.db',
+                                                   '--authority-uuid=' + uuid_])
+            for selector in ('--authority-store=-archive.db', '--authority-uuid=' + uuid_):
+                self.assertIn(selector, exits[1]['command'])
+            self.assertIn(shlex.join(exits[1]['command']), err)
+            code, listed, err = self.replay(exits[0])
+            self.assertEqual(code, 0, err)
+            self.assertIn(self.display_of(delivering), listed)
+        code, out, err = self.replay(exits[1], self.display_of(delivering))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)['delivery_evidence']['reference'], delivering)
+        with Authority.open_readonly('-archive.db', expected_authority_uuid=uuid_) as authority:
+            self.assertEqual(authority.project_work(work)['outcome'], 'satisfied-elsewhere')
+
+    def test_a_full_id_citation_is_left_unchanged(self):
+        from tools import job_command
+        words = ['job', 'close', '001', '--evidence', '0123abcd-W2', '--evidence-kind', 'work']
+        # A full ID is never resolved: the Authority is not even read.
+        self.assertEqual(job_command.cited_job(None, None, words, '--evidence', selector=None), words)
+        self.assertEqual(job_command.cited_job(None, None, ['job', 'close', '001', '--evidence', '04J'], '--evidence', selector=None),
+                         ['job', 'close', '001', '--evidence', '04J'])  # main-commit kind: not a Job citation
+
+    def test_a_repeated_evidence_flag_resolves_the_value_argparse_keeps(self):
+        """Review r1 item 10: the LAST --evidence is the effective one, so it is the one resolved."""
+        work, _ = self.host_only_job()
+        delivering = self.delivering_job()
+        shown = self.display_of(delivering)
+        close = ['close', work, '--instance', self.c.places['instance'], '--participant', 'baton.slaw', '--request-id', self.CLOSE_OP,
+                 '--outcome', 'satisfied-elsewhere', '--rationale', 'Delivered by the other Job', '--evidence-kind', 'work']
+        code, err, _ = self.refusal_of(*close, '--evidence', shown, '--evidence=ZZZ')
+        self.assertEqual(code, 2, err)
+        self.assertIn('--evidence ZZZ names no Job of this instance', err)
+        code, out, err = self.job(*close, '--evidence', 'ZZZ', '--evidence=' + shown)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)['job_closure']['delivery_evidence']['reference'], delivering)
+
+    def test_a_later_refusal_is_mains_refusal_for_the_full_id_command(self):
+        """A1: once resolved, the command IS the full-ID command, so a later refusal (--proposal) is word for word the same."""
+        work, _ = self.host_only_job()
+        delivering = self.delivering_job()
+        said = []
+        for cited in (self.display_of(delivering), delivering):
+            code, out, err = self.host_close(work, 'satisfied-elsewhere', '--evidence', cited, '--evidence-kind', 'work', '--proposal', 'p')
+            self.assertEqual((code, out), (2, ''), err)
+            said.append(err)
+        self.assertIn('does not take --proposal', said[0])
+        self.assertEqual(said[0], said[1])
 
     def test_satisfying_on_a_host_job_without_evidence_names_the_one_command(self):
         work, run = self.host_only_job()

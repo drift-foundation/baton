@@ -202,6 +202,10 @@ _JOB = tuple(Rename(old, new, purpose, handler, extra, slot, "--work" if slot el
     Rename((), ("job", "candidate"),
            "Write the accepted candidate's exact diff to a file (--diff FILE); print its base, head, author, trailers, paths and sha256.",
            "tools.job_finish:candidate", (), "pin"),
+    # 07D (owner 2026-12-18): end a host Run without closing its Job. A new verb.
+    Rename((), ("job", "end-host-run"),
+           "End the Job's open MANUAL host Runs and keep the Job open (it shows PARKED again); reopen with job open-host-run.",
+           "tools.job_finish:end_host_run", (), "pin"),
 )
 # Old spellings whose `--job` named the JOB (not a Run).
 JOB_VALUED = {("manager", "archive-work"), ("manager", "restore-work")}

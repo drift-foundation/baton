@@ -38,7 +38,10 @@ def join(document, snapshot, projects, teams):
 
 def backlog(document):
     jobs = set(document.get('known_job_ids', [])) | {job['job_id'] for job in document.get('jobs', [])}
-    hosted = {(job.get('host') or {}).get('work_id') for job in document.get('jobs', []) if (job.get('host') or {}).get('run')}
+    from .job_archive import host_ended_open_jobs
+    # 07D: an open Job whose host Runs all ended is listed here again (PARKED).
+    hosted = {(job.get('host') or {}).get('work_id') for job in document.get('jobs', []) if (job.get('host') or {}).get('run')} \
+        - host_ended_open_jobs(document)
     return [work for work in document.get('works', []) if work.get('job_id') not in jobs and work.get('work_id') not in hosted
             and (work.get('phase') == 'parked' or work.get('job_id') or work.get('outcome') == 'satisfied-elsewhere')]
 

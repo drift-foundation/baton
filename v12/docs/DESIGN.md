@@ -4120,7 +4120,10 @@ INSTALLED spelling, generated from the one rename table
 (`tools/cli_renames.py`), and the first column the former spelling, which is
 refused naming the full installed command line. Rows still marked "not
 installed" or "pending" name a later slice. The owner's 2026-12-15 rulings: the
-host-run verbs are `job open-host-run J` and `run add-/start-/note-/finish-host-phase R`;
+host-run verbs are `job open-host-run J` and `run add-/start-/note-/finish-host-phase R`
+(owner 2026-12-18, 07D: `job end-host-run J` ends the Job's open host Runs, an
+open host phase finishing `superseded`, without closing the Job, which is listed
+by its own row again, PARKED for a parked Job; `job cancel J` on a host Run names it);
 `job withdraw-replacement J --expect-run R`; `run recovery-item` and
 `run recovery-decide` take no R (keyed by `--failure`); `run settlement-remove R`
 requires R; there is no `run retry-attempt`; `run fresh-attempt R` keeps every

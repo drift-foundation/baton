@@ -219,8 +219,15 @@ def view_of(snapshot, project=None, archive="visible"):
     # to the Job's current row, and a Run now absent to its Job's backlog row.
     current = {old: job.get("job_id") for job in rows for old in (one.get("job_id") for one in earlier.get(job.get("job_id")) or ())}
     current.update((work['job_id'], work_views.identity(work)) for work in work_views.backlog(document) if work.get('job_id'))
+    # 07D: an ended host Run of an open Job moves to that Job's own (PARKED) row.
+    ended = {work.get('work_id'): work_views.identity(work) for work in work_views.backlog(document)
+             if work.get('work_id') in job_archive.host_ended_open_jobs(document)}
+    current.update((job.get('job_id'), ended[job_archive.run_work(job)]) for job in document.get('jobs', [])
+                   if isinstance(job, dict) and job_archive.run_work(job) in ended)
     transitions = tuple((work_views.identity(work), current.get(work['job_id'], work['job_id'])) for work in document.get('works', []) if work.get('job_id')) \
-        + tuple(current.items())
+        + tuple(current.items()) \
+        + tuple((work_views.identity(works[job_archive.run_work(job)]), job.get('job_id')) for job in rows  # 07D: reopened -> its host Run row
+                if (job.get('host') or {}).get('run') and job_archive.run_work(job) in works)
     return View(jobs=tuple(jobs), transitions=transitions, document=snapshot.document, observed_at=getattr(snapshot, "observed_at", None))
 
 
