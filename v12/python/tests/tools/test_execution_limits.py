@@ -1227,7 +1227,7 @@ class TheHostSideVerificationCarriesTheSameCeiling(unittest.TestCase):
         with open(os.path.join(where, "harness.py"), "w") as handle:
             handle.write("pass\n")
 
-        def archive(runner, repository, revision, into):
+        def archive(runner, repository, revision, into, kind="owner"):
             for name in os.listdir(where):
                 shutil.copy(os.path.join(where, name), into)
             return into
@@ -1274,7 +1274,7 @@ class TheHostSideVerificationCarriesTheSameCeiling(unittest.TestCase):
         with open(os.path.join(where, "harness.py"), "w") as handle:
             handle.write("pass\n")
 
-        def archive(runner, repository, revision, into):
+        def archive(runner, repository, revision, into, kind="owner"):
             for name in os.listdir(where):
                 shutil.copy(os.path.join(where, name), into)
             return into
@@ -4201,7 +4201,7 @@ class AFailureAnswerIsBoundToTheResultItIsAbout(unittest.TestCase):
         with open(_os.path.join(where, "harness.py"), "w") as handle:
             handle.write("pass\n")
 
-        def archive(runner, repository, revision, into):
+        def archive(runner, repository, revision, into, kind="owner"):
             shutil.copy(_os.path.join(where, "harness.py"), into)
             return into
 
@@ -4279,7 +4279,7 @@ class AFailureAnswerIsBoundToTheResultItIsAbout(unittest.TestCase):
         with open(_os.path.join(where, "harness.py"), "w") as handle:
             handle.write(body)
 
-        def archive(runner, repository, revision, into):
+        def archive(runner, repository, revision, into, kind="owner"):
             shutil.copy(_os.path.join(where, "harness.py"), into)
             return into
 
@@ -4630,6 +4630,7 @@ class TheDerivedJudgmentSnapshotRecovers(unittest.TestCase):
 
     def interrupted(self, cut):
         from unittest.mock import patch
+        from tests.host_git_support import words as host_words
         from tools import stage_execution
 
         class Interrupted(BaseException):
@@ -4641,11 +4642,13 @@ class TheDerivedJudgmentSnapshotRecovers(unittest.TestCase):
 
         def interrupt(argv):
             answer = run(argv)
-            if answer["returncode"] == 0 and any("source-preparing" in str(one) for one in argv):
-                if argv[1] == "clone":
-                    seen.update(origin=argv[-2], pending=argv[-1])
-                if ((cut == "clone" and argv[1] == "clone")
-                        or (cut == "import" and "fetch" in argv)):
+            # 07C: snapshot reads arrive as a host_git Command; clone and fetch stay raw argv.
+            words = host_words(argv)
+            if answer["returncode"] == 0 and any("source-preparing" in str(one) for one in words):
+                if words[1] == "clone":
+                    seen.update(origin=words[-2], pending=words[-1])
+                if ((cut == "clone" and words[1] == "clone")
+                        or (cut == "import" and "fetch" in words)):
                     raise Interrupted()
             return answer
 
@@ -4724,6 +4727,7 @@ class TheDerivedJudgmentSnapshotRecovers(unittest.TestCase):
 
     def test_published_snapshot_rechecks_origin_head_tree_and_cleanliness(self):
         from unittest.mock import patch
+        from tests.host_git_support import words as host_words
         from baton_v12.contracts import ContractRefusal
         held, seen = self.interrupted("import")
         deployment, result_id, source = self.converged(held, seen["origin"])
@@ -4733,7 +4737,9 @@ class TheDerivedJudgmentSnapshotRecovers(unittest.TestCase):
         for expression in ("HEAD", "HEAD^{tree}"):
             def wrong(argv):
                 answer = run(argv)
-                if tuple(argv) == ("git", "-C", source, "rev-parse", "--verify", expression):
+                # 07C: the snapshot's rev-parse arrives as a host_git Command.
+                words = host_words(argv)
+                if words == ("git", "-C", source, "rev-parse", "--verify", expression):
                     return dict(answer, stdout="0" * 40 + "\n")
                 return answer
             with self.subTest(expression=expression), patch.object(stage_execution, "_git_run", wrong):
