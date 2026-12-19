@@ -179,8 +179,10 @@ class InitialPrivateLineEngine(unittest.TestCase):
 
         def manager_runner(argv):
             # Per-child creation mask; never mutate the manager-global mask.
-            result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
-                                    text=True, timeout=300, umask=0o002)
+            # 07C: a host_git Command runs only through host_git (its argv, env pins, cwd).
+            from tests import host_git_support
+            result = host_git_support.spawn(argv, stdin=subprocess.DEVNULL, capture_output=True,
+                                            text=True, timeout=300, umask=0o002)
             return {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
 
         profile = GitCheckpointProfile(manager_runner)
