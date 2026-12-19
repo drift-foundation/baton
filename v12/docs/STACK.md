@@ -195,10 +195,45 @@ baton-v12-stack job end-host-run <J>
 ```
 
 A closed Job then archives with one command, which also ends a host Run the
-Job still has open; only a Run with live worker stages blocks it:
+Job still has open:
 
 ```sh
 baton-v12-stack job archive <J>
+```
+
+A Job is closed (`job close`, `job satisfied-elsewhere`), finished or archived
+only when every Run of it is terminal: COMPLETED by you, integrated, declined,
+DONE, superseded, closed, or -- once nothing executes -- cancelled or failed.
+Otherwise each of these commands refuses, does nothing, and prints per Run
+`job cancel <J> --run <R> --reason <text>` for a live Run (a worker executes it
+or execution is still owed) and `job complete-run <J> --run <R> --message
+<text>` for any other (READY FOR INTEGRATION, a Run you hold after `job
+take-manual-control`, or one held after an identical resubmission; `job
+record-integration` names it too when the kept candidate is gone). No command
+closes such a Run for you. The one exception is a MANUAL host Run: closing or
+archiving the Job ends it. `job complete-run` records a Run that is not live
+COMPLETED with your free-text message (a commit or anything else), attributed
+to you, on an open or closed Job; it needs no commit proof or kept candidate. A
+FAILED Run may be completed the same way when its work was done elsewhere.
+Status, `job status`, the TUI and the viewer show COMPLETED with the message,
+and `job decisions` shows closure due for every terminal Run (a cancelled one
+too, whatever verdict it had), never READY FOR INTEGRATION. A live Run refuses
+naming `job cancel`; the same `--request-id` replays the original receipt, even
+after you opened another Run, and a rerun with the same message answers
+`already completed`. A Job that was closed -- or closed and archived -- before
+this rule while a Run was not terminal is not finished silently: `job finish
+<J>` refuses naming that Run's `job complete-run`. Once every Run is terminal,
+`job finish <J>` succeeds in one command without candidate proof: it cites the
+main commit that delivered the Job (`--commit <C>`, or the newest commit naming
+it), else your `--message <text>` (else your completion message; for a Job whose
+only Runs are ended host Runs, the last of them); with neither it names both
+forms. A worker held only by terminal Runs can be
+removed with `pool remove-worker`:
+
+```sh
+baton-v12-stack job complete-run <J> --run <R> --message "Delivered on main at <commit>"
+baton-v12-stack job finish <J>
+baton-v12-stack job finish <J> --message "Not needed: superseded by <other Job>"
 ```
 
 A Job READY FOR INTEGRATION has an accepted candidate; status, the TUI and
@@ -232,16 +267,18 @@ main proves and archives the Job: an accepted Baton candidate found on the
 Job's source branch (also inside a batch commit) is recorded integrated; a host
 fix closes satisfied-elsewhere with the commit its host phase recorded, or the
 newest commit whose subject ends with a list naming the Job, e.g. `(057, 058)`;
-an already closed Job just archives. Main is looked for in the repository
+an already closed Job whose Runs are all terminal just archives. Main is looked for in the repository
 this instance recorded, else the Job's source mirror and each local-path
 `origin` behind it, all read only; `--repository <path>` names it instead and,
 once a finish succeeds, is remembered for the instance. Anything main cannot
-prove refuses and changes nothing, naming where it looked and the fix,
-`--repository <path>` or `--commit C`. When main names the Job
+prove refuses and changes nothing, naming where it looked and the fixes as
+commands, `--repository <path>` or `--commit <commit>` (and a not-terminal
+Run's own exit). When main names the Job
 but holds other bytes than the reviewed candidate (a host fix or an edited
-batch), the refusal names `job finish <J> --commit <C> --repository <R>`: the
-owner's named commit declines the candidate, closes the Job
-`satisfied-elsewhere` with that commit and archives it. The commands:
+batch), the refusal names `job complete-run <J> --run <R> --message <text>`
+and then `job finish <J> --commit <C> --repository <R>`, which closes the Job
+`satisfied-elsewhere` with that commit and archives it; finish never ends or
+declines a Run itself. The commands:
 
 ```sh
 baton-v12-stack job finish <J>
@@ -262,11 +299,20 @@ Ask any installed command what it is, with nothing else available at all:
 
 ```sh
 "$INSTANCE/distro/baton-v12-stack" --version
-baton 12.0.0 (3c0dd082, dirty)
+baton 12.<release>.<patch> (3c0dd082)
 ```
 
-The application version lives in one module (`baton_v12.version`) and the
-package metadata reads it. The commit and the dirty flag beside it are
+Releases are numbered `12.<release>.<patch>` (owner ruling 2026-12-19, Job
+07J); a re-cut of the same release bumps the patch. There are no new rc
+releases; the earlier rc-named ones stay readable as history. The
+version lives in ONE place, the plain text file `v12/python/VERSION` (one
+line): a patch release changes that file and nothing else, and `just
+release` takes no version -- it releases what that file says. The package
+metadata reads it, the build embeds it in the stamp the bundle carries, and
+`--version` and every TUI page title (`baton-v12-stack tui`, at the end of
+the title) print that exact string. On a narrow terminal the title keeps its
+own words whole and the version line gives way: first its commit detail,
+then the commit, then itself. The commit and the dirty flag beside it are
 **captured when the bundle is packaged** and travel inside it, so `--version`
 answers on a host with neither this checkout nor a repository tool, and later
 edits here cannot change what an installed build reports. A build made where
@@ -274,7 +320,7 @@ the repository could not be read says `source commit unknown` — never a clean
 tree it could not observe. Dirty builds are allowed: the commit identifies
 their **base**, and the artifact manifest identifies the bytes.
 
-Every installed command also answers `--version` — `baton 12.0.0 (3c0dd082)` —
+Every installed command also answers `--version` — `baton 12.<release>.<patch> (3c0dd082)` —
 from a captured stamp that needs neither this checkout nor a repository tool.
 
 The destination carries its **own justfile**, so the same deployment is
@@ -1809,51 +1855,13 @@ needs a qualified contributor evidence source for its turn to pass attribution.
 Baton's worker images carry the provider CLI, Baton's adapter, git and
 Debian's `python3`, and nothing project-specific. A team whose Jobs need a
 compiler, language packages or other dependencies builds its own image ON TOP
-of the release's provider image and points its workers at it (owner ruling
-2026-12-18: each team owns its toolchain). The release's images are named in
-`$INSTANCE/distro/worker-images.json` (`reference`, `digest`, `cli_build` per
-provider).
-
-```dockerfile
-# One image per provider the team uses; this one for Claude workers.
-FROM baton-v12-worker:claude-deef3102e9425143   # the release's `reference`
-USER root
-RUN apt-get update \
-    && apt-get install --no-install-recommends -y build-essential \
-    && rm -rf /var/lib/apt/lists/*
-# ... the team's compiler, packages and other tools ...
-USER 65532:65532
-LABEL org.opencontainers.image.title="pushcoin-claude" \
-      org.opencontainers.image.version="2026-12-18.1" \
-      org.opencontainers.image.source="<the team's repository>" \
-      drift.version="<compiler version>"
-```
-
-Keep what Baton's layer set up: end as `USER 65532:65532`, leave the
-`ENTRYPOINT`, the `ENV` and everything under `/opt/baton` alone, and do not
-reinstall or upgrade the provider CLI. `pool upgrade-image` compares the
-adapter and entrypoint with the source and runs the CLI's version command, so
-a changed layer is refused. Install everything the work needs at build time: an
-attempt cannot count on reaching a package index.
-
-Label every tool whose fault you would need to trace (for example the
-compiler's version). Then build, read the image's immutable ID, and switch the
-team's workers to it, one command per worker, with the stack stopped:
-
-```sh
-docker build -t pushcoin-claude:2026-12-18.1 .
-NEXT_IMAGE_ID=$(docker image inspect --format '{{.Id}}' pushcoin-claude:2026-12-18.1)
-"$INSTANCE/distro/baton-v12-stack" pool upgrade-image \
-  --instance "$INSTANCE/instance.json" --worker-id "$WORKER_ID" \
-  --from-image "$CURRENT_IMAGE_ID" --image "$NEXT_IMAGE_ID" \
-  --cli-build "$CLI_VERSION" --source "$SOURCE_CHECKOUT/v12"
-```
-
-`CLI_VERSION` is the release's `cli_build` for that provider, and the source is
-the checkout of the deployed release. A worker's `CURRENT_IMAGE_ID` is its
-`deployment.image_digest` in `$INSTANCE/install-inputs.json`. A Baton release
-that changes the provider image means rebuilding on its new `reference` and
-switching the workers again. Job 075 (planned) replaces the per-worker switch
+of the release's provider image and switches its workers to it with
+`pool upgrade-image` (owner ruling 2026-12-18: each team owns its toolchain).
+The one set of instructions is
+[INSTALL.md, A team's own worker image](../INSTALL.md#a-teams-own-worker-image-toolchain),
+which a release ships: the Dockerfile on the release's `reference`, the rules
+for keeping Baton's layer, and the per-worker switch, whose `--source` is the
+release's `worker-context/`. Job 075 (planned) replaces the per-worker switch
 with one named image alias, and records each Run's image identity and labels
 so the work a faulty tool produced can be found.
 
@@ -1870,7 +1878,7 @@ From the checkout's `v12/`, an upgrade is a check of the name, a snapshot and
 one `just deploy`, in that order:
 
 ```sh
-PROJECT=acme VERSION=12.0.0-rc.11     # your project's name; the version to deploy
+PROJECT=acme VERSION='12.<release>.<patch>'     # your project's name; the version to deploy, as `just releases` lists it
 INSTANCE=$(just instance "$PROJECT") &&
 "$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json" \
   --output "$(dirname "$INSTANCE")/snapshots/$(date -u +%F)-pre-$VERSION" &&
@@ -1934,8 +1942,8 @@ verifies that one:
 
 ```sh
 # Retain this absolute path for replay or verification:
-"$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json" --output "$(dirname "$INSTANCE")/snapshots/2026-12-13-pre-12.0.0-rc.1"
-"$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json" --verify "$(dirname "$INSTANCE")/snapshots/2026-12-13-pre-12.0.0-rc.1"
+"$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json" --output "$(dirname "$INSTANCE")/snapshots/2026-12-13-pre-12.<release>.<patch>"
+"$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json" --verify "$(dirname "$INSTANCE")/snapshots/2026-12-13-pre-12.<release>.<patch>"
 ```
 
 Snapshot uses SQLite online backup for Authority, Run (physical Job), control
@@ -2064,24 +2072,19 @@ records a Job's task kind (shown, not yet used). The index's TIER column shows
 a Run's start tier, `→` its current tier when that changed, and the
 `model@level` its latest implementation attempt ran.
 
-A worker may name a reasoning level (`pool add-worker … --reasoning-level LEVEL`).
-The levels a model supports, and its default, are the release catalog's
-version-specific `levels` facts for its provider and model (an overlay cannot
-change them); an unlisted level, or any level for a model with none listed, is
-refused with the command to rerun. Omitted, the worker runs the provider's
-default level and its pair is that default (`claude-opus-5-5@medium`). A tier
-follows the level the worker actually runs at; no catalog entry keys on
-"default" (an omitted level is resolved to the model version's default, then
-looked up as `model@level`). The release places: tier 1 Sonnet at any level,
-Sol and Terra at any of theirs, Opus at low or medium, Astra at low, medium or
+Every provider worker names its model and its reasoning level (`pool add-worker
+… --model MODEL --reasoning-level LEVEL`; owner ruling 2026-12-18, Job 06D).
+There is no default: a worker without either is refused with the same command
+and the missing flag as a template. Baton passes the level verbatim and does
+not check it against the catalog; the provider CLI decides which levels it
+accepts and its refusal is reported at start. A worker's tier follows the
+`model@level` it names. The release places: tier 1 Sonnet at any level, Sol
+and Terra at any of theirs, Opus at low or medium, Astra at low, medium or
 high; tier 2 Opus at high or xhigh, Astra at xhigh, Fable at low, medium or
-high; tier 3 Opus at max, Astra at max or ultra, Fable at xhigh or max. So a
-worker on Opus 5.5 with no level (default medium) is tier 1, and one on Opus
-4.6, 4.8 or 5 (default high) or Opus 4.7 (default xhigh) is tier 2. Those
-defaults say how a worker without a level is recorded; the rule is that every
-worker names its level (owner ruling 2026-12-17). Baton's Astra default stays
-medium, while Codex 0.178.0's bundled default is low
-([Provider selection](PROVIDER-SELECTION.md#optional-reasoning-level)). In an
+high; tier 3 Opus at max, Astra at max or ultra, Fable at xhigh or max. A
+worker added before this rule without a level is NOT READY in `pool check`,
+which prints the commands that recompose it; nothing is stopped
+([Provider selection](PROVIDER-SELECTION.md#reasoning-level)). In an
 overlay, `MODEL@LEVEL` places that pair and a bare `MODEL` places the model at
 every level. Haiku and Luna are untiered unless an overlay places them. An
 untiered worker, or one whose model the catalog does not know, is never
@@ -2123,7 +2126,7 @@ anything is recorded, and the refusal names the argument that differs; repeat
 the command as first given, or use a fresh `--request-id`.
 
 Every tier a Run records names the catalog version it was recorded under; a
-record without one is from rc.9's four-tier catalog (version 1, 1 cheap ..
+record without one is from an earlier release's four-tier catalog (version 1, 1 cheap ..
 4 premium). Status and the TIER column mark such tiers `(catalog v1)` / `(v1)`,
 and a Run continuing on the new catalog restarts at the start tier. Tiers of
 two catalog versions are never compared: a `--tier` or design tier named under

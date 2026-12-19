@@ -187,6 +187,11 @@ class AnIdenticalResubmissionHolds(HoldCase):
         text = self.projected()["jobs"][0]["correction_hold"]["message"]
         self.assertIn("resubmitted the same commit", text)
         self.assertIn("used 1 of 5", text)
+        # 07H (A1, review r1): the hold is neither live (no worker executes, nothing is owed) nor
+        # terminal, so the owner's `job complete-run` accepts this Run and every gate names it.
+        from baton_v12.job_manager import admission_drain
+        self.assertEqual(admission_drain.run_states(self.jobs, ["job-a"], admission_drain.observer(self.control)),
+                         {"job-a": (False, False, None)})
 
     def test_a_changed_resubmission_continues_normally(self):
         first = self.round(1, "changes-requested")
@@ -201,6 +206,10 @@ class AnIdenticalResubmissionHolds(HoldCase):
         for kind, gates in _gates(self.projected()).items():
             self.assertNotIn(correction_hold.GATE_STATE, gates, kind)
         self.assertIn("admit", [one["act"] for one in self.owed()])
+        # 07H: a review is owed, so the Run is live (cancel it; never complete it).
+        from baton_v12.job_manager import admission_drain
+        self.assertEqual(admission_drain.run_states(self.jobs, ["job-a"], admission_drain.observer(self.control)),
+                         {"job-a": (True, False, None)})
 
     def test_a_first_implementation_is_never_an_identical_resubmission(self):
         held = self.round(1, "accepted")

@@ -24,6 +24,7 @@ import argparse
 import contextlib
 import io
 import json
+import shlex
 import sys
 import uuid
 
@@ -126,6 +127,8 @@ def run(row, rest):
         if row.new == ("job", "satisfied-elsewhere"):
             # 06H: a display-ID Job citation records its canonical ID.
             rest = cited_job(authority, pin, [*row.new, item, *rest], "--evidence-reference", selector=selector)[3:]
+            # 07H: and it closes the Job only when every Run is terminal.
+            _require_terminal_runs(pin, selector or _selector_of(rest), "closed satisfied-elsewhere")
         if row.slot in ("work", "work?"):
             argv = words + rest + [row.flag or "--work", pin.work_id]
         elif row.slot == "run":
@@ -639,33 +642,76 @@ def _close_options(parser):
                         help="the kind of --evidence (as `job satisfied-elsewhere`); work takes a Job ID, display (04J) or full")
 
 
-def run_closure_operation(operation_id, run_id):
-    """One Run closure's own retained identity, derived from the Job close's."""
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, "baton-v12:job-close:run:" + operation_id + ":" + run_id))
-
-
-def run_state(selector, run_id, *, clock):
-    """none | ended | cancelled | held | live -- what `job close` may do with the Run."""
-    if run_id is None:
-        return "none"
-    from baton_v12.job_manager import JobStore, admission_drain, host_phases, manual_takeover
+def run_states(pin, selector, *, clock, runs=None):
+    """07H: `admission_drain.run_states` of the Job's scheduled Runs, `{Run: (live, terminal, disposition)}`,
+    read with the manager observation (the instance's control store, read-only)."""
+    from baton_v12.job_manager import JobStore, admission_drain
+    from baton_v12.worker_manager import ControlStore
+    runs = runs or runs_of(pin, selector, clock=clock)
+    if not runs["stage"]:
+        return {}
     with JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
-                                incarnation="job-close-reader", clock=clock) as jobs:
-        if admission_drain.job_terminal(jobs, run_id):
-            return "ended"
-        manual = jobs._connection.execute("SELECT closed_at FROM manual_jobs WHERE job_id=?", (run_id,)).fetchone()
-        if manual is not None:
-            return "ended" if manual[0] else "held"
-        if host_phases.host_run_of(jobs, run_id) is not None:
-            return "ended" if host_phases._all(jobs, host_phases.CLOSE).get(run_id) else "held"
-        if manual_takeover.receipt_of(jobs, run_id) is not None:
-            return "held"
-    from tools import job_cancellation
-    with contextlib.redirect_stdout(io.StringIO()):
-        report = job_cancellation.execute("cancel-status", selector["path"], job_id=run_id, clock=clock).get("cancellation")
-    if report and report.get("shutdown") == "complete":
-        return "cancelled"
-    return "live"
+                                incarnation="job-run-reader", clock=clock) as jobs, \
+            ControlStore.open_readonly(selector["control_store"], incarnation="job-run-reader", clock=clock) as control:
+        return admission_drain.run_states(jobs, runs["stage"], admission_drain.observer(control))
+
+
+def unfinished_runs(pin, selector, *, clock, runs=None):
+    """07H: `[(run, live)]` for each scheduled Run of the Job that is not terminal (`run_states`).
+    MANUAL host Runs are not listed: the closing or archiving act ends them (057)."""
+    return [(run_, live) for run_, (live, terminal, _how) in run_states(pin, selector, clock=clock, runs=runs).items() if not terminal]
+
+
+def _selector_of(rest):
+    """07H: the instance an `--authority-store` path belongs to (`instance.layout`: its stores sit under the
+    destination), or None when that instance has no Run store."""
+    import os
+    from tools import instance
+    store, _ = cli_renames._take(rest, "--authority-store")
+    if not store:
+        return None
+    # 07H: the real path, so a directory alias of the same store never skips the gate.
+    real = os.path.realpath(store)
+    places = instance.layout(os.path.dirname(os.path.dirname(real)))
+    if real != os.path.realpath(places["authority_store"]) or not os.path.isfile(places["job_store"]):
+        return None
+    return dict(job_store=places["job_store"], control_store=places["control_store"], path=places["instance"],
+                authority_uuid=cli_renames._take(rest, "--authority-uuid")[0])
+
+
+def _require_terminal_runs(pin, selector, act):
+    if selector is None:
+        return
+    from tools.job_manager import _utc_clock
+    unfinished = unfinished_runs(pin, selector, clock=_utc_clock())
+    if unfinished:
+        refuse_unfinished(pin, selector["path"], unfinished, act)
+
+
+def unfinished_exits(pin, place, unfinished):
+    """07H: per non-terminal Run its exit as argv: `job cancel J --run R` for a live Run,
+    `job complete-run J --run R --message <text>` for any other."""
+    from baton_v12.worker_manager.integration_retirement import _exit
+    job = pin.display_id or pin.work_id
+    return [_exit("Cancel", command_errors.installed_argv(["job", "cancel", job, "--run", run_, "--instance", place, "--reason", "<text>"]),
+                  "stop live Run " + run_ + "; once its shutdown completes it is terminal (CANCELLED)", ["<text>"]) if live else
+            _exit("Complete", command_errors.installed_argv(["job", "complete-run", job, "--run", run_, "--instance", place,
+                                                             "--message", "<text>"]),
+                  "mark Run " + run_ + " COMPLETED with your message (a commit or anything else)", ["<text>"])
+            for run_, live in unfinished]
+
+
+def refuse_unfinished(pin, place, unfinished, act):
+    """07H: refuse `act` (close, finish, archive, ...) while any Run is not terminal, naming each Run's exit."""
+    job = pin.display_id or pin.work_id
+    exits = unfinished_exits(pin, place, unfinished)
+    refusal = command_errors.CommandRefusal(
+        "Job " + job + " cannot be " + act + " while a Run is not terminal: "
+        + "; ".join("Run " + run_ + (" is live" if live else " is not live and has no final disposition") for run_, live in unfinished)
+        + ". Every Run must be terminal first: " + "; ".join("`" + shlex.join(one["command"]) + "`" for one in exits)
+        + "; then rerun; nothing was done")
+    refusal.exits = exits
+    raise refusal
 
 
 def _job_closure_refusal(pin, args, authority, runs=None):
@@ -727,16 +773,12 @@ def close(pin, rest, *, authority, selector, clock=None):
     """Close a Job, composing the closure of each of its Runs that needs one.
 
     The Job closure's operands are checked first; a request it would refuse
-    closes nothing. Every Run of the Job is then read (scheduled Runs and 045
-    host Runs). A Run that already ended (owner closure, successful DONE,
-    declined integration, a closed MANUAL or host Run) or whose cancellation
-    completed keeps its own ending. A Run under owner control (explicit
-    take-manual-control, a MANUAL or open host Run) is closed first through the
-    owning API, with the rationale as its comment and an identity derived from
-    --request-id and the Run. A host Run has no worker to stop, so this close
+    closes nothing. 07H: every scheduled Run must already be terminal
+    (`admission_drain.run_states`); otherwise the close refuses naming `job
+    cancel J --run R` for a live Run and `job complete-run J --run R` for any
+    other, and closes nothing. A host Run has no worker to stop, so this close
     ends it (057, owner ruling 2026-12-16): an open host phase finishes
-    `superseded` with the Job's outcome as its evidence. A live Run is never
-    guessed about: the command refuses and names the exits. The outcome is
+    `superseded` with the Job's outcome as its evidence. The outcome is
     recorded exactly as given, except that --evidence (a host-fixed Job's
     commit) records the satisfied-elsewhere citation; no closure here turns a
     cancellation or a satisfied-elsewhere into DONE.
@@ -757,66 +799,35 @@ def close(pin, rest, *, authority, selector, clock=None):
         _refuse(said + "; nothing was closed")
     # 057: --evidence records the satisfied-elsewhere citation (a host fix has no Baton candidate).
     recorded = "satisfied-elsewhere" if args.evidence is not None else args.outcome
-    states = [(run_, run_state(selector, run_, clock=clock)) for run_ in runs["stage"] + runs["host"]]
-    live = [run_ for run_, state in states if state == "live"]
-    if live:
-        named = ["--run", live[0]] if len(live) > 1 or len(states) > 1 else []
-        _refuse("Job " + job + "'s Run" + ("s " + ", ".join(live) + " are" if len(live) > 1 else " " + live[0] + " is")
-                + " live, so closing the Job now would leave it running; nothing was done. Stop it with `"
-                + cli_renames.spelled(["job", "cancel", job, *named, "--instance", args.instance, "--reason", "<text>"])
-                + "` and rerun this close once `job cancel-status` reports shutdown complete, or put it under owner control with `"
-                + cli_renames.spelled(["job", "take-manual-control", job, *named, "--instance", args.instance, "--request-id", "<new-uuid>"])
-                + "` and rerun this close")
-    from baton_v12.job_manager import JobStore, owner_closure
-    from tools import manual_job
-    answer = dict(job=job, work_id=pin.work_id, runs=[], job_closure=None)
-    for run_, state in states:
-        entry = dict(run=run_, run_state=state, run_closure=None)
-        answer["runs"].append(entry)
+    # 07H: every scheduled Run must already be terminal; a Run the owner holds is never closed implicitly.
+    unfinished = unfinished_runs(pin, selector, clock=clock, runs=runs)
+    if unfinished:
+        refuse_unfinished(pin, args.instance, unfinished, "closed")
+    from baton_v12.job_manager import JobStore, host_phases
+    from tools.manual_job import _owner_actor
+    answer = dict(job=job, work_id=pin.work_id, runs=[dict(run=run_, run_state="ended", run_closure=None) for run_ in runs["stage"]],
+                  job_closure=None)
+    for run_ in runs["host"]:
+        # 057 (owner ruling 2026-12-16), the one exception to 07H: a MANUAL host
+        # Run has no worker to stop, so closing its Job ends it: any open host
+        # phase finishes superseded with the Job's outcome as evidence, then the
+        # Run closes with the rationale as its comment. Attributed to the owner;
+        # a retry reports this close's own host closure.
         with JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
                                     incarnation="job-close-reader", clock=clock) as jobs:
-            mine = owner_closure.receipt_in(jobs._connection, run_)
-            container = jobs._connection.execute("SELECT 1 FROM manual_jobs WHERE job_id=?", (run_,)).fetchone()
-            from baton_v12.job_manager import host_phases
-            hosted = (host_phases._all(jobs, host_phases.CLOSE).get(run_) or [None])[0] if run_ in runs["host"] else None
-        if state == "ended":
-            # This close's own Run closure, already recorded: a retry reports it.
-            # (A host Run's closure is keyed by the Run; its comment is this close's rationale.)
-            if mine is not None and mine.get("operation_id") == run_closure_operation(args.operation_id, run_):
-                entry.update(run_state="held", run_closure=mine)
-            elif hosted is not None and hosted.get("comment") == args.rationale:
+            hosted = (host_phases._all(jobs, host_phases.CLOSE).get(run_) or [None])[0]
+        entry = dict(run=run_, run_state="ended" if hosted else "held", run_closure=None)
+        answer["runs"].append(entry)
+        if hosted is not None:
+            if hosted.get("comment") == args.rationale:
                 entry.update(run_state="held", run_closure=json.loads(json.dumps(hosted)))
             continue
-        if state != "held":
-            continue
-        if run_ in runs["host"]:
-            # 057 (owner ruling 2026-12-16): a MANUAL host Run has no worker to
-            # stop, so closing its Job ends it: any open host phase finishes
-            # superseded with the Job's outcome as evidence, then the Run closes
-            # with the rationale as its comment. Attributed to the owner; replays.
-            from baton_v12.job_manager import JobStore as WritableJobs, host_phases as hosts
-            from tools.manual_job import _owner_actor
-            evidence = ["Job " + job + " close: " + recorded] + ([args.evidence_kind + " " + args.evidence] if args.evidence else [])
-            item_selector.recheck(authority, pin)
-            with WritableJobs.open(selector["job_store"], authority_uuid=selector["authority_uuid"], incarnation="job-close",
-                                   clock=clock) as jobs:
-                entry["run_closure"] = hosts.end_with_job(jobs, authority, run_, reason=args.rationale, evidence=evidence,
-                                                          actor=_owner_actor(selector, selector["path"]))
-            continue
-        argv = ["close-job", "--instance", selector["path"], "--job", run_]
-        if not container:
-            argv += ["--comment", args.rationale, "--request-id", run_closure_operation(args.operation_id, run_)]
+        evidence = ["Job " + job + " close: " + recorded] + ([args.evidence_kind + " " + args.evidence] if args.evidence else [])
         item_selector.recheck(authority, pin)
-        out = io.StringIO()
-        try:
-            manual_job.main(argv, clock=clock, stream=out)
-        except Exception:
-            if any(one["run_closure"] for one in answer["runs"]):
-                print(json.dumps(answer, sort_keys=True))
-                command_errors.diagnostic("the Run closures above are recorded; fix the refusal below and rerun the same "
-                                          "`job close` (every step replays)", file=sys.stderr)
-            raise
-        entry["run_closure"] = json.loads(out.getvalue())
+        with JobStore.open(selector["job_store"], authority_uuid=selector["authority_uuid"], incarnation="job-close",
+                           clock=clock) as jobs:
+            entry["run_closure"] = host_phases.end_with_job(jobs, authority, run_, reason=args.rationale, evidence=evidence,
+                                                            actor=_owner_actor(selector, selector["path"]))
     from tools import disposition_command
     argv = ["close", "--authority-store", selector["authority_store"], "--authority-uuid", selector["authority_uuid"],
             "--participant", args.participant, "--work", pin.work_id, "--request-id", args.operation_id,

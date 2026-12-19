@@ -192,6 +192,36 @@ class TheRequestWhileServing(InstalledCancellation):
         self.assertEqual(self.journalled("attempt.abandon"), 1)
         self.assertEqual(self.engine.starts, [])
 
+    def test_07h_a_fenced_never_started_claim_is_terminal_and_pins_nothing_once_shutdown_completes(self):
+        """07H round 3 item 1 (review r2 A4): once the cancellation owner reports shutdown `complete` for a fenced,
+        never-started claim, `run_states` calls the Run terminal (CANCELLED) at once -- its still-reserved
+        allocation is cleanup the manager settles later -- and no pin check counts it: removal (bindings and
+        allocations), recomposition, the producer check and activation (`validate_pool`)."""
+        from baton_v12.job_manager import admission_drain, scheduler
+        from tools import stage_execution
+        observed = admission_drain.observer(self.control)
+        self.claimed()
+        self.assertEqual(admission_drain.run_states(self.jobs, [self.RUN_UUID], observed)[self.RUN_UUID], (True, False, None))
+        self.assertTrue(admission_drain.outstanding_bindings(self.jobs, "implementation-worker", operations=observed))
+        self.cancel()
+        self.tick()
+        self.assertEqual(self.report()["shutdown"], "complete")
+        self.assertEqual(admission_drain.run_states(self.jobs, [self.RUN_UUID], observed)[self.RUN_UUID], (False, True, "cancelled"))
+        [allocation] = scheduler.allocation_rows(self.jobs)
+        self.assertEqual(allocation["allocation_state"], "reserved")  # not yet released: the case under test
+        self.assertEqual(admission_drain.outstanding_bindings(self.jobs, "implementation-worker", operations=observed), [])
+        self.assertEqual(admission_drain.live_allocations(self.jobs, "implementation-worker", operations=observed), [])
+        workers = [dict(row, eligible_kinds=json.loads(row["eligible_kinds"])) for row in scheduler.pool_workers(self.jobs)]
+        recomposed = [dict(one, profile_digest="sha256:" + "f" * 64) if one["worker_id"] == "implementation-worker" else one for one in workers]
+        self.assertEqual(admission_drain.recomposed_pins(self.jobs, {"workers": recomposed}, observed), [])
+        kept = [one for one in workers if one["worker_id"] != "implementation-worker"]
+        given = {"workers": [dict(worker_id=one["worker_id"], role=one["eligible_kinds"][0]) for one in kept],
+                 "job_bindings": [{"job_id": self.RUN_UUID, "source_worker_id": "implementation-worker"}]}
+        self.assertEqual(stage_execution.live_unproduced(given, self.jobs, self.control), [])
+        settled = admission_drain.terminal_runs(self.jobs, admission_drain.bound_runs(self.jobs), observed)
+        admission_drain.validate_pool(self.jobs, {"workers": kept},
+                                      {one["participant"]: one["canonical_principal"] for one in workers}, settled)
+
     def test_a_queued_job_is_retired_and_the_pool_reserves_nothing(self):
         self.cancel()
         for _ in range(3):

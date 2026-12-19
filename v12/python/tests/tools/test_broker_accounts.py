@@ -2,6 +2,7 @@
 
 Never reads a real home or credential file, never contacts a provider.
 """
+import argparse
 import base64
 import contextlib
 import io
@@ -10,6 +11,7 @@ import fcntl
 import os
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 import tempfile
 import threading
@@ -109,6 +111,162 @@ class BrokerAccountsTest(unittest.TestCase):
 
     def cli_calls(self):
         return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def in_directory(self, where):
+        here = os.getcwd()
+        os.chdir(where)
+        self.addCleanup(os.chdir, here)
+
+    def test_a_quoted_tilde_root_is_taken_literally_and_the_refusal_prints_a_fix_that_runs(self):
+        """06I (owner): `~` is the shell's job; Baton never expands it. A quoted `~` in --root or BATON_BROKER_ROOT is
+        a directory called `~` under where the command ran -- never the home directory, even when one exists there."""
+        home = self.tmp / "home"
+        (home / "brk" / "claude-home").mkdir(parents=True)
+        (home / ".config" / "baton" / "broker").mkdir(parents=True)
+        typed = self.tmp / "typed"
+        typed.mkdir()
+        self.in_directory(typed)
+        for argv, env in ((("--root", "~/brk", "status"), {}), (("status",), {"BATON_BROKER_ROOT": "~/brk"})):
+            with self.subTest(argv=argv, env=env):
+                code, text = self.run_tool(*argv, env={"HOME": str(home), **env})
+                self.assertEqual(code, 2, text)
+                self.assertIn("broker root unavailable: " + str(typed / "~" / "brk"), text)
+                self.assertIn("a quoted ~ is taken literally", text)
+                self.assertNotIn("claude-home", text)
+                fix = text.split("fix (Baton's default root): ", 1)[1].splitlines()[0]
+                self.assertEqual(shlex.split(fix)[-1:], ["status"])                     # the verb that was run
+                # RUN AS PRINTED, in the environment that was refused (its BATON_BROKER_ROOT included): it works.
+                done = subprocess.run(["bash", "-c", fix], capture_output=True, text=True, timeout=60, cwd="/",
+                                      env={"HOME": str(home), "PATH": f"{self.bin}:{Path(sys.executable).parent}:/usr/bin:/bin",
+                                           "BATON_INSTANCES_ROOT": str(self.tmp / "instances"), **env})
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertIn("broker root: " + str(home / ".config" / "baton" / "broker") + " (0 accounts)", done.stdout,
+                              done.stdout + done.stderr)
+        # Used as typed: a directory that really is called `~` is the root.
+        (typed / "~" / "brk" / "claude-lit").mkdir(parents=True, mode=0o700)
+        code, text = self.run_tool("--root", "~/brk", "status", env={"HOME": str(home)})
+        self.assertIn("broker root: " + str(typed / "~" / "brk") + " (1 accounts)", text)
+        self.assertIn("[claude-lit]", text)
+
+    def test_the_custody_scan_takes_a_quoted_tilde_root_literally(self):
+        """06I: `broker_custody.custody_faults` never expands `~`: a root named `~/...` is a directory called `~`."""
+        from tools import broker_custody
+        home = self.tmp / "home"
+        (home / "brk").mkdir(parents=True)
+        self.in_directory(self.tmp)
+        seen = []
+        with mock.patch.dict(os.environ, {"HOME": str(home), "BATON_INSTANCES_ROOT": str(self.tmp / "instances")}), \
+                mock.patch.object(broker_custody, "_shared_accounts", lambda root: seen.append(root) or {}):
+            broker_custody.custody_faults("~/brk")
+        self.assertEqual(seen, [str(self.tmp / "~" / "brk")])
+
+    def test_the_default_root_is_spelled_from_home_and_a_relative_root_from_where_it_ran(self):
+        home = self.tmp / "home"
+        self.in_directory(self.tmp)
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            os.environ.pop("BATON_BROKER_ROOT", None)
+            self.assertEqual(broker_accounts.root_of(argparse.Namespace(root=None)), home / ".config" / "baton" / "broker")
+            self.assertEqual(broker_accounts.root_of(argparse.Namespace(root="rel/x")), self.tmp / "rel" / "x")
+            # By its real path: `hop/..` is the link target's parent, never the lexical one.
+            (self.tmp / "deep" / "sub").mkdir(parents=True)
+            (self.tmp / "hop").symlink_to(self.tmp / "deep" / "sub")
+            self.assertEqual(broker_accounts.root_of(argparse.Namespace(root="hop/../x")), self.tmp / "deep" / "x")
+            os.environ["BATON_BROKER_ROOT"] = "hop/../y"
+            self.assertEqual(broker_accounts.root_of(argparse.Namespace(root=None)), self.tmp / "deep" / "y")
+
+    def run_printed(self, fix, home, *, renewed=False, **env):
+        """06I: RUN a printed retry AS PRINTED through bash, `python3` being this interpreter and the provider CLIs
+        this module's fakes (a login installs a healthy fixture document)."""
+        shadow = self.tmp / "interpreter"
+        if not shadow.exists():
+            shadow.mkdir()
+            (shadow / "python3").symlink_to(sys.executable)
+        document = self.tmp / "new-login.json"
+        login = claude_doc(T0 + 10 ** 9)
+        login["claudeAiOauth"]["refreshToken"] += "-renewed" if renewed else ""
+        document.write_text(json.dumps(login))
+        return subprocess.run(["bash", "-c", fix], capture_output=True, text=True, timeout=60, cwd="/",
+                              env={"HOME": str(home), "PATH": f"{shadow}:{self.bin}:/usr/bin:/bin", "LOG": str(self.log),
+                                   "VAR": "CLAUDE_CONFIG_DIR", "FILE": ".credentials.json", "NEWDOC": str(document),
+                                   "BATON_INSTANCES_ROOT": str(self.tmp / "instances"), **env})
+
+    def test_every_refused_root_retry_runs_as_printed_or_none_is_printed(self):
+        """06I (owner): the retry keeps the verb, accounts and options, against Baton's default root by full path, and
+        is built only from what works: a default root that is absent is created first, a named account missing from
+        it is created and logged in before any other verb. Each one is RUN here AS PRINTED, to exit 0. A name that is
+        no account name, or a default root that exists and cannot be read, has no retry."""
+        home = self.tmp / "home"
+        default = home / ".config" / "baton" / "broker"
+        nowhere = self.tmp / "nowhere"
+        tool = ["python3", str(Path(broker_accounts.__file__).resolve()), "--root", str(default)]
+        for request, expected, last, renewed in (
+                (["status"], "(0 accounts)", ["status"], False),
+                (["status", "claude-a"], "[claude-a] saved login present", ["status", "claude-a"], False),
+                # A `login` is the login asked for, in pieces that each run (06I review r3, A3): new accounts are
+                # created and logged in -- nothing to force -- and `--force B` of one already there is its own step.
+                (["login", "claude-b", "--force", "claude-b"], "[claude-b] logged in", ["login", "claude-b"], False),
+                (["login", "claude-c", "--force", "claude-d"], "[claude-d] logged in", ["login", "claude-c", "claude-d"], False),
+                (["login", "claude-e", "--force", "claude-a"], "[claude-a] logged in", ["login", "claude-a", "--force", "claude-a"], True),
+                (["login", "claude-a", "claude-e"], "[claude-a] healthy: no login needed", ["login", "claude-a", "claude-e"], False),
+                (["login"], "accounts", ["login"], False),
+                (["check"], "nothing to do", ["check"], False)):
+            with self.subTest(request=request):
+                code, text = self.run_tool("--root", str(nowhere), *request, env={"HOME": str(home)})
+                self.assertEqual(code, 2, text)
+                fix = text.split("fix (Baton's default root): ", 1)[1].splitlines()[0]
+                self.assertEqual(shlex.split(fix.rsplit(" && ", 1)[-1]), [*tool, *last])
+                done = self.run_printed(fix, home, renewed=renewed)
+                self.assertEqual(done.returncode, 0, fix + "\n" + done.stdout + done.stderr)
+                self.assertIn(expected, done.stdout)
+                self.assertEqual(default.stat().st_mode & 0o777, 0o700)
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            said = broker_accounts.root_fix(nowhere, argparse.Namespace(command="status", accounts=["bad", "claude-a"]))
+            self.assertIn("no retry: bad is no account name (claude-<label> or codex-<label>)", said)
+            __import__("shutil").rmtree(default)
+            default.write_text("")                                                   # exists, cannot be read as a root
+            code, text = self.run_tool("status", env={"HOME": str(home), "BATON_BROKER_ROOT": ""})
+            self.assertEqual(code, 2, text)
+            self.assertIn("no retry: Baton's default root exists but cannot be read", text)
+            self.assertNotIn("fix (Baton's default root)", text)
+
+    def test_every_printed_login_fix_runs_as_printed(self):
+        """06I review r2 (S2): each `fix: `...`` an account prints is RUN here AS PRINTED, and exits 0 -- a broker
+        login, a forced login of unparseable content, a rename onto an unused prefixed name, a modes fix, and an
+        interactive home's own provider login (the provider CLIs are this module's fakes)."""
+        home = self.tmp / "home"
+        home.mkdir()
+
+        def ran(account, state=None, **options):
+            state = account.login_state()[0] if state is None else state
+            words = account.login_fix(state, **options)
+            self.assertTrue(words.startswith("fix: `"), words)
+            fix = words[len("fix: `"):-1]
+            done = self.run_printed(fix, home,
+                                    BATON_BROKER_ROOT=str(self.tmp / "elsewhere"))
+            self.assertEqual(done.returncode, 0, fix + "\n" + done.stdout + done.stderr)
+            return fix
+
+        self.account("claude-missing")
+        ran(broker_accounts.Account(self.root / "claude-missing"))
+        self.assertIn("saved login present", broker_accounts.Account(self.root / "claude-missing").login_words()[1])
+        (self.account("claude-bad").joinpath(".credentials.json")).write_text("{bad")
+        self.assertIn("--force", ran(broker_accounts.Account(self.root / "claude-bad")))
+        self.assertIn("saved login present", broker_accounts.Account(self.root / "claude-bad").login_words()[1])
+        (self.root / "b").mkdir(mode=0o700)
+        self.assertIn("mv -T", ran(broker_accounts.Account(self.root / "b", "claude")))
+        self.assertIn("saved login present", broker_accounts.Account(self.root / "claude-b").login_words()[1])
+        interactive = self.tmp / "interactive home"
+        interactive.mkdir()
+        ran(broker_accounts.Account(interactive, "claude"), broker_accounts.REQUIRED, broker=False)
+        self.assertTrue((interactive / ".credentials.json").is_file())
+        if os.geteuid() != 0:                                 # root searches any directory
+            closed = self.account("claude-closed", claude_doc(T0 + 86400))
+            os.chmod(closed.parent, 0o600)
+            self.addCleanup(os.chmod, closed.parent, 0o700)
+            account = broker_accounts.Account(closed.parent)
+            self.assertEqual(account.login_state()[0], broker_accounts.UNREADABLE)
+            self.assertTrue(ran(account).startswith("chmod 700 "))
+            self.assertIsNone(broker_accounts.Account(closed.parent).login_state()[0])
 
     def test_status_launches_nothing_and_reports_timing(self):
         self.account("claude-a", claude_doc(T0 + 3600))

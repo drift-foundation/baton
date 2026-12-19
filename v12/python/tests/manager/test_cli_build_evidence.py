@@ -75,12 +75,14 @@ class TheRetainedCapturesAreWhatTheyClaim(unittest.TestCase):
         self.assertIn("lists `low`, `medium`, `high`, `xhigh`, `max` and `ultra` for gpt-6.3-astra and gpt-6-astra, each with default "
                       "`low`, and one more level, `persistent`, for gpt-6.3-astra only", said)
         self.assertNotIn("(and `persistent`) for gpt-6.3-astra and gpt-6-astra", said)
-        # Baton's own catalog lists it for neither, so it is refused and never tiered.
+        # Baton's own catalog lists it for neither, so no release tier places it; 06D: it is passed, never refused.
         for model in held:
             self.assertNotIn("persistent", model_catalog.capability("codex", model)["values"])
-        # The decided rule (owner 2026-12-17) is stated as a rule, not as an open decision.
-        self.assertIn("**Every worker names its model and level**", said)
-        self.assertIn("Baton's default for Astra stays `medium`", said)
+        self.assertIsNone(model_catalog.tier_of("gpt-6.3-astra", level="persistent", provider="codex"))
+        # The decided rule (owner 2026-12-18, 06D) is stated as a rule, with no default level.
+        self.assertIn("Every provider worker names both its model and its reasoning level", said)
+        self.assertIn("Baton passes any of them, and no release tier places `persistent`", said)
+        self.assertNotIn("default for Astra", said)
         self.assertNotIn("open owner decision", said)
 
     def test_the_recipes_pin_the_builds_the_policy_names_newest(self):
@@ -194,10 +196,9 @@ class TheCatalogCoversTheOwnersPairs(unittest.TestCase):
                                         ("codex", "gpt-6.3-astra", ("medium", "high", "ultra"))):
             for level in levels:
                 with self.subTest(pair=model + "@" + level):
-                    self.assertEqual(model_catalog.check_level(provider, model, level), level)
+                    self.assertIn(level, model_catalog.capability(provider, model)["values"])
                     self.assertIsNotNone(model_catalog.tier_of(model, level=level, provider=provider))
-        with self.assertRaises(model_catalog.CatalogRefusal):
-            model_catalog.check_level("claude", "claude-fable-5-2", "ultra")
+        self.assertNotIn("ultra", model_catalog.capability("claude", "claude-fable-5-2")["values"])
 
 
 class OlderBuildsStayReadable(unittest.TestCase):

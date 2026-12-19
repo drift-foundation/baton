@@ -90,17 +90,18 @@ class Selected:
     def __init__(self, selector_path):
         from tools import instance
 
-        self.selector = os.path.abspath(selector_path)
+        self.selector = os.path.realpath(selector_path)                # 06I: a typed path, by its real path
         held = instance.read(self.selector)
         self.destination = Path(held["destination"])
         self.deployment = held["deployment"]
 
 
 class Context(Selected):
-    def __init__(self, selector_path, broker_root=None):
+    def __init__(self, selector_path, broker_root=None, request=None):
         from tools import broker_custody
 
         super().__init__(selector_path)
+        self.request = request          # the parsed request, so a refusal's retry is the verb that was run
         named = broker_custody.instance_registries(self.selector)
         if len(named) > 1:
             raise AccountRefusal(
@@ -138,18 +139,52 @@ class Context(Selected):
                                  "`chmod 600 " + str(self.registry) + "`). Nothing was changed.")
 
     def _root(self, named):
-        from tools import credential_broker, provider_checks
+        from tools import provider_checks
 
         held = self._held_root()
         if named:
-            named = os.path.abspath(os.path.expanduser(named))
-            if held is not None and os.path.realpath(named) != os.path.realpath(held):
+            # 06I (owner): `~` is the shell's job. A --broker-root that BEGINS with `~` is one the shell did not expand
+            # (it was quoted), and `add` would create a directory called `~` where the command ran: refused, with the
+            # request that works. A full path that merely holds a directory called `~` is explicit and taken as typed.
+            if named.startswith("~"):
+                raise AccountRefusal("--broker-root " + named + " begins with a ~ your shell did not expand (it was quoted); "
+                                     "Baton never expands it. Type it unquoted, or " + self._retry(held)
+                                     + ". Nothing was changed.")
+            named = os.path.realpath(named)
+            if held is not None and named != os.path.realpath(held):
                 raise AccountRefusal("this instance's registry " + str(self.registry) + " uses the broker root " + held
                                      + "; omit --broker-root (one instance uses one root). Nothing was changed.")
-            return Path(named)
+            # 06I review r3 (A2): the same root by real path is the registry's root, kept as the registry spells it,
+            # so the root written back and the sources already registered under it never disagree.
+            return Path(held) if held is not None else Path(named)
         if held is not None:
             return Path(held)
-        return Path(os.path.abspath(provider_checks.broker_root()))
+        return Path(os.path.realpath(provider_checks.broker_root()))
+
+    def _retry(self, held):
+        """06I: the refused request as it will work, built only from valid inputs: the root this instance's registry
+        names (a full path), else BATON_BROKER_ROOT unless it too begins with a quoted `~`, else Baton's default; the
+        same verb, account and options -- except a `login` of an account not yet under that root, whose one working
+        step is the `add` that creates it (and logs it in). A registry whose root is not a full path has no retry
+        that works, and says what to repair instead."""
+        import shlex
+        from tools import broker_accounts
+
+        args = self.request
+        if held is not None and not os.path.isabs(held):
+            return ("first repair this instance's registry " + str(self.registry) + ": it names the broker root " + held
+                    + ", which is not a full path; set its \"broker_root\" to the full path of the root, then rerun")
+        root = held
+        if root is None:
+            typed = os.environ.get(broker_accounts.ROOT_ENV) or ""
+            root = str(broker_accounts.default_root() if not typed or typed.startswith("~") else os.path.realpath(typed))
+        verb = args.verb
+        if verb == "login" and not os.path.isdir(os.path.join(root, args.account)):
+            verb = "add"
+        words = ["account", verb, args.account, "--instance", self.selector, "--broker-root", root,
+                 *(("--force",) if verb == "login" and getattr(args, "force", False) else ()),
+                 *(("--request-id", _uuid()) if verb == "add" else ())]
+        return "run `" + command_errors.installed_line([shlex.quote(word) for word in words]) + "`"
 
     def _held_root(self):
         from tools import credential_broker
@@ -863,7 +898,7 @@ def main(argv=None, *, stream=None, refresher=None, opener=None, clock=None):
     if args.verb in PAUSE_VERBS:
         # 05U: the Job store journal is this request's receipt and replay; the registry is not loaded.
         return cmd_pause(Selected(args.instance), args, stream, now)
-    context = Context(args.instance, getattr(args, "broker_root", None))
+    context = Context(args.instance, getattr(args, "broker_root", None), request=args)
     verbs = {"list": cmd_list, "check": cmd_check, "add": cmd_add, "remove": cmd_remove, "login": cmd_login,
              "refresh": lambda *a: cmd_refresh(*a, refresher=refresher, opener=opener, clock=clock)}
     if not hasattr(args, "request_id"):

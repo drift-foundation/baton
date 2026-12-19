@@ -1438,7 +1438,7 @@ class OwnerPhaseStart(native.HandoffJobCase):
                                   self.mounted(self.ops, 'implementation', producer),
                                   edits={'harness.py': "print('retained checkpoint')\n"}), 0)
         self.drive(self.job, self.ops, 'review', 'waiting')
-        review = episodes.live_of(self.job, 'job-a/review')['attempt_id']
+        review = episodes.live_of(self.job, self.JOB_ID + '/review')['attempt_id']
         self.finish_review(review, disposition, findings, attachments)
         for _ in range(4):
             sweep(self.job, self.ops, now=fixtures.NOW)
@@ -3963,6 +3963,35 @@ class PrelaunchDone(design_fixture.DedicatedDesignCase):
             with self.assertRaises(ContractRefusal):
                 attempts.request_runtime_start(held.control, adapter, attempt_id=episode['attempt_id'])
             adapter.start.assert_not_called()
+
+    def test_07h_a_run_whose_offers_expired_before_claim_is_completed_by_the_installed_command(self):
+        """07H round 3 item 1 (review r2 A1): the 1dc shape (offers expired while issued, released allocations,
+        no runtime) is not live (`run_states`), so `job complete-run` completes it -- over its failure, which the
+        owner may do -- and it is terminal COMPLETED. Real owners and stores; the installed dispatcher."""
+        import contextlib
+        from baton_v12.job_manager import admission_drain, owner_closure
+        held, stage, expired = self.expired_implementation()
+        # Nothing executes or is owed: the stale launch intent of the review that failed before runtime holds a
+        # released allocation and can never launch. Its failed phases make it terminal (FAILED) ...
+        self.assertEqual(admission_drain.run_states(held.job, [self.job_id], admission_drain.observer(held.control))[self.job_id],
+                         (False, True, 'failed'))
+        from tools import stack_command
+        out, err = io.StringIO(), io.StringIO()
+        message = 'Implemented on the host after the offers lapsed; see 1dc'
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = stack_command.cli(['job', 'complete-run', self.work, '--run', self.job_id, '--instance', self.places['instance'],
+                                      '--message', message, '--json'])
+        self.assertEqual(code, 0, err.getvalue())
+        receipt = json.loads(out.getvalue())['receipt']
+        self.assertEqual((receipt['completed'], receipt['comment']), (True, message))
+        self.assertEqual(owner_closure.receipt_in(held.job._connection, self.job_id), receipt)
+        self.assertEqual(admission_drain.run_states(held.job, [self.job_id], admission_drain.observer(held.control))[self.job_id],
+                         (False, True, 'completed'))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = stack_command.cli(['job', 'finish', self.work, '--instance', self.places['instance'], '--json'])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertEqual((json.loads(out.getvalue())['outcome'], json.loads(out.getvalue())['archived']), ('satisfied-elsewhere', True))
 
     def test_preclaim_expiry_missing_or_inconsistent_proof_refuses(self):
         from uuid import uuid4

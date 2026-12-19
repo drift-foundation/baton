@@ -46,7 +46,7 @@ import sys
 import tarfile
 import tempfile
 
-from tools import instance, instance_name, release_label, worker_image_context, worker_image_install
+from tools import build_stamp, instance, instance_name, release_label, worker_image_context, worker_image_install
 
 BUILD_SCHEMA = "baton.v12.staged-build/1"
 MANIFEST_SCHEMA = "baton.v12.release-manifest/1"
@@ -136,7 +136,13 @@ HOST_PATHS = (
 # A commit's own worker-context writer; a commit without it predates 04T.
 CONTEXT_WRITER = "v12/python/tools/worker_image_context.py"
 
-VERSION = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$")
+# 07J (owner 2026-12-19): a NEW release is numeric, 12.<release>.<patch>, no
+# leading zeros (`NEW`); there are no more rc cuts. The 12.0.0-rc.N releases
+# already made stay readable as history (`VERSION` orders and lists both) and
+# are never renamed. Matched WHOLE (`fullmatch`): a trailing space is not a version.
+NEW = re.compile(r"12\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+VERSION = re.compile(r"12\.(?:0\.0-rc\.(0|[1-9][0-9]*)|(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))")
+SCHEME = "12.<release>.<patch>"
 
 
 class ReleaseRefusal(Exception):
@@ -195,14 +201,13 @@ def layout(base):
 
 
 def version_key(version):
-    """Semantic ordering: 12.0.0-rc.1 < 12.0.0-rc.2 < 12.0.0 < 12.0.1."""
-    found = VERSION.match(version)
+    """Ordering: 12.0.0-rc.1 < 12.0.0-rc.13 < 12.0.0 < 12.<release>.<patch>; None for anything else."""
+    found = VERSION.fullmatch(version) if type(version) is str else None
     if not found:
         return None
-    major, minor, patch = (int(found.group(n)) for n in (1, 2, 3))
-    if found.group(4):
-        return (major, minor, patch, 0, ("alpha", "beta", "rc").index(found.group(5)), int(found.group(6)))
-    return (major, minor, patch, 1, 0, 0)
+    if found.group(1) is not None:
+        return (0, 0, 0, int(found.group(1)))
+    return (int(found.group(2)), int(found.group(3)), 1, 0)
 
 
 def _run(argv, *, cwd=None, env=None, timeout=3600, log=None):
@@ -239,6 +244,22 @@ def _commit(repository, sha, run=_run):
             repr(sha) + " is not a commit in " + str(repository) + ". Name one that exists; "
             "list recent ones with: git -C " + shlex.quote(str(repository)) + " log --oneline -10 " + MAIN)
     return commit
+
+
+def _version_at(repository, commit, run=_run):
+    """07J: the release version is v12/python/VERSION in the commit being released (`build_stamp.one_line`);
+    a missing, malformed or rc one refuses, naming the fix."""
+    done = run(["git", "-C", str(repository), "show", commit + ":" + build_stamp.VERSION_FILE], timeout=120)
+    raw = done.stdout if done.returncode == 0 else None
+    held = build_stamp.one_line(raw)
+    if held is None or not NEW.fullmatch(held):
+        said = ("has no " + build_stamp.VERSION_FILE if raw is None else "has " + build_stamp.VERSION_FILE + " "
+                + repr(raw) + ", which is not one line " + SCHEME + (" (a new release is numeric; there are no more "
+                "rc releases)" if held is not None and VERSION.fullmatch(held) else ""))
+        raise ReleaseRefusal("commit " + commit[:12] + " " + said + "; nothing was released. Write the version ("
+                             + SCHEME + ") as the one line of " + build_stamp.VERSION_FILE + ", commit it on main, "
+                             "and rerun " + _just("release"))
+    return held
 
 
 def _constant(path, name):
@@ -284,7 +305,7 @@ def verify_sums(directory):
         if not place.is_file() or _sha256(place) != digest:
             raise ReleaseRefusal(
                 str(place) + " does not match its SHA256SUMS entry; the copy is damaged. Rebuild it with "
-                "the command that made it (" + _just("build", _fill("<sha>")) + ", or " + _just("release", _fill("<version>"))
+                "the command that made it (" + _just("build", _fill("<sha>")) + ", or " + _just("release")
                 + " into a fresh root) and deploy that.")
         covered.append(name)
     return covered
@@ -487,7 +508,7 @@ def build(sha, *, base, repository, stream, run=_run, now=_now, images=True):
     print("runtime  " + record["runtime"]["digest"][:16] + "; store schemas "
           + json.dumps(schemas, sort_keys=True) + "; broker contract " + str(broker), file=stream)
     print("next     " + _form("deploy") + "   (a release: "
-          + _just("release", _fill("<version>")) + " with main at " + commit[:12] + ")", file=stream)
+          + _just("release") + " with main at " + commit[:12] + ")", file=stream)
     return target
 
 
@@ -603,7 +624,7 @@ OUTCOMES = ("passed", "optional_skipped", "required_skipped", "failed", "errors"
 
 def _fix_batch(commit):
     return ("rerun the full suite on exactly " + (commit or "<commit>") + ": with main checked out clean at it, "
-            + _just("release", _fill("<version>"), "--retest") + " (it runs the full test-all suite in a disposable clone "
+            + _just("release", "--retest") + " (it runs the full test-all suite in a disposable clone "
             "and records the evidence)")
 
 
@@ -839,7 +860,7 @@ def _main_checks(repository, commit, run=_run):
                              "remove them (git -C " + quoted + " status) and rerun the release")
     if run(["git", "-C", str(repository), "merge-base", "--is-ancestor", commit, MAIN], timeout=120).returncode != 0:
         raise ReleaseRefusal(commit + " is not on " + MAIN + "; merge it to " + MAIN + " first (git -C " + quoted
-                             + " merge --ff-only " + commit + "), then rerun " + _just("release", _fill("<version>")))
+                             + " merge --ff-only " + commit + "), then rerun " + _just("release"))
 
 
 def _tag_command(repository, version, commit):
@@ -894,27 +915,31 @@ def certify(commit, tree, *, base, repository, stream, run=_run, retest=False, n
         recorded = record_evidence(log, clone, base=base, stream=stream, output=path, run=run, now=now)
         if recorded is None:
             raise ReleaseRefusal("the full test-all of " + commit[:12] + " is not green (see " + str(log) + " and "
-                                 + str(path) + "); nothing was released. Fix it on main, commit, and rerun `" + _just("release", _fill("<version>")) + "`.")
+                                 + str(path) + "); nothing was released. Fix it on main, commit, and rerun `" + _just("release") + "`.")
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return path, check_evidence(path, tree, commit, groups)
 
 
 @_owner_umask
-def release(version, *, base, repository, stream, run=_run, retest=False, images=True, now=_now):
-    """`just release <version>`: the clean main HEAD, tested in full, built, certified read-only.
+def release(*, base, repository, stream, run=_run, retest=False, images=True, now=_now):
+    """`just release`: the clean main HEAD, tested in full, built, certified read-only, as the version its
+    v12/python/VERSION names (07J, owner 2026-12-19 10:25: the version lives ONLY there; nothing is typed).
 
-    In order: refuse unless `main` is checked out clean and committed; reuse or
+    In order: refuse unless `main` is checked out clean and committed; read and say the version; reuse or
     run a full `just test-all` of exactly that tree and record its evidence;
     build it (or reuse its staged build); package and checksum it into
     releases/<version>/; print the `git tag` command. Never tags or pushes.
     """
-    if version_key(version) is None:
-        raise ReleaseRefusal(repr(version) + " is not a release version; use MAJOR.MINOR.PATCH or "
-                             "MAJOR.MINOR.PATCH-rc.N, e.g. " + _just("release", "12.0.0-rc.1"))
     repository = Path(repository)
     commit = _commit(repository, "HEAD", run=run)
     _main_checks(repository, commit, run=run)
+    # 07J (owner 2026-12-19 10:25): the version is the released commit's VERSION file, and nothing else.
+    version = _version_at(repository, commit, run=run)
+    # 07J item 5 (owner 10:30): DISPLAY ONLY -- the newest release already in the root, never a check on the jump.
+    existing = releases_in(base)
+    print("releasing " + version + " from " + commit + (" (newest release: " + existing[-1][0] + ")" if existing
+                                                        else " (first release)"), file=stream)
     tree = _git(repository, "rev-parse", commit + "^{tree}", run=run)
     places = layout(base)
     target = places["releases"] / version
@@ -926,7 +951,8 @@ def release(version, *, base, repository, stream, run=_run, retest=False, images
             print("tag it (owner): " + _tag_command(repository, version, commit), file=stream)
             return target
         raise ReleaseRefusal(version + " is already released from " + str(held.get("commit")) + "; a version is "
-                             "cut once. Choose the next version: " + _just("release", _fill("<next-version>")))
+                             "cut once. Edit " + build_stamp.VERSION_FILE + " to the next version (" + SCHEME
+                             + "; a re-cut bumps the patch), commit it on main, then run " + _just("release"))
     evidence_path, proof = certify(commit, tree, base=base, repository=repository, stream=stream, run=run,
                                    retest=retest, now=now)
     candidates = [i for i, r in staged_builds(base) if r.get("commit") == commit]
@@ -938,7 +964,9 @@ def release(version, *, base, repository, stream, run=_run, retest=False, images
             continue
         stamp = (record.get("identity") or {}).get("build_stamp") or {}
         # A build from before 04T carries no worker-context, so a release cannot ship one: rebuild.
+        # 07J: and it embeds this version, so the released executable prints it (a pre-07J build does not).
         if record.get("tree") == tree and stamp.get("commit") == commit and stamp.get("dirty") is False \
+                and stamp.get("version") == version \
                 and record.get("worker_context") is not None and record.get("docs") is not None:
             build_id = candidate
             print("reusing  staged build " + build_id, file=stream)
@@ -952,6 +980,11 @@ def release(version, *, base, repository, stream, run=_run, retest=False, images
                                  "cannot ship worker images; release a commit that has " + CONTEXT_WRITER
                                  + ", or build this one with that commit's release tool")
     stamp = (record.get("identity") or {}).get("build_stamp") or {}
+    if stamp.get("version") != version:
+        raise ReleaseRefusal("staged build " + build_id + " embeds version " + repr(stamp.get("version")) + ", not "
+                             + repr(version) + ", so its --version would not print the release; nothing was released. "
+                             "Rebuild this commit with " + _just("build", _fill("<sha>")) + " and rerun "
+                             + _just("release"))
     places["releases"].mkdir(parents=True, exist_ok=True)
     places["work"].mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="release-" + version + "-", dir=places["work"]))
@@ -1142,7 +1175,7 @@ def _target(base, chosen):
         if held.get("schema") != MANIFEST_SCHEMA or held.get("version") != chosen \
                 or _sha256(directory / held["archive"]) != held.get("archive_sha256"):
             raise ReleaseRefusal(str(directory) + " is not a consistent release; re-release it into a fresh root: "
-                                 "BATON_RELEASE_ROOT=<fresh root> " + _just("release", _fill("<version>")) + " with main at "
+                                 "BATON_RELEASE_ROOT=<fresh root> " + _just("release") + " with main at "
                                  + str(held.get("commit")))
         return {"kind": "release", "name": chosen, "directory": directory, "commit": held["commit"],
                 "runtime": held["runtime"], "label": chosen, "serves": held.get("store_schema_versions"),
@@ -1168,7 +1201,7 @@ def _unpack(target, into):
                     raise ReleaseRefusal(str(target["archive"]) + " carries " + member.name + " outside "
                                          + ", ".join(ARCHIVED) + "; "
                                          "re-release it into a fresh root: BATON_RELEASE_ROOT=<fresh root> "
-                                         + _just("release", _fill("<version>")) + " for version " + target["name"] + ", with main at " + target["commit"])
+                                         + _just("release") + " for version " + target["name"] + ", with main at " + target["commit"])
             archive.extractall(into, filter="data")
     else:
         shutil.copytree(target["distro"], distro, symlinks=True)
@@ -1333,7 +1366,7 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
     if target["kind"] == "staged" and channel == "release":
         raise ReleaseRefusal(str(place) + " is a release-channel instance and " + chosen + " is a staged build. "
                              "Certify it first and deploy the version: with main at " + target["commit"]
-                             + ", " + _just("release", _fill("<version>")) + " && " + _form("deploy"))
+                             + ", " + _just("release") + " && " + _form("deploy"))
     from tools import bootstrap, cli_renames, runtime_upgrade
 
     # 01L S6d: AN INTERRUPTED UPGRADE IS FINISHED, NOT STATUS-READ. A runtime
@@ -1591,6 +1624,15 @@ def show(found, stream):
 # -- command line ----------------------------------------------------------------
 
 
+TYPED = ("the version comes from v12/python/VERSION; edit it and commit, then run ")
+
+
+def _release_usage(message):
+    """07J: a `release` command line the parser cannot read (e.g. `-1.0.0`, read as an option) refuses with the
+    runnable fix rather than bare usage."""
+    raise ReleaseRefusal("the release command line was not understood (" + message + "); " + TYPED + _just("release"))
+
+
 def main(argv=None, *, stream=sys.stdout, run=_run, environ=None):
     parser = argparse.ArgumentParser(prog="release", description=__doc__.splitlines()[0], allow_abbrev=False)
     parser.add_argument("--root", default=None, help="release root; default $" + ROOT_ENV + " or ~/opt/baton")
@@ -1600,7 +1642,13 @@ def main(argv=None, *, stream=sys.stdout, run=_run, environ=None):
     making.add_argument("--repository", default=None)
     making.add_argument("--no-images", action="store_true", help="skip the worker image builds")
     certifying = verbs.add_parser("release", allow_abbrev=False)
-    certifying.add_argument("version")
+    certifying.error = _release_usage
+    # An unknown flag after `release` is reported by the top-level parser; it refuses the same way.
+    words = list(sys.argv[1:] if argv is None else argv)
+    if "release" in words:
+        parser.error = _release_usage
+    # 07J: NO version operand. A leading non-flag word is collected only to be refused (`TYPED`).
+    certifying.add_argument("typed", nargs="*", help=argparse.SUPPRESS)
     certifying.add_argument("--repository", default=None)
     certifying.add_argument("--retest", action="store_true", help="rerun test-all even if green evidence exists")
     certifying.add_argument("--no-images", action="store_true", help="skip the worker image builds")
@@ -1620,7 +1668,11 @@ def main(argv=None, *, stream=sys.stdout, run=_run, environ=None):
         # 061 round 6b: the recipe passes where the operator typed the command, and a relative release root is
         # resolved there, once.
         naming.add_argument("--where", default=None, help="the directory the command was typed in")
-    taken = parser.parse_args(argv)
+    try:
+        taken = parser.parse_args(argv)
+    except ReleaseRefusal as refusal:
+        print("refused: " + str(refusal), file=sys.stderr)
+        return 2
     base = root(taken.root, environ, taken.where)
     from tools import build_stamp
 
@@ -1628,12 +1680,16 @@ def main(argv=None, *, stream=sys.stdout, run=_run, environ=None):
         found = taken.repository or build_stamp.checkout()
         if not found:
             raise ReleaseRefusal("no repository containing v12/justfile was found; name it with --repository")
-        return Path(found)
+        # 06I: a relative --repository is resolved once, against where the command was typed (--where), by its real
+        # path, so `link/..` cannot name another repository.
+        return Path(os.path.realpath(os.path.join(taken.where or os.getcwd(), found)))
     try:
         if taken.verb == "build":
             build(taken.sha, base=base, repository=repository(), stream=stream, run=run, images=not taken.no_images)
         elif taken.verb == "release":
-            release(taken.version, base=base, repository=repository(), stream=stream, run=run,
+            if taken.typed:
+                raise ReleaseRefusal(repr(" ".join(taken.typed)) + " was typed, but " + TYPED + _just("release"))
+            release(base=base, repository=repository(), stream=stream, run=run,
                     retest=taken.retest, images=not taken.no_images)
         elif taken.verb == "deploy":
             deploy(taken.instance, taken.target, base=base, stream=stream, run=run, environ=environ)

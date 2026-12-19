@@ -74,13 +74,14 @@ A JSON document at `${XDG_CONFIG_HOME:-$HOME/.config}/baton/provider-checks.json
 ```json
 {
   "accounts": [
-    {"provider": "codex", "label": "codex-pushcoin", "home": "~/.config/baton/broker/codex-pushcoin"},
-    {"provider": "claude", "label": "claude-interactive", "home": "~/.claude", "mode": "live"}
+    {"provider": "codex", "label": "codex-pushcoin", "home": "/home/you/.config/baton/broker/codex-pushcoin"},
+    {"provider": "claude", "label": "claude-interactive", "home": "/home/you/.claude", "mode": "live"}
   ]
 }
 ```
 
-`home` accepts an absolute path or `~/...` (a literal path, not shell code);
+`home` is an absolute path (resolved to its real path). Baton never expands `~`
+(06I, owner 2026-12-19): a home that holds one is refused, naming your home directory;
 omitted homes mean `$HOME/.codex` / `$HOME/.claude` and do not inherit
 `CODEX_HOME` or `CLAUDE_CONFIG_DIR`. Do not put credentials in this file.
 

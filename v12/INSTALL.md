@@ -215,7 +215,14 @@ broker root (`~/.config/baton/broker` by default), and the broker hands workers
 short-lived access tokens only. An instance registers the accounts it uses in
 its credential-source registry (`$instance_dir/config/credential-sources.json`);
 `account add` writes it, so never edit it by hand. Account names are
-`claude-<label>` or `codex-<label>`. First see what exists:
+`claude-<label>` or `codex-<label>`.
+
+The broker holds provider accounts and their logins only, and it is shared:
+instances that share an account share its usage limits and credits, while
+models, reasoning levels, workers and cost tiers (the instance's
+`config/model-catalog.json` overlay) are set per instance.
+
+First see what exists:
 
 ```sh
 "$baton" account list --instance "$selector"
@@ -240,7 +247,9 @@ A `claude-*` account runs `claude auth login`; a `codex-*` account runs
 the CLI asks.
 
 **(b) A broker already exists** in `~/.config/baton/broker` (another instance on
-this machine uses it). Do not create a second root, and do not copy any
+this machine uses it). A second instance on the same machine, run by the same
+user, reuses that existing broker: never recreate it, move it or copy it. Do not
+create a second root, and do not copy any
 `.credentials.json` or `auth.json`. Register each existing account you want with
 the same command, naming the account exactly as `account list` printed it:
 
@@ -322,6 +331,102 @@ override or extend the release catalog by pattern (tier, family, model,
 `fitted_for`, new models). Then rerun
 `pool add-worker`; for workers already configured, run
 `baton-v12-stack pool refresh --instance I` and restart the stack.
+
+## A team's own worker image (toolchain)
+
+The release's worker images carry the provider CLI, Baton's adapter, git and
+Debian's `python3`, and nothing project-specific. If your Jobs need a compiler,
+language packages or other tools, build your own image ON TOP of the release's
+provider image and switch your workers to it (owner ruling 2026-12-18: each
+team owns its toolchain). Skip this section if the release's image is enough.
+
+Read the release image's `reference` and `cli_build` for the provider your
+workers use from the image record `pool install-images` wrote:
+
+```sh
+provider=claude                                  # or codex
+base_ref=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["providers"][sys.argv[2]]["reference"])' \
+  "$image_state/worker-images.json" "$provider")
+cli_build=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["providers"][sys.argv[2]]["cli_build"])' \
+  "$image_state/worker-images.json" "$provider")
+team_image_dir="$HOME/baton/team-images/$project-$provider"   # one per project: teams sharing this user never overwrite each other's
+mkdir -p "$team_image_dir"
+```
+
+Write `"$team_image_dir/Dockerfile"`, adding your tools where shown:
+
+```dockerfile
+ARG BASE
+FROM ${BASE}
+USER root
+RUN apt-get update \
+    && apt-get install --no-install-recommends -y build-essential \
+    && rm -rf /var/lib/apt/lists/*
+# ... your compiler, packages and other tools ...
+USER 65532:65532
+LABEL org.opencontainers.image.title="<project>-<provider>" \
+      org.opencontainers.image.source="<your repository>"
+```
+
+Keep what Baton's layer set up: end as `USER 65532:65532`, leave the
+`ENTRYPOINT`, the `ENV` and everything under `/opt/baton` alone, and do not
+reinstall or upgrade the provider CLI. `pool upgrade-image` compares the
+image's adapter and entrypoint with the release's `worker-context/` and runs the
+CLI's version command, so a changed layer is refused. Install everything the
+work needs at build time: a Run cannot count on reaching a package index. Label
+each tool whose faults you would need to trace (for example its version).
+
+Build the image, record the switch, and switch each of the provider's workers
+to it, one `pool upgrade-image` per worker, with the instance stopped
+(`"$baton" instance stop --instance "$selector"` if it is serving). The block
+runs in a subshell that stops at the first failure, so a failed build or a
+refused switch never reaches `pool check`. The next `instance start` runs the
+workers on the new image:
+
+```sh
+team_tag=1                                      # a new tag for every rebuild
+plan="$team_image_dir/switch-$team_tag.plan"    # the switch's operands, recorded once
+(
+  set -e
+  if [ ! -e "$plan" ]; then
+    docker build --build-arg BASE="$base_ref" -t "$project-$provider:$team_tag" "$team_image_dir"
+    next_image=$(docker image inspect --format '{{.Id}}' "$project-$provider:$team_tag")
+    rm -f -- "$plan.new"
+    for worker in claude-team-impl claude-team-review; do
+      current_image=$(python3 -c 'import json,sys; print(next(w["deployment"]["image_digest"] for w in json.load(open(sys.argv[1]))["workers"] if w["worker_id"] == sys.argv[2]))' \
+        "$instance_dir/deployment.json" "$worker")
+      printf '%s %s %s %s\n' "$worker" "$current_image" "$next_image" "$cli_build" >> "$plan.new"
+    done
+    mv -f "$plan.new" "$plan"
+  fi
+  while read -r worker from_image image build <&3; do
+    [ -e "$plan.$worker.done" ] && continue       # switched on an earlier paste
+    "$baton" pool upgrade-image --instance "$selector" --worker-id "$worker" \
+      --from-image "$from_image" --image "$image" --cli-build "$build" \
+      --source "$release_dir/worker-context"
+    touch "$plan.$worker.done"
+  done 3< "$plan"
+  "$baton" pool check --instance "$selector"
+)
+```
+
+List your own worker names in the loop (`pool check` prints them). The plan
+file holds each worker's image before the switch, the new image's ID and the
+CLI build, read once, before any worker is switched. **If the block stops** (a
+failed build, a refused switch, an interrupted command), fix what its last
+message names and paste the same block again with the same `team_tag`. It
+skips the build and replays the recorded plan from the first worker not yet
+switched: each switch that succeeds leaves `$plan.<worker>.done`, and a worker
+with one is skipped. The interrupted worker is retried with its original
+operands, which resumes its pending selection (or reports `unchanged` if it had
+finished before its marker was written); the workers after it follow. Rereading
+a worker's current image, or switching a finished worker while another's
+switch is pending, would be refused, so never delete or edit the plan or its
+markers to retry. A failed build records no plan. A worker added later
+with `pool add-worker` starts on the release's image; it, and a rebuilt team
+image, take a new `team_tag` (so a new plan, read from the images the workers
+run then) and the same block. A later Baton release brings a new
+provider image: rebuild on its `reference` and switch again.
 
 ## Register the project and create the first Run
 

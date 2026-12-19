@@ -21,6 +21,20 @@ class RetainedProviderHome(unittest.TestCase):
     def acquire(self, **changes):
         return homes.acquire(str(self.root), **dict(self.selection, **changes))
 
+    def test_baton_derived_placement_is_decided_as_given_a_linked_default_home_included(self):
+        """06I round 5 (owner scope cut): Baton's own derived paths keep their base behaviour. The default `~/.claude`
+        that single_worker excludes, when it is a symlink INTO job-work, is the path as named -- outside job-work --
+        and placement is accepted exactly as on base; the returned root is the root as given."""
+        home = Path(self.temp.name) / "home"
+        home.mkdir()
+        (self.root / "linked").mkdir(parents=True)
+        (home / ".claude").symlink_to(self.root / "linked")
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            excluded = [os.path.expanduser("~/.claude"), os.path.expanduser("~/.codex")]
+        self.assertEqual(homes.check_placement(str(self.root), excluded), str(self.root))
+        with self.assertRaises(homes.HomeRefusal):
+            homes.check_placement(str(self.root), [str(self.root / "linked")])
+
     def test_31_same_job_worker_restart_and_distinct_worker(self):
         one = self.acquire()
         self.assertEqual(one, self.acquire())

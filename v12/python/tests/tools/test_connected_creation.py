@@ -842,7 +842,9 @@ class TheReusableInstanceServesDefinedJobs(ConnectedCreationCase):
                 checkout=self.checkout,
                 # M385234: the native path selects the image's marker; the
                 # verb writes nothing without an explicit selection.
-                verifier_layout=source_boundary.image_layout_marker())
+                verifier_layout=source_boundary.image_layout_marker(),
+                provider_selection=dict(provider="claude", requested_model="claude-opus-5-5", reported_identity="claude-opus-5-5",
+                                        cli_build="2.1.247", reasoning_level="medium"))
             manifest = answer["worker"]["deployment"]["input_manifest"]
             # PROVENANCE IS THIS INSTANCE'S (review 2026-11-19T06-06-42Z).
             self.assertEqual(manifest["record_binding"]["path"], record_path)
@@ -1169,6 +1171,9 @@ class TheReusableInstanceComposesHandoffCapableWorkers(
                 "--image-reference", "baton-v12-worker:test",
                 "--image-digest", self.config["image_digest"],
                 "--cli-build", "2.1.247", "--network", self.config["network"],
+                # 06D: every ordinary worker names its model and level.
+                "--provider", "claude", "--requested-model", "claude-sonnet-5-5",
+                "--reported-identity", "claude-sonnet-5-5", "--reasoning-level", "medium",
                 "--credential-sources",
                 os.path.join(self.root, "credential-sources.json"),
                 "--credential", "claude=operator-file:w202663-development",
@@ -1236,8 +1241,9 @@ class TheReusableInstanceComposesHandoffCapableWorkers(
                 ["proposal", "findings", "logs", "handoff", "response"])
             self.assertTrue(all(one["required"] is False
                                 for one in manifest["outputs"]))
+            # 06D: a provider worker (model and level named) is the provider schema.
             self.assertEqual(worker["deployment"]["schema"],
-                             "baton.v12.single-worker-deployment/6")
+                             "baton.v12.single-worker-deployment/7")
             workers.append(worker)
         self.assertNotEqual(
             workers[0]["deployment"]["input_manifest"]["role_instructions_digest"],

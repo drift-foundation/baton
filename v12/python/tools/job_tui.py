@@ -36,7 +36,7 @@ from baton_v12.job_manager import project_views, work_views, job_archive
 
 __all__ = ["MIN_ROWS", "MIN_COLUMNS", "INTERVAL_SECONDS", "BLINK_SECONDS",
            "DECISION_NEEDED", "ABSENT", "PAGES", "State", "View", "Frame", "Session",
-           "view_of", "settle", "step", "frame", "command", "row_attribute", "key_name",
+           "view_of", "job_identity", "settle", "step", "frame", "command", "row_attribute", "key_name",
            "Command", "COMMANDS", "BINDINGS", "EVERYWHERE", "HELP_PAGE", "complete", "main"]
 
 # Below this the two screens cannot say anything useful; the program says so
@@ -53,7 +53,9 @@ DECISION_NEEDED = "DECISION"
 # W00P (porting v11 W33/W105/W336): how long a true headline transition keeps
 # its whole visible index row blinking, in ELAPSED seconds of the session's
 # own clock — not refresh ticks, so the cue expires without input, another
-# key, or an extra store read.
+# key, or an extra store read. 07I: the cue follows the Job (its work id), not
+# a row key; a change of its headline, live labels or archive state arms it,
+# and a Job just archived keeps its row (ARCHIVED) for it.
 BLINK_SECONDS = 3.0
 ABSENT = " — not in the current snapshot"
 
@@ -134,6 +136,7 @@ class State:
     draft: str = ""
     message: str = ""           # one command-line answer (unknown command, Tab's candidates); any key clears it
     quit: bool = False
+    version: str = ""           # 07J: `stack_command.version_line()`, read once at start; it ends every page title
 
 
 @dataclasses.dataclass(frozen=True)
@@ -168,7 +171,7 @@ class Frame:
     selected: object            # index into `lines` of the selected row, or None
     state: State                # the state with its scroll offset as painted
     highlights: tuple = ()      # (row, start, end), rendered search occurrences
-    blinking: tuple = ()        # indices into `lines` of index rows whose Job's headline just changed
+    blinking: tuple = ()        # indices into `lines` of index rows whose Job's headline, labels or archive state just changed
 
 
 def view_of(snapshot, project=None, archive="visible"):
@@ -229,6 +232,16 @@ def view_of(snapshot, project=None, archive="visible"):
         + tuple((work_views.identity(works[job_archive.run_work(job)]), job.get('job_id')) for job in rows  # 07D: reopened -> its host Run row
                 if (job.get('host') or {}).get('run') and job_archive.run_work(job) in works)
     return View(jobs=tuple(jobs), transitions=transitions, document=snapshot.document, observed_at=getattr(snapshot, "observed_at", None))
+
+
+def job_identity(one):
+    """07I: the Job a row shows, stable while its row key changes (a host Run
+    opened or ended, another Run selected, an archive): its work id; a Run
+    with no Job is its own identity."""
+    key, seen, record = one
+    if isinstance(key, tuple):
+        return key[1]
+    return job_archive.run_work(record) or seen.get("work_id") or key
 
 
 def label_view(view, expression):
@@ -488,11 +501,43 @@ def _help_height(rows, spare):
     return rows - 4 + spare if rows >= MIN_ROWS else max(1, rows - 1)
 
 
+def _version_rungs(line):
+    """The version line, then shorter WHOLE forms of it: the commit's detail goes
+    first (`, dirty`), then the commit, and the version number goes last.
+
+        baton 12.<release>.<patch> (3c0dd082, dirty)
+        baton 12.<release>.<patch> (3c0dd082)
+        baton 12.<release>.<patch>
+    """
+    head, _, rest = line.partition(" (")
+    rungs = [line]
+    if rest and "," in rest:
+        rungs.append(head + " (" + rest.split(",", 1)[0] + ")")
+    if rest:
+        rungs.append(head)
+    return rungs
+
+
+def _titled(state, title, columns):
+    """07J: EVERY page title ends with what `--version` prints (read once at
+    start). THE PAGE'S OWN TITLE IS NEVER CUT FOR IT (V3): the version line is
+    added only in a whole form that fits -- the full line, else without the
+    commit's detail, else without the commit, else not at all. A title longer
+    than the terminal is cut. A pure test that read no version paints the
+    title alone. MEASURED IN DISPLAY CELLS (`cells`), as `paint` fits each line:
+    a wide character takes two, so a title is never fitted by characters and
+    then cut by cells."""
+    for rung in (_version_rungs(state.version) if state.version else ()):
+        if cells(title) + 3 + cells(rung) <= columns:
+            return title + " | " + rung
+    return title if cells(title) <= columns else fit_cells(title, max(0, columns - 1)) + "…"
+
+
 def _help_frame(state, saying, rows, columns):
     """067: the help page. It needs no snapshot, no Job and no usable filter,
     so it is painted in every state and at every size."""
     title = "Baton v12 Help | " + (":" + state.help_topic if state.help_topic else "commands and keys")
-    head = [_cut(title, columns)] + saying + [""] if rows >= MIN_ROWS else []
+    head = [_titled(state, title, columns)] + saying + [""] if rows >= MIN_ROWS else []
     details = _help_lines(state, columns)
     height = _help_height(rows, 0 if saying else 1)
     top = max(0, min(state.help_line, len(details) - height))
@@ -1373,8 +1418,9 @@ def _worker_lines(document, columns):
 def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()):
     """The whole screen as text. Pure: the same inputs paint the same lines.
 
-    `blink` holds the full Job UUIDs whose headline transition is still
-    within `BLINK_SECONDS`; their visible index rows land in `Frame.blinking`.
+    `blink` holds the Jobs (`job_identity`) whose headline, labels or archive
+    state changed within `BLINK_SECONDS`; whatever visible index row shows
+    such a Job now lands in `Frame.blinking`.
     """
     rows, columns = max(1, rows), max(1, columns)
     said = banner(snapshot, now, wall_now)
@@ -1391,15 +1437,15 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
             return _composed([small], "", state, rows, columns)
         return Frame(tuple([small] + [""] * (rows - 1)), None, state)
     if snapshot.document is None and snapshot.failure in (None, "not read yet"):
-        return _composed(["Baton v12 Jobs", "Loading first snapshot…"], LIST_KEYS, state, rows, columns)
+        return _composed([_titled(state, "Baton v12 Jobs", columns), "Loading first snapshot…"], LIST_KEYS, state, rows, columns)
     if view is None:
         view = label_view(view_of(snapshot, state.project, state.archive), state.labels)
     state = settle(state, view)
     if view.failure:
-        return _composed(["Project filter unavailable"] + saying + [_cut(view.failure, columns)], LIST_KEYS, state, rows, columns)
+        return _composed([_titled(state, "Project filter unavailable", columns)] + saying + [_cut(view.failure, columns)], LIST_KEYS, state, rows, columns)
     if state.screen == THREAD:
         held = view.job(state.job_id)
-        head = [_cut("Main inbox | " + str(state.job_id), columns)] + saying + [
+        head = [_titled(state, "Main inbox | " + str(state.job_id), columns)] + saying + [
                 _cut("Read only; no acknowledgement. Use CLI to reply.", columns)]
         details = _thread_lines(view, columns) if held else [str(state.job_id) + ABSENT]
         height = rows - len(head) - 1
@@ -1411,7 +1457,7 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
         # 03T: read-only, from the same published snapshot the list reads.
         worker_line = job_observation.worker_header(snapshot.document or {})
         role_line = job_observation.worker_role_line(snapshot.document or {})
-        head = [_cut("Baton v12 Workers" + ((" | " + worker_line) if worker_line else ""), columns)] \
+        head = [_titled(state, "Baton v12 Workers" + ((" | " + worker_line) if worker_line else ""), columns)] \
             + ([_cut(role_line, columns)] if role_line else []) + saying + [""]
         # 05S round 3 (S3): every temp-space notice WHOLE, wrapped and never
         # cut, above the workers whose space it is; the page scrolls.
@@ -1426,11 +1472,12 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
         # S5: every row is one Job; backlog rows have no Run in this snapshot.
         count = len(view.jobs)
         work_count = sum(isinstance(one[0], tuple) for one in view.jobs)
-        head = [_cut("Baton v12 Jobs   %d Job%s · %d need%s a decision"
-                     % (count, "" if count == 1 else "s", waiting, "s" if waiting == 1 else ""), columns),
-                *saying, _cut(project_views.filter_label(snapshot.document or {}, state.project) + "; Jobs: " + state.archive, columns)]
+        title = ("Baton v12 Jobs   %d Job%s · %d need%s a decision"
+                 % (count, "" if count == 1 else "s", waiting, "s" if waiting == 1 else ""))
         if work_count or 'work_read' in (snapshot.document or {}):
-            head[0] = _cut(head[0] + ' · %d without a Run' % work_count, columns)
+            title += ' · %d without a Run' % work_count
+        head = [_titled(state, title, columns),
+                *saying, _cut(project_views.filter_label(snapshot.document or {}, state.project) + "; Jobs: " + state.archive, columns)]
         head[-1] = _cut(head[-1] + '; ' + work_views.availability(snapshot.document or {}), columns)
         from baton_v12.job_manager.admission_drain import summary
         admission = job_observation.admission_header(snapshot.document or {}, summary(snapshot.document or {}))
@@ -1465,9 +1512,10 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
         # armed Jobs' line indices follow from the block lengths alone. Only a
         # row the snapshot still has can carry the cue; the ABSENT line has no
         # status to have changed.
-        pulsing, line_at, present = [], 0, {one[0] for one in view.jobs}
+        pulsing, line_at = [], 0
+        present = {one[0] for one in view.jobs if job_identity(one) in blink}
         for index, job_id in enumerate(_entries(view.ids(), state.job_id, state.job_at)):
-            if job_id in blink and job_id in present:
+            if job_id in present:
                 pulsing.extend(range(line_at, line_at + len(blocks[index])))
             line_at += len(blocks[index])
         if not blocks:
@@ -1479,12 +1527,12 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
     else:
         held = view.job(state.job_id)
         if held is None:
-            head = [_cut(str(state.job_id) + ABSENT, columns)] + saying + [""]
+            head = [_titled(state, str(state.job_id) + ABSENT, columns)] + saying + [""]
             body, at, top, keys = [], None, 0, ABSENT_KEYS
         elif held[1].get('kind') == 'work':
             seen = held[1]
             front = (seen.get('work_display') + ' ') if seen.get('work_display') else ''
-            head = [_cut(front + seen['job_name'] + ' | ' + seen['project_name'] + ' | ' + seen['team_name'] + '   ' + seen['headline'], columns)] + saying
+            head = [_titled(state, front + seen['job_name'] + ' | ' + seen['project_name'] + ' | ' + seen['team_name'] + '   ' + seen['headline'], columns)] + saying
             height = rows - len(head) - 1
             # 05N: the progress status and the live labels follow the Job ID and name.
             details = _work_details(view, held, columns)
@@ -1494,7 +1542,7 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
         else:
             seen, job = held[1], held[2]
             front = (seen.get("work_display") + " ") if seen.get("work_display") else ""
-            head = [_cut(front + seen["job_name"] + " | " + seen["project_name"] + "   " + job_observation.tui_job_headline(seen["labelled_headline"]), columns)] + saying
+            head = [_titled(state, front + seen["job_name"] + " | " + seen["project_name"] + "   " + job_observation.tui_job_headline(seen["labelled_headline"]), columns)] + saying
             if seen["headline_reason"]:
                 head.append(_cut("  " + seen["headline_reason"], columns))
             head.append(_cut("  " + seen["summary"] + " · Run age "
@@ -1623,13 +1671,13 @@ def _refresh(viewer, previous, results, thread_source=None, thread_job=None):
 class Session:
     """UI-owned navigation and completed displays, with one background read."""
 
-    def __init__(self, source, *, clock=time.monotonic, wall=time.time, interval=INTERVAL_SECONDS, project=None, archive="visible", max_snapshot_bytes=job_viewer.MAX_SNAPSHOT_BYTES):
+    def __init__(self, source, *, clock=time.monotonic, wall=time.time, interval=INTERVAL_SECONDS, project=None, archive="visible", max_snapshot_bytes=job_viewer.MAX_SNAPSHOT_BYTES, version=""):
         self.thread_source = getattr(source, "read_thread", None)
         self.interval = job_viewer.checked_interval(interval)
         self.viewer = job_viewer.JobViewer(source, clock=clock, wall=wall, interval=self.interval,
                                            sleeper=lambda seconds: None, max_snapshot_bytes=max_snapshot_bytes)
         self.clock, self.wall = clock, wall
-        self.state = State(project=project, archive=archive)
+        self.state = State(project=project, archive=archive, version=version)
         self.read_at = None
         self._display = _Display(self.viewer.snapshot, {})
         self._results = queue.SimpleQueue()
@@ -1644,6 +1692,7 @@ class Session:
         # alone — no key, no repaint budget, no extra store read.
         self.blink_baseline = None
         self.blink_until = {}
+        self.fading = set()         # 07I: Jobs just archived, kept on the visible list while they blink
 
     @property
     def snapshot(self):
@@ -1651,7 +1700,21 @@ class Session:
 
     @property
     def view(self):
-        view = label_view(self._display.view(self.state.project, self.state.archive), self.state.labels)
+        view = self._display.view(self.state.project, self.state.archive)
+        fading = {job for job in self.fading if job in self.blink_until} - {job_identity(one) for one in view.jobs}
+        if fading and self.state.archive == "visible":
+            # 07I: a Job archived since the last reading keeps a row -- the one
+            # the unfiltered list now shows for it, saying ARCHIVED, in that
+            # list's place -- until its blink expires.
+            every = self._display.view(self.state.project, "all")
+            order = {one[0]: index for index, one in enumerate(every.jobs)}
+            jobs = list(view.jobs) + [one for one in every.jobs if job_identity(one) in fading]
+            # The unfiltered list's transitions come too (the visible list's
+            # own still win), so a selection on the Job's former row follows
+            # it to the retained row (review r2).
+            view = dataclasses.replace(view, jobs=tuple(sorted(jobs, key=lambda one: order.get(one[0], len(order)))),
+                                       transitions=every.transitions + view.transitions)
+        view = label_view(view, self.state.labels)
         if self.state.screen == THREAD and self._display.thread_job == self.state.job_id:
             return dataclasses.replace(view, thread=self._display.thread, thread_failure=self._display.thread_failure)
         return view
@@ -1695,17 +1758,22 @@ class Session:
             # armed cue may survive the re-baseline.
             self.blink_baseline = None
             self.blink_until = {}
+            self.fading = set()
             return
-        held = {key: job_observation.index_status(record, seen)[0]
-                for key, seen, record in self._display.view(None, "all").jobs
-                if not isinstance(key, tuple)}
+        # 07I: every Job by its stable identity (never the row key, which
+        # changes with its current Run): the headline, live labels (what the
+        # row shows) and archive state of whatever row shows it now.
+        held = {job_identity(one): (job_observation.index_status(one[2], one[1])[0], tuple(_row_labels(one[1], one[2])), bool(one[2].get("archived")))
+                for one in self._display.view(None, "all").jobs}
         if self.blink_baseline is None:
             self.blink_baseline = held
             return
         now = self.clock()
-        for job_id, headline in held.items():
-            if job_id in self.blink_baseline and self.blink_baseline[job_id] != headline:
+        for job_id, facts in held.items():
+            if job_id in self.blink_baseline and self.blink_baseline[job_id] != facts:
                 self.blink_until[job_id] = now + BLINK_SECONDS
+                if facts[2] and not self.blink_baseline[job_id][2]:
+                    self.fading.add(job_id)
         self.blink_baseline.update(held)
 
     def close(self):
@@ -1776,6 +1844,7 @@ class Session:
             # W00P: expiry is elapsed time at the paint boundary — nothing to
             # press, nothing to read again.
             self.blink_until = {key: until for key, until in self.blink_until.items() if until > now}
+        self.fading &= set(self.blink_until)
         painted = frame(self.state, self.snapshot, now, self.wall(), rows, columns, view=self.view,
                         blink=self.blink_until)
         self.state, self.rows, self.columns = painted.state, rows, columns
@@ -1874,7 +1943,10 @@ def run(place, *, interval=INTERVAL_SECONDS, source=None, project=None, archive=
     """The curses loop: read keys, call the pure parts, paint. Returns the exit code."""
     import curses
 
-    session = Session(source_from(place, max_snapshot_bytes=max_snapshot_bytes) if source is None else source, interval=interval, project=project, archive=archive, max_snapshot_bytes=max_snapshot_bytes)
+    from tools import stack_command
+
+    # 07J: every page title ends with exactly what `--version` prints, read once here.
+    session = Session(source_from(place, max_snapshot_bytes=max_snapshot_bytes) if source is None else source, interval=interval, project=project, archive=archive, max_snapshot_bytes=max_snapshot_bytes, version=stack_command.version_line())
 
     def signalled(number, _frame):
         raise _Signalled(number)

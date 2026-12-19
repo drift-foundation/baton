@@ -325,7 +325,7 @@ def _required_workers(store):
     return [rows[key] for key in sorted(rows)]
 
 
-def activate_pool(store, document, resolved_principals):
+def activate_pool(store, document, resolved_principals, operations=None):
     """Activate or reattach one immutable generation.
 
     Repeating the ACTIVE document revalidates every Authority-resolved
@@ -370,13 +370,22 @@ def activate_pool(store, document, resolved_principals):
                     "another canonical principal; attachment refuses rather "
                     "than rewriting capacity identity")
 
+    # 07H: which Runs are terminal (they pin no worker) is read before the
+    # transaction (`run_states` reads stage state, observed through `operations`),
+    # and only when a binding would otherwise strand; a terminal Run stays terminal.
+    from .admission_drain import bound_runs, terminal_runs, validate_pool
+    try:
+        validate_pool(store, pool, principals, frozenset())
+        settled = frozenset()
+    except ContractRefusal:
+        settled = terminal_runs(store, bound_runs(store), operations)
+
     def perform(connection):
         # RE-READ UNDER THE LOCK, because the selection above is a pre-lock
         # observation: another manager may have activated something between
         # that read and this transaction, and the ACTIVE generation is what
         # decides whether this call is a revalidation or a new act.
-        from .admission_drain import validate_pool
-        validate_pool(store, pool, principals)
+        validate_pool(store, pool, principals, settled)
         found = connection.execute(
             "SELECT * FROM pool_generations ORDER BY generation DESC LIMIT 1"
         ).fetchone()
@@ -2263,11 +2272,11 @@ def identity_rank(reviewer, author):
     """The index of the first identity attribute in which `reviewer` differs
     from `author`, else LOWEST_RANK. A known vendor difference ranks first even
     when a model is unknown (a vendor is the provider's, never guessed); past
-    the vendor, an unknown model counts as the same as any author."""
+    the vendor, an unknown model (no catalog family) counts as the same as any author."""
     from .model_catalog import ORDER
     if vendor_differs(reviewer, author):
         return 0
-    if reviewer.get("model") is None or author.get("model") is None:
+    if reviewer.get("family") is None or author.get("family") is None:
         return LOWEST_RANK
     for index, key in enumerate(ORDER):
         if reviewer.get(key) is not None and author.get(key) is not None and reviewer[key] != author[key]:

@@ -30,13 +30,13 @@ sys.path.insert(1, str(_DISTRIBUTION / "src"))
 from tools import instance, release, release_label  # noqa: E402
 from tests.tools import release_fixture  # noqa: E402
 
-VERSION = "12.0.0-rc.1"
+VERSION = release_fixture.FIRST_VERSION        # 07J: fixture data, a numeric release
 
 
 class DeployFixture(release_fixture.Fixture):
     def setUp(self):
         super().setUp()
-        self.released = self.release(VERSION)
+        self.released = self.release()
         self.staged = self.base / "staged" / "snapshots" / json.loads(
             (self.released / "MANIFEST.json").read_text())["staged_build"]
         self.homes = self.top / "instances"
@@ -884,7 +884,9 @@ class TheRecipesTakeAProject(DeployFixture):
         shown = self.shell(line.replace(" build", " --dry-run build"), self.top)       # the printed command IS the build
         self.assertEqual(shown.returncode, 0, shown.stderr)
         self.assertIn("pyinstaller", shown.stderr)
-        self.assertIn('--distpath "build/out"', shown.stderr)
+        # 06I: no OUT is python/build, the directory `bootstrap` installs from; OUT is an argument, never source text.
+        self.assertIn('if [[ -z "$OUT" ]]; then OUT_HERE="$PWD/build"', shown.stderr)
+        self.assertIn('--distpath "$OUT_HERE/out"', shown.stderr)
         # And the directory the refusal names is the one the recipe itself builds and then installs from.
         recipe = self.shell(shlex.join([self.just_program, "--justfile", str(self.JUSTFILE), "--dry-run", "bootstrap", "inputs.json", "fresh"]), self.top)
         self.assertEqual(recipe.returncode, 0, recipe.stderr)
@@ -915,12 +917,14 @@ class TheRecipesTakeAProject(DeployFixture):
         self.assertNotIn(VERSION, done.stdout)
         self.assertFalse((_DISTRIBUTION / "opt-baton").exists() or (_DISTRIBUTION / "~").exists())
         # EVERY recipe that reads the release root says where it was typed.
-        for recipe in (("build", "0123abc"), ("release", "12.9.9"), ("deploy", "acme", "12.9.9"), ("releases",),
+        for recipe in (("build", "0123abc"), ("release",), ("deploy", "acme", "12.9.9"), ("releases",),
                        ("batch-evidence", "log", "checkout"), ("channel", "acme", "dev")):
             shown = self.shell(shlex.join([self.just_program, "--justfile", str(self.JUSTFILE), "--dry-run", *recipe]), self.top)
             self.assertEqual(shown.returncode, 0, shown.stderr)
-            self.assertIn("-m tools.release " + {"batch-evidence": "evidence"}.get(recipe[0], recipe[0]) + " --where '" + str(self.top) + "'",
-                          shown.stderr, recipe)
+            verb = "-m tools.release " + {"batch-evidence": "evidence"}.get(recipe[0], recipe[0]) + " --where "
+            # 06I: build, release and batch-evidence hand it on through the script's own WHERE variable.
+            self.assertTrue(verb + "'" + str(self.top) + "'" in shown.stderr
+                            or (verb + '"$WHERE"' in shown.stderr and "WHERE='" + str(self.top) + "'\n" in shown.stderr), (recipe, shown.stderr))
         self.assertIn("a relative one is read once, as the\ndirectory it names where you typed the command", (self.JUSTFILE.parent / "docs" / "RELEASING.md").read_text())
         # The tool itself: one resolution, of `--root` or the variable, and the verbs are handed the result.
         self.assertEqual(release.root(None, {release.ROOT_ENV: "opt-baton"}, str(self.top)), self.base)
@@ -932,7 +936,7 @@ class TheRecipesTakeAProject(DeployFixture):
             self.assertEqual(release.root(None, {}, str(self.top)), self.top / "home" / "opt" / "baton")
         environ = {release.ROOT_ENV: "opt-baton", release.INSTANCES_ENV: str(self.homes)}
         for verb, argv, owner in (("build", ["build", "--where", str(self.top), "0123abc", "--repository", str(self.top)], "build"),
-                                  ("release", ["release", "--where", str(self.top), "12.9.9", "--repository", str(self.top)], "release"),
+                                  ("release", ["release", "--where", str(self.top), "--repository", str(self.top)], "release"),
                                   ("evidence", ["evidence", "--where", str(self.top), "log", "checkout"], "record_evidence")):
             with mock.patch.object(release, owner, return_value={}) as called:
                 self.assertEqual(release.main(argv, stream=self.stream, run=self.run, environ=environ), 0, verb)
@@ -1490,7 +1494,8 @@ class TheDocumentedUpgradeStopsOnAFailedSnapshot(unittest.TestCase):
         return [(Path(line.split(" ", 1)[0]).name, line.split(" ", 1)[1]) for line in self.asked.read_text().splitlines()] if self.asked.exists() else []
 
     def version(self, block):
-        return block.split("VERSION=")[1].split()[0]
+        # 07J: a living page names the version by its scheme, quoted ('12.<release>.<patch>'), as typed.
+        return block.split("VERSION=")[1].split()[0].strip("'")
 
     def test_the_block_checks_the_name_then_snapshots_then_deploys(self):
         at = self.installed(self.default / "acme")
@@ -1517,7 +1522,7 @@ class TheDocumentedUpgradeStopsOnAFailedSnapshot(unittest.TestCase):
         found = [block for block in re.findall(r"```sh\n(.*?)```", text, re.S) if "replay or verification" in block]
         self.assertEqual(len(found), 1)
         asked = self.pasted(found[0], INSTANCE=at)
-        kept = str(self.default / "acme" / "snapshots" / "2026-12-13-pre-12.0.0-rc.1")
+        kept = str(self.default / "acme" / "snapshots" / "2026-12-13-pre-12.<release>.<patch>")       # 07J: no concrete version
         # 06J r2: one snapshot, named once; pasting the block does not also make an automatically named one.
         self.assertEqual(asked, [(release.COMMAND, "snapshot --instance " + at + "/instance.json --output " + kept + " root="),
                                  (release.COMMAND, "snapshot --instance " + at + "/instance.json --verify " + kept + " root=")])
@@ -1620,7 +1625,7 @@ class ADeployRefusesBeforeStopping(DeployFixture):
     def test_a_staged_build_on_a_release_instance_names_just_release(self):
         place = self.instance(channel="release")
         said = self.refused(place, self.staged.name)
-        self.assertIn("with main at " + self.commit + ", " + self.just("release", "<version>"), said)
+        self.assertIn("with main at " + self.commit + ", " + self.just("release"), said)
         self.assertIn(self.just("deploy", "<project>", "<version|staged-id>"), said)
 
     def test_a_damaged_archive_is_refused_by_its_checksum(self):

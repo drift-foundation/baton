@@ -3,7 +3,8 @@ import json
 from baton_v12 import provider_policy as policy
 from tools import next_run_bindings
 
-SELECTED = dict(provider="claude", requested_model="fixture-selector", reported_identity="fixture-reported", cli_build="2.1.247")
+SELECTED = dict(provider="claude", requested_model="fixture-selector", reported_identity="fixture-reported", cli_build="2.1.247",
+                reasoning_level="medium")  # 06D: every composed worker names its level
 
 
 def identities(**changes):
@@ -11,7 +12,7 @@ def identities(**changes):
     value = next_run_bindings.deployment_identities(image_reference="fixture/image:simulated",
         image_digest="sha256:" + "a" * 64, cli_build=selected["cli_build"], provider_network="bridge",
         runtime_uid=None, turn_seconds=30, verification_seconds=30, implementer_invocations=1,
-        contextual=False, provider_selection=selected)
+        contextual=False, role="implementation", provider_selection=selected)
     return selected, value
 
 

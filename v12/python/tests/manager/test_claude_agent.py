@@ -5607,7 +5607,7 @@ class ClaudeImplementationCapacity(unittest.TestCase):
             # 06K: a Run starts at the catalog's start tier (1) and never rises
             # without an owner nomination, so the added worker is tier 1.
             provider_selection=dict(provider="claude", requested_model="claude-sonnet-5",
-                                    reported_identity="claude-sonnet-5", cli_build="2.1.247"))
+                                    reported_identity="claude-sonnet-5", cli_build="2.1.247", reasoning_level="high"))
         path = os.path.join(case.state, "deployment.json")
         answer = pool.compose(path, into=os.path.join(case.root, "claude-worker.json"), stream=io.StringIO(), **selection)
         self.assertEqual(case.configuration(), before)

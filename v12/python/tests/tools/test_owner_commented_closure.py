@@ -152,6 +152,17 @@ class OwnerCommentedClosure(unittest.TestCase):
         with Authority.open_readonly(self.c.authority_path, expected_authority_uuid=self.c.config['authority_uuid']) as authority:
             return authority.project_work(self.c.work)
 
+    def run_exits(self, err, text):
+        """07H: run every exit the refusal printed, through the installed dispatcher, with
+        `<text>` filled; `(argv, code, stdout, stderr)` per exit."""
+        lines = [line[line.index('baton-v12-stack '):] for line in err.splitlines()[1:] if 'baton-v12-stack ' in line]
+        self.assertTrue(lines, err)
+        ran = []
+        for line in lines:
+            argv = [text if word == '<text>' else word for word in shlex.split(line)][1:]
+            ran.append((argv, *self.job(*argv[1:])))
+        return ran
+
     def test_job_close_refuses_a_live_run_and_names_its_exits(self):
         c = self.c
         c.reconnect()
@@ -159,46 +170,66 @@ class OwnerCommentedClosure(unittest.TestCase):
         c.ops.close()
         code, out, err = self.job_close()
         self.assertEqual((code, out), (2, ''), err)
-        self.assertEqual(len(err.splitlines()), 1, err)
+        # 07H: one refusal line, then each exit as its own command line (argv data); a live Run names
+        # `job cancel J --run R --reason <text>` only.
+        refused, *exits = err.splitlines()
         display = self.display()
-        for text in ('Run ' + JOB + ' is live', 'nothing was done', 'baton-v12-stack job cancel ' + display,
-                     'baton-v12-stack job take-manual-control ' + display):
-            self.assertIn(text, err)
+        for text in ('Run ' + JOB + ' is live', 'nothing was done', 'baton-v12-stack job cancel ' + display + ' --run ' + JOB):
+            self.assertIn(text, refused)
+        self.assertNotIn('take-manual-control', err)
+        self.assertTrue(any(line.endswith("baton-v12-stack job cancel " + display + " --run " + JOB + " --instance "
+                                          + c.places['instance'] + " --reason '<text>'") for line in exits), err)
         self.assertIsNone(owner_closure.receipt_in(c.job._connection, JOB))
         self.assertEqual(self.work_status()['status'], 'open')
+        # The printed exit runs as printed: the cancellation is requested.
+        [(argv, code, out, err)] = self.run_exits(err, 'Not needed')
+        self.assertEqual((argv[:2], code), (['job', 'cancel'], 0), err)
+        from baton_v12.job_manager import cancellation
+        self.assertIsNotNone(cancellation.requests_of(c.job).get(JOB))
 
-    def test_job_close_closes_an_owner_held_run_then_the_job_and_replays(self):
-        from tools import job_command
+    def test_job_close_never_closes_an_owner_held_run_and_its_printed_completion_does(self):
+        """07H (owner ruling 2026-12-19 05:30): a Run the owner holds (take-manual-control) is not live and
+        not terminal; `job close` refuses naming `job complete-run`, and that printed command makes it so."""
         c = self.c
-        self.failed()
-        # `job take-manual-control J` acts on the Job's pinned current Run.
         code, out, err = self.job('take-manual-control', c.work, '--instance', c.places['instance'], '--request-id', 'take')
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)['job_id'], JOB)
         code, out, err = self.job_close()
+        self.assertEqual((code, out), (2, ''), err)
+        self.assertIn('Run ' + JOB + ' is not live and has no final disposition', err)
+        self.assertIsNone(owner_closure.receipt_in(c.job._connection, JOB))
+        self.assertEqual(self.work_status()['status'], 'open')
+        [(argv, code, out, said)] = self.run_exits(err, COMMENT)
+        self.assertEqual((argv[:2], argv[argv.index('--run') + 1], code), (['job', 'complete-run'], JOB, 0), said)
+        completed = owner_closure.receipt_in(c.job._connection, JOB)
+        self.assertEqual((completed['completed'], completed['comment']), (True, COMMENT))
+        code, out, err = self.job_close()
         self.assertEqual(code, 0, err)
         answer = json.loads(out)
-        [closed] = answer['runs']
-        self.assertEqual((closed['run'], closed['run_state']), (JOB, 'held'))
-        self.assertEqual(closed['run_closure']['comment'], COMMENT)
-        self.assertEqual(closed['run_closure']['operation_id'], job_command.run_closure_operation(self.CLOSE_OP, JOB))
-        self.assertEqual(owner_closure.receipt_in(c.job._connection, JOB), closed['run_closure'])
+        self.assertEqual([(one['run'], one['run_state']) for one in answer['runs']], [(JOB, 'ended')])
         work = self.work_status()
         # The outcome is recorded as given: a cancellation is never DONE.
         self.assertEqual((work['status'], work['outcome']), ('closed', 'cancelled'))
-        # The same request replays both steps and changes nothing.
+        # The same request replays and changes nothing.
         operations = list(c.job._connection.execute('SELECT * FROM operations ORDER BY rowid'))
         code, again, err = self.job_close()
         self.assertEqual(code, 0, err)
         again, first = json.loads(again), dict(answer)
         replay, original = again.pop('job_closure'), first.pop('job_closure')
         self.assertEqual((replay.pop('replayed'), original.pop('replayed')), (True, False))
-        # The Run closure replays to the same receipt; the Job closure answers
-        # as a replay of the same operation (its report reads the Work as it is now).
         self.assertEqual(again, first)
-        self.assertEqual(replay.get('operation_id', self.CLOSE_OP), original.get('operation_id', self.CLOSE_OP))
-        self.assertEqual(self.work_status()['status'], 'closed')
+        self.assertEqual(owner_closure.receipt_in(c.job._connection, JOB), completed)
         self.assertEqual(list(c.job._connection.execute('SELECT * FROM operations ORDER BY rowid')), operations)
+
+    def test_job_close_of_a_failed_run_needs_nothing_more(self):
+        """07H: a FAILED Run (observed through the manager) is terminal; `job close` closes the Job and adds no Run closure."""
+        c = self.c
+        self.failed()
+        code, out, err = self.job_close()
+        self.assertEqual(code, 0, err)
+        self.assertEqual([(one['run'], one['run_state']) for one in json.loads(out)['runs']], [(JOB, 'ended')])
+        self.assertIsNone(owner_closure.receipt_in(c.job._connection, JOB))
+        self.assertEqual(self.work_status()['status'], 'closed')
 
     def test_job_close_keeps_an_ended_runs_own_closure(self):
         c = self.c
@@ -493,12 +524,13 @@ class OwnerCommentedClosure(unittest.TestCase):
                          'job close ' + self.display(), "--outcome satisfying --evidence '<commit>'", '--run ' + JOB):
                 self.assertIn(text, err)
         self.assertIsNone(cancellation.requests_of(c.job).get(JOB))
-        # 057: `job close` ends the host Run (its open phase superseded) and closes the held stage Run and the Job.
+        # 057: `job close` ends the host Run (its open phase superseded) and closes the Job; the stage Run
+        # FAILED, so it is terminal and gets no closure of its own (07H: no Run is closed implicitly).
         code, out, err = self.job_close()
         self.assertEqual(code, 0, err)
         from baton_v12.job_manager import host_phases
         self.assertEqual(host_phases.report(c.job, host)['phases'][0]['finish']['outcome'], 'superseded')
-        self.assertIsNotNone(owner_closure.receipt_in(c.job._connection, JOB))
+        self.assertIsNone(owner_closure.receipt_in(c.job._connection, JOB))
         self.assertEqual(self.work_status()['status'], 'closed')
 
     def test_a_job_closure_it_would_refuse_closes_no_run(self):
@@ -584,13 +616,9 @@ class OwnerCommentedClosure(unittest.TestCase):
 
     def test_closed_job_refuses_stale_reservation_and_start_after_restart(self):
         c = self.c
-        self.take()
-        c.select()
+        self.take()  # held: nothing executes and nothing is owed (07H: not live), so the owner may close it
         c.reconnect()
-        held = projection.stage_states(c.job, c.ops)
-        stale = held[JOB + '/implementation']['attempt']
-        self.assertTrue(manual_takeover.allowed(c.job, JOB, stale['attempt_id']))
-        self.assertTrue(projection.owed_acts(c.job, c.ops, held))
+        stale = projection.stage_states(c.job, c.ops)[JOB + '/implementation']['attempt']
         c.ops.close()
         receipt = self.close()
         self.assertEqual(job_control.closed_of(c.job, JOB)['cause'], 'owner-closed')
@@ -604,7 +632,19 @@ class OwnerCommentedClosure(unittest.TestCase):
         self.assertEqual(len(c.engine.starts), 0)
         self.assertEqual(self.close(), receipt)
 
+    def test_closure_refuses_an_owner_selected_phase_that_is_owed(self):
+        """07H: an owner-selected phase is execution still owed, so the Run is live (`run_states`); closing it refuses."""
+        c = self.c
+        self.take()
+        c.select()
+        with self.assertRaisesRegex(ContractRefusal, 'active execution'):
+            self.close()
+        self.assertIsNone(owner_closure.receipt_in(c.job._connection, JOB))
+
     def test_reservation_wins_race_with_closure(self):
+        """SIMULATED pre-lock read: `run_states` answered before the owner's selection (not live); a reservation
+        then lands before the closure's lock, and the closure refuses rather than closing a Run that changed."""
+        from baton_v12.job_manager import admission_drain
         c = self.c
         self.take()
         c.select()
@@ -616,8 +656,9 @@ class OwnerCommentedClosure(unittest.TestCase):
                 scheduler.reserve(c.job, stage)
             return original(operation, kind, signature, perform)
         with Authority.open(c.authority_path, expected_authority_uuid=c.config['authority_uuid']) as authority:
-            with mock.patch.object(c.job, 'transact', side_effect=race):
-                with self.assertRaisesRegex(ContractRefusal, 'active execution|cleanup'):
+            with mock.patch.object(c.job, 'transact', side_effect=race), \
+                    mock.patch.object(admission_drain, 'run_states', return_value={JOB: (False, False, None)}):
+                with self.assertRaisesRegex(ContractRefusal, 'changed while it was being closed'):
                     owner_closure.close(c.job, authority, c.control, JOB, operation_id='close', comment=COMMENT, actor=self.actor)
         self.assertIsNone(owner_closure.receipt_in(c.job._connection, JOB))
         self.assertEqual(scheduler.allocation_of(c.job, stage['attempt_id'])['allocation_state'], 'reserved')
@@ -640,3 +681,154 @@ class OwnerCommentedClosure(unittest.TestCase):
         self.assertEqual(answers[0], answers[1])
         self.assertEqual(self.close(), answers[0])
         self.assertEqual(self.c.job._connection.execute('SELECT count(*) FROM operations WHERE kind=?', (owner_closure.KIND,)).fetchone()[0], 1)
+
+    # -- 07H round 3, item 7: the field case end to end -----------------------
+
+    def cli(self, *argv):
+        """(exit code, stdout, stderr) of one installed command line (`stack_command.cli`)."""
+        import contextlib
+        from tools import stack_command
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = stack_command.cli(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def printed(self, err, verb):
+        """The one runnable `baton-v12-stack job <verb>` line a refusal printed, as argv for the dispatcher."""
+        [line] = [one for one in err.splitlines() if one.startswith('Run exactly as shown: baton-v12-stack job ' + verb)]
+        return shlex.split(line[line.index('baton-v12-stack '):])[1:]
+
+    def test_07h_field_archived_ready_run_completes_finishes_and_frees_its_worker(self):
+        """07H round 3 item 7, the field case (12 closed archived Jobs). The Run reaches READY FOR INTEGRATION
+        through the real owners (a real accepted review verdict, recorded the way review records it). The Job is
+        then closed satisfied-elsewhere and archived as the pre-07H build did: SIMULATED, that build's archive
+        never asked `admission_drain.run_states` (this build refuses it, as asserted first). The candidate's
+        reference is deleted from Baton's line repository. Then, through `stack_command.cli` on the real stores:
+        record-integration refuses naming complete-run -> the printed complete-run -> finish -> `pool check
+        --inputs` and the installed `pool remove-worker` of the Run's reviewer -> manager activation.
+        SIMULATED for the pool step only: the composed fixture was never installed by the installer, so its
+        installer-document validation (`bootstrap.held`) and the installer repeat (`pool_apply._applied`, which
+        writes the amended pool into the instance) are stand-ins, and the identity the installer persists is
+        written with its own `bootstrap.persist_identity`; the pin check is the real `bootstrap.pool_change_faults`
+        over the real stores, which refuses before completion."""
+        import os
+        import subprocess
+        from pathlib import Path
+        from uuid import uuid4
+        from baton_v12.authority import satisfied_elsewhere
+        from baton_v12.job_manager import admission_drain, job_archive
+        from baton_v12.worker_manager import review_cycles
+        from tools import bootstrap, pool_apply, stage_execution
+        c, place = self.c, self.c.places['instance']
+        job = ['--instance', place]
+        with Authority.open_readonly(c.authority_path) as authority:
+            display = authority.work_display_id(c.work)
+        verdict = c.completed_review('accepted')
+        self.assertEqual(json.loads(self.cli('job', 'decisions', c.work, *job)[1])['owner_action'], 'integration-due')
+        self.assertEqual(admission_drain.run_states(c.job, [JOB], admission_drain.observer(c.control)), {JOB: (False, False, None)})
+        # The field state, as the pre-07H build left it: closed satisfied-elsewhere, then archived.
+        with Authority.open(c.authority_path) as authority:
+            authority.session('baton.slaw').close(dict(work_id=c.work, operation_id=str(uuid4()), outcome='satisfied-elsewhere',
+                rationale=satisfied_elsewhere.compose('Delivered on main', 'main-commit', 'b' * 40, c.work)))
+        code, out, err = self.cli('job', 'archive', c.work, *job)
+        self.assertEqual((code, out), (2, ''), err)  # this build: the Run is not terminal
+        self.assertIn('job complete-run', err)
+        with mock.patch.object(admission_drain, 'run_states', side_effect=lambda store, ids, operations=None: {one: (False, True, 'completed') for one in ids}):
+            code, out, err = self.cli('job', 'archive', c.work, *job)  # SIMULATED pre-07H archive
+        self.assertEqual(code, 0, err)
+        with JobStore.open_readonly(c.job_path, authority_uuid=c.config['authority_uuid'], incarnation='read', clock=lambda: fixtures.NOW) as store:
+            self.assertTrue(job_archive.states(store)[c.work]['archived'])
+        self.assert_repeat_archive_refuses(display)
+        # Item 3: finish on the archived closed Job refuses (no historical shortcut), naming complete-run.
+        code, out, err = self.cli('job', 'finish', c.work, *job)
+        self.assertEqual((code, out), (2, ''), err)
+        self.assertIn('baton-v12-stack job complete-run ' + display + ' --run ' + JOB, err)
+        # The candidate's bytes are gone (the field's pruned reference).
+        eligible = review_cycles.integration_checkpoint(c.control, verdict['line_id'])
+        line = review_cycles.line_git(review_cycles.line_of(c.control, verdict['line_id'])['line_path'])
+        subprocess.run(['git', '-C', line, 'update-ref', '-d', eligible['evidence']['reference']], check=True)
+        head = subprocess.run(['git', '-C', c.source, 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
+        branch = subprocess.run(['git', '-C', c.source, 'symbolic-ref', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
+        code, out, err = self.cli('job', 'record-integration', c.work, '--run', JOB, *job, '--candidate', verdict['head_object'],
+                                  '--commit', head, '--repository', c.source, '--reference', branch)
+        self.assertEqual((code, out), (2, ''), err)
+        self.assertIn('the retained candidate reference is unavailable or changed', err)
+        complete = self.printed(err, 'complete-run')
+        # The pool: before completion the Run's reviewer is pinned (real pin check), after it is not.
+        document = dict(json.loads(Path(c.places['deployment']).read_text()), state_root=c.root, owner_participant='baton.slaw')
+        instance.publish(c.places['install_inputs'], document)
+        bootstrap.persist_identity(bootstrap.layout(c.root), c.config['authority_uuid'])  # what the installer persists
+        amended = os.path.join(c.root, 'without-review-worker.json')
+        Path(amended).write_text(json.dumps(dict(document, workers=[w for w in document['workers'] if w['worker_id'] != 'review-worker'])))
+        def installed(held, changed, stream, runner):  # SIMULATED installer repeat: it writes the amended pool
+            instance.publish(held.places['install_inputs'], changed)
+            current = json.loads(Path(held.places['deployment']).read_text())
+            instance.publish(held.places['deployment'], dict(current, workers=changed['workers'], pool_generation=changed['pool_generation']))
+            return 0
+        remove = ['pool', 'remove-worker', 'review-worker', *job, '--request-id', str(uuid4())]
+        with mock.patch.object(bootstrap, 'held', side_effect=lambda given: given), mock.patch.object(pool_apply, '_applied', side_effect=installed):
+            for argv in (['pool', 'check', '--inputs', amended], remove):
+                code, out, err = self.cli(*argv)
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("'review-worker' cannot be removed: it is pinned by " + JOB + '/review', out + err)
+            code, out, err = self.cli(*complete)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(admission_drain.run_states(c.job, [JOB], admission_drain.observer(c.control))[JOB], (False, True, 'completed'))
+            code, out, err = self.cli('job', 'finish', c.work, *job, '--json')
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)['result'], 'already finished and archived')
+            code, out, err = self.cli('pool', 'check', '--inputs', amended)
+            self.assertEqual(code, 0, out + err)
+            code, out, err = self.cli(*remove)
+            self.assertEqual(code, 0, out + err)
+            self.assertIn('removed   review-worker', out + err)
+        configuration = json.loads(Path(c.places['deployment']).read_text())
+        self.assertEqual(sorted(one['worker_id'] for one in configuration['workers']), ['implementation-worker', 'integration-worker'])
+        # The manager's activation over the smaller pool (`scheduler.activate_pool` inside the composition).
+        stage_execution.operations_from(configuration, c.job, c.control, engine_run=c.engine, credential_provider=lambda *_: c.secret,
+                                        clock=lambda: fixtures.NOW, checkout=c.checkout).close()
+
+    # -- 07H round 4 (a): a repeat archive of an archived Job with a non-terminal Run --------
+
+    def assert_repeat_archive_refuses(self, display):
+        """`job archive J` on the already archived Job refuses (never "already archived"), naming the Run and
+        printing `job complete-run`; nothing changes. Answers the printed command's argv with <text> filled."""
+        from baton_v12.job_manager import owner_closure
+        code, out, err = self.cli('job', 'archive', self.c.work, '--instance', self.c.places['instance'])
+        self.assertEqual((code, out), (2, ''), err)
+        self.assertNotIn('already archived', err)
+        self.assertIn('Run ' + JOB, err)
+        self.assertIn('nothing was done', err)
+        [line] = [one for one in err.splitlines() if one.endswith("--message '<text>'") and 'baton-v12-stack job complete-run' in one]
+        argv = shlex.split(line[line.index('baton-v12-stack '):])[1:]
+        self.assertEqual(argv[:5], ['job', 'complete-run', display, '--run', JOB])
+        self.assertIsNone(owner_closure.receipt_in(self.c.job._connection, JOB))
+        return [('Delivered on main at ' + 'b' * 40) if one == '<text>' else one for one in argv]
+
+    def test_07h_repeat_archive_of_an_archived_job_with_a_non_terminal_run_refuses_then_completes(self):
+        """07H round 4 (a). The historical state of the field test (a READY FOR INTEGRATION Run through the real
+        owners; the Job closed, then archived by the pre-07H build: SIMULATED, its archive never asked
+        `run_states`). A repeat `job archive` refuses naming the Run and printing complete-run; the printed
+        command (its <text> filled) succeeds; `job archive` then answers already archived."""
+        from uuid import uuid4
+        from baton_v12.authority import satisfied_elsewhere
+        from baton_v12.job_manager import admission_drain, job_archive
+        c, job = self.c, ['--instance', self.c.places['instance']]
+        with Authority.open_readonly(c.authority_path) as authority:
+            display = authority.work_display_id(c.work)
+        c.completed_review('accepted')
+        with Authority.open(c.authority_path) as authority:
+            authority.session('baton.slaw').close(dict(work_id=c.work, operation_id=str(uuid4()), outcome='satisfied-elsewhere',
+                rationale=satisfied_elsewhere.compose('Delivered on main', 'main-commit', 'b' * 40, c.work)))
+        with mock.patch.object(admission_drain, 'run_states', side_effect=lambda store, ids, operations=None: {one: (False, True, 'completed') for one in ids}):
+            code, out, err = self.cli('job', 'archive', c.work, *job)  # SIMULATED pre-07H archive
+        self.assertEqual(code, 0, err)
+        complete = self.assert_repeat_archive_refuses(display)
+        code, out, err = self.cli(*complete)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(admission_drain.run_states(c.job, [JOB], admission_drain.observer(c.control))[JOB], (False, True, 'completed'))
+        code, out, err = self.cli('job', 'archive', c.work, *job, '--json')
+        self.assertEqual(code, 0, err)
+        self.assertEqual((json.loads(out)['result'], json.loads(out)['archived']), ('already archived', True))
+        with JobStore.open_readonly(c.job_path, authority_uuid=c.config['authority_uuid'], incarnation='read', clock=lambda: fixtures.NOW) as store:
+            self.assertTrue(job_archive.states(store)[c.work]['archived'])

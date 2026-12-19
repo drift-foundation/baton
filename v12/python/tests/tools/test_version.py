@@ -24,15 +24,97 @@ from baton_v12 import version
 from tools import build_stamp
 
 
+FILE = _DISTRIBUTION / "VERSION"
+# 07J V2: example versions are fixture data from the one table; the real version is READ from FILE.
+from tests.tools import release_fixture  # noqa: E402
+E0, E1, _ = release_fixture.EXAMPLES
+
+
+def copies(number, places):
+    """07J V2: every `file:line` that spells `number`, except the example table's own line in release_fixture.py."""
+    found = []
+    for place in places:
+        for at, line in enumerate(Path(place).read_text().splitlines(), 1):
+            if number in line and not (Path(place).name == "release_fixture.py" and line.startswith("EXAMPLES = (")):
+                found.append("%s:%d" % (place, at))
+    return found
+
+
+def guarded():
+    """Every file the V2 guard reads: all Python under src/tools/tests, the metadata, the spec, the justfiles."""
+    places = [p for top in ("src", "tools", "tests") for p in (_DISTRIBUTION / top).rglob("*.py")]
+    return places + [_DISTRIBUTION / "pyproject.toml", _DISTRIBUTION / "packaging" / "stack.spec",
+                     _DISTRIBUTION.parent / "justfile", _DISTRIBUTION / "justfile"]
+
+
+def current():
+    """The real version: FILE through the one file-format rule (07J V4)."""
+    return build_stamp.one_line(FILE.read_text())
+LIVING = ("v12/docs/DESIGN.md", "v12/docs/STACK.md", "v12/INSTALL.md", "docs/EFFECTIVE-BATON.md")
+
+
 class TheVersionIsWrittenOnce(unittest.TestCase):
-    def test_the_module_states_it_and_nothing_else_does(self):
-        self.assertEqual(version.VERSION, "12.0.0")
+    """07J (owner 2026-12-19): the version lives in ONE plain text file, VERSION;
+    every tool embeds it at build and a patch release changes that file only."""
+
+    def test_the_VERSION_file_holds_one_scheme_version(self):
+        from tools import release
+
+        self.assertIsNotNone(current(), FILE.read_text())
+        self.assertIsNotNone(release.NEW.fullmatch(current()), current())      # a new release is numeric (V1)
+        self.assertEqual(build_stamp.version(), current())
+        self.assertEqual(build_stamp.VERSION_FILE, "v12/python/VERSION")
+
+    def test_the_metadata_reads_the_file_and_no_module_repeats_it(self):
         held = (_DISTRIBUTION / "pyproject.toml").read_text()
         self.assertIn('dynamic = ["version"]', held)
-        self.assertIn('version = {attr = "baton_v12.version.VERSION"}', held)
-        # TWO LITERALS ARE TWO ANSWERS. The metadata reads the module rather
-        # than repeating a number that drifts the first time one is edited.
-        self.assertNotIn('version = "12.0.0"', held)
+        self.assertIn('version = {file = "VERSION"}', held)
+        self.assertFalse(hasattr(version, "VERSION"))
+
+    def test_no_code_or_test_hard_codes_the_current_version(self):
+        """07J V2: TWO LITERALS ARE TWO ANSWERS. No source, tool, test, spec,
+        metadata or justfile spells the CURRENT version; a test that needs it
+        reads FILE. The one exception is fixture data: the example table
+        (`release_fixture.EXAMPLES`), whose numbers fixture repositories write
+        into their own VERSION -- so a patch release (a VERSION edit) never has
+        to touch a test."""
+        self.assertEqual(copies(current(), guarded()), [])
+        from tools import release
+        self.assertTrue(all(release.NEW.fullmatch(one) for one in release_fixture.EXAMPLES))
+
+    def test_a_VERSION_bump_breaks_no_test(self):
+        """07J item 2: a patch or release bump is a VERSION edit and nothing else. A fixture distribution's
+        VERSION is bumped (next patch, next release, every fixture example) and the guard runs over the real
+        tree with that number: nothing copies it."""
+        release_number, patch = (int(part) for part in current().split(".")[1:])
+        bumps = ["12.%d.%d" % (release_number, patch + 1), "12.%d.0" % (release_number + 1)] + list(release_fixture.EXAMPLES)
+        with tempfile.TemporaryDirectory(prefix="v12-bump-") as temporary:
+            for bumped in bumps:
+                (Path(temporary) / "VERSION").write_text(bumped + "\n")
+                number = build_stamp.version(temporary)
+                self.assertEqual(number, bumped)
+                with self.subTest(version=number):
+                    self.assertEqual(copies(number, guarded()), [])
+
+    def test_the_guard_sees_a_copy_and_allows_only_the_example_table(self):
+        with tempfile.TemporaryDirectory(prefix="v12-guard-") as temporary:
+            code, fixture = Path(temporary) / "anything.py", Path(temporary) / "release_fixture.py"
+            code.write_text('BANNER = "baton %s"\n' % E0)
+            fixture.write_text('EXAMPLES = ("%s",)\nFIRST = "%s"\n' % (E0, E0))
+            self.assertEqual(copies(E0, [code, fixture]), [str(code) + ":1", str(fixture) + ":2"])
+            self.assertEqual(copies(E1, [code, fixture]), [])
+
+    def test_living_docs_state_the_scheme_and_no_concrete_version(self):
+        import re
+
+        top = _DISTRIBUTION.parents[1]
+        for page in LIVING:
+            held = (top / page).read_text()
+            # The legacy family is named by its pattern (12.0.0-rc.N), never by a member.
+            self.assertIsNone(re.search(r"\b12\.[0-9]+\.[0-9]+\b(?!-rc\.N\b)", held), page)
+        for page in ("v12/docs/DESIGN.md", "v12/docs/STACK.md"):
+            self.assertIn("12.<release>.<patch>", (top / page).read_text(), page)
+            self.assertIn("v12/python/VERSION", (top / page).read_text(), page)
 
     def test_importing_it_reads_nothing(self):
         """`--version` has to answer where the checkout and the repository tool
@@ -45,13 +127,13 @@ class TheVersionIsWrittenOnce(unittest.TestCase):
 class TheBannerSaysWhatIsKnown(unittest.TestCase):
     def test_a_clean_build(self):
         self.assertEqual(
-            version.stated({"commit": "3c0dd08225e1691d", "dirty": False}),
-            "baton 12.0.0 (3c0dd082)")
+            version.stated({"version": E0, "commit": "3c0dd08225e1691d", "dirty": False}),
+            "baton " + E0 + " (3c0dd082)")
 
     def test_a_dirty_build_is_allowed_and_says_so(self):
         self.assertEqual(
-            version.stated({"commit": "3c0dd08225e1691d", "dirty": True}),
-            "baton 12.0.0 (3c0dd082, dirty)")
+            version.stated({"version": E1, "commit": "3c0dd08225e1691d", "dirty": True}),
+            "baton " + E1 + " (3c0dd082, dirty)")
 
     def test_an_unknown_commit_is_not_a_clean_one(self):
         said = version.stated({"commit": None, "detail": "no repository tool"})
@@ -60,8 +142,9 @@ class TheBannerSaysWhatIsKnown(unittest.TestCase):
         self.assertNotIn("dirty", said)
 
     def test_no_stamp_at_all_is_still_unknown_rather_than_clean(self):
-        self.assertEqual(version.stated(None), "baton 12.0.0 (source commit unknown)")
-        self.assertEqual(version.stated({}), "baton 12.0.0 (source commit unknown)")
+        self.assertEqual(version.stated(None), "baton version unknown (source commit unknown)")
+        self.assertEqual(version.stated({}), "baton version unknown (source commit unknown)")
+        self.assertEqual(version.stated({"version": E0}), "baton " + E0 + " (source commit unknown)")
 
     def test_a_known_commit_whose_cleanliness_is_not_is_said_so(self):
         said = version.stated({"commit": "abcdef1234", "dirty": None})
@@ -151,6 +234,16 @@ class TheStampIsCapturedFromTheCheckout(unittest.TestCase):
             self.root,
             runner=self.answering(status='R  a.py -> "v12/python/tools/b.py"\n'))
         self.assertIs(held["dirty"], True)
+
+    def test_the_stamp_embeds_the_VERSION_file(self):
+        """07J: captured at packaging time with the commit, so a bundle prints it."""
+        held = build_stamp.capture(self.root, runner=self.answering())
+        self.assertEqual(held["version"], current())
+        other = self.root / "distribution"
+        other.mkdir()
+        (other / "VERSION").write_text(E1 + "\n")
+        self.assertEqual(build_stamp.version(other), E1)
+        self.assertIsNone(build_stamp.version(self.root / "absent"))
 
     def test_a_clean_tree(self):
         held = build_stamp.capture(self.root, runner=self.answering())
@@ -244,21 +337,47 @@ class TheCommandAnswersWithoutAnythingElse(unittest.TestCase):
 
     def test_it_answers_and_exits_zero(self):
         code, said = self.ran(["--version"],
-                              {"commit": "3c0dd08225e1", "dirty": True})
+                              {"version": E0, "commit": "3c0dd08225e1", "dirty": True})
         self.assertEqual(code, 0)
-        self.assertEqual(said, "baton 12.0.0 (3c0dd082, dirty)")
+        self.assertEqual(said, "baton " + E0 + " (3c0dd082, dirty)")
 
     def test_the_short_form_too(self):
-        code, said = self.ran(["-V"], {"commit": "3c0dd08225e1", "dirty": False})
-        self.assertEqual((code, said), (0, "baton 12.0.0 (3c0dd082)"))
+        code, said = self.ran(["-V"], {"version": E1, "commit": "3c0dd08225e1", "dirty": False})
+        self.assertEqual((code, said), (0, "baton " + E1 + " (3c0dd082)"))
+
+    def test_it_prints_EXACTLY_the_embedded_version(self):
+        """07J: the stamp's version, which the build took from VERSION; a legacy
+        rc name keeps its suffix, and identity reports the same version."""
+        import io
+        import json as reading
+
+        from tools import stack_command
+
+        for embedded in (E0, E1, "12.0.0-rc.13"):
+            code, said = self.ran(["--version"], {"version": embedded, "commit": "08711cb5b0", "dirty": False})
+            self.assertEqual((code, said), (0, "baton " + embedded + " (08711cb5)"))
+        with mock.patch.object(build_stamp, "stamped", lambda: {"version": E1, "commit": "08711cb5b0", "dirty": False}):
+            self.assertEqual(stack_command.version_line(), "baton " + E1 + " (08711cb5)")
+            out, real = io.StringIO(), sys.stdout
+            sys.stdout = out
+            try:
+                stack_command.main(["identity"])
+            finally:
+                sys.stdout = real
+        self.assertEqual(reading.loads(out.getvalue())["version"], E1)
+
+    def test_from_source_it_prints_the_VERSION_file(self):
+        from tools import stack_command
+
+        self.assertTrue(stack_command.version_line().startswith("baton " + current() + " ("))
 
     def test_it_is_answered_BEFORE_the_subcommand_parser(self):
         """It is not one of the subcommands, and must not be reachable only by
         arranging the rest of a command line correctly."""
         code, said = self.ran(["--version", "start", "--instance", "/nowhere"],
-                              {"commit": "abc123def", "dirty": False})
+                              {"version": E0, "commit": "abc123def", "dirty": False})
         self.assertEqual(code, 0)
-        self.assertIn("baton 12.0.0", said)
+        self.assertIn("baton " + E0, said)
 
     def test_it_opens_no_store_reads_no_credential_and_starts_nothing(self):
         import subprocess as watched

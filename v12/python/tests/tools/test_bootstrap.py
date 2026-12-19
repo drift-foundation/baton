@@ -493,7 +493,10 @@ class ARepeatProvisionsTheWorkerSourcesItNames(ValidFixture):
             checkout=self.checkout,
             # M385234: the repeat carries the SELECTING deployment, which is
             # the one the native pilot's images need.
-            verifier_layout=source_boundary.image_layout_marker())["worker"]
+            verifier_layout=source_boundary.image_layout_marker(),
+            # 06D: every worker but publication names its model and level.
+            provider_selection=dict(provider="claude", requested_model="claude-sonnet-5-5",
+                                    reported_identity="claude-sonnet-5-5", cli_build="2.1.247", reasoning_level="medium"))["worker"]
 
     def repeated(self, destination, issued, workers, *extra):
         from tools import instance as instances
@@ -550,12 +553,12 @@ class ARepeatProvisionsTheWorkerSourcesItNames(ValidFixture):
                          ["impl-a", "review-a"])
         # THE SELECTION SURVIVES THE REPEAT, for both roles, as the manager's
         # own generation: the configured deployment is the layout-selecting
-        # `/6` the composer wrote, with the marker intact.
+        # `/7` the composer wrote (06D: a provider worker), with the marker intact.
         from baton_v12.worker_manager import source_boundary
         from tools import single_worker
         for one in configured["workers"]:
             self.assertEqual(one["deployment"]["schema"],
-                             single_worker.LAYOUT_CONFIG_SCHEMA, one["worker_id"])
+                             single_worker.PROVIDER_CONFIG_SCHEMA, one["worker_id"])
             self.assertEqual(one["deployment"]["verifier_layout"],
                              source_boundary.image_layout_marker())
         # THE SAME REPEAT AGAIN CLONES NOTHING, CHANGES NOTHING -- AND STILL

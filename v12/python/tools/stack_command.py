@@ -137,11 +137,12 @@ def _identity(operands):
     import json
     import platform
 
-    from baton_v12 import version as application
     from tools import build_stamp, cli_renames, release_label
 
+    stamp = build_stamp.stamped()
     said = {"command": COMMAND, "frozen": frozen(),
-            "version": application.VERSION,
+            # 07J: the VERSION file's content, embedded in the build stamp.
+            "version": (stamp or {}).get("version"),
             # Job 04A: the release version, "staged <id>" or "dev build",
             # read from the `release.json` beside this executable.
             "release": release_label.stated(release_label.running()),
@@ -149,7 +150,7 @@ def _identity(operands):
             # driving it across versions (a deployed justfile, a deploy, an
             # upgrade's drain and resume) asks rather than guesses.
             "cli_spelling": cli_renames.SPELLING,
-            "build_stamp": build_stamp.stamped(),
+            "build_stamp": stamp,
             "python": platform.python_version(),
             "platform": platform.platform(),
             "machine": platform.machine()}
@@ -315,11 +316,18 @@ def _version():
     opening an instance store, reading a credential or starting a runtime. It
     reads one captured file beside the executable and prints a string.
     """
+    print(version_line())
+    return 0
+
+
+def version_line():
+    """`baton 12.<release>.<patch> (<commit>)`: the VERSION file's content as
+    the build stamp embedded it (07J), with the captured source commit.
+    `--version` and the TUI header both print exactly this."""
     from baton_v12 import version as application
     from tools import build_stamp
 
-    print(application.stated(build_stamp.stamped()))
-    return 0
+    return application.stated(build_stamp.stamped())
 
 
 def main(argv=None):

@@ -66,12 +66,14 @@ real and outside the checkout by the accepted validator.
 """
 from tools import command_errors
 import argparse
+import shlex
 import json
 import os
 from pathlib import Path
 import sys
 
 from tools import bootstrap
+from tools import next_run_bindings
 from tools import single_worker
 from tools import stage_execution
 
@@ -898,6 +900,8 @@ def composed(held, *, worker_id, role, participant, image_reference,
                               "changed.")
     layout = _layout_selection(verifier_layout, legacy_layout)
     from baton_v12.job_manager import research, role_contract
+    # 06D: the one check first, so a role guard never hides its complete template.
+    next_run_bindings.provider_choice(role, provider_selection, PoolRefusal)
     if role == "design" and (provider_selection is None or template_version != role_contract.DESIGN_TEMPLATE_2):
         raise PoolRefusal("a designer requires an explicit provider selection and design-code/2 template")
     if role == "research":
@@ -932,7 +936,7 @@ def composed(held, *, worker_id, role, participant, image_reference,
             turn_seconds=limits["provider_turn"]["seconds"],
             verification_seconds=limits["ordinary_verification"]["seconds"],
             implementer_invocations=1, contextual=False,
-            provider_selection=provider_selection, research=role == "research", design=role == "design")
+            provider_selection=provider_selection, role=role, research=role == "research", design=role == "design")
         identities["runtime_profile"]["resource_bounds"] = resource_bounds
         if provider_selection is not None:
             from baton_v12 import provider_policy
@@ -978,6 +982,10 @@ def composed(held, *, worker_id, role, participant, image_reference,
                                             what="the composed input manifest")
         _no_specimen(manifest)
     except (next_run_bindings.BindingRefusal, Exception) as failure:  # noqa: BLE001
+        if hasattr(failure, "missing"):  # 06D: the one model-and-level check, said as it is
+            refusal = PoolRefusal(str(failure))
+            refusal.missing = failure.missing
+            raise refusal from None
         raise PoolRefusal("the worker could not be composed from this build's "
                           "documents: " + str(failure) + ". Nothing was "
                           "changed.")
@@ -1348,21 +1356,10 @@ def _written_fresh(target, body):
     return str(target)
 
 
-def compose(place, *, into, stream=sys.stdout, admit_into_pool=False, rerun=None,
+def compose(place, *, into, stream=sys.stdout, admit_into_pool=False,
             **selection):
     """Compose, write ONE new file, and only then -- if asked -- admit."""
     chosen = selection.get("provider_selection") or {}
-    if chosen.get("reasoning_level") is not None:
-        # 05Q: a level the release's provider/model facts do not list is
-        # refused before anything is read or written.
-        from baton_v12.job_manager import model_catalog
-        try:
-            model_catalog.check_level(chosen.get("provider"), chosen.get("requested_model"), chosen["reasoning_level"],
-                                      retry=rerun or (lambda good: "--reasoning-level " + good if good
-                                                      else "no --reasoning-level (no complete command can be "
-                                                      "printed: this caller passed no command line)"))
-        except model_catalog.CatalogRefusal as refusal:
-            raise PoolRefusal(str(refusal) + ". Nothing was changed.") from None
     held = read_configuration(place)
     if chosen.get("requested_model"):
         # 05Q (review r3): and the vendor of the entries naming its model
@@ -1411,28 +1408,87 @@ def compose(place, *, into, stream=sys.stdout, admit_into_pool=False, rerun=None
     return dict(answer, written=written)
 
 
-def _with_level(argv, level):
-    """05Q (review r2): this exact `pool` command line with its
-    --reasoning-level replaced by `level` (None: dropped), every word
-    shell-quoted, so a level refusal prints a command that runs as is."""
-    import shlex
-    words, skip = [], False
-    for word in argv:
-        if skip:
-            skip = False
-        elif word == "--reasoning-level":
-            skip = True
-        elif not word.startswith("--reasoning-level="):
-            words.append(word)
-    return "`baton-v12-stack pool " + " ".join(shlex.quote(word) for word in words + (["--reasoning-level", level] if level else [])) + "`"
+def template(words, added=()):
+    """06D: THE ONE builder of every command template this Job prints: the
+    owner's own command (or one `generated` from this command line) in the
+    owner's flag spelling, with the `added` words inserted before any `--`.
+    Returns `(argv, fill)`, `fill` naming each `<placeholder>` to replace."""
+    from tools import cli_renames
+    words = cli_renames.flag_user([str(one) for one in words])
+    at = words.index("--") if "--" in words else len(words)
+    words[at:at] = added
+    return command_errors.installed_argv(words), list(dict.fromkeys(one for one in words if one[:1] + one[-1:] == "<>"))
+
+
+def generated(verb, recorded):
+    """06D: `pool VERB` built from this command line: every flag it requires
+    and every flag naming a recorded value, in parser order; a recorded None
+    is a `<placeholder>`, a list repeats its flag, a switch is True or absent."""
+    choices = next(one for one in command_line()._actions if isinstance(one, argparse._SubParsersAction)).choices
+    words = ["pool", verb]
+    for action in choices[verb]._actions:
+        if action.dest == "help" or not (action.required or action.dest in recorded):
+            continue
+        flag = action.option_strings[0] if action.option_strings else None
+        value = recorded.get(action.dest)
+        if action.nargs == 0:
+            words += [flag] if value else []
+            continue
+        for one in value if type(value) is list else [value]:
+            words += ([flag] if flag else []) + ["<" + (flag or action.dest)[2 if flag else 0:].replace("_", "-") + ">"
+                                                 if one in (None, "") else str(one)]
+    return words
+
+
+def recompose_template(worker, deployment, selector=None):
+    """06D: THE ONE repair of a worker naming no reasoning level: `pool
+    compose-worker` generated from the flags it requires and the operands
+    the worker's document records, plus `--reasoning-level <level>`; then
+    the worker is replaced (remove-worker, add-worker --worker), generated
+    the same way."""
+    held = worker.get("deployment") or {}
+    chosen = (held.get("provider_contract") or {}).get("selection") or {}
+    bounds, manifest = held.get("resource_bounds") or {}, held.get("input_manifest") or {}
+    recorded = {"deployment": deployment, "worker_id": worker.get("worker_id"), "role": worker.get("role"),
+                "participant": worker.get("participant"), "image_reference": None, "image_digest": held.get("image_digest"),
+                **{key: chosen.get(key) for key in ("cli_build", "provider", "requested_model", "reported_identity")},
+                **({"service_tier": chosen["service_tier"]} if "service_tier" in chosen else {}),
+                "network": held.get("network"), "credential_sources": held.get("credential_sources"),
+                "credential": [slot + ("=" + str(one.get("provider")) + ":" + str(one.get("reference")) if type(one) is dict else "")
+                               for slot, one in sorted((held.get("credential_profile") or {}).items())] or [None],
+                **{key: bounds[key] for key in ("cpu_millis", "memory_bytes") if key in bounds},
+                "workspace_group": held.get("workspace_group"), "task_document": held.get("task_document"),
+                "record": (manifest.get("record_binding") or {}).get("path"), "checkout": None,
+                "work_id": (manifest.get("work_ref") or {}).get("work_id"), "template": _template_of(worker),
+                **({"verifier_layout": None} if held.get("verifier_layout") else {"legacy_verifier_layout": True})}
+    command, fill = template(generated(VERB_COMPOSE, recorded), ["--reasoning-level", "<level>"])
+    again = {"worker_id": worker.get("worker_id"), "instance": selector, "worker": "<into>"}
+    replace = [shlex.join(template(generated(verb, dict(again, request_id="<" + step + "-request-id>")))[0])
+               for verb, step in (("remove-worker", "remove"), (VERB, "add"))]
+    return {"label": "recompose", "command": command, "fill": fill,
+            "text": "compose it again naming its level, then replace it: `" + "` and `".join(replace) + "`"}
+
+
+def _template_of(worker):
+    """The job template a worker was composed for: the one whose role
+    declaration its manifest's role-instructions digest binds, else None."""
+    from baton_v12.contracts import digest
+    from baton_v12.job_manager import research, templates
+    bound = ((worker.get("deployment") or {}).get("input_manifest") or {}).get("role_instructions_digest")
+    for version in [*templates.TEMPLATES, research.TEMPLATE]:
+        held = research.template() if version == research.TEMPLATE else templates.template_of(version)
+        declared = [one for one in held["roles"] if one["kind"] == worker.get("role")]
+        if len(declared) == 1 and digest({"schema": "baton.worker-role-instructions/1", "template": version,
+                                          "role": next_run_bindings._plain(declared[0])}) == bound:
+            return version
+    return None
 
 
 def catalog_faults(document):
     """05Q (review r2): every configured worker's selection against the
     instance's model catalog, as activation checks it and whatever a Job's
-    diversity policy: a reasoning level the release's facts do not list for
-    the worker's model, or an entry giving its model or its model@level
-    another vendor than the release's. Read-only. `document` is the
+    diversity policy: an entry giving its model or its model@level another
+    vendor than the release's (06D: a level is never checked here). Read-only. `document` is the
     install-inputs document, whose `state_root` IS the instance destination
     (review r3: used directly, never its parent)."""
     from baton_v12.job_manager import model_catalog
@@ -1477,11 +1533,10 @@ class _Renamed(argparse.Action):
                      "into deployment.json alone with `pool compose-worker ... --admit`")
 
 
-def main(argv=None, *, stream=None, runner=None):
+def command_line():
+    """The `pool` command line. 06D: its flags also generate the one
+    recomposition template (`recompose_template`)."""
     import argparse
-    # Resolved per call, so a caller's redirected stdout (the installed
-    # dispatcher's receipt capture, 035) sees what a verb prints.
-    stream = sys.stdout if stream is None else stream
     from tools import cli_help, cli_renames
     parser = command_errors.ArgumentParser(
         prog="baton-v12-stack pool",
@@ -1522,8 +1577,8 @@ def main(argv=None, *, stream=None, runner=None):
     adding.add_argument("--reported-identity", default=None,
                         help="the exact identity the provider reports for --model")
     adding.add_argument("--reasoning-level", default=None, metavar="LEVEL",
-                        help="the model's reasoning level (05Q), one the model catalog lists for its family; omitted "
-                             "means the provider's default level")
+                        help="the model's reasoning level, passed verbatim to the provider CLI on every start (required "
+                             "with --model; the CLI decides which levels it accepts)")
     adding.add_argument("--participant", default=None, help="default: worker.W")
     adding.add_argument("--image-reference", default=None, help="override the image record (with --image-digest, "
                                                                 "--cli-build and a verifier layout)")
@@ -1612,8 +1667,9 @@ def main(argv=None, *, stream=None, runner=None):
                                 "the selected provider and CLI build realize "
                                 "it; omitted means none is requested")
     composing.add_argument("--reasoning-level", default=None,
-                           help="optional reasoning level of --requested-model "
-                                "(05Q); omitted means the provider's default")
+                           help="the reasoning level of --requested-model, "
+                                "passed verbatim to the provider CLI on every "
+                                "start (every role but publication)")
     composing.add_argument("--network", default=None,
                            help="the approved OCI network name (every role "
                                 "but publication, which reaches none)")
@@ -1677,7 +1733,16 @@ def main(argv=None, *, stream=None, runner=None):
     composing.add_argument("--admit", action="store_true",
                            help="also admit it into the instance's pool "
                                 "(needs the nominated source to exist)")
-    taken = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None, *, stream=None, runner=None):
+    # Resolved per call, so a caller's redirected stdout (the installed
+    # dispatcher's receipt capture, 035) sees what a verb prints.
+    stream = sys.stdout if stream is None else stream
+    from baton_v12.worker_manager import temp_space
+    from tools import worker_image_upgrade, pool_policy, worker_image_install
+    taken = command_line().parse_args(argv)
     try:
         if taken.verb == "policy-identity":
             print(worker_image_upgrade.file_identity(read_configuration(taken.deployment)), file=stream)
@@ -1740,7 +1805,6 @@ def main(argv=None, *, stream=None, runner=None):
                     "Nothing was changed.")
         if taken.verb == VERB_COMPOSE:
             compose(taken.deployment, into=taken.into, stream=stream,
-                    rerun=lambda good: _with_level(list(sys.argv[1:] if argv is None else argv), good),
                     admit_into_pool=taken.admit, worker_id=taken.worker_id,
                     role=taken.role, participant=taken.participant,
                     image_reference=taken.image_reference,
@@ -1770,7 +1834,21 @@ def main(argv=None, *, stream=None, runner=None):
             return 0
         raise AssertionError(taken.verb)
     except (PoolRefusal, command_errors.CommandRefusal) as refusal:
+        missing = getattr(refusal, "missing", None)
+        if missing and not getattr(refusal, "exits", None):
+            # 06D: this same command, in the owner's own spelling, naming what it lacks.
+            adding = taken.verb == VERB
+            flag = {"provider": ("--account", "<account>") if adding else ("--provider", "<provider>"),
+                    "identity": ("--reported-identity", "<identity>"),
+                    "model": ("--model" if adding else "--requested-model", "<model>"), "level": ("--reasoning-level", "<level>")}
+            command, fill = template(["pool", *(sys.argv[1:] if argv is None else argv)],
+                                     [word for one in missing for word in flag[one]])
+            refusal.exits = [{"label": "complete", "command": command, "fill": fill,
+                              "text": "the same command naming " + " and ".join(flag[one][0] for one in missing)}]
         command_errors.diagnostic("refused: " + str(refusal), file=stream)
+        # 06D: the commands a refusal carries as data, each whole on its own line.
+        for line in command_errors.exit_lines(refusal):
+            print(line, file=sys.stderr if command_errors.active() else stream)
         return 2
 
 

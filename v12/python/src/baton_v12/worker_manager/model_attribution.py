@@ -58,18 +58,19 @@ def turn_attribution(selection, *, job, run):
     """06O: who a captured turn is by, from Baton's records and nothing else.
 
     Baton-Job is the Work, Baton-Run the Run; vendor, the official vendor
-    model id and the level come from the provider selection and the release
-    catalog. No worker name, no account."""
+    model id come from the provider selection and the release catalog. 06D
+    (owner 2026-12-18): the level is exactly the one Baton passed (the
+    selection's), never a catalog default; none passed is unknown. No
+    worker name, no account."""
     from ..job_manager import model_catalog
     selection = selection or {}
     provider, requested = selection.get("provider"), selection.get("requested_model")
     try:
         vendor = model_catalog.release_vendor(provider, requested)
-        level = model_catalog.actual_level(provider, requested, selection.get("reasoning_level"))
     except model_catalog.CatalogRefusal:
-        vendor, level = None, selection.get("reasoning_level")
+        vendor = None
     return {"job": job, "run": run, "vendor": vendor,
-            "model": model_catalog.model_name(requested), "level": level}
+            "model": model_catalog.model_name(requested), "level": selection.get("reasoning_level")}
 
 
 def recorded_turn_attribution(control, attempt):

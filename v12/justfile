@@ -13,6 +13,7 @@ default:
 promote *ARGS:
 	#!/usr/bin/env bash
 	set -euo pipefail
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
 	# ONLY A REFUSAL. It selects and writes nothing; `tools.instance_name` prints
 	# the fixed forms of what replaced it, each command with this justfile by
 	# absolute path so it runs from wherever the operator is standing.
@@ -20,6 +21,7 @@ promote *ARGS:
 	exec python3 -m tools.instance_name promote
 
 # Retired (04S, owner 2026-12-15): provider accounts are the installed `account` noun.
+[positional-arguments]
 provider-checks *ARGS:
 	#!/usr/bin/env bash
 	echo "retired: use \`baton-v12-stack account check --instance <instance.json>\` (from source: python3 -m tools.stack_command account check ...);" >&2
@@ -27,6 +29,7 @@ provider-checks *ARGS:
 	exit 2
 
 # Retired (04S, owner 2026-12-15): provider accounts are the installed `account` noun.
+[positional-arguments]
 broker-accounts *ARGS:
 	#!/usr/bin/env bash
 	echo "retired: use \`baton-v12-stack account list --instance <instance.json>\` (status), \`baton-v12-stack account login ACCOUNT --instance <instance.json>\`," >&2
@@ -35,32 +38,50 @@ broker-accounts *ARGS:
 
 # Run every required test with accounting (all groups except selected-only ones such as
 # verifier-qualification); LOG defaults to disk-backed work/scratch/test-all/.
+[positional-arguments]
 test LOG='' JOBS='':
 	#!/usr/bin/env bash
 	set -euo pipefail
-	LOG="{{LOG}}"
-	if [[ -z "$LOG" ]]; then LOG="{{justfile_directory()}}/../work/scratch/test-all/$(date -u +%Y%m%dT%H%M%SZ)-$$/test-all.log"; fi
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
+	# 06I: every operand is this script's argument ("$1", "$2"), never text of its source, and a relative LOG is
+	# resolved ONCE, here, where the command was typed. The same holds for every recipe below that takes one.
+	LOG="$1"
+	if [[ -z "$LOG" ]]; then LOG={{quote(justfile_directory())}}"/../work/scratch/test-all/$(date -u +%Y%m%dT%H%M%SZ)-$$/test-all.log"; else LOG="$(baton_full "$LOG")"; fi
 	echo "Full-suite evidence: $LOG"
-	exec just --justfile "{{justfile_directory()}}/python/justfile" test-all "$LOG" "{{JOBS}}"
+	exec just --justfile {{quote(justfile_directory())}}/python/justfile test-all "$LOG" "$2"
 
 # Run selected test IDs on the prepared environment.
+[positional-arguments]
 test-one +IDS:
-	just --justfile "{{justfile_directory()}}/python/justfile" test-one {{IDS}}
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}} && just --justfile {{quote(justfile_directory())}}/python/justfile test-one "$@"
 
 # Run one named test group with complete accounting; optionally limit workers.
+[positional-arguments]
 test-group GROUP JOBS='' SUMMARY='':
-	just --justfile "{{justfile_directory()}}/python/justfile" test-group "{{GROUP}}" "{{JOBS}}" "{{SUMMARY}}"
+	#!/usr/bin/env bash
+	set -euo pipefail
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
+	SUMMARY="$3"
+	if [[ -n "$SUMMARY" ]]; then SUMMARY="$(baton_full "$SUMMARY")"; fi
+	exec just --justfile {{quote(justfile_directory())}}/python/justfile test-group "$1" "$2" "$SUMMARY"
 
 # List the available test groups without running tests.
 list-test-groups:
 	#!/usr/bin/env bash
 	set -euo pipefail
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
 	cd "{{justfile_directory()}}/python"
 	python3 -c 'from tools.parallel_test import GROUPS; print("\n".join(GROUPS))'
 
 # Run the full acceptance suite with a retained absolute LOG.
+[positional-arguments]
 test-all LOG JOBS='':
-	just --justfile "{{justfile_directory()}}/python/justfile" test-all "{{LOG}}" "{{JOBS}}"
+	#!/usr/bin/env bash
+	set -euo pipefail
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
+	LOG="$1"
+	if [[ -n "$LOG" ]]; then LOG="$(baton_full "$LOG")"; fi
+	exec just --justfile {{quote(justfile_directory())}}/python/justfile test-all "$LOG" "$2"
 
 # Persistent v12 stack
 #
@@ -109,8 +130,16 @@ test-all LOG JOBS='':
 # The environment lives OUTSIDE the checkout, under the XDG state directory;
 # BATON_V12_VENV moves it. `just install` above is the NODE proof's, and is
 # unrelated to this one.
+[positional-arguments]
 setup PY="python3":
-	cd python && python3 -m tools.environment --python "{{PY}}" setup
+	#!/usr/bin/env bash
+	set -euo pipefail
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
+	# A bare name is looked up on PATH as typed; a path is made full where the command was typed, its directory by
+	# realpath and its own name kept (`baton_interpreter`, typed-paths.bash).
+	PY="$(baton_interpreter "$1")"
+	cd {{quote(justfile_directory())}}/python
+	exec python3 -m tools.environment --python="$PY" setup
 
 # Build the self-contained one-folder runtime. ONE TIME, after `just setup`.
 #
@@ -128,39 +157,52 @@ setup PY="python3":
 # root's staged/snapshots/<ts>-baton-<sha8>/, with its worker images
 # (BATON_RELEASE_ROOT moves the root; v12/README.md "Installation and releases").
 # Build the bundle into OUT, or `just build <sha>`: that exact commit into staged/.
-build OUT="build":
+[positional-arguments]
+build OUT="":
 	#!/usr/bin/env bash
 	set -euo pipefail
-	if [[ "{{OUT}}" =~ ^[0-9a-f]{7,40}$ && ! -e "{{OUT}}" ]]; then
-		cd "$(dirname "{{justfile()}}")/python"
-		PREPARED="$(python3 -m tools.environment interpreter)"
-		exec env PYTHONPATH=src:. "$PREPARED" -m tools.release build --where {{quote(invocation_directory())}} "{{OUT}}"
-	fi
-	cd "$(dirname "{{justfile()}}")/python"
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
+	# 06I: OUT IS THIS SCRIPT'S ARGUMENT "$1", never text of its source, so `$(...)` or a backtick in it is only
+	# ever a word. A relative OUT is resolved ONCE, here, where the command was typed, and only that full path is
+	# used; without one the bundle goes to python/build/, where `bootstrap` and `test-packaging` read it.
+	OUT="${1:-}"
+	WHERE={{quote(invocation_directory())}}
+	cd {{quote(justfile_directory())}}/python
+	if [[ -z "$OUT" ]]; then OUT_HERE="$PWD/build"; else OUT_HERE="$(baton_full "$OUT")"; fi
 	PREPARED="$(python3 -m tools.environment interpreter)"
+	if [[ "$OUT" =~ ^[0-9a-f]{7,40}$ && ! -e "$OUT_HERE" ]]; then
+		exec env PYTHONPATH=src:. "$PREPARED" -m tools.release build --where "$WHERE" "$OUT"
+	fi
 	"$PREPARED" -m pip install --no-cache-dir --disable-pip-version-check \
 		--require-hashes --ignore-installed -r requirements.build.lock
 	exec "$(dirname "$PREPARED")/pyinstaller" --noconfirm --clean \
-		--distpath "{{OUT}}/out" --workpath "{{OUT}}/work" packaging/stack.spec
+		--distpath "$OUT_HERE/out" --workpath "$OUT_HERE/work" packaging/stack.spec
 
 # Job 04A releases (v12/README.md "Installation and releases"). The release
 # root is BATON_RELEASE_ROOT or ~/opt/baton, a relative one resolved once
 # where the command was typed (`--where`); instances are found under
 # BATON_INSTANCES_ROOT or ~/baton-instances, by project name (061). Every refusal names its fix.
 
-# Release main's clean HEAD as VERSION: full test-all (or reuse its green evidence), build, certify, print the tag command.
-release VERSION *FLAGS:
+# Release main's clean HEAD as the version in python/VERSION (no operand): full test-all (or reuse its green evidence), build, certify, print the tag command.
+[positional-arguments]
+release *FLAGS:
 	#!/usr/bin/env bash
 	set -euo pipefail
-	cd "$(dirname "{{justfile()}}")/python"
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
+	# 07J: the version lives ONLY in python/VERSION. 06I: FLAGS reach the tool as this
+	# script's positional arguments ("$@"), never text of its source; a relative release root
+	# or --repository is resolved by `tools.release` against --where.
+	WHERE={{quote(invocation_directory())}}
+	cd {{quote(justfile_directory())}}/python
 	PREPARED="$(python3 -m tools.environment interpreter)"
-	exec env PYTHONPATH=src:. "$PREPARED" -m tools.release release --where {{quote(invocation_directory())}} "{{VERSION}}" {{FLAGS}}
+	exec env PYTHONPATH=src:. "$PREPARED" -m tools.release release --where "$WHERE" "$@"
 
 # Upgrade INSTANCE (its project name) in place to a release VERSION or a staged build ID: stop, upgrade-runtime, start. Snapshot first (docs/STACK.md).
 [positional-arguments]
 deploy INSTANCE TARGET:
 	#!/usr/bin/env bash
 	set -euo pipefail
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
 	# 061: INSTANCE REACHES THE RESOLVER AS TYPED, AND AS AN ARGUMENT. "$1" and
 	# "$2" are this script's positional arguments: an operand is never written
 	# into its source, so a name is only ever a name. INSTANCE is a project name
@@ -177,6 +219,7 @@ deploy INSTANCE TARGET:
 instance INSTANCE:
 	#!/usr/bin/env bash
 	set -euo pipefail
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
 	cd {{quote(justfile_directory())}}/python
 	exec python3 -m tools.instance_name instance -- "$1"
 
@@ -184,25 +227,32 @@ instance INSTANCE:
 releases:
 	#!/usr/bin/env bash
 	set -euo pipefail
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
 	cd {{quote(justfile_directory())}}/python
 	PREPARED="$(python3 -m tools.environment interpreter)"
 	exec env PYTHONPATH=src:. "$PREPARED" -m tools.release releases --where {{quote(invocation_directory())}}
 
 # Debug: record a `just test-all LOG` run as release evidence for CHECKOUT (`just release` does this itself).
+[positional-arguments]
 batch-evidence LOG CHECKOUT:
 	#!/usr/bin/env bash
 	set -euo pipefail
-	LOG_HERE="$(realpath -m "{{LOG}}")"
-	CHECKOUT_HERE="$(realpath -m "{{CHECKOUT}}")"
-	cd "$(dirname "{{justfile()}}")/python"
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
+	# 06I: LOG and CHECKOUT are this script's arguments "$1" and "$2", never text of its source, and each is
+	# resolved ONCE, here, against the directory the command was typed in -- not v12/, where `just` runs this.
+	WHERE={{quote(invocation_directory())}}
+	LOG_HERE="$(baton_full "$1")"
+	CHECKOUT_HERE="$(baton_full "$2")"
+	cd {{quote(justfile_directory())}}/python
 	PREPARED="$(python3 -m tools.environment interpreter)"
-	exec env PYTHONPATH=src:. "$PREPARED" -m tools.release evidence --where {{quote(invocation_directory())}} "$LOG_HERE" "$CHECKOUT_HERE"
+	exec env PYTHONPATH=src:. "$PREPARED" -m tools.release evidence --where "$WHERE" -- "$LOG_HERE" "$CHECKOUT_HERE"
 
 # Record INSTANCE's release channel: dev (any staged build) or release (certified releases only).
 [positional-arguments]
 channel INSTANCE CHANNEL:
 	#!/usr/bin/env bash
 	set -euo pipefail
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
 	# 061: INSTANCE REACHES THE RESOLVER AS TYPED, AND AS AN ARGUMENT ("$1"),
 	# never as text of this script; see `deploy` above.
 	cd {{quote(justfile_directory())}}/python
@@ -242,6 +292,7 @@ channel INSTANCE CHANNEL:
 bootstrap INPUTS PROJECT="" DISTRO="" EXTRA="":
 	#!/usr/bin/env bash
 	set -euo pipefail
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
 	# 061 (review r2, R2): EVERY OPERAND IS A POSITIONAL ARGUMENT OF THIS SCRIPT,
 	# never text written into its source, so a file path with shell syntax in it
 	# is only ever a word.
@@ -260,8 +311,8 @@ bootstrap INPUTS PROJECT="" DISTRO="" EXTRA="":
 	# passed through untouched so the refusal comes from what reads it, by name.
 	# An option typed in the DISTRO slot is no path: the check below refuses it.
 	INPUTS_HERE="$INPUTS" DISTRO_HERE="$DISTRO"
-	if [[ -n "$INPUTS" ]]; then INPUTS_HERE="$(cd "$WHERE" && realpath -m -- "$INPUTS")"; fi
-	if [[ -n "$DISTRO" && "$DISTRO" != -* ]]; then DISTRO_HERE="$(cd "$WHERE" && realpath -m -- "$DISTRO")"; fi
+	if [[ -n "$INPUTS" ]]; then INPUTS_HERE="$(baton_full "$INPUTS")"; fi
+	if [[ -n "$DISTRO" && "$DISTRO" != -* ]]; then DISTRO_HERE="$(baton_full "$DISTRO")"; fi
 	# ONE CHECK OF THE WHOLE REQUEST, BEFORE ANYTHING IS BUILT
 	# (`tools.instance_name.bootstrap_request`). PROJECT is a project name: a
 	# path, `current`, a timestamp or any other word that is not one is refused.
@@ -316,11 +367,15 @@ bootstrap INPUTS PROJECT="" DISTRO="" EXTRA="":
 #
 # It installs nothing. Like the other four, it names `just setup` if the
 # prepared environment is missing.
+[positional-arguments]
 test-bootstrap ROOT="":
 	#!/usr/bin/env bash
 	set -euo pipefail
-	cd "$(dirname "{{justfile()}}")/python"
-	SELECTED="$(python3 -m tools.environment test-root --chosen "{{ROOT}}")"
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
+	ROOT="$1"
+	if [[ -n "$ROOT" ]]; then ROOT="$(baton_full "$ROOT")"; fi
+	cd {{quote(justfile_directory())}}/python
+	SELECTED="$(python3 -m tools.environment test-root --chosen="$ROOT")"
 	PREPARED="$(python3 -m tools.environment interpreter)"
 	exec env BATON_V12_STACK_TEST_ROOT="$SELECTED" PYTHONPATH=src:. \
 		timeout --kill-after=10s 180s \
@@ -338,6 +393,7 @@ test-bootstrap ROOT="":
 test-packaging:
 	#!/usr/bin/env bash
 	set -euo pipefail
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
 	just --justfile "{{justfile()}}" build
 	cd "$(dirname "{{justfile()}}")/python"
 	PREPARED="$(python3 -m tools.environment interpreter)"
@@ -370,6 +426,7 @@ test-packaging:
 start DESTINATION="":
 	#!/usr/bin/env bash
 	set -euo pipefail
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
 	if [[ -n "${1:-}" ]]; then
 		# THE DEPLOYED INTERFACE, from wherever this was run. The
 		# destination carries its own justfile and resolves every
@@ -392,6 +449,7 @@ start DESTINATION="":
 stop DESTINATION="":
 	#!/usr/bin/env bash
 	set -euo pipefail
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
 	if [[ -n "${1:-}" ]]; then
 		# THE DEPLOYED INTERFACE, from wherever this was run. The
 		# destination carries its own justfile and resolves every
@@ -412,6 +470,7 @@ stop DESTINATION="":
 status DESTINATION="":
 	#!/usr/bin/env bash
 	set -euo pipefail
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
 	if [[ -n "${1:-}" ]]; then
 		# NO ENVIRONMENT REPORT HERE: an installed deployment does not run under
 		# the checkout's virtual environment, so reporting on that environment
@@ -444,6 +503,7 @@ status DESTINATION="":
 monitor DESTINATION="" INTERVAL="5":
 	#!/usr/bin/env bash
 	set -euo pipefail
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
 	if [[ -n "${1:-}" ]]; then
 		# THE DEPLOYED INTERFACE, from wherever this was run. The
 		# destination carries its own justfile and resolves every

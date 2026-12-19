@@ -156,7 +156,7 @@ class Admission(serving.ServingCase):
             credentials=['codex=operator-file:shared'], workspace_group=self.config['workspace_group'],
             task_document=template['task_document'], record_path='work/records/2026/08/finding-v12-work-tags/findings/finding-v12-work-label-protocol-cli',
             checkout=self.checkout, verifier_layout=template['verifier_layout'],
-            provider_selection=dict(provider='codex', requested_model='gpt-6-astra', reported_identity='gpt-6-astra', cli_build='0.169.0'))['worker']
+            provider_selection=dict(provider='codex', requested_model='gpt-6-astra', reported_identity='gpt-6-astra', cli_build='0.169.0', reasoning_level='medium'))['worker']
         inputs = json.loads(Path(self.state, 'install-inputs.json').read_text())
         inputs['workers'].append(candidate)
         self.bootstrapped(inputs)

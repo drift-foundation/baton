@@ -30,6 +30,8 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import stat
 import shutil
 import subprocess
@@ -230,8 +232,82 @@ class Account:
             return None
 
 
+def default_root():
+    """Baton's own default broker root, spelled from the home directory (never by expanding a typed `~`)."""
+    return Path.home() / ".config" / "baton" / "broker"
+
+
 def root_of(args):
-    return Path(args.root or os.environ.get(ROOT_ENV) or DEFAULT_ROOT).expanduser()
+    """06I (owner): `~` is the shell's job and Baton never expands it. A typed --root or BATON_BROKER_ROOT is
+    taken as typed -- a quoted `~` is a directory called `~` -- and resolved once, here, to its real path from the
+    directory the command was run in. Only Baton's own default is spelled from the home directory."""
+    typed = args.root or os.environ.get(ROOT_ENV)
+    if not typed:
+        return default_root()
+    return Path(os.path.realpath(typed))
+
+
+def tilde_note(path):
+    """06I: what a refusal adds when a typed path holds a `~` the shell did not expand ("" otherwise)."""
+    if "~" not in Path(path).parts:
+        return ""
+    return "; a quoted ~ is taken literally (Baton never expands it) -- type it unquoted so your shell expands it, or give the full path"
+
+
+ACCOUNT_NAME = re.compile(r"(claude|codex)-[A-Za-z0-9._-]+\Z")
+
+
+def created(root, names, *, login=True):
+    """06I: the steps, as argument lists, that make `names` exist under broker root `root` before a retry runs: the
+    root itself (`mkdir -p -m 700`) when absent, each missing account directory (`mkdir -m 700`), and -- with `login`
+    -- that account's login by this tool. Nothing for what already exists."""
+    steps = [] if Path(root).is_dir() else [["mkdir", "-p", "-m", "700", str(root)]]
+    missing = [name for name in names if not (Path(root) / name).is_dir()]
+    steps += [["mkdir", "-m", "700", str(Path(root) / name)] for name in missing]
+    if missing and login:
+        steps.append(["python3", str(Path(__file__).resolve()), "--root", str(root), "login", *missing])
+    return steps
+
+
+def root_fix(root, args):
+    """A broker root that cannot be read. 06I: the retry printed is the request that was run -- its verb, accounts
+    and options -- against Baton's default root by full path, built only from valid inputs and RUNNABLE AS PRINTED:
+    what it needs and is missing is created first, in the same line (the default root `mkdir -m 700`; a named account
+    not under it, `mkdir -m 700` and logged in before any other verb; a `login` is split into the pieces that each run,
+    see below). A name that is no account name, or a default root that exists and still cannot be read, has no retry."""
+    words = ["broker root unavailable: " + str(root), tilde_note(root)]
+    default = default_root()
+    if default == Path(root) and os.path.lexists(default):
+        # Baton's default root exists and still cannot be read: nothing to create, so no retry is printed.
+        return "".join(words + ["; no retry: Baton's default root exists but cannot be read -- fix its permissions, "
+                                "or name an existing broker root by its full path with --root"])
+    named = list(dict.fromkeys([*args.accounts, *([args.force] if getattr(args, "force", None) else [])]))
+    invalid = [name for name in named if not ACCOUNT_NAME.match(name) or name in (".", "..")]
+    if invalid:
+        return "".join(words + ["; no retry: " + ", ".join(invalid) + " is no account name (claude-<label> or codex-<label>)"])
+    tool = ["python3", str(Path(__file__).resolve()), "--root", str(default)]
+    request = [args.command, *args.accounts]
+    for provider in PROVIDERS:
+        for option in ("endpoint", "client_id"):
+            value = getattr(args, provider + "_" + option, None)
+            request += ["--" + provider + "-" + option.replace("_", "-"), value] if value else []
+    force = getattr(args, "force", None)
+    if args.command != "login":
+        steps = created(default, named, login=True)
+        steps.append([*tool, *request])
+    else:
+        # 06I review r3 (A3): a `login` retry is the login it asked for, in pieces that each run: every named account
+        # missing from the root is created and logged in (a new account has no login to force); a named account already
+        # there is logged in as asked; a forced one already there is forced on its own (`login --force X` acts on X
+        # only, so `login A --force B` could never run as one request).
+        missing = [name for name in named if not (default / name).is_dir()]
+        steps = created(default, named, login=True)
+        rest = [name for name in args.accounts if name not in missing and name != force]
+        if rest or not (args.accounts or force):
+            steps.append([*tool, "login", *rest])
+        if force and force not in missing:
+            steps.append([*tool, "login", force, "--force", force])
+    return "".join(words + ["; fix (Baton's default root): " + " && ".join(shlex.join(step) for step in steps)])
 
 
 def accounts_at(root, names):
@@ -458,7 +534,7 @@ def main(argv=None, *, refresher=None, opener=None, clock=None):
         print(str(failure), file=sys.stderr)
         return 2
     except OSError:
-        print(f"broker root unavailable: {root}", file=sys.stderr)
+        print(root_fix(root, args), file=sys.stderr)
         return 2
     print(f"broker root: {root} ({len(accounts)} accounts)", flush=True)
     # Job 049: a root written by a newer, incompatible contract is never touched.

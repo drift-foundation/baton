@@ -44,6 +44,8 @@ GUIDE = os.path.join(HERE, "..", "docs", "EFFECTIVE-BATON.md")
 # be changed by later edits and `--version` needs no checkout and no repository
 # tool. The reads are `rev-parse` and `status --porcelain`; nothing is written
 # to the repository.
+# 07J (owner 2026-12-19): the stamp also embeds the VERSION file's content, the
+# one version source, so the bundle's `--version` prints it with no checkout.
 import sys as _sys
 
 _sys.path.insert(0, HERE)

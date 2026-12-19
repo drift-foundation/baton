@@ -12,6 +12,10 @@ ruling 2026-12-16; 07A).
     job end-host-run J
                      end the Job's open MANUAL host Runs and keep the Job open
                      (07D); reopen later with `job open-host-run J`
+    job complete-run J [--run R] --message TEXT
+                     mark a Run that is not live COMPLETED with the owner's
+                     free-text message (07H); a Job is finished or archived
+                     only when every Run is terminal
 
 Defaults: the instance is the command's own instance (--instance overrides);
 the participant is the installed owner binding; a request id is generated and
@@ -26,7 +30,19 @@ Job already in the requested state answers "already ..." and exits 0.
 - a host-fixed Job (its only Runs are MANUAL host Runs) closes
   satisfied-elsewhere on its main commit (`job close --outcome satisfying
   --evidence`, 057), then archives;
-- anything it cannot prove refuses, naming the one missing value (--commit C).
+- a Job whose Runs are all terminal (completed, cancelled, failed, ...) never
+  goes through candidate proof: it closes satisfied-elsewhere citing the
+  delivering commit (--commit C, else the newest commit on main naming it),
+  else the owner's --message TEXT (else the newest `job complete-run`
+  message) citing its Run, then archives; with neither it refuses naming
+  both forms (07H);
+- anything it cannot prove refuses, naming its exits as commands.
+
+07H (owner rulings 2026-12-17/18): finish never ends or declines a Run itself;
+while any Run of the Job is not terminal it refuses, naming `job cancel J --run
+R --reason <text>` for a live Run and `job complete-run J --run R --message
+<text>` otherwise. MANUAL host Runs are the one exception (057): the closing
+or archiving act ends them.
 
 The main commit is --commit C, else (host fix) the commit a host phase
 recorded, else the newest commit on the Job's source repository's current
@@ -37,13 +53,14 @@ import contextlib
 import io
 import json
 import re
+import shlex
 import subprocess
 import sys
 import uuid
 
 from tools import cli_renames, command_errors
 
-VERBS = ("finish", "archive", "restore", "decisions", "candidate", "end-host-run")
+VERBS = ("finish", "archive", "restore", "decisions", "candidate", "end-host-run", "complete-run")
 _TRAILER = re.compile(r"\(([^()]*)\)\s*$")
 _FULL = re.compile(r"(?<![0-9a-f])([0-9a-f]{40}|[0-9a-f]{64})(?![0-9a-f])")
 _SHORT = re.compile(r"(?<![0-9A-Za-z])([0-9a-f]{7,39})(?![0-9A-Za-z])")
@@ -67,6 +84,10 @@ def parser_for(verb):
     parser.add_argument("--instance", default=None, help="instance.json selector (default: this command's own instance)")
     if verb not in ("decisions", "candidate", "end-host-run"):
         command_errors.request_id(parser, dest="operation_id")
+    if verb == "complete-run":
+        parser.add_argument("--run", default=None, metavar="R", help="the Run to complete (default: the Job's current Run)")
+        parser.add_argument("--message", required=True, metavar="TEXT",
+                            help="the owner's free-text completion message (a commit, or anything else); shown with the Run")
     if verb not in ("decisions", "candidate"):
         parser.add_argument("--json", action="store_true", help="print the JSON receipt instead of one human line")
     if verb == "end-host-run":
@@ -76,14 +97,16 @@ def parser_for(verb):
                             help="why the host Run ends (default: composed); also the finish note of an open host phase")
     if verb == "finish":
         parser.add_argument("--commit", default=None, metavar="C",
-                            help="the main commit that delivered the Job, when it cannot be found from the Job's records; if main "
-                                 "holds other bytes than the reviewed candidate, the candidate is declined and the Job closes "
-                                 "satisfied-elsewhere with this commit")
+                            help="the main commit that delivered the Job, when it cannot be found from the Job's records; the Job "
+                                 "closes satisfied-elsewhere with this commit once every Run is terminal")
         parser.add_argument("--repository", default=None, metavar="PATH",
                             help="the repository where main lives (read only); once a finish succeeds with it, this "
                                  "instance remembers it, so later finishes need no operand")
         parser.add_argument("--participant", default=None, help="the owner participant (default: the installed owner binding)")
         parser.add_argument("--rationale", default=None, help="why the Job closes (default: composed from the commit)")
+        parser.add_argument("--message", default=None, metavar="TEXT",
+                            help="07H: when every Run is terminal and no main commit delivered the Job, the owner's free-text "
+                                 "statement of its outcome; the Job closes satisfied-elsewhere citing its Run with this message")
     if verb == "decisions":
         parser.add_argument("--participant", default=None, help="also report which owner acts this participant holds")
     if verb == "candidate":
@@ -100,6 +123,8 @@ _DESCRIPTIONS = {
     "restore": "Bring an archived Job and all its Runs back to the default view; reopens nothing.",
     "decisions": "What owner act is due on one Job, agreeing with its status.",
     "candidate": "Write the accepted candidate's exact diff to a file (read-only); print its base, head, author, trailers, paths and sha256.",
+    "complete-run": "Mark a Run that is not live COMPLETED with the owner's free-text message (a commit or anything else); "
+                    "no commit proof or retained candidate is needed. A live Run refuses, naming job cancel.",
     "end-host-run": "End the Job's open MANUAL host Runs (an open host phase finishes superseded) and keep the Job open, "
                     "so it shows PARKED again; its history and labels stay. Reopen later with job open-host-run J.",
 }
@@ -184,6 +209,13 @@ def archive(pin, rest, *, authority, selector, clock=None, restore=False):
     clock = clock or _clock()
     job = pin.display_id or pin.work_id
     request, generated = _request(args)
+    if not restore:
+        # 07H: archive -- even a repeat on an already archived Job -- only when every Run is terminal;
+        # each other Run's exit is named as argv (never an "already archived" success over it).
+        from tools import job_command
+        unfinished = job_command.unfinished_runs(pin, selector, clock=clock)
+        if unfinished:
+            job_command.refuse_unfinished(pin, selector["path"], unfinished, "archived")
     if _archived(selector, pin.work_id, clock) != restore:
         return _say(dict(job=job, work_id=pin.work_id, archived=not restore, request_id=request,
                          result="already " + ("archived" if not restore else "visible (not archived)")), as_json=args.json)
@@ -239,6 +271,97 @@ def end_host_run(pin, rest, *, authority, selector, clock=None):
                      result="ended host Run " + ", ".join(runs["open_host"]) + "; the Job stays open"), as_json=args.json)
 
 
+# -- complete-run ----------------------------------------------------------------
+
+def complete_run(pin, rest, *, authority, selector, clock=None):
+    """07H (owner rulings 2026-12-17/18): `job complete-run J [--run R] --message TEXT`
+    makes a Run that is not live terminal as COMPLETED, with the owner's free-text
+    message, attributed to the owner, on an open or closed Job
+    (`owner_closure.complete`). No commit proof or retained candidate is needed.
+    A live Run refuses naming `job cancel`; a host Run names its own ending. An
+    exact replay (same --request-id) returns the original receipt; a rerun with
+    the same message answers "already completed"."""
+    from baton_v12.contracts import ContractRefusal
+    from baton_v12.job_manager import JobStore, owner_closure
+    from baton_v12.worker_manager import ControlStore
+    from tools import item_selector, job_command
+    from tools.manual_job import _owner_actor
+    args = parser_for("complete-run").parse_args(rest)
+    clock = clock or _clock()
+    job = pin.display_id or pin.work_id
+    place = selector["path"]
+    runs = job_command.runs_of(pin, selector, clock=clock)
+    request, generated = _request(args)
+    if not generated:
+        # 07H: an exact replay is answered from the receipt its request id recorded, BEFORE a Run is
+        # chosen, so a Run opened since (a host Run, a replacement) never changes the answer.
+        with JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
+                                    incarnation="job-complete-reader", clock=clock) as jobs:
+            replayed = owner_closure.receipt_of_operation(jobs._connection, request)
+        if replayed is not None:
+            if (replayed.get("completed") and replayed.get("comment") == args.message and replayed.get("job_id") in runs["stage"]
+                    and args.run in (None, replayed.get("job_id"))):
+                return _say(dict(job=job, work_id=pin.work_id, run=replayed["job_id"], message=args.message, request_id=request,
+                                 request_id_generated=False, result="completed", receipt=replayed), as_json=args.json)
+            _refuse("request id " + request + " already recorded another owner closure (Run " + str(replayed.get("job_id"))
+                    + ", message " + json.dumps(replayed.get("comment")) + "); rerun with a new --request-id, or omit it; nothing was done")
+    run = job_command.current_run(pin, selector, clock=clock, verb=("job", "complete-run"), explicit=args.run, authority=authority)
+    if run is None:
+        _refuse("Job " + job + " has no Run, so there is nothing to complete; nothing was done")
+    if run in runs["host"]:
+        job_command._host_run_refusal(pin, [run], ("job", "complete-run"), selector, authority=authority)
+    answer = dict(job=job, work_id=pin.work_id, run=run, message=args.message, request_id=request, request_id_generated=generated)
+    with JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
+                                incarnation="job-complete-reader", clock=clock) as jobs:
+        held = owner_closure.receipt_in(jobs._connection, run)
+    if held is not None and held.get("operation_id") != args.operation_id:
+        if not held.get("completed") or held.get("comment") == args.message:
+            return _say(dict(answer, request_id=held["operation_id"], request_id_generated=False, receipt=held,
+                             result="already completed" if held.get("completed") else "already terminal (closed by the owner)"),
+                        as_json=args.json)
+        # A completion is final: its message is never replaced. The Job's next step is named.
+        from baton_v12.worker_manager.integration_retirement import _exit
+        finish = ["job", "finish", job, "--instance", place]
+        refusal = command_errors.CommandRefusal(
+            "Run " + run + " of Job " + job + " was already completed by " + str(held["recorded_by"].get("participant")) + " at "
+            + str(held["recorded_at"]) + " with the message " + json.dumps(held["comment"]) + "; a completion is final and its "
+            "message is kept, so nothing was done. Finish the Job with `" + shlex.join(command_errors.installed_argv(finish)) + "`")
+        refusal.exits = [_exit("Finish", command_errors.installed_argv(finish), "close (if still open) and archive the Job")]
+        raise refusal
+    # 07H: `run_states` alone decides. A failed Run is terminal, yet the owner may still record its completion
+    # (work done elsewhere, the 1dc field case); any other final disposition has nothing to complete.
+    is_live, terminal, how = job_command.run_states(pin, selector, clock=clock, runs=runs).get(run, (True, False, None))
+    if held is None and terminal and how != "failed":
+        return _say(dict(answer, request_id_generated=False, result="already terminal (" + str(how) + "); nothing to complete"),
+                    as_json=args.json)
+    cancel = job_command.unfinished_exits(pin, place, [(run, True)])
+
+    def live():
+        refusal = command_errors.CommandRefusal("Run " + run + " of Job " + job + " is live (a worker may still execute it, or its "
+                                                "runtime cleanup is pending), so it cannot be completed; stop it with `"
+                                                + shlex.join(cancel[0]["command"]) + "`, then rerun this command once `"
+                                                + cli_renames.spelled(["job", "cancel-status", job, "--run", run]) + "` reports "
+                                                "shutdown complete; nothing was done")
+        refusal.exits = cancel
+        return refusal
+    if is_live:
+        raise live()
+    item_selector.recheck(authority, pin)
+    try:
+        with JobStore.open(selector["job_store"], authority_uuid=selector["authority_uuid"], incarnation="job-complete-run",
+                           clock=clock) as jobs, \
+                ControlStore.open_readonly(selector["control_store"], incarnation="job-complete-run", clock=clock) as control:
+            receipt = owner_closure.complete(jobs, authority, control, run, operation_id=request, message=args.message,
+                                             actor=_owner_actor(selector, place))
+    except ContractRefusal as refusal:
+        if refusal.message == owner_closure.LIVE:
+            raise live() from None
+        raise
+    if not receipt.get("completed") or receipt.get("job_id") != run:
+        _refuse("Run " + run + " already has another final disposition (" + json.dumps(receipt.get("comment")) + "); nothing was done")
+    return _say(dict(answer, result="completed", receipt=receipt), as_json=args.json)
+
+
 # -- the facts finish decides on ---------------------------------------------
 
 def source_of(authority, work_id):
@@ -265,11 +388,13 @@ def _git(repository, *argv):
 
 
 def branch_of(repository):
-    """`refs/heads/main` when the repository has it, else its current branch."""
+    """`refs/heads/main`. 07H: a repository with no local main is refused, never read through its current
+    branch (an abandoned branch must not report delivery on main); the refusal names the fixes."""
     if _git(repository, "rev-parse", "--verify", "--quiet", "refs/heads/main^{commit}"):
         return "refs/heads/main"
-    held = _git(repository, "symbolic-ref", "-q", "HEAD")
-    return held if held and held.startswith("refs/heads/") else "refs/heads/main"
+    _refuse("repository " + repository + " has no local main branch (refs/heads/main), so nothing in it can be proved "
+            "delivered on main; restore it with `" + shlex.join(["git", "-C", repository, "fetch", "origin", "main:main"])
+            + "`, or name the repository where main lives with `--repository <path>`, then rerun; nothing was done")
 
 
 RECORD = "integration-repository.json"
@@ -395,16 +520,17 @@ def on_branch(repository, commit, reference):
 
 
 def host_commits(selector, host_runs, clock):
-    """Commit locators a host phase recorded, newest finish first, successes first."""
+    """Commit locators a SUCCESSFUL host phase recorded, newest finish first (07H: an unsuccessful
+    phase's commit is not delivery evidence)."""
     from baton_v12.job_manager import JobStore, host_phases
     finishes = []
     with JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
                                 incarnation="job-finish-reader", clock=clock) as jobs:
         for run in host_runs:
             for phase in (host_phases.report(jobs, run) or {}).get("phases", []):
-                if phase.get("finish"):
+                if (phase.get("finish") or {}).get("outcome") == "success":
                     finishes.append(phase["finish"])
-    finishes.sort(key=lambda one: (one["outcome"] == "success", one["recorded_at"]), reverse=True)
+    finishes.sort(key=lambda one: one["recorded_at"], reverse=True)
     found = []
     for finish in finishes:
         for locator in finish["evidence"]:
@@ -414,9 +540,9 @@ def host_commits(selector, host_runs, clock):
 
 
 def run_state(selector, run_id, clock):
-    """`(verdict or None, why, disposition)` for one scheduled Run: its accepted,
-    importable candidate (the rule status shows as READY FOR INTEGRATION) and its
-    recorded integration disposition, from the same owner reads."""
+    """`(verdict or None, why)` for one scheduled Run: its accepted, importable candidate (the rule
+    status shows as READY FOR INTEGRATION). 07H: whether the Run is live, terminal or disposed of is
+    `admission_drain.run_states`' answer (`job_command.run_states`), never read here."""
     from baton_v12.contracts import ContractRefusal
     from baton_v12.job_manager import JobStore, job_integration
     from baton_v12.job_manager.reading import _ReadOnly
@@ -424,12 +550,11 @@ def run_state(selector, run_id, clock):
     with JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
                                 incarnation="job-finish-reader", clock=clock) as jobs, \
             ControlStore.open_readonly(selector["control_store"], incarnation="job-finish-reader", clock=clock) as control:
-        disposition = job_integration.receipt_of(jobs, run_id) or job_integration.declined_of(jobs, run_id)
         try:
             _phases, verdict = job_integration.accepted_candidate(jobs, run_id, _ReadOnly(control), control)
         except ContractRefusal as refusal:
-            return None, refusal.message, disposition
-    return verdict, None, disposition
+            return None, refusal.message
+    return verdict, None
 
 
 def _record_integration(selector, run_id, verdict, repository, reference, commit, clock):
@@ -448,30 +573,29 @@ def _record_integration(selector, run_id, verdict, repository, reference, commit
                                       adapter=GitProofAdapter(control, repository=repository))
 
 
-def _terminal(selector, authority, pin, clock):
-    """The Job's terminal outcome as archive reads it, or None. Reads only this
-    Job's Runs (`job_archive.job_document`): a whole-store document derives
-    every Run's attempt causes and takes seconds on a live store."""
-    from baton_v12.job_manager import JobStore, job_archive
-    from baton_v12.job_manager.reading import _ReadOnly
-    from baton_v12.worker_manager import ControlStore
-    selection = authority.job_runs(pin.work_id)
-    with JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
-                                incarnation="job-finish-reader", clock=clock) as jobs, \
-            ControlStore.open_readonly(selector["control_store"], incarnation="job-finish-reader", clock=clock) as control:
-        document = job_archive.job_document(jobs, _ReadOnly(control), pin.work_id, [row["job_id"] for row in selection["history"]])
-    runs = [one for one in document["jobs"] if job_archive.run_work(one) == pin.work_id]
-    return job_archive.terminal_outcome(dict(authority.project_work(pin.work_id)), runs, selection)
-
-
-def _missing_commit(job, why, searched):
+def _missing_commit(job, why, searched, place, unsettled=None, message=False):
+    """Refuse a finish that found no delivering commit, naming its exits as argv templates; `unsettled`
+    `(pin, [(run, live)])` adds each such Run's own exit (07H: cancel a live one, complete any other)."""
+    from baton_v12.worker_manager.integration_retirement import _exit
+    from tools import job_command
     looked = ("searched " + ", ".join(searched)) if searched else "no repository could be resolved from the Job's records"
     if getattr(searched, "skipped", None):
         looked += "; skipped remembered repository " + ", ".join(searched.skipped) + " (path is gone)"
-    _refuse("Job " + job + " cannot be finished: " + why + " (" + looked + "). Name the repository where main lives: `"
-            + cli_renames.spelled(["job", "finish", job, "--repository", "<path>"]) + "` (remembered for this instance), "
-            "or the main commit that delivered it: `" + cli_renames.spelled(["job", "finish", job, "--commit", "C", "--repository", "<path>"])
-            + "`; nothing was done")
+    finish = ["job", "finish", job, "--instance", place]
+    exits = [_exit("Repository", command_errors.installed_argv(finish + ["--repository", "<path>"]),
+                   "name the repository where main lives (remembered for this instance)", ["<path>"]),
+             _exit("Commit", command_errors.installed_argv(finish + ["--commit", "<commit>", "--repository", "<path>"]),
+                   "name the main commit that delivered it", ["<commit>", "<path>"])]
+    if message:
+        exits.append(_exit("Message", command_errors.installed_argv(finish + ["--message", "<text>"]),
+                           "state the Job's outcome in your own words (no commit)", ["<text>"]))
+    if unsettled and unsettled[1]:
+        exits += job_command.unfinished_exits(unsettled[0], place, unsettled[1])
+    fixes = "; or ".join(one["text"] + ": `" + shlex.join(one["command"]) + "`" for one in exits)
+    refusal = command_errors.CommandRefusal("Job " + job + " cannot be finished: " + why + " (" + looked + "). "
+                                            + fixes[0].upper() + fixes[1:] + "; nothing was done")
+    refusal.exits = exits
+    raise refusal
 
 
 def finish(pin, rest, *, authority, selector, clock=None):
@@ -484,35 +608,30 @@ def finish(pin, rest, *, authority, selector, clock=None):
     answer = dict(job=job, work_id=pin.work_id, request_id=request, request_id_generated=generated)
     work = authority.project_work(pin.work_id)
     hidden = _archived(selector, pin.work_id, clock)
-    if hidden and work["status"] == "closed":
-        return _say(dict(answer, request_id_generated=False, result="already finished and archived", archived=True), as_json=args.json)
-    # An archived Job whose Runs have no terminal outcome still owes one.
-    resumed = _declined_by_finish(selector, pin, clock) if work["status"] == "open" else None
-    outcome = None if resumed else _terminal(selector, authority, pin, clock)
-    if hidden and outcome is not None:
-        return _say(dict(answer, request_id_generated=False, result="already finished and archived", archived=True), as_json=args.json)
-    if outcome is None:
-        runs = job_command.runs_of(pin, selector, clock=clock)
-        searched = repositories(selector, authority, pin.work_id, args.repository)
-        if searched.skipped:
-            answer["skipped_repositories"] = list(searched.skipped)
-        given = None
-        if args.commit is not None:
-            given = next(((repository, full) for repository in searched
-                          for full in [full_commit(repository, args.commit)] if full is not None), None)
-            if given is None:
-                _missing_commit(job, "--commit " + args.commit + " is not a commit in any repository it looked in", searched)
-        if resumed:
-            answer.update(_close_elsewhere(pin, job, args, authority, selector, request, clock, *resumed))
-        elif runs["stage"]:
-            answer.update(_finish_candidate(pin, job, runs, args, authority, selector, searched, given, request, clock))
-        else:
-            answer.update(_finish_host(pin, job, runs, args, authority, selector, searched, given, request, clock))
-        if args.repository is not None:
-            remember_repository(selector, answer["repository"])
-        outcome = answer["outcome"]
+    place = selector["path"]
+    # 07H: every Run's state is `admission_drain.run_states`' answer; nothing here decides it.
+    runs = job_command.runs_of(pin, selector, clock=clock)
+    states = job_command.run_states(pin, selector, clock=clock, runs=runs)
+    unfinished = [(run_, live) for run_, (live, terminal, _how) in states.items() if not terminal]
+    if work["status"] == "closed":
+        # A closed Job -- archived or not -- is finished only when every Run is terminal (no historical shortcut).
+        if unfinished:
+            job_command.refuse_unfinished(pin, place, unfinished, "finished")
+        if hidden:
+            return _say(dict(answer, request_id_generated=False, result="already finished and archived", archived=True), as_json=args.json)
+        answer.update(outcome="closed: " + str(work.get("outcome") or "closed"), result="already closed")
     else:
-        answer.update(outcome=outcome, result="already " + ("closed" if work["status"] == "closed" else "finished"))
+        from baton_v12.job_manager import job_archive
+        # An archived Job whose Runs have no terminal outcome still owes one.
+        resumed = _declined_by_finish(selector, pin, clock)
+        outcome = None if unfinished or resumed else job_archive.terminal_outcome(
+            work, [dict(job_id=run_) for run_ in states], authority.job_runs(pin.work_id), states)
+        if outcome is not None:
+            if hidden:
+                return _say(dict(answer, request_id_generated=False, result="already finished and archived", archived=True), as_json=args.json)
+            answer.update(outcome=outcome, result="already finished")
+        else:
+            answer.update(_finish_open(pin, job, runs, unfinished, resumed, args, authority, selector, request, clock, answer))
     answer["archive"] = None if hidden else _visibility(selector, pin, _derived(request, "archive"), True, clock)
     answer["archived"] = True
     if "result" not in answer:
@@ -520,31 +639,46 @@ def finish(pin, rest, *, authority, selector, clock=None):
     return _say(answer, as_json=args.json)
 
 
-def _finish_candidate(pin, job, runs, args, authority, selector, searched, given, request, clock):
+def _finish_open(pin, job, runs, unfinished, resumed, args, authority, selector, request, clock, answer):
+    """An open Job with no terminal outcome yet: record it from main (or the owner's message)."""
+    from tools import job_command
+    place = selector["path"]
+    searched = repositories(selector, authority, pin.work_id, args.repository)
+    if searched.skipped:
+        answer["skipped_repositories"] = list(searched.skipped)
+    given = None
+    if args.commit is not None:
+        given = next(((repository, full) for repository in searched
+                      for full in [full_commit(repository, args.commit)] if full is not None), None)
+        if given is None:
+            _missing_commit(job, "--commit " + args.commit + " is not a commit in any repository it looked in", searched, place,
+                            (pin, unfinished))
+    # 07H: every Run must be terminal, except the one Run whose accepted candidate this finish integrates.
+    chosen = pin.selected_run or (runs["stage"][0] if len(runs["stage"]) == 1 else None)
+    if [one for one in unfinished if one[0] != chosen]:
+        job_command.refuse_unfinished(pin, place, [one for one in unfinished if one[0] != chosen], "finished")
+    if resumed:
+        done = _close_elsewhere(pin, job, args, authority, selector, request, clock, *resumed)
+    elif unfinished:
+        done = _finish_candidate(pin, job, runs, args, authority, selector, searched, given, request, clock, unfinished)
+    elif runs["stage"]:
+        done = _finish_settled(pin, job, runs, args, authority, selector, searched, given, request, clock)
+    else:
+        done = _finish_host(pin, job, runs, args, authority, selector, searched, given, request, clock)
+    if args.repository is not None and done.get("repository"):
+        remember_repository(selector, done["repository"])
+    return done
+
+
+def _finish_candidate(pin, job, runs, args, authority, selector, searched, given, request, clock, unfinished):
+    """The chosen Run is the Job's only unsettled Run: record its accepted candidate's integration
+    on main, or refuse naming that Run's own exit (07H: cancel a live one, complete any other)."""
     from baton_v12.contracts import ContractRefusal
     from tools import job_command
-    run = pin.selected_run or (runs["stage"][0] if len(runs["stage"]) == 1 else None)
-    if run is None:
-        _refuse("Job " + job + " has " + str(len(runs["stage"])) + " Runs and no selected Run, so no candidate is chosen; nothing was done")
-    verdict, why, _disposition = run_state(selector, run, clock)
+    run = unfinished[0][0]
+    verdict, _why = run_state(selector, run, clock)
     if verdict is None:
-        if given is not None and job_command.run_state(selector, run, clock=clock) != "live":
-            # A cancelled or never-reviewed Run has no candidate to integrate: the fix landed elsewhere.
-            reference = branch_of(given[0])
-            if not on_branch(given[0], given[1], reference):
-                _missing_commit(job, "commit " + given[1] + " (from --commit) is not on " + reference + " of " + given[0], searched)
-            return dict(_close_elsewhere(pin, job, args, authority, selector, request, clock, given[0], given[1]), run=run,
-                        not_integrated_because="Run " + run + " has no accepted Baton candidate (" + why + ")")
-        if given is not None:
-            _refuse("Job " + job + "'s Run " + run + " is still live, so it cannot be finished as delivered elsewhere yet; stop it first with `"
-                    + cli_renames.spelled(["job", "cancel", job, "--reason", "<text>"]) + "`, wait until `"
-                    + cli_renames.spelled(["job", "cancel-status", job]) + "` reports shutdown complete, then rerun `"
-                    + cli_renames.spelled(["job", "finish", job, "--commit", given[1]]) + "`; nothing was done")
-        _refuse("Job " + job + "'s Run " + run + " has no accepted Baton candidate to integrate (" + why + "); finish it once "
-                "status shows READY FOR INTEGRATION, or, if the fix landed on main another way, cancel the Run (`"
-                + cli_renames.spelled(["job", "cancel", job, "--reason", "<text>"]) + "`) and rerun with `"
-                + cli_renames.spelled(["job", "finish", job, "--commit", "C"]) + "`, or close it with `" + cli_renames.spelled(
-                    ["job", "close", job, "--outcome", "<outcome>", "--rationale", "<text>"]) + "`; nothing was done")
+        job_command.refuse_unfinished(pin, selector["path"], unfinished, "finished")
     failures, landed = [], None
     for repository in ([given[0]] if given else searched):
         reference = branch_of(repository)
@@ -562,35 +696,29 @@ def _finish_candidate(pin, job, runs, args, authority, selector, searched, given
             return dict(outcome="integrated", run=run, candidate=verdict["head_object"], commit=commit, repository=repository,
                         integration=receipt, **matched)
     why = "accepted candidate " + verdict["head_object"] + " of Run " + run + " is not proved on main" + (" (" + "; ".join(failures) + ")" if failures else "")
-    if given:
-        # The owner named the delivering commit, but main holds other bytes
-        # than the reviewed candidate (a host fix or an edited batch): the Job
-        # was delivered outside Baton. Decline the candidate, then close the
-        # Job satisfied-elsewhere with that commit (059 review round 1).
-        _decline_for(selector, run, verdict, given[0], given[1], clock)
-        return dict(_close_elsewhere(pin, job, args, authority, selector, request, clock, given[0], given[1]),
-                    run=run, candidate=verdict["head_object"], not_integrated_because="; ".join(failures))
-    if landed:
-        _refuse("Job " + job + " cannot be finished as integrated: " + why + ". If " + landed[1] + " delivered the Job, finish it as "
-                "delivered outside Baton (declines the reviewed candidate, closes satisfied-elsewhere, archives): `"
-                + cli_renames.spelled(["job", "finish", job, "--commit", landed[1], "--repository", landed[0]]) + "`; nothing was done")
-    _missing_commit(job, why, searched)
+    if given or landed:
+        # The commit is on main but holds other bytes than the reviewed
+        # candidate (a host fix or an edited batch). 07H (owner ruling
+        # 2026-12-18): finish never ends or declines a Run itself; the owner
+        # completes the Run with a message, then finish closes the Job.
+        repository, commit = given or landed
+        again = ["job", "finish", job, "--commit", commit, "--repository", repository, "--instance", selector["path"]]
+        from baton_v12.worker_manager.integration_retirement import _exit
+        if unfinished[0][1]:
+            ended = job_command.unfinished_exits(pin, selector["path"], unfinished)
+        else:
+            complete = ["job", "complete-run", job, "--run", run, "--instance", selector["path"], "--message", "Delivered on main at " + commit]
+            ended = [_exit("Complete", command_errors.installed_argv(complete), "mark Run " + run + " COMPLETED, citing the commit")]
+        refusal = command_errors.CommandRefusal(
+            "Job " + job + " cannot be finished as integrated: " + why + ". If " + commit + " delivered the Job, make Run " + run
+            + " terminal (`" + shlex.join(ended[0]["command"]) + "`), then finish it (`"
+            + shlex.join(command_errors.installed_argv(again)) + "`); nothing was done")
+        refusal.exits = ended + [_exit("Finish", command_errors.installed_argv(again), "then close the Job satisfied-elsewhere and archive it")]
+        raise refusal
+    _missing_commit(job, why, searched, selector["path"], (pin, unfinished))
 
 
 ELSEWHERE = "Delivered on main at "
-
-
-def _decline_for(selector, run_id, verdict, repository, commit, clock):
-    from baton_v12.job_manager import JobStore, job_integration
-    from baton_v12.job_manager.reading import _ReadOnly
-    from baton_v12.worker_manager import ControlStore
-    from tools.manual_job import _owner_actor
-    reason = ELSEWHERE + commit + " in " + repository + " (job finish --commit); the reviewed candidate is not on main as reviewed"
-    with JobStore.open(selector["job_store"], authority_uuid=selector["authority_uuid"], incarnation="job-finish",
-                       clock=clock) as jobs, \
-            ControlStore.open_readonly(selector["control_store"], incarnation="job-finish", clock=clock) as control:
-        return job_integration.decline(jobs, run_id, candidate=verdict["head_object"], reason=reason,
-                                       actor=_owner_actor(selector, selector["path"]), operations=_ReadOnly(control), control=control)
 
 
 def _declined_by_finish(selector, pin, clock):
@@ -609,19 +737,63 @@ def _declined_by_finish(selector, pin, clock):
     return rest.partition(" (job finish --commit)")[0], commit
 
 
-def _close_elsewhere(pin, job, args, authority, selector, request, clock, repository, commit):
+def _finish_settled(pin, job, runs, args, authority, selector, searched, given, request, clock):
+    """07H A3: every Run is terminal, so no candidate proof: cite the delivering commit (--commit, else
+    the newest commit on main naming the Job); none -> the owner's --message (else the newest
+    `job complete-run` message) citing the Job's Run; neither -> refuse naming both forms."""
+    from baton_v12.job_manager import JobStore, owner_closure
+    from baton_v12.worker_manager.integration_retirement import _exit
+    place = selector["path"]
+    if given is not None and not on_branch(given[0], given[1], branch_of(given[0])):
+        _missing_commit(job, "commit " + given[1] + " (from --commit) is not on " + branch_of(given[0]) + " of " + given[0], searched, place)
+    found = given if given is not None or args.message is not None else next(
+        ((repository, named[0]) for repository in searched for named in [commits_naming(repository, branch_of(repository), job)] if named), None)
+    if found is not None:
+        return _close_elsewhere(pin, job, args, authority, selector, request, clock, *found)
+    with JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
+                                incarnation="job-finish-reader", clock=clock) as jobs:
+        completed = [receipt for run in runs["stage"] for receipt in [owner_closure.receipt_in(jobs._connection, run)]
+                     if receipt is not None and receipt.get("completed")]
+    run = pin.selected_run or (completed[-1]["job_id"] if completed else runs["stage"][-1])
+    message = args.message or next((one["comment"] for one in reversed(completed) if one["job_id"] == run), None)
+    if message is None:
+        finish = ["job", "finish", job, "--instance", place]
+        exits = [_exit("Commit", command_errors.installed_argv(finish + ["--commit", "<commit>", "--repository", "<path>"]),
+                       "cite the main commit that delivered the Job", ["<commit>", "<path>"]),
+                 _exit("Message", command_errors.installed_argv(finish + ["--message", "<text>"]),
+                       "state the Job's outcome in your own words (no commit)", ["<text>"])]
+        refusal = command_errors.CommandRefusal(
+            "Job " + job + " has every Run terminal but no commit on main delivered it and no owner message was given; name "
+            "the commit (`" + shlex.join(exits[0]["command"]) + "`) or state the outcome (`" + shlex.join(exits[1]["command"])
+            + "`); nothing was done")
+        refusal.exits = exits
+        raise refusal
+    return _close_elsewhere(pin, job, args, authority, selector, request, clock, None, run, message=message)
+
+
+def _close_elsewhere(pin, job, args, authority, selector, request, clock, repository, evidence, message=None):
+    """Close the Job satisfied-elsewhere citing a main commit, or (07H, `message`) the Job's Run `evidence`
+    with the owner's message as the rationale, as `job close --evidence` does."""
     from tools import job_command, manual_job
     participant = args.participant or manual_job._owner_actor(selector, selector["path"])["participant"]
-    rationale = args.rationale or ("Delivered on main at " + commit + " outside the reviewed candidate (recorded by job finish)")
+    if message is not None:
+        rationale = args.rationale or message
+    else:
+        rationale = args.rationale or args.message or ("Delivered on main at " + evidence + " outside the reviewed candidate (recorded by job finish)")
     out = io.StringIO()
     close = ["--instance", selector["path"], "--participant", participant, "--request-id", _derived(request, "close"),
-             "--outcome", "satisfied-elsewhere", "--evidence", commit, "--rationale", rationale]
+             "--outcome", "satisfied-elsewhere", "--evidence", evidence, "--rationale", rationale]
+    if message is not None:
+        close += ["--evidence-kind", "job"]
     with contextlib.redirect_stdout(out):
         code = job_command.close(pin, close, authority=authority, selector=selector, clock=clock)
     if code != 0:
-        _refuse("Job " + job + "'s closure was refused (see above); its candidate is declined, so rerun `"
+        _refuse("Job " + job + "'s closure was refused (see above); rerun `"
                 + cli_renames.spelled(["job", "finish", job]) + "` once the cause is fixed; nothing was archived")
-    return dict(outcome="satisfied-elsewhere", commit=commit, repository=repository, evidence_from="--commit",
+    if message is not None:
+        return dict(outcome="satisfied-elsewhere", run=evidence, evidence_from="owner message", message=message,
+                    closure=json.loads(out.getvalue()))
+    return dict(outcome="satisfied-elsewhere", commit=evidence, repository=repository, evidence_from="--commit" if args.commit else "commit subject",
                 closure=json.loads(out.getvalue()))
 
 
@@ -629,24 +801,33 @@ def _finish_host(pin, job, runs, args, authority, selector, searched, given, req
     from tools import job_command, manual_job
     found = None
     if given:
-        found = (given[0], given[1], "--commit")
+        found = (given[0], given[1], "--commit", False)
     else:
         hosted = host_commits(selector, runs["host"], clock)
         for repository in searched:
-            full = next((full for full in (full_commit(repository, one) for one in hosted) if full is not None), None)
+            # 07H: only a commit REACHABLE FROM MAIN delivers; reachability is checked first, so an off-main
+            # (abandoned branch) host-phase commit is ignored and `--message` still applies.
+            # Each host commit's reachability is checked ONCE; a found commit is already proved on main.
+            reference = branch_of(repository)
+            full = next((full for full in (full_commit(repository, one) for one in hosted)
+                         if full is not None and on_branch(repository, full, reference)), None)
             if full is not None:
-                found = (repository, full, "host phase")
+                found = (repository, full, "host phase", True)
                 break
-            named = commits_naming(repository, branch_of(repository), job)
+            named = commits_naming(repository, reference, job)
             if named:
-                found = (repository, named[0], "commit subject")
+                found = (repository, named[0], "commit subject", True)  # read from main itself
                 break
+    if found is None and args.message is not None and runs["host"]:
+        # 07H: no delivering commit, but the owner states the outcome: close citing the newest host Run.
+        return _close_elsewhere(pin, job, args, authority, selector, request, clock, None, runs["host"][-1], message=args.message)
     if found is None:
-        _missing_commit(job, "neither its host phases nor any commit on main records the commit that fixed it", searched)
-    repository, commit, source = found
+        _missing_commit(job, "neither its host phases nor any commit on main records the commit that fixed it", searched, selector["path"],
+                        message=True)
+    repository, commit, source, proved = found
     reference = branch_of(repository)
-    if not on_branch(repository, commit, reference):
-        _missing_commit(job, "commit " + commit + " (from its " + source + ") is not on " + reference + " of " + repository, searched)
+    if not proved and not on_branch(repository, commit, reference):
+        _missing_commit(job, "commit " + commit + " (from its " + source + ") is not on " + reference + " of " + repository, searched, selector["path"])
     participant = args.participant or manual_job._owner_actor(selector, selector["path"])["participant"]
     rationale = args.rationale or ("Fixed on main at " + commit + " (recorded by job finish)")
     out = io.StringIO()
@@ -680,13 +861,16 @@ def decisions(pin, rest, *, authority, selector, clock=None):
     runs = job_command.runs_of(pin, selector, clock=clock)
     run = pin.selected_run or (runs["stage"][0] if len(runs["stage"]) == 1 else None)
     if run is not None and run in runs["stage"]:
-        verdict, why, disposition = run_state(selector, run, clock)
+        # 07H: the Run's state is `admission_drain.run_states`' answer; a terminal Run (cancelled,
+        # completed, integrated, ...) never advertises integration due, whatever verdict it kept.
+        live, terminal, how = job_command.run_states(pin, selector, clock=clock, runs=runs)[run]
+        verdict, why = (None, "Run " + run + " is terminal (" + str(how) + ")") if terminal else run_state(selector, run, clock)
         answer["run"] = dict(run=run, accepted_candidate=None if verdict is None else verdict["head_object"],
-                             integration=disposition, reason=why)
+                             live=live, terminal=terminal, disposition=how, reason=why)
         if answer["owner_action"] != disposition_command.CLOSED:
-            if disposition is not None:
+            if terminal:
                 answer["owner_action"] = disposition_command.CLOSURE_DUE
-                answer["due"] = ("Run " + run + "'s integration disposition is recorded; `"
+                answer["due"] = ("Run " + run + "'s final disposition (" + str(how) + ") is recorded; `"
                                  + cli_renames.spelled(["job", "finish", job]) + "` archives the Job")
             elif verdict is not None:
                 answer["owner_action"] = disposition_command.INTEGRATION_DUE
@@ -872,7 +1056,7 @@ def _candidate(pin, selector, args, directory, held_directory, clock):
         raise _candidate_refusal("Job " + job + " has no selected scheduled Run (" + str(len(runs["stage"])) + " scheduled Runs), so it has "
                                  "no Baton candidate", [("None", None, "no command produces a candidate for a Job without a selected "
                                                          "scheduled Run; a host fix is finished with `job finish`")])
-    verdict, why, _disposition = run_state(selector, run, clock)
+    verdict, why = run_state(selector, run, clock)
     if verdict is None and job_integration.NO_ACCEPTED in why:
         # Every phase finished, yet no accepted, importable verdict holds (a missing line record reads the
         # same): nothing will make one appear, so waiting is no fix.

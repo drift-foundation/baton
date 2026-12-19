@@ -31,14 +31,31 @@ retained and importable candidate, or a commit whose tree is not that candidate'
 from tools import command_errors
 import argparse
 import json
+import shlex
 import sys
 
+from baton_v12.contracts import ContractRefusal
 from baton_v12.job_manager import JobStore, job_integration
 from baton_v12.job_manager.reading import _ReadOnly
 from baton_v12.worker_manager import ControlStore
 from tools import instance
 
 COMMANDS = ("record-integration", "decline-integration")
+
+
+def _missing_candidate(refusal, args):
+    """07H: the kept candidate is gone, so its integration cannot be proved; the owner marks the Run
+    completed with a message (a commit or anything else) instead."""
+    from tools import cli_renames
+    from baton_v12.worker_manager.integration_retirement import _exit
+    job = cli_renames._job_of_run(["--instance", args.instance], args.job) or "<job>"
+    complete = ["job", "complete-run", job, "--run", args.job, "--instance", args.instance, "--message",
+                "Integrated as " + str(args.commit)]
+    said = command_errors.CommandRefusal(refusal.message + "; the candidate's bytes are no longer kept, so its integration cannot "
+                                         "be proved. Mark the Run completed with your message instead: `"
+                                         + shlex.join(command_errors.installed_argv(complete)) + "`; nothing was recorded")
+    said.exits = [_exit("Complete", command_errors.installed_argv(complete), "mark Run " + args.job + " COMPLETED with your message")]
+    return said
 
 
 def main(argv, *, clock=None, stream=None):
@@ -72,9 +89,14 @@ def main(argv, *, clock=None, stream=None):
             ControlStore.open_readonly(selector["control_store"], incarnation="owner-integration", clock=clock) as control:
         if args.command == "record-integration":
             from baton_v12.integration.ordinary_proof import GitProofAdapter
-            answer = job_integration.record(store, args.job, candidate=args.candidate, target=target, actor=actor,
-                                            operations=_ReadOnly(control), control=control,
-                                            adapter=GitProofAdapter(control, repository=args.repository))
+            try:
+                answer = job_integration.record(store, args.job, candidate=args.candidate, target=target, actor=actor,
+                                                operations=_ReadOnly(control), control=control,
+                                                adapter=GitProofAdapter(control, repository=args.repository))
+            except ContractRefusal as refusal:
+                if getattr(refusal, "candidate_missing", False):
+                    raise _missing_candidate(refusal, args) from None
+                raise
         else:
             answer = job_integration.decline(store, args.job, candidate=args.candidate, reason=args.reason, actor=actor,
                                              operations=_ReadOnly(control), control=control)

@@ -152,7 +152,8 @@ class CodexDraft(unittest.TestCase):
         self.agent._seen = None
         self.assertEqual(self.agent.provider_argv("work", model="explicit", reasoning_level="high")[-4:],
                          ["explicit", "-c", 'model_reasoning_effort="high"', "work"])
-        for level in ("HIGH", "", 'x"', 3):
+        # 06DS r5: the level's spelling is the composer's one rule (next_run_bindings.provider_choice); here only text passes.
+        for level in (3, ["high"]):
             with self.subTest(level=level), self.assertRaises(codex_agent.TaskRefusal):
                 self.agent.provider_argv("work", model="explicit", reasoning_level=level)
         self.run.assert_not_called()

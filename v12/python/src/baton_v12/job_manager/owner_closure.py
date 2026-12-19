@@ -3,12 +3,18 @@
 from ..records import read_rows
 import json
 
-from ..worker_manager import boundaries, attempts
-from . import creation, episodes, job_integration, main_thread, manual_takeover, projection, scheduler, submission
+from ..worker_manager import boundaries
+from . import creation, job_integration, main_thread, manual_takeover, scheduler, submission
 from .store import job_signature
 
 KIND = 'owner.close-job'
 refuse = main_thread._refuse
+
+
+def receipt_of_operation(connection, operation_id):
+    """07H: the owner closure (or completion) recorded under `operation_id`, or None."""
+    rows = read_rows(connection, 'operations', columns=('result',), equal=(('kind', KIND), ('state', 'committed'), ('operation_id', operation_id)))
+    return next((json.loads(row[0]) for row in rows), None)
 
 
 def receipt_in(connection, job_id):
@@ -16,7 +22,23 @@ def receipt_in(connection, job_id):
     return next((receipt for row in rows for receipt in [json.loads(row[0])] if receipt['job_id'] == job_id), None)
 
 
-def close(store, authority, control, job_id, *, operation_id, comment, actor):
+LIVE = 'active execution or pending runtime cleanup prevents closure'
+
+
+def complete(store, authority, control, job_id, *, operation_id, message, actor):
+    """07H (owner rulings 2026-12-17/18): the owner marks a Run that is not
+    live COMPLETED with a free-text message (a commit or anything else). No
+    commit proof and no retained candidate are needed. It is an owner closure
+    (so every terminal reader counts it and the scheduler admits nothing more
+    for the Run), recorded with `completed` and the message as its comment;
+    it needs no take-manual-control, and still refuses while execution or
+    runtime cleanup is pending. Exact replay returns the original receipt."""
+    if type(message) is not str or not message.strip():
+        refuse('completion requires a nonblank owner message')
+    return close(store, authority, control, job_id, operation_id=operation_id, comment=message, actor=actor, completed=True)
+
+
+def close(store, authority, control, job_id, *, operation_id, comment, actor, completed=False):
     creation.ordinary_uuid(job_id)
     boundaries.identity(operation_id, 'closure operation')
     if type(comment) is not str or not comment.strip():
@@ -30,6 +52,8 @@ def close(store, authority, control, job_id, *, operation_id, comment, actor):
     if not authority.holds_capability(actor['participant'], 'close', scope=authority.project_work(work_id)['scope']):
         refuse('the installed owner needs close authority in this Work scope')
     operands = dict(job_id=job_id, operation_id=operation_id, comment=comment, recorded_by=actor)
+    if completed:
+        operands['completed'] = True
     signature = job_signature(KIND, operands)
     operation = operation_id
     found, receipt = store.replay(operation, signature, kind=KIND)
@@ -43,21 +67,16 @@ def close(store, authority, control, job_id, *, operation_id, comment, actor):
         return superseded
     # The replacement fence is the real blocker; its refusal names its exit.
     run_replacement.require_unfenced(store._connection, job_id)
-    if manual_takeover.receipt_of(store, job_id) is None:
+    if not completed and manual_takeover.receipt_of(store, job_id) is None:
         refuse('ordinary Job closure requires explicit take-manual-control first: run `job take-manual-control <job> --run '
                + job_id + ' --instance INSTANCE --request-id NEW-UUID`, then close the Job with `job close <job> --instance INSTANCE --participant OWNER --request-id NEW_UUID --outcome OUTCOME --rationale TEXT`')
     identity = job_integration._phase_identity(store, job_id)
-    # Observe other owners only outside our transaction. All attempts, including
-    # replaced ones, must have settled their runtime obligations. Admission is
-    # serialized below against allocations and Start intents in this journal.
-    for row in rows:
-        for episode in episodes.episodes_of(store, row['stage_id']):
-            runtime = attempts.attempt_runtime_of(control, episode['attempt_id'])
-            if runtime is not None:
-                if runtime['execution_runtime'] not in ('not-started', 'quiescent', 'destroyed') or runtime['cleanup'] not in ('complete', 'retained'):
-                    refuse('active execution or pending runtime cleanup prevents closure')
-            elif 'admit' in projection.receipts_of(store, row['stage_id'], episode['episode']):
-                refuse('admitted execution without settled runtime evidence prevents closure')
+    # 07H: whether the Run is live is decided by `admission_drain.run_states` alone, outside
+    # our transaction; under the lock only a change of its allocations is refused (retry).
+    from .admission_drain import observer, run_states
+    if run_states(store, [job_id], observer(control))[job_id][0]:
+        refuse(LIVE)
+    allocations = [scheduler.allocation_rows(store, row['stage_id']) for row in rows]
 
     def perform(connection):
         if receipt_in(connection, job_id) is not None:
@@ -65,9 +84,8 @@ def close(store, authority, control, job_id, *, operation_id, comment, actor):
         from . import host_phases
         host_phases.require_no_open_phase(connection, job_id)
         job_integration._recheck_current(store, job_id, identity)
-        for row in rows:
-            if any(one['allocation_state'] != 'released' for one in scheduler.allocation_rows(store, row['stage_id'])):
-                refuse('active execution or pending runtime cleanup prevents closure')
+        if [scheduler.allocation_rows(store, row['stage_id']) for row in rows] != allocations:
+            refuse('the Run changed while it was being closed; rerun the same command')
         return dict(operands, work_id=work_id, recorded_at=store._now())
 
     return store.transact(operation, KIND, signature, perform)

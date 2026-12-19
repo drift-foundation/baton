@@ -97,8 +97,9 @@ class Participation(unittest.TestCase):
         self.assertNotEqual(a["profile_digest"], b["profile_digest"])
         self.assertEqual(a["adapter_digest"], b["adapter_digest"])
         self.assertEqual(a["policy_digest"], b["policy_digest"])
+        from tools import next_run_bindings
         for member in ("requested_model", "reported_identity"):
-            with self.assertRaises(policy.PolicyRefusal):
+            with self.assertRaises((policy.PolicyRefusal, next_run_bindings.BindingRefusal)):
                 fixture.identities(**{member: ""})
 
 
@@ -307,3 +308,22 @@ class ConfiguredCodex(unittest.TestCase):
         for key, member in (("environment_validated", False), ("status", 1), ("status", True)):
             changed = dict(self.invocation, **{key: member})
             self.assertFalse(subject.acceptable(self.record(invocation=changed)))
+
+
+class TheTurnAttributionIsWhatWasPassed(unittest.TestCase):
+    """06D (owner 2026-12-18): a turn's Model and Model-Level trailers record
+    exactly the model and level Baton passed, never a catalog default."""
+
+    def test_the_level_is_the_selections_and_none_is_unknown(self):
+        from baton_v12 import checkpoint_profiles
+        from baton_v12.worker_manager import model_attribution
+        passed = model_attribution.turn_attribution({"provider": "codex", "requested_model": "gpt-6.3-astra",
+                                                     "reasoning_level": "persistent"}, job="J", run="R")
+        self.assertEqual((passed["vendor"], passed["model"], passed["level"]), ("openai", "gpt-6.3-astra", "persistent"))
+        message = checkpoint_profiles.turn_message(passed)
+        self.assertIn("Model: gpt-6.3-astra\n", message)
+        self.assertIn("Model-Level: persistent\n", message)
+        # A selection that passed no level (composed before 06D): the catalog's default is not substituted.
+        unnamed = model_attribution.turn_attribution({"provider": "codex", "requested_model": "gpt-6.3-astra"}, job="J", run="R")
+        self.assertIsNone(unnamed["level"])
+        self.assertIn("Model-Level: unknown\n", checkpoint_profiles.turn_message(unnamed))

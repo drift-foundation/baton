@@ -65,7 +65,7 @@ from baton_v12.integration import git_profile
 from baton_v12.integration import admission, driver
 from baton_v12.integration.driver import admit_authorized_result
 from baton_v12.integration.git_profile import GitIntegrationProfile
-from baton_v12.job_manager import (ending, execution_limits,
+from baton_v12.job_manager import (admission_drain, ending, execution_limits,
                                    failure_analysis,
                                    native_handoffs, review_driver,
                                    role_capability, role_contract, scheduler)
@@ -929,18 +929,17 @@ def _settleable(worker_id, workers):
     return all(one["worker_id"] != worker_id for one in workers)
 
 
-def live_unproduced(given, job_store):
+def live_unproduced(given, job_store, control_store=None):
     """W02X: `(job_id, worker_id)` of every LIVE Job whose source worker is not configured.
 
     Terminal is the Job store owner's answer (`admission_drain.job_terminal`),
     never inferred from the configuration. A terminal Job's binding keeps
     naming its removed worker; a live one would have nothing to run on.
     """
-    from baton_v12.job_manager import admission_drain
     producers = {one["worker_id"] for one in given["workers"] if one["role"] == "implementation"}
     return [(one["job_id"], one["source_worker_id"]) for one in given["job_bindings"]
             if one["job_id"] is not None and one["source_worker_id"] not in producers
-            and not admission_drain.job_terminal(job_store, one["job_id"])]
+            and not admission_drain.job_terminal(job_store, one["job_id"], admission_drain.observer(control_store))]
 
 
 def _held_bindings(given):
@@ -10097,12 +10096,7 @@ def worker_identity(worker, catalog=None, destination=None):
                          if type(slot) is dict and slot.get("reference")})
     return model_catalog.identity(selection.get("provider"), selection.get("requested_model"),
                                   ",".join(references) or None, worker["worker_id"], catalog,
-                                  level=selection.get("reasoning_level"),
-                                  recompose=lambda good: model_catalog.recompose_line(
-                                      worker["worker_id"], selection.get("requested_model"), good,
-                                      destination=destination,
-                                      role=worker.get("role"), account=references[0] if len(references) == 1 else None,
-                                      reported=selection.get("reported_identity")))
+                                  level=selection.get("reasoning_level"))
 
 
 def capture_stopped_turn(store, profile, attempt_id, *, message):
@@ -10152,16 +10146,10 @@ def worker_cost_tier(worker, catalog=None):
 
 
 def worker_reasoning_level(worker, catalog=None):
-    """05Q: the level a worker runs at and its basis (configured, or the
-    provider's default), frozen with its generation; None when unknown."""
-    from baton_v12.job_manager import model_catalog
-    contract = worker["deployment"].get("provider_contract")
-    if not contract or not contract["selection"].get("requested_model"):
-        return None
-    chosen = contract["selection"]
-    return {"level": model_catalog.resolved_level(chosen.get("provider"), chosen["requested_model"],
-                                                  chosen.get("reasoning_level"), catalog),
-            "basis": "configured" if chosen.get("reasoning_level") is not None else "provider-default"}
+    """05Q, 06D: the level a worker names, frozen with its generation;
+    None when it names none (level unknown, never a catalog default)."""
+    level = ((worker["deployment"].get("provider_contract") or {}).get("selection") or {}).get("reasoning_level")
+    return {"level": level, "basis": "configured"} if level else None
 
 
 def _pool(given, resolved):
@@ -10283,7 +10271,7 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
         _refuse(f"this Job store is bound to Authority {held!r} and this "
                 f"configuration names {given['authority_uuid']!r}",
                 category="refused", code="operation-collision")
-    for job_id, worker_id in live_unproduced(given, job_store):
+    for job_id, worker_id in live_unproduced(given, job_store, control_store):
         _refuse(f"Job {job_id!r} binds its source to worker {worker_id!r}, "
                 f"which this deployment does not configure as an "
                 f"implementation worker, and the Job is not terminal",
@@ -10563,7 +10551,7 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
             composed.workers.append(dict(one, operations=operations))
         generation = (None if idle else
                       scheduler.activate_pool(job_store, pool,
-                                              resolved)["generation"])
+                                              resolved, admission_drain.observer(control_store))["generation"])
         if not idle and generation != given["pool_generation"]:
             # THE ACCEPTED OPERATION'S OWN ANSWER, KEPT. `_pool_generation`
             # above predicts this from the same durable state and refuses

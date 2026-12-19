@@ -124,13 +124,13 @@ class FromTheReleaseTarballToAScheduledJob(release_fixture.ReleaseTarballInstall
         # 4. Two workers with the release defaults, each installed on its own by the bootstrap repeat.
         done = self.ok(installed, "pool", "add-worker", "claude-team-impl", "--instance", self.selector,
                        "--request-id", str(uuid.uuid4()), "--role", "implementation", "--account", "claude-team",
-                       "--model", "claude-sonnet-5-5", "--reported-identity", "claude-sonnet-5-5",
+                       "--model", "claude-sonnet-5-5", "--reasoning-level", "medium", "--reported-identity", "claude-sonnet-5-5",
                        "--images", str(self.images), "--network", NETWORK, "--workspace-group", WORKSPACE_GROUP,
                        "--verification", "sh tests/verify.sh")
         self.assertIn("added     claude-team-impl", done.stdout)
         done = self.ok(installed, "pool", "add-worker", "claude-team-review", "--instance", self.selector,
                        "--request-id", str(uuid.uuid4()), "--role", "review", "--account", "claude-team",
-                       "--model", "claude-opus-5-5", "--reported-identity", "claude-opus-5-5")
+                       "--model", "claude-opus-5-5", "--reasoning-level", "medium", "--reported-identity", "claude-opus-5-5")
         self.assertIn("added     claude-team-review", done.stdout)
         configured = json.loads((self.destination / "deployment.json").read_text())
         workers = {one["worker_id"]: one for one in configured["workers"]}

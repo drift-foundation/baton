@@ -5,7 +5,7 @@ naming the staged build; `just release` replaces it inside the certified archive
 with the version. `identity` reads it from beside ITSELF, so an installed runtime
 answers without a checkout, a release root or a network:
 
-    12.0.0-rc.1              a certified release
+    12.<release>.<patch>     a certified release (v12/python/VERSION; legacy 12.0.0-rc.N)
     staged <id>              a staged build (`~/opt/baton/staged/snapshots/<id>/`)
     dev build                anything else: a source run or a plain `just build OUT`
 

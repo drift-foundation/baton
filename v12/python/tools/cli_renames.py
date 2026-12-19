@@ -206,6 +206,10 @@ _JOB = tuple(Rename(old, new, purpose, handler, extra, slot, "--work" if slot el
     Rename((), ("job", "end-host-run"),
            "End the Job's open MANUAL host Runs and keep the Job open (it shows PARKED again); reopen with job open-host-run.",
            "tools.job_finish:end_host_run", (), "pin"),
+    # 07H (owner rulings 2026-12-17/18): the owner's free-text completion of a Run that is not live. A new verb.
+    Rename((), ("job", "complete-run"),
+           "Mark a Run that is not live COMPLETED with your free-text message (--message TEXT); no commit proof needed.",
+           "tools.job_finish:complete_run", (), "pin"),
 )
 # Old spellings whose `--job` named the JOB (not a Run).
 JOB_VALUED = {("manager", "archive-work"), ("manager", "restore-work")}

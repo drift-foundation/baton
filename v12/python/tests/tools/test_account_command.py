@@ -210,6 +210,119 @@ class TheAccountNoun(AccountCase):
         self.assertEqual(len(self.cli_calls()), 1)
         self.assertEqual(healthy.read_bytes(), before)
 
+    def test_a_quoted_tilde_broker_root_is_refused_with_the_retry_that_works(self):
+        """06I (owner): `~` is the shell's job. `add` would create a quoted `~/x` as a directory called `~`, so it is
+        refused before anything is made. The printed retry is built only from valid inputs -- the root this instance's
+        registry names, else the environment's unless it too is a quoted `~`, else Baton's default (created by the
+        retry when absent) -- with the verb that was run, its account and options; a `login` of an account not under
+        that root is the `add` that creates it. EVERY retry is RUN here as printed, through the installed router, and
+        succeeds."""
+        home = self.tmp / "home"
+        default = home / ".config" / "baton" / "broker"
+        here = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, here)
+
+        def refused(*verb, **env):
+            code, out, err = self.account(*verb, "--instance", str(self.selector), "--broker-root", "~/b",
+                                          HOME=str(home), **env)
+            self.assertEqual(code, 2, out + err)
+            self.assertIn("never expands it", err)
+            self.assertFalse((self.tmp / "~" / "b").exists())
+            argv = shlex.split(err.split("or run `", 1)[1].split("`", 1)[0])
+            self.assertEqual(argv[:2], ["baton-v12-stack", "account"])
+            return argv
+
+        def runs(argv, **env):
+            code, out, err = self.account(*argv[2:], HOME=str(home), **env)
+            self.assertEqual(code, 0, shlex.join(argv) + "\n" + out + err)
+
+        # No registry, the environment's root a quoted `~` too, Baton's default root absent: a `login` of an account
+        # nowhere is the `add` at the default root, with a fresh request id; run as printed, it creates and adds.
+        self.assertFalse(default.exists())
+        argv = refused("login", "claude-team", BATON_BROKER_ROOT="~/env")
+        self.assertEqual(argv[1:4], ["account", "add", "claude-team"])
+        self.assertEqual(argv[argv.index("--broker-root") + 1], str(default))
+        self.assertIn("--request-id", argv)
+        runs(argv, BATON_BROKER_ROOT="~/env")
+        self.assertEqual(self.registered()["broker_root"], str(default))
+        self.assertFalse((self.tmp / "~").exists())
+        # `add` keeps its verb, with a fresh request id, not the one that was refused.
+        argv = refused("add", "claude-two", "--request-id", "r-t1", BATON_BROKER_ROOT="")
+        self.assertEqual(argv[1:4], ["account", "add", "claude-two"])
+        self.assertNotEqual(argv[argv.index("--request-id") + 1], "r-t1")
+        runs(argv, BATON_BROKER_ROOT="")
+
+        # A registry on a NON-default root -- a full path that holds a directory called `~`, typed explicitly -- is the
+        # root every retry names, whatever the environment says.
+        self.registry.unlink()
+        pool = self.tmp / "~" / "pool"
+        code, out, err = self.account("add", "claude-team", "--instance", str(self.selector), "--request-id", "r-t2",
+                                      "--broker-root", str(pool), HOME=str(home))
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.registered()["broker_root"], str(pool))
+        argv = refused("login", "claude-team", "--force", BATON_BROKER_ROOT=str(self.tmp / "elsewhere"))
+        self.assertEqual(argv[1:4], ["account", "login", "claude-team"])
+        self.assertIn("--force", argv)
+        self.assertNotIn("--request-id", argv)
+        self.assertEqual(argv[argv.index("--broker-root") + 1], str(pool))
+        calls = len(self.cli_calls())
+        renewed = self.tmp / "renewed-login.json"
+        document = fixtures.claude_doc(T0 + 86400)
+        document["claudeAiOauth"]["refreshToken"] += "-renewed"
+        renewed.write_text(json.dumps(document))
+        runs(argv, BATON_BROKER_ROOT=str(self.tmp / "elsewhere"), NEWDOC=str(renewed))
+        self.assertEqual(len(self.cli_calls()), calls + 1)
+        # A `login` of an account not yet under the registry's root: the retry is the `add` there.
+        argv = refused("login", "claude-new")
+        self.assertEqual(argv[1:4], ["account", "add", "claude-new"])
+        self.assertEqual(argv[argv.index("--broker-root") + 1], str(pool))
+        runs(argv)
+        self.assertIn("claude-new", json.dumps(self.registered()))
+        self.assertFalse(default.joinpath("claude-new").exists())
+
+    def test_a_registry_rooted_under_a_symlink_takes_more_accounts_by_either_spelling(self):
+        """06I review r3 (A2): a registry whose broker_root is spelled through a symlink (`/lib/...` for `/usr/lib/...`)
+        holds its sources in that spelling. A typed --broker-root that is the same root by real path -- the link's
+        spelling or the real one -- is that registry's root and is kept as the registry spells it, so adding a second
+        and third account succeeds and the registry stays one root."""
+        real = self.tmp / "usr-lib" / "demo-06i"
+        real.mkdir(parents=True, mode=0o700)
+        (self.tmp / "lib").symlink_to(self.tmp / "usr-lib")
+        linked = self.tmp / "lib" / "demo-06i"
+        code, out, err = self.account("add", "claude-one", "--instance", str(self.selector), "--request-id", "r-l1",
+                                      "--broker-root", str(real))
+        self.assertEqual(code, 0, out + err)
+        # The registry as the base wrote it for a root named through the link: every path in the link's spelling.
+        held = self.registry.read_text().replace(str(real), str(linked))
+        self.registry.write_text(held)
+        self.assertEqual(self.registered()["broker_root"], str(linked))
+        for name, typed in (("claude-two", str(linked)), ("claude-three", str(real)), ("claude-four", None)):
+            with self.subTest(typed=typed):
+                code, out, err = self.account("add", name, "--instance", str(self.selector), "--request-id", "r-" + name,
+                                              *(("--broker-root", typed) if typed else ()))
+                self.assertEqual(code, 0, out + err)
+                document = self.registered()
+                self.assertEqual(document["broker_root"], str(linked))
+                self.assertEqual({os.path.dirname(os.path.dirname(one["path"])) for one in document["sources"]}, {str(linked)})
+                self.assertTrue((real / name).is_dir())
+        code, out, err = self.account("check", "--instance", str(self.selector))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("4 accounts", out)
+
+    def test_a_typed_broker_root_is_resolved_by_its_real_path(self):
+        """06I (owner): a typed --broker-root is resolved once from where the command was typed, by its real path:
+        `link/..` is the link target's parent, never the lexical one."""
+        (self.tmp / "deep" / "sub").mkdir(parents=True)
+        (self.tmp / "hop").symlink_to(self.tmp / "deep" / "sub")
+        here = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, here)
+        code, out, err = self.account("add", "claude-team", "--instance", str(self.selector), "--request-id", "r-rp",
+                                      "--broker-root", "hop/../broker")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.registered()["broker_root"], str(self.tmp / "deep" / "broker"))
+
     def test_a_failed_login_registers_nothing_and_keeps_no_receipt(self):
         code, out, err = self.account("add", "claude-team", "--instance", str(self.selector), "--request-id", "r-4",
                                       FAIL="1")

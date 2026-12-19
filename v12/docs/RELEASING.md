@@ -40,8 +40,8 @@ Building those images is not documented yet; that is a known gap.
 > **Status.** The release channel below is the agreed target (owner, 2026-12-15), built as Job 04A.
 > `just build <sha>`, `just release <version>`, `just deploy`, `just releases` and `just channel`
 > exist (`python/tools/release.py`), and `identity` reports `release`: the version, `staged <id>` or
-> `dev build`. Releases `12.0.0-rc.1` and `12.0.0-rc.2` have been cut; both are runtime-only
-> tarballs with no worker images or image installer. A release cut after 04T also carries
+> `dev build`. The first releases were runtime-only tarballs with no worker images or image
+> installer ([Release history](#release-history)). A release cut after 04T also carries
 > `worker-context/` (the worker image build inputs) and [INSTALL.md](../INSTALL.md); its
 > `baton-v12-stack pool install-images --request-id <uuid> --state <dir>`, run from the unpacked
 > release, builds the worker images and writes `<dir>/worker-images.json` (per provider: `reference`,
@@ -69,7 +69,7 @@ A **release** is one such build, certified and stored read-only under a version:
 ~/opt/baton/releases/<version>/                      certified, read-only
     baton-<version>-linux-x86_64.tar.gz              distro/ (with worker-images.json), worker-context/,
                                                      INSTALL.md, docs/; sorted entries, fixed mtimes
-                                                     (rc.1 and rc.2: distro/ only)
+                                                     (releases before 04T: distro/ only)
     MANIFEST.json                                    version, commit, tree, certifying evidence,
                                                      broker contract version, store schema versions,
                                                      worker images and the worker-context digest
@@ -78,7 +78,8 @@ A **release** is one such build, certified and stored read-only under a version:
 ~/opt/baton/releases/current -> <version>            the highest certified version
 ```
 
-Versions look like `12.0.0-rc.1`. A release is cut only from a clean, committed `main` HEAD
+Versions look like `12.<release>.<patch>`, with no release-candidate suffix.
+A release is cut only from a clean, committed `main` HEAD
 whose **full `just test-all`** is green for exactly that tree: every group the commit's
 `tools/parallel_test.py` declares in `GROUPS` (all nine today, the engine, packaged and
 supervised groups and the required engine cases included), with no skip outside its
@@ -147,7 +148,7 @@ An upgrade is a check of the name, a snapshot, then the deploy, in place
 ([Stack guide](STACK.md#upgrade-in-place-just-deploy)):
 
 ```sh
-PROJECT=acme VERSION=12.0.0-rc.11
+PROJECT=acme VERSION='12.<release>.<patch>'     # your project's name; the version to deploy
 INSTANCE=$(just instance "$PROJECT") &&
 "$INSTANCE/distro/baton-v12-stack" snapshot --instance "$INSTANCE/instance.json" \
   --output "$(dirname "$INSTANCE")/snapshots/$(date -u +%F)-pre-$VERSION" &&
@@ -201,3 +202,12 @@ release user needs; developer pages (this one, `STACK.md`, `DESIGN.md`,
 from shipped pages. `docs/V12-WORKER-INSTRUCTIONS.md` ships byte for byte: it is
 the instruction text every worker's adapter embeds, so its mentions of Baton's own
 development apply only when the project is Baton; its links are still checked.
+
+<!-- version-history: begin -->
+## Release history
+
+This section is a record, not a procedure: it keeps the concrete versions it names.
+
+- `12.0.0-rc.1` and `12.0.0-rc.2`: runtime-only tarballs (`distro/` only), with no worker images
+  or image installer.
+<!-- version-history: end -->

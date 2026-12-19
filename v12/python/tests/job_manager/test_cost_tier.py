@@ -273,22 +273,26 @@ class TheImplementationTier(TierCase):
         """05Q review r1 finding 1: workers whose model@level the catalog
         places nowhere never start a fresh Run silently untiered."""
         self.pool(leveled("impl-haiku", "implementation", "claude-haiku-5-5", None, provider="claude"),
-                  leveled("impl-luna", "implementation", "gpt-6-luna", None), worker("review-3", "review", 3))
+                  leveled("impl-luna", "implementation", "gpt-6-luna", "low"), worker("review-3", "review", 3))
         stage = self.live_stage("implementation")
         with self.assertRaises(ContractRefusal) as caught:
             reserve(self.jobs, stage)
         impossible = caught.exception.impossible
         self.assertEqual((impossible["state"], impossible["filter"]), ("DECISION", "cost-tier"))
-        self.assertIn("claude-haiku-5-5@medium, gpt-6-luna@default", impossible["cause"])
-        self.assertIn('{"pattern": "claude-haiku-5-5@medium", "vendor": "anthropic", "family": "haiku", "tier": 1, '
+        self.assertIn("claude-haiku-5-5@unknown, gpt-6-luna@low", impossible["cause"])
+        self.assertIn('{"pattern": "gpt-6-luna@low", "vendor": "openai", "family": "luna", "tier": 1, '
                       '"fitted_for": []}', impossible["advice"])
+        # 06D: a worker naming no level is composed again with it, never placed by an overlay entry.
+        self.assertIn("`baton-v12-stack pool check --instance " + self.INSTANCE + "`, which prints the command composing "
+                      "each of claude-haiku-5-5@unknown again with its --reasoning-level", impossible["advice"])
+        self.assertNotIn('"claude-haiku-5-5@unknown"', impossible["advice"])
         self.assertIn(self.OVERLAY, impossible["advice"])
         self.assertIn("`baton-v12-stack pool refresh --instance " + self.INSTANCE + "`", impossible["advice"])
 
     def test_one_unknown_worker_among_untiered_ones_does_not_let_the_run_through(self):
         """05Q review r2: an unknown identity is excluded like an untiered
         one; a pool with no tiered worker holds DECISION, naming both."""
-        self.pool(leveled("impl-haiku", "implementation", "claude-haiku-5-5", None, provider="claude"),
+        self.pool(leveled("impl-haiku", "implementation", "claude-haiku-5-5", "medium", provider="claude"),
                   worker("impl-unknown", "implementation", None), worker("review-3", "review", 3))
         stage = self.live_stage("implementation")
         with self.assertRaises(ContractRefusal) as caught:
@@ -332,7 +336,7 @@ class TheImplementationTier(TierCase):
         self.pool(worker("impl-unknown", "implementation", None), worker("review-unknown", "review", None))
         self.reserved("implementation")
         # The pool gains an untiered Haiku and a tier-0 worker in both lanes.
-        haiku = lambda worker_id, lane: leveled(worker_id, lane, "claude-haiku-5-5", None, provider="claude")
+        haiku = lambda worker_id, lane: leveled(worker_id, lane, "claude-haiku-5-5", "medium", provider="claude")
         self.pool(worker("impl-unknown", "implementation", None), haiku("impl-haiku", "implementation"),
                   worker("impl-0", "implementation", 0), worker("review-unknown", "review", None),
                   haiku("review-haiku", "review"), worker("review-0", "review", 0), worker("review-1", "review", 1))
@@ -363,7 +367,7 @@ class TheImplementationTier(TierCase):
         from baton_v12.job_manager import worker_lock
         from tests.job_manager import fixtures
         self.pool(worker("impl-1", "implementation", 1), worker("impl-0", "implementation", 0),
-                  leveled("impl-haiku", "implementation", "claude-haiku-5-5", None, provider="claude"),
+                  leveled("impl-haiku", "implementation", "claude-haiku-5-5", "medium", provider="claude"),
                   worker("impl-1b", "implementation", 1), worker("impl-2", "implementation", 2),
                   worker("review-3", "review", 3))
         self.assertEqual(self.reserved("implementation")[0]["worker_id"], "impl-1")
@@ -387,7 +391,7 @@ class TheImplementationTier(TierCase):
         # And with no qualifying alternate, recovery names none.
         self.pool(worker("impl-1b", "implementation", 1), worker("impl-2", "implementation", 2),
                   worker("impl-0", "implementation", 0),
-                  leveled("impl-haiku", "implementation", "claude-haiku-5-5", None, provider="claude"),
+                  leveled("impl-haiku", "implementation", "claude-haiku-5-5", "medium", provider="claude"),
                   worker("review-3", "review", 3))
         self.assertIsNone(worker_lock.reassign_target(self.jobs, self.live_stage("implementation"), {"impl-1b"}))
 
@@ -458,15 +462,6 @@ class TheImplementationTier(TierCase):
                          "knows)")
         self.assertEqual(stage["attempt_tier"]["tier"], 2)
 
-    def test_a_pair_whose_level_the_release_does_not_know_is_placed_by_its_bare_model(self):
-        """No pattern keys on "default": gpt-6-luna has no level facts."""
-        self.pool(leveled("impl-luna", "implementation", "gpt-6-luna", None), worker("review-3", "review", 3))
-        with self.assertRaises(ContractRefusal) as caught:
-            reserve(self.jobs, self.live_stage("implementation"))
-        advice = caught.exception.impossible["advice"]
-        self.assertIn('{"pattern": "gpt-6-luna", "vendor": "openai", "family": "luna", "tier": 1, "fitted_for": []}', advice)
-        self.assertNotIn("@default\"", advice)
-
     def test_tier_0_is_never_the_nearest_lower_of_a_job_that_asked_for_another_tier(self):
         """Owner 2026-12-16: tier 0 is reserved, used only when explicitly
         asked. A Job asking for tier 2 falls to tier 1, never to tier 0."""
@@ -495,7 +490,7 @@ class TheImplementationTier(TierCase):
         return [one for one in scheduler.active_pool_document(self.jobs)["workers"] if one["lane"] == lane]
 
     def test_a_generation_from_before_05q_keeps_untiered_workers_untiered(self):
-        self.pool(leveled("impl-luna", "implementation", "gpt-6-luna", None), worker("review-3", "review", 3), legacy=True)
+        self.pool(leveled("impl-luna", "implementation", "gpt-6-luna", "low"), worker("review-3", "review", 3), legacy=True)
         self.reserved("implementation")
         self.assertIsNone(cost_tier.summary(self.jobs, "job-a"))
 
@@ -703,12 +698,13 @@ class NoAutomaticEscalation(TierCase):
 
 
 def leveled(worker_id, lane, model, level, provider="codex"):
-    """05Q: a pool worker of `model@level`, its identity, tier and level
-    basis resolved by the real release catalog (as activation freezes them)."""
+    """05Q: a pool worker of `model@level`, its identity and tier resolved
+    by the real release catalog (as activation freezes them); 06D: no level
+    is model@unknown, untiered."""
     one = worker(worker_id, lane, model_catalog.tier_of(model, level=level, provider=provider))
     one["identity"] = model_catalog.identity(provider, model, provider + "-a", worker_id, level=level)
-    one["reasoning_level"] = {"level": model_catalog.resolved_level(provider, model, level),
-                              "basis": "configured" if level else "provider-default"}
+    if level:
+        one["reasoning_level"] = {"level": level, "basis": "configured"}
     return one
 
 
@@ -718,19 +714,19 @@ class OneModelAtTwoLevels(TierCase):
 
     def setUp(self):
         super().setUp()
-        self.pool(leveled("impl-medium", "implementation", "gpt-6.3-astra", None),
+        self.pool(leveled("impl-medium", "implementation", "gpt-6.3-astra", "medium"),
                   leveled("impl-max", "implementation", "gpt-6.3-astra", "max"),
                   leveled("review-max", "review", "gpt-6.3-astra", "max"),
                   leveled("review-medium", "review", "gpt-6.3-astra", "medium"))
 
-    def test_the_run_starts_on_the_default_level_at_its_start_tier(self):
+    def test_the_run_starts_on_the_medium_level_at_its_start_tier(self):
         allocation, record = self.reserved("implementation")
         self.assertEqual((allocation["worker_id"], record["tier"], record["reason"]), ("impl-medium", 1, "start"))
-        # The attempt records its frozen pair, that its level is the provider's default, and the scale.
+        # The attempt records its frozen pair, that its level is configured, and the scale.
         self.assertEqual((record["model"], record["level_basis"], record["catalog_version"]),
-                         ("gpt-6.3-astra@medium", "provider-default", 2))
+                         ("gpt-6.3-astra@medium", "configured", 2))
         summary = cost_tier.summary(self.jobs, "job-a")
-        self.assertEqual((summary["model"], summary["level_basis"]), ("gpt-6.3-astra@medium", "provider-default"))
+        self.assertEqual((summary["model"], summary["level_basis"]), ("gpt-6.3-astra@medium", "configured"))
         self.assertEqual(scheduler.worker_identity_of(self.jobs, allocation)["model"], "gpt-6.3-astra@medium")
 
     def test_the_real_projection_keeps_each_attempts_scale_pair_and_level_basis(self):
@@ -746,20 +742,20 @@ class OneModelAtTwoLevels(TierCase):
         projected = self.projected()
         held = next(one for job in projected["jobs"] for one in job["stages"] if one["stage_id"] == "job-a/implementation")
         expected = {"tier": 1, "reason": "start", "rebound": False, "catalog_version": 2, "model": "gpt-6.3-astra@medium",
-                    "level_basis": "provider-default"}
+                    "level_basis": "configured"}
         self.assertEqual(held["attempt_tier"], dict(expected, reason="sticky"))
         self.assertEqual(held["attempt_tiers"], {first["assignment_id"]: expected})
         said = job_observation.attempt_tier_text(held["attempt_tier"])
-        self.assertEqual(said, "cost tier 1 everyday (the bound worker's tier) on gpt-6.3-astra@medium (provider default "
+        self.assertEqual(said, "cost tier 1 everyday (the bound worker's tier) on gpt-6.3-astra@medium (configured "
                                "level, requested; not confirmed by the provider)")
         attempts = {one["attempt_id"]: one for one in job_observation._attempts(held, {})["attempts"]}
         self.assertEqual(attempts[first["assignment_id"]]["tier"],
-                         "cost tier 1 everyday (the Run's starting tier) on gpt-6.3-astra@medium (provider default level, "
+                         "cost tier 1 everyday (the Run's starting tier) on gpt-6.3-astra@medium (configured level, "
                          "requested; not confirmed by the provider)")
         self.assertEqual(attempts[stage["attempt_id"]]["tier"], said)
 
     def test_the_two_levels_are_different_identities_for_review_ranking(self):
-        medium = scheduler.identity_of(leveled("a", "review", "gpt-6.3-astra", None))
+        medium = scheduler.identity_of(leveled("a", "review", "gpt-6.3-astra", "medium"))
         maximum = scheduler.identity_of(leveled("b", "review", "gpt-6.3-astra", "max"))
         explicit = scheduler.identity_of(leveled("c", "review", "gpt-6.3-astra", "medium"))
         self.assertEqual(scheduler.identity_rank(maximum, medium), 2)  # differs first in model (model@level)

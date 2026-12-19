@@ -20,7 +20,7 @@ from unittest import mock
 from baton_v12.job_manager import model_catalog
 from tests.tools import test_broker_accounts as broker_fixtures
 from tests.tools import test_connected_creation as connected
-from tools import account_command, bootstrap, instance, pool, pool_apply, stack, stack_command, stage_execution
+from tools import account_command, bootstrap, instance, next_run_bindings, pool, pool_apply, stack, stack_command, stage_execution
 from tools import worker_image_install
 
 GROUP = "4242"
@@ -96,15 +96,16 @@ class InstalledPoolCase(connected.ConnectedCreationCase):
                 code = exit.code
         return code, said.getvalue()
 
-    def add(self, worker_id, *extra, request=None, role="implementation", account="claude-team"):
-        # 05C: every worker names a catalogued model.
+    def add(self, worker_id, *extra, request=None, role="implementation", account="claude-team", level="medium"):
+        # 05C: every worker names a catalogued model; 06D: and its reasoning level (None: omitted).
         model = () if "--model" in extra else ("--model", "claude-sonnet-5-5", "--reported-identity", "claude-sonnet-5-5")
-        return self.pool("add-worker", worker_id, "--instance", self.selector,
-                         "--request-id", request or "add-" + worker_id, "--role", role, "--account", account, *model, *extra)
+        named = () if "--reasoning-level" in extra or level is None else ("--reasoning-level", level)
+        return self.pool("add-worker", worker_id, "--instance", self.selector, "--request-id", request or "add-" + worker_id,
+                         "--role", role, "--account", account, *model, *named, *extra)
 
-    def first(self, *extra):
+    def first(self, *extra, **named):
         return self.add("impl-1", "--images", str(self.images), "--network", self.config["network"],
-                        "--workspace-group", GROUP, "--verification", "sh tests/verify.sh", *extra)
+                        "--workspace-group", GROUP, "--verification", "sh tests/verify.sh", *extra, **named)
 
     def inputs(self):
         return json.loads(Path(self.state, "install-inputs.json").read_text())
@@ -195,13 +196,17 @@ class AddWorker(InstalledPoolCase):
     def test_a_receipt_from_before_the_reasoning_level_still_replays(self):
         """05Q review r1 finding 6: an unset --reasoning-level is no operand,
         so a pre-upgrade receipt (whose selection never named it) replays,
-        and the same request id naming a level is another request."""
+        and the same request id naming a level is another request. 06D: the
+        receipt is replayed before the level rule refuses anything."""
         import hashlib
         self.pair()
         before = self.snapshot()
         place = Path(self.state, "config", "pool-requests", hashlib.sha256(b"add-review-1").hexdigest() + ".json")
-        self.assertNotIn("reasoning_level", json.loads(place.read_text())["selection"])
-        code, said = self.add("review-1", role="review")
+        kept = json.loads(place.read_text())
+        self.assertEqual(kept["selection"]["reasoning_level"], "medium")
+        kept["selection"].pop("reasoning_level")
+        place.write_text(json.dumps(kept))
+        code, said = self.add("review-1", role="review", level=None)
         self.assertEqual(code, 0, said)
         self.assertIn("replayed request add-review-1; nothing was changed", said)
         code, said = self.add("review-1", "--reasoning-level", "high", role="review")
@@ -220,6 +225,8 @@ class AddWorker(InstalledPoolCase):
             "compose-worker", "--deployment", os.path.join(self.state, "deployment.json"), "--worker-id",
             "review-doc", "--role", "review", "--participant", "worker.review-doc", "--image-reference",
             record["reference"], "--image-digest", record["digest"], "--cli-build", record["cli_build"],
+            "--provider", "claude", "--requested-model", "claude-sonnet-5-5", "--reported-identity", "claude-sonnet-5-5",
+            "--reasoning-level", "medium",
             "--network", self.config["network"], "--credential-sources",
             os.path.join(self.state, "config", "credential-sources.json"), "--credential",
             "claude=operator-file:claude-team", "--workspace-group", GROUP, "--task-document",
@@ -278,14 +285,50 @@ class AddWorkerRefusals(InstalledPoolCase):
 
     def test_a_codex_worker_needs_a_selected_model(self):
         self.registered("codex-team")
-        self.assert_refused(self.first("--account", "codex-team", "--model", ""), "--model MODEL and --reported-identity IDENTITY")
+        self.assert_refused(self.first("--account", "codex-team", "--model", ""), "and no model")
 
     def test_every_worker_names_its_model_and_the_refusal_names_the_operands(self):
-        """05C: --model is required for any provider; the fix is a runnable line."""
+        """05C: --model is required for any provider; 06D: the fix is the
+        same command with the missing flag, a template exit naming <model>."""
         self.registered()
-        self.assert_refused(self.first("--model", ""), "--model MODEL and --reported-identity IDENTITY",
-                            " pool add-worker impl-1 --instance " + self.selector + " --request-id <new-uuid> --role implementation "
-                            "--account claude-team --model <model> --reported-identity <identity>")
+        self.assert_refused(self.first("--model", ""), "this one names no identity and no model",
+                            "Template, not runnable as shown; first replace <identity> and <model>: ",
+                            " pool add-worker impl-1 --instance " + self.selector + " --request-id add-impl-1 --role "
+                            "implementation --account claude-team --reasoning-level medium --images " + str(self.images)
+                            + " --network " + self.config["network"] + " --workspace-group " + str(GROUP) + " --verification "
+                            "'sh tests/verify.sh' --model '' --reported-identity '<identity>' --model '<model>'\n")
+        self.assert_refused(self.add("impl-1", "--model", "claude-sonnet-5-5"),
+                            "this one names no identity", "Template, not runnable as shown; first replace "
+                            "<identity>: ", "--model claude-sonnet-5-5 --reported-identity '<identity>'\n")
+        # 06DS r5: a blank or whitespace-only model names no model.
+        self.assert_refused(self.first("--model", "   ", "--reported-identity", "claude-sonnet-5-5"),
+                            "this one names no model", "first replace <model>: ")
+
+    def test_a_command_naming_no_provider_selection_prints_every_missing_flag_and_runs_filled(self):
+        """06DS r5 A1: through the installed dispatcher, add-worker naming no
+        account, identity, model or level is refused with one template naming
+        all four (computed from the shared check), and filled it adds the worker."""
+        self.registered()
+        argv = ["pool", "add-worker", "impl-1", "--instance", self.selector, "--request-id", "add-impl-1", "--role",
+                "implementation", "--images", str(self.images), "--network", self.config["network"],
+                "--workspace-group", str(GROUP), "--verification", "sh tests/verify.sh"]
+        said = io.StringIO()
+        with mock.patch.object(pool, "main", functools.partial(pool.main, runner=self.git(self.issued))), \
+                contextlib.redirect_stderr(said), contextlib.redirect_stdout(said):
+            self.assertEqual(stack_command.cli(argv), 2, said.getvalue())
+            self.assertIn("this one names no provider and no identity and no model and no level", said.getvalue())
+            template = said.getvalue().split("first replace <account> and <identity> and <model> and <level>: ")[1]
+            template = template.splitlines()[0]
+            # (the dispatcher hands pool its one resolved --instance=PATH, 078)
+            self.assertEqual(shlex.split(template)[:3], [stack_command.COMMAND, *argv[:2]])
+            self.assertTrue(template.endswith(" --verification 'sh tests/verify.sh' " + shlex.join([
+                "--account", "<account>", "--reported-identity", "<identity>", "--model", "<model>", "--reasoning-level",
+                "<level>"])), template)
+            filled = {"<account>": "claude-team", "<identity>": "claude-sonnet-5-5", "<model>": "claude-sonnet-5-5",
+                      "<level>": "high"}
+            self.assertEqual(stack_command.cli([filled.get(word, word) for word in shlex.split(template)[1:]]), 0,
+                             said.getvalue())
+        self.assertEqual([one["worker_id"] for one in self.configuration()["workers"]], ["impl-1"])
 
     def test_a_model_the_catalog_does_not_know_is_refused_naming_the_catalog_fix(self):
         """05C (SCH-3c): an unknown model has no vendor, family or tier."""
@@ -297,7 +340,8 @@ class AddWorkerRefusals(InstalledPoolCase):
                             "add an entry for 'mystery-1' to this instance's model catalog overlay " + str(overlay),
                             # 05Q review r2: the complete command, not "rerun this command".
                             "then run `", "pool add-worker impl-1 --instance " + self.selector + ' --request-id "$(uuidgen)" '
-                            "--role implementation --account claude-team", "--model mystery-1 --reported-identity mystery-1`")
+                            "--role implementation --account claude-team",
+                            "--model mystery-1 --reported-identity mystery-1 --reasoning-level medium`")
         self.assertEqual(self.inputs().get("workers") or [], [])
         self.assertNotIn(str(Path(self.state, "distro")), model_catalog.overlay_path(self.state))
 
@@ -766,7 +810,7 @@ class PoolCheckSaysTheTiers(InstalledPoolCase):
                               role="review")
         self.assertEqual(code, 0, said)
         code, said = self.pool("check", "--instance", self.selector)
-        self.assertIn("anthropic/fable/claude-fable-5@high (provider default level) tier 2", said)
+        self.assertIn("anthropic/fable/claude-fable-5@medium tier 2", said)
         self.assertNotEqual(code, 0, said)
         self.assertIn("no implementation worker is at the start tier 1 (tiers present: 2); a higher tier is used only "
                       "when the owner nominates it", said)
@@ -776,7 +820,8 @@ class PoolCheckSaysTheTiers(InstalledPoolCase):
     def test_an_everyday_pool_is_ready_without_a_note(self):
         self.pair()
         code, said = self.pool("check", "--instance", self.selector)
-        self.assertIn("anthropic/sonnet/claude-sonnet-5-5@medium (provider default level) tier 1", said)
+        self.assertIn("anthropic/sonnet/claude-sonnet-5-5@medium tier 1", said)
+        self.assertNotIn("provider default", said)
         self.assertNotIn("NOTE", said)
         self.assertIn("ready to schedule", said)
 
@@ -812,7 +857,7 @@ class PoolCheckSaysTheTiers(InstalledPoolCase):
         self.overlay({"models": [{"pattern": "claude-haiku-*", "vendor": "anthropic", "family": "haiku", "tier": 0,
                                   "fitted_for": []}]})
         code, said = self.pool("check", "--instance", self.selector)
-        self.assertIn("anthropic/haiku/claude-haiku-5-5@medium (provider default level) tier 0", said)
+        self.assertIn("anthropic/haiku/claude-haiku-5-5@medium tier 0", said)
         self.assertIn("no implementation worker is at the start tier 1 (tiers present: 0)", said)
         self.overlay({"start_tier": 0, "models": [{"pattern": "claude-haiku-*", "vendor": "anthropic", "family": "haiku",
                                                    "tier": 0, "fitted_for": []}]})
@@ -822,20 +867,22 @@ class PoolCheckSaysTheTiers(InstalledPoolCase):
 
 
 class AWorkerNamesItsReasoningLevel(InstalledPoolCase):
-    """05Q (owner 2026-12-16): `pool add-worker --reasoning-level`, checked
-    against the release's version-specific provider/model facts; the
-    selection carries it, and `pool check` shows each worker as model@level
-    at its pair's tier."""
+    """06D (owner ruling 2026-12-18; supersedes 05Q's optional level): every
+    provider worker names BOTH its model and its reasoning level, with no
+    default anywhere; Baton passes the level verbatim and never validates it
+    against its catalog (the CLI is the authority); `pool check` shows each
+    worker as the model@level it names, at that pair's tier, and reports a
+    worker composed before the rule, with no level, as NOT READY."""
 
     def selection(self, worker_id):
         worker = next(one for one in self.inputs()["workers"] if one["worker_id"] == worker_id)
         return worker["deployment"]["provider_contract"]["selection"]
 
-    def test_the_level_is_carried_and_shown_and_an_omitted_one_is_the_default(self):
+    def test_the_level_is_carried_verbatim_and_shown_as_named(self):
         self.registered()
         code, said = self.first("--model", "claude-opus-5-5", "--reported-identity", "claude-opus-5-5")
         self.assertEqual(code, 0, said)
-        self.assertNotIn("reasoning_level", self.selection("impl-1"))
+        self.assertEqual(self.selection("impl-1")["reasoning_level"], "medium")
         code, said = self.add("review-1", "--model", "claude-opus-5-5", "--reported-identity", "claude-opus-5-5",
                               "--reasoning-level", "max", role="review")
         self.assertEqual(code, 0, said)
@@ -846,40 +893,85 @@ class AWorkerNamesItsReasoningLevel(InstalledPoolCase):
         # A pair the catalog places nowhere is accepted untiered, with the overlay entry that places it.
         self.assertIn("note      claude-haiku-5-5@low is untiered", said)
         self.assertIn('{"pattern": "claude-haiku-5-5@low", "vendor": "anthropic", "family": "haiku", "tier": 1', said)
-        # The tier follows the actual level: an older Opus whose default level is high is tier 2.
-        code, said = self.add("review-3", "--model", "claude-opus-4-8", "--reported-identity", "claude-opus-4-8", role="review")
+        # The tier follows the named level, whatever the model version's default (high for Opus 4.8).
+        code, said = self.add("review-3", "--model", "claude-opus-4-8", "--reported-identity", "claude-opus-4-8",
+                              "--reasoning-level", "low", role="review")
         self.assertEqual(code, 0, said)
         code, said = self.pool("check", "--instance", self.selector)
-        self.assertIn("anthropic/opus/claude-opus-5-5@medium (provider default level) tier 1", said)
+        self.assertIn("anthropic/opus/claude-opus-5-5@medium tier 1", said)
         self.assertIn("anthropic/opus/claude-opus-5-5@max tier 3", said)
-        self.assertIn("anthropic/opus/claude-opus-4-8@high (provider default level) tier 2", said)
+        self.assertIn("anthropic/opus/claude-opus-4-8@low tier 1", said)
         self.assertIn("anthropic/haiku/claude-haiku-5-5@low untiered", said)
         self.assertIn("review-2's claude-haiku-5-5@low is untiered", said)
+        self.assertNotIn("provider default", said)
 
-    def test_a_level_the_model_does_not_support_is_refused_with_the_complete_command(self):
+    def test_a_level_the_catalog_does_not_list_is_passed_verbatim(self):
+        """06D: the CLI is the level's authority; Baton's catalog refuses none."""
         self.registered()
         code, said = self.first("--model", "claude-opus-5-5", "--reported-identity", "claude-opus-5-5",
                                 "--reasoning-level", "ultra")
-        self.assertNotEqual(code, 0)
-        self.assertIn("has no reasoning level 'ultra'; it supports low, medium, high, xhigh, max (default medium)", said)
-        # The whole command again, every operand the first worker named kept, runnable as printed.
-        self.assertIn("pool add-worker impl-1 --instance " + self.selector + ' --request-id "$(uuidgen)" --role implementation '
-                      "--account claude-team --images " + str(self.images) + " --network " + self.config["network"]
-                      + " --workspace-group " + str(GROUP) + " --verification 'sh tests/verify.sh' --model claude-opus-5-5 "
-                      "--reported-identity claude-opus-5-5 --reasoning-level medium`", said)
-        self.assertNotIn("<", said.split("e.g.")[1])
-        self.assertIn("Nothing was changed.", said)
-        self.assertEqual(self.inputs().get("workers") or [], [])
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.selection("impl-1")["reasoning_level"], "ultra")
+        self.assertIn("note      claude-opus-5-5@ultra is untiered", said)
 
-    def test_a_level_for_an_unknown_model_is_refused_before_anything_is_composed(self):
-        """05Q review r1 finding 5: validated whatever the catalog knows."""
+    def test_a_worker_without_a_level_is_refused_with_the_command_and_the_flag_as_a_template(self):
+        """06D A1: the refusal carries the same command plus the missing
+        flag as a template exit; completed, it adds the worker."""
         self.registered()
-        code, said = self.first("--model", "mystery-model", "--reported-identity", "mystery-model",
-                                "--reasoning-level", "high")
-        self.assertNotEqual(code, 0)
-        self.assertIn("lists no reasoning levels for it", said)
-        self.assertIn("no other fix exists", said)
+        code, said = self.first(level=None)
+        self.assertEqual(code, 2, said)
+        self.assertIn("refused: every implementation worker names its provider, reported identity, model and reasoning "
+                      "level, and this one names no level", said)
+        self.assertIn("Nothing was changed.", said)
+        template = said.split("Template, not runnable as shown; first replace <level>: ")[1].splitlines()[0]
+        self.assertEqual(template, shlex.join([stack_command.COMMAND, "pool", "add-worker", "impl-1", "--instance", self.selector,
+                                               "--request-id", "add-impl-1", "--role", "implementation", "--account",
+                                               "claude-team", "--model", "claude-sonnet-5-5", "--reported-identity",
+                                               "claude-sonnet-5-5", "--images", str(self.images), "--network",
+                                               self.config["network"], "--workspace-group", GROUP, "--verification",
+                                               "sh tests/verify.sh", "--reasoning-level", "<level>"]))
         self.assertEqual(self.inputs().get("workers") or [], [])
+        self.assertFalse(Path(self.state, "config", "task.json").exists())
+        # The template, its one placeholder replaced, is the command that adds the worker.
+        words = shlex.split(template.replace("'<level>'", "high"))
+        code, said = self.pool(*words[2:])
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.selection("impl-1")["reasoning_level"], "high")
+
+    def test_the_template_inserts_the_missing_flag_before_the_end_of_options(self):
+        """06D R1: the one template builder puts the missing flag before the
+        owner's `--`, so the completed command still parses and adds the worker."""
+        self.registered()
+        argv = ["add-worker", "--instance", self.selector, "--request-id", "add-impl-1", "--role", "implementation",
+                "--account", "claude-team", "--model", "claude-sonnet-5-5", "--reported-identity", "claude-sonnet-5-5",
+                "--images", str(self.images), "--network", self.config["network"], "--workspace-group", GROUP,
+                "--verification", "sh tests/verify.sh", "--", "impl-1"]
+        code, said = self.pool(*argv)
+        self.assertEqual(code, 2, said)
+        template = said.split("first replace <level>: ")[1].splitlines()[0]
+        self.assertEqual(template, shlex.join([stack_command.COMMAND, "pool", *argv[:-2], "--reasoning-level", "<level>",
+                                               "--", "impl-1"]))
+        code, said = self.pool(*shlex.split(template.replace("'<level>'", "high"))[2:])
+        self.assertEqual(code, 0, said)
+
+    def test_a_level_is_one_token_so_argv_display_and_trailer_agree(self):
+        """06D R3: compose accepts only lowercase words joined by single
+        hyphens, the spelling the trailer keeps byte for byte."""
+        self.registered()
+        for bad in ("high-", "High", "x--high", "high level"):
+            with self.subTest(level=bad):
+                code, said = self.first(level=bad)
+                self.assertEqual(code, 2, said)
+                self.assertIn("reasoning level " + repr(bad) + " is not lowercase letters and digits", said)
+        self.assertEqual(self.first(level="x-high")[0], 0)
+
+    def test_a_worker_missing_both_names_both_placeholders(self):
+        self.registered()
+        code, said = self.first("--model", "", level=None)
+        self.assertEqual(code, 2, said)
+        self.assertIn("this one names no identity and no model and no level", said)
+        self.assertIn("Template, not runnable as shown; first replace <identity> and <model> and <level>: ", said)
+        self.assertIn("--reported-identity '<identity>' --model '<model>' --reasoning-level '<level>'\n", said)
 
     def test_a_precomposed_worker_takes_no_reasoning_level(self):
         self.registered()
@@ -896,22 +988,96 @@ class AWorkerNamesItsReasoningLevel(InstalledPoolCase):
         self.assertNotIn("same operands", said)
         self.assertEqual(self.inputs().get("workers") or [], [])
 
-    def test_the_inputs_preflight_checks_every_workers_level_and_vendor(self):
+    def recompose_template(self, worker_id, said):
+        """06D: the one recomposition template, as printed: each operand the
+        document records, the level and the unrecorded ones as placeholders."""
+        worker = next(one for one in self.inputs()["workers"] if one["worker_id"] == worker_id)
+        replace = " --instance " + self.selector + " --request-id "
+        self.assertIn("recompose: compose it again naming its level, then replace it: `" + stack_command.COMMAND
+                      + " pool remove-worker " + worker_id + replace + "'<remove-request-id>'` and `" + stack_command.COMMAND
+                      + " pool add-worker " + worker_id + replace + "'<add-request-id>' --worker '<into>'`", said)
+        line = said.split("first replace <image-reference> and <checkout> and <into> and <verifier-layout> and <level>: ")[1].splitlines()[0]
+        words = shlex.split(line)
+        self.assertEqual(words[:3], [stack_command.COMMAND, "pool", "compose-worker"])
+        named = dict(zip(words[3::2], words[4::2]))
+        self.assertEqual((named["--deployment"], named["--worker-id"], named["--role"], named["--image-digest"],
+                          named["--requested-model"], named["--reasoning-level"], named["--credential"],
+                          named["--cpu-millis"], named["--job"], named["--record"]),
+                         (os.path.join(self.state, "deployment.json"), worker_id, worker["role"],
+                          worker["deployment"]["image_digest"], "claude-sonnet-5-5", "<level>",
+                          "claude=operator-file:claude-team", "2000",
+                          worker["deployment"]["input_manifest"]["work_ref"]["work_id"],
+                          worker["deployment"]["input_manifest"]["record_binding"]["path"]))
+        return words
+
+    def test_a_precomposed_worker_without_a_level_is_refused(self):
+        """06D A1: a document naming no level (composed before the rule;
+        here, a composed one with its level taken out) is refused by the
+        same check, with the one recomposition template."""
+        self.registered()
+        self.assertEqual(self.first()[0], 0)
+        worker = dict(self.inputs()["workers"][0], worker_id="review-doc")
+        worker["deployment"]["provider_contract"]["selection"].pop("reasoning_level")
+        into = Path(self.root, "level-less.json")
+        into.write_text(json.dumps(worker))
+        before = self.snapshot()
+        code, said = self.pool("add-worker", "review-doc", "--instance", self.selector, "--request-id", "doc",
+                               "--worker", str(into))
+        self.assertEqual(code, 2, said)
+        self.assertIn("this one names no level", said)
+        self.assertIn("first replace <image-reference> and <checkout> and <into> and <verifier-layout> and <level>: ", said)
+        self.assertIn("--worker-id review-doc ", said)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_an_existing_worker_without_a_level_is_not_ready_and_nothing_changes(self):
+        """06D A4: a worker composed before the rule (simulated: the check
+        switched off for its add) is NOT READY with the one recomposition
+        template, reads as model@unknown and untiered; pool check stops and
+        rewrites nothing."""
+        self.registered()
+        with mock.patch.object(next_run_bindings, "provider_choice"):
+            code, said = self.first(level=None)
+        self.assertEqual(code, 0, said)
+        self.assertNotIn("reasoning_level", self.selection("impl-1"))
+        code, said = self.add("review-1", role="review")
+        self.assertEqual(code, 0, said)
+        before = self.snapshot()
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertEqual(code, 1, said)
+        self.assertIn("NOT READY worker impl-1 names no reasoning level\nrecompose: ", said)
+        self.assertNotIn("NOTE", said)
+        self.assertIn("anthropic/sonnet/claude-sonnet-5-5@unknown untiered", said)
+        self.assertNotIn("provider default", said)
+        self.recompose_template("impl-1", said)
+        self.assertNotIn("worker review-1:", said)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_worker_with_no_selection_is_not_ready_with_the_same_template(self):
+        """06D A4: any role, with no selection at all, takes the same one
+        template (placeholders for what its document does not record)."""
+        self.registered()
+        self.assertEqual(self.first()[0], 0)
+        document = self.inputs()
+        document["workers"][0]["deployment"].pop("provider_contract")
+        faults = []
+        pool_apply._identity_text(document["workers"][0], [], pool_apply.Instance(self.selector), model_catalog.load(), faults)
+        self.assertEqual(len(faults), 1)
+        self.assertIn("worker impl-1 names no provider and no reported identity and no model and no reasoning level\n", faults[0])
+        self.assertIn("first replace <image-reference> and <cli-build> and <provider> and <requested-model> and "
+                      "<reported-identity> and <checkout> and <into> and <verifier-layout> and <level>: ", faults[0])
+
+    def test_the_inputs_preflight_checks_vendors_and_never_a_level(self):
         """05Q review r2: `pool check --inputs` (and every pool change's
-        preflight) validates each configured worker against the catalog."""
+        preflight) validates each configured worker against the catalog;
+        06D: its vendors only -- a level the catalog does not list is the
+        CLI's to judge."""
         self.pair()
         # Review r3: the install-inputs document, whose state_root is the instance destination itself.
         document = self.inputs()
         self.assertEqual(document["state_root"], str(self.state))
         self.assertEqual(pool.catalog_faults(document), [])
         document["workers"][0]["deployment"]["provider_contract"]["selection"]["reasoning_level"] = "ultra"
-        faults = pool.catalog_faults(document)
-        self.assertEqual(len(faults), 1)
-        self.assertIn("worker 'impl-1': claude model 'claude-sonnet-5-5' has no reasoning level 'ultra'", faults[0])
-        self.assertIn("pool add-worker impl-1 --instance " + self.selector + ' --request-id "$(uuidgen)" --role '
-                      "implementation --account claude-team --model claude-sonnet-5-5 --reported-identity "
-                      "claude-sonnet-5-5 --reasoning-level medium`", faults[0])
-        self.assertNotIn("<", faults[0])
+        self.assertEqual(pool.catalog_faults(document), [])
 
 
 class TheOverlayCannotChangeAVendor(InstalledPoolCase):
@@ -969,7 +1135,8 @@ class TheOverlayCannotChangeAVendor(InstalledPoolCase):
         into = Path(self.state, "never-written.json")
         with self.assertRaises(pool.PoolRefusal) as raised:
             pool.compose(os.path.join(self.state, "deployment.json"), into=str(into), provider_selection=dict(
-                provider="claude", requested_model="claude-sonnet-5-5", reported_identity="claude-sonnet-5-5", cli_build="x"))
+                provider="claude", requested_model="claude-sonnet-5-5", reported_identity="claude-sonnet-5-5", cli_build="x",
+                reasoning_level="medium"))
         for text in said + ("Nothing was changed.",):
             self.assertIn(text, str(raised.exception))
         self.assertFalse(into.exists())

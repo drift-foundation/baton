@@ -48,6 +48,7 @@ import shlex
 
 from tools import bootstrap
 from tools import command_errors
+from tools import next_run_bindings
 
 PoolRefusal = bootstrap.BootstrapRefusal
 
@@ -271,9 +272,9 @@ def composition(instance, worker_id, args, document, settings, runner):
                                               shlex.quote(instance.selector), "--request-id", '"$(uuidgen)"', "--worker",
                                               "DOC") + ", DOC being the file compose-worker wrote (--into). Nothing "
             "was changed.")
-    if not args.account:
-        raise PoolRefusal("a worker delivers one provider account: name it with --account ACCOUNT (see "
-                          + _line("account", "list", "--instance", instance.selector) + "). Nothing was changed.")
+    next_run_bindings.provider_choice(role, {"provider": args.account, "reported_identity": args.reported_identity,
+                                             "requested_model": args.model, "reasoning_level": args.reasoning_level},
+                                      PoolRefusal)
     accounts = account_command.Context(instance.selector)
     if args.account not in accounts.registered():
         raise PoolRefusal(
@@ -283,15 +284,8 @@ def composition(instance, worker_id, args, document, settings, runner):
     provider = args.account.split("-", 1)[0]
     # 05C (SCH-3b/SCH-3c): every worker names its model, which the model
     # catalog must know; its identity and tier come from the catalog.
-    if not (args.model and args.reported_identity):
-        raise PoolRefusal("a worker is composed for one selected model: name --model MODEL and --reported-identity "
-                          "IDENTITY (the exact identity the provider reports for it), e.g. " + _line(
-                              "pool", "add-worker", worker_id, "--instance", instance.selector, "--request-id", "<new-uuid>",
-                              "--role", role, "--account", args.account, "--model", "<model>", "--reported-identity", "<identity>")
-                          + ". Nothing was changed.")
-    level = getattr(args, "reasoning_level", None)
-    _catalogued(args.model, instance, provider, level, retry=lambda good: _rerun(worker_id, instance, args, good),
-                again=_rerun(worker_id, instance, args, level))
+    level = args.reasoning_level
+    _catalogued(args.model, instance, provider, level, again=_rerun(worker_id, instance, args, level))
     explicit = [args.image_reference, args.image_digest, args.cli_build]
     images = args.images or settings.get("images")
     if any(explicit):
@@ -328,11 +322,8 @@ def composition(instance, worker_id, args, document, settings, runner):
         directory, missing = _record(instance)
         writes.update({str(directory / name): text.encode("utf-8") for name, text in missing.items()})
         record_path, checkout, record_root = RECORD_DIRECTORY, str(instance.destination), RECORD_ROOT
-    selection = None
-    if args.model:
-        selection = {"provider": provider, "requested_model": args.model,
-                     "reported_identity": args.reported_identity, "cli_build": cli_build,
-                     **({"reasoning_level": level} if level is not None else {})}
+    selection = {"provider": provider, "requested_model": args.model, "reported_identity": args.reported_identity,
+                 "cli_build": cli_build, **({"reasoning_level": level} if level else {})}
     selected = {"role": role, "participant": participant, "account": args.account, "image_reference": reference,
                 "image_digest": digest, "cli_build": cli_build, "network": network, "workspace_group": group,
                 "task_document": task_place, "record": record_path, "record_root": record_root,
@@ -393,7 +384,8 @@ def _missing_roles(workers):
 
 def _add_line(instance, role):
     return _line("pool", "add-worker", "<worker-id>", "--instance", instance.selector, "--request-id", "<new-uuid>",
-                 "--role", role, "--account", "<account>", "--model", "<model>", "--reported-identity", "<identity>")
+                 "--role", role, "--account", "<account>", "--model", "<model>", "--reasoning-level", "<level>",
+                 "--reported-identity", "<identity>")
 
 
 # 05Q: the add-worker operands a rerun repeats, in the parser's order.
@@ -405,9 +397,8 @@ _RERUN = (("--role", "role"), ("--account", "account"), ("--images", "images"), 
 
 
 def _rerun(worker_id, instance, args, level):
-    """05Q: the same `pool add-worker` with a fresh request id and `level`
-    (None: no --reasoning-level, the provider's default), each operand
-    shell-quoted so the printed line runs as is."""
+    """05Q: the same `pool add-worker` with a fresh request id and `level`,
+    each operand shell-quoted so the printed line runs as is."""
     import shlex
     words = ["pool", "add-worker", shlex.quote(worker_id), "--instance", shlex.quote(instance.selector), "--request-id", '"$(uuidgen)"']
     for flag, name in _RERUN:
@@ -418,24 +409,23 @@ def _rerun(worker_id, instance, args, level):
     return _line(*words, *(["--reasoning-level", shlex.quote(level)] if level else []))
 
 
-def _catalogued(model, instance, provider, level=None, retry=None, again=None):
+def _catalogued(model, instance, provider, level=None, again=None):
     """05C: refuse a model the instance's model catalog (the release's plus its
     overlay) does not know, naming the overlay entry to add, or whose entry
-    names another vendor than the release's for its provider (round 2). 05Q:
-    first, a reasoning level the release's provider/model facts do not list
-    (whatever the catalog knows of the model); returns a note when the
-    model@level pair is untiered (accepted, never guessed)."""
+    names another vendor than the release's for its provider (round 2).
+    Returns a note when the model@level pair is untiered (accepted, never
+    guessed). 06D: the level itself is never checked here (the CLI is its
+    authority)."""
     from baton_v12.job_manager import model_catalog
     try:
         catalog = model_catalog.for_instance(instance.destination)
-        model_catalog.check_level(provider, model, level, catalog, retry=retry)
         if model_catalog.resolve(provider, model, catalog) is None:
             raise PoolRefusal("model " + repr(model) + " is not in the model catalog, so its vendor, family and cost tier "
                               "are unknown: " + model_catalog.unknown_model_fix(
                                   model, instance.destination,
                                   then="run " + again if again else "rerun this command with a fresh --request-id")
                               + ". Nothing was changed.")
-        if model_catalog.resolve_pair(provider, model, level, catalog) is None:
+        if level and model_catalog.resolve_pair(provider, model, level, catalog) is None:
             return ("note      " + model_catalog.pair(provider, model, level, catalog) + " is untiered: the tier choice never "
                     "picks it until you " + model_catalog.unknown_pair_fix(provider, model, level, instance.destination,
                                                                            catalog))
@@ -484,6 +474,13 @@ def add_worker(selector, worker_id, args, *, stream, runner=None):
             raise PoolRefusal(args.worker + " is worker " + repr(worker["worker_id"]) + ", not " + repr(worker_id)
                               + "; name the same id. Nothing was changed.")
         remembered = None
+        try:
+            next_run_bindings.provider_choice(worker.get("role"), ((worker.get("deployment") or {})
+                                                                   .get("provider_contract") or {}).get("selection"), PoolRefusal)
+        except PoolRefusal as refusal:
+            # 06D: a sealed document is recomposed, by the one template.
+            refusal.exits = [pool.recompose_template(worker, instance.places["deployment"], instance.selector)]
+            raise
     else:
         _selected, writes, composing, remembered = composition(instance, worker_id, args, document, settings,
                                                                runner)
@@ -502,12 +499,6 @@ def add_worker(selector, worker_id, args, *, stream, runner=None):
     if selected.get("requested_model"):
         untiered = _catalogued(selected["requested_model"], instance, selected.get("provider"),
                                selected.get("reasoning_level"),
-                               retry=(lambda good: _no_compose_line(args.worker, "--reasoning-level " + shlex.quote(good)
-                                                                    if good else None)
-                                      + ", then run " + _line("pool", "add-worker", shlex.quote(worker_id), "--instance",
-                                                              shlex.quote(instance.selector), "--request-id", '"$(uuidgen)"',
-                                                              "--worker", shlex.quote(args.worker)))
-                               if args.worker else None,
                                again=_line("pool", "add-worker", shlex.quote(worker_id), "--instance",
                                            shlex.quote(instance.selector), "--request-id", '"$(uuidgen)"', "--worker",
                                            shlex.quote(args.worker)) if args.worker else None)
@@ -557,55 +548,48 @@ def remove_worker(selector, worker_id, *, stream, runner=None):
     return 0
 
 
-def _recompose(worker, instance, model, level):
-    """05Q: the recomposition of one configured worker at `level`."""
-    from baton_v12.job_manager import model_catalog
-    deployment = worker.get("deployment") or {}
-    selection = (deployment.get("provider_contract") or {}).get("selection") or {}
-    accounts = sorted({str(slot.get("reference")) for slot in (deployment.get("credential_profile") or {}).values()
-                       if type(slot) is dict and slot.get("reference")})
-    return model_catalog.recompose_line(worker["worker_id"], model, level, destination=instance.destination,
-                                        role=worker.get("role"), account=accounts[0] if len(accounts) == 1 else None,
-                                        reported=selection.get("reported_identity"))
-
-
 def _identity_text(worker, notes, instance, catalog, faults):
     """05C (SCH-3b): `  vendor/family/model` from the instance's model catalog,
     or a note that the worker's model is unknown (ranked as the same as any
     author, never picked by tier). 05Q: model@level, at that pair's tier."""
     from baton_v12.job_manager import model_catalog
+    from tools import pool
     selection = ((worker.get("deployment") or {}).get("provider_contract") or {}).get("selection") or {}
     model = selection.get("requested_model")
     level = selection.get("reasoning_level")
     provider = selection.get("provider")
     try:
-        if model:
-            model_catalog.check_level(provider, model, level, catalog,
-                                      retry=lambda good: _recompose(worker, instance, model, good))
+        next_run_bindings.provider_choice(worker.get("role"), selection, PoolRefusal)
+    except PoolRefusal as refusal:
+        # 06D: NOT READY, read-only (nothing is stopped or rewritten), with the one recompose template.
+        refusal.exits = [pool.recompose_template(worker, instance.places["deployment"], instance.selector)]
+        said = ("worker " + worker["worker_id"] + " names no " + " and no ".join(
+            next_run_bindings.CHOICE_WORDS[one] for one in refusal.missing)
+                if getattr(refusal, "missing", None) else "worker " + worker["worker_id"] + ": " + str(refusal))
+        faults.append("\n".join([said] + command_errors.exit_lines(refusal)))
+    try:
         entry = model_catalog.resolve(provider, model, catalog) if model else None
         placed = model_catalog.resolve_pair(provider, model, level, catalog) if entry is not None else None
     except model_catalog.CatalogRefusal as refusal:
         faults.append("worker " + worker["worker_id"] + ": " + str(refusal))
         return "  identity refused"
     refresh = "run " + _line("pool", "refresh", "--instance", shlex.quote(instance.selector)) + " and restart the stack"
-    if entry is None:
-        notes.append("worker " + worker["worker_id"] + "'s model " + (repr(model) if model else "is not selected and")
-                     + (" is not in the model catalog" if model else " has no catalog identity")
-                     + ": it ranks as the same as any author in review choice and has no cost tier, so the tier choice never picks it; fix: "
-                     + (model_catalog.unknown_model_fix(model, instance.destination, then=refresh)
-                        if model else "recompose it naming a --model (no complete command can be printed: which model "
-                        "it runs is the owner's choice)"))
-        return "  identity unknown"
-    # 05Q: the worker is its model@level; an omitted level is shown as the
-    # provider default it is, and an unplaced pair as untiered with its fix.
     shown = model_catalog.pair(provider, model, level, catalog)
-    named = entry["vendor"] + "/" + entry["family"] + "/" + shown + (" (provider default level)" if level is None else "")
-    if placed is None:
+    if entry is None:
+        if model:
+            notes.append("worker " + worker["worker_id"] + "'s model " + repr(model) + " is not in the model catalog: it "
+                         "ranks as the same as any author in review choice and has no cost tier, so the tier choice never "
+                         "picks it; fix: " + model_catalog.unknown_model_fix(model, instance.destination, then=refresh))
+        # 06D: the level as configured, whether or not the catalog knows the model.
+        return "  identity unknown" + (" (" + shown + ")" if shown else "")
+    # 05Q: the worker is its model@level, and an unplaced pair is untiered
+    # with its fix; 06D: one naming no level is model@unknown, untiered, NOT READY above.
+    named = entry["vendor"] + "/" + entry["family"] + "/" + shown
+    if placed is None and level:
         notes.append("worker " + worker["worker_id"] + "'s " + shown + " is untiered, so the tier choice never picks it; "
                      "fix: " + model_catalog.unknown_pair_fix(provider, model, level, instance.destination, catalog,
                                                                then=refresh))
-        return "  " + named + " untiered"
-    return "  " + named + " tier " + str(placed["tier"])
+    return "  " + named + (" tier " + str(placed["tier"]) if placed else " untiered")
 
 
 def _tier_note(workers, catalog, instance=None):
@@ -627,6 +611,8 @@ def _tier_note(workers, catalog, instance=None):
             continue
         if tier is not None:
             tiers.setdefault(worker.get("role"), []).append(tier)
+        elif not selection.get("reasoning_level"):
+            continue  # 06D: NOT READY with its one recomposition template, never an overlay entry
         elif entry is not None:
             untiered.setdefault(worker.get("role"), []).append(worker["worker_id"])
             entries.setdefault(worker.get("role"), []).append(json.dumps(
@@ -648,10 +634,9 @@ def _tier_note(workers, catalog, instance=None):
                       + (", ".join(untiered.get("implementation", [])) or "none") + "; model unknown to the catalog: "
                       + (", ".join(unknown.get("implementation", [])) or "none") + "), and an untiered or unknown worker is "
                       "never picked, so every fresh Run holds DECISION; "
-                      + ("add " + ", ".join(sorted(set(entries["implementation"]))) + " to \"models\" in " + overlay
-                         + " (create it if absent, with \"schema\": \"" + model_catalog.SCHEMA + "\"), each with the tier "
-                         "you choose, then run " + refresh if entries.get("implementation") else
-                         "add the overlay entry each unknown-model NOTE above names to " + overlay + ", then run " + refresh))
+                      + "add " + ", ".join(sorted(set(entries["implementation"]))) + " to \"models\" in " + overlay
+                      + " (create it if absent, with \"schema\": \"" + model_catalog.SCHEMA + "\"), each with the tier "
+                      "you choose, then run " + refresh)
     elif implementation and start not in implementation:
         nearest = max([one for one in implementation if one < start] or [min(implementation)])
         faults.append("no implementation worker is at the start tier %d (tiers present: %s); a higher tier is used only "

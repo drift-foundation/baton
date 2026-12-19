@@ -78,6 +78,36 @@ def _ran(argv, cwd, timeout=30):
     return done.stdout
 
 
+# 07J (owner 2026-12-19): THE ONE VERSION SOURCE, a plain text file in the
+# source tree (`12.<release>.<patch>`). Its place in the repository, which is
+# how `just release` reads it from the commit it releases.
+VERSION_FILE = "v12/python/VERSION"
+
+
+def one_line(text):
+    """THE ONE FILE-FORMAT RULE FOR VERSION (07J V4): exactly one non-empty line,
+    its final newline optional. Returns the line, or None for anything else
+    (absent, empty, a second line, a carriage return). `just release`, the
+    packaging stamp and the tests all read the file through this."""
+    if type(text) is not str:
+        return None
+    line = text[:-1] if text.endswith("\n") else text
+    return line if line and "\n" not in line and "\r" not in line else None
+
+
+def version(distribution=None):
+    """The VERSION file's version (`one_line`); None when absent or malformed.
+
+    Read beside THIS distribution (tools/../VERSION), not from a repository, so
+    the answer needs no repository tool. Embedded in the stamp at packaging time.
+    """
+    place = Path(distribution or Path(__file__).resolve().parent.parent) / "VERSION"
+    try:
+        return one_line(place.read_text())
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
 def capture(source=None, runner=None):
     """Observe the source this build is being made from. Never raises.
 
@@ -88,7 +118,7 @@ def capture(source=None, runner=None):
     ran = _ran if runner is None else runner
     where = Path(source) if source else checkout()
     stamp = {"schema": SCHEMA, "source": str(where) if where else None,
-             "commit": None, "dirty": None, "detail": None}
+             "version": version(), "commit": None, "dirty": None, "detail": None}
     if where is None:
         stamp["detail"] = ("no repository containing v12/justfile was found "
                            "from this distribution")

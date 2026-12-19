@@ -43,6 +43,7 @@ STEPS = dict(
     withdraw_replacement="baton-v12-stack job withdraw-replacement {job} --instance INSTANCE --expect-run {run} --reason REASON",
     withdraw_start="baton-v12-stack run withdraw-start {run} --instance INSTANCE --start-operation START --request-id NEW_UUID --reason REASON",
     cancel="baton-v12-stack job cancel {job} --run {run} --instance INSTANCE --reason REASON",
+    complete="baton-v12-stack job complete-run {job} --run {run} --instance INSTANCE --message TEXT",
     cancel_status="baton-v12-stack job cancel-status {job} --run {run} --instance INSTANCE",
     removal="baton-v12-stack run settlement-preview {run} --instance INSTANCE --attempt {attempt}",
 )
@@ -140,24 +141,28 @@ def run_ended(job):
     return any(state in FAILED_STAGE_STATES for state in states_) and all(state in ENDED_STAGE_STATES or state in WAITING_BEHIND_FAILURE for state in states_)
 
 
-def terminal_outcome(work, runs, selection):
-    """The Job's terminal outcome, or None. A Run's integration or owner-marked DONE is one."""
+def terminal_outcome(work, runs, selection, states=None):
+    """The Job's terminal outcome, or None. A Run's integration or owner-marked DONE is one;
+    07H: a Run's disposition is `admission_drain.run_states`' (`states`), never read here."""
     if work.get("status") == "closed":
         return "closed: " + str(work.get("outcome") or "closed")
     if selection and (selection.get("done_receipt") or selection.get("satisfying_job_id")):
         return "done"
     for job in runs:
-        if job.get("integration") is not None:
+        how = (states or {}).get(job["job_id"], (None, None, None))[2]
+        if how == "integrated":
             return "integrated (Run " + job["job_id"] + ")"
-        if job.get("successful_done") is not None:
+        if how == "done":
             return "owner-marked DONE (Run " + job["job_id"] + ")"
     return None
 
 
-def check(work, display, runs, selection, unknown=()):
-    """Raise the refusal naming the failing condition and its resolving command."""
+def check(work, display, runs, selection, unknown=(), states=None):
+    """Raise the refusal naming the failing condition and its resolving command.
+    `states` is `admission_drain.run_states` of these Runs."""
+    states = states or {}
     job = display or work["work_id"]
-    if terminal_outcome(work, runs, selection) is None:
+    if terminal_outcome(work, runs, selection, states) is None:
         current = (selection or {}).get("acting_job_id") or (selection or {}).get("selected_job_id")
         how = ("record its outcome first: " + step("mark_done", job=job, run=current) + " "
                "when its Run delivered, or ") if current else "record its outcome first: "
@@ -177,11 +182,21 @@ def check(work, display, runs, selection, unknown=()):
             _refuse("Job " + job + " cannot be archived: its MANUAL host Run " + one["job_id"] + " is still open, and archive ends it "
                     "only as the authenticated owner; rerun " + step("archive", job=job) + " as the instance owner, or end it with "
                     + step("close", job=job, outcome="OUTCOME") + " if the Job is still open")
-        if not run_ended(one):
-            states_ = sorted({str(stage.get("state")) for stage in one.get("stages") or []}) or ["not started"]
-            _refuse("Job " + job + " cannot be archived: Run " + one["job_id"] + " has not ended (" + ", ".join(states_) + "); stop it with "
+        # 07H: every other Run must be terminal (`admission_drain.run_states`): cancel a live one, complete any other.
+        live, terminal, _how = states.get(one["job_id"], (True, False, None))
+        if is_host_run(one) or terminal:
+            continue
+        if live:
+            _refuse("Job " + job + " cannot be archived: Run " + one["job_id"] + " is live; stop it with "
                     + step("cancel", job=job, run=one["job_id"]) + ", wait until " + step("cancel_status", job=job, run=one["job_id"])
                     + " reports shutdown complete, then rerun " + step("archive", job=job))
+        _refuse("Job " + job + " cannot be archived: Run " + one["job_id"] + " is not terminal; record its completion with "
+                + step("complete", job=job, run=one["job_id"]) + ", then rerun " + step("archive", job=job))
+
+
+def _states(store, runs, operations):
+    from .admission_drain import run_states
+    return run_states(store, [one["job_id"] for one in runs], operations)
 
 
 def is_host_run(job):
@@ -207,11 +222,11 @@ def host_ending(work, display, outcome):
     return reason, evidence
 
 
-def end_host_runs(store, authority, work, display, runs, selection, actor):
+def end_host_runs(store, authority, work, display, runs, selection, actor, states=None):
     """057: archiving a Job with a terminal outcome ends its open MANUAL host
     Runs (`host_phases.end_with_job`). Returns the Runs it ended."""
     from . import host_phases
-    outcome = terminal_outcome(work, runs, selection)
+    outcome = terminal_outcome(work, runs, selection, states)
     if outcome is None or authority is None:
         return []
     reason, evidence = host_ending(work, display, outcome)
@@ -296,9 +311,10 @@ def change(store, work, *, display, archived, operation_id, actor, operations, s
         runs = [one for one in document["jobs"] if run_work(one) == work_id]
         unknown = [run for run in run_ids if run not in {one["job_id"] for one in runs}]
         unknown += sorted(run for run, state in before[0] if state == "reserved" and run not in unknown and run not in {one["job_id"] for one in runs})
-        check(work, display, [one for one in runs if not is_host_run(one)], selection, unknown)
+        states = _states(store, runs, operations)
+        check(work, display, [one for one in runs if not is_host_run(one)], selection, unknown, states)
         if not before[2]:
-            end_host_runs(store, authority, work, display, runs, selection, actor)
+            end_host_runs(store, authority, work, display, runs, selection, actor, states)
     before = _identity(store, work_id)
     document = job_document(store, operations, work_id, run_ids)
     runs = [one for one in document["jobs"] if run_work(one) == work_id]
@@ -306,7 +322,7 @@ def change(store, work, *, display, archived, operation_id, actor, operations, s
     unknown = [run for run in run_ids if run not in known]
     unknown += sorted(run for run, state in before[0] if state == "reserved" and run not in known and run not in unknown)
     if archived:
-        check(work, display, runs, selection, unknown)
+        check(work, display, runs, selection, unknown, _states(store, runs, operations))
         for run in before[2]:
             _refuse("Job " + job + " cannot be archived: Run " + run + " has an owner Start pending; withdraw it with "
                     + step("withdraw_start", run=run) + ", then rerun " + step("archive", job=job))
@@ -416,16 +432,17 @@ def change_authorized(store, authority, owner, *, work, archived, operation_id, 
             _refuse('pending owner Start for Run ' + before[2][0] + '; withdraw it with ' + step('withdraw_start', run=before[2][0]))
         _archive_safety(store, control, work_id, runs, integration_account)
         display = authority.work_display_id(work_id)
-        check(expected['work'], display, [one for one in runs if not is_host_run(one)], expected['selection'], unknown)
+        states = _states(store, runs, operations)
+        check(expected['work'], display, [one for one in runs if not is_host_run(one)], expected['selection'], unknown, states)
         if any(is_host_run(one) and not run_ended(one) for one in runs) and (
                 _identity(store, work_id) != before or versions != (admission_drain.revision(store), admission_drain.revision(control))):
             _refuse('Run state changed; inspect ' + step('view', job=work_id) + ' and retry with a new operation id')
-        if end_host_runs(store, authority, expected['work'], display, runs, expected['selection'], actor):
+        if end_host_runs(store, authority, expected['work'], display, runs, expected['selection'], actor, states):
             # The host records just written are this act's own; compare from here.
             versions, before = (admission_drain.revision(store), admission_drain.revision(control)), _identity(store, work_id)
             document = job_document(store, operations, work_id, [row['job_id'] for row in expected['selection']['history']])
             runs = [one for one in document['jobs'] if run_work(one) == work_id]
-        check(expected['work'], display, runs, expected['selection'], unknown)
+        check(expected['work'], display, runs, expected['selection'], unknown, _states(store, runs, operations))
     if _identity(store, work_id) != before or versions != (admission_drain.revision(store), admission_drain.revision(control)):
         _refuse('Run state changed; inspect ' + step('view', job=work_id) + ' and retry with a new operation id')
     receipt = archive.record(core, owner, work=work_id, archived=archived, operation_id=operation_id, expected=expected, runs=known)

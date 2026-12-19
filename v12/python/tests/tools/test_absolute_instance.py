@@ -320,7 +320,7 @@ class AbsoluteInstance(unittest.TestCase):
             'job record cite', 'job record verify', 'attempt logs locators', 'attempt logs read', 'attempt logs follow',
             'view', 'admin writer-preflight', 'run credential-recovery-withdraw', 'run review-uncertainty-items',
             'scheduler serve', 'admin recovery-check', 'attempt diagnostics']))
-        self.assertEqual(len(checked), 121)  # 07D: + job end-host-run
+        self.assertEqual(len(checked), 122)  # 07D: + job end-host-run; 07H: + job complete-run
         for must in ('account list', 'pool check', 'job status', 'status', 'instance start', 'admin run-store show', 'job end-host-run'):
             self.assertIn(must, checked)
 

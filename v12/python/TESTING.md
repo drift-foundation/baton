@@ -69,7 +69,7 @@ just test-group manager-pure 8 /absolute/evidence/manager-pure.summary.json
 # THE full supported run (normally an integration/nightly checkpoint): every
 # REQUIRED group; selected-only groups run only through `test-group`
 just test
-# Optional absolute log path and worker limit:
+# Optional log path (a relative one is resolved where you typed the command) and worker limit:
 just test /abs/path/evidence/test-all.log 16
 # Explicit log-oriented entry, using the same runner:
 BATON_W32577_IMAGE_DIGEST=sha256:… just test-all /abs/path/evidence/test-all.log

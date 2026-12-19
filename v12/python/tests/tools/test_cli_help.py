@@ -15,6 +15,7 @@ import unittest
 from unittest import mock
 
 from tools import stack_command
+from tests.tools import release_fixture
 from tests.tools import test_command_refusals as parsers
 
 
@@ -502,7 +503,7 @@ class EveryDocumentedCommandIsInstalled(unittest.TestCase):
 
     def test_the_scan_reaches_nested_and_top_level_pages(self):
         found = {os.path.relpath(path, V12) for path in self.documents()}
-        for page in ("README.md", "docs/effective_baton/README.md", "docs/EFFECTIVE-BATON.md"):
+        for page in ("README.md", "INSTALL.md", "docs/effective_baton/README.md", "docs/EFFECTIVE-BATON.md"):
             self.assertIn(page, found)
         # 04Z: the scan covers every page the release ships (the archive's copies differ only in links).
         from tools import release
@@ -829,7 +830,7 @@ class TheReadmeQuotesJustRecipes(unittest.TestCase):
     def test_every_just_quote_names_a_recipe_with_its_operands(self):
         recipes = just_recipes(V12 / "justfile")
         self.assertEqual(recipes["bootstrap"], (1, 4))
-        self.assertEqual(recipes["release"], (1, None))
+        self.assertEqual(recipes["release"], (0, None))      # 07J: no version operand; it is v12/python/VERSION
         self.assertGreater(len(list(just_quotes(V12 / "docs" / "RELEASING.md"))), 10)
         problems = just_problems(V12 / "docs" / "RELEASING.md", recipes)
         self.assertEqual(problems, [], "\n".join(problems))
@@ -1049,6 +1050,264 @@ def just_problems(path, recipes):
         if given and (len(given) < least or (most is not None and len(given) > most)):
             problems.append("%s:%d: just %s takes %d..%s operands, not %d" % (path.name, number, words[0], least, most, len(given)))
     return problems
+
+
+class TheInstallGuideBuildsTheTeamImage(unittest.TestCase):
+    """07K: a team starting from the release bundle alone finds, in INSTALL.md, how to build its own worker image
+    on the release's provider image and switch its workers to it, and that a second instance reuses the broker.
+    Every quoted command's verbs and flags are checked against the parser by EveryDocumentedCommandIsInstalled."""
+
+    def test_the_guide_switches_workers_with_the_installed_command(self):
+        guide = V12 / "INSTALL.md"
+        text = guide.read_text()
+        flat = " ".join(text.split())
+        self.assertIn("## A team's own worker image (toolchain)", text)
+        self.assertLess(text.index("## Add workers"), text.index("## A team's own worker image (toolchain)"))
+        self.assertIn('docker build --build-arg BASE="$base_ref"', text)
+        self.assertIn("ARG BASE\nFROM ${BASE}\n", text)
+        quotes = [doc_argv(placeholders_whole(quoted)) for _, quoted, _ in doc_quotes(guide)]
+        upgrades = [argv for argv in quotes if argv[:2] == ["pool", "upgrade-image"]]
+        self.assertEqual(len(upgrades), 1, quotes)
+        # The bundle ships no source checkout: the adapter comparison reads the release's own worker-context.
+        self.assertIn('--source "$release_dir/worker-context"', text)
+        leaves = installed_leaves()
+        self.assertEqual(invocation_problems(upgrades[0], leaves), [])
+        self.assertIn("A second instance on the same machine, run by the same user, reuses that existing broker: "
+                      "never recreate it, move it or copy it.", flat)
+        self.assertIn("The broker holds provider accounts and their logins only, and it is shared: instances that share "
+                      "an account share its usage limits and credits, while models, reasoning levels, workers and cost "
+                      "tiers (the instance's `config/model-catalog.json` overlay) are set per instance.", flat)
+
+    def test_the_stack_guide_points_at_the_one_set_of_instructions(self):
+        stack = (V12 / "docs" / "STACK.md").read_text()
+        section = stack.split("#### A team's own worker image (toolchain)\n", 1)[1].split("\n#### ", 1)[0]
+        self.assertIn("(../INSTALL.md#a-teams-own-worker-image-toolchain)", section)
+        for gone in ("```", "FROM ", "--source \"", "SOURCE_CHECKOUT", "baton-v12-worker:"):
+            self.assertNotIn(gone, section)
+        self.assertIn("\n## A team's own worker image (toolchain)\n", (V12 / "INSTALL.md").read_text())
+
+    # SIMULATED `pool upgrade-image`: the rules of worker_image_upgrade.upgrade (316-337) that decide a replay. A
+    # pending selection other than this one refuses (exit 2); with none pending, a worker already on the image is
+    # `unchanged`, one not on --from-image refuses; otherwise the selection is made pending, then applied and
+    # cleared. INTERRUPT=<where>:<worker> stops once: `during` leaves the selection pending (the command is killed),
+    # `after` kills the pasted block after the switch, before its marker; `check:` kills `pool check`.
+    STAND_IN = r'''#!/usr/bin/env python3
+import json, os, signal, sys
+state = os.environ["STAND_IN_STATE"]
+held = json.load(open(state + "/state.json"))
+def save():
+    json.dump(held, open(state + "/state.json", "w"))
+    workers = [{"worker_id": w, "deployment": {"image_digest": i}} for w, i in sorted(held["current"].items())]
+    json.dump({"workers": workers}, open(state + "/instance/deployment.json", "w"))
+def interrupt(where):
+    path = state + "/interrupt"
+    if os.path.exists(path) and open(path).read() == where:
+        os.unlink(path)
+        return True
+    return False
+argv = sys.argv[1:]
+open(state + "/calls", "a").write(" ".join(argv[:2]) + "\n")
+if argv[:2] == ["pool", "check"]:
+    sys.exit(130 if interrupt("check:") else 0)
+words = dict(zip(argv[2::2], argv[3::2]))
+worker, selection = words["--worker-id"], [words[k] for k in ("--worker-id", "--from-image", "--image", "--cli-build", "--source")]
+if held["pending"] is not None:
+    if held["pending"] != selection:
+        print("refused: another image upgrade is pending; retry its exact selection", file=sys.stderr)
+        sys.exit(2)
+else:
+    if held["current"][worker] == words["--image"]:
+        print("unchanged  worker already configured for selected image and CLI build")
+        sys.exit(0)
+    if held["current"][worker] != words["--from-image"]:
+        print("refused: current worker image differs from --from-image", file=sys.stderr)
+        sys.exit(2)
+    held["pending"] = selection
+    save()
+    if interrupt("during:" + worker):
+        sys.exit(130)
+held["current"][worker], held["pending"] = words["--image"], None
+save()
+open(state + "/switched", "a").write(worker + "\n")
+if interrupt("after:" + worker):
+    os.kill(os.getppid(), signal.SIGKILL)
+'''
+
+    WORKERS = ("claude-team-impl", "claude-team-middle", "claude-team-review")
+    OLD, NEW = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+
+    def paste(self, top, *, build=0):
+        """INSTALL.md's two blocks (the loop naming WORKERS), PASTED into bash: docker is a recording stand-in, the
+        installed command is STAND_IN, python3 is real. Returns (exit, calls since the last paste)."""
+        text = (V12 / "INSTALL.md").read_text().split("## A team's own worker image (toolchain)\n", 1)[1]
+        blocks = re.findall(r"```sh\n(.*?)```", text.split("\n## ", 1)[0], re.S)
+        self.assertEqual(len(blocks), 2)
+        self.assertIn("for worker in claude-team-impl claude-team-review; do", blocks[1])
+        switch = blocks[1].replace("claude-team-impl claude-team-review", " ".join(self.WORKERS))
+        (top / "bin").mkdir(exist_ok=True)
+        (top / "bin" / "docker").write_text("#!/bin/sh\necho \"docker $*\" >> '%s/calls'\ncase \"$1\" in build) exit %d;; "
+                                            "image) echo %s;; esac\n" % (top, build, self.NEW))
+        (top / "bin" / "baton-v12-stack").write_text(self.STAND_IN)
+        for name in ("docker", "baton-v12-stack"):
+            (top / "bin" / name).chmod(0o755)
+        setup = ('project=acme; image_state="%s/images"; instance_dir="%s/instance"; selector="$instance_dir/instance.json"; '
+                 'release_dir="%s/release"; baton="%s/bin/baton-v12-stack"\n' % (top, top, top, top))
+        done = subprocess.run(["bash"], input=setup + blocks[0] + switch, text=True, capture_output=True, timeout=60,
+                              env={"HOME": str(top / "home"), "STAND_IN_STATE": str(top),
+                                   "PATH": str(top / "bin") + os.pathsep + os.environ["PATH"]})
+        calls = (top / "calls").read_text().splitlines() if (top / "calls").exists() else []
+        (top / "calls").unlink(missing_ok=True)
+        return done.returncode, calls, done.stderr
+
+    def instance(self, top):
+        import json
+        (top / "images").mkdir()
+        (top / "images" / "worker-images.json").write_text(json.dumps(
+            {"providers": {"claude": {"reference": "baton-v12-worker:claude-0", "cli_build": "2.1.0"}}}))
+        (top / "instance").mkdir()
+        (top / "state.json").write_text(json.dumps({"current": {w: self.OLD for w in self.WORKERS}, "pending": None}))
+        (top / "instance" / "deployment.json").write_text(json.dumps(
+            {"workers": [{"worker_id": w, "deployment": {"image_digest": self.OLD}} for w in self.WORKERS]}))
+        return top / "home" / "baton" / "team-images" / "acme-claude" / "switch-1.plan"
+
+    def test_a_failed_build_or_refused_switch_stops_before_pool_check(self):
+        """Review r1 C1, C2: the directory is the project's; a failure never reaches `pool check`."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as held:
+            top = Path(held)
+            plan = self.instance(top)
+            code, calls, _ = self.paste(top, build=1)
+            self.assertNotEqual(code, 0)
+            self.assertFalse(plan.exists())
+            self.assertEqual([one.split()[:2] for one in calls], [["docker", "build"]])
+            self.assertEqual(plan.parent, top / "home" / "baton" / "team-images" / "acme-claude")
+            (top / "state.json").write_text((top / "state.json").read_text().replace(self.OLD, "sha256:" + "c" * 64, 1))
+            code, calls, said = self.paste(top)
+            self.assertEqual(code, 2, said)
+            self.assertNotIn("pool check", calls)
+            self.assertFalse((top / "switched").exists())
+
+    def test_an_interruption_at_every_position_replays_to_exit_0_switching_each_worker_once(self):
+        """Review r1/r2 C3: the operands are recorded once; a replay resumes at the first unfinished worker, never
+        re-sends a finished one while another's selection is pending. Interrupted during each worker's switch
+        (selection pending), after each switch before its marker, and during `pool check`."""
+        import json
+        import tempfile
+        positions = [("during:" + w) for w in self.WORKERS] + [("after:" + w) for w in self.WORKERS] + ["check:"]
+        for where in positions:
+            with self.subTest(where=where), tempfile.TemporaryDirectory() as held:
+                top = Path(held)
+                plan = self.instance(top)
+                (top / "interrupt").write_text(where)
+                code, calls, said = self.paste(top)
+                self.assertNotEqual(code, 0, said)
+                self.assertFalse((top / "interrupt").exists(), "the interruption never fired")
+                if where != "check:":
+                    self.assertNotIn("pool check", calls)
+                recorded = plan.read_text()
+                # The interrupted switch already published or left pending the new image: a reread would differ.
+                code, calls, said = self.paste(top)
+                self.assertEqual(code, 0, said)
+                self.assertEqual(plan.read_text(), recorded)
+                self.assertFalse([one for one in calls if one.startswith("docker")], calls)
+                self.assertEqual(calls[-1], "pool check")
+                state = json.loads((top / "state.json").read_text())
+                self.assertEqual((state["current"], state["pending"]), ({w: self.NEW for w in self.WORKERS}, None))
+                self.assertEqual(sorted((top / "switched").read_text().split()), sorted(self.WORKERS))
+                self.assertEqual(recorded, "".join("%s %s %s 2.1.0\n" % (w, self.OLD, self.NEW) for w in self.WORKERS))
+                for w in self.WORKERS:
+                    self.assertTrue(Path(str(plan) + "." + w + ".done").exists(), w)
+                # A third paste changes nothing and switches nothing.
+                code, calls, _ = self.paste(top)
+                self.assertEqual((code, calls), (0, ["pool check"]))
+                self.assertEqual(sorted((top / "switched").read_text().split()), sorted(self.WORKERS))
+
+    def test_the_stand_in_refuses_a_replay_that_ignores_the_markers(self):
+        """The repro of review r2: without the markers, a replay re-sends worker one while worker two's selection
+        is pending, and the command refuses it (exit 2). The stand-in must reproduce that to prove the fix."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as held:
+            top = Path(held)
+            plan = self.instance(top)
+            (top / "interrupt").write_text("during:" + self.WORKERS[1])
+            self.assertNotEqual(self.paste(top)[0], 0)
+            Path(str(plan) + "." + self.WORKERS[0] + ".done").unlink()
+            code, calls, said = self.paste(top)
+            self.assertEqual(code, 2, said)
+            self.assertIn("another image upgrade is pending", said)
+
+class LivingDocsStateNoReleaseVersion(unittest.TestCase):
+    """07K (owner rule 2026-12-19): a living page states no concrete Baton version (`12.0.0`, `rc.13`):
+    one goes stale with the next patch, which must change only the VERSION file. A page says "this release" or the
+    placeholder `12.<release>.<patch>`. Only a marked history section keeps its versions: the lines between
+    `<!-- version-history: begin -->` and `<!-- version-history: end -->`, on a page listed in MARKED."""
+
+    MARKED = {"docs/RELEASING.md"}
+    # A release has no rc form (owner): any `-rc` suffix or `rc.<n>`, concrete or placeholder, is a version too.
+    VERSION = re.compile(r"(?<![\d.])12\.\d+\.\d+(?!\d)|-rc\b|(?<![\w.])rc\.(?:\d|<)")
+    BEGIN, END = "<!-- version-history: begin -->", "<!-- version-history: end -->"
+
+    def pages(self):
+        from tools import release
+        living = {V12 / "INSTALL.md", V12 / "README.md", *(V12 / "docs").rglob("*.md")}
+        living |= {(V12.parent / page).resolve() for page, _ in release.SHIPPED_DOCS}
+        return sorted(living)
+
+    def problems(self, name, text):
+        """(problems, versions kept in marked sections) of one page."""
+        problems, kept, inside = [], 0, False
+        for number, line in enumerate(text.splitlines(), 1):
+            if line.strip() in (self.BEGIN, self.END):
+                if name not in self.MARKED:
+                    problems.append("%s:%d: a version-history marker on a page not listed in MARKED" % (name, number))
+                elif inside == (line.strip() == self.BEGIN):
+                    problems.append("%s:%d: unbalanced version-history marker" % (name, number))
+                inside = line.strip() == self.BEGIN
+                continue
+            for found in self.VERSION.finditer(line):
+                if inside and name in self.MARKED:
+                    kept += 1
+                else:
+                    problems.append("%s:%d: %s" % (name, number, found.group(0)))
+        if inside:
+            problems.append(name + ": a version-history section is never ended")
+        return problems, kept
+
+    def test_no_living_page_names_a_concrete_version_outside_its_history(self):
+        pages = self.pages()
+        self.assertGreater(len(pages), 20)
+        problems, kept = [], {}
+        for page in pages:
+            name = os.path.relpath(page, V12)
+            found, kept[name] = self.problems(name, page.read_text())
+            problems += found
+        self.assertEqual(problems, [], "\n".join(problems))
+        # The exemption is real and used: RELEASING.md keeps its release history, and only there.
+        self.assertGreater(kept["docs/RELEASING.md"], 0)
+        releasing = (V12 / "docs" / "RELEASING.md").read_text()
+        self.assertEqual((releasing.count(self.BEGIN), releasing.count(self.END)), (1, 1))
+        self.assertIn(self.BEGIN + "\n## Release history\n", releasing)
+
+    def test_the_scan_flags_concrete_versions_and_spares_placeholders(self):
+        for text in ("baton 12.0.0 (3c0dd082)", "VERSION=" + release_fixture.EXAMPLES[0], "the rc.13 batch", "12.0.0-rc.11", "v12.3.1.",
+                     "12.<release>.<patch>-rc.<n>", "a `-rc` build", "rc.<n>"):
+            self.assertIsNotNone(self.VERSION.search(text), text)
+        for text in ("baton 12.<release>.<patch>", "release-<version>", "2026-12-18", "no release-candidate suffix",
+                     "baton-v12-stack", "Node.js 18", "python3.12", "192.12.0.1", "src.rc.1x", "~/.bashrc", "--rcfile"):
+            self.assertIsNone(self.VERSION.search(text), text)
+
+    def test_only_a_marked_history_section_keeps_a_version(self):
+        history = self.BEGIN + "\n## Release history\n- `12.0.0-rc.1` was cut.\n" + self.END + "\n"
+        self.assertEqual(self.problems("docs/RELEASING.md", "Versions look like `12.<release>.<patch>`.\n" + history), ([], 2))
+        said, _ = self.problems("docs/RELEASING.md", "Versions look like `12.0.0-rc.1`.\n" + history)
+        self.assertEqual(said, ["docs/RELEASING.md:1: 12.0.0", "docs/RELEASING.md:1: -rc"])
+        said, _ = self.problems("docs/RELEASING.md", history + "Deploy `VERSION=%s`.\n" % release_fixture.EXAMPLES[0])
+        self.assertEqual(said, ["docs/RELEASING.md:5: " + release_fixture.EXAMPLES[0]])
+        said, _ = self.problems("docs/RELEASING.md", self.BEGIN + "\n- rc.13\n")
+        self.assertEqual(said, ["docs/RELEASING.md: a version-history section is never ended"])
+        said, _ = self.problems("docs/STACK.md", history)
+        self.assertEqual(len(said), 4, said)
+        self.assertIn("docs/STACK.md:3: 12.0.0", said)
 
 
 class ThePinnedHandlerRulesHold(unittest.TestCase):

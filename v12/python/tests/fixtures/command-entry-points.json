@@ -142,5 +142,6 @@
   {"module": "job_finish", "argv": ["job", "finish"]},
   {"module": "job_finish", "argv": ["job", "candidate"]},
   {"module": "job_finish", "argv": ["job", "end-host-run"]},
+  {"module": "job_finish", "argv": ["job", "complete-run"]},
   {"module": "job_command", "argv": ["run", "close"]}
 ]

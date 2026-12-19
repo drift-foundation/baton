@@ -1324,29 +1324,28 @@ def control_closed(evaluation, stage_id):
                  or evaluation["timing"] == "uncertain"))
 
 
-def _owed(entry):
-    if entry.get("successful_done"):
-        return None
+def held(entry):
+    """Whether this stage is HELD: nothing is admitted or claimed for it until an owner act (07H: also `run_live`)."""
     # Job 054: A RUN HELD FOR THE OWNER OWES NO ADMISSION AND NO CLAIM.
     # Read-side; `scheduler.reserve` refuses the same hold under its lock.
-    if entry.get("correction_hold"):
-        return None
+    if entry.get("successful_done") or entry.get("correction_hold"):
+        return True
     if entry.get("owner_start_pending") or not entry.get("takeover_allowed", True):
-        return None
+        return True
     selection = entry.get("manual_phase")
     if selection and (selection["state"] != "selected" or selection["expired"] or selection["timing"] != "trusted"):
-        return None
-    if entry["episode"] is None:
-        return None
+        return True
     # W383215: A CANCELLED JOB OWES NO ADMISSION AND NO CLAIM. This is the
     # read-side guard; the write-side fences in `scheduler.reserve` and
     # `PooledManagerOperations.claim` decide a race this projection lost.
-    if entry.get("cancellation") is not None:
-        return None
     # W383217: A JOB PAST ITS FIRST DEADLINE, OR WHOSE TIMING IS UNCERTAIN,
     # OWES NO ADMISSION AND NO CLAIM. Read-side; the write-side guard
     # `job_control.refuse_closed` decides the race under the owners' locks.
-    if control_closed(entry.get("control"), entry["stage"]["stage_id"]):
+    return entry.get("cancellation") is not None or control_closed(entry.get("control"), entry["stage"]["stage_id"])
+
+
+def _owed(entry):
+    if held(entry) or entry["episode"] is None:
         return None
     if entry["state"] == "queued":
         return "admit"

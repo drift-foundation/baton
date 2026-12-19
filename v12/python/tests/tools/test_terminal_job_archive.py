@@ -143,7 +143,7 @@ class ArchiveWork(JobArchiveCase):
         self.start()
         self.close_work(1, outcome="non-satisfying")
         said = self.refused("archive-work", self.display(1), "archive-unfinished")
-        self.assertIn("Run " + self.job + " has not ended", said)
+        self.assertIn("Run " + self.job + " is live", said)
         self.assertIn("baton-v12-stack job cancel " + self.display(1) + " --run " + self.job + " --instance INSTANCE", said)
         self.assertIn("baton-v12-stack job cancel-status " + self.display(1) + " --run " + self.job, said)
         store, _ = self.rows()
@@ -544,7 +544,7 @@ class HostJobArchive(JobArchiveCase):
         run = self.host_run()
         self.close_work(1, outcome="non-satisfying")
         said = self.refused("archive-work", self.display(1), "archive-live")
-        self.assertIn("Run " + self.job + " has not ended", said)
+        self.assertIn("Run " + self.job + " is live", said)
         self.assertIn("baton-v12-stack job cancel " + self.display(1) + " --run " + self.job, said)
         self.assertNotIn(run, said)
         host = self.host(run)
@@ -828,13 +828,15 @@ class JobFinish(JobArchiveCase):
         self.land("Unrelated (0ZZ)")
         code, out, err = self.cmd("finish")
         self.assertEqual((code, out), (2, ""), err)
-        self.assertIn("baton-v12-stack job finish " + self.display(1) + " --commit C", err)
+        self.assertIn("baton-v12-stack job finish " + self.display(1) + " --instance " + self.selector + " --commit '<commit>'", err)
         self.assertIn("nothing was done", err)
         self.assertEqual(self.closure()["status"], "open")
         self.assertIsNone(HostJobArchive.host(self, run)["closure"])
-        # Naming it finishes.
+        # Naming it finishes: the printed Commit exit, run as printed.
         commit = self.land("The fix", name="named.txt")
-        self.assertEqual(self.finish("--commit", commit)["commit"], commit)
+        [(argv, code, out, said)] = RunCompletion.replay(self, err, "--commit", commit=commit, path=str(self.source))
+        self.assertEqual(code, 0, said)
+        self.assertIn(commit, self.closure()["rationale"])
         self.assert_archived()
 
     def test_an_already_closed_job_just_archives(self):
@@ -1118,9 +1120,18 @@ class JobFinish(JobArchiveCase):
         code, out, err = self.cmd("finish")
         self.assertEqual((code, out), (2, ""), err)
         self.assertIn("names Job " + self.display(1), err)
-        self.assertIn("job finish " + self.display(1) + " --commit C", err)
+        finish = "job finish " + self.display(1) + " --instance " + self.selector
+        self.assertIn(finish + " --commit '<commit>' --repository '<path>'", err)
         self.assertIn("searched " + os.path.realpath(self.source), err)
-        self.assertIn("job finish " + self.display(1) + " --repository", err)
+        self.assertIn(finish + " --repository '<path>'", err)
+        # 07H: the unsettled Run's own exit is named too (queued, so live: cancel).
+        self.assertIn("job cancel " + self.display(1) + " --run " + self.job, err)
+        # The printed Commit exit, run as printed with the commit that carries the reviewed bytes, integrates it.
+        landed = self.land("Unnamed batch", name="reviewed.txt", data="reviewed bytes\n")
+        [(argv, code, out, said)] = RunCompletion.replay(self, err, "--commit", commit=landed, path=str(self.source))
+        self.assertEqual(code, 0, said)
+        self.assertIn("integrated", out)
+        self.assert_archived()
 
     def stale_mirror(self):
         """The Job's source becomes a stale mirror whose origin is the owner's
@@ -1174,26 +1185,36 @@ class JobFinish(JobArchiveCase):
             with self.subTest(argv=argv):
                 code, out, err = self.cmd("finish", *argv)
                 self.assertEqual((code, out), (2, ""), err)
-                self.assertIn("job finish " + self.display(1) + " --repository", err)
+                self.assertIn("job finish " + self.display(1) + " --instance " + self.selector + " --repository '<path>'", err)
                 self.assertIn("searched " + os.path.realpath(self.source), err)
-        # Naming it finishes, and the instance remembers it for the next finish.
-        answer = self.finish("--commit", commit, "--repository", str(elsewhere))
-        self.assertEqual((answer["commit"], answer["repository"]), (commit, os.path.realpath(elsewhere)))
+        # Naming it (the printed Commit exit, run as printed) finishes, and the instance remembers it for the next finish.
+        [(argv, code, out, said)] = RunCompletion.replay(self, err, "--commit", commit=commit, path=str(elsewhere))
+        self.assertEqual(code, 0, said)
+        self.assertIn(commit, self.closure()["rationale"])
         from tools import instance, job_finish
         self.assertEqual(job_finish.recorded_repository(instance.read(self.selector)), os.path.realpath(elsewhere))
 
     def test_main_naming_the_job_with_other_bytes_finishes_satisfied_elsewhere_via_the_named_command(self):
+        # 07H (owner ruling 2026-12-18): finish never declines the candidate itself; it names the owner's
+        # completion of the Run, then the finish with the commit; both run as printed.
+        import shlex
         head, _ = self.candidate(None)
+        RunCompletion.held(self)
         fixed = self.land_in(self.source, "Host-fixed instead (" + self.display(1) + ")", "reviewed.txt", "other bytes\n")
         code, out, err = self.cmd("finish")
         self.assertEqual((code, out), (2, ""), err)
-        named = "job finish " + self.display(1) + " --commit " + fixed + " --repository " + os.path.realpath(self.source)
-        self.assertIn(named, err)
-        answer = self.finish(*named.split()[3:])
-        self.assertEqual((answer["outcome"], answer["candidate"], answer["commit"]), ("satisfied-elsewhere", head, fixed))
-        self.assertIsNotNone(answer["closure"]["job_closure"])
+        complete = shlex.join(["baton-v12-stack", "job", "complete-run", self.display(1), "--run", self.job, "--instance", self.selector,
+                               "--message", "Delivered on main at " + fixed])
+        named = ["job", "finish", self.display(1), "--commit", fixed, "--repository", os.path.realpath(self.source), "--instance", self.selector]
+        self.assertIn(complete, err)
+        self.assertIn(shlex.join(named), err)
+        self.assertEqual(self.stack(*named)[0], 2)  # still refused until the Run is terminal
+        ran = RunCompletion.replay(self, err)
+        self.assertEqual([(argv[:2], code) for argv, code, _, _ in ran], [(["job", "complete-run"], 0), (["job", "finish"], 0)], ran)
+        self.assertIn(fixed, self.closure()["rationale"])
         self.assert_archived()
-        self.assertEqual(self.finish(*named.split()[3:])["result"], "already finished and archived")
+        code, out, err = self.stack(*named, "--json")
+        self.assertEqual((code, json.loads(out)["result"]), (0, "already finished and archived"), err)
 
     def test_the_commit_trailer_counts_only_this_jobs_id_in_the_final_parentheses(self):
         from tools import job_finish
@@ -1297,5 +1318,605 @@ class JobFinish(JobArchiveCase):
         with mock.patch.object(stack_command, "frozen", return_value=True), mock.patch.object(sys, "executable", executable):
             self.assertEqual(job_finish.with_own_instance([self.display(1)]), [self.display(1), "--instance", self.selector])
         self.assertEqual(job_finish.with_own_instance(["--instance", "x"]), ["--instance", "x"])
+
+def work_of(one):
+    """07I: the Job (work id) a TUI row shows, spelled out here so these tests
+    do not depend on the TUI's own helper existing: a Job's own row by its
+    key's work id, a Run row by the Job it belongs to."""
+    key, _seen, record = one
+    return key[1] if isinstance(key, tuple) else job_archive.run_work(record)
+
+
+class RowChangeCue(JobArchiveCase):
+    """07I (owner 2026-12-18/19): row changes are visible in the TUI. A label,
+    an unlabel and an archive, each through the installed dispatcher
+    (`stack_command.cli`), blink the Job's visible index row for
+    `BLINK_SECONDS` exactly as a headline transition does; an archived Job's
+    row stays on the visible list for the blink, saying ARCHIVED, then goes.
+    The cue follows the Job (its work id), never a row key: it still blinks
+    when the Job's current Run -- and so its row key -- changes in the same
+    refresh (review r1). Real stores; the TUI session reads their status on a
+    deterministic clock."""
+
+    stack = HostJobArchive.stack
+    host_run = HostJobArchive.host_run
+    satisfied_elsewhere = HostJobArchive.satisfied_elsewhere
+    COMMIT = HostJobArchive.COMMIT
+
+    def watch(self, index=1):
+        """Start the TUI session on Job `index`, after its scenario is set up."""
+        self.index, self.shown, self.work = index, self.display(index), self.captures[index]["work_id"]
+        with Authority.open(self.owned["authority_store"]) as authority:
+            scope = authority.project_work(self.work)["scope"]
+            if not authority.holds_capability("baton.slaw", "manage-work-labels", scope=scope):
+                authority.grant_capability("baton.slaw", "manage-work-labels", scope=scope)
+        self.now = 100.0
+        self.session = job_tui.Session(self.read, clock=lambda: self.now, wall=lambda: getattr(self, "wall", 0.0))
+        self.refresh()
+        self.assertEqual(self.session.blink_until, {})
+        self.assertEqual(self.painted().blinking, ())
+        self.assertIsNotNone(self.row(self.painted()))
+        return self.key()
+
+    def key(self):
+        """The Job's current row key on the unfiltered list."""
+        return next(one[0] for one in self.session._display.view(None, "all").jobs if work_of(one) == self.work)
+
+    def run_stack(self, verb, *argv):
+        code, out, err = self.stack("job", verb, self.shown, "--instance", self.selector, *argv)
+        self.assertEqual(code, 0, out + err)
+
+    def refresh(self, seconds=5):
+        self.now += seconds
+        self.assertTrue(self.session.read())
+        self.session._reader.join(10)
+        self.assertTrue(self.session.poll())
+
+    def painted(self):
+        return self.session.frame(30, 200)
+
+    def row(self, painted):
+        """The Job's row, EXACTLY: its first cell (after the selection mark) is
+        the display ID, and it is a live row -- never the "not in the current
+        snapshot" line of a gone Run, whose first cell is the first three
+        characters of its random UUID and may spell a short display ID."""
+        rows = [index for index, line in enumerate(painted.lines)
+                if line[2:].split(" ", 1)[0] == self.shown and not line.endswith(job_tui.ABSENT)]
+        self.assertLessEqual(len(rows), 1, painted.lines)
+        return rows[0] if rows else None
+
+    def assert_blinks_then_settles(self, word, present_after):
+        painted = self.painted()
+        row = self.row(painted)
+        self.assertIsNotNone(row, painted.lines)
+        self.assertEqual(painted.blinking, (row,))
+        self.assertIn(word, painted.lines[row])                 # the change is shown on the same refresh
+        self.assertEqual(self.session.blink_until, {self.work: self.now + job_tui.BLINK_SECONDS})
+        self.now += job_tui.BLINK_SECONDS - 0.1
+        self.assertEqual(self.painted().blinking, (self.row(self.painted()),))
+        self.now += 0.2
+        painted = self.painted()
+        self.assertEqual(painted.blinking, ())
+        self.assertEqual(self.session.blink_until, {})
+        self.assertEqual(self.row(painted) is not None, present_after, painted.lines)
+        return painted
+
+    def test_a_label_and_an_unlabel_blink_the_row_as_a_headline_change_does(self):
+        self.done_run()
+        self.watch()
+        self.run_stack("label", "--label", "rc14")
+        self.refresh()
+        after = self.assert_blinks_then_settles("rc14", True)
+        self.assertIn("rc14", after.lines[self.row(after)])
+        self.refresh()                                          # the same facts read again arm nothing
+        self.assertEqual(self.painted().blinking, ())
+        self.run_stack("unlabel", "--label", "rc14")
+        self.refresh()
+        painted = self.painted()
+        self.assertNotIn("rc14", painted.lines[self.row(painted)])
+        self.assertEqual(painted.blinking, (self.row(painted),))
+        after = self.assert_blinks_then_settles("DONE", True)
+        self.assertNotIn("rc14", after.lines[self.row(after)])
+
+    def test_a_label_with_a_host_run_opened_in_the_same_refresh_still_blinks(self):
+        before = self.watch(0)                                  # the Job's own row: no Run yet
+        self.run_stack("label", "--label", "rc14")
+        self.host_run(0)
+        self.refresh()
+        self.assertNotEqual(self.key(), before)                 # the row key changed with the label
+        after = self.assert_blinks_then_settles("rc14", True)
+        self.assertIn("rc14", after.lines[self.row(after)])
+
+    def test_an_archived_job_stays_for_the_blink_saying_archived_then_leaves_the_visible_list(self):
+        self.done_run()
+        self.watch()
+        self.assertNotIn("ARCHIVED", self.painted().lines[self.row(self.painted())])
+        self.run_stack("archive")
+        self.refresh()
+        self.assertNotIn(self.work, {work_of(one) for one in self.session._display.view(None, "visible").jobs})
+        self.assert_blinks_then_settles("ARCHIVED", False)
+        self.refresh()                                          # it does not come back
+        self.assertIsNone(self.row(self.painted()))
+        self.session.key("archive-filter")                      # visible -> archived: there it is, still
+        self.assertIn("ARCHIVED", self.painted().lines[self.row(self.painted())])
+
+    def test_archiving_a_closed_job_whose_selected_run_switches_keeps_its_row_for_the_blink(self):
+        self.done_run()                                         # its worker Run ended DONE
+        host = self.host_run()                                  # an open host Run is now its row
+        self.satisfied_elsewhere()                              # the Job is closed
+        self.assertEqual(self.watch(), host)
+        self.run_stack("archive")                               # ends the host Run: the selected Run switches
+        self.refresh()
+        self.assertNotEqual(self.key(), host)
+        self.assertIsNone(next((one for one in self.session._display.view(None, "visible").jobs if work_of(one) == self.work), None))
+        self.assert_blinks_then_settles("ARCHIVED", False)
+
+    def test_a_selected_job_archived_under_a_label_filter_and_search_keeps_the_selection_on_its_row(self):
+        """Review r2 repro: 120x8, label filter +backlog, search 001, the
+        selected host-to-worker Job archived. The selection follows the Job to
+        its retained ARCHIVED row for the blink; once the row leaves, it is
+        the vanished selected row as for any other (the ABSENT line)."""
+        import datetime
+        self.wall = datetime.datetime.fromisoformat(NOW.replace("Z", "+00:00")).timestamp()  # fresh: no banner line at 8 rows
+        self.done_run()
+        host = self.host_run()
+        self.satisfied_elsewhere()
+        self.assertEqual(self.watch(), host)
+        for name in ("labels", "text:+backlog", "open", "search", "text:" + self.shown, "open"):
+            self.session.key(name)
+        painted = self.session.frame(8, 120)
+        self.assertEqual((painted.state.labels, painted.state.query, painted.state.job_id), ("+backlog", self.shown, host))
+        self.assertEqual(painted.selected, self.row(painted))
+        self.run_stack("archive")
+        self.refresh()
+        retained = self.key()
+        self.assertNotEqual(retained, host)
+        painted = self.session.frame(8, 120)
+        row = self.row(painted)
+        self.assertIsNotNone(row, painted.lines)
+        self.assertEqual((painted.selected, painted.blinking, painted.state.job_id), (row, (row,), retained))
+        self.assertIn("ARCHIVED", painted.lines[row])
+        self.now += job_tui.BLINK_SECONDS - 0.1
+        painted = self.session.frame(8, 120)
+        self.assertEqual((painted.selected, painted.state.job_id), (self.row(painted), retained))
+        self.now += 0.2
+        painted = self.session.frame(8, 120)
+        self.assertIsNone(self.row(painted))
+        self.assertEqual(painted.blinking, ())
+        self.assertEqual(painted.state.job_id, retained)
+        self.assertTrue(painted.lines[painted.selected].endswith(job_tui.ABSENT), painted.lines)
+
+
+
+class RunCompletion(JobArchiveCase):
+    """07H (owner RULINGS 2026-12-17, 2026-12-18, 2026-12-19): a Job is closed,
+    finished or archived only when every Run is terminal (`run_terminal`), and
+    the owner marks a Run that is not live (`run_live`) and not terminal
+    COMPLETED with a free-text message (`job complete-run`). Real stores and
+    the installed dispatcher; the non-live, non-terminal Run is a real owner
+    hold (`job take-manual-control`). Every printed exit is run as printed.
+    Only where an accepted verdict is needed are its readers SIMULATED, as in
+    the 04D proof tests (`JobFinish.candidate`); no gate reads them."""
+
+    stack = HostJobArchive.stack
+    satisfied_elsewhere = HostJobArchive.satisfied_elsewhere
+    grant = JobFinish.grant
+    closure = JobFinish.closure
+    assert_archived = JobFinish.assert_archived
+    git = JobFinish.git
+    land = JobFinish.land
+    MESSAGE = "Landed on main in the batch commit 1234abcd; the kept candidate was pruned"
+
+    def cmd(self, verb, *argv):
+        return self.stack("job", verb, self.display(1), "--instance", self.selector, *argv)
+
+    def held(self):
+        """The owner holds the Run (`job take-manual-control`): nothing executes and nothing is owed."""
+        code, out, err = self.cmd("take-manual-control", "--request-id", str(uuid4()))
+        self.assertEqual(code, 0, err)
+
+    def receipt(self):
+        from baton_v12.job_manager import owner_closure
+        store, _ = self.rows()
+        return owner_closure.receipt_in(store._connection, self.job)
+
+    def complete(self, *argv, code=0):
+        got, out, err = self.cmd("complete-run", "--run", self.job, "--message", self.MESSAGE, "--json", *argv)
+        self.assertEqual(got, code, err)
+        return json.loads(out) if code == 0 else err
+
+    def assert_names(self, err, verb, *extra):
+        """The refusal prints the exit as its own command line (argv data), and nothing was done."""
+        import shlex
+        if verb == "complete-run":
+            line = ["baton-v12-stack", "job", "complete-run", self.display(1), "--run", self.job, "--instance", self.selector, "--message", "<text>"]
+        else:
+            line = ["baton-v12-stack", "job", "cancel", self.display(1), "--run", self.job, "--instance", self.selector, "--reason", "<text>"]
+        self.assertIn(shlex.join(line), err)
+        self.assertIn("nothing was done", err)
+        for word in extra:
+            self.assertIn(word, err)
+
+    def refused(self, verb, *argv):
+        code, out, err = self.cmd(verb, *argv)
+        self.assertEqual((code, out), (2, ""), err)
+        return err
+
+    def replay(self, err, keep=None, **fills):
+        """Run every exit command line the refusal printed (only those containing `keep`, when given), as
+        printed, through the installed dispatcher, replacing each template word `<name>` by `fills[name]`;
+        `[(argv, code, stdout, stderr)]`."""
+        import shlex
+        ran = []
+        for line in err.splitlines()[1:]:
+            if "baton-v12-stack " not in line or (keep is not None and keep not in line):
+                continue
+            argv = shlex.split(line[line.index("baton-v12-stack "):])[1:]
+            argv = [fills[word[1:-1]] if word.startswith("<") and word.endswith(">") else word for word in argv]
+            ran.append((argv, *self.stack(*argv)))
+        self.assertTrue(ran, err)
+        return ran
+
+    def test_a_held_run_of_a_closed_job_is_completed_by_its_printed_command_then_finish_archives_in_one_command(self):
+        self.start()
+        self.held()
+        self.close_work(1)  # the field state: a Job closed before this rule, its Run not terminal
+        for verb in ("finish", "archive"):
+            self.assert_names(self.refused(verb), "complete-run", "not terminal")
+        store, _ = self.rows()
+        self.assertFalse(job_archive.states(store).get(self.captures[1]["work_id"], {}).get("archived"))
+        self.assertIsNone(self.receipt())
+        [(argv, code, out, err)] = self.replay(self.refused("finish"), text=self.MESSAGE)
+        self.assertEqual((argv[:2], code), (["job", "complete-run"], 0), err)
+        receipt = self.receipt()
+        self.assertEqual((receipt["completed"], receipt["comment"], receipt["job_id"], receipt["recorded_by"]["participant"]),
+                         (True, self.MESSAGE, self.job, "baton.slaw"))
+        # Exact replay returns the original receipt; the same id with another message refuses; a rerun says already.
+        self.assertEqual(self.complete("--request-id", receipt["operation_id"])["receipt"], receipt)
+        got, _, err = self.stack("job", "complete-run", self.display(1), "--instance", self.selector, "--run", self.job,
+                                 "--message", "another", "--request-id", receipt["operation_id"])
+        self.assertNotEqual(got, 0, err)
+        again = self.complete()
+        self.assertEqual((again["result"], again["receipt"]), ("already completed", receipt))
+        self.assertEqual(self.receipt(), receipt)
+        # Shown COMPLETED with the message in job status, the viewer and the TUI.
+        code, out, err = self.stack("job", "status", self.display(1), "--instance", self.selector)
+        self.assertEqual(code, 0, err)
+        [run] = json.loads(out)["runs"]
+        self.assertEqual((run["run"], run["headline"]), (self.job, "COMPLETED"))
+        self.assertIn(json.dumps(self.MESSAGE), run["reason"])
+        document = self.read()
+        viewed = io.StringIO()
+        job_viewer.main(["--job", self.job], source=lambda: document, stream=viewed)
+        self.assertIn("COMPLETED", viewed.getvalue())
+        self.assertIn(self.MESSAGE, viewed.getvalue())
+        painted = "\n".join(map(str, job_tui.frame(job_tui.State(screen=job_tui.DETAIL, job_id=self.job, archive="all"),
+                                                   job_viewer.Snapshot(document, received_at=0, connected=True), 0.0, None, 80, 400).lines))
+        self.assertIn("COMPLETED", painted)
+        self.assertIn(self.MESSAGE, painted)
+        # A3: one command, no --commit, no candidate proof.
+        code, out, err = self.cmd("finish", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual((json.loads(out)["result"], json.loads(out)["archived"]), ("already closed", True))
+        self.assert_archived()
+
+    def test_an_open_job_close_and_satisfied_elsewhere_name_complete_run_then_finish_cites_the_run_and_decisions_agree(self):
+        self.grant()
+        JobFinish.candidate(self, None)  # an accepted candidate (simulated readers): decisions says integration-due
+        self.held()
+        decided = json.loads(self.cmd("decisions")[1])
+        self.assertEqual(decided["owner_action"], "integration-due")
+        err = self.refused("close", "--participant", "baton.slaw", "--request-id", str(uuid4()), "--outcome", "cancelled",
+                           "--rationale", "Done elsewhere")
+        self.assert_names(err, "complete-run", "cannot be closed")
+        code, out, err = self.stack("job", "satisfied-elsewhere", self.display(1), "--authority-store", self.owned["authority_store"],
+                                    "--authority-uuid", self.owned["authority_uuid"], "--participant", "baton.slaw",
+                                    "--request-id", str(uuid4()), "--rationale", "Fixed on main", "--evidence-kind", "main-commit",
+                                    "--evidence-reference", "c" * 40)
+        self.assertEqual((code, out), (2, ""), err)
+        self.assert_names(err, "complete-run")
+        self.assertEqual(self.closure()["status"], "open")
+        [(argv, code, out, err)] = self.replay(err, text=self.MESSAGE)
+        self.assertEqual((argv[:2], code), (["job", "complete-run"], 0), err)
+        # A4: after completion `job decisions` never says READY FOR INTEGRATION; the Job's closure is due.
+        code, out, err = self.cmd("decisions")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["owner_action"], "closure-due")
+        self.assertNotIn("READY FOR INTEGRATION", out)
+        code, out, err = self.cmd("finish", "--json")
+        self.assertEqual(code, 0, err)
+        answer = json.loads(out)
+        self.assertEqual((answer["outcome"], answer["run"], answer["evidence_from"], answer["message"], answer["archived"]),
+                         ("satisfied-elsewhere", self.job, "owner message", self.MESSAGE, True))
+        closed = self.closure()
+        self.assertEqual((closed["status"], closed["outcome"]), ("closed", "satisfied-elsewhere"))
+        self.assertEqual(satisfied_elsewhere.parse(closed["rationale"], self.captures[1]["work_id"])[1],
+                         {"schema": satisfied_elsewhere.SCHEMA, "kind": "job", "reference": self.job})
+        self.assertIn(self.MESSAGE, closed["rationale"])
+        self.assert_archived()
+        self.assertEqual(json.loads(self.cmd("finish", "--json")[1])["result"], "already finished and archived")
+
+    def test_a_live_run_refuses_everything_naming_job_cancel_and_its_printed_cancel_unblocks_archive(self):
+        self.grant()
+        self.start()  # queued: a worker may still execute it
+        err = self.complete(code=2)
+        self.assert_names(err, "cancel", "is live")
+        self.assertIsNone(self.receipt())
+        err = self.refused("close", "--participant", "baton.slaw", "--request-id", str(uuid4()), "--outcome", "cancelled",
+                           "--rationale", "Stop")
+        self.assert_names(err, "cancel")
+        self.assertNotIn("complete-run", err)
+        self.close_work(1)
+        for verb in ("finish", "archive"):
+            self.assert_names(self.refused(verb), "cancel", "is live")
+        self.assertIsNone(self.receipt())
+        store, _ = self.rows()
+        self.assertFalse(job_archive.states(store).get(self.captures[1]["work_id"], {}).get("archived"))
+        [(argv, code, out, err)] = self.replay(self.refused("archive"), text="Not needed")
+        self.assertEqual((argv[:2], code), (["job", "cancel"], 0), err)
+        code, out, err = self.cmd("archive")
+        self.assertEqual(code, 0, err)
+        self.assert_archived()
+        self.assertEqual(json.loads(self.cmd("finish", "--json")[1])["result"], "already finished and archived")
+
+    def cancelled(self):
+        """The Run cancelled through the installed dispatcher; never admitted, so it is CANCELLED at once."""
+        self.start()
+        code, out, err = self.cmd("cancel", "--run", self.job, "--reason", "Not needed")
+        self.assertEqual(code, 0, err)
+
+    def test_a_cancelled_only_job_with_no_commit_names_commit_and_message_and_the_printed_message_finishes(self):
+        self.grant()
+        self.cancelled()
+        err = self.refused("finish")
+        place = ["--instance", self.selector]
+        import shlex
+        for words in (["--commit", "<commit>", "--repository", "<path>"], ["--message", "<text>"]):
+            self.assertIn(shlex.join(["baton-v12-stack", "job", "finish", self.display(1), *place, *words]), err)
+        self.assertNotIn("candidate", err)
+        self.assertEqual(self.closure()["status"], "open")
+        ran = self.replay(err, commit="0" * 40, path=str(self.source), text="Not needed: superseded by 0ZZ")
+        self.assertEqual([one[1] for one in ran], [2, 0], ran)  # an unknown commit refuses; the message finishes
+        closed = self.closure()
+        self.assertEqual((closed["status"], closed["outcome"]), ("closed", "satisfied-elsewhere"))
+        self.assertEqual(satisfied_elsewhere.parse(closed["rationale"], self.captures[1]["work_id"])[1]["kind"], "job")
+        self.assertIn("Not needed: superseded by 0ZZ", closed["rationale"])
+        self.assert_archived()
+
+    def test_a_cancelled_only_job_finishes_from_the_main_commit_naming_it_in_one_command(self):
+        self.grant()
+        self.cancelled()
+        commit = self.land("Fixed on the host (" + self.display(1) + ")")
+        code, out, err = self.cmd("finish", "--json")
+        self.assertEqual(code, 0, err)
+        answer = json.loads(out)
+        self.assertEqual((answer["outcome"], answer["commit"], answer["evidence_from"], answer["archived"]),
+                         ("satisfied-elsewhere", commit, "commit subject", True))
+
+    def test_record_integration_of_a_gone_candidate_names_complete_run(self):
+        """The field refusal: the kept candidate's reference is gone from the line repository. The real Git proof
+        runs; its accepted-verdict and checkpoint readers are SIMULATED, as in the 04D tests."""
+        import shlex
+        head, landed = JobFinish.candidate(self, "Batch (" + self.display(1) + ")")
+        self.git(Path(self.root, "line"), "update-ref", "-d", "refs/checkpoints/reviewed")
+        code, out, err = self.stack("job", "record-integration", self.display(1), "--instance", self.selector, "--candidate", head,
+                                    "--commit", landed, "--repository", str(self.source), "--reference", "refs/heads/" +
+                                    self.git(self.source, "symbolic-ref", "--short", "HEAD"))
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("the retained candidate reference is unavailable or changed", err)
+        line = ["baton-v12-stack", "job", "complete-run", self.display(1), "--run", self.job, "--instance", self.selector,
+                "--message", "Integrated as " + landed]
+        self.assertIn(shlex.join(line), err)
+
+    # -- 07H round 3: one decider (`admission_drain.run_states`), items 2 to 6 --
+
+    def test_07h_a_replay_by_request_id_after_a_new_host_run_returns_the_original_receipt(self):
+        """Item 2 (review r2 A1): the receipt is looked up by request id BEFORE a Run is selected."""
+        self.grant()
+        self.start()
+        self.held()
+        request = str(uuid4())
+        first = self.complete("--request-id", request)
+        self.assertEqual((first["result"], first["run"]), ("completed", self.job))
+        host = HostJobArchive.host_run(self)  # the Job's current Run is now this host Run
+        code, out, err = self.stack("job", "complete-run", self.display(1), "--instance", self.selector, "--message", self.MESSAGE,
+                                    "--request-id", request, "--json")
+        self.assertEqual(code, 0, err)
+        again = json.loads(out)
+        self.assertEqual((again["run"], again["receipt"]), (self.job, first["receipt"]))
+        from baton_v12.job_manager import owner_closure
+        store, _ = self.rows()
+        self.assertIsNone(owner_closure.receipt_in(store._connection, host))
+
+    def test_07h_finish_on_an_archived_closed_job_with_an_unsettled_run_refuses_naming_complete_run(self):
+        """Item 3, the field case: a Job closed and ARCHIVED by the pre-07H build (SIMULATED: its archive did not ask
+        `run_states`) with a held Run. finish takes no historical shortcut: it refuses naming complete-run; the
+        printed command completes the Run; finish then answers "already finished and archived"."""
+        from unittest import mock
+        from baton_v12.job_manager import admission_drain
+        self.start()
+        self.held()
+        self.close_work(1)
+        with mock.patch.object(admission_drain, "run_states", side_effect=lambda store, ids, operations=None: {one: (False, True, "completed") for one in ids}):
+            code, out, err = self.cmd("archive")
+        self.assertEqual(code, 0, err)
+        self.assert_archived()
+        err = self.refused("finish")
+        self.assert_names(err, "complete-run", "not terminal")
+        self.assertIsNone(self.receipt())
+        [(argv, code, out, said)] = self.replay(err, text=self.MESSAGE)
+        self.assertEqual((argv[:2], code), (["job", "complete-run"], 0), said)
+        code, out, err = self.cmd("finish", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["result"], "already finished and archived")
+
+    def test_07h_finish_message_closes_a_job_whose_only_runs_are_ended_host_runs(self):
+        """Item 4 (review r2 A3): no delivering commit, only ended MANUAL host Runs: `finish --message` closes and archives."""
+        self.grant()
+        run = HostJobArchive.host_run(self)
+        code, out, err = self.stack("job", "end-host-run", self.display(1), "--instance", self.selector)
+        self.assertEqual(code, 0, err)
+        import shlex
+        err = self.refused("finish")
+        self.assertIn(shlex.join(["baton-v12-stack", "job", "finish", self.display(1), "--instance", self.selector, "--message", "<text>"]), err)
+        self.assertEqual(self.closure()["status"], "open")
+        code, out, err = self.cmd("finish", "--message", "Fixed by hand on the host; no commit names it", "--json")
+        self.assertEqual(code, 0, err)
+        answer = json.loads(out)
+        self.assertEqual((answer["outcome"], answer["message"], answer["archived"]),
+                         ("satisfied-elsewhere", "Fixed by hand on the host; no commit names it", True))
+        closed = self.closure()
+        self.assertEqual((closed["status"], closed["outcome"]), ("closed", "satisfied-elsewhere"))
+        self.assertIn("Fixed by hand on the host", closed["rationale"])
+        self.assertIsNotNone(HostJobArchive.host(self, run)["closure"])
+        self.assert_archived()
+
+    def host_phase_citing(self, commit):
+        """A host Run whose implementation phase finished SUCCESS citing `commit`, then ended (`job end-host-run`)."""
+        run = HostJobArchive.host_run(self)
+        code, out, said = self.outcome("finish-host-phase", "--instance", self.selector, "--job", run, "--phase", "implementation",
+                                       "--outcome", "success", "--evidence", "commit " + commit, "--note", "Fixed on the host")
+        self.assertEqual(code, 0, said)
+        code, out, err = self.stack("job", "end-host-run", self.display(1), "--instance", self.selector)
+        self.assertEqual(code, 0, err)
+        return run
+
+    def test_07h_an_off_main_host_phase_commit_is_not_delivery_and_finish_message_closes(self):
+        """Round 4 (b): only a commit reachable from main delivers. An ended host Run citing a commit on an abandoned
+        branch is ignored (reachability is checked first), so `finish --message` closes and archives the Job."""
+        self.grant()
+        main = self.git(self.source, "symbolic-ref", "--short", "HEAD")
+        self.git(self.source, "checkout", "-q", "-b", "abandoned")
+        off = self.land("Abandoned host attempt", name="abandoned.txt")
+        self.git(self.source, "checkout", "-q", main)
+        self.host_phase_citing(off)
+        err = self.refused("finish")
+        self.assertIn("--message", err)
+        self.assertEqual(self.closure()["status"], "open")
+        code, out, err = self.cmd("finish", "--message", "Not delivered by the abandoned branch; done by hand", "--json")
+        self.assertEqual(code, 0, err)
+        answer = json.loads(out)
+        self.assertEqual((answer["outcome"], answer["evidence_from"], answer["archived"]), ("satisfied-elsewhere", "owner message", True))
+        self.assertNotIn(off, self.closure()["rationale"])
+        self.assert_archived()
+
+    def test_07h_a_host_phase_commit_on_main_still_finishes_as_delivered(self):
+        """Round 4 (b), the positive case: a host-phase commit reachable from main is the delivery, even with --message."""
+        self.grant()
+        landed = self.land("Host fix on main", name="fixed.txt")
+        self.host_phase_citing(landed)
+        from unittest import mock
+        from baton_v12 import host_git
+        real, checks = host_git.run, []
+        def counted(command, *args, **named):
+            if "--is-ancestor" in command.argv:
+                checks.append(list(command.argv))
+            return real(command, *args, **named)
+        with mock.patch.object(host_git, "run", side_effect=counted):
+            code, out, err = self.cmd("finish", "--message", "ignored: main delivered it", "--json")
+        self.assertEqual(code, 0, err)
+        # Round 5: the host commit's reachability from main is checked exactly once.
+        self.assertEqual([one[-2:] for one in checks], [[landed, "refs/heads/main"]])
+        answer = json.loads(out)
+        self.assertEqual((answer["outcome"], answer["commit"], answer["evidence_from"], answer["archived"]),
+                         ("satisfied-elsewhere", landed, "host phase", True))
+        self.assertIn(landed, self.closure()["rationale"])
+
+    def test_07h_a_repository_without_a_local_main_refuses_and_never_reports_delivery(self):
+        """Round 5: a repository holding only an abandoned branch is never read through its current branch:
+        finish refuses naming the missing main and the runnable fixes, and nothing is closed or archived."""
+        import shlex
+        import tempfile
+        self.grant()
+        lone = Path(tempfile.mkdtemp(prefix="v12-07h-nomain-"))
+        self.addCleanup(__import__("shutil").rmtree, lone, True)
+        self.git(lone, "init", "-q", "-b", "abandoned")
+        Path(lone, "fix.txt").write_text("abandoned\n")
+        self.git(lone, "add", "-A")
+        self.git(lone, "commit", "-qm", "Abandoned host attempt (" + self.display(1) + ")")
+        off = self.git(lone, "rev-parse", "HEAD")
+        self.host_phase_citing(off)
+        for extra in ([], ["--message", "done by hand"]):
+            err = self.refused("finish", "--repository", str(lone), *extra)
+            self.assertIn("has no local main branch", err)
+            self.assertIn(shlex.join(["git", "-C", str(lone), "fetch", "origin", "main:main"]), err)
+            self.assertIn("--repository <path>", err)
+            self.assertIn("nothing was done", err)
+            self.assertEqual(self.closure()["status"], "open")
+        store, _ = self.rows()
+        self.assertFalse(job_archive.states(store).get(self.captures[1]["work_id"], {}).get("archived"))
+
+    def test_07h_satisfied_elsewhere_through_an_alias_and_a_missing_commit_still_name_the_run_exit(self):
+        """Item 5 (review r2 A2): --authority-store is resolved to its real path before the gate decides whether it
+        applies (a symlinked directory alias does not skip it); a --commit that cannot be found names complete-run."""
+        import tempfile
+        self.grant()
+        self.start()
+        self.held()
+        alias = os.path.join(tempfile.mkdtemp(prefix="v12-07h-alias-"), "stores")
+        self.addCleanup(__import__("shutil").rmtree, os.path.dirname(alias), True)
+        os.symlink(os.path.dirname(self.owned["authority_store"]), alias)
+        code, out, err = self.stack("job", "satisfied-elsewhere", self.display(1), "--authority-store",
+                                    os.path.join(alias, os.path.basename(self.owned["authority_store"])),
+                                    "--authority-uuid", self.owned["authority_uuid"], "--participant", "baton.slaw",
+                                    "--request-id", str(uuid4()), "--rationale", "Fixed on main", "--evidence-kind", "main-commit",
+                                    "--evidence-reference", "c" * 40)
+        self.assertEqual((code, out), (2, ""), err)
+        self.assert_names(err, "complete-run")
+        self.assertEqual(self.closure()["status"], "open")
+        err = self.refused("finish", "--commit", "0" * 40)
+        self.assertIn("is not a commit in any repository", err)
+        self.assert_names(err, "complete-run")
+        self.assertEqual(self.closure()["status"], "open")
+
+    def test_07h_decisions_of_a_cancelled_run_with_an_old_accepted_verdict_is_closure_due(self):
+        """Item 6 (review r2 concern): decisions derives from `run_states`; a cancelled Run whose accepted verdict
+        (SIMULATED readers, as in the 04D tests) predates the cancellation never advertises integration due."""
+        self.grant()
+        JobFinish.candidate(self, None)
+        self.assertEqual(json.loads(self.cmd("decisions")[1])["owner_action"], "integration-due")
+        code, out, err = self.cmd("cancel", "--run", self.job, "--reason", "Not needed")
+        self.assertEqual(code, 0, err)
+        code, out, err = self.cmd("decisions")
+        self.assertEqual(code, 0, err)
+        decided = json.loads(out)
+        self.assertEqual(decided["owner_action"], "closure-due")
+        self.assertEqual((decided["run"]["terminal"], decided["run"]["disposition"], decided["run"]["accepted_candidate"]),
+                         (True, "cancelled", None))
+        self.assertNotIn("READY FOR INTEGRATION", out)
+        self.assertNotIn("job candidate", out)
+
+    def test_the_two_predicates_over_the_real_store(self):
+        """`run_states` -> (run_live, run_terminal): queued is live; an owner hold is neither; a completion is terminal."""
+        from baton_v12.job_manager import admission_drain
+        from baton_v12.worker_manager import ControlStore
+
+        def states():
+            store, _ = self.rows()
+            with ControlStore.open_readonly(self.owned["control_store"], incarnation="states", clock=lambda: NOW) as control:
+                return admission_drain.run_states(store, [self.job], admission_drain.observer(control))[self.job]
+        self.grant()
+        self.start()
+        self.assertEqual(states(), (True, False, None))
+        self.held()
+        self.assertEqual(states(), (False, False, None))
+        self.complete()
+        self.assertEqual(states(), (False, True, "completed"))
+
+    def test_a_ready_for_integration_run_is_neither_live_nor_terminal(self):
+        """SIMULATED, read model only: the stage states a READY FOR INTEGRATION Run reads (every phase
+        `completed`, nothing executing, no disposition) are given to `run_states` in place of the projection;
+        only the classification is under test. The real flows are the owner hold and completion above."""
+        from unittest import mock
+        from baton_v12.job_manager import admission_drain, projection
+        self.start()
+        store, _ = self.rows()
+        from baton_v12.job_manager.delegation import Unobserved
+        real = projection.stage_states(store, Unobserved())
+        for states, expected in ((("completed", "completed"), (False, False, None)), (("completed", "exceptional"), (False, True, "failed")),
+                                 (("completed", "queued"), (True, False, None)), (("running", "blocked"), (True, False, None))):
+            shown = {key: dict(entry, state=state) for (key, entry), state in zip(sorted(real.items()), states)}
+            with self.subTest(states=states), mock.patch.object(projection, "stage_states", return_value=shown):
+                self.assertEqual(admission_drain.run_states(store, [self.job])[self.job], expected)
 
 del JobArchiveCase

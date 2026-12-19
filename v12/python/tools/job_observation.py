@@ -79,6 +79,8 @@ def _command_text(value):
 def lifecycle_problem(job):
     if job.get("owner_closure") and job.get("control_mode") == "MANUAL" and job.get("lifecycle") == "closed":
         return None
+    if _mapping(job.get("owner_closure")).get("completed") and job.get("lifecycle") == "closed":
+        return None  # 07H: an owner completion closes an ordinary Run without manual control
     if "mode" not in job and "lifecycle" not in job:
         return None
     if job.get("mode") != "MANUAL" or job.get("lifecycle") not in ("open", "closed"):
@@ -513,6 +515,11 @@ ANALYSIS_FAILED = "failure reason unknown (analysis failed: %s)"
 
 
 def _job_headline(job, phases, display=None):
+    completed = _mapping(job.get("owner_closure"))
+    if completed.get("completed"):
+        # 07H (owner rulings 2026-12-17/18): the owner's completion is the Run's final disposition, with their message.
+        return COMPLETED, ("Completed by the owner " + _status_text(_mapping(completed.get("recorded_by")).get("participant")) + " at "
+                           + _status_text(completed.get("recorded_at")) + "; message: " + json.dumps(completed.get("comment"), ensure_ascii=True))
     if job.get("successful_done"):
         return "DONE", "owner marked successful"
     superseded = _mapping(job.get("superseded"))
@@ -734,6 +741,7 @@ def _job_headline(job, phases, display=None):
 
 
 ALL_PHASES_COMPLETE = "ALL PHASES COMPLETE"
+COMPLETED = "COMPLETED"
 READY_FOR_INTEGRATION = "READY FOR INTEGRATION"
 
 
@@ -3353,7 +3361,7 @@ def index_status(record, observed):
     if observed.get("kind") == "work":
         return "NOMINATED" if record.get("job_id") else str(record.get("phase", "unknown")).upper(), ""
     headline = observed["headline"]
-    if record.get("owner_closure") and headline not in ("FAILED", "DONE", "NOT INTEGRATED"):
+    if record.get("owner_closure") and headline not in ("FAILED", "DONE", "NOT INTEGRATED", COMPLETED):
         headline = "CLOSED"
     # Verdicts belong in detail; keep the established lifecycle spelling.
     if headline.startswith(ALL_PHASES_COMPLETE + " · REVIEW "):
@@ -3523,7 +3531,7 @@ def job_view(document, job, *, labels=None, fault_sentence=None):
     if host.get("managed"):
         phases.extend(_host_phase_view(job, one) for one in host["phases"])
     closure = job.get("owner_closure")
-    if closure:
+    if closure and not closure.get("completed"):
         label = "MANUAL · CLOSED · "
         reason = ("Owner closure by " + _status_text(closure["recorded_by"]["participant"]) + " at "
                   + _status_text(closure["recorded_at"]) + "; comment: " + json.dumps(closure["comment"], ensure_ascii=True)

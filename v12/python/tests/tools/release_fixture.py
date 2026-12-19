@@ -26,7 +26,7 @@ import tempfile
 import unittest
 
 from tests.tools import worker_context_fixture
-from tools import instance, release, release_label, runtime_upgrade, worker_image_context
+from tools import build_stamp, instance, release, release_label, runtime_upgrade, worker_image_context
 
 SCHEMAS = {"authority_store": 10, "job_store": 19, "control_store": 20, "integration_store": 6}
 GIT_ENV = {"GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
@@ -61,8 +61,21 @@ IDS = {"alpha": ["tests.alpha.test_a.C.test_one", "tests.alpha.test_a.C.test_opt
 DIGEST = "ab" * 32
 
 
-def write_sources(checkout, schemas=SCHEMAS, broker=2):
+# 07J: EXAMPLE VERSIONS, FIXTURE DATA -- the one place a test spells a version
+# number that a fixture repository writes into its own VERSION, or a stand-in
+# stamp carries. They are not copies of v12/python/VERSION: a test that needs
+# the real version reads that file (`build_stamp.version()`), and
+# test_version's guard allows the current number in tests ONLY on this line.
+EXAMPLES = ("12.14.0", "12.14.1", "12.15.0")
+FIRST_VERSION = EXAMPLES[0]
+# Releases cut before 07J, which tests SEED as history (`Fixture.seed_history`) and never cut.
+HISTORY = ("12.0.0-rc.1", "12.0.0-rc.13")
+
+
+def write_sources(checkout, schemas=SCHEMAS, broker=2, version=FIRST_VERSION):
     """The constants a release reads from a commit's source."""
+    (Path(checkout) / build_stamp.VERSION_FILE).parent.mkdir(parents=True, exist_ok=True)
+    (Path(checkout) / build_stamp.VERSION_FILE).write_text(version + "\n")
     for store, (path, name) in release.STORE_SOURCES.items():
         place = Path(checkout) / path
         place.parent.mkdir(parents=True, exist_ok=True)
@@ -229,8 +242,10 @@ class Runner:
         if verb == "identity":
             label = release_label.read(Path(argv[0]).parent)
             commit = (label or {}).get("commit") or getattr(self.test, "commit", None)
-            said = {"frozen": True, "version": "12.0.0", "release": release_label.stated(label),
-                    "build_stamp": {"commit": commit, "dirty": False}}
+            # 07J: the build stamp embeds the commit's VERSION file, as the real build does.
+            embedded = self.embedded(commit)
+            said = {"frozen": True, "version": embedded, "release": release_label.stated(label),
+                    "build_stamp": {"commit": commit, "dirty": False, "version": embedded}}
             if new:
                 said["cli_spelling"] = 2
             return self.ok(json.dumps(said))
@@ -273,6 +288,12 @@ class Runner:
             return self.ok(stream.getvalue())
         raise AssertionError("unexpected command " + repr(argv))
 
+    def embedded(self, commit):
+        """What a build of `commit` embeds: its v12/python/VERSION (None when it has none)."""
+        done = subprocess.run(["git", "-C", str(self.test.repository), "show", str(commit) + ":" + build_stamp.VERSION_FILE],
+                              capture_output=True, text=True)
+        return done.stdout[:-1] if done.returncode == 0 and done.stdout.endswith("\n") else (done.stdout or None)
+
     @staticmethod
     def ok(stdout=""):
         return subprocess.CompletedProcess([], 0, stdout, "")
@@ -302,9 +323,27 @@ class Fixture(unittest.TestCase):
         return release.build(sha or self.commit, base=self.base, repository=self.repository, stream=self.stream,
                              run=self.run, **operands)
 
-    def release(self, version="12.0.0-rc.1", **operands):
-        return release.release(version, base=self.base, repository=self.repository, stream=self.stream,
-                               run=self.run, **operands)
+    def release(self, **operands):
+        """07J: no version is passed; the release is the repository HEAD's v12/python/VERSION (see `bump`)."""
+        return release.release(base=self.base, repository=self.repository, stream=self.stream, run=self.run,
+                               **operands)
+
+    def seed_history(self, version, commit="0" * 40):
+        """07J: an rc release made before 07J, written directly as it lies on disk (a manifest in
+        releases/<version>/), because no new rc release can be cut."""
+        place = self.base / "releases" / version
+        place.mkdir(parents=True)
+        (place / "MANIFEST.json").write_text(json.dumps({"schema": release.MANIFEST_SCHEMA, "version": version,
+                                                         "commit": commit}) + "\n")
+        return place
+
+    def bump(self, version):
+        """07J: a release's version is its commit's VERSION file, so a new version is a new commit on main."""
+        (self.repository / build_stamp.VERSION_FILE).write_text(version + "\n")
+        git(self.repository, "commit", "--quiet", "-am", "version " + version)
+        self.commit = git(self.repository, "rev-parse", "HEAD")
+        self.tree = git(self.repository, "rev-parse", "HEAD^{tree}")
+        return self.commit
 
     def instance(self, name="acme", *, channel=None, schemas=SCHEMAS, homes=None):
         """A stopped stand-in instance with real SQLite stores carrying schema versions. 061: it is

@@ -12447,10 +12447,10 @@ class EachJobBindsItsOwnDeploymentAndLine(ComposedOneJobCase):
                          "implementation-worker-removed")
         from baton_v12.job_manager import admission_drain
         with mock.patch.object(admission_drain, "job_terminal",
-                               lambda store, job_id: job_id == "job-b"):
+                               lambda store, job_id, operations=None: job_id == "job-b"):
             self.assertEqual(stage_execution.live_unproduced(given, None), [])
         with mock.patch.object(admission_drain, "job_terminal",
-                               lambda store, job_id: False):
+                               lambda store, job_id, operations=None: False):
             self.assertEqual(stage_execution.live_unproduced(given, None),
                              [("job-b", "implementation-worker-removed")])
 

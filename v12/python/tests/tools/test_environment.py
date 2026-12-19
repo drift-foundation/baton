@@ -418,12 +418,28 @@ class TheInterpreterOverrideIsExecutable(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stderr + done.stdout
 
+    def helper(self, *operands, recipe="setup"):
+        """06I: an operand is the script's ARGUMENT, so a dry run shows "$1", not the value. What the helper is
+        handed is read from the REAL recipe run under a `python3` stand-in that records its argv and does nothing."""
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="v12-helper-") as temp:
+            shadow, recorded = Path(temp) / "shadow", Path(temp) / "asked"
+            shadow.mkdir()
+            (shadow / "python3").write_text("#!/bin/sh\nprintf '%s\\0' \"$@\" >> " + shlex.quote(str(recorded)) + "\nprintf '\\n' >> "
+                                            + shlex.quote(str(recorded)) + "\n")
+            (shadow / "python3").chmod(0o755)
+            subprocess.run([shutil.which("just"), "--justfile", str(_DISTRIBUTION.parent / "justfile"), recipe, *operands],
+                           capture_output=True, text=True, timeout=120, cwd=str(_DISTRIBUTION.parent),
+                           env=dict(os.environ, PATH=str(shadow) + os.pathsep + os.environ["PATH"]))
+            return [line.split("\0") for line in recorded.read_text().split("\0\n") if line] if recorded.exists() else []
+
     def test_a_positional_interpreter_reaches_the_helper_as_a_path(self):
-        self.assertIn('--python "/usr/bin/python3.13"',
-                      self.expand("/usr/bin/python3.13"))
+        self.assertIn(["-m", "tools.environment", "--python=/usr/bin/python3.13", "setup"],
+                      self.helper("/usr/bin/python3.13"))
+        self.assertIn('--python="$PY" setup', self.expand("/usr/bin/python3.13"))
 
     def test_the_default_is_the_ambient_python3(self):
-        self.assertIn('--python "python3"', self.expand())
+        self.assertEqual(self.helper(), [["-m", "tools.environment", "--python=python3", "setup"]])
 
     def test_the_recipe_asks_the_helper_for_the_root_rather_than_assigning_one(self):
         """[I1]: the recipe assigned its own default over an exported
@@ -431,12 +447,13 @@ class TheInterpreterOverrideIsExecutable(unittest.TestCase):
         order is resolved by the helper the recipes already ask for the
         interpreter, and the expansion shows exactly that."""
         expanded = self.expand(recipe="test-bootstrap")
-        self.assertIn('tools.environment test-root --chosen ""', expanded)
+        self.assertIn('tools.environment test-root --chosen="$ROOT"', expanded)
         self.assertIn('BATON_V12_STACK_TEST_ROOT="$SELECTED"', expanded)
+        self.assertIn(["-m", "tools.environment", "test-root", "--chosen="], self.helper(recipe="test-bootstrap"))
 
     def test_a_named_bootstrap_test_root_reaches_the_helper(self):
-        self.assertIn('test-root --chosen "/srv/scratch"',
-                      self.expand("/srv/scratch", recipe="test-bootstrap"))
+        self.assertIn(["-m", "tools.environment", "test-root", "--chosen=/srv/scratch"],
+                      self.helper("/srv/scratch", recipe="test-bootstrap"))
 
     def test_a_lifecycle_recipe_given_a_DESTINATION_dispatches_to_its_justfile(self):
         """OWNER-STANDALONE-INTERFACE-20260916.md: "once deployed, we shouldn't
@@ -491,12 +508,14 @@ class TheInterpreterOverrideIsExecutable(unittest.TestCase):
         # refused, saying there was no runtime there. 061 review r2 (C-d):
         # and `just` itself runs the body from `v12/`, so it is resolved in
         # the directory the command was typed in.
-        self.assertIn('DISTRO_HERE="$(cd "$WHERE" && realpath -m -- "$DISTRO")"', expanded)
+        self.assertIn('DISTRO_HERE="$(baton_full "$DISTRO")"', expanded)
         self.assertIn('--distro "$DISTRO_HERE"', expanded)
-        self.assertIn('INPUTS_HERE="$(cd "$WHERE" && realpath -m -- "$INPUTS")"', expanded)
+        self.assertIn('INPUTS_HERE="$(baton_full "$INPUTS")"', expanded)
         # Each typed path is resolved ONCE: no other `realpath` in the body, and nothing expands a `~`.
         body = "".join(line for line in expanded.splitlines(True) if not line.lstrip().startswith("#"))
-        self.assertEqual(body.count("realpath"), 2)
+        # 06I: through the one entry's `baton_full` (typed-paths.bash), which is realpath from where it was typed.
+        self.assertEqual(body.count("baton_full"), 2)
+        self.assertNotIn("realpath", body)
         self.assertNotIn("~", body)
 
     def test_bootstrap_without_a_destination_installs_nothing(self):
@@ -505,7 +524,7 @@ class TheInterpreterOverrideIsExecutable(unittest.TestCase):
         on the word alone would answer about text that never runs."""
         expanded = self.expand("inputs.json", recipe="bootstrap")
         self.assertIn('INSTALLING=()\nif [[ -n "$PROJECT" ]]; then INSTALLING+=(--distro "$DISTRO_HERE"); fi', expanded)
-        self.assertIn('INPUTS_HERE="$(cd "$WHERE" && realpath -m -- "$INPUTS")"', expanded)
+        self.assertIn('INPUTS_HERE="$(baton_full "$INPUTS")"', expanded)
 
     def test_a_lifecycle_recipe_without_a_destination_does_not_take_that_branch(self):
         for recipe in ("start", "stop", "status", "monitor"):
@@ -532,8 +551,8 @@ class TheInterpreterOverrideIsExecutable(unittest.TestCase):
     def test_the_named_option_spelling_would_have_been_forwarded_whole(self):
         """The defect itself, kept as a case so the documentation cannot drift
         back to it: `PY=` is not an override, it is the path."""
-        self.assertIn('--python "PY=/usr/bin/python3.13"',
-                      self.expand("PY=/usr/bin/python3.13"))
+        self.assertIn(["-m", "tools.environment", "--python=" + str(_DISTRIBUTION.parent / "PY=" / "usr/bin/python3.13"), "setup"],
+                      self.helper("PY=/usr/bin/python3.13"))
 
     def test_nothing_recommends_the_spelling_that_does_not_work(self):
         for place in (_DISTRIBUTION.parent / "justfile",
@@ -1313,8 +1332,9 @@ class TheRecipesUseIt(unittest.TestCase):
             self.assertNotIn("activate", body, name)
             for line in body.splitlines():
                 bare = line.strip()
-                self.assertFalse(bare.startswith("source ") or bare.startswith(". "),
-                                 name + ": " + bare)
+                # 06I: the one file a recipe sources is its typed-paths entry, which activates nothing.
+                sourced = bare.startswith("source ") or bare.startswith(". ")
+                self.assertFalse(sourced and "/tools/typed-paths.bash " not in bare.split("&&")[0], name + ": " + bare)
 
 class GitFixtureIsolation(unittest.TestCase):
     def setUp(self):

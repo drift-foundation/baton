@@ -28,8 +28,8 @@ class TheModelCatalog(unittest.TestCase):
         for model, (vendor, family, tier, provider) in cases.items():
             with self.subTest(model=model):
                 entry = model_catalog.entry_of(model)
-                # 05Q: the tier is the model's at its default level.
-                self.assertEqual((entry["vendor"], entry["family"], model_catalog.tier_of(model, provider=provider)),
+                # 05Q, 06D: the tier is the pair's; this table reads each model at medium.
+                self.assertEqual((entry["vendor"], entry["family"], model_catalog.tier_of(model, level="medium", provider=provider)),
                                  (vendor, family, tier))
         self.assertEqual((model_catalog.version(), model_catalog.start_tier(), model_catalog.placed_tiers()), (2, 1, [1, 2, 3]))
         self.assertIsNone(model_catalog.entry_of("mystery-model"))
@@ -40,8 +40,9 @@ class TheModelCatalog(unittest.TestCase):
             {"pattern": "gpt-*", "vendor": "openai", "family": "first", "tier": 1, "fitted_for": []},
             {"pattern": "gpt-6*", "vendor": "openai", "family": "second", "tier": 2, "fitted_for": []}]}
         self.assertEqual(model_catalog.entry_of("gpt-6-astra", catalog)["family"], "first")
-        self.assertEqual(model_catalog.identity("codex", "mystery", "acct", "w", catalog),
-                         ident("openai", None, None, "acct", "w"))
+        # 06D: an unknown model keeps its model@level as configured; only its family is unknown.
+        self.assertEqual(model_catalog.identity("codex", "mystery", "acct", "w", catalog, level="high"),
+                         ident("openai", None, "mystery@high", "acct", "w"))
 
     def test_a_malformed_catalog_is_a_refusal_naming_the_file(self):
         with tempfile.TemporaryDirectory() as root:
@@ -53,20 +54,23 @@ class TheModelCatalog(unittest.TestCase):
 
 
 class TheActivatedIdentity(unittest.TestCase):
-    def worker(self, model, references=("codex-default",), provider="codex"):
+    def worker(self, model, references=("codex-default",), provider="codex", level=None):
         return {"worker_id": "w-1", "role": "review", "deployment": {
-            "provider_contract": {"selection": {"provider": provider, "requested_model": model}},
+            "provider_contract": {"selection": dict({"provider": provider, "requested_model": model},
+                                                    **({"reasoning_level": level} if level else {}))},
             "credential_profile": {str(index): {"provider": "operator-file", "reference": one} for index, one in enumerate(references)}}}
 
     def test_identity_comes_from_the_catalog_and_the_account_from_the_credential_source(self):
-        self.assertEqual(stage_execution.worker_identity(self.worker("gpt-6-astra")),
+        self.assertEqual(stage_execution.worker_identity(self.worker("gpt-6-astra", level="medium")),
                          ident("openai", "astra", "gpt-6-astra@medium", "codex-default", "w-1"))
-        self.assertEqual(stage_execution.worker_identity(self.worker("claude-fable-5[1m]", ("claude-max",), "claude")),
+        self.assertEqual(stage_execution.worker_identity(self.worker("claude-fable-5[1m]", ("claude-max",), "claude", "high")),
                          ident("anthropic", "fable", "claude-fable-5@high", "claude-max", "w-1"))
+        # 06D: a worker naming no level is model@unknown, never a catalog default.
+        self.assertEqual(stage_execution.worker_identity(self.worker("gpt-6-astra"))["model"], "gpt-6-astra@unknown")
 
     def test_an_unknown_model_has_an_unknown_family_and_model(self):
-        self.assertEqual(stage_execution.worker_identity(self.worker("mystery")),
-                         ident("openai", None, None, "codex-default", "w-1"))
+        self.assertEqual(stage_execution.worker_identity(self.worker("mystery", level="high")),
+                         ident("openai", None, "mystery@high", "codex-default", "w-1"))
 
     def test_the_pool_document_freezes_the_identity_and_refuses_a_borrowed_one(self):
         document = scheduling.pool()
@@ -203,7 +207,7 @@ class OneModelAtTwoLevelsAsReviewers(scheduling.PoolCase):
 
     def test_the_other_level_outranks_another_account_at_the_authors_level(self):
         level = lambda name, lvl, account: ("codex", model_catalog.identity("codex", "gpt-6.3-astra", account, name, level=lvl))
-        author = level("impl-a", None, "codex-a")
+        author = level("impl-a", "medium", "codex-a")
         reviewers = {"review-same-pair": level("review-same-pair", "medium", "codex-b"),
                      "review-max": level("review-max", "max", "codex-a")}
         self.assertEqual(author[1]["model"], "gpt-6.3-astra@medium")
@@ -223,8 +227,9 @@ class TheReasoningLevel(unittest.TestCase):
             json.dump(dict({"schema": model_catalog.SCHEMA}, **document), held)
         return model_catalog.for_instance(root)
 
-    def test_the_shipped_version_specific_levels_and_the_omitted_level_is_the_providers_default(self):
-        """05Q review r1 finding 3: levels and defaults are per model version."""
+    def test_the_shipped_version_specific_level_facts_and_an_omitted_level_is_unknown(self):
+        """05Q review r1 finding 3: level facts are per model version; 06D:
+        they are evidence only, and a pair without a level is model@unknown."""
         five = ["low", "medium", "high", "xhigh", "max"]
         cases = {("codex", "gpt-6.3-astra"): (five + ["ultra"], "medium"), ("codex", "gpt-6-astra"): (five + ["ultra"], "medium"),
                  ("claude", "claude-opus-5-5[1m]"): (five, "medium"), ("claude", "claude-fable-5-2"): (five, "medium"),
@@ -236,21 +241,19 @@ class TheReasoningLevel(unittest.TestCase):
             with self.subTest(model=model):
                 fact = model_catalog.capability(provider, model)
                 self.assertEqual((fact["values"], fact["default"]), (values, default))
-                self.assertEqual(model_catalog.pair(provider, model), model_catalog.model_name(model) + "@" + default)
+                self.assertEqual(model_catalog.pair(provider, model), model_catalog.model_name(model) + "@unknown")
         self.assertIsNone(model_catalog.capability("codex", "gpt-6-luna"))
-        self.assertEqual(model_catalog.pair("codex", "gpt-6-luna"), "gpt-6-luna@default")
+        self.assertEqual(model_catalog.pair("codex", "gpt-6-luna"), "gpt-6-luna@unknown")
         # Facts are matched on the provider too: a Claude fact never fits a Codex worker.
         self.assertIsNone(model_catalog.capability("codex", "claude-opus-5-5"))
-        self.assertEqual(model_catalog.tier_of("gpt-6.3-astra", provider="codex"),
-                         model_catalog.tier_of("gpt-6.3-astra", level="medium", provider="codex"))
+        self.assertIsNone(model_catalog.tier_of("gpt-6.3-astra", provider="codex"))
 
     def test_the_same_model_at_two_levels_is_two_tiers_from_entries_not_rank(self):
         """05Q (owner 2026-12-16, round 3): the release's placements follow
-        the ACTUAL level; an omitted level is the model version's default,
-        looked up as model@that-level."""
+        the ACTUAL level; 06D: an omitted level places nothing."""
         tier = lambda model, level, provider="claude": model_catalog.tier_of(model, level=level, provider=provider)
         self.assertEqual([tier("gpt-6.3-astra", one, "codex") for one in (None, "low", "medium", "high", "xhigh", "max", "ultra")],
-                         [1, 1, 1, 1, 2, 3, 3])
+                         [None, 1, 1, 1, 2, 3, 3])
         levels = ("low", "medium", "high", "xhigh", "max")
         for model in ("claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7"):
             with self.subTest(model=model):
@@ -259,33 +262,23 @@ class TheReasoningLevel(unittest.TestCase):
         for model in ("claude-fable-5", "claude-fable-5-2"):
             with self.subTest(model=model):
                 self.assertEqual([tier(model, one) for one in levels], [2, 2, 2, 3, 3])
-        self.assertEqual([tier("claude-sonnet-5-5", one) for one in (None,) + levels], [1] * 6)
-        self.assertEqual([tier(model, None, "codex") for model in ("gpt-6.2-sol", "gpt-6-terra")], [1, 1])
-        self.assertEqual((tier("claude-haiku-5-5", None), tier("claude-haiku-5-5", "max"), tier("gpt-6-luna", None, "codex")),
+        self.assertEqual([tier("claude-sonnet-5-5", one) for one in (None,) + levels], [None] + [1] * 5)
+        self.assertEqual([tier(model, "low", "codex") for model in ("gpt-6.2-sol", "gpt-6-terra")], [1, 1])
+        self.assertEqual((tier("claude-haiku-5-5", "low"), tier("claude-haiku-5-5", "max"), tier("gpt-6-luna", "low", "codex")),
                          (None, None, None))
 
-    def test_an_omitted_level_is_tiered_as_the_versions_default_level(self):
-        """Owner 2026-12-16: "it's strong because it runs at high". Opus 5.5
-        defaults to medium (tier 1); Opus 4.6/4.8/5 default to high and Opus
-        4.7 to xhigh (tier 2). No rule places "the default": naming the
-        default level explicitly is the same pair at the same tier."""
+    def test_an_omitted_level_is_unknown_and_untiered_whatever_the_level_facts_say(self):
+        """06D (owner 2026-12-18): no catalog default is substituted for a
+        level a worker does not name; naming the level places the pair."""
         tier = lambda model, level=None: model_catalog.tier_of(model, level=level, provider="claude")
-        defaults = {"claude-opus-5-5": ("medium", 1), "claude-opus-5": ("high", 2), "claude-opus-4-8": ("high", 2),
-                    "claude-opus-4-6": ("high", 2), "claude-opus-4-7": ("xhigh", 2), "claude-fable-5": ("high", 2),
-                    "claude-fable-5-2": ("medium", 2)}
-        for model, (level, expected) in defaults.items():
+        named = {"claude-opus-5-5": ("medium", 1), "claude-opus-5": ("high", 2), "claude-opus-4-7": ("xhigh", 2),
+                 "claude-fable-5-2": ("medium", 2)}
+        for model, (level, expected) in named.items():
             with self.subTest(model=model):
-                self.assertEqual(model_catalog.actual_level("claude", model), level)
-                self.assertEqual((tier(model), tier(model, level)), (expected, expected))
-        self.assertEqual(model_catalog.identity("claude", "claude-opus-4-7", "a", "w"),
-                         model_catalog.identity("claude", "claude-opus-4-7", "a", "w", level="xhigh"))
+                self.assertEqual((tier(model), tier(model, level)), (None, expected))
+                self.assertEqual(model_catalog.identity("claude", model, "a", "w")["model"], model + "@unknown")
         # Every release pattern names a level or the bare model: none keys on "default".
         self.assertFalse([one["pattern"] for one in model_catalog.load()["models"] if one["pattern"].endswith("@default")])
-        # An Opus version the release lists no levels for has an unknown default: untiered, never guessed.
-        self.assertIsNone(model_catalog.actual_level("claude", "claude-opus-9"))
-        self.assertIsNone(tier("claude-opus-9"))
-        fix = model_catalog.unknown_pair_fix("claude", "claude-opus-9", None, "/inst")
-        self.assertIn('{"pattern": "claude-opus-9", "vendor": "anthropic", "family": "opus", "tier": 1, "fitted_for": []}', fix)
 
     def test_no_pattern_keys_on_default_and_a_bare_pattern_places_every_level(self):
         with tempfile.TemporaryDirectory() as root:
@@ -298,9 +291,9 @@ class TheReasoningLevel(unittest.TestCase):
             catalog = self.overlay(root, {"models": [
                 {"pattern": "claude-opus-9", "vendor": "anthropic", "family": "opus", "tier": 2, "fitted_for": []},
                 {"pattern": "claude-haiku-5-5", "vendor": "anthropic", "family": "haiku", "tier": 1, "fitted_for": []}]})
-            self.assertEqual(model_catalog.tier_of("claude-opus-9", catalog, provider="claude"), 2)
+            self.assertEqual(model_catalog.tier_of("claude-opus-9", catalog, level="high", provider="claude"), 2)
             self.assertEqual([model_catalog.tier_of("claude-haiku-5-5", catalog, level=one, provider="claude")
-                              for one in (None, "low", "max")], [1, 1, 1])
+                              for one in (None, "low", "max")], [None, 1, 1])
 
     def test_an_inherited_start_tier_is_validated_against_the_merged_placements(self):
         """05Q review r2: an overlay that names no start_tier but re-places
@@ -350,7 +343,7 @@ class TheReasoningLevel(unittest.TestCase):
                 self.assertIn("`baton-v12-stack pool refresh --instance` followed by the path of this instance's "
                               "instance.json (no complete command can be printed: Baton holds no instance path here)", said)
         texts = [model_catalog.refresh_line(), model_catalog.unknown_model_fix("gpt-9"),
-                 model_catalog.unknown_pair_fix("claude", "claude-haiku-5-5", None),
+                 model_catalog.unknown_pair_fix("claude", "claude-haiku-5-5", "medium"),
                  cost_tier.untiered_fix({"instance": None, "overlay": None}),
                  " ".join(cost_tier.empty_cause({"kind": "implementation"}, {"untiered": [], "unknown": ["w-1"], "catalog": {}},
                                                 "implementation", "reference")),
@@ -371,27 +364,9 @@ class TheReasoningLevel(unittest.TestCase):
                              "`'/opt/baton v12/baton-v12-stack' pool refresh --instance /inst/instance.json`")
             self.assertIn("run `'/opt/baton v12/baton-v12-stack' pool check --instance /inst/instance.json`",
                           cost_tier.untiered_fix(frozen))
-            whole = model_catalog.recompose_line("w-1", "gpt-6.3-astra", "medium", destination="/inst", role="review",
-                                                 account="team", reported="gpt-6.3-astra")
-            self.assertTrue(whole.startswith("`'/opt/baton v12/baton-v12-stack' pool remove-worker w-1 --instance "), whole)
 
-    def test_recovery_text_prints_a_complete_command_or_says_which_operand_it_lacks(self):
+    def test_a_release_entry_of_another_vendor_is_refused_without_a_command_with_holes(self):
         """05Q review r3: no placeholder commands."""
-        whole = model_catalog.recompose_line("w-1", "gpt-6.3-astra", "medium", destination="/inst", role="review",
-                                             account="codex-a", reported="gpt-6.3-astra")
-        self.assertTrue(whole.startswith('`baton-v12-stack pool remove-worker w-1 --instance /inst/instance.json'))
-        self.assertNotIn("<", whole)
-        lacking = model_catalog.recompose_line("w-1", "gpt-6.3-astra", "medium", destination="/inst", role="review")
-        self.assertIn("no complete command can be printed: this check does not hold its one account (--account), its "
-                      "reported identity (--reported-identity)", lacking)
-        self.assertNotIn("<", lacking)
-        design = model_catalog.recompose_line("d-1", "gpt-6.3-astra", None, destination="/inst", role="design",
-                                              account="codex-a", reported="gpt-6.3-astra")
-        self.assertIn("`baton-v12-stack pool add-worker` composes only implementation and review workers", design)
-        self.assertIn("with no --reasoning-level and --into a new file", design)
-        self.assertNotIn("pool remove-worker d-1", design)
-        self.assertNotIn("<", design)
-        # A release entry of another vendor: no command with holes either.
         catalog = dict(model_catalog.load())
         with self.assertRaises(model_catalog.CatalogRefusal) as refused:
             model_catalog.resolve("codex", "claude-opus-5-5", catalog)
@@ -409,52 +384,31 @@ class TheReasoningLevel(unittest.TestCase):
             self.assertEqual(scheduler.identity_of({"worker_id": "w", "provider": "claude"})["vendor"], "anthropic")
             self.assertIsNone(scheduler.identity_of({"worker_id": "w"})["vendor"])
 
-    def test_an_unsupported_level_is_refused_with_the_command_to_rerun(self):
-        retry = lambda good: "`pool add-worker w --model M" + (" --reasoning-level " + good if good else "") + "`"
-        with self.assertRaises(model_catalog.CatalogRefusal) as refused:
-            model_catalog.check_level("codex", "gpt-6.3-astra", "huge", retry=retry)
-        self.assertIn("supports low, medium, high, xhigh, max, ultra (default medium)", str(refused.exception))
-        self.assertIn("`pool add-worker w --model M --reasoning-level medium`", str(refused.exception))
-        # Opus 4.6 has no xhigh, and defaults to high (review r1 finding 3).
-        with self.assertRaises(model_catalog.CatalogRefusal) as refused:
-            model_catalog.check_level("claude", "claude-opus-4-6", "xhigh", retry=retry)
-        self.assertIn("supports low, medium, high, max (default high)", str(refused.exception))
-        for provider, model in (("codex", "gpt-6-luna"), ("claude", "mystery-model"), ("codex", "claude-opus-5-5")):
-            with self.subTest(model=model), self.assertRaises(model_catalog.CatalogRefusal) as refused:
-                model_catalog.check_level(provider, model, "high", retry=retry)
-            self.assertIn("lists no reasoning levels for it", str(refused.exception))
-            self.assertIn("omit --reasoning-level: `pool add-worker w --model M`", str(refused.exception))
-            self.assertIn("no other fix exists", str(refused.exception))
-        self.assertEqual(model_catalog.check_level("codex", "gpt-6.3-astra", "ultra"), "ultra")
-        self.assertIsNone(model_catalog.check_level("codex", "gpt-6-luna", None))
+    def test_no_level_is_validated_against_the_catalog(self):
+        """06D (owner 2026-12-18): the provider CLI is the level's authority;
+        activation and identity accept any level, listed or not, for a
+        known or unknown model, and the identity names the pair as given."""
+        self.assertFalse(hasattr(model_catalog, "check_level"))
+        for provider, model, level in (("codex", "gpt-6.3-astra", "huge"), ("codex", "gpt-6.3-astra", "persistent"),
+                                       ("claude", "claude-opus-4-6", "xhigh"), ("codex", "gpt-6-luna", "max")):
+            with self.subTest(model=model, level=level):
+                worker = {"worker_id": "w-1", "role": "review", "deployment": {
+                    "provider_contract": {"selection": {"provider": provider, "requested_model": model,
+                                                        "reasoning_level": level, "reported_identity": model}},
+                    "credential_profile": {"0": {"provider": "operator-file", "reference": provider + "-a"}}}}
+                held = stage_execution.worker_identity(worker, None, "/inst")
+                self.assertIn(held["model"], (model + "@" + level, None))
 
-    def test_activation_refuses_an_unlisted_level_with_the_workers_own_operands(self):
-        worker = {"worker_id": "w-1", "role": "review", "deployment": {
-            "provider_contract": {"selection": {"provider": "codex", "requested_model": "gpt-6.3-astra", "reasoning_level": "huge",
-                                                "reported_identity": "gpt-6.3-astra"}},
-            "credential_profile": {"0": {"provider": "operator-file", "reference": "codex-a"}}}}
-        with self.assertRaises(model_catalog.CatalogRefusal) as refused:
-            stage_execution.worker_identity(worker, None, "/inst")
-        said = str(refused.exception)
-        self.assertIn('`baton-v12-stack pool remove-worker w-1 --instance /inst/instance.json --request-id "$(uuidgen)"`', said)
-        self.assertIn('pool add-worker w-1 --instance /inst/instance.json --request-id "$(uuidgen)" --role review --account '
-                      'codex-a --model gpt-6.3-astra --reported-identity gpt-6.3-astra --reasoning-level medium`', said)
-
-    def test_an_overlay_relabelling_a_family_cannot_grant_a_level(self):
-        """05Q review r1 finding 4: capabilities come from provider/model facts."""
+    def test_a_pair_entry_naming_another_vendor_is_refused(self):
+        """05Q review r1 finding 4: the entry tiering a pair is vendor-checked like the model's own entry."""
         with tempfile.TemporaryDirectory() as root:
-            catalog = self.overlay(root, {"models": [
-                {"pattern": "gpt-6-luna", "vendor": "openai", "family": "astra", "tier": 1, "fitted_for": []}]})
-            with self.assertRaisesRegex(model_catalog.CatalogRefusal, "lists no reasoning levels"):
-                model_catalog.check_level("codex", "gpt-6-luna", "max", catalog)
-            # And a pair entry naming another vendor is refused like the model's own entry.
             catalog = self.overlay(root, {"models": [
                 {"pattern": "gpt-6.3-astra@max", "vendor": "anthropic", "family": "astra", "tier": 3, "fitted_for": []}]})
             with self.assertRaisesRegex(model_catalog.CatalogRefusal, "vendor is not overridable"):
                 model_catalog.resolve_pair("codex", "gpt-6.3-astra", "max", catalog)
 
     def test_an_unlisted_pair_is_untiered_with_the_overlay_entry_that_places_it(self):
-        fix = model_catalog.unknown_pair_fix("claude", "claude-haiku-5-5", None, "/inst")
+        fix = model_catalog.unknown_pair_fix("claude", "claude-haiku-5-5", "medium", "/inst")
         self.assertIn("place claude-haiku-5-5@medium at a tier", fix)
         self.assertIn('{"pattern": "claude-haiku-5-5@medium", "vendor": "anthropic", "family": "haiku", "tier": 1, '
                       '"fitted_for": []}', fix)
@@ -484,7 +438,7 @@ class TheReasoningLevel(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             catalog = self.overlay(root, {"models": [
                 {"pattern": "claude-haiku-*", "vendor": "anthropic", "family": "haiku", "tier": 0, "fitted_for": []}]})
-            self.assertEqual(model_catalog.tier_of("claude-haiku-5-5", catalog, provider="claude"), 0)
+            self.assertEqual(model_catalog.tier_of("claude-haiku-5-5", catalog, level="low", provider="claude"), 0)
             self.assertEqual((model_catalog.placed_tiers(catalog), model_catalog.start_tier(catalog)), ([0, 1, 2, 3], 1))
             catalog = self.overlay(root, {"start_tier": 0, "models": [
                 {"pattern": "claude-haiku-*", "vendor": "anthropic", "family": "haiku", "tier": 0, "fitted_for": []}]})

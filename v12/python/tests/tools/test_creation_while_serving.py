@@ -122,9 +122,10 @@ class ServingCase(test_connected_creation.ConnectedCreationCase):
         for worker_id, role, participant in lanes:
             codex = two_codex and (role == "implementation" or codex_review and role == "review")
             build = "0.169.0" if codex else "2.1.247"
-            selected = dict(provider="codex", requested_model="gpt-6-astra", reported_identity="gpt-6-astra", cli_build=build) if codex else None
-            if two_codex and not codex:
-                selected = dict(provider="claude", requested_model="claude-fable-5", reported_identity="claude-fable-5", cli_build=build)
+            # 06D: every provider worker names its model and level; Fable is tier 2, so only the two-Codex reviewer runs it.
+            model = "gpt-6-astra" if codex else "claude-fable-5" if two_codex else "claude-opus-5-5"
+            selected = dict(provider="codex" if codex else "claude", requested_model=model, reported_identity=model,
+                            cli_build=build, reasoning_level="high" if model == "claude-fable-5" else "medium")
             worker = pool.composed(before, worker_id=worker_id, role=role, participant=participant,
                 image_reference="baton-v12-worker:test", image_digest=self.config["image_digest"], cli_build=build,
                 network=self.config["network"], credential_sources=os.path.join(self.root, "credential-sources.json"),
@@ -343,7 +344,8 @@ class TwoJobsAreSubmittedToOneServingManager(ServingCase):
                     environment = agent._closed_environment(home=str(home), roots=roots, scratch=str(scratch))
                 argv = agent.provider_argv("Implement " + identity["job_id"])
                 self.assertEqual(argv[0:2], ["codex", "exec"])
-                self.assertEqual(argv[-3:], ["--model", "gpt-6-astra", "Implement " + identity["job_id"]])
+                self.assertEqual(argv[-5:], ["--model", "gpt-6-astra", "-c", 'model_reasoning_effort="medium"',
+                                             "Implement " + identity["job_id"]])
                 both_inside_provider.wait()
                 return worker, (Path(environment["CODEX_HOME"]) / "auth.json").read_bytes()
 
@@ -825,7 +827,7 @@ class AddingOrRemovingASubscription(ServingCase):
     and `git` are deterministic stand-ins and no provider is reached.
     """
 
-    CLAUDE = dict(provider="claude", requested_model="claude-fable-5", reported_identity="claude-fable-5", cli_build="2.1.247")
+    CLAUDE = dict(provider="claude", requested_model="claude-fable-5", reported_identity="claude-fable-5", cli_build="2.1.247", reasoning_level="medium")
 
     def instance(self):
         from tests.job_manager.test_review_driver import Profile
@@ -1069,6 +1071,115 @@ class AddingOrRemovingASubscription(ServingCase):
         self.assertIn("CLOSED", out.getvalue())
         # 03H: archiving is Job-level (tests.tools.test_terminal_job_archive); the closed Run stays visible history.
         self.assertFalse(next(one for one in self.observed_status()["jobs"] if one["job_id"] == job_id)["archived"])
+
+    def cancelled(self, job_id):
+        """07H: the Run cancelled through the installed dispatcher (`job cancel J --run R`); never admitted, so its
+        shutdown completes at once and the Run is terminal (CANCELLED)."""
+        import contextlib
+        from baton_v12.authority import Authority
+        from tools import instance, job_cancellation, stack_command
+
+        selector = instance.layout(self.state)["instance"]
+        with Authority.open_readonly(self.owned["authority_store"]) as authority:
+            display = authority.work_display_id(self.bindings()[job_id]["job_work_id"])
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = stack_command.cli(["job", "cancel", display, "--run", job_id, "--instance", selector, "--reason", "Not needed"])
+        self.assertEqual(code, 0, err.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            report = job_cancellation.execute("cancel-status", selector, job_id=job_id, clock=job_manager._utc_clock())
+        self.assertEqual(report["cancellation"]["shutdown"], "complete")
+
+    def remove_worker(self, worker_id):
+        """07H: the installed `pool remove-worker W --instance I` (`pool.main`, its bootstrap repeat over the
+        fixture's recorded Git stand-in); `(exit code, what it said)`."""
+        import contextlib
+        from uuid import uuid4
+        from tools import instance, pool
+
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said), mock.patch.object(bootstrap, "_identity_of", lambda *a, **k: {}):
+            try:
+                code = pool.main(["remove-worker", worker_id, "--instance", instance.layout(self.state)["instance"],
+                                  "--request-id", str(uuid4())], stream=said, runner=self.git)
+            except SystemExit as exit_:
+                code = exit_.code
+        return code, said.getvalue()
+
+    def test_07h_a_producer_held_only_by_a_cancelled_run_is_removed_and_the_manager_starts(self):
+        """07H (A4): a terminal Run -- here CANCELLED, not owner-closed -- pins no producer: neither pool check, the
+        deployment preparation nor the manager start counts it."""
+        job_id, _jobs, _control = self.two_implementers()
+        code, said = self.remove_worker("impl-b")
+        self.assertNotEqual(code, 0, said)
+        self.assertIn(job_id, said)
+        self.cancelled(job_id)
+        code, said = self.remove_worker("impl-b")
+        self.assertEqual(code, 0, said)
+        self.assertIn("removed   impl-b", said)
+        self.assertEqual([one["worker_id"] for one in self.configuration()["workers"]], ["impl-a", "review-a"])
+        self.assertEqual(self.bindings()[job_id]["source_worker_id"], "impl-b")  # history kept
+        self.started()
+
+    def test_07h_a_reviewer_pinned_only_by_a_cancelled_run_is_removed(self):
+        """07H (A4): `worker W cannot be removed: it is pinned by R/review` no longer counts a terminal Run."""
+        from baton_v12.job_manager import scheduler, submission
+        from baton_v12.job_manager.store import job_signature
+
+        self.instance()
+        workers = [self.subscribed("impl-a", "implementation", "baton.impl-a"), self.subscribed("review-a", "review", "baton.reviewer"),
+                   self.subscribed("review-b", "review", "baton.reviewer-b", reference="claude-aggati")]
+        self.configured(workers)
+        self.register_creation_project()
+        code, said = self.created(task="pinned", statement="A Job whose review is bound.")
+        self.assertEqual(code, 0, said)
+        jobs, _ = self.started()
+        job_id = json.loads(said)["job_id"]
+        stage = next(one for one in submission.stages_of(jobs, job_id) if one["kind"] == "review")
+        pinned = next(one for one in scheduler.pool_workers(jobs) if one["worker_id"] == "review-b")
+        jobs.transact("fixture.bind:" + job_id, "fixture.bind", job_signature("fixture.bind", {"job_id": job_id}),
+                      lambda connection: scheduler.bind_role(connection, stage, pinned, jobs._now()) or {})
+        code, said = self.remove_worker("review-b")
+        self.assertNotEqual(code, 0, said)
+        self.assertIn("'review-b' cannot be removed: it is pinned by " + job_id + "/review", said)
+        self.cancelled(job_id)
+        code, said = self.remove_worker("review-b")
+        self.assertEqual(code, 0, said)
+        self.assertEqual([one["worker_id"] for one in self.configuration()["workers"]], ["impl-a", "review-a"])
+        # A4 (review r1 concern): the manager's pool activation does not count the cancelled Run's binding either.
+        self.started()
+
+    def test_07h_a_recomposition_pinned_only_by_a_cancelled_run_passes_pool_check_and_applies(self):
+        """07H (A4, review r1): `pool check --inputs` on a profile change no longer counts a cancelled Run's binding
+        (bootstrap `recomposed_pins` / `admission_drain`); the repeat applies and the manager starts."""
+        from baton_v12.job_manager import scheduler, submission
+        from baton_v12.job_manager.store import job_signature
+
+        self.instance()
+        workers = [self.subscribed("impl-a", "implementation", "baton.impl-a"), self.subscribed("review-a", "review", "baton.reviewer"),
+                   self.subscribed("review-b", "review", "baton.reviewer-b", reference="claude-aggati")]
+        self.configured(workers)
+        self.register_creation_project()
+        code, said = self.created(task="recomposed", statement="A Job whose review is bound.")
+        self.assertEqual(code, 0, said)
+        jobs, _ = self.started()
+        job_id = json.loads(said)["job_id"]
+        stage = next(one for one in submission.stages_of(jobs, job_id) if one["kind"] == "review")
+        pinned = next(one for one in scheduler.pool_workers(jobs) if one["worker_id"] == "review-b")
+        jobs.transact("fixture.bind:" + job_id, "fixture.bind", job_signature("fixture.bind", {"job_id": job_id}),
+                      lambda connection: scheduler.bind_role(connection, stage, pinned, jobs._now()) or {})
+        recomposed = self.subscribed("review-b", "review", "baton.reviewer-b", reference="claude-aggati", cpu_millis=1000, memory_bytes=2 * 1024**3)
+        document = dict(self.install_document(), pool_generation=2)
+        document["workers"] = [recomposed if w["worker_id"] == "review-b" else w for w in document["workers"]]
+        inputs = self.inputs(document)
+        refused = self.attempt(inputs)
+        self.assertEqual((refused.check, refused.code), (2, 2), refused.checked)
+        self.assertIn("'review-b' cannot be recomposed", refused.checked)
+        self.cancelled(job_id)
+        applied = self.attempt(inputs)
+        self.assertEqual(applied.check, 0, applied.checked)
+        self.assertEqual(applied.code, 0, applied.said)
+        self.started()
 
     def observed_status(self):
         out = io.StringIO()

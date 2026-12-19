@@ -143,7 +143,7 @@ class DeploymentDerivation:
                     f"with a {kind} stage that no worker can serve would "
                     f"never run. Add one with `" + command_errors.installed_line(
                         ["pool", "add-worker", "<worker-id>", "--instance", "<instance.json>", "--request-id",
-                         "<new-uuid>"] + (["--role", kind, "--account", "<account>", "--model", "<model>", "--reported-identity", "<identity>"]
+                         "<new-uuid>"] + (["--role", kind, "--account", "<account>", "--model", "<model>", "--reasoning-level", "<level>", "--reported-identity", "<identity>"]
                                           if kind in ("implementation", "review") else ["--worker", "<document>"]))
                     + "` before scheduling a Run that owes that stage; nothing was created or scheduled (a parked "
                     "`job create` without --schedule needs no worker)")
@@ -156,8 +156,8 @@ class DeploymentDerivation:
                     raise BindingRefusal("requested profile is not installed for this role")
             lanes[kind] = found
         # 05Q (review r2): EVERY selected worker is checked against the model
-        # catalog as activation checks it -- its reasoning level and the
-        # vendor of its model and model@level entries -- whatever the Job's
+        # catalog as activation checks it -- the vendor of its model and
+        # model@level entries (06D: never its level) -- whatever the Job's
         # diversity policy, and before any effect.
         for found in lanes.values():
             for one in found:
@@ -339,7 +339,7 @@ class DeploymentDerivation:
     def add_reviewer_words():
         """05B: the one fix command both refusals below quote (tests parse it)."""
         return ["pool", "add-worker", "<worker-id>", "--instance", "<instance.json>", "--request-id",
-                "<new-uuid>", "--role", "review", "--account", "<account>", "--model", "<model>",
+                "<new-uuid>", "--role", "review", "--account", "<account>", "--model", "<model>", "--reasoning-level", "<level>",
                 "--reported-identity", "<identity>"]
 
     def _provider_of(self, worker):
@@ -353,14 +353,6 @@ class DeploymentDerivation:
         selection = (worker["deployment"].get("provider_contract") or {}).get("selection") or {}
         try:
             catalog = model_catalog.for_instance(str(destination))
-            if selection.get("requested_model"):
-                references = sorted({str(slot.get("reference")) for slot in (worker["deployment"].get("credential_profile") or {}).values()
-                                     if type(slot) is dict and slot.get("reference")})
-                model_catalog.check_level(selection.get("provider"), selection["requested_model"], selection.get("reasoning_level"),
-                                          catalog, retry=lambda good: model_catalog.recompose_line(
-                                              worker["worker_id"], selection["requested_model"], good, destination=str(destination),
-                                              role=worker.get("role"), account=references[0] if len(references) == 1 else None,
-                                              reported=selection.get("reported_identity")))
             model_catalog.resolve(selection.get("provider"), selection.get("requested_model"), catalog)
             # 05Q: the entry tiering the worker's model@level pair is
             # vendor-checked too, as activation checks it.

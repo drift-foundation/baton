@@ -8,7 +8,6 @@ from copy import deepcopy
 import hashlib
 import json
 import os
-import re
 
 from .codex import SUPPORTED_BUILDS as CODEX_BUILDS
 
@@ -137,7 +136,6 @@ SERVICE_TIERS = {("codex", version): {"fast": ["-c", 'service_tier="fast"']}
 # level it was asked for stays a qualification observation, as the service
 # tier is. Unset is spelled by omitting it: argv is unchanged.
 REASONING_ARGUMENTS = {"codex": ["-c", 'model_reasoning_effort="{level}"'], "claude": ["--effort", "{level}"]}
-REASONING_LEVEL = re.compile(r"[a-z][a-z0-9-]{0,31}")
 
 
 class PolicyRefusal(ValueError):
@@ -240,8 +238,8 @@ def reasoning_level_arguments(provider, level):
     level adds nothing. The level's support is the catalog's to check."""
     if level is None:
         return []
-    if type(level) is not str or not REASONING_LEVEL.fullmatch(level):
-        raise PolicyRefusal("a reasoning level is a short lowercase name, e.g. medium")
+    if type(level) is not str:
+        raise PolicyRefusal("a reasoning level is text, e.g. medium")
     if provider not in REASONING_ARGUMENTS:
         raise PolicyRefusal("selected provider has no reasoning-level realization")
     return [one.replace("{level}", level) for one in REASONING_ARGUMENTS[provider]]

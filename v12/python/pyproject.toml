@@ -24,9 +24,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "baton-v12"
-# ONE AUTHORITY. OWNER-VERSION-STAMP-20260916.md: the application version lives
-# in `baton_v12.version`, and this metadata reads it rather than repeating a
-# number that would drift the first time only one of them was edited.
+# ONE AUTHORITY. 07J (owner 2026-12-19): the version lives in the plain text
+# file VERSION beside this one, and this metadata reads it rather than
+# repeating a number that would drift the first time only one was edited.
 dynamic = ["version"]
 description = "The Baton v12 trusted host: assignment authority and worker manager"
 requires-python = ">=3.13"
@@ -42,7 +42,7 @@ test = []
 package-dir = {"" = "src"}
 
 [tool.setuptools.dynamic]
-version = {attr = "baton_v12.version.VERSION"}
+version = {file = "VERSION"}
 
 [tool.setuptools.packages.find]
 where = ["src"]

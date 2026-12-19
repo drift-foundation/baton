@@ -157,6 +157,163 @@ class ProviderChecks(unittest.TestCase):
     def calls(self):
         return [json.loads(line) for line in (self.root/'calls').read_text().splitlines()]
 
+    def test_a_quoted_tilde_is_taken_literally_and_the_printed_retry_runs_as_printed(self):
+        """06I (owner): `~` is the shell's job. A quoted `~` in --config, PROVIDER_CHECKS_CONFIG or BATON_BROKER_ROOT is
+        a directory called `~` where the command ran -- never HOME, even when HOME holds one. The printed retry is
+        the run that works: it drops the configuration it is fixing (an inherited PROVIDER_CHECKS_CONFIG included),
+        keeps the options given, and is RUN here AS PRINTED, in the same environment, to exit 0."""
+        (self.root / 'brk' / 'claude-home').mkdir(parents=True)
+        (self.root / 'cfg.json').write_text(json.dumps({'accounts': []}))
+        self.broker('claude-main', ('.credentials.json',))          # Baton's default root holds a healthy source
+        typed = self.root / 'typed'
+        typed.mkdir()
+        tool = str((ROOT / 'tools/provider_checks.py').resolve())
+        default = str(self.root / '.config' / 'baton' / 'broker')
+        shadow = self.root / 'interpreter'
+        shadow.mkdir()
+        (shadow / 'python3').symlink_to(sys.executable)          # `python3` as printed is this interpreter
+        environ = dict(self.env, PATH=str(shadow) + os.pathsep + self.env['PATH'])
+        for argv, env, said, fixed in (
+                (['--config', '~/cfg.json'], {}, 'Configuration unavailable or invalid: ' + str(typed / '~' / 'cfg.json'),
+                 ['env', '-u', 'PROVIDER_CHECKS_CONFIG', 'python3', tool, '--timeout', '7']),
+                ([], {'PROVIDER_CHECKS_CONFIG': '~/cfg.json'}, 'Configuration unavailable or invalid: ' + str(typed / '~' / 'cfg.json'),
+                 ['env', '-u', 'PROVIDER_CHECKS_CONFIG', 'python3', tool, '--timeout', '7']),
+                ([], {'BATON_BROKER_ROOT': '~/brk'}, 'no broker sources under ' + str(typed / '~' / 'brk'),
+                 ['env', '-u', 'PROVIDER_CHECKS_CONFIG', 'BATON_BROKER_ROOT=' + default, 'python3', tool, '--timeout', '7'])):
+            with self.subTest(argv=argv, env=env):
+                result = subprocess.run([sys.executable, '-B', tool, '--timeout', '7'] + argv, env=dict(environ, **env),
+                                        cwd=typed, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(said, result.stderr)
+                self.assertIn('a quoted ~ is taken literally', result.stderr)
+                self.assertNotIn('claude-home', result.stdout + result.stderr)
+                printed = result.stderr.split('Fix', 1)[1].split(': ', 1)[1].splitlines()[0]
+                self.assertEqual(shlex.split(printed), fixed)
+                ran = subprocess.run(['bash', '-c', printed], env=dict(environ, **env), cwd='/', capture_output=True,
+                                     text=True, timeout=30)
+                self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+                self.assertIn('discovered 1 broker sources under ~/.config/baton/broker', ran.stdout)
+
+    def test_with_nothing_to_check_yet_the_retry_creates_the_first_source_first(self):
+        """06I (owner): a printed retry is built only from what works. With no default configuration and no broker
+        source to fall back on, the refusal prints the one step that creates a source -- the root and one account
+        directory, logged in by broker_accounts -- then the same run; RUN here AS PRINTED (a fake provider login
+        installs a fixture document), it exits 0."""
+        from tests.tools import test_broker_accounts as fixtures
+        tool = str((ROOT / 'tools/provider_checks.py').resolve())
+        shadow = self.root / 'login-bin'
+        shadow.mkdir()
+        (shadow / 'python3').symlink_to(sys.executable)
+        (shadow / 'claude').write_text(fixtures.FAKE_CLI)
+        (shadow / 'claude').chmod(0o755)
+        document = self.root / 'new-login.json'
+        document.write_text(json.dumps(fixtures.claude_doc(4102444800)))
+        environ = dict(self.env, PATH=str(shadow) + os.pathsep + self.env['PATH'], VAR='CLAUDE_CONFIG_DIR',
+                       FILE='.credentials.json', NEWDOC=str(document), LOG=str(self.root / 'login.log'))
+        default = self.root / '.config' / 'baton' / 'broker'
+        for argv, env, label in ((['--config', str(self.root / 'absent.json')], {}, 'Fix: '),
+                                 ([], {'BATON_BROKER_ROOT': '~/brk'}, 'Fix (the default root, by full path): '),
+                                 ([], {}, 'Fix: ')):
+            with self.subTest(argv=argv, env=env):
+                if default.exists():
+                    __import__('shutil').rmtree(self.root / '.config')
+                result = subprocess.run([sys.executable, '-B', tool, '--timeout', '7'] + argv, env=dict(environ, **env),
+                                        cwd=self.root, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                printed = result.stderr.split(label, 1)[1].splitlines()[0]
+                steps = [shlex.split(step) for step in printed.split(' && ')]
+                self.assertEqual(steps[0], ['mkdir', '-p', '-m', '700', str(default)])
+                self.assertEqual(steps[1], ['mkdir', '-m', '700', str(default / 'claude-main')])
+                self.assertEqual(steps[2][-2:], ['login', 'claude-main'])
+                self.assertEqual(steps[3][:3], ['env', '-u', 'PROVIDER_CHECKS_CONFIG'])
+                ran = subprocess.run(['bash', '-c', printed], env=dict(environ, **env), cwd='/', capture_output=True,
+                                     text=True, timeout=60)
+                self.assertEqual(ran.returncode, 0, printed + '\n' + ran.stdout + ran.stderr)
+                self.assertIn('discovered 1 broker sources under ~/.config/baton/broker', ran.stdout)
+                self.assertIn('[claude/claude-main]', ran.stdout)
+
+    def test_an_invalid_default_configuration_is_set_aside_by_the_retry_never_reloaded(self):
+        """06I review r3 (A3): the retry for a refused configuration runs without it; when the DEFAULT configuration is
+        the invalid one -- selected explicitly with --config or PROVIDER_CHECKS_CONFIG, or found by default -- that run
+        would load it again, so the retry first sets it aside under a new name (never deleted), then runs on the broker
+        sources (created first when there are none). RUN AS PRINTED, each exits 0; the invalid file is kept beside."""
+        from tests.tools import test_broker_accounts as fixtures
+        tool = str((ROOT / 'tools/provider_checks.py').resolve())
+        shadow = self.root / 'login-bin'
+        shadow.mkdir()
+        (shadow / 'python3').symlink_to(sys.executable)
+        (shadow / 'claude').write_text(fixtures.FAKE_CLI)
+        (shadow / 'claude').chmod(0o755)
+        document = self.root / 'new-login.json'
+        document.write_text(json.dumps(fixtures.claude_doc(4102444800)))
+        environ = dict(self.env, PATH=str(shadow) + os.pathsep + self.env['PATH'], VAR='CLAUDE_CONFIG_DIR',
+                       FILE='.credentials.json', NEWDOC=str(document), LOG=str(self.root / 'login.log'))
+        default = self.root / 'configuration' / 'baton' / 'provider-checks.json'
+        sources = self.root / '.config' / 'baton' / 'broker'
+        for argv, env, with_source in ((['--config', str(default)], {}, True),
+                                       ([], {'PROVIDER_CHECKS_CONFIG': str(default)}, True),
+                                       ([], {}, True),
+                                       (['--config', str(default)], {}, False)):
+            with self.subTest(argv=argv, env=env, with_source=with_source):
+                __import__('shutil').rmtree(self.root / 'configuration', ignore_errors=True)
+                __import__('shutil').rmtree(self.root / '.config', ignore_errors=True)
+                default.parent.mkdir(parents=True)
+                default.write_text(json.dumps({'accounts': []}))                    # invalid: accounts must be nonempty
+                if with_source:
+                    self.broker('claude-main', ('.credentials.json',))
+                result = subprocess.run([sys.executable, '-B', tool, '--timeout', '7'] + argv, env=dict(environ, **env),
+                                        cwd=self.root, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn('Configuration unavailable or invalid: ' + str(default), result.stderr)
+                printed = result.stderr.split(' Fix: ', 1)[1].splitlines()[0]
+                steps = [shlex.split(step) for step in printed.split(' && ')]
+                aside = steps[0][-1]
+                self.assertEqual(steps[1], ['mv', '-T', str(default), aside])
+                self.assertEqual(len(steps), 3 if with_source else 6)
+                ran = subprocess.run(['bash', '-c', printed], env=dict(environ, **env), cwd='/', capture_output=True,
+                                     text=True, timeout=60)
+                self.assertEqual(ran.returncode, 0, printed + '\n' + ran.stdout + ran.stderr)
+                self.assertIn('discovered 1 broker sources under ~/.config/baton/broker', ran.stdout)
+                self.assertFalse(default.exists())
+                self.assertEqual(json.loads(Path(aside).read_text()), {'accounts': []})
+                self.assertTrue(sources.is_dir())
+
+    def test_typed_paths_are_resolved_once_by_their_real_path(self):
+        """06I review r2 (owner rule: realpath at entry, never lexical): `hop/../example/instance.json`, `hop` a link
+        to `deep/sub`, is `deep/example/instance.json` -- what is read and what is printed."""
+        (self.root / 'deep' / 'sub').mkdir(parents=True)
+        (self.root / 'deep' / 'example').mkdir()
+        (self.root / 'hop').symlink_to(self.root / 'deep' / 'sub')
+        (self.root / 'deep' / 'example' / 'instance.json').write_text('{}')
+        (self.root / 'example').mkdir()
+        (self.root / 'example' / 'instance.json').write_text('{}')     # the lexical reading, which must not be used
+        tool = str((ROOT / 'tools/provider_checks.py').resolve())
+        for argv, env in ((['--instance', 'hop/../example/instance.json'], {}),
+                          ([], {'BATON_INSTANCE': 'hop/../example/instance.json'})):
+            with self.subTest(argv=argv, env=env):
+                result = subprocess.run([sys.executable, '-B', tool, '--timeout', '7'] + argv, env=dict(self.env, **env),
+                                        cwd=self.root, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn('instance ' + str(self.root / 'deep' / 'example' / 'instance.json'), result.stderr)
+                self.assertNotIn(str(self.root / 'example' / 'instance.json') + ' ', result.stderr)
+
+    def test_a_configured_home_is_never_tilde_expanded(self):
+        """06I (owner): a `home` in the configuration is an absolute path; one holding `~` is refused, naming the
+        home directory to write instead, and is never read as HOME's."""
+        (self.root / '.claude').mkdir()
+        for home in ('~/.claude', '/x/~/y'):
+            with self.subTest(home=home):
+                path = self.root / 'tilde.json'
+                path.write_text(json.dumps({'accounts': [{'provider': 'claude', 'label': 'c', 'home': home}]}))
+                result = self.invoke(path)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("home '" + home + "' holds a ~, which Baton never expands; write the full path (your home "
+                              "directory is " + str(self.root) + ")", result.stderr)
+                self.assertFalse((self.root / 'calls').exists())
+        link = self.root / 'link'
+        link.symlink_to(self.root / '.claude')
+        self.assertEqual(checks.location(str(link)), str(self.root / '.claude'))     # a home by its real path
+
     def test_retired_just_recipes_name_the_installed_commands(self):
         """04S (owner 2026-12-15): `just provider-checks` and `just broker-accounts` are retired."""
         just=shutil.which('just')

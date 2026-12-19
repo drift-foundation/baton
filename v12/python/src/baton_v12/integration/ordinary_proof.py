@@ -110,7 +110,10 @@ class GitProofAdapter:
         if evidence["profile"] != GIT_PROFILE:
             _refuse("the Git adapter requires retained Git evidence")
         if _git(source, "rev-parse", "--verify", evidence["reference"]) != evidence["head"]:
-            _refuse("the retained candidate reference is unavailable or changed")
+            # 07H: the candidate's bytes are gone; the command names the owner's completion as the exit.
+            refusal = ContractRefusal("refused", "precondition", "the retained candidate reference is unavailable or changed")
+            refusal.candidate_missing = True
+            raise refusal
         base = target_commit(source, evidence["base"])
         candidate = target_commit(source, evidence["head"])
         if candidate["tree"] != evidence["tree"]:

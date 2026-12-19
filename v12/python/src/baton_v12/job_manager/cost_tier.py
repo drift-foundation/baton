@@ -492,7 +492,7 @@ def compat_records(store, job_id):
 
 
 def _catalogued(pool, eligible):
-    return any(((pool.get(w["worker_id"]) or {}).get("identity") or {}).get("model") for w in eligible)
+    return any(((pool.get(w["worker_id"]) or {}).get("identity") or {}).get("family") for w in eligible)
 
 
 def _compat_record(store, assignment_id):
@@ -617,8 +617,8 @@ def implementation_plan(store, stage, eligible, pool):
         held = [(w["worker_id"], (pool.get(w["worker_id"]) or {}).get("identity") or {}) for w in eligible]
         return {"tier": None, "chosen": None, "known": [], "retier": True, "reason": "start",
                 "allowed": set(), "pending": [],
-                "untiered": sorted({(one["model"], one.get("vendor"), one.get("family")) for _, one in held if one.get("model")}),
-                "unknown": sorted(worker_id for worker_id, one in held if not one.get("model"))}
+                "untiered": sorted({(one["model"], one.get("vendor"), one.get("family")) for _, one in held if one.get("family")}),
+                "unknown": sorted(worker_id for worker_id, one in held if not one.get("family"))}
     pending, version = [], facts(store)["version"]
     if records and version_of(records[-1]) != version:
         # 05Q: the Run's tiers were recorded under another tier scale; they
@@ -823,13 +823,14 @@ def empty_cause(stage, tiering, lane, profiles):
                 f"(if start refuses a configuration that has moved on, run {refresh} first); or cancel")
     if tiering.get("untiered") is not None:
         import json
-        # No pattern keys on "default": a pair whose level the release does
-        # not know is placed by its bare model pattern (every level).
-        suffix = "@" + _catalog().DEFAULT_LEVEL
+        # 06D: a worker naming no level (model@unknown) is placed by no entry;
+        # it is composed again with its level, which pool check prints.
+        unleveled = [one[0] for one in tiering["untiered"] if one[0].endswith("@unknown")]
         pairs = ", ".join(one[0] for one in tiering["untiered"])
-        entries = ", ".join(json.dumps({"pattern": model.removesuffix(suffix), "vendor": vendor, "family": family,
+        entries = ", ".join(json.dumps({"pattern": model, "vendor": vendor, "family": family,
                                         "tier": frozen.get("start_tier", DEFAULT_TIER), "fitted_for": []})
-                            for model, vendor, family in tiering["untiered"])
+                            for model, vendor, family in tiering["untiered"] if model not in unleveled)
+        check = _catalog().instance_line(["pool", "check"], frozen.get("instance"), lacking=lacking)
         unknown = tiering.get("unknown") or []
         cause = (f"no {lane} worker carrying its frozen profile ({profiles}) has a cost tier, and an untiered or unknown "
                  f"worker is never picked"
@@ -837,11 +838,13 @@ def empty_cause(stage, tiering, lane, profiles):
                  + (("; " if pairs else ": ") + "the catalog does not know the model of worker"
                     + ("s " if len(unknown) > 1 else " ") + ", ".join(unknown) if unknown else ""))
         fixes = []
-        if pairs:
+        if unleveled:
+            fixes.append(f"run {check}, which prints the command composing each of {', '.join(unleveled)} again with its "
+                         f"--reasoning-level")
+        if entries:
             fixes.append(f"place each pair at the tier you choose in {overlay} (create it if absent, with \"schema\": "
                          f"\"{_catalog().SCHEMA}\"): add {entries} to its \"models\", then run {refresh}")
         if unknown:
-            check = _catalog().instance_line(["pool", "check"], frozen.get("instance"), lacking=lacking)
             fixes.append(f"run {check}, which prints the overlay entry that gives each unknown model its identity and "
                          f"tier, add those to {overlay}, then run {refresh}")
         return cause, "; or ".join(fixes) + "; or cancel"

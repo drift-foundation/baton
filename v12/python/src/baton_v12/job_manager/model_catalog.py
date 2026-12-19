@@ -11,17 +11,13 @@ Matching: each entry's `pattern` is a glob tried in order against the worker's
 `claude-fable-5`); the first match wins. An unmatched model has no identity
 (ranked as the same as any author) and no tier.
 
-05Q (owner 2026-12-16): A WORKER IS A MODEL AT A REASONING LEVEL. A worker
-may name a level (`--reasoning-level`). Which levels a model supports, and
-the provider's default, are IMMUTABLE PROVIDER/MODEL FACTS: the release
-catalog's version-specific `levels` list, matched on the worker's provider
-and model (never on a family an overlay could relabel). An omitted level IS
-the provider's default for that model VERSION (shown `default` when the
-release lists no levels for the model, which then accepts none). The pair is
-spelled `model@level`. THE TIER FOLLOWS THE ACTUAL LEVEL (owner 2026-12-16,
-round 3): "default" only means "resolve this model version's default level,
-then look up model@that-level"; no pattern keys on `default` (refused on
-load). The tier comes only from a catalog entry placing the pair, NEVER
+05Q, 06D (owner 2026-12-18): A WORKER IS A MODEL AT A REASONING LEVEL, and
+it names both; the level lives only in the worker's selection, Baton passes
+it verbatim and never checks or defaults it (the CLI is the authority). The
+pair is spelled `model@level`; a worker without a level is
+`model@unknown` and untiered. No pattern keys on `default` (refused on
+load). The release's `levels` facts are retained provider evidence, read by
+nothing that shows or tiers a worker. The tier comes only from a catalog entry placing the pair, NEVER
 from the level's rank or the model's version: a pattern
 `MODEL-GLOB@LEVEL-GLOB` places the pairs both globs match, and a pattern
 without `@` places the model at EVERY level (also a level the release does
@@ -277,55 +273,16 @@ def capability(provider, requested_model, catalog=None):
     return None
 
 
-def actual_level(provider, requested_model, level=None, catalog=None):
-    """05Q: the level a worker actually runs at: its own, else this model
-    version's default from the release's facts; None when the release
-    lists no levels for the model (its default is not known)."""
-    if level is not None:
-        return level
-    fact = capability(provider, requested_model, catalog)
-    return fact["default"] if fact else None
-
-
-def resolved_level(provider, requested_model, level=None, catalog=None):
-    """05Q: `actual_level` as it is shown (`default` when not known)."""
-    return actual_level(provider, requested_model, level, catalog) or DEFAULT_LEVEL
-
-
 def pattern_of(provider, requested_model, level=None, catalog=None):
-    """05Q: the overlay pattern that places exactly this worker's pair:
-    `model@level`, or the bare model when its level is not known (no
-    pattern keys on `default`)."""
-    name = model_name(requested_model)
-    actual = actual_level(provider, requested_model, level, catalog)
-    return name + "@" + actual if name and actual else name
+    """05Q: the overlay pattern that places exactly this worker's pair."""
+    return model_name(requested_model) + "@" + level
 
 
 def pair(provider, requested_model, level=None, catalog=None):
-    """05Q: `model@level`, the name a worker is shown and ranked by."""
+    """05Q: `model@level`, the name a worker is shown and ranked by;
+    `model@unknown` when it names no level (06D)."""
     name = model_name(requested_model)
-    return name + "@" + resolved_level(provider, requested_model, level, catalog) if name else None
-
-
-def check_level(provider, requested_model, level, catalog=None, *, retry=None):
-    """05Q: refuse a level the shipped facts do not list for this provider's
-    model, naming the levels it supports; never asks a provider. `retry`
-    maps a valid level (None: omit it) to the complete command to rerun."""
-    if level is None:
-        return None
-    catalog = catalog or load()
-    fact = capability(provider, requested_model, catalog)
-    name = model_name(requested_model) or str(requested_model)
-    if fact is None:
-        raise CatalogRefusal("reasoning level " + repr(level) + " cannot be set for " + str(provider) + " model " + repr(name)
-                             + ": the release catalog lists no reasoning levels for it, so only the provider's default "
-                               "level is known; omit --reasoning-level" + (": " + retry(None) if retry else "")
-                             + " (no other fix exists in this release)")
-    if type(level) is not str or level not in fact["values"]:
-        raise CatalogRefusal(str(provider) + " model " + repr(name) + " has no reasoning level " + repr(level) + "; it supports "
-                             + ", ".join(fact["values"]) + " (default " + fact["default"] + "), so name one, e.g. "
-                             + (retry(fact["default"]) if retry else "--reasoning-level " + fact["default"]))
-    return level
+    return name + "@" + (level or "unknown") if name else None
 
 
 def vendor_of_provider(provider, catalog=None):
@@ -372,55 +329,22 @@ def _same_vendor(entry, provider, requested_model, catalog):
     return entry
 
 
-def identity(provider, requested_model, account, worker_id, catalog=None, level=None, *, recompose=None):
+def identity(provider, requested_model, account, worker_id, catalog=None, level=None):
     """A worker's SCH-3b identity. Vendor and family come from the catalog;
-    an unmatched (or unselected) model leaves family and model unknown (None),
-    and its vendor falls back to the release's vendor for it. 05Q: the model
+    an unmatched (or unselected) model leaves its family unknown (None), and
+    its vendor falls back to the release's vendor for it. 05Q: the model
     member is `model@level`, so one model at two levels is two identities;
-    a level the shipped facts do not list is refused, known model or not."""
+    06D: it is the selection's level as configured, catalogued or not.
+    06D (owner 2026-12-18): a level is never checked against the catalog;
+    the provider CLI is its authority and refuses it at start."""
     catalog = catalog or load()
-    check_level(provider, requested_model, level, catalog,
-                retry=recompose or (lambda good: recompose_line(worker_id, requested_model, good)))
     entry = resolve(provider, requested_model, catalog)
     if entry is not None:
         resolve_pair(provider, requested_model, level, catalog)
     return {"vendor": entry["vendor"] if entry else release_vendor(provider, requested_model, catalog),
             "family": entry["family"] if entry else None,
-            "model": pair(provider, requested_model, level, catalog) if entry else None,
+            "model": pair(provider, requested_model, level, catalog),
             "account": account, "worker": worker_id}
-
-
-ADDED_ROLES = ("implementation", "review")  # the roles `pool add-worker` composes
-
-
-def recompose_line(worker_id, requested_model, level, *, destination=None, role=None, account=None, reported=None):
-    """05Q: how to recompose a worker at a valid level (None: the provider's
-    default). Review r3: a COMPLETE command pair (remove, then add again,
-    every operand quoted) only when Baton holds every operand and the role
-    is one `pool add-worker` composes; otherwise it says exactly which
-    operand is unavailable, or that the role is composed another way, and
-    prints no command with holes."""
-    said = "--reasoning-level " + shlex.quote(level) if level else "no --reasoning-level"
-    missing = [name for name, value in (("the instance selector (--instance)", destination), ("its role (--role)", role),
-                                        ("its one account (--account)", account),
-                                        ("its reported identity (--reported-identity)", reported)) if not value]
-    if role and role not in ADDED_ROLES:
-        return ("recompose this " + str(role) + " worker with " + said + " (no complete command can be printed: `baton-v12-stack "
-                "pool add-worker` composes only " + " and ".join(ADDED_ROLES) + " workers, and a " + str(role) + " worker "
-                "is composed with `baton-v12-stack pool compose-worker`, whose operands its document does not record; run "
-                "your own compose-worker command line again with " + said + " and --into a new file, then remove the "
-                "worker and add that file with --worker)")
-    if missing:
-        return ("recompose worker " + str(worker_id) + " with " + said + " (no complete command can be printed: this check "
-                "does not hold " + ", ".join(missing) + "; remove the worker with `baton-v12-stack pool remove-worker` and "
-                "add it again with `baton-v12-stack pool add-worker`, naming its own operands and " + said + ")")
-    selector = shlex.quote(os.path.join(str(destination), INSTANCE_FILE))
-    return ("`" + stack_command() + " pool remove-worker " + shlex.quote(str(worker_id)) + " --instance " + selector
-            + " --request-id \"$(uuidgen)\"`, then `" + stack_command() + " pool add-worker " + shlex.quote(str(worker_id))
-            + " --instance " + selector + " --request-id \"$(uuidgen)\" --role " + shlex.quote(str(role)) + " --account "
-            + shlex.quote(str(account)) + " --model " + shlex.quote(str(model_name(requested_model)))
-            + " --reported-identity " + shlex.quote(str(reported))
-            + (" --reasoning-level " + shlex.quote(level) if level else "") + "`")
 
 
 def unknown_model_fix(requested_model, destination=None, *, then=None):
@@ -437,22 +361,18 @@ def unknown_model_fix(requested_model, destination=None, *, then=None):
 
 
 def pair_entry(provider, requested_model, level=None, catalog=None):
-    """05Q: the first entry placing `model@level` at a tier, or None. The
-    level is the ACTUAL one: an omitted level is this model version's
-    default from the release's facts. A `MODEL@LEVEL` pattern places the
-    pairs both globs match (never a level the release does not know); a
-    bare `MODEL` pattern places the model at every level; an entry with a
-    null tier places nothing. Nothing is derived from a level's rank or a
-    model's version, and nothing keys on "default"."""
+    """05Q: the first entry placing `model@level` at a tier, or None. A
+    `MODEL@LEVEL` pattern places the pairs both globs match; a bare `MODEL`
+    pattern places the model at every level; an entry with a null tier
+    places nothing. 06D: a worker naming no level is placed by nothing."""
     catalog = catalog or load()
     name = model_name(requested_model)
-    if not name:
+    if not name or not level:
         return None
-    actual = actual_level(provider, requested_model, level, catalog)
     for entry in catalog["models"]:
         model, places = _parts(entry["pattern"])
         if entry.get("tier") is not None and fnmatch.fnmatchcase(name, model) and (
-                places is None or (actual is not None and fnmatch.fnmatchcase(actual, places))):
+                places is None or fnmatch.fnmatchcase(level, places)):
             return entry
     return None
 

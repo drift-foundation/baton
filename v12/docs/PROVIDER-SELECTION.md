@@ -1,17 +1,19 @@
 # Explicit provider selection and retained homes
 
-Provider selection is opt-in. Existing deployment `/4`–`/6`, launch and policy
-`/1` documents keep their existing execution path and identities. The new
-single-worker deployment `/7` selects a shared `baton.worker-tool-policy/2`,
-provider adapter `/2`, runtime profile `/2`, and worker launch payload `/6`
-inside the existing exchange wrapper. Publication workers remain provider-free.
+Every worker but the deterministic publication worker selects a provider,
+and names BOTH its model and its reasoning level (owner ruling 2026-12-18, Job
+06D); there is no default for either. A selected worker is single-worker
+deployment `/7`, with a shared `baton.worker-tool-policy/2`, provider adapter
+`/2`, runtime profile `/2` and worker launch payload `/6` inside the existing
+exchange wrapper. Existing deployment `/4`–`/6`, launch and policy `/1`
+documents still read, and such a worker is NOT READY in `pool check`.
+Publication workers remain provider-free.
 
-Composition requires four explicit values: provider, requested selector, exact
-reported identity, and CLI build. There is no model mapping default or fallback.
-`pool compose-worker` accepts `--provider`, `--requested-model`,
-`--reported-identity` and the existing `--cli-build`. Only the shipped Claude
-realization exists. No Codex arguments, image, credential reference or model
-identifier are selected by this implementation.
+Composition requires five explicit values: provider, requested selector,
+reasoning level, exact reported identity, and CLI build. There is no model or
+level default or fallback. `pool compose-worker` accepts `--provider`,
+`--requested-model`, `--reasoning-level`, `--reported-identity` and the
+existing `--cli-build`.
 
 The provider policy package is shared by the manager and worker image. Its
 closed realization table binds the argv, environment, credential location and
@@ -20,42 +22,37 @@ digest. Changing a selector changes the worker profile identity; it does not
 change the shared Job tool policy. Admission still enforces that Job identity.
 A pool's separation class is derived from its selected providers and selectors.
 
-### Optional reasoning level
+### Reasoning level
 
-A selection may also carry `reasoning_level` (Job 05Q), set by `pool add-worker
---reasoning-level <level>` or `pool compose-worker --reasoning-level <level>`.
-Which levels a model supports, and its default, are the release model
-catalog's version-specific `levels` facts, matched on provider and model and
-never changed by an instance overlay (DESIGN SCH-3c); they are checked when the
-worker is composed, added, checked, activated and selected for a Job; an
-unsupported explicit level is refused with the complete command to rerun. The
-worker's cost tier follows the level it actually runs at (an omitted level is
-that model version's default level); the policy only spells the argv, after the model
-argument and before any service tier: Codex `-c 'model_reasoning_effort="<level>"'`,
-Claude `--effort <level>`. A resumed turn repeats the fresh turn's arguments,
-so it keeps the level. Unset is spelled by omitting the member: the provider's
-default level, with every existing digest unchanged. Like the service tier, a
-selected level changes the runtime profile and adapter digests, and requested
-is not observed: no build evidences the level a provider served. The retained
-help of the newest builds evidences the spelling: Claude Code 2.1.351 lists
-`--effort <level>` with `low, medium, high, xhigh, max`; Codex 0.178.0 names
-`-c model_reasoning_effort` but marks `-c` "Deprecated. Override a legacy
-configuration key." and has no dedicated `exec` flag to use instead. Earlier
-builds' retained help evidences neither. The catalog bundled in Codex 0.178.0
-lists `low`, `medium`, `high`, `xhigh`, `max` and `ultra` for gpt-6.3-astra and
-gpt-6-astra, each with default `low`, and one more level, `persistent`, for
-gpt-6.3-astra only (retained projection
-`python/tests/manager/fixtures/codex-0.178.0/bundled-models.projection.json`). The
-release catalog does not list `persistent`, so Baton refuses it and no tier
-places it. A logged-in CLI may refresh its bundled catalog.
+Every provider worker names both its model and its reasoning level (owner
+ruling 2026-12-18, Job 06D; DESIGN SCH-3c): `pool add-worker --model <model>
+--reasoning-level <level>` or `pool compose-worker --requested-model <model>
+--reasoning-level <level>`. There is no default: a worker of any role but
+publication that lacks either is refused, and the refusal prints the same
+command with the missing flag added as a template to complete. The selection
+carries the level as `reasoning_level`, and Baton passes it verbatim on every
+fresh and resumed turn, after the model argument and before any service tier:
+Codex `-c 'model_reasoning_effort="<level>"'`, Claude `--effort <level>`.
+Baton does not check the level against its model catalog: the provider CLI is
+the authority, and a level the CLI refuses fails the start with the CLI's own
+refusal. Status, the TUI and the commit trailers (`Model`, `Model-Level`)
+record exactly the model and level passed (`model@level`), and the cost tier
+follows that pair. Like the service tier, the level changes the runtime
+profile and adapter digests, and requested is not observed: no build
+evidences the level a provider served. The retained help of the newest builds
+evidences the spelling: Claude Code 2.1.351 lists `--effort <level>` with
+`low, medium, high, xhigh, max`; Codex 0.178.0 names `-c
+model_reasoning_effort` but marks `-c` "Deprecated. Override a legacy
+configuration key." and has no dedicated `exec` flag to use instead. The
+catalog bundled in Codex 0.178.0 lists `low`, `medium`, `high`, `xhigh`, `max`
+and `ultra` for gpt-6.3-astra and gpt-6-astra, each with default `low`, and
+one more level, `persistent`, for gpt-6.3-astra only (retained projection
+`python/tests/manager/fixtures/codex-0.178.0/bundled-models.projection.json`);
+Baton passes any of them, and no release tier places `persistent`.
 
-**Every worker names its model and level** (`--model M --reasoning-level L`, shown
-as `model@level`; owner ruling 2026-12-17). Baton's default for Astra stays
-`medium`: that is what the release catalog and DESIGN SCH-3c record for a worker
-with no level. Codex 0.178.0's own bundled default is `low`, so a worker added
-without a level would run at the CLI's default while Baton records and tiers it
-as `medium`. Naming the level on every worker is what keeps the recorded pair the
-one that runs.
+A worker composed before this rule, with no level, runs at whatever its CLI
+defaults to, so `pool check` reports it NOT READY with the commands that
+recompose it naming a level. Nothing is stopped or rewritten.
 
 ### Optional service tier
 

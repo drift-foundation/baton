@@ -326,29 +326,139 @@ def reopen_worker(store, owner, *, operation_id, worker_id):
     return _worker_change(store, owner, operation_id=operation_id, worker_id=worker_id, action="reopen")
 
 
-def job_terminal(store, job_id):
-    """W02X: whether this store records a final owner disposition for the Job.
-
-    Terminal is exactly one of the three committed receipts: owner closure,
-    successful done, or a declined integration. A Job with none of them is
-    live, including one this store has never recorded at all.
-    """
-    from . import owner_closure, job_integration, successful_done
-    return (owner_closure.receipt_in(store._connection, job_id) is not None
-            or successful_done.receipt_of(store, job_id) is not None
-            or job_integration.declined_of(store, job_id) is not None)
+EXECUTING = ("offered", "claimed", "starting", "waiting", "running", "reviewing", "integrating", "answering")
 
 
-def outstanding_bindings(store, worker_id=None):
-    rows = read_rows(store._connection, 'role_assignments', order=('job_id', 'role')).fetchall()
-    result = []
-    for row in rows:
-        if worker_id is not None and row["worker_id"] != worker_id:
+def run_states(store, job_ids, operations=None):
+    """07H (owner rulings 2026-12-17/18/19): `{Run: (live, terminal, disposition)}` for the
+    Runs `job_ids` -- THE ONLY place Run liveness, terminality or disposition is
+    decided; every reader asks it (complete-run, owner closure, the close,
+    satisfied-elsewhere, finish and archive gates and their exits, `job
+    decisions`, worker pins, pool check, the producer check, activation). It
+    reads only these Runs' rows (`projection.materialized(job_ids=...)`), never
+    the whole store, and must be asked outside a transaction: pass its answer in.
+
+    run_terminal: a final disposition -- owner closure or completion,
+    integrated, declined, DONE, superseded, a closed host or MANUAL Run -- or a
+    committed cancellation whose shutdown the cancellation owner reports
+    complete (`cancellation.reported`), or, when not live, a failure.
+    run_live: otherwise, a worker executes it (an unreleased allocation, a
+    pending launch or ending of an attempt whose allocation is not released, or
+    an executing stage whose takeover is allowed
+    and whose observed runtime has not ceased) or execution is still owed (a
+    stage not ended, not `projection.held` and not failed). Anything else
+    (READY FOR INTEGRATION, an owner hold, an identical-resubmission hold, an
+    offer that lapsed before claim) is neither: the owner completes it.
+
+    `operations` observes the manager (`observer(control)`); without one only
+    this store's record is read (`Unobserved`), which cannot see a worker's
+    observed failure or cessation, so every holder of a control store passes it.
+
+    `disposition` names a terminal Run's final disposition (`completed` by the
+    owner, `closed` by the owner, `integrated`, `declined`, `done`,
+    `superseded`, `host-closed`, `manual-closed`, `cancelled`, `failed`), else None."""
+    from . import cancellation, ending, host_phases, job_integration, owner_closure, projection, run_replacement, successful_done
+    from .delegation import Unobserved
+    connection = store._connection
+    hosts = host_phases._all(store, host_phases.CLOSE)
+    answer, open_ids = {}, []
+    for job_id in dict.fromkeys(job_ids):
+        manual = read_rows(connection, "manual_jobs", equal=(("job_id", job_id),)).fetchone()
+        closure = owner_closure.receipt_in(connection, job_id)
+        final = ("completed" if closure is not None and closure.get("completed") else "closed" if closure is not None
+                 else "done" if successful_done.receipt_of(store, job_id)
+                 else "integrated" if job_integration.receipt_of(store, job_id)
+                 else "declined" if job_integration.declined_of(store, job_id)
+                 else "superseded" if run_replacement.superseded_in(connection, job_id)
+                 else "host-closed" if hosts.get(job_id)
+                 else "manual-closed" if manual is not None and manual["closed_at"] is not None else None)
+        if final is not None:
+            answer[job_id] = (False, True, final)
+        else:
+            open_ids.append(job_id)
+    if not open_ids:
+        return answer
+    snapshot = projection.materialized(store, job_ids=open_ids)
+    by = {}
+    for entry in projection.stage_states(store, operations or Unobserved(), snapshot=snapshot).values():
+        by.setdefault(entry["stage"]["job_id"], []).append(entry)
+    # A manager effect (dispatch intent or episode ending) of an attempt whose allocation is released executes
+    # nothing: a released allocation is never reserved again and is released only once its runtime is gone (the
+    # 1dc pre-claim expiry, a launch that failed before any runtime, a stopped settlement's answered exchange).
+    released = {row["assignment_id"] for entries in by.values() for entry in entries for row in entry["allocations"]
+                if row["allocation_state"] == "released"}
+    pending = {one["job_id"] for one in list(pending_effects(store)) + list(ending.pending_endings(store))
+               if one.get("attempt_id") not in released}
+
+    def executing(entry):
+        runtime = (entry.get("observed") or {}).get("runtime")
+        return (entry["state"] in EXECUTING and entry.get("takeover_allowed", True)
+                and not (type(runtime) is dict and cancellation._ceased(runtime)))
+    for job_id in open_ids:
+        entries = by.get(job_id, [])
+        record = snapshot["cancellations"].get(job_id)
+        # The cancellation owner's `complete` is final: a fenced never-started claim's allocation and leftover
+        # effects are cleanup the manager settles later, never execution (A4: they pin nothing).
+        if record is not None and cancellation.reported(
+                record, snapshot["cancellation_targets"].get(job_id, []), entries,
+                observed_of=lambda entry: entry.get("observed"), now=store._now())["shutdown"] == "complete":
+            answer[job_id] = (False, True, "cancelled")
             continue
-        if job_terminal(store, row["job_id"]):
-            continue
-        result.append(dict(row))
-    return result
+        failed = any(entry["state"] == "exceptional" for entry in entries)
+        live = (job_id in pending or any(executing(entry) for entry in entries)
+                or any(row["allocation_state"] != "released" for entry in entries for row in entry["allocations"])
+                or not failed and any(entry["state"] in ("blocked", "queued", "changes-requested") and not projection.held(entry)
+                                      for entry in entries))
+        terminal = not live and (failed or record is not None)
+        answer[job_id] = (live, terminal, ("failed" if failed else "cancelled") if terminal else None)
+    return answer
+
+
+def observer(control):
+    """07H: the read-only observation of the manager `run_states` takes (`reading._ReadOnly`), or None."""
+    from .reading import _ReadOnly
+    return None if control is None else _ReadOnly(control)
+
+
+def terminal_runs(store, job_ids, operations=None):
+    """07H: the Runs `run_states` calls terminal."""
+    return {job_id for job_id, (_live, terminal, _how) in run_states(store, job_ids, operations).items() if terminal}
+
+
+def job_terminal(store, job_id, operations=None):
+    """W02X, 07H: whether the Run is terminal (`run_states`)."""
+    return job_id in terminal_runs(store, [job_id], operations)
+
+
+def bound_runs(store, worker_id=None):
+    """07H: the Runs with a role binding (to `worker_id`, when given) -- the only Runs a pin check asks about."""
+    return sorted({row["job_id"] for row in read_rows(store._connection, 'role_assignments', order=('job_id', 'role')).fetchall()
+                   if worker_id is None or row["worker_id"] == worker_id})
+
+
+def outstanding_bindings(store, worker_id=None, settled=None, operations=None):
+    """Role bindings of Runs that are not terminal. `settled` (`terminal_runs`) is
+    passed by a caller inside a transaction, where `run_states` cannot be asked."""
+    rows = [dict(row) for row in read_rows(store._connection, 'role_assignments', order=('job_id', 'role')).fetchall()
+            if worker_id is None or row["worker_id"] == worker_id]
+    if settled is None:
+        settled = terminal_runs(store, sorted({row["job_id"] for row in rows}), operations) if rows else set()
+    return [row for row in rows if row["job_id"] not in settled]
+
+
+def live_allocations(store, worker_id=None, settled=None, operations=None):
+    """07H: unreleased stage allocations (of `worker_id`, when given) whose Run is not terminal
+    (`run_states`); an unreleased allocation of a terminal Run is cleanup, not a pin. `settled`
+    (`terminal_runs`) is passed by a caller inside a transaction."""
+    from . import scheduler, submission
+    rows = [row for row in scheduler.allocation_rows(store) if row["allocation_state"] != "released"
+            and (worker_id is None or row["worker_id"] == worker_id)]
+    if not rows:
+        return []
+    runs = {stage["stage_id"]: stage["job_id"] for stage in submission.stage_rows(store)}
+    if settled is None:
+        settled = terminal_runs(store, sorted({runs[row["stage_id"]] for row in rows if row["stage_id"] in runs}), operations)
+    return [row for row in rows if runs.get(row["stage_id"]) not in settled]
 
 
 def _covered(pool, stage, worker, *, allocation=False):
@@ -362,23 +472,22 @@ def _covered(pool, stage, worker, *, allocation=False):
             and profile_choices.matches(scheduler.effective_stage(stage, pool), worker["profile_name"], worker["profile_digest"]))
 
 
-def _pins(store):
+def _pins(store, settled=None, operations=None):
     """Every live pin: (retained worker row, blocker, its stages, is-allocation)."""
     from . import scheduler, submission
     from .stage_roles import assignment_role
     required = []
-    for binding in outstanding_bindings(store):
+    for binding in outstanding_bindings(store, settled=settled, operations=operations):
         rows = store._connection.execute("SELECT * FROM pool_workers WHERE worker_id=? AND participant=? AND canonical_principal=? ORDER BY generation DESC LIMIT 1",
                                         (binding["worker_id"], binding["participant"], binding["canonical_principal"])).fetchall()
         if not rows:
             _refuse("outstanding binding has no retained worker: " + binding["job_id"] + "/" + binding["role"])
         stages = [stage for stage in submission.stages_of(store, binding["job_id"]) if assignment_role(stage["kind"]) == binding["role"]]
         required.append((dict(rows[0]), binding["job_id"] + "/" + binding["role"], stages, False))
-    for allocation in scheduler.allocation_rows(store):
-        if allocation["allocation_state"] != "released":
-            old = next(w for w in scheduler.pool_workers(store, allocation["generation"]) if w["worker_id"] == allocation["worker_id"])
-            stages = [stage for stage in submission.stage_rows(store) if stage["stage_id"] == allocation["stage_id"]]
-            required.append((old, allocation["assignment_id"], stages, True))
+    for allocation in live_allocations(store, settled=settled, operations=operations):
+        old = next(w for w in scheduler.pool_workers(store, allocation["generation"]) if w["worker_id"] == allocation["worker_id"])
+        stages = [stage for stage in submission.stage_rows(store) if stage["stage_id"] == allocation["stage_id"]]
+        required.append((old, allocation["assignment_id"], stages, True))
     return required
 
 
@@ -392,7 +501,7 @@ def scheduler_inherited(store, pool):
     return _inherited(store, pool)
 
 
-def recomposed_pins(store, pool):
+def recomposed_pins(store, pool, operations=None):
     """W02X: pins a re-composed worker's new runtime profile would strand, READ-ONLY.
 
     `pool` names `workers` (each `worker_id`, `profile_name`, `profile_digest`)
@@ -402,18 +511,19 @@ def recomposed_pins(store, pool):
     """
     proposed = {w["worker_id"]: w for w in pool["workers"]}
     pool = scheduler_inherited(store, pool)
-    return sorted({(old["worker_id"], blocker) for old, blocker, stages, allocation in _pins(store)
+    return sorted({(old["worker_id"], blocker) for old, blocker, stages, allocation in _pins(store, operations=operations)
                    if old["worker_id"] in proposed and _profile_strands(pool, old, proposed[old["worker_id"]], stages, allocation)})
 
 
-def validate_pool(store, pool, principals):
-    """Pure own-store checks, called inside the activation transaction."""
+def validate_pool(store, pool, principals, settled=None):
+    """Pure own-store checks, called inside the activation transaction with
+    `settled` (`terminal_runs`, read before it: 07H, a terminal Run pins nothing)."""
     proposed = {w["worker_id"]: dict(w, canonical_principal=principals[w["participant"]]) for w in pool["workers"]}
     pool = scheduler_inherited(store, pool)
     for worker_id in proposed:
         if worker_state(store, worker_id)["retired"]:
             _refuse("proposed pool contains retired worker " + worker_id)
-    for old, blocker, stages, allocation in _pins(store):
+    for old, blocker, stages, allocation in _pins(store, settled):
         new = proposed.get(old["worker_id"])
         incompatible = new is None or any(new[key] != old[key] for key in ("participant", "canonical_principal", "lane")) or not set(json.loads(old["eligible_kinds"])) <= set(new["eligible_kinds"])
         if not incompatible:
@@ -836,7 +946,7 @@ def worker_safety(store, control, worker_id, *, entries=None, locks=None, select
     last_released = max((item["released_at"] for item in rows
                          if item["worker_id"] == worker_id and item["allocation_state"] == "released"
                          and item["released_at"]), default=None)
-    bindings = outstanding_bindings(store, worker_id)
+    bindings = outstanding_bindings(store, worker_id, operations=observer(control))
     instance = safety(store, control)
     # Until all attributed runtime/context evidence is settled, the broader
     # instance hold is conservative; another worker's activity cannot supply
@@ -869,8 +979,9 @@ def retire_worker(store, control, owner, *, operation_id, worker_id, ownership):
             _refuse("worker is not safe to retire; wait or explicitly reassign settled bindings: " + bindings)
         if revision(control) != observed["runtime_revision"]:
             _refuse("runtime evidence changed before retirement")
+        settled = terminal_runs(store, bound_runs(store, worker_id), observer(control))
         def perform(connection):
-            if revision(store) != observed["job_revision"] or outstanding_bindings(store, worker_id) or not worker_state(store, worker_id)["closed"]:
+            if revision(store) != observed["job_revision"] or outstanding_bindings(store, worker_id, settled) or not worker_state(store, worker_id)["closed"]:
                 _refuse("worker ownership changed before retirement")
             return dict(schema="baton.v12.worker-control/1", operation_id=operation_id, at=store._now(), **operands)
         return store.transact(operation_id, WORKER_KIND, signature, perform)
@@ -897,7 +1008,7 @@ def switch_readiness(store, control, authority, instance_id, *, target=None, aut
         if authority_store is None or target.get("stores") != expected:
             blockers.append("target does not retain the original authoritative stores")
         try:
-            validate_pool(store, target["pool"], target["principals"])
+            validate_pool(store, target["pool"], target["principals"], terminal_runs(store, bound_runs(store), observer(control)))
         except (KeyError, ContractRefusal, TypeError, ValueError):
             blockers.append("target pool is missing or incompatible with retained bindings")
         from ..worker_manager import provider_context

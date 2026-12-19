@@ -576,7 +576,7 @@ def held(document):
             + role + " stage no worker can serve. Add one with `"
             + command_errors.installed_line(
                 ["pool", "add-worker", "<worker-id>", "--instance", "<instance.json>", "--request-id",
-                 "<new-uuid>", "--role", role, "--account", "<account>", "--model", "<model>",
+                 "<new-uuid>", "--role", role, "--account", "<account>", "--model", "<model>", "--reasoning-level", "<level>",
                  "--reported-identity", "<identity>"])
             + "` before installing Jobs that owe that stage, or install without them")
     for role in set(by_role) - set(WORKER_ROLES):
@@ -669,10 +669,23 @@ def terminal_jobs(document, job_ids, uuid=None):
         uuid = identity(places)[0]
     jobs = JobStore.open_readonly(places["job_store"], authority_uuid=uuid,
                                   incarnation="bootstrap-preflight", clock=stage_execution._now)
+    control = _control_reader(places)
     try:
-        return {job_id for job_id in job_ids if admission_drain.job_terminal(jobs, job_id)}
+        return admission_drain.terminal_runs(jobs, list(job_ids), admission_drain.observer(control))
     finally:
         jobs.close()
+        if control is not None:
+            control.close()
+
+
+def _control_reader(places):
+    """07H: this instance's control store, read-only, so the Run predicates see a worker's
+    observed ending (`admission_drain.observer`); None when it has none."""
+    if not os.path.isfile(places["control_store"]):
+        return None
+    from baton_v12.worker_manager.store import ControlStore
+    from tools import stage_execution
+    return ControlStore.open_readonly(places["control_store"], incarnation="bootstrap-preflight", clock=stage_execution._now)
 
 
 def _routing_faults(document, reviewers, producers):
@@ -1735,16 +1748,18 @@ def pool_change_faults(document, uuid=None):
                         if one["worker_id"] in profiles and _profile_of(one) != profiles[one["worker_id"]])
     if (removed or recomposed) and os.path.isfile(places["job_store"]):
         from baton_v12.contracts import ContractRefusal
-        from baton_v12.job_manager import JobStore, admission_drain, scheduler
+        from baton_v12.job_manager import JobStore, admission_drain
         from tools import stage_execution
         if uuid is None:
             uuid = identity(places)[0]
         jobs = JobStore.open_readonly(places["job_store"], authority_uuid=uuid,
                                       incarnation="bootstrap-preflight", clock=stage_execution._now)
+        control = _control_reader(places)
+        observed = admission_drain.observer(control)
         try:
-            allocations = [row for row in scheduler.allocation_rows(jobs) if row["allocation_state"] != "released"]
+            allocations = admission_drain.live_allocations(jobs, operations=observed)
             for worker_id in removed:
-                pins = sorted({row["job_id"] + "/" + row["role"] for row in admission_drain.outstanding_bindings(jobs, worker_id)}
+                pins = sorted({row["job_id"] + "/" + row["role"] for row in admission_drain.outstanding_bindings(jobs, worker_id, operations=observed)}
                               | {"stage " + row["stage_id"] for row in allocations if row["worker_id"] == worker_id})
                 if pins:
                     faults.append("worker " + repr(worker_id) + " cannot be removed: it is pinned by "
@@ -1755,7 +1770,7 @@ def pool_change_faults(document, uuid=None):
                                     for one in workers_of(document)],
                         **({"stage_image_upgrades": document["stage_image_upgrades"]} if document.get("stage_image_upgrades") else {})}
                 try:
-                    stranded = admission_drain.recomposed_pins(jobs, pool)
+                    stranded = admission_drain.recomposed_pins(jobs, pool, observed)
                 except ContractRefusal as refusal:
                     stranded, faults = [], faults + [str(refusal)]
                 for worker_id in recomposed:
@@ -1768,6 +1783,8 @@ def pool_change_faults(document, uuid=None):
                                       "the change with `pool upgrade-image`")
         finally:
             jobs.close()
+            if control is not None:
+                control.close()
     return faults
 
 

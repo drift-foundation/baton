@@ -62,6 +62,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 
 __all__ = ["CONTEXT_STATE_PATH", "BOUNDS", "TASK_INSTRUCTIONS",
@@ -153,6 +154,44 @@ class BindingRefusal(Exception):
 
 def _refuse(message):
     raise BindingRefusal(message)
+
+
+# 06D: a level is passed, shown and trailed byte for byte, so it is spelled as
+# one token: lowercase words of letters and digits joined by single hyphens.
+LEVEL = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+
+
+# 06D: what a provider worker's selection must name (kind -> key), each said in words.
+CHOICE = {"provider": "provider", "identity": "reported_identity", "model": "requested_model", "level": "reasoning_level"}
+CHOICE_WORDS = {"provider": "provider", "identity": "reported identity", "model": "model", "level": "reasoning level"}
+
+
+def provider_choice(role, selection, refusing=BindingRefusal):
+    """06D (owner 2026-12-18): THE ONE CHECK of a worker's model and level,
+    which live only in its selection. `deployment_identities` runs it for
+    every caller naming the worker's role -- the installed pool's composer
+    (`pool compose-worker`/`add-worker`); add-worker `--worker` and `pool
+    check` call it directly. The next-run candidate harness names no role and
+    is outside 06D (owner 2026-12-18 18:40). Every role but publication
+    names all of CHOICE (a blank value names nothing), with no default; the
+    refusal (a `refusing`) carries `missing`, so the refused command prints
+    itself completed."""
+    if role == "publication":
+        return
+    missing = [kind for kind in CHOICE if not str((selection or {}).get(CHOICE[kind]) or "").strip()]
+    if missing:
+        said = ("every " + str(role) + " worker names its provider, reported identity, model and reasoning level, and "
+                "this one names no " + " and no ".join(missing) + "; Baton passes the "
+                "model and level to the provider CLI on every start and supplies no default (the CLI decides which "
+                "levels it accepts)")
+    elif not LEVEL.fullmatch(str(selection["reasoning_level"])):
+        said = ("reasoning level " + repr(selection["reasoning_level"]) + " is not lowercase letters and digits in words "
+                "joined by single hyphens (e.g. high, x-high), the one spelling Baton passes, shows and trails")
+    else:
+        return
+    refusal = refusing(said + ". Nothing was changed.")
+    refusal.missing = missing
+    raise refusal
 
 
 def _sha256(path):
@@ -371,7 +410,7 @@ def execution_policy(turn_seconds, verification_seconds, implementer_invocations
 def deployment_identities(*, image_reference, image_digest, cli_build,
                           provider_network, runtime_uid, turn_seconds,
                           verification_seconds, implementer_invocations,
-                          contextual, provider_selection=None, research=False, design=False):
+                          contextual, role=None, provider_selection=None, research=False, design=False):
     """The three identities a deployment is accountable for, as THIS build
     composes them: the runtime profile, the execution policy and the adapter,
     each with its digest. W321608: factored out verbatim so the installed
@@ -384,6 +423,8 @@ def deployment_identities(*, image_reference, image_digest, cli_build,
     from baton_v12.worker_manager import provider_context as context
     from baton_v12.worker_manager import source_boundary
 
+    if role is not None:
+        provider_choice(role, provider_selection)
     # -- the three identities this deployment is accountable for ------------
     runtime_profile = {
         "schema": "baton.single-implementation-runtime-profile/1",

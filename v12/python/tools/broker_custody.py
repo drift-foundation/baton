@@ -256,7 +256,7 @@ def _same_account(name, identity, accounts):
 
 def custody_faults(root, *, instances=None, extra_instances=()):
     """Every second copy of a shared-root account found in the known locations (see the module text)."""
-    root = os.path.realpath(os.path.expanduser(str(root)))
+    root = os.path.realpath(str(root))                  # 06I: never `~`-expanded; callers pass a full root
     accounts = _shared_accounts(root)
     faults, seen, unfollowed = [], set(), set()
     try:

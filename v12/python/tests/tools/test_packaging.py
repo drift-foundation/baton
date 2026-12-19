@@ -35,6 +35,10 @@ VARIABLE = "BATON_V12_STACK_DISTRO"
 # And the way `just test-packaging` says "this run is the gate": a skip there
 # would be exit 0 from the one check that cannot be stood in for.
 REQUIRED = "BATON_V12_STACK_PACKAGING_REQUIRED"
+# 07J: the one version source the bundle under test was built from (the release
+# gate builds it from this checkout), read by the one file-format rule (V4).
+from tools import build_stamp as _stamp  # noqa: E402
+VERSION = _stamp.one_line((_DISTRIBUTION / "VERSION").read_text())
 
 
 def built():
@@ -192,8 +196,6 @@ class WhatTheBundleSaysItIs(Fixture):
         development tree and the repository tool are both unavailable. The
         environment here has neither: PATH is a directory of nothing, and the
         command is run from `/`."""
-        from baton_v12 import version as application
-
         nothing = self.root / "empty-path"
         nothing.mkdir(exist_ok=True)
         done = subprocess.run([str(self.command), "--version"],
@@ -202,8 +204,9 @@ class WhatTheBundleSaysItIs(Fixture):
                                             "PATH": str(nothing)})
         self.assertEqual(done.returncode, 0, done.stderr)
         said = done.stdout.strip()
-        self.assertTrue(said.startswith("baton " + application.VERSION),
-                        said)
+        # 07J (review r1 concern 2): EXACTLY the VERSION file this bundle was
+        # built from, embedded at packaging time -- no fallback name passes.
+        self.assertTrue(said.startswith("baton " + VERSION + " ("), said)
         # AND IT IS THE CAPTURED STAMP, not a live read: there is nothing here
         # to read it from.
         self.assertNotIn("source commit unknown", said)
@@ -214,7 +217,8 @@ class WhatTheBundleSaysItIs(Fixture):
         said = json.loads(self.ran("identity").stdout)
         stamp = said["build_stamp"]
         self.assertEqual(stamp["schema"], "baton.v12.build-stamp/1")
-        self.assertEqual(said["version"], "12.0.0")
+        self.assertEqual(said["version"], VERSION)
+        self.assertEqual(stamp["version"], VERSION)
         held = json.loads(
             (self.distro / "_internal" / "build-stamp.json").read_bytes())
         self.assertEqual(held, stamp)

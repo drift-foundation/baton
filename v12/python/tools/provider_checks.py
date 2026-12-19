@@ -40,14 +40,16 @@ OVERRIDES = (
 
 
 def location(value):
+    """A configured home: an absolute path, resolved to its real path. 06I (owner): Baton never expands `~`, in a
+    configuration either; a home that holds one is refused with the home directory to write in its place."""
     if not isinstance(value, str) or not value or '\0' in value:
-        raise ValueError('home must be an absolute path or ~/path')
-    if value.startswith('~/'):
-        value = str(Path.home() / value[2:])
-    path = Path(value)
-    if not path.is_absolute():
-        raise ValueError('home must be an absolute path or ~/path')
-    return str(path)
+        raise ValueError('home must be an absolute path')
+    if '~' in Path(value).parts:
+        raise ValueError(f'home {value!r} holds a ~, which Baton never expands; write the full path '
+                         f'(your home directory is {Path.home()})')
+    if not Path(value).is_absolute():
+        raise ValueError(f'home {value!r} must be an absolute path')
+    return os.path.realpath(value)
 
 
 def accounts_at(path):
@@ -87,10 +89,8 @@ def config_root():
     return Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'baton'
 
 
-# Resolved exactly as `tools/broker_accounts.py` resolves it (ROOT_ENV,
-# DEFAULT_ROOT); not imported, because that module imports this one.
+# Resolved by `tools/broker_accounts.py`'s own rule (06I: a typed root as typed, never `~`-expanded).
 BROKER_ROOT_ENV = 'BATON_BROKER_ROOT'
-BROKER_DEFAULT_ROOT = '~/.config/baton/broker'
 # The broker's own lock and in-flight marker beside a credential file
 # (`credential_broker._lock_path` / `_inflight_path`).
 BROKER_MARKERS = ('.broker-lock', '.broker-inflight')
@@ -98,7 +98,7 @@ BROKER_MARKERS = ('.broker-lock', '.broker-inflight')
 
 def broker_root():
     """Where the Baton broker keeps its non-interactive credential sources."""
-    return Path(os.environ.get(BROKER_ROOT_ENV) or BROKER_DEFAULT_ROOT).expanduser()
+    return broker_accounts.root_of(argparse.Namespace(root=None))
 
 
 def _inferred(source):
@@ -172,6 +172,45 @@ def in_broker(home, root=None):
         return any(one.name.endswith(BROKER_MARKERS) for one in Path(home).iterdir())
     except OSError:
         return False
+
+
+def fix_line(args, instance, *, root=None):
+    """06I: the run that was refused, as it will work, runnable from anywhere: this file by full path with the
+    options that were given (their paths as resolved at entry), WITHOUT the configuration it is fixing -- neither
+    --config nor an inherited PROVIDER_CHECKS_CONFIG -- and, when `root` is given, that broker root in full."""
+    import shlex
+    environment = ['-u', 'PROVIDER_CHECKS_CONFIG'] + ([BROKER_ROOT_ENV + '=' + str(root)] if root is not None else [])
+    words = ['--timeout', format(args.timeout, 'g')] + (['--live'] if args.live else [])
+    words += ['--instance', instance] if instance else []
+    words += ['--credential-sources', args.credential_sources] if args.credential_sources else []
+    return shlex.join(['env', *environment, 'python3', str(Path(__file__).resolve()), *words])
+
+
+# 06I: the account a retry logs in first when there is nothing to check yet (the owner may rename it before running).
+FIRST_ACCOUNT = 'claude-main'
+
+
+def usable_fix(args, instance, root, *, typed_root=False):
+    """06I (owner): a printed retry is the run that works. The run without a typed configuration reads the default
+    configuration, else the broker sources under `root`. So it is printed as it stands only when one of those is
+    usable; first, in the same line: a default configuration that exists and is invalid (selected explicitly or
+    not) is set aside under a new name -- never reloaded, never deleted -- and with no broker source either, the one
+    step that creates a source (the root and one account directory, logged in by broker_accounts)."""
+    import shlex
+    retry = fix_line(args, instance, root=root if typed_root else None)
+    steps = []
+    default = config_root() / 'provider-checks.json'
+    if os.path.lexists(default):
+        try:
+            accounts_at(default)
+            return retry
+        except (OSError, ValueError):
+            aside = str(default) + '.invalid-' + time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+            steps.append(['test', '!', '-e', aside])
+            steps.append(['mv', '-T', str(default), aside])
+    if not discovered(Path(root))[0]:
+        steps += broker_accounts.created(root, [FIRST_ACCOUNT])
+    return ' && '.join([shlex.join(step) for step in steps] + [retry])
 
 
 def shown(path):
@@ -502,7 +541,8 @@ def login_account(provider, home, root, instance=None):
         except (OSError, ValueError, user_credentials.SourceRefusal):
             own = None
     same = own is not None and os.path.realpath(Path(home).parent) == os.path.realpath(own)
-    return broker_accounts.Account(Path(home), provider), broker, (os.path.abspath(instance) if same else None)
+    # 06I: `instance` was resolved to its real path at entry (`main`); it is passed on as it is.
+    return broker_accounts.Account(Path(home), provider), broker, (instance if same else None)
 
 
 def readable_time(value):
@@ -539,9 +579,14 @@ def main(argv=None):
         parser.error('--timeout must be greater than zero and at most 300')
     # Job 049: the broker root this instance uses, where it came from, its
     # contract, and every second copy of its accounts in the known locations.
+    # 06I (owner): every typed path -- option or environment -- is resolved ONCE, here, to its real path, and only
+    # that is passed on (`/lib/../x` is the link's parent's `x`, never the lexical `/x`).
     instance = args.instance or os.environ.get(INSTANCE_ENV) or None
+    instance = os.path.realpath(instance) if instance else None
+    typed_sources = args.credential_sources or os.environ.get(REGISTRY_ENV) or None
+    args.credential_sources = os.path.realpath(typed_sources) if typed_sources else None
     try:
-        root, origin = selected_root(instance, args.credential_sources or os.environ.get(REGISTRY_ENV) or None)
+        root, origin = selected_root(instance, args.credential_sources)
     except (OSError, ValueError, user_credentials.SourceRefusal) as refusal:
         print(f'broker root unavailable: {refusal}', file=sys.stderr)
         return 2
@@ -558,13 +603,19 @@ def main(argv=None):
         print(f'CUSTODY {fault}', flush=True)
         attention += 1
     selected = args.config or os.environ.get('PROVIDER_CHECKS_CONFIG')
-    path = Path(selected).expanduser() if selected else config_root() / 'provider-checks.json'
+    # 06I: a typed --config or PROVIDER_CHECKS_CONFIG is taken as typed (never `~`-expanded), resolved once here.
+    path = Path(os.path.realpath(selected)) if selected else config_root() / 'provider-checks.json'
     if selected or path.exists():
         try:
             accounts = accounts_at(path)
-        except (OSError, ValueError):
-            # Don't echo a configuration's content or provider diagnostics.
-            print('Configuration unavailable or invalid. See docs/PROVIDER-CHECKS.md; expected accounts with provider, label, optional home.', file=sys.stderr)
+        except (OSError, ValueError) as failure:
+            # Don't echo a configuration's content or provider diagnostics: only this tool's own reason.
+            reason = (': ' + str(failure)) if isinstance(failure, ValueError) and not isinstance(failure, json.JSONDecodeError) else ''
+            print('Configuration unavailable or invalid: ' + str(path) + broker_accounts.tilde_note(path) + reason
+                  + '. See docs/PROVIDER-CHECKS.md; expected accounts with provider, label, optional home.'
+                  # The fix is the run without the typed configuration: the default one if usable, else (an
+                  # invalid default set aside first) the broker's sources.
+                  + ' Fix: ' + usable_fix(args, instance, root), file=sys.stderr)
             return 2
         print(f'config: {shown(path)}', flush=True)
     else:
@@ -572,8 +623,13 @@ def main(argv=None):
         for name in skipped:
             print(f'skipped broker source {name!r}: provider not inferable (name it codex-<x> or claude-<x>)', flush=True)
         if not accounts:
-            print(f'No config ({shown(path)}) and no broker sources under {shown(root)}. '
-                  f'See docs/PROVIDER-CHECKS.md.', file=sys.stderr)
+            literal = broker_accounts.tilde_note(root)
+            print(f'No config ({shown(path)}) and no broker sources under {root if literal else shown(root)}' + literal
+                  + '. See docs/PROVIDER-CHECKS.md.'
+                  # A literal `~` root is retried at Baton's default root, by its full path; any other root is
+                  # given its first account, then the same run.
+                  + (' Fix (the default root, by full path): ' + usable_fix(args, instance, broker_accounts.default_root(), typed_root=True)
+                     if literal else ' Fix: ' + usable_fix(args, instance, root)), file=sys.stderr)
             return 2
         print(f'no config: discovered {len(accounts)} broker sources under {shown(root)}', flush=True)
     # Job 043: a broker source is never checked live; an entry without a mode is

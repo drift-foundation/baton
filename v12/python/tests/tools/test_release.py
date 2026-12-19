@@ -14,6 +14,7 @@ import json
 import os
 import re
 from pathlib import Path
+import shlex
 import shutil
 import sys
 import tarfile
@@ -31,6 +32,9 @@ from tests.tools import release_fixture  # noqa: E402
 JUST = "just --justfile " + str(_DISTRIBUTION.parent / "justfile") + " "
 
 Fixture = release_fixture.Fixture
+# 07J: fixture data -- example versions a fixture repository writes into its own VERSION (never the real one).
+V, V2, V3 = release_fixture.EXAMPLES
+RC1, RC13 = release_fixture.HISTORY
 
 
 class ABuildLandsInStaged(Fixture):
@@ -98,7 +102,7 @@ class ABuildLandsInStaged(Fixture):
             return original(argv, **kw)
         previous = os.umask(0o002)
         try:
-            release.release("12.0.0-rc.1", base=self.base, repository=self.repository, stream=self.stream,
+            release.release(base=self.base, repository=self.repository, stream=self.stream,
                             run=observing)
             self.assertEqual(os.umask(0o002), 0o002)             # restored afterwards
         finally:
@@ -220,7 +224,7 @@ class TheBuildShipsWorkerImages(Fixture):
         with self.assertRaises(release.ReleaseRefusal) as refused:
             self.release(images=False)
         self.assertIn("commit " + commit[:8] + " predates the worker-context (04T)", str(refused.exception))
-        self.assertFalse((self.base / "releases" / "12.0.0-rc.1").exists())
+        self.assertFalse((self.base / "releases" / V).exists())
 
     def test_a_staged_build_without_a_context_is_rebuilt_before_a_release(self):
         """A staged build from before 04T has no worker-context; a release cannot ship it."""
@@ -290,7 +294,7 @@ class TestAllEvidence(Fixture):
         with self.assertRaises(release.ReleaseRefusal) as refused:
             self.record(self.run_suite(drift=True))
         self.assertIn("source changed during the run", str(refused.exception))
-        self.assertIn(JUST + "release <version> --retest", str(refused.exception))
+        self.assertIn(JUST + "release --retest", str(refused.exception))
 
     def test_a_failed_group_or_a_skip_outside_optional_skips_is_not_green(self):
         self.assertIsNone(self.record(self.run_suite(fail="beta")))
@@ -331,27 +335,27 @@ class TestAllEvidence(Fixture):
 
 
 class OneReleaseCommand(Fixture):
-    """`just release <version>`: refuse unless clean main, test-all (or reuse), build, certify, print the tag."""
+    """`just release` (no version; v12/python/VERSION): refuse unless clean main, test-all (or reuse), build, certify, print the tag."""
 
     def test_the_release_directory_holds_archive_manifest_evidence_and_sums(self):
         target = self.release()
-        archive = "baton-12.0.0-rc.1-linux-x86_64.tar.gz"
+        archive = "baton-" + V + "-linux-x86_64.tar.gz"
         self.assertEqual(sorted(p.name for p in target.iterdir()),
                          sorted([archive, "MANIFEST.json", "SHA256SUMS", "evidence.json"]))
         self.assertEqual(sorted(release.verify_sums(target)), sorted([archive, "MANIFEST.json", "evidence.json"]))
         manifest = json.loads((target / "MANIFEST.json").read_text())
         self.assertEqual((manifest["version"], manifest["commit"], manifest["tree"]),
-                         ("12.0.0-rc.1", self.commit, self.tree))
+                         (V, self.commit, self.tree))
         self.assertEqual(manifest["broker_contract_version"], 2)
         self.assertEqual(manifest["store_schema_versions"], release_fixture.SCHEMAS)
         self.assertEqual(sorted(manifest["worker_images"]), ["claude", "codex"])
         self.assertEqual(manifest["certifying_evidence"]["tree"], self.tree)
         self.assertEqual(sorted(manifest["certifying_evidence"]["groups"]), ["alpha", "beta"])
-        self.assertEqual(manifest["identity"]["release"], "12.0.0-rc.1")
+        self.assertEqual(manifest["identity"]["release"], V)
         # Read-only on disk.
         self.assertEqual(target.stat().st_mode & 0o777, 0o555)
         self.assertEqual((target / archive).stat().st_mode & 0o777, 0o444)
-        self.assertEqual(os.readlink(self.base / "releases" / "current"), "12.0.0-rc.1")
+        self.assertEqual(os.readlink(self.base / "releases" / "current"), V)
         # The archive: distro/, worker-context/ and INSTALL.md (04T), sorted, fixed
         # mtimes, no owners, labelled.
         with tarfile.open(target / archive) as held:
@@ -370,9 +374,9 @@ class OneReleaseCommand(Fixture):
             self.assertEqual({(m.uid, m.gid, m.uname, m.gname) for m in members}, {(0, 0, "", "")})
             self.assertTrue(held.getmember("distro/_internal/lib-link.so").issym())
             label = json.loads(held.extractfile("distro/release.json").read())
-        self.assertEqual(release_label.stated(label), "12.0.0-rc.1")
+        self.assertEqual(release_label.stated(label), V)
         out = self.stream.getvalue()
-        self.assertIn("tag it (owner): git -C " + str(self.repository) + " tag -a v12.0.0-rc.1 " + self.commit, out)
+        self.assertIn("tag it (owner): git -C " + str(self.repository) + " tag -a v" + V + " " + self.commit, out)
         # Printed, never run.
         self.assertFalse([c for c in self.run.calls if "tag" in c])
         self.assertEqual(release_fixture.git(self.repository, "tag"), "")
@@ -390,30 +394,58 @@ class OneReleaseCommand(Fixture):
         with self.assertRaises(release.ReleaseRefusal) as refused:
             self.release()
         self.assertIn("not green", str(refused.exception))
-        self.assertFalse((self.base / "releases" / "12.0.0-rc.1").exists())
+        self.assertFalse((self.base / "releases" / V).exists())
         self.assertFalse([c for c in self.run.calls if c[0] == "just" and "build" in c])
 
     def test_a_skip_outside_optional_skips_is_not_released(self):
         self.run.suite["skip"] = "tests.beta.test_b.C.test_two"
         with self.assertRaises(release.ReleaseRefusal):
             self.release()
-        self.assertFalse((self.base / "releases" / "12.0.0-rc.1").exists())
+        self.assertFalse((self.base / "releases" / V).exists())
+
+    def again_elsewhere(self, **operands):
+        """07J: one commit has one version (its VERSION file), so the same release is made again in another
+        root holding this root's staged builds and evidence -- what reuse is for."""
+        other = self.top / ("other-root-%d" % len(list(self.top.glob("other-root-*"))))
+        shutil.copytree(self.base / "staged", other / "staged", symlinks=True)
+        shutil.copytree(self.base / "evidence", other / "evidence", symlinks=True)
+        stream = io.StringIO()
+        return release.release(base=other, repository=self.repository, stream=stream,
+                               run=self.run, **operands), stream.getvalue()
 
     def test_existing_green_evidence_is_reused_and_retest_reruns(self):
-        self.release("12.0.0-rc.1")
-        self.release("12.0.0-rc.2")
+        self.release()
+        _, said = self.again_elsewhere()
         self.assertEqual(self.run.test_runs, 1)
-        self.assertIn("reusing  green test-all evidence", self.stream.getvalue())
-        self.assertIn("reusing  staged build", self.stream.getvalue())
-        self.release("12.0.0-rc.3", retest=True)
+        self.assertIn("reusing  green test-all evidence", said)
+        self.assertIn("reusing  staged build", said)
+        self.again_elsewhere(retest=True)
         self.assertEqual(self.run.test_runs, 2)
 
+    def test_a_staged_build_that_embeds_another_version_is_not_reused(self):
+        """07J: a build that predates VERSION (or embeds another) would print the wrong --version, so it is
+        rebuilt; and a build that still does not embed the release's version refuses with the fix."""
+        import datetime
+        self.run.embedded = lambda commit: None              # a pre-07J build of this very commit
+        old = self.build(now=lambda: datetime.datetime(2026, 12, 1, tzinfo=datetime.timezone.utc)).name
+        del self.run.embedded
+        target = self.release()
+        self.assertNotIn("reusing  staged build", self.stream.getvalue())
+        self.assertNotEqual(json.loads((target / "MANIFEST.json").read_text())["staged_build"], old)
+        self.bump(V2)
+        self.run.embedded = lambda commit: V3
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.release()
+        self.assertIn("embeds version %r, not %r" % (V3, V2), str(refused.exception))
+        self.assertIn(JUST + "build <sha>", str(refused.exception))
+        self.assertFalse((self.base / "releases" / V2).exists())
+
     def test_changed_evidence_logs_force_a_rerun(self):
-        self.release("12.0.0-rc.1")
+        self.release()
         held = json.loads((self.base / "evidence" / (self.tree + ".json")).read_text())
         Path(held["log"]["file"]).chmod(0o644)
         Path(held["log"]["file"]).write_text("edited")
-        self.release("12.0.0-rc.2")
+        self.again_elsewhere()
         self.assertEqual(self.run.test_runs, 2)
 
     def test_a_dirty_tree_is_refused_before_tests_start(self):
@@ -431,48 +463,162 @@ class OneReleaseCommand(Fixture):
         self.assertEqual(self.run.test_runs, 0)
 
     def test_identical_inputs_give_identical_archives(self):
-        first = self.release("12.0.0-rc.1")
-        second = self.release("12.0.0-rc.2")
+        first = self.release()
         archive = "baton-%s-linux-x86_64.tar.gz"
-        self.assertNotEqual((first / (archive % "12.0.0-rc.1")).read_bytes(),
-                            (second / (archive % "12.0.0-rc.2")).read_bytes())          # the label differs
-        third_root = self.top / "other-root"
-        shutil.copytree(self.base / "staged", third_root / "staged", symlinks=True)
-        shutil.copytree(self.base / "evidence", third_root / "evidence", symlinks=True)
-        again = release.release("12.0.0-rc.1", base=third_root, repository=self.repository,
-                                stream=io.StringIO(), run=self.run)
-        self.assertEqual((again / (archive % "12.0.0-rc.1")).read_bytes(),
-                         (first / (archive % "12.0.0-rc.1")).read_bytes())
+        again, _ = self.again_elsewhere()
+        self.assertEqual((again / (archive % V)).read_bytes(), (first / (archive % V)).read_bytes())
         self.assertEqual((again / "MANIFEST.json").read_bytes(), (first / "MANIFEST.json").read_bytes())
 
-    def test_a_malformed_version_is_refused_with_an_example(self):
+    def test_a_typed_version_is_refused_the_version_comes_from_VERSION(self):
+        """07J (owner 2026-12-19 10:25): `just release` takes NO version. Any leading non-flag word -- a
+        version, an rc name, garbage -- and an unreadable one such as `-1.0.0` refuse before anything runs."""
+        import contextlib
+        typed = ["release", "--repository", str(self.repository)]
+        for words in ([V], [V2], [RC13], ["12.0.0-rc.99"], ["v12"], [V, "--retest"], ["-1.0.0"], ["--bogus"]):
+            caught = io.StringIO()
+            with contextlib.redirect_stderr(caught):
+                code = release.main(["--root", str(self.base)] + typed + words, stream=io.StringIO(), run=self.run)
+            said = caught.getvalue()
+            self.assertEqual(code, 2, words)
+            self.assertIn("the version comes from v12/python/VERSION; edit it and commit, then run " + JUST + "release\n",
+                          said, words)
+            self.assertNotIn("usage:", said)
+        self.assertEqual(self.run.test_runs, 0)
+        self.assertFalse((self.base / "releases").exists())
+
+    def test_it_says_which_version_it_releases_before_anything_runs(self):
+        """07J: `releasing <version> from <commit>` is the first line, read from the commit's VERSION."""
+        stream = io.StringIO()
+        self.assertEqual(release.main(["--root", str(self.base), "release", "--repository", str(self.repository)],
+                                      stream=stream, run=self.run), 0)
+        self.assertEqual(stream.getvalue().splitlines()[0], "releasing " + V + " from " + self.commit + " (first release)")
+        self.assertTrue((self.base / "releases" / V).is_dir())
+        for numeric in ("12.0.0", V, V2, V3):
+            self.assertIsNotNone(release.NEW.fullmatch(numeric), numeric)
+        for history in (RC1, RC13):                     # readable and ordered as history, never cut
+            self.assertIsNone(release.NEW.fullmatch(history))
+            self.assertIsNotNone(release.version_key(history))
+
+    def test_the_first_line_names_the_newest_existing_release_and_never_judges_the_jump(self):
+        """07J item 5 (owner 10:30, 10:32): `(newest release: <highest in the root>)`, history included; a jump
+        ahead -- or a number below the newest -- is displayed, never refused or warned about."""
+        self.seed_history(RC13)
+        self.release()
+        self.assertIn("releasing " + V + " from " + self.commit + " (newest release: " + RC13 + ")\n", self.stream.getvalue())
+        jump = "12.%d.0" % (int(V3.split(".")[1]) + 5)            # far ahead: skipped numbers are allowed
+        self.bump(jump)
+        self.stream = io.StringIO()
+        target = self.release()
+        said = self.stream.getvalue()
+        self.assertEqual(said.splitlines()[0], "releasing " + jump + " from " + self.commit + " (newest release: " + V + ")")
+        self.assertEqual(target, self.base / "releases" / jump)
+        self.assertNotIn("warn", said.lower())
+        self.bump(V2)                                    # below the newest: still only displayed
+        self.stream = io.StringIO()
+        self.release()
+        self.assertEqual(self.stream.getvalue().splitlines()[0],
+                         "releasing " + V2 + " from " + self.commit + " (newest release: " + jump + ")")
+
+    def test_the_version_is_the_commit_s_VERSION_file(self):
+        """07J: the release is v12/python/VERSION at the released commit (one line, final newline optional);
+        a malformed, rc or missing file refuses, naming the fix, before tests start."""
+        for content in ("13.14.0\n", V + " \n", V + "\n\n", "\n", "", V + "-beta.1\n", RC13 + "\n", "0" + V + "\n",
+                        V + "\n" + V2 + "\n"):
+            (self.repository / "v12" / "python" / "VERSION").write_text(content)
+            release_fixture.git(self.repository, "commit", "--quiet", "--allow-empty", "-am", "bad version")
+            head = release_fixture.git(self.repository, "rev-parse", "HEAD")
+            with self.assertRaises(release.ReleaseRefusal) as refused:
+                self.release()
+            said = str(refused.exception)
+            self.assertIn("commit " + head[:12] + " has v12/python/VERSION " + repr(content) + ", which is not one line "
+                          "12.<release>.<patch>", said)
+            self.assertTrue(said.endswith("commit it on main, and rerun " + JUST + "release"), said)
+        release_fixture.git(self.repository, "rm", "--quiet", "v12/python/VERSION")
+        release_fixture.git(self.repository, "commit", "--quiet", "-m", "no version")
         with self.assertRaises(release.ReleaseRefusal) as refused:
-            self.release("v12")
-        self.assertIn(JUST + "release 12.0.0-rc.1", str(refused.exception))
+            self.release()
+        self.assertIn("has no v12/python/VERSION", str(refused.exception))
+        self.assertEqual(self.run.test_runs, 0)
+        self.assertFalse((self.base / "releases").exists())
+
+    def test_a_version_file_without_a_final_newline_releases_its_whole_number(self):
+        """07J V4 (review r2 concern): one rule -- `build_stamp.one_line` -- so the last digit is never dropped."""
+        from tools import build_stamp
+        (self.repository / "v12" / "python" / "VERSION").write_text(V2)
+        release_fixture.git(self.repository, "commit", "--quiet", "-am", "no final newline")
+        self.commit = release_fixture.git(self.repository, "rev-parse", "HEAD")
+        target = self.release()
+        self.assertEqual(json.loads((target / "MANIFEST.json").read_text())["identity"]["build_stamp"]["version"], V2)
+        for text, line in ((V2, V2), (V2 + "\n", V2), (V2 + "\n\n", None), ("", None), (None, None), (V2 + "\r\n", None)):
+            self.assertEqual(build_stamp.one_line(text), line, repr(text))
+
+    def test_new_releases_are_recorded_exactly_beside_seeded_rc_history(self):
+        """07J (owner 2026-12-19): 12.<release>.<patch>, each from its commit's VERSION; a re-cut bumps the
+        patch. rc releases made before are SEEDED as history: listed, ordered first, never renamed."""
+        for history in (RC1, RC13):
+            self.seed_history(history)
+        made = {}
+        made[V] = (self.release(), self.commit)
+        self.bump(V2)
+        made[V2] = (self.release(), self.commit)
+        for name, (target, commit) in made.items():
+            self.assertEqual(target, self.base / "releases" / name)
+            manifest = json.loads((target / "MANIFEST.json").read_text())
+            self.assertEqual((manifest["version"], manifest["identity"]["release"], manifest["commit"]), (name, name, commit))
+            self.assertEqual(manifest["identity"]["build_stamp"]["version"], name)
+            self.assertEqual(manifest["archive"], "baton-" + name + "-linux-x86_64.tar.gz")
+            with tarfile.open(target / manifest["archive"]) as held:
+                label = json.loads(held.extractfile("distro/release.json").read())
+            self.assertEqual(release_label.stated(label), name)
+            self.assertIn("tag -a v" + name + " " + commit, self.stream.getvalue())
+        self.assertEqual(os.readlink(self.base / "releases" / "current"), V2)
+        self.assertEqual([one for one, _ in release.releases_in(self.base)], [RC1, RC13, V, V2])
+        self.assertEqual(sorted(p.name for p in (self.base / "releases").iterdir()), sorted([RC1, RC13, V, V2, "current"]))
+        self.assertLess(release.version_key(RC13), release.version_key("12.0.0"))
+        self.assertLess(release.version_key(V), release.version_key(V2))
+        self.assertLess(release.version_key(V2), release.version_key(V3))
+        # 07J item 2: no literal that a VERSION bump could make current -- derived from the fixture table.
+        self.assertLess(release.version_key(V3), release.version_key("12.%d.0" % (int(V3.split(".")[1]) * 10)))
+
+    def test_a_new_rc_cut_is_refused_beside_rc_history(self):
+        """07J V1: with rc releases on disk, an rc VERSION still cannot cut a new one."""
+        self.seed_history(RC13)
+        self.bump("12.0.0-rc.14")
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.release()
+        self.assertIn("there are no more rc releases", str(refused.exception))
+        self.assertEqual(sorted(p.name for p in (self.base / "releases").iterdir()), [RC13])
+        self.assertEqual(self.run.test_runs, 0)
 
     def test_a_version_is_cut_once(self):
         self.release()
-        self.assertEqual(self.release(), self.base / "releases" / "12.0.0-rc.1")      # same commit: a repeat
+        self.assertEqual(self.release(), self.base / "releases" / V)      # same commit: a repeat
         (self.repository / "next.txt").write_text("x")
         release_fixture.git(self.repository, "add", "-A")
         release_fixture.git(self.repository, "commit", "--quiet", "-m", "next")
         with self.assertRaises(release.ReleaseRefusal) as refused:
             self.release()
-        self.assertIn(JUST + "release <next-version>", str(refused.exception))
+        said = str(refused.exception)
+        self.assertIn("a version is cut once. Edit v12/python/VERSION to the next version (12.<release>.<patch>; a "
+                      "re-cut bumps the patch), commit it on main, then run " + JUST + "release", said)
+        self.assertTrue(said.endswith(JUST + "release"), said)
 
     def test_current_points_at_the_highest_version(self):
-        self.release("12.0.0")
-        self.release("12.0.0-rc.1")
-        self.assertEqual(os.readlink(self.base / "releases" / "current"), "12.0.0")
+        self.seed_history(RC13)
+        self.bump(V2)
+        self.release()
+        self.bump(V)                                    # a lower number cut later does not move `current`
+        self.release()
+        self.assertEqual(os.readlink(self.base / "releases" / "current"), V2)
         self.assertLess(release.version_key("12.0.0-rc.9"), release.version_key("12.0.0"))
         self.assertLess(release.version_key("12.0.0-rc.2"), release.version_key("12.0.0-rc.10"))
 
-    def test_the_command_line_takes_one_version(self):
+    def test_the_command_line_takes_no_version(self):
         stream = io.StringIO()
-        code = release.main(["--root", str(self.base), "release", "12.0.0-rc.1", "--repository",
+        code = release.main(["--root", str(self.base), "release", "--repository",
                              str(self.repository)], stream=stream, run=self.run)
         self.assertEqual(code, 0)
-        self.assertIn("tag -a v12.0.0-rc.1 " + self.commit, stream.getvalue())
+        self.assertIn("tag -a v" + V + " " + self.commit, stream.getvalue())
 
 
 class TheReleaseIsSelfContained(Fixture):
@@ -481,7 +627,7 @@ class TheReleaseIsSelfContained(Fixture):
     with links rewritten to its own layout; certification refuses a shipped
     page whose link leaves the archive or that names a host or source path."""
 
-    ARCHIVE = "baton-12.0.0-rc.1-linux-x86_64.tar.gz"
+    ARCHIVE = "baton-" + V + "-linux-x86_64.tar.gz"
 
     def unpacked(self, target):
         into = self.top / "unpacked"
@@ -546,7 +692,7 @@ class TheReleaseIsSelfContained(Fixture):
         self.assertIn("docs/EFFECTIVE-BATON.md:", said)
         self.assertIn("(source-tree-only/v12/docs/STACK.md) does not resolve to a file inside the release", said)
         self.assertIn("SHIPPED_DOCS", said)
-        self.assertFalse((self.base / "releases" / "12.0.0-rc.1").exists())
+        self.assertFalse((self.base / "releases" / V).exists())
 
     def test_a_doc_naming_a_home_path_refuses(self):
         self.change("v12/docs/BROKER-ACCOUNTS.md", "\nThe root is /home/someone/.config/baton/broker.\n")
@@ -555,7 +701,7 @@ class TheReleaseIsSelfContained(Fixture):
         said = str(refused.exception)
         self.assertIn("docs/BROKER-ACCOUNTS.md:", said)
         self.assertIn("names a home directory path ('/home/')", said)
-        self.assertFalse((self.base / "releases" / "12.0.0-rc.1").exists())
+        self.assertFalse((self.base / "releases" / V).exists())
 
     def test_source_tree_phrases_are_named(self):
         for line, what in (("cd ~/src/baton", "a source directory path"),
@@ -620,7 +766,7 @@ class TheListing(Fixture):
         self.instance("other-team", channel="release", homes=homes,
                       schemas=dict(release_fixture.SCHEMAS, job_store=99))
         found = release.listing(base=self.base, environ={release.INSTANCES_ENV: str(homes)})
-        self.assertEqual([r["version"] for r in found["releases"]], ["12.0.0-rc.1"])
+        self.assertEqual([r["version"] for r in found["releases"]], [V])
         self.assertEqual(len(found["staged"]), 1)
         # 061 review r3: a staged row says when it was built and which stores it serves, from its own BUILD.json
         # (`built_at`; it was read as `created_at`, which no build record has, and the stores were dropped).
@@ -632,9 +778,9 @@ class TheListing(Fixture):
         self.assertEqual(rows["acme"]["channel"], "dev")
         self.assertEqual(rows["acme"]["directory"], "acme")
         self.assertNotIn("current", rows["acme"])
-        self.assertEqual(rows["acme"]["compatibility"], {"12.0.0-rc.1": "ok"})
+        self.assertEqual(rows["acme"]["compatibility"], {V: "ok"})
         self.assertEqual(rows["other-team"]["channel"], "release")
-        self.assertEqual(rows["other-team"]["compatibility"], {"12.0.0-rc.1": "too-old"})
+        self.assertEqual(rows["other-team"]["compatibility"], {V: "too-old"})
         self.assertTrue(rows["acme"]["runs"].startswith("dev build"))
         self.assertEqual(found["retired_links"], [])
         self.assertEqual(rows["acme"]["project"], "acme")
@@ -824,6 +970,304 @@ class TheIdentityLabel(unittest.TestCase):
         self.assertEqual(broker_contract.BROKER_CONTRACT_VERSION, 2)
         checkout = Path(__file__).resolve().parents[4]
         self.assertEqual(release.declared(checkout)[1], broker_contract.BROKER_CONTRACT_VERSION)
+
+
+ENTRY = _DISTRIBUTION / "tools" / "typed-paths.bash"
+# The path variables the recipes' entry resolves, read from the entry itself.
+def path_variables():
+    """The variables the entry resolves, read when a test runs (never at import: a negative control without the
+    entry script still imports this module and fails its tests, not the loader)."""
+    return frozenset(re.search(r"for baton_name in ([^;]*);", ENTRY.read_text()).group(1).replace("\\\n", " ").split())
+
+
+class TheRecipesPassOperandsAsWords(unittest.TestCase):
+    """06I: every recipe of v12/justfile and v12/python/justfile hands its operands to its script as arguments, never
+    as text of its source, so `$(...)` or a backtick in one runs nothing; a relative path is resolved once, where the
+    command was typed. THE REAL RECIPES run through `just`. `python3`, `docker`, the prepared interpreter and
+    pyinstaller are stand-ins that record their argv (the first also names the prepared one); nothing is built,
+    tested, released or installed."""
+
+    EVIL = "x$(touch $PWNED)y`touch $PWNED`z"
+    TOP = _DISTRIBUTION.parent / "justfile"
+    PYTHON = _DISTRIBUTION / "justfile"
+
+    def setUp(self):
+        import subprocess
+        import tempfile
+        self.subprocess = subprocess
+        self.just = shutil.which("just")
+        if self.just is None:
+            raise AssertionError("`just` is not on PATH; this case runs the recipes themselves.")
+        # Disk-backed and outside /tmp: `test-all` refuses a LOG under /tmp, and these cases follow it there.
+        temp = tempfile.TemporaryDirectory(prefix="v12-recipes-", dir="/var/tmp")
+        self.addCleanup(temp.cleanup)
+        self.top = Path(temp.name)
+        self.typed = self.top / "typed"
+        self.typed.mkdir()
+        self.pwned, self.recorded = self.top / "pwned", self.top / "recorded.jsonl"
+        shadow, venv = self.top / "shadow", self.top / "venv" / "bin"
+        shadow.mkdir()
+        venv.mkdir(parents=True)
+        recorder = ("#!" + sys.executable + " -I\nimport json, os, sys\n"
+                    "if sys.argv[1:4] == ['-m', 'tools.environment', 'interpreter']:\n"
+                    "    if os.environ.get('BATON_V12_VENV'):\n"
+                    "        with open(os.environ['RECORDED'], 'a') as out:\n"
+                    "            out.write(json.dumps(['ENV', os.environ['BATON_V12_VENV']]) + '\\n')\n"
+                    "    print(" + repr(str(venv / "python")) + ")\n    raise SystemExit(0)\n"
+                    "with open(os.environ['RECORDED'], 'a') as out:\n"
+                    "    out.write(json.dumps([os.getcwd(), os.path.basename(sys.argv[0])] + sys.argv[1:]) + '\\n')\n")
+        for place in (venv / "python", venv / "pyinstaller", shadow / "python3", shadow / "docker"):
+            place.write_text(recorder)
+            place.chmod(0o755)
+        # THE DOCUMENTED CONFIGURATION MAY BE EXPORTED (a ledger in BATON_V12_TEST_SUMMARY, a venv, roots): every path
+        # variable the recipes resolve, and PY, is cleared, so a case sees exactly what it sets.
+        ambient = {name: value for name, value in os.environ.items() if name not in path_variables() | {"PY", "BATON_INSTANCES_ROOT"}}
+        self.environ = {**ambient, "PATH": str(shadow) + ":" + os.environ.get("PATH", ""), "PWNED": str(self.pwned),
+                        "RECORDED": str(self.recorded), "BATON_W32577_IMAGE_DIGEST": "sha256:" + "0" * 64,
+                        "BATON_V12_STACK_DISTRO": str(self.top / "distro"), "BATON_INSTANCES_ROOT": str(self.top / "homes")}
+
+    def run_recipe(self, *words, justfile=TOP, ok=True):
+        for left in (self.pwned, self.recorded):                # each recipe is judged on its own run
+            if left.exists():
+                left.unlink()
+        done = self.subprocess.run([self.just, "--justfile", str(justfile), *words], cwd=str(self.typed), env=self.environ,
+                                   capture_output=True, text=True, timeout=120)
+        if ok:
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertFalse(self.pwned.exists(), "an operand ran as shell source: " + repr(words))
+        calls = [json.loads(line) for line in self.recorded.read_text().splitlines()] if self.recorded.exists() else []
+        if self.recorded.exists():
+            self.recorded.unlink()
+        return calls
+
+    @classmethod
+    def recipes(cls, justfile):
+        import subprocess
+        dumped = json.loads(subprocess.run([shutil.which("just") or "just", "--justfile", str(justfile), "--dump", "--dump-format",
+                                            "json"], capture_output=True, text=True, check=True, timeout=60).stdout)
+        return dumped
+
+    # Every recipe that takes an operand, each operand given the hostile word (or a word the recipe must see first).
+    HOSTILE = {
+        TOP: {"promote": [EVIL], "provider-checks": [EVIL], "broker-accounts": [EVIL], "test": [EVIL, EVIL],
+              "test-one": [EVIL, EVIL], "test-group": [EVIL, EVIL, EVIL], "test-all": [EVIL, EVIL], "setup": [EVIL],
+              "build": [EVIL], "release": [EVIL, "--repository", EVIL], "deploy": [EVIL, EVIL], "instance": [EVIL],
+              "batch-evidence": [EVIL, EVIL], "channel": [EVIL, EVIL], "bootstrap": [EVIL, EVIL, EVIL, EVIL],
+              "test-bootstrap": [EVIL], "start": [EVIL], "stop": [EVIL], "status": [EVIL], "monitor": [EVIL, EVIL]},
+        PYTHON: {"parallel-test": [EVIL], "parallel-gate": [EVIL], "test-group": [EVIL, EVIL, EVIL], "test-one": [EVIL, EVIL],
+                 "test-all": [EVIL, EVIL]},
+    }
+    # Every overridable variable (`just NAME=...`), with every recipe that consumes it -- in its body or through a
+    # nested `just` it hands the value to.
+    OVERRIDES = {TOP: {}, PYTHON: {"PY": {"version", "test", "build", "parallel-test", "parallel-gate"}}}
+    # These stop at a stand-in's empty answer or at a refusal, after the operand has been handed on.
+    MAY_FAIL = {"provider-checks", "broker-accounts", "parallel-gate", "deploy", "instance", "channel", "bootstrap",
+                "start", "stop", "status", "monitor", "promote"}
+    # The retired recipes take *ARGS and use none of them.
+    UNUSED = {"provider-checks", "broker-accounts", "promote"}
+
+    @staticmethod
+    def text(recipe):
+        return "".join(fragment for line in recipe["body"] for fragment in line if isinstance(fragment, str))
+
+    def test_every_operand_taking_recipe_and_every_override_is_in_the_hostile_tables(self):
+        for justfile, table in self.HOSTILE.items():
+            dumped = self.recipes(justfile)
+            taking = {name for name, recipe in dumped["recipes"].items() if recipe["parameters"]}
+            self.assertEqual(taking, set(table), justfile)
+            self.assertEqual(set(dumped["assignments"]), set(self.OVERRIDES[justfile]), justfile)
+            for name in dumped["assignments"]:
+                consumers = {recipe for recipe, held in dumped["recipes"].items() if "$" + name in self.text(held)}
+                self.assertEqual(consumers, self.OVERRIDES[justfile][name], (justfile, name))
+
+    def py_recorder(self, place):
+        place.parent.mkdir(parents=True, exist_ok=True)
+        place.write_text("#!" + sys.executable + " -I\nimport json, os, sys\nwith open(os.environ['RECORDED'], 'a') as out:\n"
+                         "    out.write(json.dumps(['PY', sys.argv[0]] + sys.argv[1:]) + '\\n')\n")
+        place.chmod(0o755)
+        return os.path.join(os.path.realpath(place.parent), place.name)
+
+    def test_a_hostile_relative_override_runs_nothing_and_is_the_interpreter_every_consumer_uses(self):
+        """PY=<a relative path whose directory is shell syntax>: nothing runs, and every consumer -- the nested runs
+        `parallel-gate` starts included -- uses THAT interpreter, resolved where the command was typed."""
+        used = self.py_recorder(self.typed / self.EVIL / "python")
+        for recipe in sorted(self.OVERRIDES[self.PYTHON]["PY"]):
+            with self.subTest(recipe=recipe):
+                calls = self.run_recipe("PY=" + self.EVIL + "/python", recipe, justfile=self.PYTHON, ok=recipe in ("version", "test", "parallel-test"))
+                interpreted = [call for call in calls if call[0] == "PY"]
+                self.assertTrue(interpreted, calls)
+                self.assertEqual({call[1] for call in interpreted}, {used}, calls)
+                if recipe == "parallel-gate":     # version, then the nested parallel-test and build, each on PY
+                    self.assertEqual([call[2] for call in interpreted][:3], ["-", "tools/parallel_test.py", "-m"], calls)
+
+    def test_shell_syntax_in_any_operand_of_any_recipe_runs_nothing_and_arrives_as_typed(self):
+        for justfile, table in self.HOSTILE.items():
+            for recipe, operands in table.items():
+                with self.subTest(justfile=justfile.parent.name, recipe=recipe):
+                    calls = self.run_recipe(recipe, *operands, justfile=justfile, ok=recipe not in self.MAY_FAIL)
+                    if recipe not in self.UNUSED:
+                        self.assertTrue(any(self.EVIL in word for call in calls for word in call), calls)
+        # And an override of python/justfile's PY is one word too, for every recipe that consumes it.
+        for recipe in sorted(self.OVERRIDES[self.PYTHON]["PY"]):
+            with self.subTest(override="PY", recipe=recipe):
+                self.run_recipe("PY=" + self.EVIL, recipe, justfile=self.PYTHON, ok=False)
+
+    def test_build_release_and_evidence_hand_on_exactly_the_typed_words(self):
+        python, where = str(_DISTRIBUTION), str(self.typed)
+        self.assertEqual(self.run_recipe("build", self.EVIL)[-1],
+                         [python, "pyinstaller", "--noconfirm", "--clean", "--distpath", str(self.typed / self.EVIL / "out"),
+                          "--workpath", str(self.typed / self.EVIL / "work"), "packaging/stack.spec"])
+        self.assertEqual(self.run_recipe("release", self.EVIL, "--repository", self.EVIL),
+                         [[python, "python", "-m", "tools.release", "release", "--where", where, self.EVIL, "--repository", self.EVIL]])
+        self.assertEqual(self.run_recipe("batch-evidence", self.EVIL, "`touch $PWNED`"),
+                         [[python, "python", "-m", "tools.release", "evidence", "--where", where, "--",
+                           str(self.typed / self.EVIL), str(self.typed / "`touch $PWNED`")]])
+
+    def test_a_relative_path_resolves_from_where_the_command_was_typed(self):
+        python, where = str(_DISTRIBUTION), str(self.typed)
+        self.assertEqual(self.run_recipe("batch-evidence", "logs/test-all.log", "../checkout"),
+                         [[python, "python", "-m", "tools.release", "evidence", "--where", where, "--",
+                           str(self.typed / "logs" / "test-all.log"), str(self.top / "checkout")]])
+        self.assertEqual(self.run_recipe("build", "bundle")[-1][4:8],
+                         ["--distpath", str(self.typed / "bundle" / "out"), "--workpath", str(self.typed / "bundle" / "work")])
+        # Without OUT the bundle lands where `bootstrap` and `test-packaging` read it.
+        self.assertEqual(self.run_recipe("build")[-1][4:6], ["--distpath", str(_DISTRIBUTION / "build" / "out")])
+        # A commit is built from staged; an existing directory of that name where it was typed is a path.
+        self.assertEqual(self.run_recipe("build", "abc1234"),
+                         [[python, "python", "-m", "tools.release", "build", "--where", where, "abc1234"]])
+        (self.typed / "abc1234").mkdir()
+        self.assertEqual(self.run_recipe("build", "abc1234")[-1][4:6], ["--distpath", str(self.typed / "abc1234" / "out")])
+        # The test recipes: LOG, SUMMARY and ROOT where typed, through either justfile.
+        log = str(self.typed / "ev" / "run.log")
+        for justfile, words in ((self.TOP, ("test", "ev/run.log")), (self.TOP, ("test-all", "ev/run.log", "3")),
+                                (self.PYTHON, ("test-all", "ev/run.log", "3"))):
+            with self.subTest(justfile=justfile.parent.name, words=words):
+                runner = [call for call in self.run_recipe(*words, justfile=justfile) if "tools/parallel_test.py" in call]
+                self.assertEqual(runner[0][runner[0].index("--summary") + 1], str(self.typed / "ev" / "run.summary.json"))
+                self.assertTrue((self.typed / "ev" / "run.log").is_file(), log)
+        for justfile in (self.TOP, self.PYTHON):
+            runner = self.run_recipe("test-group", "tools", "2", "s/sum.json", justfile=justfile)[-1]
+            self.assertEqual(runner[2:], ["tools/parallel_test.py", "--group", "tools", "--account", "--keep-going",
+                                          "--jobs", "2", "--summary", str(self.typed / "s" / "sum.json")])
+        self.assertIn(["--chosen=" + str(self.typed / "scratch-root")],
+                      [call[-1:] for call in self.run_recipe("test-bootstrap", "scratch-root") if call[1] == "python3"])
+        self.assertEqual(self.run_recipe("setup", "venv/bin/../bin/python3.13")[-1][2:],
+                         ["-m", "tools.environment", "--python=" + str(self.typed / "venv" / "bin" / "python3.13"), "setup"])
+        self.assertEqual(self.run_recipe("setup")[-1][2:], ["-m", "tools.environment", "--python=python3", "setup"])
+
+    def test_the_command_lines_used_every_day_are_unchanged(self):
+        python, where = str(_DISTRIBUTION), str(self.typed)
+        for flags in ([], ["--retest"], ["--no-images", "--retest"]):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.run_recipe("release", *flags),
+                                 [[python, "python", "-m", "tools.release", "release", "--where", where, *flags]])
+        for justfile in (self.TOP, self.PYTHON):
+            with self.subTest(justfile=justfile.parent.name):
+                self.assertEqual(self.run_recipe("test-one", "tests.a.B.test_c", "tests.d", justfile=justfile)[-1][2:],
+                                 ["-m", "unittest", "-v", "tests.a.B.test_c", "tests.d"])
+                self.assertEqual(self.run_recipe("test-group", "scans", justfile=justfile)[-1][2:],
+                                 ["tools/parallel_test.py", "--group", "scans", "--account", "--keep-going"])
+
+    def test_every_typed_path_resolves_by_its_real_path_where_typed(self):
+        """R1: an operand, an override and an environment value alike: `hop/..` is the link target's parent."""
+        (self.typed / "deep" / "sub").mkdir(parents=True)
+        (self.typed / "hop").symlink_to(self.typed / "deep" / "sub")
+        deep = os.path.realpath(self.typed / "deep")
+        decoy = self.py_recorder(self.typed / "python")
+        used = self.py_recorder(self.typed / "deep" / "python")
+        self.assertNotEqual(decoy, used)
+        self.assertEqual({call[1] for call in self.run_recipe("PY=hop/../python", "version", justfile=self.PYTHON)}, {used})
+        evidence = self.run_recipe("batch-evidence", "hop/../run.log", "hop/..")[-1][-2:]
+        self.assertEqual(evidence, [os.path.join(deep, "run.log"), deep])
+        for justfile in (self.TOP, self.PYTHON):
+            with self.subTest(justfile=justfile.parent.name):
+                self.environ.update(BATON_V12_TEST_SUMMARY="hop/../ledger.json", BATON_V12_VENV="hop/../venv")
+                calls = self.run_recipe("test-group", "scans", justfile=justfile)
+                self.assertIn(["ENV", os.path.join(deep, "venv")], calls)
+                runner = calls[-1]
+                self.assertEqual(runner[runner.index("--summary") + 1], os.path.join(deep, "ledger.json"))
+        seen = {}
+        with mock.patch.object(release, "release", lambda **named: seen.update(named)), \
+                mock.patch.object(release, "root", lambda *_: self.top / "root"):
+            release.main(["release", "--where", str(self.typed), "--repository", "hop/.."], stream=io.StringIO())
+        self.assertEqual(str(seen["repository"]), deep)
+
+    def test_the_entry_resolves_every_path_variable_once_and_never_expands_a_tilde(self):
+        (self.typed / "deep" / "sub").mkdir(parents=True)
+        (self.typed / "hop").symlink_to(self.typed / "deep" / "sub")
+        deep, where = os.path.realpath(self.typed / "deep"), os.path.realpath(self.typed)
+        names = sorted(path_variables())
+        for typed, expected in (("hop/../x", os.path.join(deep, "x")), ("~/x", os.path.join(where, "~", "x"))):
+            with self.subTest(typed=typed):
+                environ = {**self.environ, **{name: typed for name in names}, "BATON_INSTANCES_ROOT": typed, "PY": "hop/../py",
+                           "HOME": str(self.top)}
+                done = self.subprocess.run(["bash", "-c", '. "$0" "$1" && env -0', str(ENTRY), str(self.typed)], env=environ,
+                                           cwd="/", capture_output=True, text=True, timeout=30)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                held = dict(line.split("=", 1) for line in done.stdout.split("\0") if "=" in line)
+                self.assertEqual({name: held[name] for name in names}, {name: expected for name in names})
+                self.assertEqual(held["PY"], os.path.join(deep, "py"))
+                self.assertEqual(held["BATON_INSTANCES_ROOT"], typed)       # 061: refused as it stands by its own owner
+        done = self.subprocess.run(["bash", "-c", '. "$0" "$1" && printf %s "$PY"', str(ENTRY), str(self.typed)],
+                                   env={**self.environ, "PY": "python3"}, capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.stdout, "python3")                                            # a bare name stays a PATH lookup
+
+    def test_a_relative_repository_resolves_against_where(self):
+        seen = {}
+        with mock.patch.object(release, "release", lambda **named: seen.update(named)), \
+                mock.patch.object(release, "root", lambda *_: self.top / "root"):
+            self.assertEqual(release.main(["release", "--where", str(self.typed), "--repository", "../repo"],
+                                          stream=io.StringIO()), 0)
+        self.assertEqual(seen["repository"], self.top / "repo")
+
+
+class NoRecipeWritesAnOperandIntoItsSource(unittest.TestCase):
+    """06I, THE CLASS: no recipe body of v12/justfile or v12/python/justfile interpolates (`{{...}}`) a recipe
+    parameter or an overridable variable -- an operand reaches a script only as an argument ("$1", "$@") or an
+    exported variable ("$PY"). Read from `just`'s own parse, so a new recipe is held to it the day it is written."""
+
+    def references(self, expression):
+        if isinstance(expression, list):
+            if len(expression) == 2 and expression[0] == "variable" and isinstance(expression[1], str):
+                yield expression[1]
+            for part in expression:
+                yield from self.references(part)
+
+    def test_no_body_interpolates_an_operand(self):
+        for justfile in (TheRecipesPassOperandsAsWords.TOP, TheRecipesPassOperandsAsWords.PYTHON):
+            dumped = TheRecipesPassOperandsAsWords.recipes(justfile)
+            overridable = set(dumped["assignments"])
+            for name, recipe in dumped["recipes"].items():
+                operands = {one["name"] for one in recipe["parameters"]} | overridable
+                found = sorted({word for line in recipe["body"] for fragment in line if isinstance(fragment, list)
+                                for word in self.references(fragment)} & operands)
+                with self.subTest(justfile=str(justfile), recipe=name):
+                    self.assertEqual(found, [], "recipe " + name + " writes an operand into its source; pass it as an argument")
+                    if recipe["parameters"]:
+                        self.assertIn("positional-arguments", recipe["attributes"])
+
+    def test_every_recipe_that_runs_anything_enters_through_the_typed_paths_entry(self):
+        """R1: one entry resolves every typed path; a recipe that runs a tool, an interpreter or another `just`
+        without sourcing it would resolve the owner's paths against its own directory."""
+        for justfile in (TheRecipesPassOperandsAsWords.TOP, TheRecipesPassOperandsAsWords.PYTHON):
+            for name, recipe in TheRecipesPassOperandsAsWords.recipes(justfile)["recipes"].items():
+                # What it RUNS: a line that only prints (a retired recipe's `echo`) or a comment runs nothing.
+                text = "\n".join(line for line in ("".join(f for f in held if isinstance(f, str)) for held in recipe["body"])
+                                  if not line.lstrip().startswith(("echo ", "#")))
+                runs = re.search(r'python3|"\$PY"|\$PREPARED|\bjust\b --|just_executable|realpath', text)
+                if runs and "--list" not in text:
+                    with self.subTest(justfile=str(justfile), recipe=name):
+                        self.assertIn("tools/typed-paths.bash", text)
+                        self.assertLess(text.index("tools/typed-paths.bash"), runs.start())
+
+    def test_the_scan_sees_an_interpolated_operand(self):
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="v12-scan-") as temp:
+            place = Path(temp) / "justfile"
+            place.write_text('V := "x"\nr A:\n\techo {{quote(A)}} {{V}}\n')
+            recipe = TheRecipesPassOperandsAsWords.recipes(place)["recipes"]["r"]
+            self.assertEqual(sorted({w for line in recipe["body"] for f in line if isinstance(f, list) for w in self.references(f)}),
+                             ["A", "V"])
 
 
 if __name__ == "__main__":                                  # pragma: no cover

@@ -26,10 +26,12 @@ import termios
 import time
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from tools import job_observation, job_tui, job_viewer, stack, stack_command
 from tests.job_manager import test_creation as creation_tests
+from tests.tools import release_fixture
 from baton_v12.job_manager import status
 
 NOW = "2026-11-26T12:00:00.000Z"
@@ -140,6 +142,177 @@ class Case(unittest.TestCase):
         painted = self.painted(session, rows, columns)
         self.assertIsNotNone(painted.selected, painted.lines)
         return painted.lines[painted.selected]
+
+
+class VersionHeader(Case):
+    """07J (owner 2026-12-19): EVERY page title ends with what `--version` prints.
+    V3: the page's own title is never cut for it -- the version line shrinks by
+    whole forms (detail, then commit, then all of it) and is never `…`-cut."""
+
+    LINE = "baton " + release_fixture.EXAMPLES[1] + " (08711cb5, cleanliness unknown)"
+    WIDTHS = (60, 100, 120)
+
+    def pages(self):
+        """(name, state) for every page, from one snapshot WITH data: Jobs, a Run, workers (at least one)."""
+        session = self.session(workers_snapshot())
+        read(session)
+        self.assertTrue(session.snapshot.document["admission_control"]["workers"])
+        found = [("list", session.state)]
+        session.key("open")
+        self.assertEqual(session.state.screen, job_tui.DETAIL)
+        found.append(("details", session.state))
+        session.key("inbox")
+        self.assertEqual(session.state.screen, job_tui.THREAD)
+        found.append(("main inbox", session.state))
+        found.append(("workers", dataclasses.replace(session.state, screen=job_tui.WORKERS)))
+        found.append(("help", dataclasses.replace(session.state, screen=job_tui.HELP_PAGE)))
+        found.append(("absent details", dataclasses.replace(session.state, screen=job_tui.DETAIL, job_id="job-gone")))
+        return session, found
+
+    def title(self, session, state, columns, line, view=None):
+        state = dataclasses.replace(state, version=line)
+        if view is not None:
+            return job_tui.frame(state, session.snapshot, 100.0, EPOCH + 29, 24, columns, view=view).lines[0]
+        session.state = state
+        return self.painted(session, 24, columns).lines[0]
+
+    def checked(self, name, columns, plain, versioned, line):
+        """The page title is whole, and the version is the longest whole form that fits (or absent)."""
+        rungs = job_tui._version_rungs(line)
+        self.assertTrue(versioned.startswith(plain), (name, columns, plain, versioned))
+        self.assertLessEqual(len(versioned), columns, (name, columns, versioned))
+        suffix = versioned[len(plain):]
+        fitting = [r for r in rungs if len(plain) + 3 + len(r) <= columns] if not plain.endswith("…") else []
+        self.assertEqual(suffix, (" | " + fitting[0]) if fitting else "", (name, columns, versioned))
+        self.assertNotIn("…", suffix)
+
+    def test_every_page_at_60_100_and_120_columns_keeps_its_title_whole(self):
+        session, pages = self.pages()
+        broken = job_tui.View(failure="project filter is broken")
+        seen = {}
+        for columns in self.WIDTHS + (200,):
+            for name, state in pages + [("filter unavailable", pages[0][1])]:
+                view = broken if name == "filter unavailable" else None
+                plain = self.title(session, state, columns, "", view)
+                versioned = self.title(session, state, columns, self.LINE, view)
+                with self.subTest(page=name, columns=columns):
+                    self.checked(name, columns, plain, versioned, self.LINE)
+                seen[name, columns] = versioned
+        for name, _ in pages:                           # wide enough: every page carries the full line
+            self.assertTrue(seen[name, 200].endswith(" | " + self.LINE), seen[name, 200])
+        self.assertTrue(seen["list", 60].startswith("Baton v12 Jobs   2 Jobs · "), seen["list", 60])
+        self.assertTrue(seen["workers", 100].startswith("Baton v12 Workers | Workers 5"), seen["workers", 100])
+        self.assertTrue(seen["main inbox", 60].startswith("Main inbox | running-job"), seen["main inbox", 60])
+        # Review r2's case: Workers with workers at 100 columns never shows a stump such as `| b…`.
+        self.assertNotIn("| b…", seen["workers", 100])
+
+    def test_a_wide_job_name_is_fitted_by_DISPLAY_CELLS_in_the_painted_title(self):
+        """07J item 1 (review r3 A3): a parked Job named 日本語版の確認 -- 7 characters, 14 cells. The title is
+        fitted by `cells`, as `paint` cuts, so the PAINTED title stays whole and the version appears only in
+        a whole form or not at all (it once painted `baton 12.14` at 100 columns)."""
+        class Terminal:
+            A_NORMAL, A_REVERSE, A_BLINK, A_BOLD, A_UNDERLINE = 0, 1, 2, 4, 8
+            error = RuntimeError
+
+        class Window:
+            def __init__(self, rows, columns):
+                self.columns, self.rows = columns, [""] * rows
+
+            def erase(self):
+                self.rows = [""] * len(self.rows)
+
+            def addnstr(self, row, column, text, n, attribute):
+                self.rows[row] = text[:n]
+
+            def addstr(self, row, column, text, attribute):
+                pass
+
+            def refresh(self):
+                pass
+
+        name = "日本語版の確認"
+        self.assertEqual(job_tui.cells(name), 2 * len(name))
+        session = self.session(with_works(document(), progress_work("work-jp", name=name)))
+        read(session)
+        session.filter("unassigned")
+        pages = {"list": session.state}
+        session.key("open")
+        self.assertEqual(session.state.job_id, ("authority", "work-jp"))
+        pages["details"] = session.state
+        shown = set()
+        # The review's line (a dirty build) lands in the 7-cell gap between characters and cells at 100 columns.
+        for line, page, state in [(one, *two) for one in (self.LINE, "baton " + release_fixture.EXAMPLES[0] + " (08711cb5, dirty)")
+                                  for two in pages.items()]:
+            rungs = job_tui._version_rungs(line)
+            for columns in self.WIDTHS:
+                plain_state = dataclasses.replace(state, version="")
+                session.state = plain_state
+                plain = session.frame(24, columns).lines[0]
+                session.state = dataclasses.replace(state, version=line)
+                frame = session.frame(24, columns)
+                window = Window(24, columns)
+                job_tui.paint(window, frame, columns, Terminal)
+                title = window.rows[0]
+                with self.subTest(line=line, page=page, columns=columns):
+                    self.assertLessEqual(job_tui.cells(title), columns)
+                    self.assertEqual(title, frame.lines[0])                 # the paint cut nothing
+                    self.assertTrue(title.startswith(plain), (plain, title))   # the page's own title is whole
+                    if page == "details":
+                        self.assertTrue(plain.startswith(name), plain)
+                    suffix = title[len(plain):]
+                    fitting = [r for r in rungs if job_tui.cells(plain) + 3 + job_tui.cells(r) <= columns]
+                    self.assertEqual(suffix, (" | " + fitting[0]) if fitting else "", title)
+                    self.assertIn(suffix, [""] + [" | " + r for r in rungs])
+                    shown.add(suffix)
+        self.assertGreater(len(shown), 1, shown)              # the widths exercise more than one form
+
+    def test_the_version_shrinks_by_whole_forms(self):
+        self.assertEqual(job_tui._version_rungs(self.LINE),
+                         [self.LINE, "baton " + release_fixture.EXAMPLES[1] + " (08711cb5)", "baton " + release_fixture.EXAMPLES[1]])
+        clean = "baton " + release_fixture.EXAMPLES[0] + " (08711cb5)"
+        self.assertEqual(job_tui._version_rungs(clean), [clean, "baton " + release_fixture.EXAMPLES[0]])
+        state = job_tui.State(version=self.LINE)
+        title, short, bare = "T" * 20, "baton " + release_fixture.EXAMPLES[1] + " (08711cb5)", "baton " + release_fixture.EXAMPLES[1]
+        for columns, expected in ((200, title + " | " + self.LINE), (23 + len(short), title + " | " + short),
+                                  (22 + len(short), title + " | " + bare), (23 + len(bare), title + " | " + bare),
+                                  (22 + len(bare), title), (10, "T" * 9 + "…")):
+            self.assertEqual(job_tui._titled(state, title, columns), expected, columns)
+
+    def test_a_job_without_a_run_carries_it_too(self):
+        from baton_v12.job_manager import work_views, project_views
+        work = dict(authority_uuid='authority', work_id='work-1', display_name='Stored title', phase='parked', labels=[],
+                    project_binding=dict(schema=project_views.SCHEMA, state='unassigned', project_id=None))
+        session = self.session(dict(document(), works=[work],
+                                    work_read=dict(schema=work_views.SCHEMA, state='available', observed_at=NOW)))
+        session.state = dataclasses.replace(session.state, version=self.LINE)
+        read(session)
+        session.filter('unassigned')
+        title = self.painted(session, 24, 200).lines[0]
+        self.assertEqual(title, "Baton v12 Jobs   1 Job · 0 need a decision · 1 without a Run | " + self.LINE)
+        session.key("open")
+        self.assertEqual(session.state.screen, job_tui.DETAIL)
+        title = self.painted(session, 24, 200).lines[0]
+        self.assertTrue(title.startswith("Stored title") and title.endswith(" | " + self.LINE), title)
+
+    def test_without_a_version_the_titles_are_unchanged(self):
+        session = self.session(document(queued_job("job-a")))
+        read(session)
+        self.assertEqual(self.painted(session).lines[0], "Baton v12 Jobs   1 Job · 0 need a decision")
+
+    def test_the_program_reads_the_version_line_once_from_the_command(self):
+        made = []
+
+        class Stop(Exception):
+            pass
+
+        def recorded(*operands, **named):
+            made.append(named.get("version"))
+            raise Stop()
+        with mock.patch.object(stack_command, "version_line", lambda: self.LINE), \
+                mock.patch.object(job_tui, "Session", recorded):
+            with self.assertRaises(Stop):
+                job_tui.run("unused", source=Fed(None))
+        self.assertEqual(made, [self.LINE])
 
 
 class BackgroundRefresh(Case):
