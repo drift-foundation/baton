@@ -308,11 +308,17 @@ class VersionHeader(Case):
         def recorded(*operands, **named):
             made.append(named.get("version"))
             raise Stop()
-        with mock.patch.object(stack_command, "version_line", lambda: self.LINE), \
+        observed = []
+
+        def line(observe=True):
+            observed.append(observe)
+            return self.LINE
+        with mock.patch.object(stack_command, "version_line", line), \
                 mock.patch.object(job_tui, "Session", recorded):
             with self.assertRaises(Stop):
                 job_tui.run("unused", source=Fed(None))
         self.assertEqual(made, [self.LINE])
+        self.assertEqual(observed, [False], "the read-only TUI never runs the repository tool for its title")
 
 
 class BackgroundRefresh(Case):

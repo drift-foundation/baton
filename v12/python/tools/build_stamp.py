@@ -202,8 +202,11 @@ def read(place):
     return held if isinstance(held, dict) and held.get("schema") == SCHEMA else None
 
 
-def stamped():
+def stamped(observe=True):
     """The stamp THIS process was built with, wherever it is running from.
+
+    `observe=False` (the read-only TUI title): from source with no stamp file,
+    the VERSION file alone -- the repository tool is never run.
 
     FROZEN: the file the bundle carries, and nothing else -- an installed build
     does not consult a checkout it may not have. FROM SOURCE: the same file if
@@ -215,6 +218,9 @@ def stamped():
     if stack_command.frozen():
         return read(Path(stack_command.resources()) / FILENAME)
     beside = Path(__file__).resolve().parent.parent / FILENAME
+    if not observe:
+        return read(beside) or {"schema": SCHEMA, "source": None, "version": version(), "commit": None,
+                                "dirty": None, "detail": "not observed by a read-only view"}
     return read(beside) or capture()
 
 

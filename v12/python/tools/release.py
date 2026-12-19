@@ -231,10 +231,10 @@ def _distro_env():
     return environment
 
 
-def _git(repository, *operands, run=_run):
-    """A READ of a repository; None when it cannot be answered."""
+def _git(repository, *operands, run=_run, exact=False):
+    """A READ of a repository; None when it cannot be answered. `exact`: the output unstripped."""
     done = run(["git", "-C", str(repository), *operands], timeout=120)
-    return done.stdout.strip() if done.returncode == 0 else None
+    return (done.stdout if exact else done.stdout.strip()) if done.returncode == 0 else None
 
 
 def _commit(repository, sha, run=_run):
@@ -249,8 +249,7 @@ def _commit(repository, sha, run=_run):
 def _version_at(repository, commit, run=_run):
     """07J: the release version is v12/python/VERSION in the commit being released (`build_stamp.one_line`);
     a missing, malformed or rc one refuses, naming the fix."""
-    done = run(["git", "-C", str(repository), "show", commit + ":" + build_stamp.VERSION_FILE], timeout=120)
-    raw = done.stdout if done.returncode == 0 else None
+    raw = _git(repository, "show", commit + ":" + build_stamp.VERSION_FILE, run=run, exact=True)
     held = build_stamp.one_line(raw)
     if held is None or not NEW.fullmatch(held):
         said = ("has no " + build_stamp.VERSION_FILE if raw is None else "has " + build_stamp.VERSION_FILE + " "

@@ -393,7 +393,7 @@ def branch_of(repository):
     if _git(repository, "rev-parse", "--verify", "--quiet", "refs/heads/main^{commit}"):
         return "refs/heads/main"
     _refuse("repository " + repository + " has no local main branch (refs/heads/main), so nothing in it can be proved "
-            "delivered on main; restore it with `" + shlex.join(["git", "-C", repository, "fetch", "origin", "main:main"])
+            "delivered on main; restore it with `git -C " + shlex.quote(repository) + " fetch origin main:main"
             + "`, or name the repository where main lives with `--repository <path>`, then rerun; nothing was done")
 
 

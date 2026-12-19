@@ -1946,7 +1946,7 @@ def run(place, *, interval=INTERVAL_SECONDS, source=None, project=None, archive=
     from tools import stack_command
 
     # 07J: every page title ends with exactly what `--version` prints, read once here.
-    session = Session(source_from(place, max_snapshot_bytes=max_snapshot_bytes) if source is None else source, interval=interval, project=project, archive=archive, max_snapshot_bytes=max_snapshot_bytes, version=stack_command.version_line())
+    session = Session(source_from(place, max_snapshot_bytes=max_snapshot_bytes) if source is None else source, interval=interval, project=project, archive=archive, max_snapshot_bytes=max_snapshot_bytes, version=stack_command.version_line(observe=False))
 
     def signalled(number, _frame):
         raise _Signalled(number)

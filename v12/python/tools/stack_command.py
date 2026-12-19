@@ -320,14 +320,15 @@ def _version():
     return 0
 
 
-def version_line():
+def version_line(observe=True):
     """`baton 12.<release>.<patch> (<commit>)`: the VERSION file's content as
     the build stamp embedded it (07J), with the captured source commit.
-    `--version` and the TUI header both print exactly this."""
+    `--version` and the TUI header both print exactly this; the TUI passes
+    `observe=False`, so from source it never runs the repository tool."""
     from baton_v12 import version as application
     from tools import build_stamp
 
-    return application.stated(build_stamp.stamped())
+    return application.stated(build_stamp.stamped(observe))
 
 
 def main(argv=None):

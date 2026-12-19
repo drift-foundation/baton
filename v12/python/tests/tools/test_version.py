@@ -329,7 +329,7 @@ class TheCommandAnswersWithoutAnythingElse(unittest.TestCase):
         real = sys.stdout
         sys.stdout = out
         try:
-            with mock.patch.object(build_stamp, "stamped", lambda: stamp):
+            with mock.patch.object(build_stamp, "stamped", lambda observe=True: stamp):
                 code = stack_command.main(argv)
         finally:
             sys.stdout = real
@@ -356,7 +356,7 @@ class TheCommandAnswersWithoutAnythingElse(unittest.TestCase):
         for embedded in (E0, E1, "12.0.0-rc.13"):
             code, said = self.ran(["--version"], {"version": embedded, "commit": "08711cb5b0", "dirty": False})
             self.assertEqual((code, said), (0, "baton " + embedded + " (08711cb5)"))
-        with mock.patch.object(build_stamp, "stamped", lambda: {"version": E1, "commit": "08711cb5b0", "dirty": False}):
+        with mock.patch.object(build_stamp, "stamped", lambda observe=True: {"version": E1, "commit": "08711cb5b0", "dirty": False}):
             self.assertEqual(stack_command.version_line(), "baton " + E1 + " (08711cb5)")
             out, real = io.StringIO(), sys.stdout
             sys.stdout = out
