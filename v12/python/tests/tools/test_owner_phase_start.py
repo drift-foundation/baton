@@ -272,7 +272,7 @@ class OwnerPhaseStart(native.HandoffJobCase):
                                                 '--request-id', 'compat-start', '--body', 'Continue.']), 2)
         self.assertIn(display + ' is a Job ID, and this action takes a Run identity; its current Run is ' + self.JOB_ID, err.getvalue())
         with self.assertRaisesRegex(command_errors.CommandRefusal, 'is now `run start-phase R`; use `baton-v12-stack run start-phase '
-                                    + self.JOB_ID + ' --instance '):
+                                    + self.JOB_ID + ' --instance='):
             stack_command.main(['manager', 'start-phase', '--instance', instance, '--job', self.JOB_ID, '--phase', 'implementation',
                                 '--request-id', 'compat-start', '--body', 'Continue.'])
 

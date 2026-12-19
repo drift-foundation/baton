@@ -356,6 +356,24 @@ independent. Admission has three answers:
   a refused offer, a gate, and missing evidence prove neither admission nor
   non-admission.
 
+Job 007: the stage's optional `claim` member is the canonical observation's
+claim held by the live episode's own offer. A status reads the Job store and
+the control store as separate snapshots, so a claim can be observed while the
+Job snapshot does not yet carry the admit receipt. Restart adoption does
+record committed receipts; the mismatch is transient. The viewer reports that
+claim as evidence (`job_observation.claim_admits`) only when ALL hold: the
+snapshot is canonical; exactly one episode row names the current episode and
+attempt, and it is open (`ended_state` and `ended_at` present and null), so
+contradictory or duplicate rows are ambiguous history and never evidence; and
+the stage's `offer_id`, the claim's `offer_id` and that row's `offer_id` are
+the same. It is a fact, not admission: the headline and the Run word do not
+change. Detail then says `claimed by its own offer (Worker Manager); admit
+receipt absent from this snapshot`. An UNKNOWN index row says why with the
+explanation first and the phase after it, so truncation keeps the explanation:
+`claimed by own offer, admit receipt absent · <phase>` or `admission evidence
+missing · <phase>` for a non-terminal phase reported past admission without an
+admission fact; otherwise the headline reason.
+
 Only admitted rows are called attempts. Detail shows other reserved rows as
 “reserved identity — admission unknown”. Earlier admitted attempts retain their
 allocation, ending and exactly bound cancellation evidence; other facts are

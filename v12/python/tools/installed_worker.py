@@ -157,7 +157,7 @@ def measure(deployment, source, *, docker="docker"):
 
 def main(argv=None, *, stream=None):
     stream = stream or sys.stdout
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False)
     parser.add_argument("--deployment", required=True)
     parser.add_argument("--source", required=True, help="a v12 tree: the directory holding worker/ and python/")
     parser.add_argument("--docker", default="docker")

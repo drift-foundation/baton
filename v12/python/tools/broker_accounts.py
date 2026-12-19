@@ -437,17 +437,17 @@ def custody_lines(root):
 
 
 def main(argv=None, *, refresher=None, opener=None, clock=None):
-    parser = argparse.ArgumentParser(prog="broker-accounts", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(prog="broker-accounts", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     parser.add_argument("--root", help=f"broker root (default ${ROOT_ENV} or {DEFAULT_ROOT})")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("status").add_argument("accounts", nargs="*")
-    sub.add_parser("check").add_argument("accounts", nargs="*")
-    refresh = sub.add_parser("refresh")
+    sub.add_parser("status", allow_abbrev=False).add_argument("accounts", nargs="*")
+    sub.add_parser("check", allow_abbrev=False).add_argument("accounts", nargs="*")
+    refresh = sub.add_parser("refresh", allow_abbrev=False)
     refresh.add_argument("accounts", nargs="*")
     for provider in PROVIDERS:
         refresh.add_argument(f"--{provider}-endpoint")
         refresh.add_argument(f"--{provider}-client-id")
-    login = sub.add_parser("login")
+    login = sub.add_parser("login", allow_abbrev=False)
     login.add_argument("accounts", nargs="*")
     login.add_argument("--force", metavar="ACCOUNT", help="re-log this one account even if healthy")
     args = parser.parse_args(argv)

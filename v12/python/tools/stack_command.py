@@ -102,22 +102,11 @@ def _stack(subcommand):
     def running(operands):
         from tools import stack
 
-        operands = list(operands)
-        head = []
         # AND A VERB'S OWN OPTIONS COME AFTER IT. `monitor --interval` is the
         # monitor's, and argparse reads a subcommand's options only after the
         # subcommand -- so the instance selection (top-level) is split from
         # everything else rather than the whole list being appended to.
-        while operands:
-            if operands[0] in ("--instance", "--root") and len(operands) > 1:
-                head += operands[:2]
-                operands = operands[2:]
-                continue
-            if operands[0].startswith(("--instance=", "--root=")):
-                head.append(operands[0])
-                operands = operands[1:]
-                continue
-            break
+        head, operands = stack.selection(operands)
         return stack.main(head + [subcommand] + operands)
     # Round 5 (C-d): a printed command names its instance where this reads it (`command_errors.selecting`).
     running.selector_first = True
@@ -358,6 +347,11 @@ def main(argv=None):
         print("--version (-V) says what this build is and needs nothing else.",
               file=sys.stdout)
         return 0
+    # Job 078 (owner 2026-12-18, thin dispatcher): THE ONE READER OF --instance
+    # on the owner's command line, before anything is dispatched. Everything
+    # after this line (rename lookups included) is given the same words with
+    # the selector replaced by its real path, never the words as typed.
+    argv = selected(argv)
     # 01L S6a: AN OLD SPELLING IS REFUSED WITH THE EXACT NEW ONE, never
     # served under its old name and never a dead end.
     said = cli_renames.refusal(argv)
@@ -372,6 +366,78 @@ def main(argv=None):
     if _renamed_leaf(argv):
         return _with_renamed_flags(argv)
     return _dispatch(argv)
+
+
+INSTANCE = "--instance"
+
+
+def _abbreviates(name):
+    return len(name) > 2 and name != INSTANCE and INSTANCE.startswith(name)
+
+
+def selected(argv):
+    """Job 078: `argv` with its one `--instance` given as `--instance=<real path>`.
+
+    Reads nothing but the words, then resolves the one selector (realpath of
+    the path as typed: a project link and `..` resolve as the kernel does).
+    Refused, with nothing run: the flag given more than once (in any spelling),
+    an abbreviation of it (`--inst`, `--insta=PATH`) and the flag without a
+    value. A word not starting with `--` is a value (`-` included). Each
+    refusal carries its fix as argv exits: the same command with
+    `--instance=PATH` once, at the END of its words (before any `--`), where
+    every verb reads it; with no value, a template naming <instance.json>.
+    Words after `--` are operands."""
+    end = argv.index("--") if "--" in argv else len(argv)
+    rest, values, short, missing, first, at = [], [], [], False, None, 0
+    while at < len(argv):
+        word = argv[at]
+        name = word.split("=", 1)[0]
+        if at >= end or not (name == INSTANCE or _abbreviates(name)):
+            rest.append(word)
+            at += 1
+            continue
+        if "=" in word:
+            value, at = word.split("=", 1)[1], at + 1
+        elif at + 1 < end and not argv[at + 1].startswith("--"):
+            value, at = argv[at + 1], at + 2
+        else:
+            value, at = "", at + 1
+        first = len(rest) if first is None else first
+        if value:
+            values.append(value)
+        else:
+            missing = True
+        if name != INSTANCE:
+            short.append(name)
+    if first is None:
+        return list(argv)
+    if missing or short or len(values) > 1:
+        _refuse_selector(argv, rest, first, values, short, missing)
+    return [*rest[:first], INSTANCE + "=" + os.path.realpath(values[0]), *rest[first:]]
+
+
+def _refuse_selector(argv, rest, first, values, short, missing):
+    said = []
+    if missing:
+        said.append("--instance without its instance.json")
+    if len(values) > 1:
+        said.append("the instance " + str(len(values)) + " times (" + ", ".join(values) + ")")
+    if short:
+        said.append(", ".join(short) + ", an abbreviation of --instance (flags are never abbreviated)")
+    refusal = command_errors.CommandRefusal(
+        "`" + COMMAND + " " + argv[0] + "` was given " + "; and ".join(said)
+        + "; give --instance once, spelled in full, naming the instance you mean. Nothing was run.")
+    at = rest.index("--") if "--" in rest else len(rest)
+
+    def command(value):
+        return command_errors.installed_argv([*rest[:at], INSTANCE + "=" + value, *rest[at:]])
+    distinct = list(dict.fromkeys(values))
+    if distinct:
+        refusal.exits = [dict(label="instance", command=command(one), text="run it on " + one + " only") for one in distinct]
+    else:
+        refusal.exits = [dict(label="instance", command=command("<instance.json>"), text="name the instance",
+                              fill=["<instance.json>"])]
+    raise refusal
 
 
 def _dispatch(argv):

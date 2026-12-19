@@ -2213,21 +2213,33 @@ def _repository_place(named, places, *, owned=True):
     return " -- ".join(said)
 
 
+def selection(argv):
+    """(the `--instance`/`--root` words, every other word): the top-level selection of a stack verb.
+
+    Job 078: taken from ANYWHERE before `--`, so `status --json --instance=I` (the
+    installed dispatcher's printed fixes put --instance last) selects as
+    `status --instance=I --json` does."""
+    argv = list(argv)
+    end = argv.index("--") if "--" in argv else len(argv)
+    head, rest, at = [], [], 0
+    while at < len(argv):
+        word = argv[at]
+        if at < end and word in ("--instance", "--root") and at + 1 < end:
+            head += argv[at:at + 2]
+            at += 2
+            continue
+        if at < end and word.startswith(("--instance=", "--root=")):
+            head.append(word)
+        else:
+            rest.append(word)
+        at += 1
+    return head, rest
+
+
 def admin_main(argv, *, prog=None, verb, stream=None, environ=None):
     """`admin run-store|authority-store` (01L S6a; formerly top-level
     `job-store` / `authority-store`). `--instance`/`--root` may precede the step."""
-    operands = list(argv)
-    head = []
-    while operands:
-        if operands[0] in ("--instance", "--root") and len(operands) > 1:
-            head += operands[:2]
-            operands = operands[2:]
-            continue
-        if operands[0].startswith(("--instance=", "--root=")):
-            head.append(operands[0])
-            operands = operands[1:]
-            continue
-        break
+    head, operands = selection(argv)
     prefix = prog.rsplit(" ", 1)[0] if prog else "baton-v12-stack admin"
     return main(head + [verb] + operands, stream=sys.stdout if stream is None else stream, environ=environ, prog=prefix)
 

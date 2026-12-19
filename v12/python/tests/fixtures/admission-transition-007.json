@@ -1,0 +1,946 @@
+{
+ "claim_window": [
+  {
+   "document": {
+    "canonical": true,
+    "incarnation": "jobs-1",
+    "jobs": [
+     {
+      "activity_word": "WORKING",
+      "archived": false,
+      "cancellation": null,
+      "control": null,
+      "control_mode": "AUTOMATIC",
+      "created_at": "2026-09-02T00:00:00.000Z",
+      "execution_limits": {
+       "boundaries": {
+        "host_verification": {
+         "default_seconds": 300,
+         "origin": "compatibility",
+         "seconds": 300,
+         "setting": "verification_command_seconds"
+        },
+        "integration_verification": {
+         "default_seconds": 1800,
+         "origin": "compatibility",
+         "seconds": 1800,
+         "setting": "verification_command_seconds"
+        },
+        "ordinary_verification": {
+         "default_seconds": 900,
+         "origin": "compatibility",
+         "seconds": 900,
+         "setting": "verification_command_seconds"
+        },
+        "provider_turn": {
+         "default_seconds": 7200,
+         "origin": "compatibility",
+         "seconds": 7200,
+         "setting": "provider_turn_seconds"
+        }
+       },
+       "compatibility_generation": 3,
+       "requested": {
+        "worker_resources": {
+         "implementation": {
+          "cpu_millis": 2000,
+          "memory_bytes": 4294967296
+         }
+        }
+       },
+       "scope": "per-invocation",
+       "units": "seconds"
+      },
+      "input_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "job_id": "job-a",
+      "owner_decisions": [],
+      "policy_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "project_binding": {
+       "project_id": null,
+       "schema": "baton.v12.job-project-view/1",
+       "state": "unassigned"
+      },
+      "review_rounds": null,
+      "stages": [
+       {
+        "allocation": null,
+        "allocations": [],
+        "artifacts": null,
+        "attempt_diagnostics": null,
+        "attempt_id": "attempt-e78478c409a32c432d03b34b562a793ad607897e026de4b48330983c83d400d1",
+        "capacity_wait": null,
+        "corrections": 0,
+        "deferral": null,
+        "diagnostic_degradation": null,
+        "episode": 1,
+        "episodes": [
+         {
+          "attempt_id": "attempt-e78478c409a32c432d03b34b562a793ad607897e026de4b48330983c83d400d1",
+          "ended_at": null,
+          "ended_revision": null,
+          "ended_state": null,
+          "episode": 1,
+          "incarnation": "jobs-1",
+          "offer_id": "offer-e78478c409a32c432d03b34b562a793ad607897e026de4b48330983c83d400d1",
+          "opened_at": "2026-09-02T00:00:00.000Z",
+          "stage_id": "job-a/implementation"
+         }
+        ],
+        "exchange": null,
+        "gates": [],
+        "integration_hold": null,
+        "job_id": "job-a",
+        "kind": "implementation",
+        "offer_id": "offer-e78478c409a32c432d03b34b562a793ad607897e026de4b48330983c83d400d1",
+        "owner_start_history": [],
+        "owner_start_pending": [],
+        "owner_start_required": false,
+        "owner_starts": [],
+        "phase": {
+         "name": "implementation",
+         "origin": "role"
+        },
+        "profile_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "profile_name": "reference",
+        "receipts": [],
+        "runtime": null,
+        "stage_id": "job-a/implementation",
+        "state": "queued",
+        "work_id": "0000000a-W1"
+       }
+      ],
+      "submission_id": "sub-1",
+      "terminal_policy": "report-and-hold",
+      "test_scope": [
+       "v12/python/tests/job_manager"
+      ],
+      "verification_profile": {
+       "state": "legacy-unselected"
+      },
+      "work_dependencies": null
+     }
+    ],
+    "observed_at": "2026-09-02T00:00:00.000Z",
+    "schema": "baton.v12.job-status/9"
+   },
+   "step": "queued"
+  },
+  {
+   "document": {
+    "canonical": true,
+    "incarnation": "jobs-1",
+    "jobs": [
+     {
+      "activity_word": "WORKING",
+      "archived": false,
+      "cancellation": null,
+      "control": null,
+      "control_mode": "AUTOMATIC",
+      "created_at": "2026-09-02T00:00:00.000Z",
+      "execution_limits": {
+       "boundaries": {
+        "host_verification": {
+         "default_seconds": 300,
+         "origin": "compatibility",
+         "seconds": 300,
+         "setting": "verification_command_seconds"
+        },
+        "integration_verification": {
+         "default_seconds": 1800,
+         "origin": "compatibility",
+         "seconds": 1800,
+         "setting": "verification_command_seconds"
+        },
+        "ordinary_verification": {
+         "default_seconds": 900,
+         "origin": "compatibility",
+         "seconds": 900,
+         "setting": "verification_command_seconds"
+        },
+        "provider_turn": {
+         "default_seconds": 7200,
+         "origin": "compatibility",
+         "seconds": 7200,
+         "setting": "provider_turn_seconds"
+        }
+       },
+       "compatibility_generation": 3,
+       "requested": {
+        "worker_resources": {
+         "implementation": {
+          "cpu_millis": 2000,
+          "memory_bytes": 4294967296
+         }
+        }
+       },
+       "scope": "per-invocation",
+       "units": "seconds"
+      },
+      "input_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "job_id": "job-a",
+      "owner_decisions": [],
+      "policy_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "project_binding": {
+       "project_id": null,
+       "schema": "baton.v12.job-project-view/1",
+       "state": "unassigned"
+      },
+      "review_rounds": null,
+      "stages": [
+       {
+        "allocation": null,
+        "allocations": [],
+        "artifacts": null,
+        "attempt_diagnostics": null,
+        "attempt_id": "attempt-e78478c409a32c432d03b34b562a793ad607897e026de4b48330983c83d400d1",
+        "claim": {
+         "attempt_id": "attempt-e78478c409a32c432d03b34b562a793ad607897e026de4b48330983c83d400d1",
+         "episode": 1,
+         "offer_id": "offer-e78478c409a32c432d03b34b562a793ad607897e026de4b48330983c83d400d1"
+        },
+        "corrections": 0,
+        "deferral": null,
+        "diagnostic_degradation": null,
+        "episode": 1,
+        "episodes": [
+         {
+          "attempt_id": "attempt-e78478c409a32c432d03b34b562a793ad607897e026de4b48330983c83d400d1",
+          "ended_at": null,
+          "ended_revision": null,
+          "ended_state": null,
+          "episode": 1,
+          "incarnation": "jobs-1",
+          "offer_id": "offer-e78478c409a32c432d03b34b562a793ad607897e026de4b48330983c83d400d1",
+          "opened_at": "2026-09-02T00:00:00.000Z",
+          "stage_id": "job-a/implementation"
+         }
+        ],
+        "exchange": null,
+        "gates": [],
+        "integration_hold": null,
+        "job_id": "job-a",
+        "kind": "implementation",
+        "offer_id": "offer-e78478c409a32c432d03b34b562a793ad607897e026de4b48330983c83d400d1",
+        "owner_start_history": [],
+        "owner_start_pending": [],
+        "owner_start_required": false,
+        "owner_starts": [],
+        "phase": {
+         "name": "implementation",
+         "origin": "role"
+        },
+        "profile_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "profile_name": "reference",
+        "receipts": [],
+        "runtime": null,
+        "stage_id": "job-a/implementation",
+        "state": "claimed",
+        "work_id": "0000000a-W1"
+       }
+      ],
+      "submission_id": "sub-1",
+      "terminal_policy": "report-and-hold",
+      "test_scope": [
+       "v12/python/tests/job_manager"
+      ],
+      "verification_profile": {
+       "state": "legacy-unselected"
+      },
+      "work_dependencies": null
+     }
+    ],
+    "observed_at": "2026-09-02T00:00:00.000Z",
+    "schema": "baton.v12.job-status/9"
+   },
+   "step": "claimed-before-admit-receipt"
+  },
+  {
+   "document": {
+    "canonical": true,
+    "incarnation": "jobs-1",
+    "jobs": [
+     {
+      "activity_word": "WORKING",
+      "archived": false,
+      "cancellation": null,
+      "control": null,
+      "control_mode": "AUTOMATIC",
+      "created_at": "2026-09-02T00:00:00.000Z",
+      "execution_limits": {
+       "boundaries": {
+        "host_verification": {
+         "default_seconds": 300,
+         "origin": "compatibility",
+         "seconds": 300,
+         "setting": "verification_command_seconds"
+        },
+        "integration_verification": {
+         "default_seconds": 1800,
+         "origin": "compatibility",
+         "seconds": 1800,
+         "setting": "verification_command_seconds"
+        },
+        "ordinary_verification": {
+         "default_seconds": 900,
+         "origin": "compatibility",
+         "seconds": 900,
+         "setting": "verification_command_seconds"
+        },
+        "provider_turn": {
+         "default_seconds": 7200,
+         "origin": "compatibility",
+         "seconds": 7200,
+         "setting": "provider_turn_seconds"
+        }
+       },
+       "compatibility_generation": 3,
+       "requested": {
+        "worker_resources": {
+         "implementation": {
+          "cpu_millis": 2000,
+          "memory_bytes": 4294967296
+         }
+        }
+       },
+       "scope": "per-invocation",
+       "units": "seconds"
+      },
+      "input_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "job_id": "job-a",
+      "owner_decisions": [],
+      "policy_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "project_binding": {
+       "project_id": null,
+       "schema": "baton.v12.job-project-view/1",
+       "state": "unassigned"
+      },
+      "review_rounds": null,
+      "stages": [
+       {
+        "allocation": null,
+        "allocations": [],
+        "artifacts": null,
+        "attempt_diagnostics": null,
+        "attempt_id": "attempt-e78478c409a32c432d03b34b562a793ad607897e026de4b48330983c83d400d1",
+        "claim": {
+         "attempt_id": "attempt-e78478c409a32c432d03b34b562a793ad607897e026de4b48330983c83d400d1",
+         "episode": 1,
+         "offer_id": "offer-e78478c409a32c432d03b34b562a793ad607897e026de4b48330983c83d400d1"
+        },
+        "corrections": 0,
+        "deferral": null,
+        "diagnostic_degradation": null,
+        "episode": 1,
+        "episodes": [
+         {
+          "attempt_id": "attempt-e78478c409a32c432d03b34b562a793ad607897e026de4b48330983c83d400d1",
+          "ended_at": null,
+          "ended_revision": null,
+          "ended_state": null,
+          "episode": 1,
+          "incarnation": "jobs-1",
+          "offer_id": "offer-e78478c409a32c432d03b34b562a793ad607897e026de4b48330983c83d400d1",
+          "opened_at": "2026-09-02T00:00:00.000Z",
+          "stage_id": "job-a/implementation"
+         }
+        ],
+        "exchange": null,
+        "gates": [],
+        "integration_hold": null,
+        "job_id": "job-a",
+        "kind": "implementation",
+        "offer_id": "offer-e78478c409a32c432d03b34b562a793ad607897e026de4b48330983c83d400d1",
+        "owner_start_history": [],
+        "owner_start_pending": [],
+        "owner_start_required": false,
+        "owner_starts": [],
+        "phase": {
+         "name": "implementation",
+         "origin": "role"
+        },
+        "profile_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "profile_name": "reference",
+        "receipts": [],
+        "runtime": null,
+        "stage_id": "job-a/implementation",
+        "state": "claimed",
+        "work_id": "0000000a-W1"
+       }
+      ],
+      "submission_id": "sub-1",
+      "terminal_policy": "report-and-hold",
+      "test_scope": [
+       "v12/python/tests/job_manager"
+      ],
+      "verification_profile": {
+       "state": "legacy-unselected"
+      },
+      "work_dependencies": null
+     }
+    ],
+    "observed_at": "2026-09-02T00:00:00.000Z",
+    "schema": "baton.v12.job-status/9"
+   },
+   "step": "claimed-after-sweep"
+  }
+ ],
+ "pooled": [
+  {
+   "document": {
+    "canonical": true,
+    "incarnation": "jobs-1",
+    "jobs": [
+     {
+      "activity_word": "WORKING",
+      "archived": false,
+      "cancellation": null,
+      "control": null,
+      "control_mode": "AUTOMATIC",
+      "created_at": "2026-09-02T00:00:00.000Z",
+      "execution_limits": {
+       "boundaries": {
+        "host_verification": {
+         "default_seconds": 300,
+         "origin": "compatibility",
+         "seconds": 300,
+         "setting": "verification_command_seconds"
+        },
+        "integration_verification": {
+         "default_seconds": 1800,
+         "origin": "compatibility",
+         "seconds": 1800,
+         "setting": "verification_command_seconds"
+        },
+        "ordinary_verification": {
+         "default_seconds": 900,
+         "origin": "compatibility",
+         "seconds": 900,
+         "setting": "verification_command_seconds"
+        },
+        "provider_turn": {
+         "default_seconds": 7200,
+         "origin": "compatibility",
+         "seconds": 7200,
+         "setting": "provider_turn_seconds"
+        }
+       },
+       "compatibility_generation": 3,
+       "requested": {
+        "worker_resources": {
+         "review": {
+          "cpu_millis": 2000,
+          "memory_bytes": 4294967296
+         }
+        }
+       },
+       "scope": "per-invocation",
+       "units": "seconds"
+      },
+      "input_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "job_id": "one",
+      "owner_decisions": [],
+      "policy_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "project_binding": {
+       "project_id": null,
+       "schema": "baton.v12.job-project-view/1",
+       "state": "unassigned"
+      },
+      "review_rounds": null,
+      "stages": [
+       {
+        "allocation": null,
+        "allocations": [],
+        "artifacts": null,
+        "attempt_diagnostics": null,
+        "attempt_id": "attempt-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+        "capacity_wait": null,
+        "corrections": 0,
+        "deferral": null,
+        "diagnostic_degradation": null,
+        "episode": 1,
+        "episodes": [
+         {
+          "attempt_id": "attempt-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+          "ended_at": null,
+          "ended_revision": null,
+          "ended_state": null,
+          "episode": 1,
+          "incarnation": "jobs-1",
+          "offer_id": "offer-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+          "opened_at": "2026-09-02T00:00:00.000Z",
+          "stage_id": "one/review"
+         }
+        ],
+        "exchange": null,
+        "gates": [],
+        "integration_hold": null,
+        "job_id": "one",
+        "kind": "review",
+        "offer_id": "offer-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+        "owner_start_history": [],
+        "owner_start_pending": [],
+        "owner_start_required": false,
+        "owner_starts": [],
+        "phase": {
+         "name": "review",
+         "origin": "role"
+        },
+        "profile_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "profile_name": "reference",
+        "receipts": [],
+        "runtime": null,
+        "stage_id": "one/review",
+        "state": "queued",
+        "work_id": "work:one"
+       }
+      ],
+      "submission_id": "sub-one",
+      "terminal_policy": "report-and-hold",
+      "test_scope": [
+       "v12/python/tests/job_manager"
+      ],
+      "verification_profile": {
+       "state": "legacy-unselected"
+      },
+      "work_dependencies": null
+     }
+    ],
+    "observed_at": "2026-09-02T00:00:00.000Z",
+    "schema": "baton.v12.job-status/9"
+   },
+   "step": "queued"
+  },
+  {
+   "document": {
+    "canonical": true,
+    "incarnation": "jobs-1",
+    "jobs": [
+     {
+      "activity_word": "WORKING",
+      "archived": false,
+      "cancellation": null,
+      "control": null,
+      "control_mode": "AUTOMATIC",
+      "created_at": "2026-09-02T00:00:00.000Z",
+      "execution_limits": {
+       "boundaries": {
+        "host_verification": {
+         "default_seconds": 300,
+         "origin": "compatibility",
+         "seconds": 300,
+         "setting": "verification_command_seconds"
+        },
+        "integration_verification": {
+         "default_seconds": 1800,
+         "origin": "compatibility",
+         "seconds": 1800,
+         "setting": "verification_command_seconds"
+        },
+        "ordinary_verification": {
+         "default_seconds": 900,
+         "origin": "compatibility",
+         "seconds": 900,
+         "setting": "verification_command_seconds"
+        },
+        "provider_turn": {
+         "default_seconds": 7200,
+         "origin": "compatibility",
+         "seconds": 7200,
+         "setting": "provider_turn_seconds"
+        }
+       },
+       "compatibility_generation": 3,
+       "requested": {
+        "worker_resources": {
+         "review": {
+          "cpu_millis": 2000,
+          "memory_bytes": 4294967296
+         }
+        }
+       },
+       "scope": "per-invocation",
+       "units": "seconds"
+      },
+      "input_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "job_id": "one",
+      "owner_decisions": [],
+      "policy_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "project_binding": {
+       "project_id": null,
+       "schema": "baton.v12.job-project-view/1",
+       "state": "unassigned"
+      },
+      "review_rounds": null,
+      "stages": [
+       {
+        "allocation": {
+         "allocation_state": "reserved",
+         "assignment_id": "attempt-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+         "canonical_principal": "principal:review",
+         "episode": 1,
+         "generation": 1,
+         "generation_digest": "sha256:1c20ccd0284e08160c3b2ac8bcee5862026f50a6f3912d98a86fcebf98223db1",
+         "lane": "review",
+         "participant": "baton.review",
+         "preferred_worker_id": null,
+         "recovery_required_at": null,
+         "release_reason": null,
+         "released_at": null,
+         "reserved_at": "2026-09-02T00:00:00.000Z",
+         "selection_outcome": "initial",
+         "separation_class": "provider-diverse",
+         "stage_id": "one/review",
+         "variant": "primary",
+         "worker_id": "review",
+         "worker_profile_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+         "worker_profile_name": "reference"
+        },
+        "allocations": [
+         {
+          "allocation_state": "reserved",
+          "assignment_id": "attempt-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+          "canonical_principal": "principal:review",
+          "episode": 1,
+          "generation": 1,
+          "generation_digest": "sha256:1c20ccd0284e08160c3b2ac8bcee5862026f50a6f3912d98a86fcebf98223db1",
+          "lane": "review",
+          "participant": "baton.review",
+          "preferred_worker_id": null,
+          "recovery_required_at": null,
+          "release_reason": null,
+          "released_at": null,
+          "reserved_at": "2026-09-02T00:00:00.000Z",
+          "selection_outcome": "initial",
+          "separation_class": "provider-diverse",
+          "stage_id": "one/review",
+          "variant": "primary",
+          "worker_id": "review",
+          "worker_profile_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "worker_profile_name": "reference"
+         }
+        ],
+        "artifacts": null,
+        "attempt_diagnostics": null,
+        "attempt_id": "attempt-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+        "corrections": 0,
+        "deferral": null,
+        "diagnostic_degradation": null,
+        "episode": 1,
+        "episodes": [
+         {
+          "attempt_id": "attempt-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+          "ended_at": null,
+          "ended_revision": null,
+          "ended_state": null,
+          "episode": 1,
+          "incarnation": "jobs-1",
+          "offer_id": "offer-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+          "opened_at": "2026-09-02T00:00:00.000Z",
+          "stage_id": "one/review"
+         }
+        ],
+        "exchange": null,
+        "gates": [],
+        "integration_hold": null,
+        "job_id": "one",
+        "kind": "review",
+        "offer_id": "offer-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+        "owner_start_history": [],
+        "owner_start_pending": [],
+        "owner_start_required": false,
+        "owner_starts": [],
+        "phase": {
+         "name": "review",
+         "origin": "role"
+        },
+        "profile_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "profile_name": "reference",
+        "receipts": [
+         {
+          "act": "admit",
+          "detail": {
+           "canonical_state": "committed",
+           "refusal": null,
+           "result": {
+            "offer_id": "offer-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+            "work_id": "work:one"
+           },
+           "settled_at": "2026-09-02T00:00:00.000Z"
+          },
+          "episode": 1,
+          "operation_id": "offer.issue:offer-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+          "recorded_at": "2026-09-02T00:00:00.000Z",
+          "stage_id": "one/review",
+          "state": "performed"
+         }
+        ],
+        "runtime": null,
+        "stage_id": "one/review",
+        "state": "offered",
+        "work_id": "work:one",
+        "worker_identity": {
+         "account": null,
+         "confirmation": "unconfirmed",
+         "family": null,
+         "model": null,
+         "vendor": null,
+         "worker": "review"
+        }
+       }
+      ],
+      "submission_id": "sub-one",
+      "terminal_policy": "report-and-hold",
+      "test_scope": [
+       "v12/python/tests/job_manager"
+      ],
+      "verification_profile": {
+       "state": "legacy-unselected"
+      },
+      "work_dependencies": null
+     }
+    ],
+    "observed_at": "2026-09-02T00:00:00.000Z",
+    "schema": "baton.v12.job-status/9"
+   },
+   "step": "admitted"
+  },
+  {
+   "document": {
+    "canonical": true,
+    "incarnation": "jobs-1",
+    "jobs": [
+     {
+      "activity_word": "WORKING",
+      "archived": false,
+      "cancellation": null,
+      "control": null,
+      "control_mode": "AUTOMATIC",
+      "created_at": "2026-09-02T00:00:00.000Z",
+      "execution_limits": {
+       "boundaries": {
+        "host_verification": {
+         "default_seconds": 300,
+         "origin": "compatibility",
+         "seconds": 300,
+         "setting": "verification_command_seconds"
+        },
+        "integration_verification": {
+         "default_seconds": 1800,
+         "origin": "compatibility",
+         "seconds": 1800,
+         "setting": "verification_command_seconds"
+        },
+        "ordinary_verification": {
+         "default_seconds": 900,
+         "origin": "compatibility",
+         "seconds": 900,
+         "setting": "verification_command_seconds"
+        },
+        "provider_turn": {
+         "default_seconds": 7200,
+         "origin": "compatibility",
+         "seconds": 7200,
+         "setting": "provider_turn_seconds"
+        }
+       },
+       "compatibility_generation": 3,
+       "requested": {
+        "worker_resources": {
+         "review": {
+          "cpu_millis": 2000,
+          "memory_bytes": 4294967296
+         }
+        }
+       },
+       "scope": "per-invocation",
+       "units": "seconds"
+      },
+      "input_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "job_id": "one",
+      "owner_decisions": [],
+      "policy_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "project_binding": {
+       "project_id": null,
+       "schema": "baton.v12.job-project-view/1",
+       "state": "unassigned"
+      },
+      "review_rounds": null,
+      "stages": [
+       {
+        "allocation": {
+         "allocation_state": "reserved",
+         "assignment_id": "attempt-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+         "canonical_principal": "principal:review",
+         "episode": 1,
+         "generation": 1,
+         "generation_digest": "sha256:1c20ccd0284e08160c3b2ac8bcee5862026f50a6f3912d98a86fcebf98223db1",
+         "lane": "review",
+         "participant": "baton.review",
+         "preferred_worker_id": null,
+         "recovery_required_at": null,
+         "release_reason": null,
+         "released_at": null,
+         "reserved_at": "2026-09-02T00:00:00.000Z",
+         "selection_outcome": "initial",
+         "separation_class": "provider-diverse",
+         "stage_id": "one/review",
+         "variant": "primary",
+         "worker_id": "review",
+         "worker_profile_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+         "worker_profile_name": "reference"
+        },
+        "allocations": [
+         {
+          "allocation_state": "reserved",
+          "assignment_id": "attempt-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+          "canonical_principal": "principal:review",
+          "episode": 1,
+          "generation": 1,
+          "generation_digest": "sha256:1c20ccd0284e08160c3b2ac8bcee5862026f50a6f3912d98a86fcebf98223db1",
+          "lane": "review",
+          "participant": "baton.review",
+          "preferred_worker_id": null,
+          "recovery_required_at": null,
+          "release_reason": null,
+          "released_at": null,
+          "reserved_at": "2026-09-02T00:00:00.000Z",
+          "selection_outcome": "initial",
+          "separation_class": "provider-diverse",
+          "stage_id": "one/review",
+          "variant": "primary",
+          "worker_id": "review",
+          "worker_profile_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "worker_profile_name": "reference"
+         }
+        ],
+        "artifacts": null,
+        "attempt_diagnostics": null,
+        "attempt_id": "attempt-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+        "claim": {
+         "attempt_id": "attempt-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+         "episode": 1,
+         "offer_id": "offer-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3"
+        },
+        "corrections": 0,
+        "deferral": [
+         {
+          "act": "dispatch",
+          "attempt_id": "attempt-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+          "category": "refused",
+          "code": "capability",
+          "episode": 1,
+          "incarnation": "jobs-1",
+          "message": "this fake deployment was given no dispatch for one/review",
+          "observed": "2026-09-02T00:00:00.000Z",
+          "operation_id": null,
+          "outstanding": true,
+          "since": "2026-09-02T00:00:00.000Z",
+          "why_retained": null
+         }
+        ],
+        "diagnostic_degradation": null,
+        "episode": 1,
+        "episodes": [
+         {
+          "attempt_id": "attempt-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+          "ended_at": null,
+          "ended_revision": null,
+          "ended_state": null,
+          "episode": 1,
+          "incarnation": "jobs-1",
+          "offer_id": "offer-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+          "opened_at": "2026-09-02T00:00:00.000Z",
+          "stage_id": "one/review"
+         }
+        ],
+        "exchange": null,
+        "gates": [],
+        "integration_hold": null,
+        "job_id": "one",
+        "kind": "review",
+        "offer_id": "offer-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+        "owner_start_history": [],
+        "owner_start_pending": [],
+        "owner_start_required": false,
+        "owner_starts": [],
+        "phase": {
+         "name": "review",
+         "origin": "role"
+        },
+        "profile_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "profile_name": "reference",
+        "receipts": [
+         {
+          "act": "admit",
+          "detail": {
+           "canonical_state": "committed",
+           "refusal": null,
+           "result": {
+            "offer_id": "offer-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+            "work_id": "work:one"
+           },
+           "settled_at": "2026-09-02T00:00:00.000Z"
+          },
+          "episode": 1,
+          "operation_id": "offer.issue:offer-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+          "recorded_at": "2026-09-02T00:00:00.000Z",
+          "stage_id": "one/review",
+          "state": "performed"
+         },
+         {
+          "act": "claim",
+          "detail": {
+           "canonical_state": "committed",
+           "refusal": null,
+           "result": {
+            "offer_id": "offer-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+            "state": "claimed"
+           },
+           "settled_at": "2026-09-02T00:00:00.000Z"
+          },
+          "episode": 1,
+          "operation_id": "offer.settle:offer-29028f79ed9e9cbc084af2abe8e0c1b8228913a32c8e9333bd19fe9f7a4057e3",
+          "recorded_at": "2026-09-02T00:00:00.000Z",
+          "stage_id": "one/review",
+          "state": "performed"
+         }
+        ],
+        "runtime": {
+         "activity": null,
+         "assignment": null,
+         "cleanup": null,
+         "execution_runtime": "running",
+         "runtime_id": "runtime-one/review"
+        },
+        "stage_id": "one/review",
+        "state": "starting",
+        "work_id": "work:one",
+        "worker_identity": {
+         "account": null,
+         "confirmation": "unconfirmed",
+         "family": null,
+         "model": null,
+         "vendor": null,
+         "worker": "review"
+        }
+       }
+      ],
+      "submission_id": "sub-one",
+      "terminal_policy": "report-and-hold",
+      "test_scope": [
+       "v12/python/tests/job_manager"
+      ],
+      "verification_profile": {
+       "state": "legacy-unselected"
+      },
+      "work_dependencies": null
+     }
+    ],
+    "observed_at": "2026-09-02T00:00:00.000Z",
+    "schema": "baton.v12.job-status/9"
+   },
+   "step": "claimed-and-launched"
+  }
+ ],
+ "provenance": "Job 007: status documents published by a real Job store driven with the deterministic fake deployment (tests.job_manager.test_status claim_window_snapshots / pooled_admission_snapshots); no live provider or engine."
+}

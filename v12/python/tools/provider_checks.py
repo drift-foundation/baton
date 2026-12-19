@@ -527,7 +527,7 @@ def render_usage(windows, observed, reason=None):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--config', type=Path)
     parser.add_argument('--timeout', type=float, default=45, help='seconds per check (default 45, max 300)')
     parser.add_argument('--live', action='store_true',

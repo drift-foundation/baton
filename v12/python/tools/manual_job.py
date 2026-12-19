@@ -81,7 +81,8 @@ def _owner_actor(selector, selector_path):
 
     uid = os.getuid()
     places = instance.layout(selector["destination"])
-    if uid != os.geteuid() or Path(selector_path).absolute() != Path(places["instance"]):
+    # Job 078: the dispatcher hands the selector's real path (a project link resolved), so compare real paths.
+    if uid != os.geteuid() or os.path.realpath(selector_path) != os.path.realpath(places["instance"]):
         raise ContractRefusal("refused", "precondition", "owner commands require the installed owner's account and canonical selector; "
                               "run as that account (not setuid) with --instance " + places["instance"])
     try:

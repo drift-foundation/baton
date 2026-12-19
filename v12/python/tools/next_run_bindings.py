@@ -965,7 +965,7 @@ def main(argv=None, *, stream=None):
     parser = argparse.ArgumentParser(
         prog="baseline_bindings",
         description="Compose the single-implementation packet's per-Job "
-                    "bindings. Grants nothing and runs nothing.")
+                    "bindings. Grants nothing and runs nothing.", allow_abbrev=False)
     parser.add_argument("--selections", required=True,
                         help="the JSON document naming every owner selection")
     parser.add_argument("--base", required=True,

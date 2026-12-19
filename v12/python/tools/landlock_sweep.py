@@ -366,7 +366,7 @@ def _host_command(options):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--gate", help="run exactly one gate and write --report")
     parser.add_argument("--report", help="single-gate JSON report path")
     parser.add_argument("--group", help="run one whole test group confined; write --output")

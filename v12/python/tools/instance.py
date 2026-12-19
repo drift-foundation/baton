@@ -274,8 +274,9 @@ def own_selector():
 def selector_path(place):
     """Bind CLI input to its caller's cwd before recording durable operands.
 
-    Keep symlinks visible: resolving them would turn a noncanonical selector
-    (such as current/instance.json) into an authenticated owner selector.
+    No link is resolved here. Job 078: the installed dispatcher
+    (`stack_command.selected`) already handed the selector's real path; an
+    internal `python -m tools.*` entry is given what it is given.
     Stored requests bypass this intake helper and retain their exact bytes.
     """
     path = os.path.abspath(place)
@@ -494,7 +495,7 @@ def main(argv=None, *, stream=sys.stdout):
     """
     parser = argparse.ArgumentParser(
         prog="instance",
-        description="Answer one question about a prepared v12 instance.")
+        description="Answer one question about a prepared v12 instance.", allow_abbrev=False)
     parser.add_argument("question", choices=ANSWERS)
     parser.add_argument("instance",
                         help="the instance.json a bootstrap emitted")

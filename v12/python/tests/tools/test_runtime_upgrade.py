@@ -733,7 +733,8 @@ class TheDeployedJustfileFollowsTheRuntime(Fixture):
             with self.subTest(recipe=name):
                 refused, reached = self.served(now[name])
                 self.assertIsNone(refused)
-                self.assertEqual(reached[:3], ["--instance", self.places["instance"], verb])
+                # Job 078: the dispatcher hands the one selector as `--instance=<real path>`.
+                self.assertEqual(reached[:2], ["--instance=" + os.path.realpath(self.places["instance"]), verb])
         self.assertEqual(now["monitor"][-2:], ["--interval", "5"])
         self.assertEqual(now["identity"], ["identity"])
         # A repeat is unchanged and rewrites nothing.

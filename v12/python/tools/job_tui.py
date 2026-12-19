@@ -1936,7 +1936,7 @@ def main(argv=None, *, stream=None, source=None):
         prog="job_tui",
         description="Read-only terminal interface over a v12 status snapshot. "
                     "It reads the published document and performs no act; "
-                    "leaving it does not affect any Job or Run.")
+                    "leaving it does not affect any Job or Run.", allow_abbrev=False)
     parser.add_argument("--status", required=False,
                         help="path to the published status document, as `monitor` reads it")
     parser.add_argument("--interval", type=float, default=INTERVAL_SECONDS,

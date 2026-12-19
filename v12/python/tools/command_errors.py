@@ -38,6 +38,13 @@ def diagnostic(message, *, file=None):
 
 
 class ArgumentParser(argparse.ArgumentParser):
+    """Job 078 (owner 2026-12-18): no flag is ever abbreviated. Subparsers
+    (`add_parser`) are built with this class, so they refuse `--inst` too."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs["allow_abbrev"] = False
+        super().__init__(*args, **kwargs)
+
     def error(self, message):
         if active():
             raise CommandRefusal(message)

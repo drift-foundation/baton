@@ -2,8 +2,14 @@
 
 Owner CLI input is made absolute in the caller's working directory and validated
 with `instance.read` and `instance.verify` before dispatch or persistence.
-`instance.selector_path` deliberately does not resolve symlinks: owner
-canonical-selector authentication must still reject `current/instance.json`.
+Job 078 (owner 2026-12-18): the installed `baton-v12-stack` dispatcher is the one
+reader of `--instance` on the command line. It refuses the flag repeated,
+abbreviated or without a value, resolves the selector once to its real path (a
+project link such as `~/baton-instances/baton/instance.json`, or `..`, resolves
+as the kernel does) and hands every consumer, rename lookups included, the same
+words with `--instance=<real path>`. Owner authentication accepts that real path;
+it still refuses a selector naming another instance. `instance.selector_path`
+resolves nothing itself; `python -m tools.*` entries are internal.
 The serving manager and queue owners do not rewrite stored requests, preserving
 exact absolute-request replay and collision checks.
 
@@ -35,7 +41,8 @@ not persist their spelling.
 `sh v12/python/verify-absolute-instance.sh` uses plain `python3 -B`, one test
 process, and individual IDs in `tools-pure`. It covers new and already-stored
 absolute requests for each selector queue, caller/manager working-directory
-separation, current-link refusal, malformed selector and runtime refusals,
+separation, the dispatcher's selector refusals and real-path handoff (a project
+link and `..`, every installed verb's printed fix), malformed selector and runtime refusals,
 direct-recording command intake, and existing settlement/Start/withdrawal,
 authentication, archive/DONE and cancellation behavior. Queue transport tests
 simulate manager contention and final execution while using real selectors,

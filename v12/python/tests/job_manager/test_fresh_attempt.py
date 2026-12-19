@@ -20,6 +20,7 @@ a time) and as the real adapters (so the fakes are not the only thing proved).
 import json
 import os
 import pathlib
+import re
 import unittest
 from contextlib import contextmanager
 
@@ -964,9 +965,16 @@ class TheCommandRequestsTheOperation(FreshAttemptCase):
         self.assertEqual(state(), "admitted")
         self.assertEqual(driven(lambda stream: self.assertEqual(stack_command.main(new), 0)), finished)
         with self.assertRaisesRegex(command_errors.CommandRefusal, "is now `run fresh-attempt R`; use `baton-v12-stack "
-                                    + " ".join(new).replace("--", "--") + "`"):
+                                    # Job 078: the selector is resolved before the rename lookup (`--instance=<real path>`).
+                                    + re.escape(" ".join(_resolved(new))) + "`"):
             stack_command.main(["manager", *triple, "fresh-attempt", "--prior-job", PRIOR, *operands])
 
+
+
+def _resolved(argv):
+    """Job 078: `argv` as the installed dispatcher hands it on: its one `--instance X` as `--instance=<realpath X>`."""
+    at = argv.index("--instance")
+    return [*argv[:at], "--instance=" + os.path.realpath(argv[at + 1]), *argv[at + 2:]]
 
 class TheRealBindingAdapter(ValidFixture):
     """The deployment owner, driven against a REAL disposable instance.

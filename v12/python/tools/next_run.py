@@ -378,7 +378,7 @@ def recover(root, name):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('action', choices=['install', 'prepare', 'start', 'status', 'recover'])
     parser.add_argument('--installation', required=True)
     parser.add_argument('--inputs')

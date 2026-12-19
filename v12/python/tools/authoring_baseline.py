@@ -2808,7 +2808,7 @@ def main(argv=None, *, stream=None, compose=None, image_inspect=None, shutdown=N
     stream = sys.stderr if stream is None else stream
     parser = argparse.ArgumentParser(
         prog="baseline",
-        description="Drive ONE bounded managed implementation and stop.")
+        description="Drive ONE bounded managed implementation and stop.", allow_abbrev=False)
     parser.add_argument("--packet", required=True,
                         help="the reviewed packet manifest")
     parser.add_argument("--incarnation", required=True,

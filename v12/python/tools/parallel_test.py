@@ -1988,7 +1988,7 @@ def group_command(group=None):
 
 def main(argv=None, suite=None, out=sys.stdout, progress=sys.stderr):
     parser = argparse.ArgumentParser(prog="parallel_test",
-                                     description="Run the safe v12 source tests across available CPUs.")
+                                     description="Run the safe v12 source tests across available CPUs.", allow_abbrev=False)
     parser.add_argument("--jobs", default=None,
                         help="lower the worker count; a whole number from 1 to the host's "
                              "available CPUs. Omitted means all of them.")

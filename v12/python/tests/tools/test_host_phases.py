@@ -184,10 +184,10 @@ class HostPhases(unittest.TestCase):
         started = new('run', 'start-host-phase', run, '--instance', instance, '--phase', 'review')
         self.assertEqual(started, self.manager('start-host-phase', '--job', run, '--phase', 'review'))
         with self.assertRaisesRegex(command_errors.CommandRefusal, 'is now `run start-host-phase R`; use `baton-v12-stack '
-                                    'run start-host-phase ' + run + ' --instance '):
+                                    'run start-host-phase ' + run + ' --instance='):
             stack_command.main(['manager', 'start-host-phase', '--instance', instance, '--job', run, '--phase', 'review'])
         with self.assertRaisesRegex(command_errors.CommandRefusal, 'is now `job open-host-run J`; use `baton-v12-stack '
-                                    'job open-host-run ' + c.work + ' --instance '):
+                                    'job open-host-run ' + c.work + ' --instance='):
             stack_command.main(['manager', 'open-host-run', '--instance', instance, '--work', c.work, '--request-id', OPERATION,
                                 '--statement', 'Host-managed'])
 

@@ -487,7 +487,7 @@ def _main(argv):
     here = pathlib.Path(__file__).resolve().parents[2] / "worker"
     parser = argparse.ArgumentParser(
         prog="worker_image",
-        description="Build the v12 reference worker image reproducibly.")
+        description="Build the v12 reference worker image reproducibly.", allow_abbrev=False)
     parser.add_argument("--engine", default="docker")
     parser.add_argument("--context", default=str(here))
     parser.add_argument("--dockerfile", default=str(here / "Dockerfile"))

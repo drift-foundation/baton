@@ -4659,7 +4659,7 @@ def main(argv, *, capabilities, retry_capabilities=None,
 
     parser = argparse.ArgumentParser(
         prog="dogfood_operator",
-        description="Run one supervised v12 dogfood attempt.")
+        description="Run one supervised v12 dogfood attempt.", allow_abbrev=False)
     parser.add_argument("--grants", required=True,
                         help="the JSON document of operator decisions")
     parser.add_argument("--evidence", required=True,

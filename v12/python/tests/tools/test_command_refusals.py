@@ -9,6 +9,7 @@ import unittest
 import argparse
 import importlib
 import json
+import os
 from unittest import mock
 from pathlib import Path
 from tools import command_errors, stack_command
@@ -278,6 +279,8 @@ class InstalledErrors(CommandAssertions, unittest.TestCase):
                     '--work-id', 'W7', '--submission-id', 's', '--project', 'P', '--source-commit', 'f' * 40]
         # 05A: the suggestion spells the renamed flags as the new leaf takes them.
         shown = ' '.join(operands).replace('--job-id', '--run-id').replace('--work-id', '--job')
+        # Job 078: the dispatcher hands the rename lookup the resolved selector (`--instance=<real path>`).
+        shown = shown.replace('--instance /st', '--instance=' + os.path.realpath('/st'))
         self.refused(self.invoke(['manager', '--store', '/s', '--incarnation', 'i', '--authority-uuid', 'u',
                                   'fresh-attempt', '--prior-job', run, *operands]),
                      'is now `run fresh-attempt R`; use `baton-v12-stack run fresh-attempt ' + run
@@ -312,7 +315,8 @@ class InstalledErrors(CommandAssertions, unittest.TestCase):
             else:
                 item = ['<Job-of-Run-' + run + '>'] + (['--run', run] if row.slot == 'run' else [])
             adds = [word for before, after in row.say if before == '+' for word in after]
-            new = list(row.new) + item + common + adds
+            # Job 078: the dispatcher hands every consumer (the rename lookup too) `--instance=<real path>`.
+            new = list(row.new) + item + ['--instance=' + os.path.realpath('/missing/i.json'), *common[2:]] + adds
             if row.old == ('manager', 'close-job'):
                 # A Job-owned Run closes with its Job: `job close J`'s own operands, not the old ones.
                 new = ['job', 'close', '<J>', '--instance', '/missing/i.json', '--participant', '<owner-participant>',
@@ -333,7 +337,7 @@ class InstalledErrors(CommandAssertions, unittest.TestCase):
         self.refused(self.invoke(['logs', '--logs', '/l', '--attempt', 'a', 'read', '--stream', 'provider.stderr']),
                      'use `baton-v12-stack attempt logs --logs /l --attempt a read --stream provider.stderr`')
         self.refused(self.invoke(['--debug', 'job-store', '--instance', '/i.json', 'convert', '--settled-status', 's']),
-                     'use `baton-v12-stack admin run-store --instance /i.json convert --settled-status s`')
+                     'use `baton-v12-stack admin run-store --instance=/i.json convert --settled-status s`')
         # The module boundary refuses too, not only the installed router.
         from tools import job_manager
         with self.assertRaises(command_errors.CommandRefusal) as raised:
@@ -375,7 +379,7 @@ class InstalledErrors(CommandAssertions, unittest.TestCase):
                 self.assertNotIn(old[0], stack_command.COMMANDS if len(old) == 1 else ())
                 self.refused(self.invoke([*old, '--instance', '/missing/i.json']),
                              'renamed: `' + ' '.join(old) + '` is now `' + new + '`; use `baton-v12-stack ' + new
-                             + ' --instance /missing/i.json`')
+                             + ' --instance=' + os.path.realpath('/missing/i.json') + '`')
         # The new spellings reach their owners.
         code, out, err = self.invoke(['scheduler', 'drain-status', '--instance', '/missing/instance'])
         self.assertNotIn('renamed', err)
@@ -522,6 +526,65 @@ def contract_case(name):
         with mock.patch.dict(stack_command.COMMANDS, {name: mock.Mock(side_effect=refusal('held precondition'))}):
             self.refused(self.invoke([name]), 'held precondition')
     return test
+
+
+class NoAbbreviations(unittest.TestCase):
+    """Job 078 (owner 2026-12-18): allow_abbrev=False on EVERY argparse parser, read from the source.
+
+    `command_errors.ArgumentParser` (and every subparser `add_parser` builds from it) forces it. Every other
+    parser -- `argparse.ArgumentParser(...)`, a class deriving from it, and each `add_parser` in a module that
+    builds one -- passes `allow_abbrev=False` where it is constructed."""
+    ROOTS = ('tools', 'src', '../worker')
+
+    @staticmethod
+    def offending(text):
+        import ast
+        tree = ast.parse(text)
+        plain = {node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
+                 and any(ast.unparse(base) == 'argparse.ArgumentParser' for base in node.bases)}
+        plain |= {'ArgumentParser' for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+                  and node.module == 'argparse' and any(one.name == 'ArgumentParser' for one in node.names)}
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+        built = [call for call in calls if ast.unparse(call.func) == 'argparse.ArgumentParser'
+                 or (isinstance(call.func, ast.Name) and call.func.id in plain)]
+        added = [call for call in calls if isinstance(call.func, ast.Attribute) and call.func.attr == 'add_parser'] if built else []
+        refuse = lambda call: not any(one.arg == 'allow_abbrev' and isinstance(one.value, ast.Constant)
+                                      and one.value.value is False for one in call.keywords)
+        return sorted(call.lineno for call in built + added if refuse(call))
+
+    def test_every_parser_in_the_source_refuses_abbreviations(self):
+        here = Path(__file__).resolve().parents[2]
+        found = {}
+        for root in self.ROOTS:
+            for path in sorted((here / root).rglob('*.py')):
+                text = path.read_text()
+                if 'ArgumentParser' in text or 'add_parser' in text:
+                    lines = self.offending(text)
+                    if lines:
+                        found[str(path.relative_to(here))] = lines
+        self.assertEqual(found, {}, 'pass allow_abbrev=False to these parsers (Job 078)')
+
+    def test_the_scan_sees_each_spelling(self):
+        bad = ('import argparse\nclass Q(argparse.ArgumentParser): pass\n'
+               'a = argparse.ArgumentParser()\nb = Q(add_help=False)\nc = a.add_subparsers().add_parser("x")\n'
+               'd = argparse.ArgumentParser(allow_abbrev=True)\n')
+        self.assertEqual(self.offending(bad), [3, 4, 5, 6])
+        good = ('import argparse\nfrom tools import command_errors\na = argparse.ArgumentParser(allow_abbrev=False)\n'
+                'b = a.add_subparsers().add_parser("x", allow_abbrev=False)\n')
+        self.assertEqual(self.offending(good), [])
+        self.assertEqual(self.offending('from tools import command_errors\n'
+                                        'p = command_errors.ArgumentParser()\np.add_subparsers().add_parser("x")\n'), [])
+
+    def test_the_installed_parser_class_forces_it_on_parsers_and_subparsers(self):
+        parser = command_errors.ArgumentParser(prog='x', allow_abbrev=True)
+        parser.add_argument('--instance')
+        leaf = parser.add_subparsers(dest='verb').add_parser('leaf')
+        leaf.add_argument('--request-id')
+        self.assertFalse(parser.allow_abbrev)
+        self.assertFalse(leaf.allow_abbrev)
+        for argv in (['--inst', 'A'], ['leaf', '--req', 'r']):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parser.parse_args(argv)
 
 
 class EntryPoints(CommandAssertions, unittest.TestCase):

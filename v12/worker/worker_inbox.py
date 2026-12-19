@@ -352,7 +352,7 @@ def session_id(program, record):
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=INSTRUCTIONS)
+    parser = argparse.ArgumentParser(description=INSTRUCTIONS, allow_abbrev=False)
     parser.add_argument('--after', type=int, default=0)
     parser.add_argument('--rulings', action='store_true', help='read standing ruling history without advancing the conversation cursor')
     args = parser.parse_args()

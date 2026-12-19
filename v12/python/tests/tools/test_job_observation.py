@@ -1316,7 +1316,12 @@ class JobHeadlines(unittest.TestCase):
                 self.check(doc, "IN PROGRESS", "in progress; admission admitted")
                 del stages[1:]
                 stages[0].pop("allocation")
-                self.check(doc, "UNKNOWN", "admission unknown")
+                # 007: the viewer's UNKNOWN index row says why, explanation first; `status` keeps its bare word.
+                status, listed, _ = views(doc)
+                for text, ending in ((status, "UNKNOWN"), (listed, "UNKNOWN · admission evidence missing · implementation")):
+                    line = next(one for one in text.splitlines() if one.startswith(("Job Unnamed (job-a) |", "JOB Unnamed (job-a) |")))
+                    self.assertTrue(line.endswith(ending), line)
+                    self.assertIn("admission unknown", text)
 
     def test_cancellation_priority_keeps_phase_positions(self):
         for state, position in (("running","in progress"), ("offered","admitted"), ("queued","ready")):
@@ -3180,3 +3185,187 @@ class WorkflowPhaseNamesOnEverySurface(unittest.TestCase):
         job["stages"][0]["phase"] = {"name": "implementation",
                                      "origin": "role"}
         self.assertEqual(model.run_progress(job), "impl/2/1")
+
+
+
+class AdmissionTransitionFromRecordedSnapshots(unittest.TestCase):
+    """Job 007: how the viewer explains QUEUED -> UNKNOWN -> ADMITTED, from recorded status documents.
+
+    `tests/fixtures/admission-transition-007.json` is what a real Job store
+    published with the deterministic fake deployment (simulated; pinned by
+    `tests.job_manager.test_status.AdmissionTransition`). The intermediate
+    snapshot is a stage whose canonical observation finds the claim held by
+    its own offer while the Job store read carries no admit receipt: a
+    transient mismatch between the separately read Job and control snapshots
+    (restart adoption does recover committed receipts). The headline and the
+    Run word stay main's; the claim (RULE 1, `claim_admits`) and the missing
+    evidence are said in the detail facts and the index row only."""
+
+    FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "admission-transition-007.json"
+    RUNNING_WORDS = ("in progress", "PROGRESS", "execution started", "provider started", "provider ran")
+    CLAIM_FACT = "claimed by its own offer (Worker Manager); admit receipt absent from this snapshot"
+    CLAIM_ROW = "claimed by own offer, admit receipt absent · job-a/implementation"
+
+    def sequence(self, name):
+        return [(one["step"], one["document"]) for one in json.loads(self.FIXTURE.read_text())[name]]
+
+    def window(self):
+        return copy.deepcopy(self.sequence("claim_window")[1][1])
+
+    def view(self, doc):
+        return model.job_view(doc, doc["jobs"][0])
+
+    def surfaces(self, doc):
+        """`views`, with the detail of this document's own Run."""
+        output = io.StringIO()
+        stack._print_job_outcomes({"state": "fresh", "canonical": True, "document": doc}, output)
+        snapshot = job_viewer.read_snapshot(doc, received_at=0)
+        return (output.getvalue(), "\n".join(job_viewer.render_list(snapshot, now=0, wall_now=EPOCH)),
+                "\n".join(job_viewer.render_detail(snapshot, doc["jobs"][0]["job_id"], now=0, wall_now=EPOCH)))
+
+    def tui_row(self, doc):
+        import types
+        from tools import job_tui
+        (_, seen, job), = job_tui.view_of(types.SimpleNamespace(document=doc, observed_at=None)).jobs
+        headline, _ = model.index_status(job, seen)
+        reason = model.index_reason(seen)
+        return model.tui_job_headline(headline) + (" · " + reason if reason else "")
+
+    def shared_word(self, doc):
+        return model.shared_job_view(doc, dict(job_word="ACTIVE", acting_run=doc["jobs"][0], observation_state="available"))["run_word"]
+
+    def test_the_claim_window_is_explained_in_detail_and_index_rows_only(self):
+        steps = self.sequence("claim_window")
+        self.assertEqual([label for label, _ in steps], ["queued", "claimed-before-admit-receipt", "claimed-after-sweep"])
+        # The headline and the Run word are main's.
+        self.assertEqual([self.view(doc)["headline"] for _, doc in steps], ["QUEUED", "UNKNOWN", "UNKNOWN"])
+        self.assertEqual([self.tui_row(doc) for _, doc in steps],
+                         ["QUEUED"] + ["UNKNOWN · " + self.CLAIM_ROW[:47] + "…"] * 2)
+        for _, doc in steps[1:]:
+            phase = self.view(doc)["phases"][0]
+            # A claim is a fact, not admission: the row keeps its unknown position.
+            self.assertEqual((phase["admission"], phase["row_position"]), ("unknown", "unknown (reported state: claimed) · admission unknown"))
+            self.assertIn(self.CLAIM_FACT, phase["facts"])
+            for text in self.surfaces(doc):
+                self.assertIn(self.CLAIM_FACT, text)
+                for word in self.RUNNING_WORDS:
+                    self.assertNotIn(word, text)
+
+    def test_the_claim_changes_no_headline_or_Run_word(self):
+        doc = self.window()
+        bare = copy.deepcopy(doc)
+        del bare["jobs"][0]["stages"][0]["claim"]
+        self.assertEqual((self.view(doc)["headline"], self.view(doc)["headline_reason"], self.shared_word(doc)),
+                         (self.view(bare)["headline"], self.view(bare)["headline_reason"], self.shared_word(bare)))
+        self.assertEqual(self.tui_row(bare), "UNKNOWN · admission evidence missing · job-a/implementati…")
+        self.assertNotIn("claimed by its own offer", "\n".join(self.surfaces(bare)))
+
+    def test_RULE_1_a_claim_is_evidence_only_when_canonical_open_unique_and_one_offer(self):
+        """One table: each negative is no evidence -- no claim fact, and the row says evidence is missing."""
+        def foreign_on_both(doc):
+            stage = doc["jobs"][0]["stages"][0]
+            stage["offer_id"] = stage["claim"]["offer_id"] = "offer-foreign"
+        def ended(state):
+            def change(doc):
+                doc["jobs"][0]["stages"][0]["episodes"][0].update(ended_state=state, ended_at="2026-09-02T00:00:01.000Z")
+            return change
+        def member(key, value, where="claim"):
+            def change(doc):
+                stage = doc["jobs"][0]["stages"][0]
+                (stage if where == "stage" else stage["episodes"][0] if where == "episode" else stage["claim"])[key] = value
+            return change
+        def drop(key, where="claim"):
+            def change(doc):
+                stage = doc["jobs"][0]["stages"][0]
+                (stage["episodes"][0] if where == "episode" else stage).pop(key)
+            return change
+        def extra_row(first, **changes):
+            """Ambiguous history (review r2 item 5): a second row for the same episode or attempt, before or after."""
+            def change(doc):
+                rows = doc["jobs"][0]["stages"][0]["episodes"]
+                other = dict(rows[0], **changes)
+                rows[:] = [other, rows[0]] if first else [rows[0], other]
+            return change
+        expired = dict(ended_state="expired", ended_at="2026-09-02T00:00:01.000Z")
+        cases = {
+            "foreign offer on both stage and claim": foreign_on_both,
+            "episode expired": ended("expired"),
+            "episode ended, state only": member("ended_state", "expired", "episode"),
+            "episode ended, instant only": member("ended_at", "2026-09-02T00:00:01.000Z", "episode"),
+            "episode open-ness not stated": drop("ended_state", "episode"),
+            "canonical false": lambda doc: doc.update(canonical=False),
+            "canonical absent": lambda doc: doc.pop("canonical"),
+            "episode offer differs": member("offer_id", "offer-foreign", "episode"),
+            "claim offer differs": member("offer_id", "offer-foreign"),
+            "stage offer differs": member("offer_id", "offer-foreign", "stage"),
+            "claim episode 2": member("episode", 2),
+            "claim episode True": member("episode", True),
+            "claim attempt differs": member("attempt_id", "attempt-other"),
+            "claim offer empty": member("offer_id", ""),
+            "claim offer null": member("offer_id", None),
+            "claim not a mapping": lambda doc: doc["jobs"][0]["stages"][0].update(claim="claimed"),
+            "claim absent": drop("claim", "stage"),
+            "contradictory expired row first": extra_row(True, **expired),
+            "contradictory expired row last": extra_row(False, **expired),
+            "duplicate open row first": extra_row(True),
+            "duplicate open row last": extra_row(False),
+            "same episode, other attempt": extra_row(False, attempt_id="attempt-other", **expired),
+            "same attempt, other episode": extra_row(True, episode=2, **expired),
+            # Review r3 item 5: a second OPEN episode with distinct identities, in both orders.
+            "second open episode, distinct identities, first": extra_row(True, episode=2, attempt_id="attempt-other", offer_id="offer-other"),
+            "second open episode, distinct identities, last": extra_row(False, episode=2, attempt_id="attempt-other", offer_id="offer-other"),
+        }
+        recorded = self.window()
+        stage = recorded["jobs"][0]["stages"][0]
+        self.assertTrue(model.claim_admits(stage, stage["episodes"], True))
+        self.assertIn(self.CLAIM_FACT, self.view(recorded)["phases"][0]["facts"])
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                doc = copy.deepcopy(recorded)
+                change(doc)
+                stage = doc["jobs"][0]["stages"][0]
+                self.assertFalse(model.claim_admits(stage, stage["episodes"], doc.get("canonical")))
+                seen = self.view(doc)
+                self.assertEqual(seen["headline"], "UNKNOWN")
+                self.assertFalse(any("claimed by its own offer" in fact for phase in seen["phases"] for fact in phase["facts"]))
+                self.assertNotIn("claimed by its own offer", "\n".join(self.surfaces(doc)))
+                self.assertNotIn("claimed by own offer", self.tui_row(doc))
+
+    def test_beside_the_claim_an_unsuccessful_admit_receipt_is_said_never_absent(self):
+        """Review r3 concern: `absent` only when the snapshot has no admit receipt for the live episode."""
+        for state, detail, word in (("refused", {}, "refused"), ("performed", {"canonical_state": "pending"}, "unsuccessful")):
+            with self.subTest(receipt=state):
+                doc = self.window()
+                stage = doc["jobs"][0]["stages"][0]
+                stage["receipts"] = [*stage.get("receipts", []), {"act": "admit", "state": state, "episode": stage["episode"], "detail": detail}]
+                facts = self.view(doc)["phases"][0]["facts"]
+                self.assertIn("claimed by its own offer (Worker Manager); admit receipt " + word, facts)
+                self.assertFalse(any("absent" in fact for fact in facts), facts)
+                # The 48-character index reason keeps its first 47 characters.
+                self.assertEqual(self.tui_row(doc), "UNKNOWN · " + ("claimed by own offer, admit receipt " + word + " · job-a/implementation")[:47] + "…")
+                for text in self.surfaces(doc):
+                    self.assertNotIn("admit receipt absent", text)
+
+    def test_an_UNKNOWN_row_says_its_explanation_before_a_long_stage_id(self):
+        """Review r2 item 7: an ordinary UUID stage id does not truncate the explanation away."""
+        doc = self.window()
+        stage = doc["jobs"][0]["stages"][0]
+        stage["stage_id"] = "12345678-1234-4234-9234-123456789abc/implementation"
+        row = self.tui_row(doc)
+        self.assertTrue(row.startswith("UNKNOWN · claimed by own offer, admit receipt absent · 12…"), row)
+        del stage["claim"]
+        self.assertTrue(self.tui_row(doc).startswith("UNKNOWN · admission evidence missing · 12345678-"), self.tui_row(doc))
+        listed = "\n".join(self.surfaces(doc)[1:])
+        self.assertIn("admission evidence missing · 12345678-", listed)
+
+    def test_the_pooled_transition_confirms_admission_without_implying_a_running_worker(self):
+        steps = self.sequence("pooled")
+        self.assertEqual([label for label, _ in steps], ["queued", "admitted", "claimed-and-launched"])
+        self.assertEqual([self.view(doc)["headline"] for _, doc in steps], ["QUEUED", "ADMITTED", "ADMITTED"])
+        self.assertEqual([self.tui_row(doc).split(" · ")[0] for _, doc in steps], ["QUEUED", "ADMITTED", "ADMITTED"])
+        self.assertEqual([self.view(doc)["phases"][0]["row_position"] for _, doc in steps],
+                         ["ready", "admitted · waiting for worker to start", "admitted"])
+        for _, doc in steps[1:]:
+            for text in self.surfaces(doc):
+                for word in self.RUNNING_WORDS:
+                    self.assertNotIn(word, text)

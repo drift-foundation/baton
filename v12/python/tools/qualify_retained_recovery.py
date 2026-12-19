@@ -91,7 +91,7 @@ def qualify(jobs, seam, *, decision_id, expected, root, socket_path, provisioner
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     for name in ("factory", "configuration", "disposable-root", "docker-socket", "decision-id", "job", "producer",
                  "base", "head", "candidate-digest", "image", "approved-command", "report"):
         parser.add_argument("--" + name, required=True)

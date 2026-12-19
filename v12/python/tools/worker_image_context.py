@@ -241,7 +241,7 @@ def write_context(checkout, destination, *, wheels=None, fetch=fetch_wheels):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('checkout')
     parser.add_argument('destination')
     parser.add_argument('--wheels')

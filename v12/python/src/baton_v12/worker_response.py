@@ -316,7 +316,7 @@ def repair_instruction(error):
 
 def main(argv=None):
     import argparse
-    parser = argparse.ArgumentParser(description="Read-only response preflight; no submission or settlement.")
+    parser = argparse.ArgumentParser(description="Read-only response preflight; no submission or settlement.", allow_abbrev=False)
     parser.add_argument("--check", nargs="+", required=True,
                         choices=("proposal", "request", "reply", "review", "research", "integration"),
                         help="allowed outcomes from this turn's delivered instruction")

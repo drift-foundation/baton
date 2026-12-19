@@ -1386,3 +1386,97 @@ class TemplatePhaseNames(StatusCase):
                          self.phases_of(document, self.DESIGN_CODE_JOB))
         self.assertEqual(self.phases_of(document, retry)["design-review"],
                          {"name": "Design review", "origin": "template"})
+
+
+# Job 007: THE ADMISSION TRANSITION, recorded. `tests/fixtures/admission-
+# transition-007.json` holds the status documents these two sequences publish
+# from a real Job store with the deterministic fake deployment; the viewer
+# tests in `tests.tools.test_job_observation` read that file, and the cases
+# below prove it is still exactly what this projection publishes.
+ADMISSION_FIXTURE = (__import__("pathlib").Path(__file__).resolve().parents[1]
+                     / "fixtures" / "admission-transition-007.json")
+
+
+def claim_window_snapshots(case):
+    """Queued; then the canonical observation finds the claim held by its OWN
+    offer while the Job store read carries no admit receipt (simulated: the
+    transient mismatch of a status whose Job and control snapshots are read
+    separately, `reading._read`, around the offer's commit and its receipt);
+    then a sweep of this fake, which records nothing for a claimed stage.
+    Restart adoption does recover committed receipts in a real deployment;
+    this pins only what a snapshot of that moment publishes."""
+    jobs, acts = case.store(), FakeOperations()
+    submit(jobs, submission(jobs=[job("job-a")]))
+    held = [("queued", status(jobs, acts, observed_at=NOW))]
+    acts.observed("job-a/implementation", claimed_by=True)
+    held.append(("claimed-before-admit-receipt",
+                 status(jobs, acts, observed_at=NOW)))
+    sweep(jobs, acts, now=NOW)
+    held.append(("claimed-after-sweep", status(jobs, acts, observed_at=NOW)))
+    return held
+
+
+def pooled_admission_snapshots(case):
+    """Queued; admitted (reservation and committed admit receipt); claimed and
+    launched (claim receipt, runtime recorded, no command dispatched)."""
+    from baton_v12.job_manager import PooledManagerOperations, activate_pool
+    from tests.job_manager.test_final_allocation_release import (
+        _Bound, one_each, principals)
+    jobs, acts = case.store(), FakeOperations()
+    document = one_each()
+    resolved = principals(document)
+    activate_pool(jobs, document, resolved)
+
+    def pooled():
+        return PooledManagerOperations(
+            jobs, {(1, "impl"): _Bound(acts, "baton.impl", resolved["baton.impl"]),
+                   (1, "review"): _Bound(acts, "baton.review", resolved["baton.review"])},
+            resolved_principals=resolved)
+    submit(jobs, submission("sub-one", jobs=[
+        job("one", stages=[stage("review", "work:one")])]))
+    acts.starts("one/review", attaches=True)
+    held = [("queued", status(jobs, pooled(), observed_at=NOW))]
+    for label in ("admitted", "claimed-and-launched"):
+        sweep(jobs, pooled(), now=NOW)
+        held.append((label, status(jobs, pooled(), observed_at=NOW)))
+    return held
+
+
+class AdmissionTransition(StatusCase):
+    """007: the facts between QUEUED and confirmed admission, as published."""
+
+    def recorded(self, sequence):
+        import json
+        return [(one["step"], one["document"]) for one in
+                json.loads(ADMISSION_FIXTURE.read_text())[sequence]]
+
+    def published(self, held):
+        import json
+        return [(label, json.loads(json.dumps(document))) for label, document in held]
+
+    def test_the_claim_of_its_own_offer_is_published_with_no_admit_receipt_in_the_snapshot(self):
+        (_, queued), (_, window), (_, swept) = claim_window_snapshots(self)
+        self.assertNotIn("claim", queued["jobs"][0]["stages"][0])
+        one = window["jobs"][0]["stages"][0]
+        _offer, attempt = identities(UUID, "job-a/implementation", 1)
+        self.assertEqual((one["state"], one["receipts"], one["allocation"]),
+                         ("claimed", [], None))
+        self.assertEqual(one["claim"], {"episode": 1, "attempt_id": attempt,
+                                        "offer_id": one["offer_id"]})
+        self.assertEqual(swept["jobs"][0]["stages"][0]["claim"], one["claim"])
+
+    def test_an_unobserved_claim_publishes_none(self):
+        submit(self.jobs, submission(jobs=[job("job-a")]))
+        self.acts.observed("job-a/implementation", claimed_by=True)
+        stage_doc = status(self.jobs, Unobserved(), observed_at=NOW)["jobs"][0]["stages"][0]
+        self.assertNotIn("claim", stage_doc)
+
+    def test_the_recorded_claim_window_is_what_the_projection_publishes(self):
+        self.assertEqual(self.published(claim_window_snapshots(self)),
+                         self.recorded("claim_window"))
+
+    def test_the_recorded_pooled_admission_is_what_the_projection_publishes(self):
+        published = self.published(pooled_admission_snapshots(self))
+        self.assertEqual([one["jobs"][0]["stages"][0]["state"] for _, one in published],
+                         ["queued", "offered", "starting"])
+        self.assertEqual(published, self.recorded("pooled"))

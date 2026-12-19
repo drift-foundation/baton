@@ -1268,7 +1268,7 @@ class ReplaceRunCommand(TestCase):
                                                       '--reason', 'Abandon it'], stream=old), 0)
         self.assertEqual(json.loads(old.getvalue()), receipt)
         with self.assertRaisesRegex(command_errors.CommandRefusal, 'is now `job withdraw-replacement J`; use `baton-v12-stack '
-                                    'job withdraw-replacement ' + work + ' --instance '):
+                                    'job withdraw-replacement ' + work + ' --instance='):
             stack_command.main(['manager', 'withdraw-replacement', '--instance', case.selector, '--job', work,
                                 '--expect-run', answer['run_id'], '--reason', 'Abandon it'])
 

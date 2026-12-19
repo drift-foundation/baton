@@ -578,7 +578,7 @@ def main(argv=None):
     import fcntl
     import sys
     from tools import authoring_baseline as baseline
-    parser = argparse.ArgumentParser(description='One isolated authoring invocation with independent deadline and expiry enforcement')
+    parser = argparse.ArgumentParser(description='One isolated authoring invocation with independent deadline and expiry enforcement', allow_abbrev=False)
     parser.add_argument('--packet', required=True)
     parser.add_argument('--child-of', type=int)
     parser.add_argument('--lock-fd', type=int)

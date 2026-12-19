@@ -303,7 +303,8 @@ class NominationCase(test_connected_creation.ConnectedCreationCase):
         # The old spelling is refused naming the new one with J in place.
         code, out, err = self.router(['manager', *self.start_argv()])
         self.assertEqual((code, out), (2, ''))
-        self.assertIn('use `baton-v12-stack job schedule ' + work + ' --instance ' + self.selector, err)
+        # Job 078: the dispatcher resolves the selector before the rename lookup; the new line names its real path.
+        self.assertIn('use `baton-v12-stack job schedule ' + work + ' --instance=' + os.path.realpath(self.selector), err)
 
     def test_run_verbs_on_a_job_pin_its_selected_run_and_refuse_a_stale_pin(self):
         from tools import item_selector, job_cancellation
@@ -332,7 +333,7 @@ class NominationCase(test_connected_creation.ConnectedCreationCase):
         # The old Run-addressed spelling is refused naming that Job, never reusing R as J.
         code, out, err = self.router(['manager', 'cancel-status', '--instance', self.selector, '--job', receipt['job_id']])
         self.assertEqual(code, 2)
-        self.assertIn('use `baton-v12-stack job cancel-status ' + display + ' --run ' + receipt['job_id'] + ' --instance ' + self.selector + '`', err)
+        self.assertIn('use `baton-v12-stack job cancel-status ' + display + ' --run ' + receipt['job_id'] + ' --instance=' + os.path.realpath(self.selector) + '`', err)
 
 
 from tests.tools import test_connected_startup

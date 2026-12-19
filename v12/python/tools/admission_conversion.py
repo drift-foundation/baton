@@ -77,7 +77,7 @@ def convert(source, destination, *, kind):
 def main(argv=None):
     import argparse
     from tools import instance, stack, job_store_conversion
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False)
     parser.add_argument("--instance", required=True)
     parser.add_argument("--destination", required=True)
     args = parser.parse_args(argv)

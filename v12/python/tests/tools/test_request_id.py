@@ -8,6 +8,7 @@ import contextlib
 import importlib
 import io
 import json
+import os
 import unittest
 from unittest import mock
 
@@ -77,7 +78,7 @@ class OneOperand(unittest.TestCase):
         code, out, err = self.invoke(['manager', 'drain-admissions', '--instance', '/missing/i.json',
                                       '--operation-id', 'r-1', '--reason', 'why'])
         self.assertNotEqual(code, 0)
-        self.assertIn('use `baton-v12-stack scheduler drain --instance /missing/i.json --request-id r-1 --reason why`', err)
+        self.assertIn('use `baton-v12-stack scheduler drain --instance=' + os.path.realpath('/missing/i.json') + ' --request-id r-1 --reason why`', err)
 
     def test_thread_answer_keeps_its_request_operand(self):
         self.assertEqual(cli_renames.request_spelling(['run', 'thread', 'answer', 'R', '--request', 'q-1']),

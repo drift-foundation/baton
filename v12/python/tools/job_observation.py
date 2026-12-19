@@ -1180,9 +1180,9 @@ def _declared_phase_name(stage, job):
     return None
 
 
-def _stage_line(stage, observed_at, job=None, *, fault_sentence=None):
+def _stage_line(stage, observed_at, job=None, *, fault_sentence=None, canonical=False):
     stage = _display_stage(stage)
-    interpreted = _attempts(stage, job)
+    interpreted = _attempts(stage, job, canonical=canonical)
     # W102482 (00A): every admitted attempt carries its own recorded causes.
     # The A1 contract stands: a reserved identity without admission evidence
     # is not an attempt and stays off the attempt surfaces. An ended
@@ -2454,6 +2454,12 @@ def index_reason(observed):
         name, mark, rest = reasons[0].partition(" (host)")
         first = rest[len(" · "):] if mark and not any(one in name for one in ";·") and rest[:3] in ("", " · ") else reasons[0]
         reasons = ([first] if first else []) + reasons[1:]
+    if not reasons and observed.get("headline") == UNKNOWN.upper():
+        # 007: an UNKNOWN row says why, the explanation FIRST and then the phase, so truncation keeps the explanation.
+        reasons = [("claimed by own offer, admit receipt " + admit_receipt_word(phase["live_attempt"]) if _mapping(phase.get("live_attempt")).get("claim_held")
+                    else "admission evidence missing") + " · " + _status_text(phase["stage_id"])
+                   for phase in observed.get("phases", ()) if missing_admission(phase)] or (
+            [observed["headline_reason"]] if observed.get("headline_reason") else [])
     if not reasons or observed.get("closed_settled"):
         return ""
     text = reasons[0]
@@ -2761,8 +2767,52 @@ def _live_session_text(stage):
     return provider_session_text(_session_of(stage, attempt)) if type(attempt) is str and attempt else None
 
 
-def _attempts(stage, job):
+def missing_admission(phase):
+    """007: a non-terminal phase reported past admission with no published admission fact (its row says
+    `unknown (reported state: S) · admission unknown`)."""
+    return (phase.get("admission") == UNKNOWN and phase.get("state") not in TERMINAL_STATES
+            and str(phase.get("execution_position")).startswith("unknown (reported state:"))
+
+
+def admit_receipt_word(live):
+    """007: what this snapshot says of the live attempt's admit receipt beside its claim: `absent` only when
+    it has none; `refused` for a refused one; otherwise `unsuccessful` (present, not committed)."""
+    admits = [one for one in _rows(_mapping(live).get("receipts")) if one.get("act") == "admit"]
+    if not admits:
+        return "absent"
+    return "refused" if any(one.get("state") == "refused" for one in admits) else "unsuccessful"
+
+
+def claim_admits(stage, rows, canonical):
+    """007 RULE 1: whether the stage's published `claim` is evidence that its current episode was admitted.
+
+    Only when ALL hold: the snapshot is canonical; exactly one episode row names the stage's current
+    episode and attempt, and no other row names either (contradictory or duplicate rows are ambiguous
+    history, never evidence); it is the only open row in the stage's whole episode history; that row is open (`ended_state` and `ended_at` present and null); and the
+    stage's `offer_id`, the claim's `offer_id` and that row's `offer_id` are one non-empty identity.
+    The viewer reports it as a detail fact and an index reason; it does not change the headline."""
+    stage, claim = _mapping(stage), _mapping(_mapping(stage).get("claim"))
+    number, identity = stage.get("episode"), stage.get("attempt_id")
+    if canonical is not True or type(number) is not int or number <= 0 or type(identity) is not str or not identity:
+        return False
+    rows = _rows(rows)
+    named = [row for row in rows if row.get("episode") == number or row.get("attempt_id") == identity]
+    # A stage has at most one open episode (`episodes.py` `live_episode`); a row not stated ended counts as open.
+    opened = [row for row in rows if row.get("ended_state") is None]
+    if len(named) != 1 or len(opened) != 1 or opened[0] is not named[0]:
+        return False
+    row = named[0]
+    offer = row.get("offer_id")
+    return (type(row.get("episode")) is int and row["episode"] == number and row.get("attempt_id") == identity
+            and "ended_state" in row and row["ended_state"] is None and "ended_at" in row and row["ended_at"] is None
+            and type(claim.get("episode")) is int and claim["episode"] == number and claim.get("attempt_id") == identity
+            and type(offer) is str and bool(offer) and stage.get("offer_id") == offer and claim.get("offer_id") == offer)
+
+
+def _attempts(stage, job, *, canonical=False):
     attempts = []
+    # 007: the Worker Manager's claim of the current episode by its own offer (RULE 1); a fact, not admission.
+    held_claim = claim_admits(stage, stage.get("episodes"), canonical)
     live = None
     allocations = _rows(stage.get("allocations")) + [_mapping(stage.get("allocation"))]
     target_stage = stage.get("stage_id")
@@ -2786,7 +2836,7 @@ def _attempts(stage, job):
             admission = "not admitted"
         attempt = {"episode": number, "attempt_id": identity, "admission": admission,
                    "live": current, "allocation": allocation, "receipts": receipts,
-                   "offered": offered, "ending": row.get("ended_state"), "ended_at": row.get("ended_at"),
+                   "offered": offered, "claim_held": current and held_claim, "ending": row.get("ended_state"), "ended_at": row.get("ended_at"),
                    "stop": _stop_word(target, _diagnostic(stage, identity) if current else {})}
         # 05Q (review r2): an earlier attempt's own tier record (its tier
         # scale, model@level and level basis), as the projection kept it.
@@ -2929,6 +2979,9 @@ def _facts(stage, held, observed_at):
     if live:
         if live["offered"]:
             facts.append("offered")
+        if live.get("claim_held") and not any(receipt.get("act") == "claim" for receipt in live["receipts"]):
+            word = admit_receipt_word(live)
+            facts.append("claimed by its own offer (Worker Manager)" + ("" if live["offered"] else "; admit receipt " + word + (" from this snapshot" if word == "absent" else "")))
         for receipt in live["receipts"]:
             if receipt.get("act") == "admit" and receipt.get("state") == "refused":
                 facts.append("offer refused")
@@ -3416,7 +3469,8 @@ def earlier_run_progress(runs):
 
 def job_view(document, job, *, labels=None, fault_sentence=None):
     """Interpret one Job without I/O; callers supply shared project display labels."""
-    phases = [stage_view(stage, _mapping(document).get("observed_at"), job, fault_sentence=fault_sentence)
+    phases = [stage_view(stage, _mapping(document).get("observed_at"), job, fault_sentence=fault_sentence,
+                         canonical=_mapping(document).get("canonical") is True)
               for stage in _rows(_mapping(job).get("stages"))]
     count = sum(phase["attempt_count"] for phase in phases if phase["state"] in _STATUS_STAGE_STATES and phase["state"] not in TERMINAL_STATES)
     if _mapping(job.get("cancellation")).get("shutdown") == "complete":

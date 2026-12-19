@@ -854,7 +854,15 @@ CONTRACTS = {
                       "attempt_id", "episodes", "corrections", "allocation",
                       "allocations", "gates", "receipts", "deferral",
                       "runtime", "exchange", "artifacts"),
-                     ("capacity_wait", "admission_impossible", "temp_space_failure", "temp_space_exits", "temp_space_assessment", "temp_space_enforcement", "worker_identity", "attempt_tier", "attempt_tiers", "owner_start_required", "integration_hold", "judgment_failed", "settlement", "owner_start_history", "owner_starts", "owner_start_pending", "inbox_delivery", "attempt_diagnostics", "diagnostic_degradation", "selected_at", "settled_at", "result", "execution_job_id", "execution_cancellation", "review_verdict", "removal", "verifier_diagnostics", "attempt_cause_history", "provider_sessions", "phase")),
+                     ("capacity_wait", "admission_impossible", "temp_space_failure", "temp_space_exits", "temp_space_assessment", "temp_space_enforcement", "worker_identity", "attempt_tier", "attempt_tiers", "owner_start_required", "integration_hold", "judgment_failed", "settlement", "owner_start_history", "owner_starts", "owner_start_pending", "inbox_delivery", "attempt_diagnostics", "diagnostic_degradation", "selected_at", "settled_at", "result", "execution_job_id", "execution_cancellation", "review_verdict", "removal", "verifier_diagnostics", "attempt_cause_history", "provider_sessions", "phase", "claim")),
+    # Job 007 added the OPTIONAL `claim` member: `{"episode", "attempt_id",
+    # "offer_id"}` of the live episode, present only when the canonical
+    # observation found the Worker Manager's claim held by that episode's own
+    # offer. The viewer reports it as a detail fact (job_observation
+    # `claim_admits`: canonical snapshot, exactly one open episode row, one
+    # offer id) when the Job snapshot of the same read does not carry the admit
+    # receipt yet; the Job and control stores are read as separate snapshots.
+    # It changes no headline. Absent means no such claim was observed.
     # Job 05U (round 8): the OPTIONAL `capacity_wait` observation publishes
     # `causes`: `[{"kind", "reason", "detail", "fix"}]`, and a credential-hold
     # cause (`kind` `account-changed`) adds `expected`, `actual` and `exits`:

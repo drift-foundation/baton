@@ -367,7 +367,7 @@ def status(root=None, environ=None, *, stream=sys.stdout):
 def main(argv=None, *, stream=sys.stdout, environ=None):
     parser = argparse.ArgumentParser(
         prog="environment",
-        description="Prepare and name the v12 stack's Python environment.")
+        description="Prepare and name the v12 stack's Python environment.", allow_abbrev=False)
     parser.add_argument("--root", default=None,
                         help="the environment's path; defaults to " + VENV_ENV
                              + " or the XDG state directory")
@@ -375,8 +375,8 @@ def main(argv=None, *, stream=sys.stdout, environ=None):
                         help="the interpreter to build the environment WITH")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("setup", "interpreter", "status"):
-        commands.add_parser(name)
-    rooted = commands.add_parser("test-root")
+        commands.add_parser(name, allow_abbrev=False)
+    rooted = commands.add_parser("test-root", allow_abbrev=False)
     rooted.add_argument("--chosen", default="",
                         help="an explicit root, which wins over " + TEST_ROOT_ENV)
     taken = parser.parse_args(argv)

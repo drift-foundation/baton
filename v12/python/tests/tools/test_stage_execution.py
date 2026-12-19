@@ -10238,8 +10238,9 @@ with JobStore.open(spec["job"], authority_uuid=spec["uuid"], incarnation="readon
             with self.subTest(command=command):
                 self.assertIn('job-a', [one['job_id'] for one in self.status_read(command)['jobs']], command)
                 self.assertNotIn('settlement-', command)
-        # THE CONTROL: the same words with the option ahead of the selector are refused by the parser (exit 2).
-        self.assertEqual(self.seen(['status', '--json', '--instance', selector])[0], 2)
+        # Job 078 r2: the installed dispatcher's fixes put --instance last, so a stack verb takes its selector after
+        # its own options too (`stack.selection`): the same words with the option ahead of the selector run.
+        self.assertEqual(self.seen(['status', '--json', '--instance', selector])[0], 0)
 
     def test_a_command_completed_for_its_instance_runs_whoever_completes_it(self):
         """Round 5 (C-d). An owner below the CLI carries a Baton command with the bare
@@ -10285,9 +10286,12 @@ with JobStore.open(spec["job"], authority_uuid=spec["uuid"], incarnation="readon
         self.assertEqual(job_observation.refresh_commands(stage), [job_observation.split_command_fact(lines[0])[1]])
 
     def test_the_managed_recovery_refusal_is_whole_for_a_2500_character_selector(self):
+        from tools import stack_command
         held = self.unreturned_integration('before-create')
         selector = self.long_selector(held)
-        with self.as_its_own_selector(held):
+        # Job 078: the dispatcher hands a verb the selector's real path. SIMULATED: an instance whose real
+        # path is this long -- the dispatcher hands the typed path on as it would that real one.
+        with self.as_its_own_selector(held), mock.patch.object(stack_command, 'selected', side_effect=list):
             command = self.managed_recovery_without_a_runtime(held, selector)
         self.assertGreater(len(command), 2500)
 

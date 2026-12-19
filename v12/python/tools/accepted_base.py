@@ -198,7 +198,7 @@ def _finalize(receipt, document, answer, operation_id, intent):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="accepted_base")
+    parser = argparse.ArgumentParser(prog="accepted_base", allow_abbrev=False)
     parser.add_argument("--instance", required=True,
                         help="the installed instance's state root")
     parser.add_argument("--acceptance", required=True,

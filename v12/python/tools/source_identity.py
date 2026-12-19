@@ -139,7 +139,7 @@ def identity(repo, scopes, inputs=()):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False)
     parser.add_argument("--repo", default=None, help="repository root (default: the one containing this tool)")
     parser.add_argument("--input", action="append", default=[], metavar="PATH",
                         help="a repository-relative file or directory the run consumes outside the scope; repeatable")

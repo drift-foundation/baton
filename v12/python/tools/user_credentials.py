@@ -267,7 +267,7 @@ def named_operand(argv):
     IT NEVER SPEAKS FOR THE PUBLIC PARSER. Anything it cannot read answers
     `None`, and the public parser then reports the operand in its own words.
     """
-    parser = _Quiet(add_help=False)
+    parser = _Quiet(add_help=False, allow_abbrev=False)
     add_operand(parser)
     try:
         known, _rest = parser.parse_known_args(list(argv))

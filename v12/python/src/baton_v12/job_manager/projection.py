@@ -2122,6 +2122,10 @@ def _stage_status(entry, held):
         episode=live["episode"] if live is not None else None,
         offer_id=live["offer_id"] if live is not None else None,
         attempt_id=live["attempt_id"] if live is not None else None,
+        # 007: THE WORKER MANAGER'S CLAIM, published only when the canonical observation found it held by this
+        # live episode's own offer. Optional; admission evidence when this read's Job snapshot lacks the admit receipt.
+        **({"claim": {"episode": live["episode"], "attempt_id": live["attempt_id"], "offer_id": live["offer_id"]}}
+           if live is not None and observed.get("claimed_by") is not None and observed["claimed_by"] == live["offer_id"] else {}),
         # AND THE WHOLE HISTORY BESIDE IT. The abandoned episode keeps its
         # identities and its ending here, so a recovered stage shows what
         # happened to it rather than only where it got to.

@@ -595,7 +595,7 @@ def promote(environ=None, justfile=None):
 
 
 def main(argv=None, stream=sys.stdout, environ=None):
-    parser = argparse.ArgumentParser(prog="instance_name", description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(prog="instance_name", description=__doc__.splitlines()[0], allow_abbrev=False)
     parser.add_argument("verb", choices=VERBS + ("bootstrap", "promote"))
     parser.add_argument("operands", nargs="*")
     parser.add_argument("--where", default=None, help="the directory `just bootstrap` was typed in")

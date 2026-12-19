@@ -1040,7 +1040,8 @@ class TheInstalledMonitor(Fixture):
             with mock.patch.object(stack, "main",
                                    lambda argv: seen.update(argv=list(argv)) or 0):
                 stack_command.main((["instance"] if verb != "status" else []) + [verb, "--instance", "/srv/d/i.json"])
-            self.assertEqual(seen["argv"], ["--instance", "/srv/d/i.json", verb],
+            # Job 078: the dispatcher hands the one selector as `--instance=<real path>`.
+            self.assertEqual(seen["argv"], ["--instance=" + os.path.realpath("/srv/d/i.json"), verb],
                              verb)
 
 

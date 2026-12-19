@@ -134,7 +134,13 @@ stage no configured worker serves is refused, naming `pool add-worker`
 "$INSTANCE/distro/baton-v12-stack" job status J --instance "$INSTANCE/instance.json"
 ```
 
-`--instance` may be omitted when the installed command's own instance is meant. `--project` names the
+`--instance` may be omitted when the installed command's own instance is meant.
+`baton-v12-stack` reads `--instance` once, before the command runs: it resolves
+the path as the kernel does (a project link such as `~/baton-instances/baton`,
+or `..`) to the instance's real path and hands the command that path. It refuses
+`--instance` given twice, abbreviated (`--inst`) or without a value, and prints
+the corrected command. No option of any command may be abbreviated.
+`--project` names the
 project (UUID or name) and may be omitted when the instance has one. `--from
 FILE` records many Jobs: JSON (a list, or `{"jobs": [...]}`, each with `title`,
 `objective`, `request_id` and optional `labels`, `project`) or plain text, one

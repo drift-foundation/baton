@@ -987,7 +987,7 @@ def main(argv=None, *, stream=sys.stdout):
     parser = argparse.ArgumentParser(
         prog="worker_visibility",
         description="Read-only JSON view of worker visibility facts in one "
-                    "status document. Performs no act.")
+                    "status document. Performs no act.", allow_abbrev=False)
     parser.add_argument("--snapshot", required=True,
                         help="path to a status document written by "
                              "`job_manager ... status`")
