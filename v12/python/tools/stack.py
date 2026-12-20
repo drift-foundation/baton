@@ -56,6 +56,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import subprocess
 import sys
@@ -151,17 +152,29 @@ def log_path(root, name):
     return Path(root) / (name + ".log")
 
 
-def _lifecycle(verb):
+def _lifecycle(verb, root=None):
     """061 (review r2, R3): lifecycle `verb` as a command that runs from any directory and reaches THIS stack:
-    the checkout's v12 justfile for a source run, the instance's own justfile for an installed one."""
+    the checkout's v12 justfile for a source run, the instance's own command for an installed one.
+
+    07R (review r4): AN INSTALLED STACK IS NAMED BY ITS OWN INSTANCE, whoever runs the command -- the unpacked
+    release CLI targeting it has no instance of its own. `root` is the stack root this refusal is about; the
+    instance installed around it (its layout's `state`) decides, through `instance.lifecycle`."""
     from tools import instance, instance_name, stack_command
-    if not stack_command.frozen():
+    selector = None
+    if root is not None:
+        held = instance.installed(Path(root).parent)
+        if held is not None and Path(instance.layout(held["destination"])["state"]) == Path(root):
+            selector = held
+    if selector is None and not stack_command.frozen():
         return instance_name.command([verb])
-    try:
-        justfile = os.path.join(os.path.dirname(instance.own_selector()), "justfile")
-    except instance.InstanceRefusal:
-        justfile = instance_name.Blank("<instance-directory>/justfile")
-    return "just --justfile " + instance_name.shown(justfile) + " " + verb
+    if selector is None:
+        try:
+            selector = instance.read(instance.own_selector())
+        except instance.InstanceRefusal:
+            return "just --justfile " + instance_name.shown(instance_name.Blank("<instance-directory>/justfile")) + " " + verb
+    # 07R: by the instance's channel, in the one place that decides it: a release instance has no justfile.
+    return instance.lifecycle(instance.layout(selector["destination"]), verb, instance.channel(selector),
+                              selector.get("identity"))
 
 
 def lock_path(root):
@@ -361,7 +374,7 @@ def admission(root, *, wait=ADMISSION_SECONDS, sleep=time.sleep,
                         "another v12 stack lifecycle operation holds %s and "
                         "did not release it within %gs; nothing was started or "
                         "stopped. Run `%s` to see what is there."
-                        % (lock_path(root), wait, _lifecycle("status")))
+                        % (lock_path(root), wait, _lifecycle("status", root)))
                 sleep(0.05)
         try:
             yield
@@ -665,7 +678,7 @@ def _await_ready(root, mark, expecting, *, started, require_snapshot,
                        " pid %d was ALREADY running when this start arrived, so "
                        "it is not this start's to take away; run `%s` and "
                        "then `%s` if it is stuck."
-                       % (inherited[0]["pid"], _lifecycle("stop"), _lifecycle("start")))
+                       % (inherited[0]["pid"], _lifecycle("stop", root), _lifecycle("start", root)))
                     + " Its log says:\n" + _log_tail(root, pending[0]["name"]))
             raise StackRefusal(
                 "every process is running and acknowledged, but no valid, "
@@ -2115,10 +2128,12 @@ def repository(document, *, stream=sys.stdout):
     preparation can be checked before a Job is ever submitted.
 
     NO REPOSITORY TOOL IS RUN AND NOTHING IS WRITTEN. The layout is read from
-    the filesystem and `HEAD` from the file of that name; the exact read-only
-    commands for the rest are in OPERATOR-INDEPENDENT-REPOSITORY.md.
+    the filesystem and `HEAD` from the file of that name. 07S: the declared
+    bases include the instance's own, which its install document owns (the
+    `/2` configuration carries bases only inside Job bindings), and the way a
+    new project commit comes in is `instance repository update`.
     """
-    from tools import instance as instances
+    from tools import bootstrap, instance as instances
 
     places = instances.layout(document["destination"])
     try:
@@ -2138,6 +2153,12 @@ def repository(document, *, stream=sys.stdout):
              for binding in configured.get("job_bindings", [])
              if isinstance(binding, dict)}
     named.add(configured.get("line_declared_base"))
+    unread = None
+    try:
+        named.add(json.loads(Path(places["install_inputs"]).read_bytes()).get("line_declared_base"))
+    except (OSError, ValueError, AttributeError) as failure:
+        # SAID, NOT SWALLOWED: the instance's own base is in this document, so without it the list is incomplete.
+        unread = places["install_inputs"] + " could not be read (" + type(failure).__name__ + "), so the instance's own base is unknown"
     bases = sorted(one for one in named if isinstance(one, str) and one)
     workspace = _repository_place(configured.get("integration_workspace"),
                                   places)
@@ -2148,7 +2169,7 @@ def repository(document, *, stream=sys.stdout):
         ("reference", reference if reference is not None
          else "not configured -- a reconciled result is imported at exactly "
               "one explicitly configured reference"),
-        ("declared bases", ", ".join(bases) or "none configured"),
+        ("declared bases", "; ".join(one for one in (", ".join(bases), unread) if one) or "none configured"),
     ]
     for name, said in answers:
         print("%-14s %s" % (name, said), file=stream)
@@ -2158,15 +2179,17 @@ def repository(document, *, stream=sys.stdout):
     # common directory -- and refuses a workspace that is not a repository, or
     # that is the same repository as the target or as a producer's line or
     # source. An empty directory is none of those things.
+    selector = places["instance"]
     if "a repository" not in workspace:
         print("\nthis workspace is not a repository yet, so a reconciled "
               "result could not be prepared in it: isolation is proved before "
-              "anything is written. OPERATOR-INDEPENDENT-REPOSITORY.md has the "
-              "owner's commands for preparing one that is separate from the "
-              "target and from every producer's line.", file=stream)
-    print("\nnothing was run and nothing was written; preparing the target is "
-          "the owner's, and the read-only commands to check it are in "
-          "OPERATOR-INDEPENDENT-REPOSITORY.md", file=stream)
+              "anything is written. An instance installed with "
+              "`--repository-source <project checkout>` has one: "
+              + bootstrap.fixed_form()[1], file=stream)
+    print("\nnothing was run and nothing was written. To bring a new project "
+          "commit into this instance and declare it: "
+          + shlex.join(command_errors.installed_argv(["instance", "repository", "update", "--instance", selector]))
+          + " (or add --commit <full id>)", file=stream)
     return 0
 
 
@@ -2267,7 +2290,14 @@ def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack"):
     reading = commands.add_parser("status")
     reading.add_argument("--json", action="store_true", help="export the same durable Job read as JSON")
     reading.add_argument("--snapshot", action="store_true", help="explicitly read the publisher file for diagnostics/replay")
-    commands.add_parser("repository")
+    showing = commands.add_parser("repository", help="show this instance's repositories and declared bases (read-only)")
+    # 07S (owner ruling 2026-12-19): the one owner-run way an installed instance takes a new project commit.
+    updating = showing.add_subparsers(dest="repository_step", required=False).add_parser(
+        "update", help="bring the repository source's HEAD (or --commit) into this instance's repositories and "
+                       "make it the declared base new Jobs start from")
+    updating.add_argument("--commit", dest="revision", default=None, help="the full commit id to bring in; omitted, the source's HEAD")
+    updating.add_argument("--source", default=None,
+                          help="the project checkout to read from; omitted, the one recorded at bootstrap")
     upgrading = commands.add_parser(
         "upgrade-runtime",
         help="replace a STOPPED instance's runtime in place, keeping its "
@@ -2436,6 +2466,15 @@ def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack"):
                 command_errors.diagnostic("refused: `repository` reads an instance's own "
                       "configuration, so it needs --instance", file=stream)
                 return 2
+            if getattr(taken, "repository_step", None) == "update":
+                from tools import repository_update
+                source = taken.source and os.path.realpath(os.path.join(os.getcwd(), taken.source))
+                try:
+                    return repository_update.update(os.path.abspath(taken.instance), document["destination"],
+                                                    revision=taken.revision, source=source, stream=stream)
+                except repository_update.UpdateRefusal as refusal:
+                    command_errors.diagnostic("refused: " + str(refusal), file=stream)
+                    return 2
             return repository(document, stream=stream)
         if taken.command == "monitor":
             return monitor(root, interval=taken.interval, ticks=taken.ticks,

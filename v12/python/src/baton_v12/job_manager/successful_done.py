@@ -140,6 +140,9 @@ def mark(store, authority, control, job_id, *, operation_id, reason, actor):
     if found:
         record_satisfying(store, authority, job_id)
         return value
+    from .cancellation import require_cleaned
+    for execution in executions:
+        require_cleaned(store, execution, control)  # I141: the one guard
     identity = {execution: job_integration._phase_identity(store, execution) for execution in executions}
     for row in rows:
         for episode in episodes.episodes_of(store, row['stage_id']):

@@ -52,7 +52,7 @@ __all__ = ["INTENT_KIND", "PREPARATION_INTENT_MEMBERS",
            "EXCLUSIONS", "register_integration_capacity",
            "admit_integration_execution", "end_integration_execution",
            "require_integration_recovery", "begin_integration_ending",
-           "integration_capacity_of", "root_of_allocation"]
+           "integration_capacity_of", "root_of_allocation", "unfinished_of_job"]
 
 LIFECYCLES = ("open", "ending", "ended")
 PHASES = ("prepare", "apply")
@@ -1737,6 +1737,20 @@ def settle_failed_integration(store, control, *, orchestration_id, phase, coordi
     begin_integration_ending(store, orchestration_id=orchestration_id, reason="managed integration failed")
     release(store, root["root_assignment_id"], "managed-integration-failed")
     return failed_integration_of(store, root["stage_id"], root["episode"])
+
+
+def unfinished_of_job(store, job_id):
+    """06A: every capacity root of this Job not yet ended, with its live members, as (root, members).
+
+    Read-only, from this store alone: what a cancelled Run's managed
+    integration still holds (`cancellation.leftovers`)."""
+    unfinished = []
+    for root in read_documents(store._connection, 'integration_capacity_roots', equal=(('job_id', job_id),)):
+        if root["lifecycle"] == "ended":
+            continue
+        live = [one for one in _members(store._connection, root["orchestration_id"]) if one["state"] in LIVE_MEMBER_STATES]
+        unfinished.append((root, sorted(live, key=lambda one: one["phase"])))
+    return unfinished
 
 
 def releasable(connection, assignment_id):

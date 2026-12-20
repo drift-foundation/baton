@@ -37,11 +37,10 @@ def _git(repository, *argv):
     """
     from .. import host_git
     try:
-        done = host_git.run(_argv(repository, "--no-replace-objects", *argv), extra=host_git.READ,
-                            capture_output=True, timeout=60)
+        command = _argv(repository, "--no-replace-objects", *argv)
     except host_git.Refused:
         return None
-    return done.stdout.decode("utf-8", "replace").strip() if done.returncode == 0 else None
+    return host_git.answer(command, timeout=60)
 
 
 class _Line(str):

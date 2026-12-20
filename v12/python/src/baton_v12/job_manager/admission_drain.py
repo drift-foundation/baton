@@ -341,7 +341,9 @@ def run_states(store, job_ids, operations=None):
     run_terminal: a final disposition -- owner closure or completion,
     integrated, declined, DONE, superseded, a closed host or MANUAL Run -- or a
     committed cancellation whose shutdown the cancellation owner reports
-    complete (`cancellation.reported`), or, when not live, a failure.
+    complete (`cancellation.reported`, from the same cleanup facts status
+    reads: `projection.cleanup_readers`), or, when not live, a failure of a Run
+    with no cancellation. A cancellation whose cleanup is not done is never terminal.
     run_live: otherwise, a worker executes it (an unreleased allocation, a
     pending launch or ending of an attempt whose allocation is not released, or
     an executing stage whose takeover is allowed
@@ -397,11 +399,11 @@ def run_states(store, job_ids, operations=None):
     for job_id in open_ids:
         entries = by.get(job_id, [])
         record = snapshot["cancellations"].get(job_id)
-        # The cancellation owner's `complete` is final: a fenced never-started claim's allocation and leftover
-        # effects are cleanup the manager settles later, never execution (A4: they pin nothing).
-        if record is not None and cancellation.reported(
-                record, snapshot["cancellation_targets"].get(job_id, []), entries,
-                observed_of=lambda entry: entry.get("observed"), now=store._now())["shutdown"] == "complete":
+        # The cancellation owner's `complete` is final, and 06A's final check gives it only once nothing is left
+        # (custody, token, capacity, a managed root, lease or entry): until then the Run is not terminal.
+        # I141: judged from the same cleanup facts status reads (`projection.cleanup_readers`): a workspace
+        # token not given back, say, keeps the cancellation incomplete here exactly as status shows it.
+        if record is not None and _reported(store, snapshot, job_id, entries, operations)["shutdown"] == "complete":
             answer[job_id] = (False, True, "cancelled")
             continue
         failed = any(entry["state"] == "exceptional" for entry in entries)
@@ -409,9 +411,33 @@ def run_states(store, job_ids, operations=None):
                 or any(row["allocation_state"] != "released" for entry in entries for row in entry["allocations"])
                 or not failed and any(entry["state"] in ("blocked", "queued", "changes-requested") and not projection.held(entry)
                                       for entry in entries))
-        terminal = not live and (failed or record is not None)
+        # A CANCELLATION IS TERMINAL ONLY AS `complete` (above): one whose cleanup is not done is never
+        # called terminal here, whatever else is true; a Run with no cancellation is terminal as failed.
+        terminal = not live and failed and record is None
         answer[job_id] = (live, terminal, ("failed" if failed else "cancelled") if terminal else None)
     return answer
+
+
+def _reported(store, snapshot, job_id, entries, operations):
+    """The Run's cancellation report (`cancellation.reported`) from this materialized snapshot, judged from the
+    same cleanup facts status reads (`projection.cleanup_readers`); None when it has no cancellation."""
+    from . import cancellation, projection
+    record = snapshot["cancellations"].get(job_id)
+    if record is None:
+        return None
+    return cancellation.reported(record, snapshot["cancellation_targets"].get(job_id, []), entries,
+                                 observed_of=lambda entry: entry.get("observed"), now=store._now(), store=store,
+                                 **projection.cleanup_readers(operations))
+
+
+def cancellation_report(store, job_id, operations=None):
+    """I141: Run `job_id`'s cancellation report as `run_states` judges it (None: no cancellation)."""
+    from . import projection
+    from .delegation import Unobserved
+    snapshot = projection.materialized(store, job_ids=[job_id])
+    entries = [entry for entry in projection.stage_states(store, operations or Unobserved(), snapshot=snapshot).values()
+               if entry["stage"]["job_id"] == job_id]
+    return _reported(store, snapshot, job_id, entries, operations)
 
 
 def observer(control):

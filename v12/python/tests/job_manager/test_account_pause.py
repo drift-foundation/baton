@@ -25,6 +25,7 @@ from baton_v12.contracts import ContractRefusal
 from baton_v12.job_manager import (account_pause, admission_drain, episodes, read_snapshot, scheduler, status,
                                    submission, worker_lock)
 from baton_v12.job_manager import failure_analysis
+from baton_v12.job_manager import Unobserved  # 07F: `job status`'s waits come from the read's document
 from tests.job_manager import fixtures, test_scheduling as pools
 from tests.job_manager import test_cost_tier as tiers, test_retained_failure_analysis as analysis
 
@@ -1004,7 +1005,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.assertIn(record["actual"]["format"], credential_broker.BROKER_FORMATS)
         self.assertTrue(account_pause.undelivered(self.jobs, attempt))
         # VISIBLE IN `job status`: WAITING on the Run, with that remedy.
-        waiting, = work_show._waiting(self.jobs, "one")
+        waiting, = work_show._waiting(status(self.jobs, Unobserved(), observed_at=self.jobs._now(), job_ids=["one"]), "one")
         self.assertEqual((waiting["run"], waiting["state"], waiting["reason"], waiting["fixes"], waiting["attempt"]["attempt_id"]),
                          ("one", "WAITING", "worker impl-a's account mapping changed", [], attempt))
         cause, = waiting["causes"]
@@ -1027,7 +1028,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.alias_of("claude-team")
         again = provider.for_attempt(attempt)
         self.assertEqual([one.get("cause") for one in account_pause._records(self.jobs, account_pause.WAIT_KIND)][-1], "cleared")
-        self.assertEqual((account_pause.undelivered(self.jobs, attempt), work_show._waiting(self.jobs, "one")), (False, []))
+        self.assertEqual((account_pause.undelivered(self.jobs, attempt), work_show._waiting(status(self.jobs, Unobserved(), observed_at=self.jobs._now(), job_ids=["one"]), "one")), (False, []))
         with self.assertRaises(user_credentials.SourceRefusal) as caught:
             again("operator-file", "team-alias")
         self.assertNotIsInstance(caught.exception, user_credentials.SelectionChanged)

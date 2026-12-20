@@ -1630,7 +1630,7 @@ never sees the Job for an instant without the labels it was created with.
 
 ```sh
 "$S" job create --schedule --store … --incarnation … --authority-uuid $UUID … \
-     --label v12 --label w29401
+     --template implementation-review/4 --label v12 --label w29401
 ```
 
 The labels are part of the caller's intent, so an exact retry replays the
@@ -1761,13 +1761,18 @@ baton.v12.job-template.implementation-review/3` composes a worker whose input
 manifest declares exactly the `/3` role contract's own output descriptors —
 `proposal`, `findings`, `logs`, `handoff`, `response`, each with the contract's
 type, media and limits, none required — and whose role-instructions identity
-names `/3`. A worker composed without the selection (the default, `/1`, byte
-for byte what the verb has always written: `proposal` alone) cannot be given a
-`/3` Run: `job create --schedule --template …/3` holds every configured lane's
-declarations to the selected contract BEFORE the reservation, the Job and the
-binding, and refuses with nothing durable left behind; the deployment holds the
-same compatibility again when it selects a worker for a `/3` stage. `/1` and
-`/2` Runs ask nothing new. A template this build does not carry is refused by
+names `/3`. The template is required on every worker composition (`pool
+compose-worker`, `pool add-worker`, `--worker DOC` included) and on every Run
+(`job create --schedule`, `job schedule`): there is no default (07U). A worker
+composed for another template -- every earlier release's `pool add-worker`
+worker was composed for `/1`, declaring `proposal` alone -- cannot be given a
+`/3` Run: `job create --schedule --template implementation-review/3` refuses
+BEFORE the reservation, the Job and the binding, naming every selected worker
+whose declared outputs are not the result `/3` binds, with its in-place rebuild
+(`pool add-worker W --template implementation-review/3`), and leaves nothing
+durable behind; the deployment
+holds the same compatibility again when it selects a worker for a `/3`
+stage. A template this build does not carry is refused by
 name before anything is written.
 
 **100 MiB proposals.** Select `baton.v12.job-template.implementation-review/4`
@@ -2017,7 +2022,8 @@ stopped, add the worker in one command (04S S4):
 
 ```sh
 "$INSTANCE/distro/baton-v12-stack" pool add-worker claude-implementer-2 --instance "$INSTANCE/instance.json" \
-  --request-id <new-uuid> --role implementation --account <account> --model <model> --reasoning-level <level> --reported-identity <identity>
+  --request-id <new-uuid> --role implementation --account <account> --model <model> --reasoning-level <level> --reported-identity <identity> \
+  --template implementation-review/4
 ```
 
 Every worker names its model (05C). The model must be in the model catalog
@@ -2157,7 +2163,7 @@ writes):
 ```sh
 "$INSTANCE/distro/baton-v12-stack" pool compose-worker --deployment "$INSTANCE/deployment.json" \
   --worker-id claude-implementer-2 --role implementation --participant field.claude-implementer-2 \
-  --credential claude=operator-file:<reference> … --into /abs/claude-implementer-2.json
+  --credential claude=operator-file:<reference> … --template implementation-review/4 --into /abs/claude-implementer-2.json
 ```
 
 `compose-worker` names every runtime profile by its content, as

@@ -1,7 +1,7 @@
 # Broker accounts
 
-The installed `account` noun (Job 04S, owner approval 2026-12-15) operates the
-credential broker's dedicated account sources (Job 03B) for one instance. It is
+The installed `account` noun operates the credential broker's dedicated account
+sources for one instance. It is
 safe to rerun at any time: with every account healthy, each verb changes nothing
 and says so. No output carries credential contents.
 
@@ -58,7 +58,7 @@ atomic, proved whole before it is published); do not hand-edit it:
 
 With `broker_root` named, every brokered source must be exactly
 `<broker_root>/<claude-*|codex-*>/<provider file>`; otherwise delivery and
-`bootstrap` preflight refuse. A registry written before 049 may omit it, but its
+`bootstrap` preflight refuse. A registry written by a release older than broker contract 2 may omit it, but its
 brokered sources must still share one root. `account check` prints the
 root and where it came from.
 
@@ -76,7 +76,7 @@ accounts, `account list` runs `status` for every account in the root, and
   login: <cause>` (permission denied: fixed by the modes; unparseable: only an
   explicit `login --force` replaces it), each with its exact fix), whether `<source>.broker-inflight` is present, and whether modes
   are private (directory 0700, source 0600, owned by you). The short-lived access
-  token is refreshed at delivery, so its age and expiry are not shown (06Q). No
+  token is refreshed at delivery, so its age and expiry are not shown. No
   CLI is launched and nothing is refreshed.
 - `refresh`: refreshes only accounts whose access token would not outlive the
   broker's delivery threshold (`MIN_WORKER_VALIDITY_SECONDS` +
@@ -109,7 +109,7 @@ accounts, `account list` runs `status` for every account in the root, and
 
 ## Pausing an account for one instance
 
-Job 05U (owner 2026-12-16). When a subscription shared by
+When a subscription shared by
 several instances is nearly exhausted, pause it for the instances that can wait:
 
 ```sh
@@ -136,7 +136,7 @@ several instances is nearly exhausted, pause it for the instances that can wait:
   with links resolved and which account directory it is, by device and inode,
   not only the account's name, and the token endpoint and client id its
   refresh goes to, recorded as scheme, host and path plus a digest, never a
-  query or fragment; Job 06F), or a plain source file
+  query or fragment), or a plain source file
   (its real path and which file it is, by device and inode; never its
   contents), or nothing. A reference pointed at another account (also at the
   account another reference of the same worker uses), at an account of the
@@ -157,7 +157,7 @@ several instances is nearly exhausted, pause it for the instances that can wait:
   source, because the account directory stays; moving a broker root or
   recreating an account directory does not, so do that when no attempt is
   waiting to start, or use the second way out below. Attempts admitted by a
-  release before Job 06F recorded the account's name only and keep running
+  older release recorded the account's name only and keep running
   under it. An account directory or plain file that cannot be examined (for
   example a parent directory closed to the Baton user), a token endpoint
   that is not an https URL with a host, a client id that is not text and a
@@ -276,10 +276,8 @@ account that cannot serve at all, so a Run that only locked workers could take
 is an owner DECISION; a pause is a choice to wait, so the Run shows WAITING. A
 worker that is both locked and paused is locked.
 
-The default endpoints and client ids were read from the installed CLIs
-(Claude Code 2.1.346, Codex 0.174.0; the same constants are present in
-2.1.351 and 0.178.0). The owner's live check (03B rollout,
-section 5) confirms them; until then, treat them as verified offline only.
+The default endpoints and client ids were read from the provider CLIs the
+release's worker images pin; they are verified offline, against those CLIs.
 
 Exit status is 0 when nothing needs attention, 1 when an account failed or
 still needs login, 2 for an unusable root or unknown account. Output never
@@ -332,8 +330,8 @@ What the contract covers:
 
 | Version | Release | Change | Compatible with |
 | --- | --- | --- | --- |
-| 1 | 03B/03D | Layout, shapes, lock, markers and refresh semantics above; no contract file. | 1 |
-| 2 | 049 | The contract file; an instance registry names its `broker_root`; the custody guard. Nothing an implementation of 1 reads or writes changed. | 1 |
+| 1 | the first broker releases | Layout, shapes, lock, markers and refresh semantics above; no contract file. | 1 |
+| 2 | later releases | The contract file; an instance registry names its `broker_root`; the custody guard. Nothing an implementation of 1 reads or writes changed. | 1 |
 
 Rules every release follows:
 
@@ -343,7 +341,7 @@ Rules every release follows:
    delivery and the `account` verbs refuse, before the source is
    opened. The fix is a release whose broker contract is at least
    `compatible_with`. **This page gives no upgrade command.** No command
-   upgrades a release installation in place (owner ruling 2026-12-17). A team
+   upgrades a release installation in place. A team
    moves to a later release by exporting its Jobs and loading them into a
    fresh installation of that release (`job export`, then `job load`), and
    those two commands are not in this release yet. Do not move or copy the
@@ -406,28 +404,28 @@ never log in to a broker account there.
 
 ## Adding a second instance on this box
 
-For another team's instance beside ours, same Unix user, same broker root and
-accounts (see also the [operator README](../README.md#a-second-instance-on-the-same-machine)).
+For another team's instance beside an existing one, run by the same Unix user
+with the same broker root and accounts (see also the [operator README](../README.md#a-second-instance-on-the-same-machine)).
 
-1. **Check the root first.** From our instance:
-   `baton-v12-stack account check --instance <our instance.json>` must show
+1. **Check the root first.** From the existing instance:
+   `baton-v12-stack account check --instance <existing instance.json>` must show
    `broker contract: ...` (not REFUSED), no `CUSTODY` line and no account
    needing login.
 2. **Install.** Unpack the release and run its `bootstrap` with
    `--project <project>`, where `<project>` is the team's project name; it installs
    into `~/baton-instances/<project>/instance`. Cap the worker pool so both
-   instances' combined concurrency fits the four accounts.
+   instances' combined concurrency fits the shared accounts.
 3. **Point it at the shared root.** For each shared account run
    `baton-v12-stack account add <account> --instance <team instance.json> --request-id <new-uuid>`
-   (add `--broker-root <our root>` on the first one when the root is not the
+   (add `--broker-root <shared root>` on the first one when the root is not the
    default). It registers the existing login without logging in again. Do not
    copy any `auth.json` or `.credentials.json` anywhere, and do not create a
    second root.
 4. **Check it.**
    `baton-v12-stack account check --instance <team instance.json>` must print
-   `broker root: <our root>`, the same accounts as ours, a non-refused contract
-   and no `CUSTODY` line. Run it for our instance again; it now also scans the
-   new instance.
+   `broker root: <shared root>`, the same accounts as the existing instance, a
+   non-refused contract and no `CUSTODY` line. Run it for the existing instance
+   again; it now also scans the new instance.
 5. **Operate.** The team names its instance explicitly on every command
    (`--instance ~/baton-instances/<project>/instance/instance.json`). Neither instance ever
    runs `claude auth login` or `codex login` outside `account add` / `account login`.
@@ -436,5 +434,5 @@ accounts (see also the [operator README](../README.md#a-second-instance-on-the-s
    release to deploy instead; never edit or delete `broker-contract.json` to get
    past it.
 7. **Removing it.** Stop the team's stack, then delete its instance directory.
-   The broker root and its accounts stay with us.
+   The broker root and its accounts stay, for the instances that still use them.
 

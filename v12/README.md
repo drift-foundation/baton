@@ -43,9 +43,10 @@ and `J`/`R` are a Job's display ID and a Run's UUID.
    [INSTALL.md](INSTALL.md#provider-accounts-and-the-broker) and
    [Broker accounts](docs/BROKER-ACCOUNTS.md).
 5. **Workers.** With the instance stopped,
-   `baton-v12-stack pool add-worker claude-acme-impl --instance I --request-id <new-uuid> --role implementation --account claude-acme --model claude-sonnet-5-5 --reported-identity claude-sonnet-5-5 --images /abs/image-state --network <worker network> --workspace-group <group> --verification 'sh tests/verify.sh'`,
-   then a reviewer with
-   `baton-v12-stack pool add-worker claude-acme-review --instance I --request-id <new-uuid> --role review --account claude-acme --model claude-opus-5-5 --reported-identity claude-opus-5-5`;
+   `baton-v12-stack pool add-worker claude-acme-impl --instance I --request-id <new-uuid> --role implementation --account claude-acme --model claude-opus-5-5 --reasoning-level medium --reported-identity claude-opus-5-5 --template implementation-review/4 --images /abs/image-state --network <worker network> --workspace-group <group> --verification 'sh tests/verify.sh'`,
+   then a reviewer, best by another vendor, with
+   `baton-v12-stack pool add-worker codex-acme-review --instance I --request-id <new-uuid> --role review --account codex-acme --model gpt-6.3-astra --reasoning-level medium --reported-identity gpt-6.3-astra --template implementation-review/4`
+   (every worker names its `--reasoning-level`; there is no default);
    a model the release's model catalog does not know goes in the instance's own overlay
    `<instance>/config/model-catalog.json` (see [INSTALL.md](INSTALL.md#add-workers); apply it to configured
    workers with `baton-v12-stack pool refresh --instance I`);
@@ -63,7 +64,8 @@ and `J`/`R` are a Job's display ID and a Run's UUID.
    `baton-v12-stack job create --instance I --title T --objective TEXT --request-id <new-uuid>`
    (`job revise J` sharpens one, `job schedule J` starts it; `baton-v12-stack job create --help`
    shows the parked form and `--from FILE` for many).
-8. **First Job.** Create it with `job create --schedule` as shown in
+8. **First Job.** Create it with `job create --schedule --template implementation-review/4` (the template is
+   required; there is no default) as shown in
    [INSTALL.md](INSTALL.md#register-the-project-and-create-the-first-run), and follow it
    with `baton-v12-stack job status J --instance I` and the TUI. The TUI's Job headline
    carries the review verdict: READY FOR INTEGRATION (or

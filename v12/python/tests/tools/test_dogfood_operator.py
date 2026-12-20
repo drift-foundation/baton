@@ -5654,10 +5654,12 @@ class TheLauncherDeliversTheAttemptsTempSpace(
             delivered = json.load(reading)
         self.assertEqual((delivered["attempt_id"], delivered["bytes"], delivered["command"]),
                          (given["attempt_id"], temp_space.MIN_BYTES, None))
-        # BOTH BINDS, from that one delivery, as the composer mounts them.
+        # EVERY BIND, from that one delivery, as the composer mounts them
+        # (07X: the verifier's HOME and caches too).
         self.assertEqual(oci._scratch_mount(adapter.scratch_delivery), (
             (scratch, oci.SCRATCH_TARGET, True),
-            (os.path.join(scratch, temp_space.VERIFIER_DIRECTORY), oci.VERIFIER_TEMP_TARGET, True)))
+            *((os.path.join(scratch, directory), target, True) for directory, target
+              in zip(temp_space.VERIFIER_DIRECTORIES, oci.VERIFIER_TARGETS, strict=True))))
 
     def test_a_storage_that_cannot_hold_it_refuses_before_any_credential(self):
         """No silent fallback: a shortage is the owner's own sentence, and it

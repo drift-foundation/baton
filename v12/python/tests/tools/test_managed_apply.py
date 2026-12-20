@@ -14,6 +14,28 @@ from tools.stage_execution import _git_run
 from tests.tools.test_managed_preparation import RealLine
 
 
+def run_printed(case, held, argv):
+    """06A: one printed Baton command EXACTLY as status printed it: the installed router serves it
+    as written (every operand present), and these are exactly its operands, request id and instance
+    included, given to the owner settlement over this case's composition (the installed verb's own)."""
+    from baton_v12.job_manager import owner_settlement
+    from tests.tools.test_cli_help import installed_leaves, invocation_problems
+    case.assertEqual(argv[:3], ["baton-v12-stack", "run", "settle-attempt"], argv)
+    from baton_v12.job_manager.worker_lock import selector_of
+    problems = invocation_problems(list(argv[1:]), installed_leaves())
+    if selector_of(held.job) is None:
+        # THIS FIXTURE'S STORE IS NOT IN AN INSTALLED LAYOUT, so status names no instance (an
+        # installed one prints `--instance <instance.json>`, test_job_cancellation_command).
+        problems = [one for one in problems if one != "missing required --instance"]
+    case.assertEqual(problems, [], argv)
+    words = argv[1:]
+    operands = {"job_id": words[2], "phase": words[words.index("--phase") + 1],
+                "attempt_id": words[words.index("--attempt") + 1],
+                "operation_id": words[words.index("--request-id") + 1]}
+    return owner_settlement.settle(held.job, held.control, held.composed, operands, {"participant": "baton.slaw"},
+                                   {"runtime_digest": "sha256:" + "0" * 64})
+
+
 class AnOrdinaryManagedIntegration(unittest.TestCase):
     def test_failed_preparation_resumes_after_admission_is_closed(self):
         from tests.tools.test_managed_preparation import OneManagedPreparationCompletes
@@ -104,6 +126,277 @@ class AnOrdinaryManagedIntegration(unittest.TestCase):
         the real command. Round 2 refused this for "no retained-ending
         capability": the selection forwarded none of it."""
         self.complete(over=True, second=True)
+
+    def test_06a_cancelling_during_the_managed_apply_removes_its_worker_and_releases_lease_and_capacity(self):
+        """06A: `job cancel` during a managed apply. The apply's container,
+        found by its attempt label, is stopped and removed by its id; with no
+        publication its target entry is refused under its own grant (the
+        target unchanged), its membership ended and the reservation released.
+        Nothing is published or fabricated, and a later tick does nothing."""
+        self.complete(cancelled=True)
+
+    def test_06a_cancelling_one_of_two_bound_jobs_during_its_apply_cleans_up_only_that_job(self):
+        """06A: two bound Jobs share the one integration worker; cancelling
+        `job-a` during its apply cleans up `job-a`'s worker and capacity,
+        through its own Job's operands, and leaves `job-0` uncancelled."""
+        self.complete(cancelled=True, second=True)
+
+    def test_06a_cancelling_an_apply_whose_target_carries_its_publication_leaves_it_to_its_own_recovery(self):
+        """06A (H3, published): the REAL apply publishes and the coordinator's own
+        recovery crashes once before settling it (INJECTED FAULT). The cancellation
+        removes the worker and undoes nothing: while the publication is unsettled the
+        Run needs attention (never cleaned up); the printed `run settle-attempt`, run
+        as printed with no further tick, drives its own recovery (its own Authority
+        receipt) and the cleanup then releases the capacity."""
+        self.complete(cut="target-effect", cancelled="published")
+
+    def test_06a_cancelling_over_a_held_entry_needs_attention_and_end_integration_finishes_it(self):
+        """06A (H3, held for inspection): the REAL recovery of an unknown effect holds
+        the entry and blocks the target. The cancellation removes the worker and keeps
+        the hold: the Run needs attention and prints `attempt end-integration`, which,
+        run as printed, abandons the lease and releases the capacity; the target keeps
+        its block and evidence, and the Run reads cleaned up."""
+        self.complete(cut="unknown-effect", cancelled="held")
+
+    def test_06a_cancelling_between_lease_grant_and_apply_admission_releases_the_lease(self):
+        """06A (F2, review r2 concern): the coordinator crashes after granting the
+        apply's lease but before admitting its execution (INJECTED FAULT at the
+        admission), leaving a REAL planned membership and a live lease. The Run is
+        cancelled: no apply starts, its entry is refused under its own grant (the
+        lease released), the planned membership cancelled, the capacity released,
+        and the shutdown completes."""
+        self.complete(cancelled="planned")
+
+    def test_06a_cancelling_with_the_apply_entry_queued_and_no_lease_refuses_the_entry(self):
+        """06A r5 (H4): the coordinator granted no lease yet, so the apply's entry is
+        QUEUED with no lease (the real state). The cleanup refuses it; a crash before
+        that leaves it in the final check (needs attention), and the printed command
+        finishes it: entry refused, capacity released, nothing started or published."""
+        self.complete(cancelled="queued")
+
+    def cancelled_before_admission(self, world, held, deployment, prepared, starts, seen, queued=False):
+        from baton_v12.integration import queue, reconciliation
+        from baton_v12.job_manager import cancellation, scheduler, sweep, status as projected
+        from baton_v12.job_manager.integration_capacity import integration_capacity_of
+        from tests.job_manager import fixtures
+
+        result_id = prepared["managed_result_id"]
+        capacity = integration_capacity_of(held.job, result_id)
+        apply = next(one for one in capacity["members"] if one["phase"] == "apply")
+        attempt = apply["execution_attempt_id"]
+        lease = queue.lease_of(deployment.integration, "managed-lease:" + attempt)
+        if queued:
+            return self.cancelled_while_queued(world, held, deployment, result_id, attempt, starts)
+        self.assertEqual((apply["state"], lease["state"]), ("planned", "live"))   # THE REAL STATE
+        cancellation.request(held.job, job_id="job-a", reason="the owner cancels")
+        job = None
+        for _ in range(6):
+            sweep(held.job, held.composed, now=fixtures.NOW)
+            job = next(one for one in projected(held.job, held.composed, observed_at=fixtures.NOW)["jobs"] if one["job_id"] == "job-a")
+            if job["cancellation"]["shutdown"] == "complete":
+                break
+        self.assertEqual(job["cancellation"]["shutdown"], "complete", job["cancellation"])
+        self.assertEqual(starts, [])
+        lease = queue.lease_of(deployment.integration, "managed-lease:" + attempt)
+        self.assertEqual((lease["state"], lease["ending"]), ("released", {"outcome": "entry-refused"}))
+        capacity = integration_capacity_of(held.job, result_id)
+        self.assertEqual(capacity["root"]["lifecycle"], "ended")
+        self.assertNotIn(next(one for one in capacity["members"] if one["phase"] == "apply")["state"], ("planned", "admitted"))
+        allocation = scheduler.allocation_of(held.job, attempt)
+        self.assertTrue(allocation is None or allocation["allocation_state"] == "released", allocation)
+        self.assertEqual(deployment.reconciliation_profile.revision(deployment.given["integration_target"], "refs/heads/main"), world.base)
+        self.assertEqual([one for one in seen if one[1] in ("create", "run") and "managed-apply" in " ".join(one)], [])
+
+    def cancelled_while_queued(self, world, held, deployment, result_id, attempt, starts):
+        """06A r5 (H4): the apply's entry QUEUED with no lease yet. The cleanup's step
+        crashes once (INJECTED FAULT): the final check still sees the queued entry and
+        needs attention; the printed command, run as printed, refuses it and finishes."""
+        from unittest import mock
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.integration import queue, reconciliation
+        from baton_v12.job_manager import cancellation, scheduler, sweep, status as projected
+        from baton_v12.job_manager.integration_capacity import integration_capacity_of
+        from tests.job_manager import fixtures
+        from tools import stage_execution
+
+        target_id = reconciliation.managed_result_of(deployment.integration, result_id)["canonical_target_id"]
+
+        def entry():
+            return next(one for one in queue.entries_of(deployment.integration, target_id) if one["entry_id"] == "managed-entry:" + attempt)
+        self.assertIsNone(queue.lease_of(deployment.integration, "managed-lease:" + attempt))
+        self.assertEqual(entry()["state"], "queued")     # THE REAL STATE: queued, no lease
+        cancellation.request(held.job, job_id="job-a", reason="the owner cancels")
+        real, crashed = stage_execution.PreparationRuntime.release_apply_hold, []
+
+        def crashed_once(*args, **kwargs):
+            if not crashed:
+                crashed.append(True)
+                raise ContractRefusal("refused", "precondition", "selected crash before the entry is refused")
+            return real(*args, **kwargs)
+        with mock.patch.object(stage_execution.PreparationRuntime, "release_apply_hold", crashed_once):
+            sweep(held.job, held.composed, now=fixtures.NOW)
+        self.assertEqual(crashed, [True])
+        # 06A r6: READ AS INSTALLED STATUS READS IT (`job status`, `status --json`, the TUI).
+        from tests.tools.test_managed_preparation import installed_status
+        from tools import job_observation
+        job = installed_status(world, held)
+        cleanup = job["cancellation"]["cleanup"]
+        self.assertEqual(cleanup["state"], "needs-attention", job["cancellation"])
+        self.assertNotEqual(job["cancellation"]["shutdown"], "complete")
+        [item] = [one for one in cleanup["leftovers"] if one["attempt_id"] == attempt]
+        self.assertIn("entry", item["holds"])
+        shown = job_observation.job_view({}, job)
+        self.assertEqual(shown["headline"], "CANCELLED -- cleanup needs attention")
+        self.assertIn("entry", shown["headline_reason"])
+        self.assertEqual(entry()["state"], "queued")
+        [printed] = [one["command"] for one in item["exits"] if one["command"] and one["command"][0] != "docker"]
+        run_printed(self, held, printed)
+        done = installed_status(world, held)
+        self.assertEqual((done["cancellation"]["shutdown"], done["cancellation"]["cleanup"]), ("complete", {"state": "done"}), done["cancellation"])
+        self.assertEqual(entry()["state"], "refused")
+        self.assertIsNone(queue.lease_of(deployment.integration, "managed-lease:" + attempt))
+        self.assertEqual(integration_capacity_of(held.job, result_id)["root"]["lifecycle"], "ended")
+        allocation = scheduler.allocation_of(held.job, attempt)
+        self.assertTrue(allocation is None or allocation["allocation_state"] == "released", allocation)
+        self.assertEqual(starts, [])
+        self.assertEqual(deployment.reconciliation_profile.revision(deployment.given["integration_target"], "refs/heads/main"), world.base)
+
+    def cancelled_while_applying(self, world, held, deployment, starts, prepared, effects, seen, published=False):
+        from baton_v12.integration import queue, reconciliation
+        from baton_v12.job_manager import cancellation, scheduler, sweep, status as projected
+        from baton_v12.job_manager.integration_capacity import integration_capacity_of
+        from baton_v12.worker_manager.attempts import attempt_runtime_of
+        from tests.job_manager import fixtures
+
+        self.assertEqual(len(starts), 1, "the apply never started")
+        attempt, result_id = starts[0], prepared["managed_result_id"]
+        runtime_id = attempt_runtime_of(held.control, attempt)["runtime_id"]
+        self.assertEqual(queue.lease_of(deployment.integration, "managed-lease:" + attempt)["state"], "live")
+        target_at = deployment.reconciliation_profile.revision(deployment.given["integration_target"], "refs/heads/main")
+        if published == "published":
+            self.assertEqual(reconciliation.publication_of(deployment.integration, result_id, "apply")["state"], "intended")
+            self.assertNotEqual(target_at, world.base)   # THE TARGET CARRIES IT (real effect)
+        elif published == "intended":
+            self.assertEqual(reconciliation.publication_of(deployment.integration, result_id, "apply")["state"], "intended")
+            self.assertEqual(target_at, world.base)      # ONLY AN INTENT
+        cancellation.request(held.job, job_id="job-a", reason="the owner cancels")
+        lost = []
+        if published == "published":
+            # INJECTED FAULT: the coordinator's own recovery crashes once before it settles
+            # the entry, so the tick's cleanup meets the REAL state -- entry leased, lease
+            # live, the target reference standing at the publication.
+            from unittest import mock
+            from baton_v12.contracts import ContractRefusal
+            from tools import integration_placement
+            settle = integration_placement.settle_integrated
+
+            def crashed_once(*args, **kwargs):
+                if not lost:
+                    lost.append(True)
+                    raise ContractRefusal("refused", "precondition", "selected crash before settling the publication")
+                return settle(*args, **kwargs)
+            patch = mock.patch.object(integration_placement, "settle_integrated", crashed_once)
+            patch.start()
+            self.addCleanup(patch.stop)
+            sweep(held.job, held.composed, now=fixtures.NOW)
+            self.assertEqual(lost, [True])
+            waiting = next(one for one in projected(held.job, held.composed, observed_at=fixtures.NOW)["jobs"] if one["job_id"] == "job-a")
+            self.assertEqual(waiting["cancellation"]["cleanup"]["state"], "needs-attention", waiting["cancellation"])
+            self.assertEqual(queue.lease_of(deployment.integration, "managed-lease:" + attempt)["state"], "live")   # nothing undone
+            # 06A r5 (H3): THE PRINTED COMMAND, RUN AS PRINTED, drives the publication's own
+            # recovery (no further manager tick) and finishes the cleanup.
+            exits = [one for item in waiting["cancellation"]["cleanup"]["leftovers"] for one in item["exits"]]
+            printed = [one["command"] for one in exits if one["command"] and one["command"][0] != "docker"]
+            self.assertEqual([argv[1:3] for argv in printed], [["run", "settle-attempt"]], exits)
+            run_printed(self, held, printed[0])
+
+        def status():
+            return next(one for one in projected(held.job, held.composed, observed_at=fixtures.NOW)["jobs"] if one["job_id"] == "job-a")
+
+        def cleaned(report):
+            return [one["outcome"] for one in report.get("cancelled", [])
+                    if one["effect"] == "clean-up" and one["stage_id"] == "job-a/integration"]
+        outcomes = ["released"] if published == "published" else []
+        while len(outcomes) < 6 and not (outcomes and outcomes[-1] == "released"):
+            report = sweep(held.job, held.composed, now=fixtures.NOW)
+            outcomes += cleaned(report) or [None]
+        ended = attempt_runtime_of(held.control, attempt)
+        self.assertEqual((ended["runtime_id"], ended["execution_runtime"]), (runtime_id, "destroyed"))
+        self.assertIn(ended["cleanup"], ("retained", "complete"))
+        self.assertLessEqual(len([one for one in seen if one[1] == "rm" and one[-1] == runtime_id]), 1)
+        job = status()
+        self.assertEqual(job["cancellation"]["shutdown"], "complete", (outcomes, job["cancellation"]))
+        self.assertEqual(job["cancellation"]["cleanup"], {"state": "done"})
+        members = {one["phase"]: one for one in integration_capacity_of(held.job, result_id)["members"]}
+        self.assertEqual(members["apply"]["state"], "ended")
+        self.assertEqual(integration_capacity_of(held.job, result_id)["root"]["lifecycle"], "ended")
+        self.assertEqual(scheduler.allocation_of(held.job, attempt)["allocation_state"], "released")
+        lease = queue.lease_of(deployment.integration, "managed-lease:" + attempt)
+        entry = next(one for one in queue.entries_of(deployment.integration, lease["canonical_target_id"]) if one["entry_id"] == "managed-entry:" + attempt)
+        if published == "published":
+            # SETTLED BY ITS OWN RECOVERY, with its own Authority receipt; nothing undone.
+            self.assertEqual(outcomes[-1], "released", outcomes)
+            self.assertEqual((lease["state"], lease["ending"]["outcome"], entry["state"]), ("released", "integrated", "integrated"))
+            result = reconciliation.managed_result_of(deployment.integration, result_id)
+            self.assertIsNotNone(deployment.authority.receipt(result["derived_proposal_id"], "integration"))
+            self.assertEqual(deployment.reconciliation_profile.revision(deployment.given["integration_target"], "refs/heads/main"), target_at)
+        else:
+            self.assertEqual(outcomes[-1], "released", outcomes)
+            self.assertEqual(members["apply"]["exclusion"], "runtime-destroyed")
+            self.assertEqual((lease["state"], lease["ending"], entry["state"]), ("released", {"outcome": "entry-refused"}, "refused"))
+            # NOTHING PUBLISHED: the target where it was.
+            self.assertEqual(deployment.reconciliation_profile.revision(deployment.given["integration_target"], "refs/heads/main"), world.base)
+            if published is False:
+                self.assertIsNone(reconciliation.publication_of(deployment.integration, result_id, "apply"))
+                self.assertEqual(effects, [])
+        before = len(seen)
+        report = sweep(held.job, held.composed, now=fixtures.NOW)
+        self.assertEqual(cleaned(report), [])
+        self.assertEqual([one for one in seen[before:] if one[1] in ("rm", "stop")], [])
+        # Any other bound Job is untouched by this cancellation.
+        for other in projected(held.job, held.composed, observed_at=fixtures.NOW)["jobs"]:
+            if other["job_id"] != "job-a":
+                self.assertIsNone(other["cancellation"])
+
+    def cancelled_over_a_blocked_target(self, world, held, deployment, attempt, result, seen):
+        from baton_v12.integration import queue
+        from baton_v12.job_manager import cancellation, owner_settlement, scheduler, sweep, status as projected
+        from baton_v12.job_manager.integration_capacity import integration_capacity_of
+        from tests.job_manager import fixtures
+        from tools import job_observation
+
+        lease_id, result_id = "managed-lease:" + attempt, result["managed_result_id"]
+        entry_of = lambda: next(one for one in queue.entries_of(deployment.integration, result["canonical_target_id"]) if one["entry_id"] == "managed-entry:" + attempt)
+        self.assertEqual(entry_of()["state"], "held")   # THE REAL HELD STATE
+        cancellation.request(held.job, job_id="job-a", reason="the owner cancels")
+        for _ in range(3):
+            sweep(held.job, held.composed, now=fixtures.NOW)
+
+        def job():
+            return next(one for one in projected(held.job, held.composed, observed_at=fixtures.NOW)["jobs"] if one["job_id"] == "job-a")
+        # THE HOLD IS KEPT, and the Run needs attention with the owner's command.
+        self.assertEqual(queue.lease_of(deployment.integration, lease_id)["state"], "live")
+        status = job()["cancellation"]
+        self.assertEqual(status["cleanup"]["state"], "needs-attention", status)
+        exits = [one for item in status["cleanup"]["leftovers"] for one in item["exits"]]
+        [end] = [one["command"] for one in exits if one["label"] == "end-integration"]
+        self.assertEqual(end[:5], ["baton-v12-stack", "attempt", "end-integration", "--attempt", attempt])
+        # Detail prints it verbatim (the human-inspection decision keeps the headline's precedence).
+        import shlex
+        self.assertIn(job_observation.COMMAND_FACT + shlex.join(end), job_observation.cleanup_facts(job()))
+        # RUN AS PRINTED: `attempt end-integration` is the owner settlement with `ending`.
+        operands = {"job_id": "job-a", "phase": "integration", "attempt_id": attempt,
+                    "operation_id": "end-integration:" + attempt, "ending": "direct-integration"}
+        owner_settlement.settle(held.job, held.control, held.composed, operands, {"participant": "baton.slaw"},
+                                {"runtime_digest": "sha256:" + "0" * 64})
+        self.assertEqual(queue.lease_of(deployment.integration, lease_id)["state"], "abandoned")
+        self.assertEqual(entry_of()["state"], "held")
+        self.assertEqual(queue.target_of(deployment.integration, result["canonical_target_id"])["state"], "blocked")
+        self.assertEqual(integration_capacity_of(held.job, result_id)["root"]["lifecycle"], "ended")
+        self.assertEqual(scheduler.allocation_of(held.job, attempt)["allocation_state"], "released")
+        done = job()["cancellation"]
+        self.assertEqual((done["shutdown"], done["cleanup"]), ("complete", {"state": "done"}), done)
+        self.assertEqual(deployment.reconciliation_profile.revision(deployment.given["integration_target"], "refs/heads/main"), world.base)
 
     def ended_by_the_installed_command(self, world, held, deployment, attempt, result, failure, restart, engine, acted):
         import io
@@ -384,7 +677,8 @@ class AnOrdinaryManagedIntegration(unittest.TestCase):
         self.assertNotIn("temp_space_exits", shown)
         self.assertEqual(deployment.reconciliation_profile.revision(deployment.given["integration_target"], "refs/heads/main"), world.base)
 
-    def complete(self, cut=None, failed=False, timed_out=False, denied=None, changed=None, over=False, second=False):
+    def complete(self, cut=None, failed=False, timed_out=False, denied=None, changed=None, over=False, second=False,
+                 cancelled=False):
         import subprocess
         import sys
         import time
@@ -489,6 +783,7 @@ class AnOrdinaryManagedIntegration(unittest.TestCase):
             world.quiescing = lambda: original_engine
             starts = []
             created = {}
+            seen = []
             def engine(argv, **options):
                 """The apply body, launched by EITHER launch shape.
 
@@ -522,6 +817,7 @@ class AnOrdinaryManagedIntegration(unittest.TestCase):
                 `create` vector, never on the bare `start`, so the recorded argv is the only
                 thing that can answer "is this the apply".
                 """
+                seen.append(list(argv))
                 answer = original_engine(argv, **options)
                 if argv[1] in ("stop", "rm"):
                     for process in processes:
@@ -552,6 +848,11 @@ class AnOrdinaryManagedIntegration(unittest.TestCase):
                 self.assertNotIn(deployment.given["integration_target"], mounts.values())
                 starts.append(phases["apply"]["execution_attempt_id"])
                 event_homes.append(next(source for target, source in mounts.items() if target.endswith('/events')))
+                if cancelled is True:
+                    # LABELLED SIMULATION at the engine boundary (06A): an
+                    # apply container that runs and never answers, so the
+                    # Run is cancelled while it is applying.
+                    return answer
                 if over:
                     # LABELLED SIMULATION at the engine boundary: a runaway
                     # apply container that fills its delivered temp space and
@@ -679,6 +980,31 @@ sys.exit(integration_entry.main(launch_place=launch, command_root=command, event
                 mapping_patch = mock.patch.object(ManagedAuthorization, "authorized", changed_mapping)
                 mapping_patch.start()
                 self.addCleanup(mapping_patch.stop)
+            admission_lost = []
+            if cancelled == "planned":
+                # INJECTED FAULT (06A F2): a crash after the lease grant, before the apply admission.
+                from baton_v12.job_manager import integration_capacity
+                admit = integration_capacity.admit_integration_execution
+
+                def crashed_admission(*args, **kwargs):
+                    if kwargs.get("phase") == "apply" and not admission_lost:
+                        admission_lost.append(True)
+                        raise ContractRefusal("refused", "precondition", "selected crash before the apply admission")
+                    return admit(*args, **kwargs)
+                lost_patch = mock.patch.object(integration_capacity, "admit_integration_execution", crashed_admission)
+                lost_patch.start()
+                self.addCleanup(lost_patch.stop)
+            if cancelled == "queued":
+                # 06A r5 (H4): THE COORDINATOR GRANTS NO LEASE (its own `None` answer: the target is
+                # not free), so the apply's entry stands QUEUED with no lease -- the real state.
+                from baton_v12.integration import queue as withheld_queue
+
+                def no_grant(*args, **kwargs):
+                    admission_lost.append(True)
+                    return None
+                grant_patch = mock.patch.object(withheld_queue, "grant_lease", no_grant)
+                grant_patch.start()
+                self.addCleanup(grant_patch.stop)
             if denied in ("grant", "target"):
                 from baton_v12.job_manager import integration_capacity
                 from baton_v12.integration import queue
@@ -747,6 +1073,10 @@ sys.exit(integration_entry.main(launch_place=launch, command_root=command, event
                     self.assertEqual(cuts[0]["root"], "open")
                     self.assertEqual(cuts[0]["publication"], {"authority-receipt": "settled", "failed-outcome": None}.get(cut, "intended"))
                     reopen()
+                    if cancelled in ("published", "intended"):
+                        # 06A (D1/F2): the Run is cancelled straight after the
+                        # crash, before any tick resumes the apply.
+                        break
                 current = reconciliation.managed_result_of(deployment.integration, prepared["managed_result_id"])
                 if cut == "publication" and current["state"] == "published" and not reopened:
                     reopen()
@@ -760,11 +1090,20 @@ sys.exit(integration_entry.main(launch_place=launch, command_root=command, event
                 state = world.states(held.job, held.composed)["integration"]
                 if over and starts and temp_space_ledger.failure_of(held.job, starts[0]) is not None and stops:
                     break
+                if admission_lost:
+                    reopen()
+                    return self.cancelled_before_admission(world, held, deployment, prepared, starts, seen,
+                                                           queued=cancelled == "queued")
+                if cancelled is True and starts and (attempts_of(held.control, starts[0]) or {}).get("execution_runtime") == "running":
+                    break
                 if state == "exceptional" or (state == "completed" and integration_capacity_of(held.job, result["managed_result_id"])["root"]["lifecycle"] == "ended"):
                     break
                 time.sleep(0.01)
             for log in logs:
                 log.seek(0)
+            if cancelled and cancelled != "held":
+                return self.cancelled_while_applying(world, held, deployment, starts, prepared, effects, seen,
+                                                     published=cancelled if cancelled in ("published", "intended") else False)
             if cut == "target-effect" and state == "completed":
                 receipt = deployment.authority.receipt(result["derived_proposal_id"], "integration")
                 reopen()
@@ -853,6 +1192,8 @@ sys.exit(integration_entry.main(launch_place=launch, command_root=command, event
                 self.assertEqual(queue.lease_of(deployment.integration, "managed-lease:" + starts[0])["state"], "live")
                 self.assertEqual(integration_capacity_of(held.job, result["managed_result_id"])["root"]["lifecycle"], "open")
                 self.assertEqual(deployment.reconciliation_profile.revision(deployment.given["integration_target"], "refs/heads/main"), world.base)
+                if cancelled == "held":
+                    self.cancelled_over_a_blocked_target(world, held, deployment, starts[0], result, seen)
                 return
             # 04I: managed preparation/apply use ordinary single-worker endings.
             # Prove both the recorded runtime and the actual credential custody.

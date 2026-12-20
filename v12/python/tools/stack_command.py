@@ -480,7 +480,10 @@ def _with_renamed_flags(argv):
         try:
             return _dispatch(wire)
         except command_errors.CommandRefusal as refusal:
-            raise command_errors.CommandRefusal(cli_renames.flag_text(argv, str(refusal))) from None
+            respelled = command_errors.CommandRefusal(cli_renames.flag_text(argv, str(refusal)))
+            # 07U: and the commands it carries as data, already in the owner's spelling, kept.
+            respelled.exits = getattr(refusal, "exits", None)
+            raise respelled from None
     out, err = io.StringIO(), io.StringIO()
     try:
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):

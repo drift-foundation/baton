@@ -162,7 +162,8 @@ class PackagedCreationCase(connected.ConnectedCreationCase):
                 "--request-file", str(Path(self.root) / ("request-" + uuid.uuid4().hex + ".json")),
                 "--statement", statement or self.STATEMENT,
                 "--acceptance", self.ACCEPTANCE,
-                "--job-scope", self.SCOPE] + list(extra)
+                "--job-scope", self.SCOPE,
+                "--template", "implementation-review/1"] + list(extra)  # 07U: the template is required
 
     def packaged_create(self, task=None, statement=None, *extra):
         return self.ran(*self.packaged_argv(task, statement, *extra))
@@ -291,7 +292,7 @@ class TheFrozenCommandCreatesAnOrdinaryJob(PackagedCreationCase):
         """
         self.packaged_install()
         held = self.packaged_answer()
-        self.assertEqual(held["template"]["origin"], "configured-default")
+        self.assertEqual(held["template"]["origin"], "request")
         version = held["template"]["version"]
         self.assertTrue(version.startswith("baton.v12.job-template."), version)
         self.assertEqual(held["template"]["permitted_overrides"],

@@ -7,6 +7,8 @@ parser exactly as `job schedule J` dispatches it.
 import contextlib
 import io
 import json
+import os
+import shlex
 import unittest
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -877,7 +879,8 @@ class TheInstalledCommand(test_connected_creation.ConnectedCreationCase):
                    '--objective', 'Final text', '--request-id', request_id())
         out, _ = self.stack('job', 'schedule', shown, '--instance', self.selector, '--task', 'Scheduled now',
                             '--run-id', self.job, '--request-file', self.request_file, '--source-commit',
-                            self.nomination_commit, '--job-scope', 'v12', '--acceptance', 'Independently reviewed')
+                            self.nomination_commit, '--job-scope', 'v12', '--acceptance', 'Independently reviewed',
+                            '--template', 'implementation-review/1')
         self.assertEqual(json.loads(out)['job_id'], self.job)
         with Authority.open_readonly(self.owned['authority_store']) as authority:
             selection = authority.work_selection(work)['selection']
@@ -891,6 +894,24 @@ class TheInstalledCommand(test_connected_creation.ConnectedCreationCase):
         self.assertIn('job create', said)
         self.assertIn('job close ' + shown, said)
         self.assertEqual(self.capture(work)[0]['objective'], 'Final text')
+
+    def test_07U_job_schedule_names_its_template_and_a_bare_one_carries_the_served_ones(self):
+        """07U (owner ruling 2026-12-19): `job schedule J` without --template refuses after its parser accepted it,
+        before anything is retained, carrying the same command with each template the pool serves; that command
+        schedules the Job."""
+        receipt = self.installed_create('Template required', 'Named at scheduling')
+        argv = ['job', 'schedule', receipt['display_id'], '--instance', self.selector, '--task', 'Template required',
+                '--run-id', self.job, '--request-file', self.request_file, '--source-commit', self.nomination_commit,
+                '--job-scope', 'v12', '--acceptance', 'Independently reviewed']
+        _, err = self.stack(*argv, expected=2)
+        self.assertIn('`job schedule` names its job template with --template; there is no default. This instance\'s '
+                      'workers serve implementation-review/1, implementation-review/2; nothing was created or scheduled', err)
+        self.assertFalse(os.path.exists(self.request_file))
+        line = [one for one in err.splitlines() if one.startswith('Run exactly as shown: ')][0]
+        words = shlex.split(line[len('Run exactly as shown: '):])
+        self.assertEqual(words[-2:], ['--template', 'implementation-review/1'])
+        out, _ = self.stack(*words[1:])
+        self.assertEqual(json.loads(out)['job_id'], self.job)
 
     def test_a_parked_create_needs_no_worker_and_scheduling_checks_the_role(self):
         from tools.creation_ports import BindingRefusal
@@ -906,7 +927,8 @@ class TheInstalledCommand(test_connected_creation.ConnectedCreationCase):
                 code = stack_command.cli(['job', 'schedule', receipt['display_id'], '--instance', self.selector,
                                            '--task', 'No pool yet', '--run-id', self.job, '--request-file',
                                            self.request_file, '--source-commit', self.nomination_commit,
-                                           '--job-scope', 'v12', '--acceptance', 'Reviewed'])
+                                           '--job-scope', 'v12', '--acceptance', 'Reviewed',
+                                           '--template', 'implementation-review/1'])
         self.assertNotEqual(code, 0)
         self.assertIn('pool add-worker', err.getvalue() + out.getvalue())
         self.assertIn('before scheduling a Run that owes that stage', ' '.join((err.getvalue() + out.getvalue()).split()))

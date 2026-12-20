@@ -1493,6 +1493,31 @@ class ASelectedDeploymentComposesTheManagedPath(unittest.TestCase):
         self.assertEqual(resolver.apply_task_digest(), digest_of_bytes(held))
 
 
+def installed_status(case, held, job_id="job-a"):
+    """06A r6: one Job as INSTALLED status reads it -- `job status`, `status --json` and the
+    TUI. 07F r4 (join): through THE status read, `tools.job_status.read`, over read-only opens of
+    the stores with the installed observation (`stage_execution.observation_from`), never the
+    serving composition: Job-scoped as `job status J` reads it and whole as `status --json` does,
+    and both say the same word and reason. The Job-scoped Run is returned."""
+    import json as _json
+    import os as _os
+    from unittest import mock as _mock
+    from tests.job_manager import fixtures
+    from tools import job_status, stage_execution
+    document = case.installed_document
+    place = _os.path.join(case.root, "installed-status.json")
+    with open(place, "w") as handle:
+        handle.write(_json.dumps(document))
+    settings = {"BATON_V12_JOB_STORE": held.job.database, "BATON_V12_CONTROL_STORE": held.control.database,
+                "BATON_V12_AUTHORITY_UUID": document["authority_uuid"], "BATON_V12_STAGE_EXECUTION_CONFIG": place}
+    with _mock.patch.object(stage_execution, "_checkout", return_value=case.checkout):
+        scoped = job_status.read(settings, clock=lambda: fixtures.NOW, job_ids=[job_id])
+        whole = job_status.read(settings, clock=lambda: fixtures.NOW)
+    said = job_status.run_words(scoped, [job_id])
+    assert said == job_status.run_words(whole, [job_id]), (said, job_status.run_words(whole, [job_id]))
+    return next(one for one in scoped["jobs"] if one["job_id"] == job_id)
+
+
 class OneManagedPreparationCompletes(unittest.TestCase):
     delivered_children = ()
     def test_ordinary_sweeps_retain_and_adopt_one_real_preparation(self):
@@ -2317,6 +2342,140 @@ class OneManagedPreparationCompletes(unittest.TestCase):
             self.complete(uncertain=True, restart=restart)
         self.assertEqual(len(deferred), 1)
 
+    # -- 06A: job cancel cleans up a managed integration's workers -----------
+
+    def test_06a_cancelling_during_preparation_removes_its_worker_and_releases_its_capacity(self):
+        self.complete(cancelled=self.cancel_while_preparing)
+
+    def test_06a_a_crash_inside_the_cleanup_replays_to_one_outcome_after_a_restart(self):
+        self.complete(cancelled=lambda *operands: self.cancel_while_preparing(*operands, crash=True))
+
+    def test_06a_docker_unavailable_leaves_the_cleanup_pending_and_the_manager_finishes_it(self):
+        self.complete(cancelled=lambda *operands: self.cancel_while_preparing(*operands, unavailable_first=True))
+
+    def cancel_while_preparing(self, held, case, tick, reopen, orchestrating, vectors, unavailable,
+                               target_before, target_revision, target_tree, *, crash=False, unavailable_first=False):
+        from baton_v12.integration import reconciliation
+        from baton_v12.job_manager import cancellation, integration_capacity, scheduler, status as projected
+        from baton_v12.worker_manager import attempts, attempt_runtime_of
+        from tests.job_manager import fixtures
+
+        def capacity():
+            return integration_capacity.integration_capacity_of(held.job, orchestrating[0])
+
+        def status():
+            return next(one for one in projected(held.job, held.composed, observed_at=fixtures.NOW)["jobs"]
+                        if one["job_id"] == "job-a")
+
+        def cleaned(report):
+            return [one["outcome"] for one in report.get("cancelled", [])
+                    if one["effect"] == "clean-up" and one["stage_id"] == "job-a/integration"]
+
+        state = None
+        for _ in range(60):
+            tick()
+            if orchestrating:
+                prep = {one["phase"]: one for one in capacity()["members"]}["prepare"]["execution_attempt_id"]
+                state = attempt_runtime_of(held.control, prep)
+                if state is not None and state["execution_runtime"] == "running":
+                    break
+        self.assertEqual(state["execution_runtime"], "running", "the preparation never started")
+        runtime_id, root = state["runtime_id"], capacity()["root"]["root_assignment_id"]
+        self.assertNotEqual(scheduler.allocation_of(held.job, root)["allocation_state"], "released")
+        first = cancellation.request(held.job, job_id="job-a", reason="the owner cancels")
+        # A4: THE SAME REQUEST REPLAYS ITS ONE RECORD.
+        self.assertEqual(cancellation.request(held.job, job_id="job-a", reason="the owner cancels"), first)
+        if unavailable_first:
+            unavailable.append(True)
+            report = tick()
+            self.assertEqual(cleaned(report), ["pending"])
+            # 06A r6: READ AS INSTALLED STATUS READS IT (`job status`, `status --json`, the TUI).
+            job = installed_status(case, held)
+            self.assertNotEqual(job["cancellation"]["shutdown"], "complete")
+            # H3: NEEDS ATTENTION, never cleaned up: the preparation's container (found by its
+            # label, removed by its id) and the integration's capacity, each with its commands.
+            cleanup = job["cancellation"]["cleanup"]
+            self.assertEqual(cleanup["state"], "needs-attention", job["cancellation"])
+            [worker, stage] = cleanup["leftovers"]
+            # 06A r5 (H4): THE PREPARATION WORKER'S WHOLE HOLD -- its container, its custody and
+            # its workspace token (the real state: Docker never answered, nothing was settled).
+            self.assertEqual((worker["phase"], worker["attempt_id"], worker["holds"]), ("prepare", prep, ["container", "custody", "token"]))
+            self.assertEqual(attempt_runtime_of(held.control, prep)["cleanup"], "pending")
+            [token] = [one["token"] for one in attempts.runtime_recovery_inventory(held.control) if one["attempt_id"] == prep]
+            self.assertFalse(token["returned"], token)
+            self.assertEqual([one["command"] for one in worker["exits"]][:2], [
+                ["docker", "ps", "--all", "--no-trunc", "--filter", "label=baton.v12.runtime_attempt_id=" + prep, "--format", "{{.ID}}"],
+                ["docker", "rm", "--force", runtime_id]])
+            self.assertIn("capacity", stage["holds"])
+            settle = stage["exits"][-1]["command"]
+            self.assertEqual(settle[:3], ["baton-v12-stack", "run", "settle-attempt"])
+            # The worker's custody and token are released by that same stage command.
+            self.assertEqual(worker["exits"][-1]["command"][:8], settle[:8])
+            # AND `job cancel` / `cancel-status` SAY THE SAME, from the stores alone.
+            from baton_v12.job_manager import projection
+            answered = cancellation.report(held.job, "job-a", now=fixtures.NOW, observed_of=lambda entry: cancellation.observed_from(
+                held.control, entry["attempt"]["attempt_id"]), facts_of=projection.facts_reader(held.control))
+            self.assertEqual(answered["cleanup"]["state"], "needs-attention")
+            self.assertNotEqual(answered["shutdown"], "complete")
+            # AND THE STATUS LINE AND THE TUI SAY IT (one reader, `job_view`), with each command verbatim.
+            from tools import job_observation
+            shown = job_observation.job_view({}, job)
+            self.assertEqual(shown["headline"], "CANCELLED -- cleanup needs attention")
+            self.assertIn("Prepare worker " + prep + " still holds container", shown["headline_reason"])
+            facts = [fact for phase in shown["phases"] for fact in phase["facts"]]
+            self.assertIn(job_observation.COMMAND_FACT + "docker rm --force " + runtime_id, facts)
+            self.assertEqual(attempt_runtime_of(held.control, prep)["cleanup"], "pending")
+            self.assertNotEqual(scheduler.allocation_of(held.job, root)["allocation_state"], "released")
+            unavailable.clear()
+            # THE PRINTED BATON COMMAND, RUN AS PRINTED (through the owner settlement with this
+            # composition): it runs the same cleanup again, now that Docker answers.
+            from baton_v12.job_manager import owner_settlement
+            owner_settlement.settle(held.job, held.control, held.composed, {
+                "job_id": settle[3], "phase": settle[settle.index("--phase") + 1],
+                "attempt_id": settle[settle.index("--attempt") + 1], "operation_id": settle[settle.index("--request-id") + 1]},
+                {"participant": "baton.slaw"}, {"runtime_digest": "sha256:" + "0" * 64})
+            self.assertEqual(status()["cancellation"]["cleanup"], {"state": "done"})
+            unavailable.clear()
+        if crash:
+            # A CRASH AFTER DOCKER REMOVED THE WORKER AND BEFORE ITS MEMBERSHIP ENDED.
+            original = integration_capacity.end_integration_execution
+            with mock.patch.object(integration_capacity, "end_integration_execution",
+                                   side_effect=RuntimeError("selected crash inside the cleanup")):
+                with self.assertRaisesRegex(RuntimeError, "selected crash"):
+                    tick()
+            self.assertIs(integration_capacity.end_integration_execution, original)
+            self.assertEqual(attempt_runtime_of(held.control, prep)["execution_runtime"], "destroyed")
+            reopen()
+        for _ in range(6):
+            report = tick()
+            if status()["cancellation"]["shutdown"] == "complete":
+                break
+        job = status()
+        self.assertEqual(job["cancellation"]["shutdown"], "complete", job["cancellation"])
+        self.assertEqual(job["cancellation"]["cleanup"], {"state": "done"})
+        # THE WORKER IS GONE, found by its label and removed by its id, once.
+        ended = attempt_runtime_of(held.control, prep)
+        self.assertEqual((ended["runtime_id"], ended["execution_runtime"]), (runtime_id, "destroyed"))
+        self.assertIn(ended["cleanup"], ("retained", "complete"))
+        removals = [one for one in vectors if one[1] == "rm" and one[-1] == runtime_id]
+        self.assertEqual(len(removals), 1, removals)
+        # THE MEMBERSHIPS ARE ENDED ON THAT PROOF AND THE CAPACITY IS RELEASED.
+        members = {one["phase"]: one for one in capacity()["members"]}
+        self.assertEqual((members["prepare"]["state"], members["prepare"]["exclusion"]), ("ended", "runtime-destroyed"))
+        self.assertEqual(members["apply"]["state"], "cancelled")
+        self.assertEqual(capacity()["root"]["lifecycle"], "ended")
+        self.assertEqual(scheduler.allocation_of(held.job, root)["allocation_state"], "released")
+        # NOTHING WAS PUBLISHED OR FABRICATED.
+        self.assertIsNone(reconciliation.publication_of(held.composed.deployment.integration, orchestrating[0], "apply"))
+        self.assertEqual(pathlib.Path(case.source, "harness.py").read_bytes(), target_before)
+        self.assertEqual(held.composed.deployment.authority.canonical_target(), target_revision)
+        self.assertEqual(case.vcs("status", "--porcelain"), target_tree)
+        # IDEMPOTENT: a later tick removes nothing again and reports nothing new.
+        before = len(vectors)
+        report = tick()
+        self.assertEqual(cleaned(report), [])
+        self.assertEqual([one for one in vectors[before:] if one[1] == "rm"], [])
+
     def told_what_works(self, held, case, root):
         """05L-D round 4 (C-d), IN THE GENUINE STATE: the phase attempt names no runtime, so the
         settlement removal refuses it and is never advertised; `run settle-attempt` and
@@ -2336,14 +2495,38 @@ class OneManagedPreparationCompletes(unittest.TestCase):
         phases = job_observation.job_view({}, job)["phases"]
         [action] = job_observation.recovery_actions({}, job, phases, installed=lambda words: " ".join(["baton", *words, "--instance", "/i"]), managed_integration=True)
         self.assertEqual((action["command"], action["template"]), (f"baton job cancel {case.work} --reason <why> --instance /i", ["<why>"]))
-        # THE ADVERTISED COMMAND'S OWN ACT, on a second look at the same stores: it completes.
+        # THE ADVERTISED COMMAND'S OWN ACT, on a second look at the same stores.
+        # 06A (R1, review r1 C-a): the cancellation asks Docker for the start's container
+        # BY ITS LABEL; the one Docker names is attached, stopped and removed by its id, and
+        # Docker then listing nothing releases its custody (its token's lost activation is
+        # answered by Docker), its membership and the capacity: no permanent hold.
+        from baton_v12.job_manager.integration_capacity import integration_capacity_of, root_of_allocation
+        from baton_v12.worker_manager import attempt_runtime_of, attempts
+        orchestration = root_of_allocation(held.job, root)["orchestration_id"]
+        prep = next(one for one in integration_capacity_of(held.job, orchestration)["members"]
+                    if one["phase"] == "prepare")["execution_attempt_id"]
         cancellation.request(held.job, job_id="job-a", reason="the owner cancels")
-        for _ in range(2):
-            sweep(held.job, held.composed, now=fixtures.NOW)
-        job = next(one for one in projected(held.job, held.composed, observed_at=fixtures.NOW)["jobs"] if one["job_id"] == "job-a")
-        self.assertEqual(job["cancellation"]["shutdown"], "complete")
-        # AND WHAT THE REFUSAL SAYS IT DOES NOT DO is true: the capacity is still held.
-        self.assertEqual(scheduler.allocation_of(held.job, root)["allocation_state"], "recovery-required")
+        outcomes = []
+        for _ in range(6):
+            ticked = sweep(held.job, held.composed, now=fixtures.NOW)
+            outcomes += [one["outcome"] for one in ticked.get("cancelled", [])
+                         if one["effect"] == "clean-up" and one["stage_id"] == "job-a/integration"]
+            job = next(one for one in projected(held.job, held.composed, observed_at=fixtures.NOW)["jobs"] if one["job_id"] == "job-a")
+            if job["cancellation"]["shutdown"] == "complete":
+                break
+        self.assertEqual(outcomes[-1], "released", outcomes)
+        self.assertEqual(job["cancellation"]["shutdown"], "complete", job["cancellation"])
+        self.assertEqual(job["cancellation"]["cleanup"], {"state": "done"})
+        named = attempt_runtime_of(held.control, prep)
+        self.assertIsNotNone(named["runtime_id"])
+        self.assertEqual(named["execution_runtime"], "destroyed")
+        self.assertIn(named["cleanup"], ("retained", "complete"))
+        [record] = [one for one in attempts.runtime_recovery_inventory(held.control) if one["attempt_id"] == prep]
+        self.assertTrue(record["token"] is None or record["token"]["returned"], record)
+        self.assertEqual(integration_capacity_of(held.job, orchestration)["root"]["lifecycle"], "ended")
+        self.assertEqual(scheduler.allocation_of(held.job, root)["allocation_state"], "released")
+        # AND THE STATUS NEVER PROMISED A REMOVAL THAT DID NOT HAPPEN: it is complete.
+        self.assertEqual(job_observation.job_view({}, job)["headline"], "CANCELLED")
 
     def manual_recovery(self, restart=False):
         from baton_v12.worker_manager import attempts, attempt_runtime_of
@@ -2399,16 +2582,20 @@ class OneManagedPreparationCompletes(unittest.TestCase):
                          attempt, failure["start_operation_id"], failure["expect"]["work_ref"]["work_id"]):
                 self.assertIn(text, report)
             self.assertIn("Job ", report)
-            self.told_what_works(held, case, capacity["root"]["root_assignment_id"])
-            # Exact evidence is available later; the selected finish remains
-            # manual recovery, without automatic attachment or destruction.
+            # Before the cancellation, Docker's exact evidence is available and nothing
+            # attached or destroyed it automatically (the selected finish is the owner's).
             self.assertEqual(len(selectors), 1)
             available = listing(adapters[0], selectors[0])
             self.assertEqual(len(available), 1)
             self.assertEqual(failure, attempts.attempt_start_failure_of(held.control, attempt))
+            self.told_what_works(held, case, capacity["root"]["root_assignment_id"])
+            # 06A: the cancellation stopped the worker Docker named (the fixture's SIGTERM),
+            # removed it by its id, and Docker lists nothing under its labels any more.
+            self.assertIsNotNone(processes[0].poll())
+            self.assertEqual(listing(adapters[0], selectors[0]), [])
             print(json.dumps({"proof": "unknown-start-manual-recovery", "restart": restart,
                               "report": self.last_failed_start_sweep,
-                              "later_available_runtime": available[0]["runtime_id"],
+                              "earlier_available_runtime": available[0]["runtime_id"],
                               "allocation": allocation["allocation_state"],
                               "cleanup": current["cleanup"], "worker_alive": processes[0].poll() is None}, sort_keys=True))
 
@@ -2834,7 +3021,8 @@ class OneManagedPreparationCompletes(unittest.TestCase):
                 "reconciliation": reconciliation}[where], method
 
     def complete(self, cut=None, obstruct=False, restart=False, perturb=None,
-                 uncertain=False, completed=None, configured=None, base_harness=None, over=None, undelivered=None):
+                 uncertain=False, completed=None, configured=None, base_harness=None, over=None, undelivered=None,
+                 cancelled=None):
         import time
         from tests.tools import test_stage_execution as fixtures_stage
         from tests.job_manager import fixtures
@@ -2844,6 +3032,11 @@ class OneManagedPreparationCompletes(unittest.TestCase):
         from tools import stage_execution
 
         class Selected(fixtures_stage.TheComposedJobTraversesReviewAndAcceptance):
+            def composed_document(self, **members):
+                # 06A r6: KEPT, so the installed status read is given the deployment's own document.
+                self.installed_document = super().composed_document(**members)
+                return self.installed_document
+
             def implemented(self, **operands):
                 if base_harness is not None:
                     operands["edits"] = {"harness.py": base_harness}
@@ -2866,7 +3059,7 @@ class OneManagedPreparationCompletes(unittest.TestCase):
         case = Selected("test_the_implementation_handoff_moves_the_work_to_the_review_route")
         case.setUp()
         self.addCleanup(case.doCleanups)
-        if over is not None:
+        if over is not None or cancelled is not None:
             # One engine across restarts, and one that lists its containers
             # by name: retiring a stopped runtime asks it who still mounts.
             one_engine = fixtures_stage._ConcurrentEngine()
@@ -2920,8 +3113,15 @@ class OneManagedPreparationCompletes(unittest.TestCase):
         # reaped, and I wrongly read that as the owner's no-deletion policy showing through. It
         # is a fixture dispatch defect and nothing about production cessation.
         created = {}
+        unavailable = []
+
+        vectors = []
 
         def engine(argv, **options):
+            vectors.append(list(argv))
+            if unavailable:
+                # LABELLED SIMULATION (06A): the engine cannot be asked at all, as a missing daemon socket.
+                raise OSError("selected unavailable engine")
             answer = original_engine(argv, **options)
             launching = None
             if argv[1] == "create" and "--entrypoint" not in argv:
@@ -2950,6 +3150,11 @@ class OneManagedPreparationCompletes(unittest.TestCase):
                     if arg == "--mount":
                         parts = dict(part.split("=", 1) for part in argv[index + 1].split(",") if "=" in part)
                         mounts[parts["target"]] = parts["source"]
+                if cancelled is not None:
+                    # LABELLED SIMULATION at the engine boundary (06A): a
+                    # preparation container that runs and never answers, so
+                    # the Run is cancelled while it is still preparing.
+                    return answer
                 if over is not None:
                     # LABELLED SIMULATION at the engine boundary (05R): a
                     # preparation container that fills its delivered temp
@@ -3000,8 +3205,10 @@ sys.exit(reconciliation_entry.main(place=launch[1], command_root=command, event_
                 # proved only against a record. `stop` follows the ordinary
                 # answered ending, so the process is already exiting; `rm`
                 # follows a failed start, where nothing asked it to stop.
+                # 06A: and `stop` is Docker's SIGTERM, so a cancelled Run's
+                # worker that never answered is stopped by it too.
                 for process in processes:
-                    if argv[1] == "rm" and process.poll() is None:
+                    if process.poll() is None:
                         process.terminate()
                     process.wait(timeout=10)
             return answer
@@ -3126,6 +3333,10 @@ sys.exit(reconciliation_entry.main(place=launch[1], command_root=command, event_
                     stack, case, held, runaways, lambda: sweep(held.job, held.composed, now=fixtures.NOW),
                     lambda: self.reopen(case, held, held_runtime, engine, live), orchestrating, failures, over,
                     target_before, target_revision, target_tree)
+            if cancelled is not None:
+                return cancelled(held, case, lambda: sweep(held.job, held.composed, now=fixtures.NOW),
+                                 lambda: self.reopen(case, held, held_runtime, engine, live),
+                                 orchestrating, vectors, unavailable, target_before, target_revision, target_tree)
             for _ in range(8 if obstruct else 150):
                 try:
                     last = sweep(held.job, held.composed, now=fixtures.NOW)

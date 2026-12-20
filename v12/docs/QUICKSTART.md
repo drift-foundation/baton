@@ -117,7 +117,7 @@ bound by independent review and installed.
 
 ## Running an owner-paced research Job
 
-Use an instance with a configured research worker and its research route handler. A research worker is composed with `pool compose-worker --role research`, a selected Claude provider, its exact CLI/model configuration and the report-only research template; install it through the usual pool/bootstrap procedure. Two workers with distinct execution capacity allow two assignments to run concurrently. Create the Job on the instance that will serve it. Its JSON document names a stable Job ID, a nonempty list of repository-relative scope paths and a positive wall budget in seconds. For example, `research-job.json` can contain:
+Use an instance with a configured research worker and its research route handler. A research worker is composed with `pool compose-worker --role research`, a selected Claude provider, its exact CLI/model configuration and the report-only research template (`--template baton.v12.manual-research/1`, required like every worker's template); install it through the usual pool/bootstrap procedure. Two workers with distinct execution capacity allow two assignments to run concurrently. Create the Job on the instance that will serve it. Its JSON document names a stable Job ID, a nonempty list of repository-relative scope paths and a positive wall budget in seconds. For example, `research-job.json` can contain:
 
 ```json
 {"job_id":"project-survey","scope":["src","docs"],"wall_seconds":1800}

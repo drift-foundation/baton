@@ -144,8 +144,16 @@ class TheBuildTempIsOnDiskAndExecutable(DiskTemp):
                 for protected in (claude_agent.CREDENTIAL_ROOT, environment["HOME"]):
                     self.assertFalse(inside(temporary, protected))
                     self.assertFalse(inside(protected, temporary))
-                # HOME is adapter bookkeeping and stays on the private scratch.
-                self.assertTrue(inside(environment["HOME"], self.scratch))
+                if program == claude_agent.PROVIDER_PROGRAM:
+                    # The provider's HOME is adapter bookkeeping on the private scratch.
+                    self.assertTrue(inside(environment["HOME"], self.scratch))
+                else:
+                    # 07X: the verifier's HOME and caches are its own disk mounts.
+                    self.assertEqual({name: environment[name] for name, _target in claude_agent.VERIFIER_ROOT_TARGETS},
+                                     dict(claude_agent.VERIFIER_ROOT_TARGETS))
+                    for name, place in claude_agent.VERIFIER_ROOT_TARGETS:
+                        self.assertTrue(inside(place, self.temp_scratch), place)
+                        self.assertFalse(memory_backed(place), place)
         # The verifier's TMPDIR is the manager's fixed mount, the provider's
         # its own per-run disk root.
         self.assertEqual(seen[1][1]["TMPDIR"], self.verifier_temp)
@@ -191,8 +199,9 @@ class TheBuildTempIsOnDiskAndExecutable(DiskTemp):
             self.assertFalse(inside(protected, temporary))
 
     def test_the_selected_verifier_layout_gets_the_disk_mount(self):
-        """The selected trusted layout keeps its fixed roots for HOME and the
-        caches; TMPDIR is the disk mount, proved and held the same way."""
+        """The selected trusted layout's tmpfs roots are still proved, and
+        back no variable (07X): TMPDIR, HOME and the caches are the disk
+        mounts, proved and held the same way."""
         agent = ClaudeAgent(home=self.scratch)
         base = os.path.join(self.home, "selected")
         os.makedirs(base)
@@ -229,10 +238,101 @@ class TheBuildTempIsOnDiskAndExecutable(DiskTemp):
                 *agent._pinned_environment(self.scratch, environments["verification"]))
             self.addCleanup(lambda: [os.close(one) for _n, one in held])
             self.assertEqual(pinned["TMPDIR"], self.verifier_temp)
-            for name in ("HOME", "XDG_CACHE_HOME", "PYTHONPYCACHEPREFIX"):
-                self.assertEqual(pinned[name], roots[name])
+            for name, place in claude_agent.VERIFIER_ROOT_TARGETS:
+                self.assertEqual(pinned[name], place)
+                self.assertNotEqual(pinned[name], roots[name])
+            self.assertEqual(sorted(name for name, _one in held), sorted(("TMPDIR", *dict(claude_agent.VERIFIER_ROOT_TARGETS))))
             agent._revalidated_directories(pinned, held)
             self.assertEqual(build_probe({"TMPDIR": pinned["TMPDIR"]}), 0)
+            # 07X: and 6 MiB in each of HOME and the caches -- past the 4 and
+            # 8 MiB tmpfs roots this layout selected -- lands on the disk mounts.
+            report = os.path.join(self.home, "gate.json")
+            probe = subprocess.run([sys.executable, "-I", "-c", GATE_PROBE, self.slot, report, "6"],
+                                   env=dict(pinned, PATH="/usr/bin:/bin"), capture_output=True, timeout=120)
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+            with open(report, encoding="utf-8") as reading:
+                seen = json.load(reading)
+            seen.pop("credential")
+            self.assertEqual(seen, {name: [place, 6 * MIB] for name, place in claude_agent.VERIFIER_ROOT_TARGETS})
+
+
+# 07X: what a package manager does in a verification gate, for real: fill a
+# cache under HOME, XDG_CACHE_HOME and the bytecode root well past the 4 and
+# 8 MiB the image's tmpfs roots held, then try the credential slot.
+GATE_PROBE = """
+import json, os, sys
+seen = {}
+for name in ("HOME", "XDG_CACHE_HOME", "PYTHONPYCACHEPREFIX"):
+    room = os.path.join(os.environ[name], "pip", "http")
+    os.makedirs(room)
+    with open(os.path.join(room, "blob"), "wb") as written:
+        for _ in range(int(sys.argv[3])):
+            written.write(os.urandom(1024 * 1024))
+    seen[name] = [os.environ[name], os.path.getsize(os.path.join(room, "blob"))]
+try:
+    with open(sys.argv[1], "rb") as reading:
+        reading.read()
+    seen["credential"] = "read"
+except PermissionError:
+    seen["credential"] = "denied"
+with open(sys.argv[2], "w") as written:
+    json.dump(seen, written)
+"""
+
+
+class TheGateCachesAreOnTheDiskTempSpace(DiskTemp):
+
+    def test_07x_a_gate_filling_its_home_and_caches_passes_and_cannot_read_credentials(self):
+        """The Drift pilot's Job 000: pip/npm caches filled the 4 MiB tmpfs
+        HOME and XDG_CACHE_HOME at once. Each root is now the Run's disk temp
+        space, so 6 MiB in each passes, the bytes count in the manager's
+        measurement of the attempt, and the real Landlock boundary the
+        adapter composes still denies the credential slot."""
+        from baton_v12.worker_manager import temp_space
+        report = os.path.join(self.home, "gate.json")
+        inner = self.provider(edits={"harness.py": "print('now covered')\n"})
+
+        def run(argv, **options):
+            if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                return inner(argv, **options)
+            return subprocess.run([sys.executable, "-I", "-c", GATE_PROBE, self.slot, report, "6"], **options)
+
+        answer = ClaudeAgent(run=run, home=self.scratch).work({"contract": "t"}, list(adapter_cases.DECLARED))
+        self.assertEqual(answer["disposition"], "completed", answer)
+        with open(report, encoding="utf-8") as reading:
+            seen = json.load(reading)
+        self.assertEqual(seen.pop("credential"), "denied")
+        self.assertEqual(seen, {name: [place, 6 * MIB] for name, place in claude_agent.VERIFIER_ROOT_TARGETS})
+        for place, _size in seen.values():
+            self.assertTrue(inside(place, self.temp_scratch), place)
+            self.assertFalse(memory_backed(place), place)
+        self.assertGreaterEqual(temp_space.attempt_usage(self.temp_storage, self.temp_attempt_id).total, 18 * MIB)
+
+
+    def test_07x_a_home_or_cache_mount_that_is_memory_or_no_mount_refuses_before_the_provider(self):
+        """The layout proof discipline, for each new root: a verifier HOME,
+        cache or bytecode root that the kernel lists as tmpfs, or does not
+        list as a mount at all, refuses before any child, as TMPDIR does."""
+        table = ClaudeAgent.MOUNTINFO
+        with open(table, encoding="utf-8") as reading:
+            shipped = reading.read()
+
+        def restore():
+            with open(table, "w", encoding="utf-8") as writing:
+                writing.write(shipped)
+
+        self.addCleanup(restore)
+        for name, place in claude_agent.VERIFIER_ROOT_TARGETS:
+            line = next(one for one in shipped.splitlines(True) if f" / {place} " in one)
+            for changed, said in ((line.replace(" - ext4 ", " - tmpfs "), "is on tmpfs, not disk"),
+                                  ("", "is not a mount point")):
+                with self.subTest(root=name, said=said):
+                    with open(table, "w", encoding="utf-8") as writing:
+                        writing.write(shipped.replace(line, changed))
+                    run = mock.Mock(side_effect=AssertionError("no child may start"))
+                    with self.assertRaisesRegex(TempSpaceRefusal, said):
+                        ClaudeAgent(run=run, home=self.scratch).work({"contract": "t"}, list(adapter_cases.DECLARED))
+                    run.assert_not_called()
 
 
 class TheVerifierTempCannotBeReplaced(DiskTemp):
@@ -447,6 +547,16 @@ class TheAdapterAndTheManagerSpellOneContract(unittest.TestCase):
         # The SHIPPED values: this process emulates a delivery over them.
         self.assertEqual(worker_temp.SHIPPED["TEMP_DISK_ROOT"], oci.SCRATCH_TARGET)
         self.assertEqual(worker_temp.SHIPPED["VERIFIER_TEMP_TARGET"], oci.VERIFIER_TEMP_TARGET)
+        # 07X: TMPDIR's target first, then HOME's and the caches', in the
+        # order of the manager's directories; each directly under `/`.
+        self.assertEqual((worker_temp.SHIPPED["VERIFIER_TEMP_TARGET"],
+                          *(target for _name, target in worker_temp.SHIPPED["VERIFIER_ROOT_TARGETS"])),
+                         oci.VERIFIER_TARGETS)
+        self.assertEqual([name for name, _target in worker_temp.SHIPPED["VERIFIER_ROOT_TARGETS"]],
+                         ["HOME", "XDG_CACHE_HOME", "PYTHONPYCACHEPREFIX"])
+        self.assertEqual(temp_space.VERIFIER_DIRECTORIES[0], temp_space.VERIFIER_DIRECTORY)
+        self.assertEqual(len(set(oci.VERIFIER_TARGETS)), len(temp_space.VERIFIER_DIRECTORIES))
+        self.assertEqual({os.path.dirname(one) for one in oci.VERIFIER_TARGETS}, {"/"})
         self.assertEqual(worker_temp.SHIPPED["MOUNTINFO"], "/proc/self/mountinfo")
         # Directly under the image's read-only, root-owned `/`.
         self.assertEqual(os.path.dirname(oci.VERIFIER_TEMP_TARGET), "/")
@@ -483,10 +593,16 @@ class TheAdapterAndTheManagerSpellOneContract(unittest.TestCase):
             self.assertTrue(one.message.endswith(temp_space.VERIFIER_EXIT), one.message)
             self.assertEqual((one.temp_space_fix, one.temp_space_new_run), (None, True))
             self.assertEqual((one.category, one.code), ("integrity", "path"))
-        os.mkdir(os.path.join(scratch, temp_space.VERIFIER_DIRECTORY), 0o700)
+        # 07X: and every one of the verifier's directories is required.
+        os.mkdir(verifier, 0o700)
+        for directory in temp_space.VERIFIER_DIRECTORIES[1:]:
+            with self.assertRaisesRegex(ContractRefusal, "carries no verifier temp directory " + directory):
+                oci._scratch_mount(scratch)
+            os.mkdir(os.path.join(scratch, directory), 0o700)
         self.assertEqual(oci._scratch_mount(scratch), (
             (scratch, oci.SCRATCH_TARGET, True),
-            (os.path.join(scratch, temp_space.VERIFIER_DIRECTORY), oci.VERIFIER_TEMP_TARGET, True)))
+            *((os.path.join(scratch, directory), target, True) for directory, target
+              in zip(temp_space.VERIFIER_DIRECTORIES, oci.VERIFIER_TARGETS, strict=True))))
 
 
 class TheManagerReservesDeliversAndReclaims(unittest.TestCase):
@@ -2773,9 +2889,12 @@ class TheArithmeticIsConservative(LedgerCase):
         aside = os.path.join(self.storage, "aside")
         os.mkdir(aside)
         real_open, moved = os.open, []
+        # 07X: the scratch holds other (empty) verifier directories, so the
+        # move waits for the walk's return out of `inner` itself.
+        walked = os.stat(inner).st_ino
 
         def opening(path, flags, *more, **named):
-            if path == ".." and not moved:
+            if path == ".." and not moved and os.fstat(named["dir_fd"]).st_ino == walked:
                 moved.append(True)
                 os.rename(inner, os.path.join(aside, "inner"))
             return real_open(path, flags, *more, **named)
@@ -4324,7 +4443,8 @@ class NothingLeavesAScratchButThroughTheGuardedSettlement(Round8Case):
         directory is read back, and an entry is an entry."""
         from tools import job_observation
         shutil.rmtree(self.root)
-        shutil.rmtree(os.path.join(self.scratch, self.temp_space.VERIFIER_DIRECTORY))
+        for directory in self.temp_space.VERIFIER_DIRECTORIES:
+            shutil.rmtree(os.path.join(self.scratch, directory))
         os.chmod(os.path.join(self.scratch, self.temp_space.DOCUMENT), 0o644)
         os.unlink(os.path.join(self.scratch, self.temp_space.DOCUMENT))
         open(os.path.join(self.scratch, "stuck.o"), "w").close()

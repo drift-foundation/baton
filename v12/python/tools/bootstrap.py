@@ -574,10 +574,7 @@ def held(document):
             "this instance configures no " + repr(role) + " worker, and "
             + ", ".join("jobs[%d]" % index for index in owing) + " owe a "
             + role + " stage no worker can serve. Add one with `"
-            + command_errors.installed_line(
-                ["pool", "add-worker", "<worker-id>", "--instance", "<instance.json>", "--request-id",
-                 "<new-uuid>", "--role", role, "--account", "<account>", "--model", "<model>", "--reasoning-level", "<level>",
-                 "--reported-identity", "<identity>"])
+            + command_errors.installed_line(_add_worker_words(role))
             + "` before installing Jobs that owe that stage, or install without them")
     for role in set(by_role) - set(WORKER_ROLES):
         faults.append("this deployment serves " + ", ".join(WORKER_ROLES)
@@ -686,6 +683,108 @@ def _control_reader(places):
     from baton_v12.worker_manager.store import ControlStore
     from tools import stage_execution
     return ControlStore.open_readonly(places["control_store"], incarnation="bootstrap-preflight", clock=stage_execution._now)
+
+
+def record_workspace_group(places, workers, channel, identity, *, stream):
+    """07R (P5): record `workers`' one workspace group in the instance's (`places`) control store, through its one
+    owner (`configure_workspace_group`), so a never-started instance's durable read (`pool upgrade-image`, status)
+    finds it. It used to be recorded only at the manager's first start.
+
+    THE CALLER EXCLUDES A START: `install` calls it under its own lock before the selector exists (no start can
+    name the instance yet), and every repeat of an installed instance through `record_after_repeat`, under
+    `stack.admission`. A group already recorded (journalled) is left alone, usable by this shell or not; workers
+    naming more than one group are left to the start, which refuses that. IT NEVER RAISES: the configuration is
+    already published, and a failure here defers the recording to the first `instance start`, which
+    `_group_deferred` names with the exact commands. Nothing is undone."""
+    from baton_v12.worker_manager.store import ControlStore
+    from baton_v12.worker_manager.workspaces import configure_workspace_group
+
+    gid = _workspace_group_of(workers)
+    if gid is None or not os.path.isfile(places["control_store"]):
+        return None
+    try:
+        if _group_recorded(places):
+            return None
+        store = ControlStore.open(places["control_store"], incarnation="bootstrap-workspace-group",
+                                  clock=lambda: _initialized_at(None))
+        try:
+            configure_workspace_group(store, gid)
+        finally:
+            store.close()
+    except Exception as failure:                             # noqa: BLE001 -- deferred to the first start, said
+        _group_deferred(places, gid, channel, identity, "%s: %s" % (type(failure).__name__, str(failure)[:300]),
+                        stream=stream, fix="fix that (a group just joined needs a new login), then ")
+        return None
+    print("workspace     group %s recorded for this instance's workers" % gid, file=stream)
+    return gid
+
+
+def _group_recorded(places):
+    """07R: is a workspace group already recorded (journalled) in the instance's control store? A read only."""
+    from baton_v12.worker_manager.workspaces import CONFIGURE_OPERATION
+    with _control_reader(places) as control:
+        return control.operation_record(CONFIGURE_OPERATION) is not None
+
+
+def _workspace_group_of(workers):
+    """The workers' one workspace group, or None (none named, or more than one: the start refuses that)."""
+    groups = {(one.get("deployment") or {}).get("workspace_group") for one in workers if type(one) is dict} - {None}
+    return next(iter(groups)) if len(groups) == 1 else None
+
+
+def _group_deferred(places, gid, channel, identity, reason, *, stream, fix=""):
+    """07R (review r3): THE ONE REPORT of a workspace group not recorded now -- every path that could not record
+    it says so, why, and the exact commands (`instance.lifecycle`) whose start records it. Never silent."""
+    from tools import instance
+    line = lambda verb: "`" + instance.lifecycle(places, verb, channel, identity) + "`"  # noqa: E731
+    print("workspace     group %s not recorded yet (%s); %srecord it by starting the instance once: %s, wait until "
+          "%s says it is serving, then %s. `pool upgrade-image` needs it recorded"
+          % (gid, reason, fix, line("start"), line("status"), line("stop")), file=stream)
+
+
+def record_after_repeat(state_root, workers, *, stream, holds_admission=False):
+    """07R (P5, review r2/r3): THE ONE STEP every repeat of an installed instance ends with -- a direct `instance
+    bootstrap --inputs` and `pool add-worker` / `remove-worker` alike: the workers' workspace group is recorded
+    (`record_workspace_group`) under `stack.admission`, the lock `instance start` takes, and only while the stack
+    is stopped.
+
+    `holds_admission=True` IS A CLAIM THAT THE CALLER HOLDS `stack.admission` (the pool commands take it around
+    their stopped check and the repeat); no caller makes it otherwise. Without it this step takes the lock itself.
+    A lock it could not take, or a stack that is not stopped, is NOT success: `_group_deferred` reports it with
+    the commands that record the group. A checkout deployment, which has no selector, records it at its first
+    start."""
+    import contextlib
+    from tools import instance, runtime_upgrade, stack
+
+    selector = instance.installed(state_root)
+    gid = _workspace_group_of(workers)
+    if selector is None or gid is None:
+        return None
+    places, channel, identity = instance.layout(state_root), instance.channel(selector), selector.get("identity")
+    with contextlib.ExitStack() as held:
+        try:
+            if not holds_admission:
+                held.enter_context(stack.admission(Path(selector["state"])))
+            runtime_upgrade._stopped(Path(selector["state"]))
+        except (stack.StackRefusal, runtime_upgrade.UpgradeRefusal) as refusal:
+            try:                                 # review r4: a serving manager may have recorded it; say so only if not
+                if os.path.isfile(places["control_store"]) and _group_recorded(places):
+                    return None
+            except Exception:                    # noqa: BLE001 -- unreadable now: the deferral below says what to run
+                pass
+            _group_deferred(places, gid, channel, identity, str(refusal)[:300], stream=stream)
+            return None
+        return record_workspace_group(places, workers, channel, identity, stream=stream)
+
+
+def _instructions_of(worker):
+    """07U: the role-instructions identity a worker's manifest binds (which template it was composed for)."""
+    return ((worker.get("deployment") or {}).get("input_manifest") or {}).get("role_instructions_digest")
+
+
+def _add_worker_words(role):
+    from tools import pool  # pool imports this module
+    return pool.add_worker_words(role)
 
 
 def _routing_faults(document, reviewers, producers):
@@ -1544,11 +1643,21 @@ def owner_directory(place):
     return place
 
 
-def owner_file(place):
-    """Give a file this attempt created the explicit OWNER_FILE_MODE."""
+def owner_file(place, like=None):
+    """Give a file this attempt created the explicit OWNER_FILE_MODE -- or, with `like` (the file it is about
+    to replace), that file's mode without group/other write, so a rewrite neither widens nor narrows what
+    the owner chose (07S round 4: never the caller's umask, which `owner_writable` would then refuse)."""
+    import stat
+
+    mode = OWNER_FILE_MODE
+    if like is not None:
+        try:
+            mode = stat.S_IMODE(os.lstat(like).st_mode) & ~0o022
+        except FileNotFoundError:
+            pass
     handle = os.open(place, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        os.fchmod(handle, OWNER_FILE_MODE)
+        os.fchmod(handle, mode)
     finally:
         os.close(handle)
 
@@ -1746,7 +1855,13 @@ def pool_change_faults(document, uuid=None):
     profiles = {one["worker_id"]: _profile_of(one) for one in workers_of(previous)}
     recomposed = sorted(one["worker_id"] for one in workers_of(document)
                         if one["worker_id"] in profiles and _profile_of(one) != profiles[one["worker_id"]])
-    if (removed or recomposed) and os.path.isfile(places["job_store"]):
+    # 07U: AND A WORKER REBUILT FOR ANOTHER TEMPLATE under the same runtime profile (`pool add-worker W
+    # --template T`): its role instructions, so the manifest a bound Run was admitted against, change; it is held
+    # exactly as a removed worker is.
+    bound = {one["worker_id"]: _instructions_of(one) for one in workers_of(previous)}
+    rebuilt = sorted(one["worker_id"] for one in workers_of(document)
+                     if one["worker_id"] in bound and _instructions_of(one) != bound[one["worker_id"]])
+    if (removed or recomposed or rebuilt) and os.path.isfile(places["job_store"]):
         from baton_v12.contracts import ContractRefusal
         from baton_v12.job_manager import JobStore, admission_drain
         from tools import stage_execution
@@ -1758,13 +1873,14 @@ def pool_change_faults(document, uuid=None):
         observed = admission_drain.observer(control)
         try:
             allocations = admission_drain.live_allocations(jobs, operations=observed)
-            for worker_id in removed:
+            for worker_id in removed + rebuilt:
                 pins = sorted({row["job_id"] + "/" + row["role"] for row in admission_drain.outstanding_bindings(jobs, worker_id, operations=observed)}
                               | {"stage " + row["stage_id"] for row in allocations if row["worker_id"] == worker_id})
                 if pins:
-                    faults.append("worker " + repr(worker_id) + " cannot be removed: it is pinned by "
-                                  + ", ".join(pins) + "; wait for those Jobs to settle, or close it with "
-                                  "`pool close-worker` until they do")
+                    faults.append("worker " + repr(worker_id) + " cannot be " + ("removed" if worker_id in removed
+                                                                               else "rebuilt for another template")
+                                  + ": it is pinned by " + ", ".join(pins) + "; wait for those Jobs to settle, or "
+                                  "close it with `pool close-worker` until they do")
             if recomposed:
                 pool = {"workers": [dict(worker_id=one["worker_id"], profile_name=_profile_of(one)[0], profile_digest=_profile_of(one)[1])
                                     for one in workers_of(document)],
@@ -1881,8 +1997,10 @@ def prepare(document, *, stream=sys.stdout, opener=None, installing=False):
         from tools import pool
         minted = pool.minted_generation(configured, configured)
         if minted != document["pool_generation"]:
-            print("pool      generation %d (the document named %d; derived from this instance's active pool)"
-                  % (minted, document["pool_generation"]), file=stream)
+            # 07R (P3): said plainly that nothing is wrong and nothing is asked of the operator.
+            print("pool      generation %d, derived from this instance's active pool (the document named %d and is "
+                  "kept in step); this is expected and needs no action" % (minted, document["pool_generation"]),
+                  file=stream)
             document = dict(document, pool_generation=minted)
             configured = validated(configuration(document, principals))
 
@@ -1936,10 +2054,19 @@ def prepare(document, *, stream=sys.stdout, opener=None, installing=False):
         # installing to export them and run `just start` from the checkout
         # would be advice for the deployment they did not ask for.
         # 061 (review r2, R3): the recipe by the checkout's absolute justfile, so the line runs from anywhere.
-        from tools import instance_name
-        print("\nNow export these and run `" + instance_name.command(["start"]) + "`:\n",
-              file=stream)
-        print(commands(places, configured), file=stream)
+        # 07R: AN INSTALLED INSTANCE carries the four operands in its selector, so it is told its own start line
+        # (`operating_instructions`, whose form the instance's channel decides); only a checkout deployment, which
+        # has no selector, is told the exports.
+        from tools import instance, instance_name
+        selector = instance.installed(places["state_root"])
+        if selector is not None:
+            print("\nStart the instance:\n", file=stream)
+            print(operating_instructions(instance.layout(places["state_root"]), instance.channel(selector),
+                                         selector.get("identity"))[0], file=stream)
+        else:
+            print("\nNow export these and run `" + instance_name.command(["start"]) + "`:\n",
+                  file=stream)
+            print(commands(places, configured), file=stream)
     return {"places": places, "configuration": configured,
             "principals": principals, "created_works": created,
             "record": record, "capacity": capacity(document),
@@ -3205,14 +3332,14 @@ def _removed(place, leaf, parent, handle, identity, what):
     return "unwound " + place
 
 
-def operating_instructions(places):
+def operating_instructions(places, channel="dev", identity=None):
     """The commands a finished bootstrap prints. 061 N2: each operand is one quoted shell word, so a line pasted
-    into a shell runs what it shows whatever the destination is called."""
-    import shlex
-    return ["    cd " + shlex.quote(places["destination"]) + " && just status",
-            "    just --justfile " + shlex.quote(places["justfile"]) + " start        # from anywhere",
-            "\nor the command directly, which is the same program:\n",
-            "    " + shlex.quote(places["command"]) + " status --instance " + shlex.quote(places["instance"])]
+    into a shell runs what it shows whatever the destination is called.
+
+    07R (review r1): each line is `instance.lifecycle`'s, which alone decides its form by channel: a release
+    instance's installed command, a dev instance's own justfile recipe."""
+    from tools import instance
+    return ["    " + instance.lifecycle(places, verb, channel, identity) for verb in ("start", "status")]
 
 
 def deployed_justfile(places, identity=None):
@@ -3253,6 +3380,11 @@ def rewrite_justfile(places, identity, stream=None):
     except (FileNotFoundError, IsADirectoryError):
         pass
     if held == text.encode("utf-8") and not os.path.islink(place):
+        return False
+    from tools import instance
+    selector = instance.installed(places["destination"])
+    if held is None and not os.path.lexists(place) and selector is not None and not instance.has_justfile(instance.channel(selector)):
+        # 07R: a release instance was installed without a justfile and an upgrade does not add one.
         return False
     # 01L S6d: A JUSTFILE THAT IS NEITHER GENERATED SPELLING IS KEPT. Its
     # bytes are copied beside it before the rewrite, so an owner's edit (or a
@@ -4155,10 +4287,13 @@ def install(destination, distro, document, *, stream=sys.stdout, now=None,
             # the justfile that drives it -- and EXCLUSIVELY. [R3]: a regular
             # file already at that name was overwritten and the selector
             # published over it, because custody only refused a LINK there.
+            # 07R: A RELEASE INSTANCE GETS NO JUSTFILE. It is operated by its
+            # installed command alone (`operating_instructions`), and the
+            # release operator needs no `just`.
             try:
-                handle = os.open(places["justfile"],
-                                 os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                                 | os.O_NOFOLLOW, 0o644)
+                handle = None if not instance.has_justfile(channel) else os.open(
+                    places["justfile"], os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                    | os.O_NOFOLLOW, 0o644)
             except FileExistsError:
                 raise BootstrapRefusal(
                     "there is already a justfile at " + places["justfile"]
@@ -4176,10 +4311,11 @@ def install(destination, distro, document, *, stream=sys.stdout, now=None,
             # exists, not from the moment it is finished" -- a partial write is
             # still this attempt's to unwind, and a content check would refuse
             # to remove it.
-            justfile_identity = _OwnedPrerequisite(
-                _identity_of_handle(handle), handle)
-            with os.fdopen(handle, "w") as writing:
-                writing.write(deployed_justfile(places, identity))
+            if handle is not None:
+                justfile_identity = _OwnedPrerequisite(
+                    _identity_of_handle(handle), handle)
+                with os.fdopen(handle, "w") as writing:
+                    writing.write(deployed_justfile(places, identity))
             # W361912: THE INPUT DOCUMENT THIS INSTALL CONSUMED, kept the way
             # the justfile is kept.
             #
@@ -4247,6 +4383,9 @@ def install(destination, distro, document, *, stream=sys.stdout, now=None,
             initialize_control_store(
                 places, incarnation="bootstrap-" + document["authority_uuid"],
                 clock=lambda: _initialized_at(now))
+            # 07R (P5): the workers' workspace group, under this install's lock and before the selector exists,
+            # so no start can come between.
+            record_workspace_group(places, workers_of(document), channel, identity, stream=stream)
             # Job 003: AND THE JOB STORE, the same way, so owner commands
             # (catalog register-team, register-project) work before the
             # first start.
@@ -4315,10 +4454,11 @@ def install(destination, distro, document, *, stream=sys.stdout, now=None,
           file=stream)
     print("stores        " + places["stores"], file=stream)
     print("repository    " + places["repository"], file=stream)
-    print("justfile      " + places["justfile"], file=stream)
+    if justfile_identity is not None:
+        print("justfile      " + places["justfile"], file=stream)
     print("\nThe deployment is operated from the destination, and needs "
           "nothing else:\n", file=stream)
-    for line in operating_instructions(places):
+    for line in operating_instructions(places, channel, identity):
         print(line, file=stream)
     return selector
 
@@ -4439,14 +4579,14 @@ def arguments():
                         help="the built one-folder runtime to install; omitted "
                              "from an installed bundle, that bundle")
     parser.add_argument("--repository-source", default=None, action=_Once,
-                        help="the checkout this deployment's repositories are "
-                             "cloned from; the default is the one containing "
-                             "this distribution's own v12/justfile, and an "
-                             "installed bundle has none, so name it there")
+                        help="the project repository this deployment's repositories are "
+                             "cloned from; required from a release distribution (a "
+                             "development checkout defaults to itself)")
     parser.add_argument("--channel", choices=("dev", "release"), default=None, action=_Once,
-                        help="Job 04A: the release channel recorded in the "
-                             "emitted instance.json (default dev); `release` instances deploy "
-                             "certified releases only")
+                        help="the channel recorded in the emitted instance.json: `release` "
+                             "for an installed release (deploys certified releases only, "
+                             "writes no justfile and prints the installed commands), `dev` "
+                             "(the default) for a development checkout")
     parser.add_argument("--no-repositories", default=None, action=_Once, nargs=0,
                         help="install without preparing any repository, which "
                              "leaves a deployment that schedules and never "
@@ -4474,7 +4614,7 @@ def placed(taken):
         raise BootstrapRefusal(refusal.why + "".join(" " + label[:1].upper() + label[1:] + ": `" + line + "`." for label, line in exits)) from None
 
 
-def main(argv=None, *, stream=None, runner=None):
+def main(argv=None, *, stream=None, runner=None, holds_admission=False):
     # Resolved per call (as `pool.main` does), so the installed dispatcher's
     # and a caller's redirected stdout see what this prints.
     stream = sys.stdout if stream is None else stream
@@ -4633,6 +4773,9 @@ def main(argv=None, *, stream=None, runner=None):
                       + " (initialized)", file=stream)
             print("install       " + str(kept) + " (kept in step with the "
                   "configuration)", file=stream)
+            # 07R (P5): after the publication, so a deferred recording undoes nothing it names.
+            record_after_repeat(prepared["places"]["state_root"], workers_of(document), stream=stream,
+                                holds_admission=holds_admission)
         return 0
     except BootstrapRefusal as refusal:
         command_errors.diagnostic("refused: " + str(refusal), file=stream)

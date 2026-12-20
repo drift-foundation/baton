@@ -15,7 +15,6 @@ on the first acceptance, and is read back from the reservation on every replay.
 from tools import command_errors
 from contextlib import ExitStack
 import json
-import shlex
 import sys
 from uuid import uuid4
 
@@ -357,9 +356,12 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=N
                     original_review_base=binding["original_review_base"], retained=binding["retained"],
                     # 061 (review r2, R3): the instance's own justfile by absolute path, so both lines run from
                     # any directory and reach this instance, not whichever justfile is nearest.
-                    next_action=(("waiting: restart the stack (`just --justfile " + shlex.quote(places["justfile"])
-                                  + " stop`, then `just --justfile " + shlex.quote(places["justfile"])
-                                  + " start`); its next start activates the refreshed pool generation "
+                    # 07R: each line by the instance's channel (`instance.lifecycle`); a release instance has no justfile.
+                    next_action=(("waiting: restart the stack (`" + instance.lifecycle(places, "stop", instance.channel(selector),
+                                                                                        selector.get("identity"))
+                                  + "`, then `" + instance.lifecycle(places, "start", instance.channel(selector),
+                                                                     selector.get("identity"))
+                                  + "`); its next start activates the refreshed pool generation "
                                   + str(waiting["awaits_generation"]) + ", and the successor Run starts at tier " + str(tier)
                                   + " once it is active") if waits
                                  else _next_action(jobs, control, authority, binding, display)))

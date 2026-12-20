@@ -109,7 +109,7 @@ class CorrectionSnapshots(unittest.TestCase):
                 doc = gap()
                 doc['jobs'][0]['stages'][0]['episodes'] = history
                 self.assertEqual(model.job_view(doc, doc['jobs'][0])['headline'], 'UNKNOWN')
-                self.assertEqual(shared(doc)['run_word'], 'UNCERTAIN')
+                self.assertEqual(shared(doc)['run_word'], 'UNKNOWN')  # 07F: the one Run word
 
 
 def superseded(ending, recorded=None):

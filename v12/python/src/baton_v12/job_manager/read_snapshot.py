@@ -5,6 +5,7 @@ import sqlite3
 
 from ..contracts import ContractRefusal
 from ..records import Records
+from .. import run_scope
 
 # Only records used by the status owners. The active pool is instance metadata;
 # historical generations are needed to prove allocations against their profile.
@@ -22,51 +23,15 @@ def load(store, job_ids=None):
     errors = {}
     with store.read_snapshot():
         connection = store._connection
-        if job_ids is None:
-            for table in TABLES:
-                tables[table] = _table(connection, table, errors)
-        else:
-            # The related closure includes dependency states, MANUAL phases
-            # and recovery ancestry. It never includes unrelated Jobs.
-            from .run_replacement import BIND
+        # 07F (R2): ONE LOADER. The scoped read (`job status J`) loads every table exactly as the whole read
+        # does, filtered by Run identity (`run_scope`): what names another Run and none of these is left out,
+        # what names no Run (worker locks, account pauses, admission and execution controls) comes along.
+        scope = rendered = None
+        if job_ids is not None:
             rendered = set(job_ids)
-            selected = {row[0] for row in connection.execute(
-                "WITH RECURSIVE related(job_id) AS ("
-                "SELECT value FROM json_each(?) "
-                "UNION SELECT phase.execution_job_id FROM manual_phases phase JOIN related ON phase.job_id = related.job_id "
-                "UNION SELECT phase.job_id FROM manual_phases phase JOIN related ON phase.execution_job_id = related.job_id "
-                "UNION SELECT json_extract(dependency.value, '$.job_id') FROM stages stage JOIN related ON stage.job_id = related.job_id, json_each(stage.depends_on) dependency "
-                "UNION SELECT fresh.prior_job_id FROM fresh_attempts fresh JOIN related ON fresh.job_id = related.job_id "
-                "UNION SELECT json_extract(op.result, '$.prior_job_id') FROM operations op JOIN related ON json_extract(op.result, '$.job_id') = related.job_id WHERE op.state = 'committed' AND json_extract(op.result, '$.prior_job_id') IS NOT NULL "
-                "UNION SELECT json_extract(op.result, '$.predecessor') FROM operations op JOIN related ON json_extract(op.result, '$.job_id') = related.job_id WHERE op.state = 'committed' AND op.kind = ?"
-                ") SELECT job_id FROM related", (json.dumps(sorted(rendered)), BIND))}
-            wanted = json.dumps(sorted(selected))
-            for table in ('jobs', 'manual_jobs', 'manual_phases', 'stages', 'job_execution_limits', 'template_jobs', 'design_continuations', 'role_assignments', 'assignment_history'):
-                tables[table] = [dict(row) for row in connection.execute(
-                    'SELECT rowid AS rowid, * FROM ' + table + ' WHERE job_id IN (SELECT value FROM json_each(?)) ORDER BY rowid', (wanted,))]
-            tables['fresh_attempts'] = [dict(row) for row in connection.execute('SELECT rowid AS rowid, * FROM fresh_attempts WHERE job_id IN (SELECT value FROM json_each(?)) OR prior_job_id IN (SELECT value FROM json_each(?)) ORDER BY rowid', (wanted, wanted))]
-            stages = json.dumps([row['stage_id'] for row in tables['stages']])
-            for table in ('episodes', 'receipts', 'deferrals', 'stage_allocations', 'integration_capacity_roots'):
-                tables[table] = _table(connection, table, errors, ' WHERE stage_id IN (SELECT value FROM json_each(?))', (stages,))
-            roots = json.dumps([row['orchestration_id'] for row in tables['integration_capacity_roots']])
-            tables['integration_capacity_members'] = [dict(row) for row in connection.execute('SELECT rowid AS rowid, * FROM integration_capacity_members WHERE orchestration_id IN (SELECT value FROM json_each(?)) ORDER BY rowid', (roots,))]
-            tables['creation_requests'] = []
-            submissions = {row['submission_id'] for row in tables['jobs']}
-            tables['submissions'] = [dict(row) for row in connection.execute(
-                'SELECT rowid AS rowid, * FROM submissions WHERE submission_id IN (SELECT value FROM json_each(?)) ORDER BY rowid', (json.dumps(sorted(submissions)),))]
-            identities = selected | submissions | {row['stage_id'] for row in tables['stages']}
-            identities.update(row['attempt_id'] for row in tables['episodes'])
-            identities.update(row['offer_id'] for row in tables['episodes'])
-            # Journals bind their subject in the signed operands or result.
-            # Filtering at the store boundary also retains refused operations.
-            keys = json.dumps(sorted(identities))
-            # 02Y: worker locks are instance-wide admission facts, read whole. 05U: so are account
-            # pauses with their frozen identities, and what decides who could take a stage now:
-            # worker closures, the admission drain and the execution stop.
-            tables['operations'] = [dict(row) for row in connection.execute(
-                "SELECT rowid AS rowid, * FROM operations WHERE kind IN ('worker.lock-control', 'account.pause-control', 'account.pause-identities', 'worker.assignment-control', 'instance.admission-control', 'instance.execution-control') OR EXISTS (SELECT 1 FROM json_tree(signature) WHERE atom IN (SELECT value FROM json_each(?))) OR EXISTS (SELECT 1 FROM json_tree(result) WHERE atom IN (SELECT value FROM json_each(?))) ORDER BY rowid", (keys, keys))]
-            for table in ('meta', 'pool_generations', 'pool_workers'):
-                tables[table] = [dict(row) for row in connection.execute('SELECT rowid AS rowid, * FROM ' + table + ' ORDER BY rowid')]
+            scope = _scope(connection, rendered)
+        for table in TABLES:
+            tables[table] = _table(connection, table, errors, *run_scope.where(connection, table, scope and scope[:2]))
         # Capacity is instance-wide even when the requested Job view is scoped.
         tables["capacity_allocations"] = [dict(row) for row in connection.execute(
             "SELECT worker_id, canonical_principal, allocation_state FROM stage_allocations WHERE allocation_state IN ('reserved', 'recovery-required')")]
@@ -88,8 +53,37 @@ def load(store, job_ids=None):
     result.__dict__.pop(_SNAPSHOT, None)
     result.__dict__.pop(_JOURNAL, None)  # 047: the live store's journal memo is not the snapshot's
     result._status_all_jobs = job_ids is None
+    result._status_scope = scope
     result._status_selected_jobs = None if job_ids is None else rendered
     return result
+
+
+def _scope(connection, rendered):
+    """`(selected, others, other works)`: the identities of these Runs and of their related closure
+    (dependency states, MANUAL phases, recovery ancestry), those of every other Run of this store, and the
+    other Runs' Works (which the control store's records name)."""
+    from .run_replacement import BIND
+    selected = {row[0] for row in connection.execute(
+        "WITH RECURSIVE related(job_id) AS ("
+        "SELECT value FROM json_each(?) "
+        "UNION SELECT phase.execution_job_id FROM manual_phases phase JOIN related ON phase.job_id = related.job_id "
+        "UNION SELECT phase.job_id FROM manual_phases phase JOIN related ON phase.execution_job_id = related.job_id "
+        "UNION SELECT json_extract(dependency.value, '$.job_id') FROM stages stage JOIN related ON stage.job_id = related.job_id, json_each(stage.depends_on) dependency "
+        "UNION SELECT fresh.prior_job_id FROM fresh_attempts fresh JOIN related ON fresh.job_id = related.job_id "
+        "UNION SELECT json_extract(op.result, '$.prior_job_id') FROM operations op JOIN related ON json_extract(op.result, '$.job_id') = related.job_id WHERE op.state = 'committed' AND json_extract(op.result, '$.prior_job_id') IS NOT NULL "
+        "UNION SELECT json_extract(op.result, '$.predecessor') FROM operations op JOIN related ON json_extract(op.result, '$.job_id') = related.job_id WHERE op.state = 'committed' AND op.kind = ?"
+        ") SELECT job_id FROM related", (json.dumps(sorted(rendered)), BIND))}
+    wanted = json.dumps(sorted(selected))
+    stages = "(SELECT stage_id FROM stages WHERE job_id IN (SELECT value FROM json_each(?)))"
+    selected |= run_scope.identities(connection, (
+        "SELECT stage_id FROM " + stages,
+        "SELECT attempt_id FROM episodes WHERE stage_id IN " + stages, "SELECT offer_id FROM episodes WHERE stage_id IN " + stages), wanted)
+    # A submission names every Job submitted with it, so it is no Run's identity.
+    every = run_scope.identities(connection, ("SELECT job_id FROM jobs", "SELECT stage_id FROM stages",
+                                              "SELECT attempt_id FROM episodes", "SELECT offer_id FROM episodes"))
+    # The Works of the other Runs, for the control store's filter only (several Runs share a Work).
+    works = run_scope.identities(connection, ("SELECT work_id FROM stages WHERE job_id NOT IN (SELECT value FROM json_each(?))",), wanted)
+    return selected, every - selected, works
 
 
 def _table(connection, table, errors, where='', operands=()):

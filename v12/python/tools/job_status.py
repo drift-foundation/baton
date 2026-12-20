@@ -13,9 +13,21 @@ def _utc_now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
 
 
-def read(settings, *, clock=None):
-    """Read the current configuration and stores; never a cached export.
+def read(settings, *, clock=None, job_ids=None, warm=None, observe=None, incarnation='v12-status-reader', authority_store=None):
+    """THE status read (07F, owner ruling R1): every surface reads through here -- `status` and
+    `status --json`, the publisher behind the TUI and the viewer (`job_manager status`), `job status J`
+    and the report `job cancel` prints. Nothing else calls `read_status` or composes the stores and the
+    exchange observer itself (`tests.manager.test_source_boundary` scans for it).
 
+    `settings` names the Job store, the Authority UUID and the control store (absent: the read says
+    `canonical: false`, never an empty pipeline), and the deployment configuration when there is one: its
+    Authority store, instance and the deployment's exchange observer (`stage_execution.observation_from`).
+    `observe` replaces that observer with a named observation-only factory (`job_manager status
+    --observe`); `authority_store` names the catalog of a read with no deployment configuration.
+    `job_ids` scopes the read to those Runs: the same loaders and inputs, filtered by Run identity
+    (`baton_v12.run_scope`). `warm` keeps the publisher's version-proven memos between reads.
+
+    Read the current configuration and stores; never a cached export.
     `clock` supplies the read's instant; the Job store converter compares its
     read of a converted store with the settled read taken at that instant.
     048: ONE INSTANT PER READ, as `tools/job_manager.py status` pins it
@@ -24,14 +36,29 @@ def read(settings, *, clock=None):
     however long the read takes.
     """
     instant = (clock or _utc_now)()
-    document = json.loads(Path(settings['BATON_V12_STAGE_EXECUTION_CONFIG']).read_text())
+    configured = settings.get('BATON_V12_STAGE_EXECUTION_CONFIG')
+    document = json.loads(Path(configured).read_text()) if configured else {}
+    control = settings.get('BATON_V12_CONTROL_STORE')
+    factory = observe
+    if factory is None and configured and control:
+        factory = lambda jobs, held: stage_execution.observation_from(document, jobs, held)  # noqa: E731
     return job_observation.project_jobs(read_status(settings['BATON_V12_JOB_STORE'],
-        authority_uuid=settings['BATON_V12_AUTHORITY_UUID'], incarnation='v12-status-reader',
+        authority_uuid=settings['BATON_V12_AUTHORITY_UUID'], incarnation=incarnation,
         clock=lambda: instant,
-        authority_store=document["authority_store"], instance_id=str(Path(document["state_root"]).parent) if "state_root" in document else None,
-        control_store=settings['BATON_V12_CONTROL_STORE'],
-        observation_factory=lambda jobs, control: stage_execution.observation_from(document, jobs, control)),
+        authority_store=document.get("authority_store", authority_store), instance_id=str(Path(document["state_root"]).parent) if "state_root" in document else None,
+        control_store=control, observation_factory=factory, job_ids=job_ids, warm=warm),
         installed=installed_for(document), managed_integration=document.get("integration_preparation") is True)
+
+
+def run_words(document, runs):
+    """07F: `{run: (word, reason)}` of these Runs in a `read` document -- the one derivation
+    (`job_observation.job_view`), for a command that prints a Run's word beside its own report."""
+    found = {}
+    for job in document.get("jobs", ()):
+        if job.get("job_id") in runs:
+            seen = job_observation.job_view(document, job)
+            found[job["job_id"]] = (seen["headline"], seen["headline_reason"])
+    return found
 
 
 def installed_for(document):

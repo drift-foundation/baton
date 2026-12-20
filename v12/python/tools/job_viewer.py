@@ -321,6 +321,8 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
         # headline and reason stay in this row's detail lines and in --job.
         observed = dict(observed, **job_observation.closed_marks(closing.get(held), job, observed))
         word = observed["closed_word"]
+        if closing.get(held, {}).get("status") == "open" and work_views.run_cancelled(job):
+            word = "PARKED"  # 03W/07F: the open Job's state, beside its Run's own word (as the TUI row)
         lines.append("JOB " + front + observed["job_name"] + " | " + observed["project_name"] + " | " + observed["team_name"]
                      + "   submission " + str(job.get("submission_id") or UNKNOWN)
                      # 04N: the Run's counts are their own field BEFORE the
@@ -330,6 +332,8 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
                      + (" · " + job_observation.index_reason(observed) if job_observation.index_reason(observed) else ""))
         if observed["headline_reason"]:
             lines.append("  " + observed["headline_reason"])
+        if word == "PARKED":
+            lines.append("  Job: PARKED; " + work_views.PARKED_HINT)
         if earlier.get(job.get("job_id")):
             lines.append("  " + job_archive.earlier_line(earlier[job["job_id"]]) + " (Run detail: view --run RUN_UUID)")
         lines.append("  Run age " + job_observation.job_age(job, observed_at))

@@ -4581,6 +4581,11 @@ class ComposedOneJobCase(ServingCase):
                     engine.runtime_id = None
                 engine.vectors.append(list(argv))
                 return Engine.answer()
+            if argv[1] == "ps" and getattr(engine, "runtime_id", None) in gone:
+                # 06A: A LISTING AGREES WITH INSPECT. A container a case made gone
+                # (removed outside Baton) is not listed under its labels either.
+                engine.vectors.append(list(argv))
+                return Engine.answer()
             if argv[1] == "inspect" and argv[-1] in gone:
                 # THE ENGINE'S OWN SENTENCE, NAMING THIS IDENTITY. `observe`
                 # refuses to read absence out of any other prose, and it is
@@ -6055,6 +6060,54 @@ class TheComposedJobTraversesReviewAndAcceptance(ComposedOneJobCase):
             return authority.project_work(self.work)
         finally:
             authority.dispose()
+
+    # -- 06A: job cancel cleans up the worker of every phase ------------------
+
+    def test_06a_cancelling_during_implementation_removes_its_container_and_releases_its_capacity(self):
+        from tests.job_manager.fixtures import admitted_submit as submit_jobs
+        # An engine that lists its containers by name, as Docker's does: retiring a stopped runtime asks it who still mounts.
+        with mock.patch.object(self, "quiescing", return_value=_ConcurrentEngine()):
+            job, control, composed = self.serving()
+        submit_jobs(job, self.submission)
+        self.drive(job, composed, "implementation", "waiting")
+        self.cancelled_while_running(job, control, composed, "implementation")
+
+    def test_06a_cancelling_during_review_removes_its_container_and_releases_its_capacity(self):
+        with mock.patch.object(self, "quiescing", return_value=_ConcurrentEngine()):
+            held = self.implemented()
+        self.drive(held.job, held.composed, "review", "waiting")
+        self.cancelled_while_running(held.job, held.control, held.composed, "review")
+
+    def cancelled_while_running(self, job, control, composed, kind):
+        """The running worker of `kind` (it never answers) is cancelled: Docker stops and
+        removes that exact container, its cleanup settles, its capacity is released,
+        the shutdown is complete, nothing is published, and a later tick does nothing."""
+        from baton_v12.job_manager import cancellation, scheduler, sweep as tick, status as projected
+        from baton_v12.worker_manager import attempt_runtime_of
+        from tests.job_manager import fixtures
+        attempt = self.only_attempt(composed, kind)
+        runtime_id = attempt_runtime_of(control, attempt)["runtime_id"]
+        self.assertIsNotNone(runtime_id)
+        [job_id] = [one["job_id"] for one in projected(job, composed, observed_at=fixtures.NOW)["jobs"]]
+        first = cancellation.request(job, job_id=job_id, reason="the owner cancels")
+        self.assertEqual(cancellation.request(job, job_id=job_id, reason="the owner cancels"), first)
+        for _ in range(8):
+            tick(job, composed, now=fixtures.NOW)
+            report = next(one for one in projected(job, composed, observed_at=fixtures.NOW)["jobs"] if one["job_id"] == job_id)["cancellation"]
+            if report["shutdown"] == "complete":
+                break
+        self.assertEqual(report["shutdown"], "complete", report)
+        self.assertEqual(report["cleanup"], {"state": "done"})      # H2: the final check passed
+        ended = attempt_runtime_of(control, attempt)
+        self.assertEqual((ended["runtime_id"], ended["execution_runtime"]), (runtime_id, "destroyed"))
+        self.assertIn(ended["cleanup"], ("retained", "complete"))
+        self.assertIn(["docker", "stop"], [one[:2] for one in self.engine.vectors if one[-1] == runtime_id])
+        self.assertEqual(len([one for one in self.engine.vectors if one[1] == "rm" and one[-1] == runtime_id]), 1)
+        self.assertEqual(scheduler.allocation_of(job, attempt)["allocation_state"], "released")
+        self.assertNotEqual(self.states(job, composed).get("integration"), "completed")
+        before = len(self.engine.vectors)
+        tick(job, composed, now=fixtures.NOW)
+        self.assertEqual([one for one in self.engine.vectors[before:] if one[1] in ("rm", "stop")], [])
 
     # -- the boundary the campaign stopped at --------------------------------
 
@@ -9009,18 +9062,16 @@ with JobStore.open(spec["job"], authority_uuid=spec["uuid"], incarnation="readon
         with self.assertRaises(ContractRefusal) as caught:
             self.owner_resolve_start(held, request='foreign')
         self.assertEqual(self.exits_of(caught.exception), [('inspect', inspect), ('remove', remove)])
-        # A CANCELLATION DOES NOT REMOVE IT EITHER.
+        # A CANCELLATION DOES NOT REMOVE IT EITHER. 06A (R1): Docker lists no container
+        # under THIS attempt's labels, so the cancelled attempt's custody is released;
+        # the foreign holder of the name is not ours and is never touched.
         self.cancel(held)
         self.restarted(held, ticks=3)
         self.assertEqual(self.names, {held.runtime_name: foreign})
         self.assertEqual(self.verbs('rm', 'stop', 'kill'), [])
-        self.assertEqual(self.runtime_row(held)[1:], (None, 'pending'))
-        # THE OWNER REMOVED IT: the next tick settles the start and the reason is gone.
-        del self.names[held.runtime_name]
-        self.restarted(held, ticks=2)
         self.assertEqual(self.runtime_row(held), ('destroyed', None, 'retained'))
         self.assertEqual(self.released(held)[::2], ('released', False))
-        self.assertEqual(self.refresh_reason(held), ([], []))
+        self.assertEqual(self.cancel(held, 'cancel-status')['cancellation']['shutdown'], 'complete')
         self.never_uncertain(held)
 
     # ACCEPTANCE 8: a legacy start with no journalled name.
@@ -13155,6 +13206,8 @@ class TheMultiJobIntegrationForwardsEveryCapability(unittest.TestCase):
         def __getattr__(self, name):
             import inspect
             real = inspect.getattr_static(single_worker._Operations, name, None)
+            if real is None:  # 06A: a name only the managed preparation admission answers
+                real = inspect.getattr_static(integration_worker.PreparationAdmission, name, None)
             if real is None:
                 raise AttributeError(name)
             if not inspect.isfunction(real):
@@ -17116,11 +17169,15 @@ class TwoBoundJobsTraverseServingAndCorrection(
             for _ in range(6):
                 sweep(job, composed, now=job_fixtures.NOW)
             _document, after, stage = stage_of("job-a")
-        self.assertNotEqual(after["cancellation"]["shutdown"], "complete")
-        self.assertEqual(attempt_runtime_of(control, attempt_id)["cleanup"], "pending")
-        self.assertIn(attempt_id, [one for one, _size in temp_space_ledger.live(job._connection)])
+        # 06A (R1, D2): Docker lists no container under its labels, so its runtime is
+        # recorded destroyed, its temp space released and its unbound workspace token
+        # returned on that answer: the cancellation completes and no custody holds it.
+        self.assertEqual(after["cancellation"]["shutdown"], "complete")
+        self.assertEqual(attempt_runtime_of(control, attempt_id)["cleanup"], "retained")
+        self.assertEqual(after["cancellation"]["cleanup"], {"state": "done"})
+        self.assertNotIn(attempt_id, [one for one, _size in temp_space_ledger.live(job._connection)])
         barrier = scheduler.replacement_barrier(job, composed.authority, control, dict(work_id=stage["work_id"], predecessor="job-a", job_id="job-a"))
-        self.assertIn("runtime custody requires positive cessation and returned resources", [one["kind"] for one in barrier["holds"]])
+        self.assertNotIn("runtime custody requires positive cessation and returned resources", [one["kind"] for one in barrier["holds"]])
         self.assertEqual(self.engine.minted, 0)
 
     def test_05s_exits_journalled_before_a_crash_never_attach_to_a_later_unrelated_failure(self):

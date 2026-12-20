@@ -29,7 +29,9 @@ THE S3 DEFAULTS, each overridable by its explicit operand:
   --network,          required for the first worker, remembered afterwards;
   --workspace-group
   the task document   `<instance>/config/task.json`, written once from the
-                      packaged template and the first worker's --verification;
+                      packaged template and the first worker's --verification
+                      (`pool set-verification` names another, config/task-<digest>.json,
+                      in config/pool.json);
   the record          `<instance>/config/pool-record/{FINDING,PLAN}.md`, written
                       once, bound as root `baton-instance` (`--record` keeps the
                       repository binding for a development instance).
@@ -98,11 +100,11 @@ class Instance:
         for name in stack.PROCESSES:
             held = stack.ownership(stack.read_record(self.state, name))
             if held in (stack.LIVE, stack.UNKNOWN):
-                raise PoolRefusal(
+                raise _refusal(
                     "the " + name + " of this instance is " + held + ", and `pool " + verb + "` reconfigures what it "
-                    "serves. Stop it with " + _line("instance", "stop", "--instance", self.selector)
-                    + ", rerun this command, then start it again with "
-                    + _line("instance", "start", "--instance", self.selector) + ". Nothing was changed.")
+                    "serves: stop it, rerun this command, then start it again.",
+                    ("stop", ["instance", "stop", "--instance", self.selector], "stop the instance"),
+                    ("then", ["instance", "start", "--instance", self.selector], "start it again after this command"))
 
     def settings(self):
         place = self.config / SETTINGS
@@ -220,16 +222,17 @@ def _task(instance, document, verification, runner):
     """The instance's installed task document: written once, by the first worker that names --verification."""
     from tools import single_worker
 
-    place = instance.config / TASK
-    if place.exists():
+    place, raw, held, settled = _default_task(instance)
+    if raw is not None:
+        if not settled:
+            raise _unsettled(instance, held)
         if verification is not None:
-            held = json.loads(place.read_bytes())
             if held.get("verification") != shlex.split(verification):
-                raise PoolRefusal(
-                    "this instance's task document " + str(place) + " already selects verification "
-                    + shlex.join(held.get("verification") or []) + "; every worker shares it, so omit "
-                    "--verification here (each Job may select its own with `job create --verification`). "
-                    "Nothing was changed.")
+                raise _refusal(
+                    "this instance's default verification is " + shlex.join(held.get("verification") or [])
+                    + " (" + str(place) + "); every worker shares it, so omit --verification here (each Job may "
+                    "select its own with `job create --verification`), or change the default first.",
+                    ("fix", _set_words(instance, verification), "change the instance's default verification"))
         return str(place), None
     if not verification:
         raise PoolRefusal(
@@ -252,6 +255,28 @@ def _record(instance):
                             "written once by `pool add-worker` (Job 04S). Do not edit.\n",
               "PLAN.md": "# Plan\n\nJobs of this instance carry their own statement, acceptance and scope.\n"}
     return directory, {name: text for name, text in wanted.items() if not (directory / name).exists()}
+
+
+def _routed(document, amended):
+    """07U: a handoff-capable template's Run is prepared only on an instance naming its native handoff routing (who
+    an implementer's question goes to, and who decides what that reviewer cannot). A pool change keeps it pointed at
+    a configured review worker: an instance naming none, or naming a reviewer no longer configured, is given the first
+    configured reviewer, decisions going to the one it named or else to `owner_participant`. Answers the routing
+    recorded into `amended`, or None (unchanged)."""
+    name = bootstrap.ROUTING[0]
+    reviewers = [one["participant"] for one in bootstrap.workers_of(amended)
+                 if type(one) is dict and one.get("role") == "review" and one.get("participant")]
+    held = document.get(name) if type(document.get(name)) is dict else {}
+    owner = held.get("decision_recipient") or document.get("owner_participant")
+    if not reviewers or not owner or held.get("reviewer") in reviewers:
+        return None
+    amended[name] = {"reviewer": reviewers[0], "decision_recipient": owner}
+    return amended[name]
+
+
+def _routing_line(routing):
+    return ("routing   questions to " + routing["reviewer"] + ", decisions to " + routing["decision_recipient"]
+            + " (recorded as this instance's native handoff routing)")
 
 
 def composition(instance, worker_id, args, document, settings, runner):
@@ -334,7 +359,7 @@ def composition(instance, worker_id, args, document, settings, runner):
         credentials=[provider_policy.credential_slot(provider) + "=operator-file:" + args.account],
         workspace_group=group, task_document=task_place, record_path=record_path, checkout=checkout,
         record_root=record_root, verifier_layout=marker, legacy_layout=marker is None,
-        provider_selection=selection), {"images": images and os.path.abspath(images), "network": network,
+        provider_selection=selection, template_version=pool.named_template(args.template)), {"images": images and os.path.abspath(images), "network": network,
                                         "workspace_group": group}
 
 
@@ -371,7 +396,9 @@ def _applied(instance, amended, stream, runner):
     instance.config.mkdir(mode=0o700, parents=True, exist_ok=True)
     _write_new(pending, (json.dumps(amended, indent=1, sort_keys=True) + "\n").encode("utf-8"))
     try:
-        return bootstrap.main(["--inputs", str(pending)], stream=stream, runner=runner)
+        # 07R (P5): the repeat records the workspace group (`bootstrap.record_after_repeat`) under the admission
+        # every caller of `_applied` holds (`_admitted`), which `holds_admission=True` claims.
+        return bootstrap.main(["--inputs", str(pending)], stream=stream, runner=runner, holds_admission=True)
     finally:
         pending.unlink(missing_ok=True)
 
@@ -383,9 +410,8 @@ def _missing_roles(workers):
 
 
 def _add_line(instance, role):
-    return _line("pool", "add-worker", "<worker-id>", "--instance", instance.selector, "--request-id", "<new-uuid>",
-                 "--role", role, "--account", "<account>", "--model", "<model>", "--reasoning-level", "<level>",
-                 "--reported-identity", "<identity>")
+    from tools import pool
+    return _line(*pool.add_worker_words(role, instance.selector))
 
 
 # 05Q: the add-worker operands a rerun repeats, in the parser's order.
@@ -393,7 +419,8 @@ _RERUN = (("--role", "role"), ("--account", "account"), ("--images", "images"), 
           ("--workspace-group", "workspace_group"), ("--verification", "verification"), ("--model", "model"),
           ("--reported-identity", "reported_identity"), ("--participant", "participant"),
           ("--image-reference", "image_reference"), ("--image-digest", "image_digest"), ("--cli-build", "cli_build"),
-          ("--verifier-layout", "verifier_layout"), ("--record", "record"), ("--checkout", "checkout"))
+          ("--verifier-layout", "verifier_layout"), ("--record", "record"), ("--checkout", "checkout"),
+          ("--template", "template"))
 
 
 def _rerun(worker_id, instance, args, level):
@@ -434,6 +461,13 @@ def _catalogued(model, instance, provider, level=None, again=None):
     return None
 
 
+def _as_composed_line(worker_id, selector, place, template):
+    """The one `pool add-worker W --worker DOC` line adding the precomposed worker at `place` as composed; 07U:
+    naming `template`, the one it was composed for."""
+    return _line("pool", "add-worker", shlex.quote(worker_id), "--instance", shlex.quote(selector), "--request-id",
+                 '"$(uuidgen)"', "--worker", shlex.quote(place), "--template", shlex.quote(template))
+
+
 def _no_compose_line(place, level):
     """05Q (review r2): a precomposed worker document does not record the
     `pool compose-worker` operands that wrote it, so no complete command can
@@ -446,25 +480,61 @@ def _no_compose_line(place, level):
 
 
 def add_worker(selector, worker_id, args, *, stream, runner=None):
-    from tools import pool
+    """07R (P5): under `stack.admission` from the stopped check through the repeat, which records the workspace
+    group (`bootstrap.record_after_repeat`), so no start (which takes the same lock) comes between them."""
+    return _admitted(selector, _add_worker, worker_id, args, stream=stream, runner=runner)
+
+
+def _admitted(selector, change, *operands, **named):
+    """07R (review r3): EVERY pool change that applies through `_applied` runs under `stack.admission` from its
+    stopped check through the repeat -- the lock `_applied`'s `holds_admission=True` claims. A lock not taken in
+    time refuses, naming the holder's `status`, with nothing changed."""
+    import contextlib
+    from tools import stack
 
     instance = Instance(selector)
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(stack.admission(Path(instance.state)))
+        except stack.StackRefusal as refusal:
+            raise PoolRefusal(str(refusal) + " Nothing was changed; run this same command again once it is "
+                              "released.") from refusal
+        return change(instance, *operands, **named)
+
+
+def _add_worker(instance, worker_id, args, *, stream, runner=None):
+    from tools import pool
+
+    from baton_v12.job_manager import templates
     instance.stopped("add-worker")
+    _settled(instance)
     bootstrap._safe_name(worker_id)
     document = instance.inputs()
     if any(type(one) is dict and one.get("worker_id") == worker_id for one in bootstrap.workers_of(document)):
-        raise PoolRefusal(
-            "worker " + repr(worker_id) + " is already configured in this instance; remove it first with "
-            + _line("pool", "remove-worker", worker_id, "--instance", instance.selector, "--request-id", "<new-uuid>")
-            + ", or choose another worker id. Nothing was changed.")
+        if args.worker or any(getattr(args, name, None) for flag, name in _RERUN if flag != "--template") \
+                or getattr(args, "legacy_verifier_layout", False):
+            # 07U: the in-place rebuild takes no selection but its template (and a level a worker lacks); the
+            # commands are carried as data, each whole (`pool.rebuild_exit`).
+            refusal = PoolRefusal(
+                "worker " + repr(worker_id) + " is already configured in this instance; rebuild it in place for a "
+                "template naming no other option but --reasoning-level (every selection it was composed with is "
+                "kept), or remove it first (the commands below), or choose another worker id. Nothing was changed.")
+            from baton_v12.worker_manager.integration_retirement import _exit
+            remove, fill = pool.template(["pool", "remove-worker", worker_id, "--instance", instance.selector,
+                                          "--request-id", "<new-uuid>"])
+            refusal.exits = [pool.rebuild_exit(worker_id, instance.selector, "<template>"),
+                             _exit("Remove " + worker_id, remove, "or remove it first", fill)]
+            raise refusal
+        return _rebuilt(instance, worker_id, getattr(args, "template", None), document,
+                        getattr(args, "reasoning_level", None), stream=stream, runner=runner)
     settings = instance.settings()
     writes = {}
     if args.worker and getattr(args, "reasoning_level", None) is not None:
         # 05Q: a precomposed worker already names its level (or none).
         raise PoolRefusal("--reasoning-level composes a worker, and --worker " + args.worker + " is already composed "
-                          "with its own level (or none). To add it as composed, run " + _line(
-                              "pool", "add-worker", shlex.quote(worker_id), "--instance", shlex.quote(instance.selector),
-                              "--request-id", '"$(uuidgen)"', "--worker", shlex.quote(args.worker))
+                          "with its own level (or none). To add it as composed, run "
+                          + _as_composed_line(worker_id, instance.selector, args.worker,
+                                              getattr(args, "template", None) or "<template>")
                           + ". To change its level, " + _no_compose_line(args.worker, "--reasoning-level "
                                                                            + shlex.quote(args.reasoning_level))
                           + ", then run that add-worker command. Nothing was changed.")
@@ -473,6 +543,10 @@ def add_worker(selector, worker_id, args, *, stream, runner=None):
         if worker["worker_id"] != worker_id:
             raise PoolRefusal(args.worker + " is worker " + repr(worker["worker_id"]) + ", not " + repr(worker_id)
                               + "; name the same id. Nothing was changed.")
+        # 07Y: a precomposed worker whose task is the instance's but for its verification shares the default.
+        place, raw, task, _unused = _default_task(instance)
+        if raw is not None and _task_of(worker) == {key: value for key, value in task.items() if key != "verification"}:
+            worker = _onto(worker, place, raw)
         remembered = None
         try:
             next_run_bindings.provider_choice(worker.get("role"), ((worker.get("deployment") or {})
@@ -481,6 +555,18 @@ def add_worker(selector, worker_id, args, *, stream, runner=None):
             # 06D: a sealed document is recomposed, by the one template.
             refusal.exits = [pool.recompose_template(worker, instance.places["deployment"], instance.selector)]
             raise
+        # 07U: a precomposed worker is added naming the template it was composed for, like every other.
+        composed = pool.composed_for(worker)
+        if composed != pool.named_template(getattr(args, "template", None)):
+            refusal = PoolRefusal(args.worker + " was composed for " + templates.short_name(composed) + ", not "
+                                  + args.template + "; compose it for " + args.template + " with `pool compose-worker "
+                                  "--template " + args.template + "`, or add it as composed (the command below). "
+                                  "Nothing was changed.")
+            from baton_v12.worker_manager.integration_retirement import _exit
+            argv, fill = pool.template(["pool", "add-worker", worker_id, "--instance", instance.selector, "--request-id",
+                                        "<new-uuid>", "--worker", args.worker, "--template", templates.short_name(composed)])
+            refusal.exits = [_exit("Add " + worker_id + " as composed", argv, "add it for the template it was composed for", fill)]
+            raise refusal
     else:
         _selected, writes, composing, remembered = composition(instance, worker_id, args, document, settings,
                                                                runner)
@@ -499,11 +585,12 @@ def add_worker(selector, worker_id, args, *, stream, runner=None):
     if selected.get("requested_model"):
         untiered = _catalogued(selected["requested_model"], instance, selected.get("provider"),
                                selected.get("reasoning_level"),
-                               again=_line("pool", "add-worker", shlex.quote(worker_id), "--instance",
-                                           shlex.quote(instance.selector), "--request-id", '"$(uuidgen)"', "--worker",
-                                           shlex.quote(args.worker)) if args.worker else None)
+                               again=_as_composed_line(worker_id, instance.selector, args.worker,
+                                                       templates.short_name(pool.composed_for(worker)))
+                               if args.worker else None)
     amended = dict(document, workers=list(bootstrap.workers_of(document)) + [worker],
                    pool_generation=int(document.get("pool_generation") or 1) + 1)
+    routing = _routed(document, amended)
     code = None
     try:
         _checked(amended)
@@ -521,6 +608,9 @@ def add_worker(selector, worker_id, args, *, stream, runner=None):
           file=stream)
     print("image     " + deployment["image_digest"], file=stream)
     print("task      " + deployment["task_document"], file=stream)
+    print("template  " + templates.short_name(pool.composed_for(worker)), file=stream)
+    if routing:
+        print(_routing_line(routing), file=stream)
     if untiered:
         print(untiered, file=stream)
     print("generation " + str(instance.inputs().get("pool_generation")) + "; check the pool with "
@@ -528,9 +618,46 @@ def add_worker(selector, worker_id, args, *, stream, runner=None):
     return 0
 
 
+def _rebuilt(instance, worker_id, template, document, level=None, *, stream, runner=None):
+    """07U: `pool add-worker W --template T` on a configured worker W recomposes it IN PLACE for T from the
+    selections its own document records (`pool.recorded_composition`: network, image, verifier layout, participant,
+    account, model and level, record, task, policy). Its entry keeps its place and participant, so the instance's
+    native handoff routing and everything else that names it are unchanged. `level` (--reasoning-level) is the one
+    selection a rebuild may name: a worker composed before levels existed records none (05Q)."""
+    from baton_v12.job_manager import templates
+    from tools import pool
+    workers = list(bootstrap.workers_of(document))
+    at = next(index for index, one in enumerate(workers) if type(one) is dict and one.get("worker_id") == worker_id)
+    composing = pool.recorded_composition(workers[at])
+    if level is not None:
+        composing["provider_selection"] = dict(composing["provider_selection"] or {}, reasoning_level=level)
+    worker = pool.composed(instance.deployment(), **composing, template_version=template)["worker"]
+    workers[at] = worker
+    amended = dict(document, workers=workers, pool_generation=int(document.get("pool_generation") or 1) + 1)
+    # AND WHAT `pool add-worker` ADDS ITSELF: the native handoff routing, given when the instance names none and an
+    # explicitly configured one kept (`_routed`).
+    routing = _routed(document, amended)
+    _checked(amended)
+    code = _applied(instance, amended, stream, runner)
+    if code != 0:
+        return code
+    print("rebuilt   " + worker_id + " (" + worker["role"] + ", participant " + worker["participant"] + ") for "
+          + templates.short_name(pool.composed_for(worker)) + "; every other selection it was composed with is kept",
+          file=stream)
+    if routing:
+        print(_routing_line(routing), file=stream)
+    print("generation " + str(instance.inputs().get("pool_generation")) + "; check the pool with "
+          + _line("pool", "check", "--instance", instance.selector), file=stream)
+    return 0
+
+
 def remove_worker(selector, worker_id, *, stream, runner=None):
-    instance = Instance(selector)
+    return _admitted(selector, _remove_worker, worker_id, stream=stream, runner=runner)
+
+
+def _remove_worker(instance, worker_id, *, stream, runner=None):
     instance.stopped("remove-worker")
+    _settled(instance)
     document = instance.inputs()
     workers = list(bootstrap.workers_of(document))
     kept = [one for one in workers if not (type(one) is dict and one.get("worker_id") == worker_id)]
@@ -538,13 +665,205 @@ def remove_worker(selector, worker_id, *, stream, runner=None):
         print("worker " + worker_id + " is not configured in this instance; nothing changed", file=stream)
         return 0
     amended = dict(document, workers=kept, pool_generation=int(document.get("pool_generation") or 1) + 1)
+    routing = _routed(document, amended)
     _checked(amended)
     code = _applied(instance, amended, stream, runner)
     if code != 0:
         return code
     print("removed   " + worker_id + "; its source repository and retained history are kept", file=stream)
+    if routing:
+        print(_routing_line(routing), file=stream)
     print("generation " + str(instance.inputs().get("pool_generation")) + "; check the pool with "
           + _line("pool", "check", "--instance", instance.selector), file=stream)
+    return 0
+
+
+# -- 07Y: the instance's default verification ------------------------------------
+#
+# ONE OWNER: the default is the `verification` of the instance's task document. config/pool.json names it
+# (`task_document`; config/task.json, which the first worker writes, until a change names another); it is the seed
+# a future first worker shares, and no worker removal changes it. Every worker whose task is that document but for
+# its verification SHARES the default; a worker with a task of its own (a publication or separately composed design
+# worker) is left alone. A change never edits a task file: it writes the new document under its content's name
+# (never edited, never removed), records it as the seed (intent first), then the same bootstrap repeat recomposes
+# every sharing worker onto it (`job_task.compose_task` / `job_task.manifest_for`, the one substitution and the one
+# resealing) and carries every worker the deployment holds. "Settled" is: the deployment and the install document
+# hold the same workers and every sharing worker names the seed. Until then add-worker and remove-worker refuse,
+# naming the same command, which converges from any interrupted step; a repeat with nothing to do changes nothing.
+
+
+def _exits(*steps):
+    """Argv exits, (label, words, text) each, built by `pool.template` (the one builder; it quotes every word) for
+    the shared renderer (`command_errors.exit_lines`)."""
+    from baton_v12.worker_manager.integration_retirement import _exit
+    from tools import pool
+    held = []
+    for label, words, text in steps:
+        command, fill = pool.template(words)
+        held.append(_exit(label, command, text, fill))
+    return held
+
+
+def _refusal(message, *steps):
+    refusal = PoolRefusal(message + " Nothing was changed.")
+    refusal.exits = _exits(*steps)
+    return refusal
+
+
+def _said(stream, label, words, text):
+    """A command a success names, through the same builder and renderer as a refusal's."""
+    from types import SimpleNamespace
+    for line in command_errors.exit_lines(SimpleNamespace(exits=_exits((label, words, text)))):
+        print(line, file=stream)
+
+
+def _set_words(instance, verification):
+    return ["pool", "set-verification", "--instance", instance.selector, verification]
+
+
+def _task_of(worker):
+    """A worker's task document, as read by `pool._task_artifact`, without its verification."""
+    from tools import pool
+    held = json.loads(pool._task_artifact(worker["deployment"]["task_document"])[0])
+    held.pop("verification", None)
+    return held
+
+
+def _default_task(instance):
+    """(place, raw, task, settled): the instance's task document (None when no worker ever wrote one), its bytes and
+    document through `pool._task_artifact`, and whether the configuration has settled on it (above)."""
+    from tools import pool
+
+    seed = instance.settings().get("task_document")
+    place = Path(seed) if seed else instance.config / TASK
+    deployed = [one for one in instance.deployment().get("workers") or [] if type(one) is dict]
+    installed = [one for one in bootstrap.workers_of(instance.inputs()) if type(one) is dict]
+    if not seed and not place.exists():
+        # AN INSTANCE COMPOSED BEFORE THE FIRST add-worker: its implementation/review workers' document, if any.
+        named = sorted((one for one in deployed if one.get("role") in APPLIED_ROLES),
+                       key=lambda one: (one.get("role") != "implementation", str(one.get("worker_id"))))
+        if not named:
+            return place, None, None, True
+        place = Path(named[0]["deployment"]["task_document"])
+    raw, _task_id = pool._task_artifact(place)
+    task = json.loads(raw)
+    own = dict(task)
+    own.pop("verification", None)
+    settled = {one.get("worker_id") for one in deployed} == {one.get("worker_id") for one in installed} and all(
+        one["deployment"].get("task_document") == str(place) for one in deployed + installed if _task_of(one) == own)
+    return place, raw, task, settled
+
+
+def _onto(worker, place, body):
+    """`worker` sharing the default, recomposed onto the task document at `place` holding `body`."""
+    from tools import job_task
+    return dict(worker, deployment=dict(worker["deployment"], task_document=str(place), input_manifest=job_task.manifest_for(
+        worker["deployment"]["input_manifest"], body.decode("utf-8"))))
+
+
+def _first_worker(instance):
+    return _refusal("this instance has no default verification yet: its first worker writes it from --verification.",
+                    ("fix", ["pool", "add-worker", "<worker-id>", "--instance", instance.selector, "--request-id",
+                             "<new-uuid>", "--role", "implementation", "--account", "<account>", "--model", "<model>",
+                             "--reasoning-level", "<level>", "--reported-identity", "<identity>", "--images", "<dir>",
+                             "--network", "<network>", "--workspace-group", "<group>", "--verification",
+                             "git diff --check"], "add the first worker, naming its verification"))
+
+
+def _unsettled(instance, task):
+    return _refusal("the instance's workers have not settled on its default verification (an interrupted "
+                    "`pool set-verification`, or a worker only the deployment holds): finish it, then rerun this "
+                    "command.", ("fix", _set_words(instance, shlex.join(task.get("verification") or [])),
+                                 "settle every worker on the default"))
+
+
+def _settled(instance):
+    """Refuses a pool change while the workers have not settled on the default verification."""
+    _place, raw, task, settled = _default_task(instance)
+    if raw is not None and not settled:
+        raise _unsettled(instance, task)
+
+
+def show_verification(selector, *, stream):
+    """`pool set-verification --instance I` with no CMD: the current default, read-only."""
+    instance = Instance(selector)
+    place, raw, task, settled = _default_task(instance)
+    if raw is None:
+        raise _first_worker(instance)
+    print("verification " + shlex.join(task.get("verification") or []) + " (" + str(place) + ")", file=stream)
+    if not settled:
+        raise _unsettled(instance, task)
+    return 0
+
+
+def set_verification(selector, verification, *, stream, runner=None):
+    return _admitted(selector, _set_verification, verification, stream=stream, runner=runner)
+
+
+def _set_verification(instance, verification, *, stream, runner=None):
+    from baton_v12.contracts import ContractRefusal, digest_of_bytes
+    from tools import job_task, pool
+    from tools.fresh_attempt_ports import BindingRefusal, DeploymentBinding
+
+    try:
+        words = shlex.split(verification)
+    except ValueError as failure:
+        words, verification = None, verification + " (" + str(failure) + ")"
+    if not words:
+        raise _refusal("CMD names a command, as one string split like a shell line; this is " + repr(verification)
+                       + ".", ("fix", _set_words(instance, "git diff --check"), "set a command (this one needs only "
+                                                                                 "git)"))
+    place, raw, task, settled = _default_task(instance)
+    if raw is None:
+        raise _first_worker(instance)
+    target, body = place, raw
+    if task.get("verification") != words:
+        try:
+            body = job_task.delivered_bytes(job_task.compose_task(
+                raw, task_id=task.get("task_id"), instructions=task.get("instructions"), verification=words))
+        except ContractRefusal as refused:
+            raise PoolRefusal(str(refused) + ". Nothing was changed.") from refused
+        target = instance.config / ("task-" + digest_of_bytes(body).split(":")[-1][:12] + ".json")
+    if target == place and settled:
+        print("verification " + shlex.join(words) + " is already this instance's default; unchanged", file=stream)
+        return 0
+    instance.stopped("set-verification")
+    try:
+        with DeploymentBinding(instance.destination)._publishing():
+            if not target.exists():
+                _write_new(target, body)
+            elif pool._task_artifact(target)[0] != body:
+                raise PoolRefusal(str(target) + " holds other content than the name it carries; move it aside and "
+                                  "rerun this command. Nothing was changed.")
+            document = instance.inputs()
+            installed = [one for one in bootstrap.workers_of(document) if type(one) is dict]
+            known = {one.get("worker_id") for one in installed}
+            # EVERY WORKER: one `compose-worker --admit` put only into the deployment is carried, not dropped.
+            carried = installed + [pool.installed_worker(one) for one in instance.deployment().get("workers") or []
+                                   if one.get("worker_id") not in known]
+            own = dict(task)
+            own.pop("verification", None)
+            workers = [_onto(one, target, body) if _task_of(one) == own else one for one in carried]
+            repeat = workers != installed
+            amended = dict(document, workers=workers, pool_generation=int(document.get("pool_generation") or 1) + 1)
+            if repeat:
+                _checked(amended)
+            # THE INTENT FIRST: the seed names the new document before any worker does.
+            instance.keep_settings(dict(instance.settings(), task_document=str(target)))
+            code = _applied(instance, amended, stream, runner) if repeat else 0
+    except BindingRefusal as refused:
+        failure = PoolRefusal(str(refused) + "; then rerun this command. Nothing was changed.")
+        failure.exits = getattr(refused, "exits", None)
+        raise failure from refused
+    if code != 0:
+        return code
+    print("verification " + shlex.join(words) + " is the default for Jobs created from now on; Jobs created "
+          "earlier keep theirs (" + str(target) + ")", file=stream)
+    if repeat:
+        print("generation " + str(instance.inputs().get("pool_generation")), file=stream)
+    else:
+        print("workers   unchanged; no pool generation was raised", file=stream)
+    _said(stream, "check", ["pool", "check", "--instance", instance.selector], "check the pool")
     return 0
 
 

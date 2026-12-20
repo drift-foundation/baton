@@ -188,6 +188,36 @@ def channel(document):
     return document.get("channel") or DEFAULT_CHANNEL
 
 
+def installed(destination):
+    """07R: the selector installed at `destination`, or None when there is none (a checkout deployment) or it cannot
+    be read. Only what is PRINTED depends on it; every lifecycle command still reads and refuses the selector in its
+    own words."""
+    try:
+        return read(layout(destination)["instance"])
+    except InstanceRefusal:
+        return None
+
+
+def has_justfile(channel_name):
+    """07R (review r1): THE ONE CHANNEL DECISION of what an installed instance is operated with. A release instance
+    has no justfile and is run by its installed command alone (its operator needs no `just`); a dev instance
+    keeps its own justfile. `bootstrap.install` and `rewrite_justfile` write by it and `lifecycle` prints by it."""
+    return channel_name != "release"
+
+
+def lifecycle(places, verb, channel_name, identity=None):
+    """07R: THE ONE PRINTED LINE that runs lifecycle `verb` (`start`, `stop`, `status`) of the instance at `places`
+    from any directory, and THE ONE PLACE its form is decided by channel (review r1: nothing else asks). A release instance has no justfile and needs nothing but its installed
+    command, in the spelling its runtime speaks (`identity`; None is this build); a dev instance keeps its own
+    justfile's recipe. Each operand is one quoted shell word."""
+    import shlex
+    from tools import cli_renames, instance_name
+    if not has_justfile(channel_name):
+        spoken = cli_renames.spoken_by(identity or {"cli_spelling": cli_renames.SPELLING}, [verb])
+        return " ".join([shlex.quote(places["command"])] + spoken + ["--instance", shlex.quote(places["instance"])])
+    return instance_name.command([verb], places["justfile"])
+
+
 def emit(destination, *, authority_uuid, identity, runtime, now=None,
          channel=DEFAULT_CHANNEL):
     """The document every lifecycle command will be given."""

@@ -71,7 +71,7 @@ from . import (attempt_logs, boundaries, credentials, documents, exchange,
 __all__ = ["ENGINES", "EnginePort", "LABEL_PREFIX", "LABEL_CONTEXT",
            "MAX_DIAGNOSTIC",
            "POSTURES", "ROOT_NAMES", "MOUNTABLE", "RESOLVED_IDENTITY",
-           "RESTRICTIONS", "SCRATCH_TARGET", "VERIFIER_TEMP_TARGET", "MISSING_SCRATCH", "OciAdapter", "destroy_vector",
+           "RESTRICTIONS", "SCRATCH_TARGET", "VERIFIER_TEMP_TARGET", "VERIFIER_TARGETS", "MISSING_SCRATCH", "OciAdapter", "destroy_vector",
            "inspect_vector",
            "list_vector", "run_vector", "stop_vector"]
 
@@ -269,6 +269,10 @@ SCRATCH_TARGET = "/scratch"
 # object proved before the provider ran, whatever the provider does to
 # `/scratch`. Composed only when the manager delivered that directory.
 VERIFIER_TEMP_TARGET = "/scratch-verifier"
+# 07X: the verifier's HOME, XDG_CACHE_HOME and PYTHONPYCACHEPREFIX are bound
+# the same way, one target per `temp_space.VERIFIER_DIRECTORIES` entry.
+VERIFIER_TARGETS = (VERIFIER_TEMP_TARGET, "/scratch-verifier-home",
+                    "/scratch-verifier-cache", "/scratch-verifier-pycache")
 # 05R: WHAT AN EXECUTION START WITH NO SCRATCH DELIVERY IS TOLD. No operator
 # command supplies the bind: the composition that built the adapter omitted
 # it, so the sentence says that plainly and names what delivers it.
@@ -1175,18 +1179,21 @@ def _scratch_mount(scratch_delivered):
     # 05S (review r5 finding 7): INVALID (something that is not a directory
     # holds the name) and MISSING each say which they are, and both name the
     # one exit there is (`temp_space.VERIFIER_EXIT`).
-    from .temp_space import VERIFIER_DIRECTORY, _verifier_refusal
-    verifier = os.path.join(source, VERIFIER_DIRECTORY)
-    if os.path.lexists(verifier) and (os.path.islink(verifier) or not os.path.isdir(verifier)):
-        raise _verifier_refusal(f"an attempt-scratch delivery {name_value(source)} holds something that is not a directory at its "
-                               f"verifier temp directory {VERIFIER_DIRECTORY}, so this start is refused rather than composed "
-                               f"without the verifier's disk TMPDIR")
-    if not os.path.isdir(verifier):
-        raise _verifier_refusal(f"an attempt-scratch delivery {name_value(source)} carries no verifier temp directory "
-                               f"{VERIFIER_DIRECTORY}; the temp-space delivery makes it before any runtime starts, so this "
-                               f"start is refused rather than composed without it")
-    return ((source, SCRATCH_TARGET, True),
-            (verifier, VERIFIER_TEMP_TARGET, True))
+    # 07X: every `VERIFIER_DIRECTORIES` entry, each at its own target.
+    from .temp_space import VERIFIER_DIRECTORIES, _verifier_refusal
+    mounts = [(source, SCRATCH_TARGET, True)]
+    for directory, target in zip(VERIFIER_DIRECTORIES, VERIFIER_TARGETS, strict=True):
+        verifier = os.path.join(source, directory)
+        if os.path.lexists(verifier) and (os.path.islink(verifier) or not os.path.isdir(verifier)):
+            raise _verifier_refusal(f"an attempt-scratch delivery {name_value(source)} holds something that is not a directory at its "
+                                   f"verifier temp directory {directory}, so this start is refused rather than composed "
+                                   f"without the verifier's disk TMPDIR")
+        if not os.path.isdir(verifier):
+            raise _verifier_refusal(f"an attempt-scratch delivery {name_value(source)} carries no verifier temp directory "
+                                   f"{directory}; the temp-space delivery makes it before any runtime starts, so this "
+                                   f"start is refused rather than composed without it")
+        mounts.append((verifier, target, True))
+    return tuple(mounts)
 
 
 def _source_mount(source_delivered, assigned, roots):

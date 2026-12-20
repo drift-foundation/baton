@@ -100,12 +100,39 @@ class TrueTransitions(Case):
         self.read(session)
         self.assertEqual(session.blink_until, {})
         self.assertEqual(session.frame(24, 100).blinking, ())
-        # a Job sighted for the first time in a LATER snapshot is cold too
+
+    def test_a_job_first_seen_in_a_later_snapshot_blinks_like_a_changed_row(self):
+        """07P (owner): a Job added after the first snapshot blinks its whole
+        visible row for BLINK_SECONDS through the same cue a change arms; the
+        Jobs already known stay still."""
+        session = self.session(document(queued_job("job-a"), queued_job("job-b")))
+        self.read(session)
         self.fed.next = document(queued_job("job-a"), queued_job("job-b"), running_job("job-c"))
         self.clocks.advance(5)
         self.read(session)
-        self.assertEqual(session.blink_until, {})
+        self.assertEqual(session.blink_until, {"job-c": self.clocks.now + job_tui.BLINK_SECONDS})
+        painted = session.frame(24, 100)
+        self.assertEqual(painted.blinking, (self.row_of(painted, "job-c"),))
+        # the next read of the same facts neither extends nor re-arms it
+        armed = dict(session.blink_until)
+        self.clocks.advance(1)
+        self.read(session)
+        self.assertEqual(session.blink_until, armed)
+        self.clocks.advance(job_tui.BLINK_SECONDS - 1.1)
+        self.assertEqual(len(session.frame(24, 100).blinking), 1)
+        self.clocks.advance(0.2)
         self.assertEqual(session.frame(24, 100).blinking, ())
+        self.assertEqual(session.blink_until, {})
+
+    def test_an_empty_first_snapshot_is_a_baseline_and_a_later_job_blinks(self):
+        session = self.session(document())
+        self.read(session)
+        self.assertEqual(session.blink_until, {})
+        self.fed.next = document(queued_job("job-a"))
+        self.clocks.advance(5)
+        self.read(session)
+        painted = session.frame(24, 100)
+        self.assertEqual(painted.blinking, (self.row_of(painted, "job-a"),))
 
     def test_a_true_transition_blinks_the_whole_visible_row_and_rearms(self):
         before = document(queued_job("job-a"), queued_job("job-b"))
@@ -198,8 +225,47 @@ class NothingElseTriggers(Case):
         session.key("archive-filter")                  # all: the armed row is visible again
         self.assertEqual(len(session.frame(24, 100).blinking), 1)
 
+    def test_a_job_shown_first_by_a_project_switch_or_refilter_never_blinks(self):
+        """07P: filters never reach the baseline, so a Job the first snapshot
+        already held -- hidden by the project filter until a switch shows it --
+        is not new and blinks nothing; only a Job new to the session does."""
+        from baton_v12.job_manager import project_views
+        first, second = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+
+        def bound(job, project):
+            return dict(job, project_binding=dict(schema=project_views.SCHEMA, state="bound", project_id=project,
+                                                  team_id="team", project_name="p"))
+
+        def doc(*jobs):
+            one = document(*jobs)
+            one["project_catalog"] = dict(state="available", projects=[
+                dict(project_uuid=first, display_name="First"), dict(project_uuid=second, display_name="Second")])
+            return one
+
+        known = doc(bound(queued_job("job-a"), first), bound(queued_job("job-b"), second))
+        session = self.session(known)
+        self.read(session)
+        session.filter(first)
+        self.assertEqual(session.view.ids(), ["job-a"])
+        self.clocks.advance(5)
+        self.read(session)
+        session.filter(second)                         # job-b appears on screen for the first time
+        self.assertEqual(session.view.ids(), ["job-b"])
+        for key in ("archive-filter", "archive-filter", "archive-filter", "project-filter", "project-filter"):
+            session.key(key)
+            self.assertEqual(session.frame(24, 100).blinking, ())
+        self.assertEqual(session.blink_until, {})
+        # a Job genuinely new to the session still blinks once its project shows
+        self.fed.next = doc(bound(queued_job("job-a"), first), bound(queued_job("job-b"), second),
+                            bound(queued_job("job-c"), second))
+        self.clocks.advance(5)
+        self.read(session)
+        session.filter(second)
+        painted = session.frame(24, 100)
+        self.assertEqual(painted.blinking, (self.row_of(painted, "job-c"),))
+
     def test_the_detail_screen_shows_no_index_cue(self):
-        session = self.session(document(queued_job("job-a")))
+        session = self.session(document(queued_job("job-a"), queued_job("job-b")))
         self.read(session)
         armed = self.arm(session)
         session.key("open")
@@ -220,15 +286,16 @@ class Reconnect(Case):
         self.read(session)
         self.assertFalse(session.snapshot.connected)
         self.assertIsNone(session.blink_baseline)
-        # the reconnect snapshot carries a changed headline, and blinks NOTHING
-        self.fed.next = document(running_job("job-a"))
+        # the reconnect snapshot carries a changed headline and a Job never
+        # seen before (07P), and blinks NOTHING
+        self.fed.next = document(running_job("job-a"), queued_job("job-new"))
         self.clocks.advance(5)
         self.read(session)
         self.assertTrue(session.snapshot.connected)
         self.assertEqual(session.blink_until, {})
         self.assertEqual(session.frame(24, 100).blinking, ())
         # continuity after the reconnect: the next true transition arms again
-        self.fed.next = document(queued_job("job-a"))
+        self.fed.next = document(queued_job("job-a"), queued_job("job-new"))
         self.clocks.advance(5)
         self.read(session)
         self.assertEqual(session.blink_until, {"job-a": self.clocks.now + job_tui.BLINK_SECONDS})

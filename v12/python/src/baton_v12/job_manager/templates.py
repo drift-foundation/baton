@@ -760,6 +760,22 @@ def template_of(version):
     return TEMPLATES[version]
 
 
+# 07U (owner ruling 2026-12-19): an operator names a template by its short name (`--template
+# implementation-review/4`); the exact version is this prefix plus that name. An exact version is taken as is.
+TEMPLATE_PREFIX = "baton.v12.job-template."
+
+
+def version_named(name):
+    """The exact version an operator's `--template` names: its short name completed, else the words as given (an
+    unknown one is refused by `template_of` in its own words)."""
+    return TEMPLATE_PREFIX + name if type(name) is str and TEMPLATE_PREFIX + name in TEMPLATES else name
+
+
+def short_name(version):
+    """The name an operator types for `version` (`implementation-review/4`)."""
+    return version[len(TEMPLATE_PREFIX):] if version.startswith(TEMPLATE_PREFIX) else version
+
+
 def phase_names(version):
     """Stage kind -> a template's phase display name, `{}` when unregistered.
 

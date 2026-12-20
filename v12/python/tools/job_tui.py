@@ -201,13 +201,16 @@ def view_of(snapshot, project=None, archive="visible"):
             seen = dict(seen, work_labels=works[held].get("labels") or [])  # 05N: the Job's labels on its Run row and Details
         if displays.get(held):
             if works[held].get("status") == "open" and work_views.run_cancelled(job):
-                seen = dict(seen, headline="PARKED", headline_reason=work_views.PARKED_HINT)  # 03W
+                # 03W/07F: the Job's PARKED is shown beside the Run's own word, never in its place.
+                seen = dict(seen, job_state="PARKED", job_state_reason=work_views.PARKED_HINT)
             seen = dict(seen, work_display=displays[held], work_id=held, work_name=works[held].get("display_name"), work_alias=(works[held].get("capture") or {}).get("display_id"))
             if seen["phases"]:
                 first, *rest = seen["phases"]
                 facts = ["Full Job ID: " + held, "Run UUID: " + str(job.get("job_id")), "Name: " + str(seen.get("work_name") or job.get("display_name"))]
                 if seen["headline_reason"]:
                     facts.append("Reason: " + seen["headline_reason"])
+                if seen.get("job_state"):
+                    facts.append("Job: " + seen["job_state"] + "; " + seen["job_state_reason"])
                 seen["phases"] = [dict(first, facts=facts + first["facts"]), *rest]
         if earlier.get(job.get("job_id")):
             history = job_archive.earlier_line(earlier[job["job_id"]])
@@ -1746,8 +1749,9 @@ class Session:
 
     def _observe_headlines(self):
         """W00P: compare the canonical Job headline across complete snapshots
-        by full Job UUID, at the ONE adoption boundary. A true transition arms
-        (or re-arms) that row's cue for `BLINK_SECONDS`; an unchanged headline
+        by full Job UUID, at the ONE adoption boundary. A true transition, or
+        a Job first seen after the baseline (07P), arms (or re-arms) that row's
+        cue for `BLINK_SECONDS`; an unchanged headline
         arms nothing, so keys, repaints and timer reads of the same facts are
         naturally inert. The whole published document is observed — the
         operator's project, archive and label filters never reach here, so
@@ -1770,9 +1774,12 @@ class Session:
             return
         now = self.clock()
         for job_id, facts in held.items():
-            if job_id in self.blink_baseline and self.blink_baseline[job_id] != facts:
+            # 07P: a Job first seen after the baseline (absent from it) is a
+            # change too and arms the same cue.
+            before = self.blink_baseline.get(job_id)
+            if before != facts:
                 self.blink_until[job_id] = now + BLINK_SECONDS
-                if facts[2] and not self.blink_baseline[job_id][2]:
+                if facts[2] and before is not None and not before[2]:
                     self.fading.add(job_id)
         self.blink_baseline.update(held)
 

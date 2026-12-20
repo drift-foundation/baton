@@ -164,27 +164,30 @@ class TheDeadlineWhileServing(InstalledControl):
                            "trigger": "stage-deadline",
                            "stage_id": self.stage_id,
                            "deadline_at": at(STAGE_SECONDS)}])
+        # 06A (R1): the same tick's cleanup asks Docker, finds the stopped
+        # container, removes it by its id and releases its custody.
         self.assertEqual([(one["effect"], one["outcome"])
                           for one in report["cancelled"]],
-                         [("order-cessation", "ordered")])
+                         [("order-cessation", "ordered"), ("clean-up", "released")])
         self.assertEqual(len(self.stops()), 1)
         self.assertEqual(self.journalled("attempt.cancel"), 1)
         status = self.report()
         self.assertEqual(status["trigger"], "stage-deadline")
         self.assertEqual(status["requested_at"], at(STAGE_SECONDS))
         self.assertEqual(status["observed_at"], at(STAGE_SECONDS))
-        self.assertEqual(status["targets"][0]["state"], "ordered")
+        self.assertEqual(status["targets"][0]["state"], "ceased")
         self.assertEqual(self.control_report()["fence"]["trigger"],
                          "stage-deadline")
         self.assertEqual(self.report(at=at(STAGE_SECONDS + 30))["shutdown"],
-                         "within-bound")
-        self.assertEqual(self.report(at=at(STAGE_SECONDS + 121))["shutdown"],
-                         "unresolved")
-        # LATER TICKS: one record, no second order, nothing started again.
-        for seconds in (STAGE_SECONDS + 1, STAGE_SECONDS + 2):
+                         "complete")
+        # LATER TICKS: one record, no second order, nothing started again, and
+        # the worker was removed by its id exactly once.
+        for seconds in (STAGE_SECONDS + 1, STAGE_SECONDS + 2, STAGE_SECONDS + 3):
             later = self.tick(seconds)
             self.assertNotIn("expired", later)
             self.assertNotIn("cancelled", later)
+        self.assertEqual(len([one for one in self.engine.vectors if one[1] == "rm"]), 1)
+        self.assertEqual(self.report(at=at(STAGE_SECONDS + 121))["shutdown"], "complete")
         self.assertEqual(self.expiries(), 1)
         self.assertEqual(len(self.stops()), 1)
         self.assertEqual(len(self.engine.starts), starts)
@@ -265,11 +268,12 @@ class TheDeadlineWhileServing(InstalledControl):
 
     def test_an_unresolved_shutdown_retains_the_hold_and_keeps_asking(self):
         self.drive(self.jobs, self.composed, "implementation", "waiting")
-        self.refusing_stop(2)
+        self.refusing_stop(4)   # 06A: the order and the cleanup each ask for a stop per tick
         report = self.tick(STAGE_SECONDS)
+        # 06A (R1): the cleanup's own stop is refused too, so it stays pending.
         self.assertEqual([(one["effect"], one["outcome"])
                           for one in report["cancelled"]],
-                         [("order-cessation", "deferred")])
+                         [("order-cessation", "deferred"), ("clean-up", "pending")])
         self.assertEqual(self.stops(), [])
         self.assertEqual(self.report()["targets"][0]["state"], "order-failed")
         report = self.tick(STAGE_SECONDS + 121)
@@ -287,7 +291,12 @@ class TheDeadlineWhileServing(InstalledControl):
         recorded = attempt_cessation_outcome_of(self.control, self.attempt_id(),
                                                 "cancellation")
         self.assertEqual(recorded["outcome"], "ordered")
-        self.assertEqual(self.report()["shutdown"], "unresolved")
+        # 06A (R2): the same tick's cleanup finds the stopped container, removes
+        # it by its id and releases the hold; only then is the shutdown complete.
+        self.assertEqual([(one["effect"], one["outcome"]) for one in report["cancelled"]],
+                         [("order-cessation", "ordered"), ("clean-up", "released")])
+        self.assertEqual(len([one for one in self.engine.vectors if one[1] == "rm"]), 1)
+        self.assertEqual(self.report()["shutdown"], "complete")
 
     def test_an_operator_request_before_the_deadline_is_the_fence(self):
         self.drive(self.jobs, self.composed, "implementation", "waiting")

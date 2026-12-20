@@ -610,6 +610,26 @@ class TheHostSettlesOnEvidenceAndHoldsEverythingElse(MaintenanceCase):
         self.assertEqual([one["cut"] for one in held], ["launched-unbound"])
         self.assertEqual(held[0]["generation"], 1)
 
+    def test_06a_a_launched_unbound_token_is_returned_only_on_dockers_empty_answer_for_its_attempt(self):
+        """06A (D2): a journalled launch that bound no container is concluded only by
+        Docker's empty label answer for exactly its own attempt."""
+        with self.assertRaises(ContractRefusal):
+            self.prepared(Engine(self, creates=1))
+        held = tokens.token_of(self.store, self.domain(), 1)
+        attempt = held.get("attempt") or held.get("execution")
+        self.assertIsNotNone(attempt)
+        cessation = {"domain": held["domain"], "generation": held["generation"], "launch": held["launch"],
+                     "container": None, "stopped": True, "helpers": []}
+        for absent in (None, {"attempt_id": "attempt-other", "listed": []}, {"attempt_id": attempt, "listed": ["runtime-a"]}):
+            with self.assertRaises(ContractRefusal):
+                tokens.returned(self.store, tokens.token_of(self.store, self.domain(), 1), reclaiming=True,
+                                cessation=dict(cessation, **({} if absent is None else {"absent": absent})))
+            self.assertEqual([one["cut"] for one in self.unresolved()], ["launched-unbound"])
+        tokens.returned(self.store, tokens.token_of(self.store, self.domain(), 1), reclaiming=True,
+                        cessation=dict(cessation, absent={"attempt_id": attempt, "listed": []}))
+        self.assertEqual(self.unresolved(), [])
+        self.assertEqual(tokens.outstanding(self.store, self.domain()), [])
+
     def test_a_container_this_manager_cannot_name_exactly_is_never_bound(self):
         """An engine answer that is not ONE identity.
 

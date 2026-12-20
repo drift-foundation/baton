@@ -14,7 +14,9 @@ down for that one path only, because root-owned read-only scaffolding cannot
 be made here; `test_worker_temp_space` drives the shipped constants instead.
 """
 import contextlib
+import json
 import os
+import shutil
 import tempfile
 import uuid
 from unittest import mock
@@ -28,36 +30,50 @@ COMMAND = ("/srv/acme/distro/baton-v12-stack pool set-temp-space "
            "--instance /srv/acme/instance.json --bytes")
 
 
+def roots(scratch):
+    """07X: the verifier mounts of one delivered `scratch`, `(name, place)`
+    in the worker's order: TMPDIR, then `claude_agent.VERIFIER_ROOT_TARGETS`'
+    names, each bound from its `temp_space.VERIFIER_DIRECTORIES` entry."""
+    from baton_v12.worker_manager import temp_space
+    return tuple((name, os.path.join(scratch, directory)) for name, directory
+                 in zip(_names(), temp_space.VERIFIER_DIRECTORIES, strict=True))
+
+
+def _names():
+    return ("TMPDIR", *(name for name, _target in claude_agent.VERIFIER_ROOT_TARGETS))
+
+
+def _lines(places):
+    """One synthetic ext4 mount-table line per verifier place, each its own mount."""
+    return "".join(f"{999999 - index} 1 0:{999 - index} / {place} rw,relatime "
+                   f"shared:1 - ext4 /dev/simulated rw\n" for index, place in enumerate(places))
+
+
 @contextlib.contextmanager
 def bound(scratch, *, mounted=True):
     """Run the adapter as if `scratch` were bound at `/scratch` and its
-    verifier directory at `VERIFIER_TEMP_TARGET`. `mounted=False` leaves the
-    verifier directory out of the mount table (an ordinary directory)."""
-    from baton_v12.worker_manager import temp_space
-    verifier = os.path.join(scratch, temp_space.VERIFIER_DIRECTORY)
-    with open("/proc/self/mountinfo", encoding="utf-8") as reading:
-        real = reading.read()
-    descriptor, table = tempfile.mkstemp(prefix="v12-05j-mountinfo-")
-    with os.fdopen(descriptor, "w", encoding="utf-8") as writing:
-        writing.write(real)
-        if mounted:
-            writing.write(f"999999 1 0:999 / {verifier} rw,relatime "
-                          f"shared:1 - ext4 /dev/simulated rw\n")
+    verifier directories at their fixed targets. `mounted=False` leaves them
+    out of the mount table (ordinary directories). Answers TMPDIR's place."""
+    held = roots(scratch)
+    places = {place for _name, place in held}
+    table = _table_with(place for _name, place in held if mounted)
     original = ClaudeAgent._proved_ancestors
 
     def ancestors(self, place, facts):
-        if place == verifier:
+        if place in places:
             return None
         return original(self, place, facts)
 
     try:
         with mock.patch.object(claude_agent, "TEMP_DISK_ROOT", scratch), \
                 mock.patch.object(claude_agent, "VERIFIER_TEMP_TARGET",
-                                  verifier), \
+                                  held[0][1]), \
+                mock.patch.object(claude_agent, "VERIFIER_ROOT_TARGETS",
+                                  held[1:]), \
                 mock.patch.object(ClaudeAgent, "MOUNTINFO", table), \
                 mock.patch.object(ClaudeAgent, "_proved_ancestors",
                                   ancestors):
-            yield verifier
+            yield held[0][1]
     finally:
         os.unlink(table)
 
@@ -89,20 +105,25 @@ _DEFAULT = []
 SHIPPED = {}
 
 
-def _installed(scratch, verifier, table):
+def _installed(scratch, held, table):
     """Point the adapter module at one emulated delivery, process-wide."""
     if not SHIPPED:
         SHIPPED.update(TEMP_DISK_ROOT=claude_agent.TEMP_DISK_ROOT,
                        VERIFIER_TEMP_TARGET=claude_agent.VERIFIER_TEMP_TARGET,
+                       VERIFIER_ROOT_TARGETS=claude_agent.VERIFIER_ROOT_TARGETS,
                        MOUNTINFO=ClaudeAgent.MOUNTINFO)
     claude_agent.TEMP_DISK_ROOT = scratch
-    claude_agent.VERIFIER_TEMP_TARGET = verifier
+    claude_agent.VERIFIER_TEMP_TARGET = held[0][1]
+    claude_agent.VERIFIER_ROOT_TARGETS = held[1:]
+    _EMULATED.update(place for _name, place in held)
     ClaudeAgent.MOUNTINFO = table
     original = getattr(ClaudeAgent._proved_ancestors, "_baton_05j_original",
                        ClaudeAgent._proved_ancestors)
 
     def ancestors(self, place, facts):
-        if place == claude_agent.VERIFIER_TEMP_TARGET and place in _EMULATED:
+        if place in _EMULATED and place in (
+                claude_agent.VERIFIER_TEMP_TARGET,
+                *(one for _name, one in claude_agent.VERIFIER_ROOT_TARGETS)):
             return None
         return original(self, place, facts)
 
@@ -113,15 +134,39 @@ def _installed(scratch, verifier, table):
 _EMULATED = set()
 
 
-def _table_with(verifier):
+def _table_text(places):
+    """This process's real mount table plus one synthetic line per place."""
     with open("/proc/self/mountinfo", encoding="utf-8") as reading:
-        real = reading.read()
+        return reading.read() + _lines(places)
+
+
+def _table_with(places):
     descriptor, table = tempfile.mkstemp(prefix="v12-05j-mountinfo-")
     with os.fdopen(descriptor, "w", encoding="utf-8") as writing:
-        writing.write(real)
-        writing.write(f"999999 1 0:999 / {verifier} rw,relatime "
-                      f"shared:1 - ext4 /dev/simulated rw\n")
+        writing.write(_table_text(places))
     return table
+
+
+# What `for_child` writes in `root`, read only by `CHILD_INSTALLER`, which the
+# `-c` fixture programs (`tests/fixtures/claude_foreground.py`,
+# `guarded_roles_entry.py`) run where this package is not importable.
+CHILD_TABLE = "mountinfo"
+CHILD_ROOTS = "verifier-roots.json"
+CHILD_INSTALLER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                               "fixtures", "verifier_roots_child.py")
+
+
+def for_child(root, scratch, *, mounted=True):
+    """07X: the same emulation as `bound`, AS DATA for a child process: the
+    mount table at `<root>/CHILD_TABLE` and the `(name, place)` verifier roots
+    at `<root>/CHILD_ROOTS`, plus `CHILD_INSTALLER`, the one program that
+    interprets them. `mounted=False` leaves the verifier lines out."""
+    shutil.copyfile(CHILD_INSTALLER, os.path.join(root, os.path.basename(CHILD_INSTALLER)))
+    held = roots(os.path.realpath(scratch))
+    with open(os.path.join(root, CHILD_TABLE), "w", encoding="utf-8") as writing:
+        writing.write(_table_text(place for _name, place in held if mounted))
+    with open(os.path.join(root, CHILD_ROOTS), "w", encoding="utf-8") as writing:
+        json.dump(held, writing)
 
 
 def process_default():
@@ -148,10 +193,10 @@ def process_default():
     os.makedirs(scratch, mode=0o700)
     os.chmod(scratch, 0o700)
     temp_space.deliver(storage, scratch, attempt, temp_space.MIN_BYTES, COMMAND)
-    verifier = os.path.join(scratch, temp_space.VERIFIER_DIRECTORY)
-    table = _table_with(verifier)
-    _EMULATED.add(verifier)
-    _installed(scratch, verifier, table)
+    held = roots(scratch)
+    verifier = held[0][1]
+    table = _table_with(place for _name, place in held)
+    _installed(scratch, held, table)
     atexit.register(disk_roots.remove_owned_root, storage)
     atexit.register(os.unlink, table)
     _DEFAULT.append((storage, scratch, verifier))
@@ -168,13 +213,13 @@ def emulate_mounts(mounts):
     have, so it refuses exactly as a real container would."""
     from baton_v12.worker_manager import oci
     scratch = mounts.get(oci.SCRATCH_TARGET)
-    verifier = mounts.get(oci.VERIFIER_TEMP_TARGET)
-    if scratch is None or verifier is None:
+    held = tuple((name, mounts.get(target)) for name, target
+                 in zip(_names(), oci.VERIFIER_TARGETS, strict=True))
+    if scratch is None or any(place is None for _name, place in held):
         shipped()
         return
-    table = _table_with(verifier)
-    _EMULATED.add(verifier)
-    _installed(scratch, verifier, table)
+    table = _table_with(place for _name, place in held)
+    _installed(scratch, held, table)
 
 
 def shipped():
@@ -184,4 +229,5 @@ def shipped():
         return
     claude_agent.TEMP_DISK_ROOT = SHIPPED["TEMP_DISK_ROOT"]
     claude_agent.VERIFIER_TEMP_TARGET = SHIPPED["VERIFIER_TEMP_TARGET"]
+    claude_agent.VERIFIER_ROOT_TARGETS = SHIPPED["VERIFIER_ROOT_TARGETS"]
     ClaudeAgent.MOUNTINFO = SHIPPED["MOUNTINFO"]

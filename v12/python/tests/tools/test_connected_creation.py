@@ -174,6 +174,8 @@ class ConnectedCreationCase(test_bootstrap.ValidFixture):
             self.register_creation_project()
         named.setdefault("project", self.creation_projects.get(named.get("implementation_worker"), self.creation_project))
         named.setdefault("job_id", fixture_job_id("job-" + task))
+        # 07U (owner ruling 2026-12-19): an operator's creation names its template; these cases mean the first one.
+        named.setdefault("template", "implementation-review/1")
         import uuid
         named.setdefault("request_file", os.path.join(self.root, "request-" + str(uuid.uuid4()) + ".json"))
         for name, value in named.items():
@@ -647,7 +649,7 @@ class TheConnectedCreation(ConnectedCreationCase):
         self.assertEqual(held["work_id"], self.job_work())
         self.assertNotEqual(held["work_id"], self.work)
         self.assertEqual(held["work"]["state"], "created")
-        self.assertEqual(held["template"]["origin"], "configured-default")
+        self.assertEqual(held["template"]["origin"], "request")
         # EVERY DIGEST IS DERIVED: the operator named none.
         self.assertEqual(held["source"]["policy_digest"],
                          self.config["policy_digest"])
@@ -829,7 +831,7 @@ class TheReusableInstanceServesDefinedJobs(ConnectedCreationCase):
                 ("impl-a", "implementation", "baton.impl-a"),
                 ("review-a", "review", "baton.reviewer")):
             answer = pool.composed(
-                before, worker_id=worker_id, role=role,
+                before, template_version=pool.TEMPLATE_VERSION, worker_id=worker_id, role=role,
                 participant=participant,
                 image_reference="baton-v12-worker:test",
                 image_digest=self.config["image_digest"],
@@ -1282,14 +1284,14 @@ class TheReusableInstanceComposesHandoffCapableWorkers(
         self.assertNotIn("native_handoff_routing", self.configuration())
 
     def default_lanes(self, issued):
-        """Both workers composed WITHOUT the template selection (the proven
-        legacy declaration) and configured by the repeat."""
+        """Both workers composed for the legacy `/1` (the proven legacy
+        declaration; 07U: named, there is no default) and configured by the repeat."""
         workers = []
         for worker_id, role, participant in (
                 ("impl-a", "implementation", "baton.impl-a"),
                 ("review-a", "review", "baton.reviewer")):
             code, said, into = self.composed_by_command(worker_id, role,
-                                                        participant)
+                                                        participant, "--template", "implementation-review/1")
             self.assertEqual(code, 0, said)
             worker = json.loads(Path(into).read_text())
             self.assertEqual(
@@ -1311,10 +1313,15 @@ class TheReusableInstanceComposesHandoffCapableWorkers(
         self.default_lanes(issued)
         inputs_before = Path(os.path.join(self.state, "install-inputs.json")).read_bytes()
         configuration_before = Path(os.path.join(self.state, "deployment.json")).read_bytes()
-        caught, _said = self.refused(expected=ContractRefusal,
+        from tools.fresh_attempt_ports import BindingRefusal
+        caught, _said = self.refused(expected=BindingRefusal,
                                      template=self.HANDOFF,
                                      control_profile="native-handoff/1")
-        self.assertIn("declares a different result contract", str(caught))
+        # 07U: workers composed for no `/3` are refused before admission, naming each one's rebuild for `/3`.
+        self.assertIn("these selected workers of this pool do not serve implementation-review/3, their declared "
+                      "outputs not the result it binds (implementation: 'impl-a'; review: 'review-a')",
+                      str(caught).replace('"', "'"))
+        self.assertEqual({tuple(one["command"][-2:]) for one in caught.exits}, {("--template", "implementation-review/3")})
         store, _creation = self.rows()
         self.assertEqual(store._connection.execute(
             "SELECT count(*) FROM template_jobs").fetchone()[0], 0)
@@ -1331,7 +1338,7 @@ class TheReusableInstanceComposesHandoffCapableWorkers(
                 authority.project_work(work_id)
         # A changed template is a new intent and needs a fresh UUID.
         held = self.answered(job_id=fixture_job_id("default-template"))
-        self.assertEqual(held["template"]["origin"], "configured-default")
+        self.assertEqual(held["template"]["origin"], "request")
 
     def test_the_declared_contract_is_held_again_at_dispatch(self):
         """The selector's own rule, from documents: a `/3` Job's stage is
@@ -1416,17 +1423,22 @@ class TheReusableInstanceComposesHandoffCapableWorkers(
             Path(os.path.join(self.state, "deployment.json")).read_bytes(),
             before)
 
-    def test_the_default_composition_is_what_it_always_was(self):
-        """A worker composed without `--template` declares exactly the legacy
-        one output, and an ordinary default-template creation still serves."""
+    def test_the_legacy_composition_is_what_it_always_was(self):
+        """07U: a worker composed without `--template` is refused naming the flag (there is no default); one
+        composed for `/1` declares exactly the legacy one output, and a `/1` creation still serves."""
         issued = []
         self.installed_with_repositories(issued)
+        code, said, into = self.composed_by_command("impl-a", "implementation", "baton.impl-a")
+        self.assertEqual(code, 2, said)
+        self.assertIn("with --template, e.g. implementation-review/4", said)
+        self.assertIn("--template '<template>'", said)
+        self.assertFalse(os.path.lexists(into))
         workers = []
         for worker_id, role, participant in (
                 ("impl-a", "implementation", "baton.impl-a"),
                 ("review-a", "review", "baton.reviewer")):
             code, said, into = self.composed_by_command(worker_id, role,
-                                                        participant)
+                                                        participant, "--template", "implementation-review/1")
             self.assertEqual(code, 0, said)
             worker = json.loads(Path(into).read_text())
             self.assertEqual(
@@ -1437,7 +1449,7 @@ class TheReusableInstanceComposesHandoffCapableWorkers(
         code, said = self.repeated(issued, workers, None)
         self.assertEqual(code, 0, said)
         held = self.answered()
-        self.assertEqual(held["template"]["origin"], "configured-default")
+        self.assertEqual(held["template"]["origin"], "request")
         self.assertIsNone(self.authority().native_routing())
 
 

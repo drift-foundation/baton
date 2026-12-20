@@ -67,6 +67,9 @@ def close(store, authority, control, job_id, *, operation_id, comment, actor, co
         return superseded
     # The replacement fence is the real blocker; its refusal names its exit.
     run_replacement.require_unfenced(store._connection, job_id)
+    # I141: nothing ends a cancelled Run while its cancellation cleanup is outstanding (the one guard).
+    from .cancellation import require_cleaned
+    require_cleaned(store, job_id, control)
     if not completed and manual_takeover.receipt_of(store, job_id) is None:
         refuse('ordinary Job closure requires explicit take-manual-control first: run `job take-manual-control <job> --run '
                + job_id + ' --instance INSTANCE --request-id NEW-UUID`, then close the Job with `job close <job> --instance INSTANCE --participant OWNER --request-id NEW_UUID --outcome OUTCOME --rationale TEXT`')

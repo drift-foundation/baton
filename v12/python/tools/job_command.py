@@ -65,6 +65,25 @@ def _opened(rest):
 
 
 def run(row, rest):
+    """Serve one `job` row; 07U: a command that schedules a Run is held to name its template (`required_template`),
+    checked by the creation after its owning parser has accepted the command line."""
+    from tools import job_manager
+    if row.new == ("job", "create") and "--schedule" in rest:
+        command = ["job", "create", "--schedule", *[word for word in rest if word != "--schedule"]]
+    elif row.new == ("job", "schedule"):
+        command = ["job", "schedule", *rest]
+    else:
+        return _run(row, rest)
+    from tools import pool
+    said = " ".join(command[:3] if command[1] == "create" else command[:2])
+    token = job_manager.SCHEDULING_COMMAND.set((said, lambda added: pool.template(command, added)))
+    try:
+        return _run(row, rest)
+    finally:
+        job_manager.SCHEDULING_COMMAND.reset(token)
+
+
+def _run(row, rest):
     """Serve one `job` row: resolve and pin J, recheck, call the owning parser."""
     words, named = _named(row)
     said = cli_renames.spelled(row.new)
@@ -183,6 +202,35 @@ def _label_selection(said, rest):
         missing = "--authority-uuid" if present == "--authority-store" else "--authority-store"
         _refuse(" ".join(said.split()[1:]) + " was given " + present + " without " + missing + "; name both, or --instance alone; see `"
                 + helped + "`")
+
+
+def required_template(said, again, place):
+    """07U (owner ruling 2026-12-19): THE TEMPLATE IS REQUIRED, no default anywhere. The refusal of the operator's
+    command `said` scheduling a Run naming no --template, before anything is retained: it carries the same command
+    (`again(added)` -> (argv, fill)) with each template the instance's workers serve
+    (`creation_ports.served_templates`), or a template to fill when they serve none."""
+    from baton_v12.job_manager import templates
+    from baton_v12.worker_manager.integration_retirement import _exit
+    served = []
+    if place:
+        from baton_v12.contracts import ContractRefusal
+        from tools.creation_ports import BindingRefusal, DeploymentDerivation, served_templates
+        try:
+            served = served_templates(DeploymentDerivation(place).held()["workers"])
+        except (BindingRefusal, ContractRefusal, OSError, ValueError):  # no readable pool: a template to fill
+            served = []
+    names = [templates.short_name(one) for one in served]
+    refused = command_errors.CommandRefusal(
+        "`" + said + "` names its job template with --template; there is no default. "
+        + ("This instance's workers serve " + ", ".join(names) if names else "No template is served by every role of "
+           "this instance's workers yet: `pool add-worker` composes (or rebuilds) a worker for the template it "
+           "names") + "; nothing was created or scheduled")
+    refused.exits = [_exit("Template " + name, again(["--template", name])[0], "the same command on " + name)
+                     for name in names]
+    if not names:
+        argv, fill = again(["--template", "<template>"])
+        refused.exits = [_exit("Template", argv, "the same command naming a template", fill)]
+    return refused
 
 
 def _last(words, flag):
@@ -701,8 +749,27 @@ def unfinished_exits(pin, place, unfinished):
             for run_, live in unfinished]
 
 
+def require_cleaned(place, runs, *, clock=None):
+    """I141: THE ONE GUARD (`cancellation.require_cleaned`) for each of `runs` of the instance at `place`:
+    a cancelled Run whose cancellation cleanup is outstanding refuses with that reason and its
+    `run settle-attempt` exits, before any command's own refusal, receipt or effect."""
+    from baton_v12.job_manager import JobStore, cancellation
+    from baton_v12.worker_manager import ControlStore
+    from tools import instance
+    from tools.job_manager import _utc_clock
+    selector = instance.read(place)
+    clock = clock or _utc_clock()
+    with JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
+                                incarnation="cleanup-guard", clock=clock) as jobs, \
+            ControlStore.open_readonly(selector["control_store"], incarnation="cleanup-guard", clock=clock) as control:
+        for run in runs:
+            cancellation.require_cleaned(jobs, run, control)
+
+
 def refuse_unfinished(pin, place, unfinished, act):
-    """07H: refuse `act` (close, finish, archive, ...) while any Run is not terminal, naming each Run's exit."""
+    """07H: refuse `act` (close, finish, archive, ...) while any Run is not terminal, naming each Run's exit.
+    I141: a cancelled Run whose cleanup is outstanding refuses with that reason first (`require_cleaned`)."""
+    require_cleaned(place, [run_ for run_, _live in unfinished])
     job = pin.display_id or pin.work_id
     exits = unfinished_exits(pin, place, unfinished)
     refusal = command_errors.CommandRefusal(

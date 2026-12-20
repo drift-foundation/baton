@@ -286,12 +286,16 @@ def doc_quotes(path):
             while text.rstrip().endswith("\\") and last + 1 < len(lines):
                 last += 1
                 text = text.rstrip()[:-1] + " " + lines[last]
-            if invoked.search(text) and not ASSIGNED.match(text):
-                yield index + 1, text, bool(DOC_MARKER.search(text))
+            # 07R: from the command word on -- a chain such as `sha256sum ... && tar ... -C "$dir" && "$baton" ...`
+            # names other variables before it, which are not the command.
+            found = invoked.search(text)
+            if found and not ASSIGNED.match(text):
+                yield index + 1, text[found.start():], bool(DOC_MARKER.search(text))
         else:
             for quoted in re.findall(r"`([^`]+)`", line):
-                if invoked.search(quoted) and not ASSIGNED.match(quoted):
-                    yield index + 1, quoted, bool(DOC_MARKER.search(line))
+                found = invoked.search(quoted)
+                if found and not ASSIGNED.match(quoted):
+                    yield index + 1, quoted[found.start():], bool(DOC_MARKER.search(line))
         index = last + 1
 
 
@@ -600,7 +604,7 @@ class EveryDocumentedCommandIsInstalled(unittest.TestCase):
             self.assertEqual([(number, name) for number, name, _ in unassigned_invocations(loose, nouns)],
                              [(2, "X"), (3, "Y"), (6, "Z")])
             self.assertEqual([(text, marked) for _, text, marked in doc_quotes(page)],
-                             [("baton-v12-stack start", True), ("$ baton-v12-stack stop  # refused-example", True),
+                             [("baton-v12-stack start", True), ("baton-v12-stack stop  # refused-example", True),   # from the command word
                               ('"$stack" instance stop    --instance I', False), ("$stack job list", False),
                               ("${stack} run close R", False)])
 
@@ -982,8 +986,9 @@ class TheDocsNameInstancesByProject(unittest.TestCase):
         ruled = ("(owner ruling 2026-12-17). A team moves to a later release by exporting its Jobs and loading them "
                  "into a fresh installation of that release (`job export`, then `job load`), and those two commands "
                  "are not in this release yet.")
-        self.assertIn("**This page gives no upgrade command.** No command upgrades a release installation in place "
-                      + ruled, flat(broker))
+        # 07R (Drift 7): the broker page is written for any team and carries no ruling date.
+        self.assertIn("**This page gives no upgrade command.** No command upgrades a release installation in place. "
+                      + ruled.split(". ", 1)[1], flat(broker))
         self.assertIn("This guide gives no command that upgrades it in place " + ruled, flat((V12 / "INSTALL.md").read_text()))
         for page in (V12 / "docs" / "BROKER-ACCOUNTS.md", V12 / "INSTALL.md", V12 / "docs" / "STACK.md"):
             self.assertNotIn("decision pending", page.read_text(), page.name)
@@ -1136,14 +1141,22 @@ if interrupt("after:" + worker):
     WORKERS = ("claude-team-impl", "claude-team-middle", "claude-team-review")
     OLD, NEW = "sha256:" + "a" * 64, "sha256:" + "b" * 64
 
-    def paste(self, top, *, build=0):
-        """INSTALL.md's two blocks (the loop naming WORKERS), PASTED into bash: docker is a recording stand-in, the
-        installed command is STAND_IN, python3 is real. Returns (exit, calls since the last paste)."""
+    def paste(self, top, *, build=0, building=True):
+        """INSTALL.md's blocks (the loop naming WORKERS), PASTED into bash: docker is a recording stand-in, the
+        installed command is STAND_IN, python3 is real. Returns (exit, calls since the last paste).
+
+        07R (D6): the guide builds, then the team runs its own check (a placeholder command, not pasted here), then
+        switches. `building` pastes the variables, the build and, only when it succeeded, the switch; a replay
+        (`building=False`) pastes the variables and the switch again, as the guide says."""
         text = (V12 / "INSTALL.md").read_text().split("## A team's own worker image (toolchain)\n", 1)[1]
         blocks = re.findall(r"```sh\n(.*?)```", text.split("\n## ", 1)[0], re.S)
-        self.assertEqual(len(blocks), 2)
-        self.assertIn("for worker in claude-team-impl claude-team-review; do", blocks[1])
-        switch = blocks[1].replace("claude-team-impl claude-team-review", " ".join(self.WORKERS))
+        self.assertEqual(len(blocks), 4)
+        self.assertIn("docker build", blocks[1])
+        self.assertIn('--user "$runtime_uid:$group" --group-add "$group"', blocks[2])
+        self.assertIn("for worker in claude-team-impl; do", blocks[3])
+        switch = blocks[3].replace("for worker in claude-team-impl;", "for worker in " + " ".join(self.WORKERS) + ";")
+        if building:
+            switch = blocks[1] + "[ $? -eq 0 ] || exit 1\n" + switch
         (top / "bin").mkdir(exist_ok=True)
         (top / "bin" / "docker").write_text("#!/bin/sh\necho \"docker $*\" >> '%s/calls'\ncase \"$1\" in build) exit %d;; "
                                             "image) echo %s;; esac\n" % (top, build, self.NEW))
@@ -1151,7 +1164,8 @@ if interrupt("after:" + worker):
         for name in ("docker", "baton-v12-stack"):
             (top / "bin" / name).chmod(0o755)
         setup = ('project=acme; image_state="%s/images"; instance_dir="%s/instance"; selector="$instance_dir/instance.json"; '
-                 'release_dir="%s/release"; baton="%s/bin/baton-v12-stack"\n' % (top, top, top, top))
+                 'release_dir="%s/release"; baton="%s/bin/baton-v12-stack"; team_dir="$HOME/baton/$project"\n'
+                 % (top, top, top, top))
         done = subprocess.run(["bash"], input=setup + blocks[0] + switch, text=True, capture_output=True, timeout=60,
                               env={"HOME": str(top / "home"), "STAND_IN_STATE": str(top),
                                    "PATH": str(top / "bin") + os.pathsep + os.environ["PATH"]})
@@ -1168,7 +1182,47 @@ if interrupt("after:" + worker):
         (top / "state.json").write_text(json.dumps({"current": {w: self.OLD for w in self.WORKERS}, "pending": None}))
         (top / "instance" / "deployment.json").write_text(json.dumps(
             {"workers": [{"worker_id": w, "deployment": {"image_digest": self.OLD}} for w in self.WORKERS]}))
-        return top / "home" / "baton" / "team-images" / "acme-claude" / "switch-1.plan"
+        return top / "home" / "baton" / "acme" / "team-images" / "claude" / "switch-1.plan"
+
+    def test_07R_the_check_runs_each_tool_as_the_instance_runtime_uid_with_the_workspace_group(self):
+        """07R (Drift 31/32, P10): a Run runs as the instance's recorded runtime uid with the workspace group, not
+        the image's USER 65532; the guide's check, pasted, reads both from the instance and runs the tool that way."""
+        import json
+        import tempfile
+        text = (V12 / "INSTALL.md").read_text().split("## A team's own worker image (toolchain)\n", 1)[1]
+        check = re.findall(r"```sh\n(.*?)```", text.split("\n## ", 1)[0], re.S)[2]
+        self.assertNotIn("65532", check)
+        self.assertIn("USER 65532:65532", text)                       # the image's own final USER stays
+        flat = " ".join(text.split())
+        self.assertIn("a file left `0600` by 65532 is unreadable to it", flat)
+        # Review r3 (rule: the gate environment exactly as the code delivers it), each name from its source.
+        self.assertIn("`env -i` drops the image's own `ENV`", flat)
+        self.assertIn("Nothing else: no `ENV` the image sets reaches it", flat)
+        worker = (V12 / "worker" / "verification_isolation.py").read_text()      # the names, from their source
+        for variable in ("MOUNTINFO_VARIABLE", "ACCOUNTING_VARIABLE"):
+            self.assertIn("`" + re.search(variable + r' = "([A-Z_]+)"', worker).group(1) + "`", flat)
+        self.assertIn('"PATH": "/usr/local/bin:/usr/bin:/bin"', (V12 / "worker" / "claude_agent.py").read_text())
+        for said in ("PATH=/usr/local/bin:/usr/bin:/bin", "`PYTHONPATH` only when"):
+            self.assertIn(said, flat)
+        with tempfile.TemporaryDirectory() as held:
+            top = Path(held)
+            (top / "instance").mkdir()
+            (top / "bin").mkdir()
+            profile = {"provider_contract": {"runtime_profile": {"runtime_uid": 1000}}}
+            (top / "instance" / "deployment.json").write_text(json.dumps({"workers": [
+                {"worker_id": w, "deployment": profile} for w in ("impl", "review")]}))
+            (top / "instance" / "install-inputs.json").write_text(json.dumps({"workers": [
+                {"worker_id": w, "deployment": {"workspace_group": 4242}} for w in ("impl", "review")]}))
+            (top / "bin" / "docker").write_text("#!/bin/sh\necho \"docker $*\" >> '%s/calls'\n" % top)
+            (top / "bin" / "docker").chmod(0o755)
+            done = subprocess.run(["bash", "-e"], input='instance_dir="%s/instance"; team_image=team:1\n' % top + check,
+                                  text=True, capture_output=True, timeout=60,
+                                  env={"PATH": str(top / "bin") + os.pathsep + os.environ["PATH"]})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual((top / "calls").read_text().splitlines(),
+                             ["docker run --rm --read-only --tmpfs /tmp:exec --user 1000:4242 --group-add 4242 "
+                              "--entrypoint /usr/bin/env team:1 -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp "
+                              "TMPDIR=/tmp make --version"])
 
     def test_a_failed_build_or_refused_switch_stops_before_pool_check(self):
         """Review r1 C1, C2: the directory is the project's; a failure never reaches `pool check`."""
@@ -1180,7 +1234,7 @@ if interrupt("after:" + worker):
             self.assertNotEqual(code, 0)
             self.assertFalse(plan.exists())
             self.assertEqual([one.split()[:2] for one in calls], [["docker", "build"]])
-            self.assertEqual(plan.parent, top / "home" / "baton" / "team-images" / "acme-claude")
+            self.assertEqual(plan.parent, top / "home" / "baton" / "acme" / "team-images" / "claude")
             (top / "state.json").write_text((top / "state.json").read_text().replace(self.OLD, "sha256:" + "c" * 64, 1))
             code, calls, said = self.paste(top)
             self.assertEqual(code, 2, said)
@@ -1206,7 +1260,7 @@ if interrupt("after:" + worker):
                     self.assertNotIn("pool check", calls)
                 recorded = plan.read_text()
                 # The interrupted switch already published or left pending the new image: a reread would differ.
-                code, calls, said = self.paste(top)
+                code, calls, said = self.paste(top, building=False)
                 self.assertEqual(code, 0, said)
                 self.assertEqual(plan.read_text(), recorded)
                 self.assertFalse([one for one in calls if one.startswith("docker")], calls)
@@ -1218,7 +1272,7 @@ if interrupt("after:" + worker):
                 for w in self.WORKERS:
                     self.assertTrue(Path(str(plan) + "." + w + ".done").exists(), w)
                 # A third paste changes nothing and switches nothing.
-                code, calls, _ = self.paste(top)
+                code, calls, _ = self.paste(top, building=False)
                 self.assertEqual((code, calls), (0, ["pool check"]))
                 self.assertEqual(sorted((top / "switched").read_text().split()), sorted(self.WORKERS))
 
@@ -1232,7 +1286,7 @@ if interrupt("after:" + worker):
             (top / "interrupt").write_text("during:" + self.WORKERS[1])
             self.assertNotEqual(self.paste(top)[0], 0)
             Path(str(plan) + "." + self.WORKERS[0] + ".done").unlink()
-            code, calls, said = self.paste(top)
+            code, calls, said = self.paste(top, building=False)
             self.assertEqual(code, 2, said)
             self.assertIn("another image upgrade is pending", said)
 

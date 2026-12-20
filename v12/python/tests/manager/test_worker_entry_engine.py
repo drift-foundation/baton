@@ -300,18 +300,19 @@ class OneRealContainerAnswersTheTransport(Lifecycle):
         self.assertEqual((oci.SCRATCH_TARGET, oci.VERIFIER_TEMP_TARGET), ("/scratch", "/scratch-verifier"))
         self.assertEqual(set(mounts), {"/input", "/output", "/run/baton/launch.json",
                                        attempt_logs.LOG_TARGET, worker_response.ROOT,
-                                       oci.SCRATCH_TARGET, oci.VERIFIER_TEMP_TARGET})
-        self.assertEqual(len(container["Mounts"]), 7, container["Mounts"])
+                                       oci.SCRATCH_TARGET, *oci.VERIFIER_TARGETS})
+        self.assertEqual(len(container["Mounts"]), 6 + len(oci.VERIFIER_TARGETS), container["Mounts"])
         for target in ("/input", "/run/baton/launch.json"):
             self.assertFalse(mounts[target]["RW"], mounts[target])
         for target in ("/output", attempt_logs.LOG_TARGET, worker_response.ROOT,
-                       oci.SCRATCH_TARGET, oci.VERIFIER_TEMP_TARGET):
+                       oci.SCRATCH_TARGET, *oci.VERIFIER_TARGETS):
             self.assertTrue(mounts[target]["RW"], mounts[target])
         scratch = scratch_fixture.delivered(self, self.attempt)     # the same delivery `running` bound
         self.assertEqual(os.path.realpath(mounts[oci.SCRATCH_TARGET]["Source"]), os.path.realpath(scratch))
-        self.assertEqual(os.path.realpath(mounts[oci.VERIFIER_TEMP_TARGET]["Source"]),
-                         os.path.realpath(os.path.join(scratch, temp_space.VERIFIER_DIRECTORY)))
-        for target in (oci.SCRATCH_TARGET, oci.VERIFIER_TEMP_TARGET):
+        for directory, target in zip(temp_space.VERIFIER_DIRECTORIES, oci.VERIFIER_TARGETS, strict=True):
+            self.assertEqual(os.path.realpath(mounts[target]["Source"]),
+                             os.path.realpath(os.path.join(scratch, directory)))
+        for target in (oci.SCRATCH_TARGET, *oci.VERIFIER_TARGETS):
             self.assertEqual(mounts[target]["Type"], "bind", mounts[target])
             self.assertTrue(os.path.isdir(mounts[target]["Source"]), mounts[target])
         self.assertEqual(mounts["/output"]["Source"], roots["workspace"])

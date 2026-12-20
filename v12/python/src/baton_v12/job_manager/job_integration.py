@@ -105,6 +105,8 @@ def record(store, job_id, *, candidate, target, actor, operations, control, adap
     found, value = _replayed(store, job_id, operation, signature, KIND)
     if found:
         return value
+    from .cancellation import require_cleaned
+    require_cleaned(store, job_id, control)  # I141: the one guard
     if type(actor) is not dict or not actor.get("participant") or not actor.get("principal"):
         _refuse("recording an integration requires the verified owner binding")
     phase_identity = _phase_identity(store, job_id)
@@ -186,6 +188,8 @@ def decline(store, job_id, *, candidate, reason, actor, operations, control):
     found, value = _replayed(store, job_id, operation, signature, DECLINE_KIND)
     if found:
         return value
+    from .cancellation import require_cleaned
+    require_cleaned(store, job_id, control)  # I141: the one guard
     if type(actor) is not dict or not actor.get("participant") or not actor.get("principal"):
         _refuse("declining an integration requires the verified owner binding")
     phase_identity = _phase_identity(store, job_id)

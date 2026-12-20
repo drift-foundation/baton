@@ -146,6 +146,36 @@ class ProjectSourceScaling(test_connected_startup.ConnectedStartupCase):
         self.ticked(held, rounds=2)
         self.assertEqual(len(self.engine.starts), 2)
 
+    def test_repository_update_declares_the_base_a_new_job_starts_from(self):
+        """07S review r1: a real Job created after `instance repository update` starts from the new
+        commit, and a Job bound before it keeps its base. The instance's repositories are prepared
+        the way bootstrap seeds them (a mirror target, clones of it); the update is the real one."""
+        from tools import repository_update
+
+        original = self.BASE
+        self.git_task(original)
+        held = self.deployment()
+        old = self.create_on('impl-a')
+        reader = single_worker.job_task_reader(held['jobs'])
+        old_bytes = reader(job_id=old['job_id'])
+        planned = repository_update.planned(self.state)
+        target = planned[0][1]
+        self.git('clone', '-q', '--mirror', '--no-local', self.seed, target)
+        for _role, place, _kind in planned[1:]:
+            self.git('clone', '-q', '--no-local', target, place)
+        self.git('-C', self.seed, 'commit', '--allow-empty', '-m', 'brought in by the update')
+        self.BASE = self.git('-C', self.seed, 'rev-parse', 'HEAD')
+        said = io.StringIO()
+        self.assertEqual(repository_update.update(instance.layout(self.state)['instance'], self.state, stream=said),
+                         0, said.getvalue())
+        self.assertIn('declared base ' + self.BASE + ' (recorded in install-inputs.json)', said.getvalue())
+        job_id = str(uuid4())
+        receipt = self.answered(job_id=job_id, implementation_worker='impl-1', project=self.creation_project)
+        self.assertEqual(receipt['binding']['project_source']['revision'], self.BASE)
+        self.assertEqual(json.loads(reader(job_id=job_id))['declared_base'], self.BASE)
+        self.assertEqual(creation.project_source_of(held['jobs'], old['job_id'])['revision'], original)
+        self.assertEqual(reader(job_id=old['job_id']), old_bytes)
+
     def profile_run(self, argv):
         from tests import host_git_support  # 07C: a host_git Command runs only through host_git
         result = host_git_support.spawn(argv, capture_output=True, text=True, timeout=20)

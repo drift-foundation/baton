@@ -41,7 +41,8 @@ __all__ = ["REQUEST_KIND", "TARGET_KIND", "EFFECTS", "TARGET_STATES",
            "reason_operation_id", "order_reason", "over",
            "fence_of", "fenced", "fences_of", "refuse_fenced", "requests_of",
            "targets_of", "record_target", "effect_for", "target_state",
-           "reported", "report", "observed_from"]
+           "reported", "report", "observed_from", "leftovers",
+           "record_cleaned", "cleaned_of", "record_tried", "tried_of"]
 
 REQUEST_KIND = "job.cancel"
 TARGET_KIND = "job.cancel.target"
@@ -570,7 +571,188 @@ def _instant(value):
     return None
 
 
-def reported(record, targets, entries, *, observed_of, now):
+CLEANED_KIND = "job.cancel.cleaned"
+CLEANED_STATES = ("released",)
+
+
+def record_cleaned(store, *, job_id, attempt_id, state, acted):
+    """06A (H1): journal, once, that the cleanup of one cancelled attempt answered `released`.
+
+    Only so later ticks stop asking Docker about it. Status never reads it:
+    what is left is read from current facts (`leftovers`), and `run
+    settle-attempt` runs the cleanup again whatever is recorded. `acted`:
+    whether this cleanup removed a container or settled custody itself."""
+    boundaries.identity(attempt_id, "a cancelled attempt id")
+    if acted is not True and acted is not False:
+        _refuse("a cleaned attempt says whether the cleanup acted, as a boolean", category="integrity", code="schema")
+    if state not in CLEANED_STATES:
+        _refuse(f"a cleaned attempt is one of {CLEANED_STATES}; this is {name_value(state)}",
+                category="integrity", code="schema")
+    operands = {"job_id": job_id, "attempt_id": attempt_id, "state": state, "acted": acted}
+    return store.transact(CLEANED_KIND + ":" + attempt_id, CLEANED_KIND,
+                          job_signature(CLEANED_KIND, operands), lambda _connection: dict(operands))
+
+
+def cleaned_of(store, attempt_id):
+    """The cleanup record of one cancelled attempt (`record_cleaned`), or None."""
+    import json
+    held = store.operation_record(CLEANED_KIND + ":" + attempt_id)
+    if held is None or held.get("state") != "committed" or held.get("kind") != CLEANED_KIND:
+        return None
+    return json.loads(held["result"])
+
+
+TRIED_KIND = "job.cancel.cleanup-tried"
+
+
+def record_tried(store, job_id):
+    """06A (H3): journal, once, that the serving manager has run this cancelled Run's cleanup.
+
+    From then on a leftover is a hiccup the owner is shown with its commands
+    (`needs-attention`); before it, the cleanup is simply `pending`."""
+    boundaries.identity(job_id, "a cancelled Job id")
+    return store.transact(TRIED_KIND + ":" + job_id, TRIED_KIND, job_signature(TRIED_KIND, {"job_id": job_id}),
+                          lambda _connection: {"job_id": job_id})
+
+
+def tried_of(store, job_id):
+    held = store.operation_record(TRIED_KIND + ":" + job_id)
+    return held is not None and held.get("state") == "committed" and held.get("kind") == TRIED_KIND
+
+
+# The target states of an attempt that never asked Docker for a container,
+# or that ended on its own before the request: nothing of it is cleaned up here.
+_NO_WORKER_STATES = ("retired-before-admission", "awaiting-offer-lapse", "fenced-unstarted")
+LABEL = "baton.v12.runtime_attempt_id"
+
+
+def _exit(label, command, text):
+    return {"label": label, "command": command, "text": text}
+
+
+def _docker_exits(attempt_id, runtime_id):
+    """The supported Docker commands for a worker container: found by its attempt label, removed by its id."""
+    found = _exit("find", ["docker", "ps", "--all", "--no-trunc", "--filter", "label=" + LABEL + "=" + attempt_id,
+                           "--format", "{{.ID}}"],
+                  "list every container carrying this attempt's label")
+    if runtime_id is None:
+        return [found, _exit("remove", None, "remove each container id the find lists with `docker rm --force <id>`")]
+    return [found, _exit("remove", ["docker", "rm", "--force", runtime_id], "stop and remove its container by id")]
+
+
+def _instance(store):
+    from .worker_lock import selector_of
+    selector = selector_of(store)
+    return [] if selector is None else ["--instance", selector]
+
+
+def _settle_exit(store, stage, holds):
+    from .worker_lock import request_id
+    words = ["run", "settle-attempt", stage["job_id"], "--phase", stage["kind"], "--attempt", stage["attempt_id"],
+             *_instance(store)]
+    # The request id is derived from the act and what is still held: a re-print replays, a new state is a new request.
+    from .worker_lock import executable
+    return _exit("clean-up", [executable(), *words, "--request-id", request_id(*words, "cancel-cleanup", *holds)],
+                 "run this cancelled attempt's cleanup again now and release what it still holds (a managed "
+                 "apply first runs the integration step the manager's tick owes it, whose recovery settles a "
+                 "publication its target already carries, never undone)")
+
+
+def _end_exit(store, stage):
+    from .worker_lock import executable
+    return _exit("end-integration", [executable(), "attempt", "end-integration", "--attempt", stage["attempt_id"], *_instance(store)],
+                 "end this cancelled managed apply held for inspection: its lease and capacity are released and "
+                 "its target keeps the block and its evidence")
+
+
+def leftovers(store, job_id, owed, *, facts_of=None, integration_of=None):
+    """06A (H2/H3): WHAT A CANCELLED RUN STILL HOLDS, from current facts, each with the commands that clear it.
+
+    `owed` are `(stage, axes)` of the Run's attempts that asked Docker for a
+    container (`stage` carries job_id, kind, stage_id and attempt_id; `axes`
+    their runtime record now). Every fact is read on every call, never a
+    cleanup record: the runtime axes (a container Docker was last seen
+    holding), the attempt's custody and workspace token (`facts_of`, when the
+    reader has the control store), its capacity allocation, and for a managed
+    integration its capacity root and members and its target lease and entry
+    (`integration_of`, when the reader has the coordinator). Empty: the
+    cleanup is done. Every item's exits are the supported commands: Docker's
+    own for a container, `run settle-attempt` (which runs this cleanup again)
+    for custody, token, capacity, membership, lease or entry, and `attempt
+    end-integration` for an apply held for inspection."""
+    from .integration_capacity import root_of_allocation, unfinished_of_job
+    from .scheduler import allocation_of
+    roots = {root["stage_id"]: (root, live) for root, live in unfinished_of_job(store, job_id)}
+    owed = list(owed)
+    covered = {stage["stage_id"] for stage, _axes in owed}
+    for stage_id in sorted(set(roots) - covered):
+        # A MANAGED INTEGRATION WHOSE OWN ATTEMPT NEVER STARTED still holds its root, its
+        # preparation and its capacity: read under the root's own assignment, with no runtime.
+        root = roots[stage_id][0]
+        owed.append(({"job_id": job_id, "kind": "integration", "stage_id": stage_id,
+                      "attempt_id": root["root_assignment_id"]}, None))
+    found = []
+    for stage, axes in owed:
+        attempt_id, holds = stage["attempt_id"], []
+        if axes is not None:
+            settled = axes.get("cleanup") in ("complete", "retained")      # its container removed and custody settled
+            if axes.get("execution_runtime") != "destroyed" and not settled and not stage.get("unstarted"):
+                holds.append("container")
+            if not settled:
+                holds.append("custody")
+        facts = {} if facts_of is None or axes is None else (facts_of(attempt_id) or {})
+        if facts.get("token_returned") is False:
+            holds.append("token")
+        allocation = allocation_of(store, attempt_id)
+        if allocation is not None and allocation["allocation_state"] != "released":
+            holds.append("capacity")
+        owner = root_of_allocation(store, attempt_id) if stage.get("kind") == "integration" else None
+        held = None if integration_of is None else integration_of(
+            attempt_id, None if owner is None else owner["orchestration_id"])
+        entry = None if held is None else held.get("entry")
+        if held is not None and held.get("lease") == "live":
+            holds.append("lease")
+        if entry in ("queued", "leased"):
+            holds.append("entry")
+        root = roots.get(stage["stage_id"])
+        if root is not None:
+            for member in root[1]:
+                if member["execution_attempt_id"] == attempt_id:
+                    holds.append("membership")
+                    continue
+                # ITS PREPARATION WORKER: a separate attempt with its own container, custody and
+                # workspace token (06A r5, H4), each released by the integration's cleanup.
+                prepared = {} if facts_of is None else (facts_of(member["execution_attempt_id"]) or {})
+                worker = []
+                if prepared.get("execution_runtime") not in (None, "not-started"):
+                    done = prepared.get("cleanup") in ("complete", "retained")
+                    if prepared.get("execution_runtime") != "destroyed" and not done:
+                        worker.append("container")
+                    if not done:
+                        worker.append("custody")
+                if prepared.get("token_returned") is False:
+                    worker.append("token")
+                if worker:
+                    found.append({"stage_id": stage["stage_id"], "phase": member["phase"],
+                                  "attempt_id": member["execution_attempt_id"], "holds": worker,
+                                  "exits": (_docker_exits(member["execution_attempt_id"], prepared.get("runtime_id"))
+                                            if "container" in worker else []) + [_settle_exit(store, stage, worker)]})
+                holds.append("membership")
+            if "capacity" not in holds:
+                holds.append("capacity")
+        if not holds:
+            continue
+        exits = _docker_exits(attempt_id, axes.get("runtime_id")) if "container" in holds else []
+        if entry == "held":
+            exits.append(_end_exit(store, stage))
+        else:
+            exits.append(_settle_exit(store, stage, holds))
+        found.append({"stage_id": stage["stage_id"], "phase": stage.get("kind"),
+                      "attempt_id": attempt_id, "holds": sorted(set(holds), key=holds.index), "exits": exits})
+    return found
+
+
+def reported(record, targets, entries, *, observed_of, now, store, facts_of=None, integration_of=None):
     """The additive `cancellation` member of one Job's status, or None.
 
     THE TRIGGER IS THE COMMITTED REQUEST INSTANT. Elapsed time is measured
@@ -581,7 +763,7 @@ def reported(record, targets, entries, *, observed_of, now):
     """
     if record is None:
         return None
-    reported_targets = []
+    reported_targets, owed = [], []
     settled = True
     for entry in entries:
         attempt = entry["attempt"]
@@ -590,7 +772,18 @@ def reported(record, targets, entries, *, observed_of, now):
         axes = observed.get("runtime")
         cessation = observed.get("cessation")
         state = target_state(dict(entry, cancellation=record), observed, targets, record["requested_at"])
+        if state == "ended-before-request" and attempt is not None:
+            cleaned = cleaned_of(store, attempt["attempt_id"])
+            if cleaned is not None and cleaned["acted"]:
+                state = "ceased"        # this cancellation's own cleanup ended it (06A)
         settled = settled and state in SETTLED_STATES
+        if attempt is not None and axes is not None and axes["execution_runtime"] != "not-started" \
+                and state not in _NO_WORKER_STATES:
+            owed.append((dict(entry["stage"], attempt_id=attempt["attempt_id"]), axes))
+        elif attempt is not None and axes is not None and state == "fenced-unstarted":
+            # 06A r5 (H2): A CLAIMED ATTEMPT FENCED BEFORE IT STARTED has no container, but
+            # its custody, token and capacity are settled after the fence: checked the same way.
+            owed.append((dict(entry["stage"], attempt_id=attempt["attempt_id"], unstarted=True), axes))
         orders = [one for one in targets
                   if attempt is not None
                   and one["attempt_id"] == attempt["attempt_id"]]
@@ -608,6 +801,12 @@ def reported(record, targets, entries, *, observed_of, now):
             orders=[{"effect": one["effect"],
                      "operation_id": one["operation_id"],
                      "recorded_at": one["recorded_at"]} for one in orders]))
+    left = leftovers(store, record["job_id"], owed, facts_of=facts_of, integration_of=integration_of)
+    tried = tried_of(store, record["job_id"])
+    # 06A (H2): THE FINAL CHECK, from current facts on every read: the cleanup
+    # is done only when nothing is left; otherwise, once every target has
+    # been acted on, it needs attention and each leftover names its commands.
+    settled = settled and not left
     started = _instant(record["requested_at"])
     observed = _instant(now)
     if settled:
@@ -627,7 +826,9 @@ def reported(record, targets, entries, *, observed_of, now):
         elapsed_seconds=elapsed, shutdown=shutdown,
         targets=reported_targets,
         **({"observed_at": record["observed_at"]}
-           if "observed_at" in record else {}))
+           if "observed_at" in record else {}),
+        **({"cleanup": {"state": "done"}} if settled else
+           {"cleanup": {"state": "needs-attention" if tried else "pending", "leftovers": left}}))
 
 
 def observed_from(control, attempt_id):
@@ -645,7 +846,7 @@ def observed_from(control, attempt_id):
                                                       "cancellation")}
 
 
-def report(jobs, job_id, *, observed_of, now):
+def report(jobs, job_id, *, observed_of, now, facts_of=None):
     """One Job's cancellation report from a Job store handle, read-only.
 
     The Job rows are materialized under one read view and that view is
@@ -663,4 +864,36 @@ def report(jobs, job_id, *, observed_of, now):
     entries = [snapshot["owned"][row["stage_id"]]
                for row in snapshot["stages_by_job"][job_id]]
     return reported(record, snapshot["cancellation_targets"].get(job_id, []),
-                    entries, observed_of=observed_of, now=now)
+                    entries, observed_of=observed_of, now=now,
+                    store=jobs, facts_of=facts_of)
+
+
+CLEANUP_OUTSTANDING = "its cancellation cleanup is outstanding"
+
+
+def require_cleaned(store, job_id, control):
+    """I141 (owner ruling 2026-12-20): THE ONE GUARD. No receipt or effect that records a terminal
+    outcome for a CANCELLED Run -- completion, closure, integration, decline, DONE, finish or archive --
+    while its cancellation cleanup is outstanding (06A's final check: shutdown not `complete`).
+
+    Read as `admission_drain.run_states` judges it (`admission_drain.cancellation_report`, whose cleanup
+    facts are status's: `projection.cleanup_readers`, with the manager observation of `control`); a Run
+    with no cancellation passes. The refusal names
+    each leftover's supported commands (`run settle-attempt` for custody, token, capacity, ...) as data."""
+    from .admission_drain import cancellation_report, observer
+    from ..worker_manager.integration_retirement import _exit, _refusal
+    if fence_of(store, job_id) is None:
+        return
+    report = cancellation_report(store, job_id, observer(control))
+    if report is None or report["shutdown"] == "complete":
+        return
+    left = (report.get("cleanup") or {}).get("leftovers") or []
+    exits = [one for item in left for one in item["exits"]]
+    held = "; ".join("attempt " + item["attempt_id"] + " (" + item["phase"] + ") holds " + ", ".join(item["holds"]) for item in left)
+    raise _refusal("refused", "precondition",
+                   "Run " + job_id + " was cancelled and " + CLEANUP_OUTSTANDING + " (shutdown " + str(report["shutdown"])
+                   + ((": " + held) if held else "") + "); nothing that ends the Run is recorded until it is done. "
+                   + ("Run each printed command (`run settle-attempt` runs the cleanup again), then rerun"
+                      if exits else "The serving manager is still carrying the cancellation out; rerun once `job cancel-status` reports "
+                      "shutdown complete"),
+                   [_exit(one["label"], one["command"], one["text"], one.get("fill")) for one in exits])

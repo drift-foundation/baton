@@ -71,7 +71,7 @@ from baton_v12.worker_manager.attempts import TRANSITIONS
 from baton_v12.worker_manager import attempts
 from baton_v12.worker_manager import documents as manager_documents
 from baton_v12 import worker_response
-from baton_v12.worker_manager import attempt_logs, credentials, launch, oci
+from baton_v12.worker_manager import attempt_logs, credentials, launch, oci, temp_space
 from baton_v12.worker_manager import retain_manifest
 from baton_v12.worker_manager.oci import (LABEL_PREFIX, EnginePort,
                                           OciAdapter)
@@ -1513,14 +1513,15 @@ class Composition(Lifecycle):
             "/input", "/workspace", "/run/baton/credentials/registry",
             launch.LAUNCH_TARGET, attempt_logs.LOG_TARGET,
             worker_response.ROOT, oci.SCRATCH_TARGET,
-            oci.VERIFIER_TEMP_TARGET]), sorted(binds))
+            *oci.VERIFIER_TARGETS]), sorted(binds))
         scratch = scratch_fixture.delivered(self, self.attempt)
         self.assertEqual(
             [os.path.realpath(binds[target]["Source"]) for target in
-             (oci.SCRATCH_TARGET, oci.VERIFIER_TEMP_TARGET)],
-            [scratch, os.path.join(scratch, ".baton-verifier-tmp")])
+             (oci.SCRATCH_TARGET, *oci.VERIFIER_TARGETS)],
+            [scratch, *(os.path.join(scratch, one) for one in temp_space.VERIFIER_DIRECTORIES)])
         self.assertTrue(binds[oci.SCRATCH_TARGET]["RW"])
-        self.assertTrue(binds[oci.VERIFIER_TEMP_TARGET]["RW"])
+        for target in oci.VERIFIER_TARGETS:
+            self.assertTrue(binds[target]["RW"])
         self.assertFalse(binds["/input"]["RW"])
         self.assertTrue(binds[attempt_logs.LOG_TARGET]["RW"])
         self.assertTrue(binds[worker_response.ROOT]["RW"])
@@ -1571,8 +1572,8 @@ class Composition(Lifecycle):
                    # 05R: the attempt's delivered scratch and its verifier
                    # directory, and still nothing else.
                    scratch_fixture.delivered(self, self.attempt),
-                   os.path.join(scratch_fixture.delivered(self, self.attempt),
-                                ".baton-verifier-tmp")]
+                   *(os.path.join(scratch_fixture.delivered(self, self.attempt), one)
+                     for one in temp_space.VERIFIER_DIRECTORIES)]
         self.assertEqual(sorted(sources), sorted(allowed), sources)
         # NAMED EXPLICITLY, because "the list is short" is not the same
         # statement as "these exact things are not in it".

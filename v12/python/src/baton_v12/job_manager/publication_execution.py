@@ -2503,6 +2503,10 @@ def settle(store, seam, *, decision_id, now=None):
             answered = None
             if state['execution_runtime'] != 'destroyed' or state['cleanup'] not in ('complete', 'retained'):
                 _refuse('published runtime requires its ordinary completion cleanup before replacement settlement', category='runtime-observation', code='quiescence-unknown')
+        elif state["execution_runtime"] == "destroyed" and state["cleanup"] in ("complete", "retained"):
+            # 06A: A CANCELLED OR DEADLINE-ENDED WORKER IS ALREADY SETTLED by the serving
+            # manager's cleanup, from Docker's answer; the ending is not revisited.
+            answered = None
         else:
             answered = taken["runtime"].settle(
                 attempt_id,

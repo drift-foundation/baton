@@ -108,6 +108,9 @@ def entered(installed, root, given, stdin=b""):
     """Run the installed entry in a child that can import ONLY the image."""
     config = root / "guarded-roles.json"
     config.write_text(json.dumps(dict(given, root=str(root))))
+    from tests.manager import worker_temp
+    worker_temp.for_child(root, root / "storage" / "attempt-1" / "scratch",
+                          mounted=given.get("omitted") != "verifier-mount")
     return subprocess.run(
         [sys.executable, "-B", "-c", FIXTURE.read_text(), str(config)],
         cwd=installed, input=stdin, capture_output=True, timeout=180,

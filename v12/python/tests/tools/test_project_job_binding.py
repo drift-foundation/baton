@@ -384,6 +384,15 @@ class ProjectJobBinding(test_connected_creation.ConnectedCreationCase):
         stream = io.StringIO()
         self.assertEqual(job_manager.main(argv, stream=stream), 0)
         self.assertEqual(json.loads(stream.getvalue()), legacy["receipt"])
+        # J141: that repeat names `/1`, the template the receipt resolved from the configured default (07U requires
+        # one); naming any other template is a changed intent and is refused, the receipt untouched.
+        changed = self.argv(task=legacy["request"]["task"]["task_id"], statement=legacy["request"]["task"]["statement"],
+                            job_id=row["job_id"], template="implementation-review/2")
+        index = changed.index("--project")
+        del changed[index:index + 2]
+        with self.assertRaisesRegex(ContractRefusal, "already the creation of a DIFFERENT request"):
+            job_manager.main(changed, stream=io.StringIO())
+        self.assertEqual(creation.recorded_creation(store, legacy["request"]), (True, legacy["receipt"]))
         with Authority.open_readonly(self.owned["authority_store"]) as authority:
             self.assertIsNone(authority.work_project(row["work_id"]))
 

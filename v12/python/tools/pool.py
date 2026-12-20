@@ -212,6 +212,14 @@ def admitted(held, worker, principal):
                                launch_role=worker["role"])}
 
 
+def installed_worker(entry):
+    """`admitted`'s inverse: a configured entry as the install document names a worker (07Y; pool_policy), so a
+    repeat carries a worker `compose-worker --admit` put only into the deployment."""
+    from copy import deepcopy
+    return {"worker_id": entry["worker_id"], "role": entry["role"], "participant": entry["deployment"]["participant"],
+            "deployment": deepcopy(entry["deployment"])}
+
+
 # -- the generation the scheduler will mint -----------------------------------
 
 
@@ -622,10 +630,9 @@ def _task_artifact(place):
     return raw, held["task_id"]
 
 
-# THE DEFAULT TEMPLATE, and the one every instance composed before W385331
-# was composed for; the role declaration the role-instructions identity is
-# bound to is read from the SELECTED template, which is this one unless
-# `--template` names another this build carries.
+# THE TEMPLATE every worker composed before 07U was composed for (`composed_for`). It is NO DEFAULT (owner ruling
+# 2026-12-19): every composition names its template (`composed` refuses one naming none); the role declaration
+# the role-instructions identity is bound to is read from the SELECTED template.
 TEMPLATE_VERSION = "baton.v12.job-template.implementation-review/1"
 
 
@@ -820,16 +827,18 @@ def composed(held, *, worker_id, role, participant, image_reference,
              credentials, workspace_group, task_document, record_path,
              checkout=None, work_id=None, runtime_uid=None, now=None,
              verifier_layout=None, legacy_layout=False,
-             template_version=TEMPLATE_VERSION, provider_selection=None, resource_bounds=None,
-             inherit_policy_selection=True, record_root="baton-repository"):
+             template_version=None, provider_selection=None, resource_bounds=None,
+             inherit_policy_selection=True, record_root="baton-repository", record_binding=None):
     """One worker document for the instance `held` describes. READS ONLY.
 
     `template_version` SELECTS THE TEMPLATE THE WORKER IS COMPOSED FOR
     (W385331, M385374): its role declaration binds `role_instructions_digest`
-    and, for a handoff-capable template, the declared outputs. Omitted, it is
-    `TEMPLATE_VERSION` and the document is byte for byte what this verb has
-    always written; a version this build does not carry refuses before
-    anything is composed.
+    and, for a handoff-capable template, the declared outputs. It is REQUIRED
+    (07U, owner ruling 2026-12-19: no default anywhere): omitted, the
+    composition refuses naming `--template` (every role but publication, which
+    composes for none); a version this build does not carry refuses before
+    anything is composed. `record_binding`, given, is the proved binding a
+    configured worker already records (07U: its in-place rebuild keeps it).
 
     Every member the instance binds is derived from the instance; every
     deployment fact is this build's own (`next_run_bindings`); what the
@@ -900,12 +909,19 @@ def composed(held, *, worker_id, role, participant, image_reference,
                               "changed.")
     layout = _layout_selection(verifier_layout, legacy_layout)
     from baton_v12.job_manager import research, role_contract
-    # 06D: the one check first, so a role guard never hides its complete template.
-    next_run_bindings.provider_choice(role, provider_selection, PoolRefusal)
+    # 06D: the one check first, so a role guard never hides its complete template; 07U: one refusal names
+    # every missing flag, the template's too, so the command it carries runs once filled.
+    try:
+        next_run_bindings.provider_choice(role, provider_selection, PoolRefusal)
+    except PoolRefusal as refusal:
+        if template_version is None and getattr(refusal, "missing", None):
+            refusal.missing = [*refusal.missing, "template"]
+        raise
+    template_version = named_template(template_version)
     if role == "design" and (provider_selection is None or template_version != role_contract.DESIGN_TEMPLATE_2):
         raise PoolRefusal("a designer requires an explicit provider selection and design-code/2 template")
     if role == "research":
-        if template_version not in (TEMPLATE_VERSION, research.TEMPLATE):
+        if template_version != research.TEMPLATE:
             raise PoolRefusal("a research worker requires the report-only research template")
         if not provider_selection or provider_selection.get("provider") != "claude":
             raise PoolRefusal("a research worker requires an explicit Claude model selection")
@@ -926,7 +942,7 @@ def composed(held, *, worker_id, role, participant, image_reference,
     work = work_id or held.get("job_work_id") or (held["authority_uuid"][:8]
                                                  + "-W1")
     raw, task_id = _task_artifact(task_document)
-    record = _record_binding(record_path, checkout, record_root)
+    record = record_binding or _record_binding(record_path, checkout, record_root)
     limits = execution_limits.resolved(None)["boundaries"]
     try:
         identities = next_run_bindings.deployment_identities(
@@ -1440,33 +1456,99 @@ def generated(verb, recorded):
     return words
 
 
+def recorded_composition(worker):
+    """07U: the `composed` operands a worker's own document records -- every selection it was composed with, its
+    template aside, its proved record binding included (whichever checkout it was read from) -- so `pool add-worker
+    W --template T` recomposes it in place for T with nothing else changed."""
+    held = worker.get("deployment") or {}
+    contract = held.get("provider_contract") or {}
+    bounds, manifest = held.get("resource_bounds") or {}, held.get("input_manifest") or {}
+    record = manifest.get("record_binding") or {}
+    return dict(worker_id=worker.get("worker_id"), role=worker.get("role"), participant=worker.get("participant"),
+                image_reference=(contract.get("runtime_profile") or {}).get("image_reference"),
+                image_digest=held.get("image_digest"), cli_build=(contract.get("selection") or {}).get("cli_build"),
+                network=held.get("network"), credential_sources=held.get("credential_sources"),
+                credentials=[slot + ("=" + str(one.get("provider")) + ":" + str(one.get("reference")) if type(one) is dict else "")
+                             for slot, one in sorted((held.get("credential_profile") or {}).items())],
+                workspace_group=held.get("workspace_group"), task_document=held.get("task_document"),
+                record_path=record.get("path"), record_root=record.get("root") or "baton-repository",
+                record_binding=dict(record) or None,
+                work_id=(manifest.get("work_ref") or {}).get("work_id"),
+                runtime_uid=(contract.get("runtime_profile") or {}).get("runtime_uid"),
+                verifier_layout=held.get("verifier_layout") or None, legacy_layout=not held.get("verifier_layout"),
+                provider_selection=contract.get("selection"),
+                resource_bounds={key: bounds[key] for key in ("cpu_millis", "memory_bytes") if key in bounds} or None)
+
+
 def recompose_template(worker, deployment, selector=None):
     """06D: THE ONE repair of a worker naming no reasoning level: `pool
     compose-worker` generated from the flags it requires and the operands
     the worker's document records, plus `--reasoning-level <level>`; then
     the worker is replaced (remove-worker, add-worker --worker), generated
     the same way."""
-    held = worker.get("deployment") or {}
-    chosen = (held.get("provider_contract") or {}).get("selection") or {}
-    bounds, manifest = held.get("resource_bounds") or {}, held.get("input_manifest") or {}
-    recorded = {"deployment": deployment, "worker_id": worker.get("worker_id"), "role": worker.get("role"),
-                "participant": worker.get("participant"), "image_reference": None, "image_digest": held.get("image_digest"),
+    from baton_v12.job_manager import templates
+    held = recorded_composition(worker)
+    chosen = held["provider_selection"] or {}
+    short = templates.short_name(composed_for(worker))
+    recorded = {"deployment": deployment, "worker_id": held["worker_id"], "role": held["role"],
+                "participant": held["participant"], "image_reference": None, "image_digest": held["image_digest"],
                 **{key: chosen.get(key) for key in ("cli_build", "provider", "requested_model", "reported_identity")},
                 **({"service_tier": chosen["service_tier"]} if "service_tier" in chosen else {}),
-                "network": held.get("network"), "credential_sources": held.get("credential_sources"),
-                "credential": [slot + ("=" + str(one.get("provider")) + ":" + str(one.get("reference")) if type(one) is dict else "")
-                               for slot, one in sorted((held.get("credential_profile") or {}).items())] or [None],
-                **{key: bounds[key] for key in ("cpu_millis", "memory_bytes") if key in bounds},
-                "workspace_group": held.get("workspace_group"), "task_document": held.get("task_document"),
-                "record": (manifest.get("record_binding") or {}).get("path"), "checkout": None,
-                "work_id": (manifest.get("work_ref") or {}).get("work_id"), "template": _template_of(worker),
-                **({"verifier_layout": None} if held.get("verifier_layout") else {"legacy_verifier_layout": True})}
+                "network": held["network"], "credential_sources": held["credential_sources"],
+                "credential": held["credentials"] or [None], **(held["resource_bounds"] or {}),
+                "workspace_group": held["workspace_group"], "task_document": held["task_document"],
+                "record": held["record_path"], "checkout": None, "work_id": held["work_id"], "template": short,
+                **({"verifier_layout": None} if held["verifier_layout"] else {"legacy_verifier_layout": True})}
     command, fill = template(generated(VERB_COMPOSE, recorded), ["--reasoning-level", "<level>"])
-    again = {"worker_id": worker.get("worker_id"), "instance": selector, "worker": "<into>"}
+    again = {"worker_id": worker.get("worker_id"), "instance": selector, "worker": "<into>", "template": short}
     replace = [shlex.join(template(generated(verb, dict(again, request_id="<" + step + "-request-id>")))[0])
                for verb, step in (("remove-worker", "remove"), (VERB, "add"))]
     return {"label": "recompose", "command": command, "fill": fill,
             "text": "compose it again naming its level, then replace it: `" + "` and `".join(replace) + "`"}
+
+
+def add_worker_words(role, selector="<instance.json>", template="<template>"):
+    """THE ONE `pool add-worker` command adding a new worker of `role` (implementation or review; any other role:
+    a precomposed `--worker <document>`), each operand the operator chooses a placeholder -- 07U: its template too,
+    the Job's own when known."""
+    from baton_v12.job_manager import templates
+    chosen = (["--role", role, "--account", "<account>", "--model", "<model>", "--reasoning-level", "<level>",
+               "--reported-identity", "<identity>"] if role in ("implementation", "review") else ["--worker", "<document>"])
+    return ["pool", VERB, "<worker-id>", "--instance", str(selector), "--request-id", "<new-uuid>", *chosen,
+            "--template", templates.short_name(template)]
+
+
+def named_template(name):
+    """07U (owner ruling 2026-12-19): THE ONE check that a worker composition names its job template -- there is no
+    default. The exact version `--template` names (`templates.version_named`), or the refusal naming the flag,
+    which `main` completes into the same command plus `--template <template>`."""
+    from baton_v12.job_manager import templates
+    if name is None:
+        refusal = PoolRefusal("a worker names the job template it is composed for with --template, e.g. "
+                              "implementation-review/4 (this build carries " + ", ".join(
+                                  templates.short_name(one) for one in sorted(templates.TEMPLATES))
+                              + "); there is no default. Nothing was changed.")
+        refusal.missing = ["template"]
+        raise refusal
+    return templates.version_named(name)
+
+
+def composed_for(worker):
+    """07U: THE ONE legacy-template fallback. The job template a configured worker was composed for
+    (`_template_of`); a worker whose document binds none of this build's templates -- every earlier release's
+    `pool add-worker` worker -- was composed for `TEMPLATE_VERSION`."""
+    return _template_of(worker) or TEMPLATE_VERSION
+
+
+def rebuild_exit(worker_id, selector, version):
+    """07U: THE ONE rebuild command, as an exit carried as data: `pool add-worker W --template T` on a configured
+    worker W recomposes it in place for T (`pool_apply._rebuilt`); its request id is the one word to fill."""
+    from baton_v12.job_manager import templates
+    from baton_v12.worker_manager.integration_retirement import _exit
+    short = templates.short_name(version)
+    command, fill = template(["pool", VERB, worker_id, "--instance", str(selector), "--request-id", "<new-uuid>",
+                              "--template", short])
+    return _exit("Rebuild " + worker_id, command, "rebuild " + worker_id + " in place for " + short, fill)
 
 
 def _template_of(worker):
@@ -1571,8 +1653,9 @@ def command_line():
     adding.add_argument("--workspace-group", default=None, metavar="G",
                         help="the workspace group name or id; required for the first worker, remembered afterwards")
     adding.add_argument("--verification", default=None, metavar="CMD",
-                        help="the default verification command; the first worker writes the instance's task "
-                             "document from it")
+                        help="the instance's default verification command, as ONE string split like a shell line "
+                             "(e.g. 'sh tests/verify.sh'; `job create --verification` instead takes one word per flag); "
+                             "the first worker writes the instance's task document from it")
     adding.add_argument("--model", default=None, help="the selected model (required; the model catalog gives its vendor, family and cost tier)")
     adding.add_argument("--reported-identity", default=None,
                         help="the exact identity the provider reports for --model")
@@ -1592,6 +1675,10 @@ def command_line():
     adding.add_argument("--checkout", default=None, help="the checkout --record is read from")
     adding.add_argument("--worker", default=None, metavar="DOC",
                         help="add this precomposed worker document (from compose-worker) instead of composing one")
+    adding.add_argument("--template", default=None, metavar="T",
+                        help="required (07U): the job template the worker is composed for, e.g. implementation-review/4; "
+                             "naming a configured worker W with only --template rebuilds it in place for T from its own "
+                             "recorded selections (network, image, layout, participant, account, model, record kept)")
     removing = verbs.add_parser(
         "remove-worker", help="drop one worker from the instance's install-inputs.json and apply it with the "
                               "bootstrap repeat; refused while a live Run pins it; a stopped instance only",
@@ -1626,6 +1713,16 @@ def command_line():
     sizing.add_argument("--instance", required=True, metavar="I", help="the instance's instance.json")
     sizing.add_argument("--bytes", required=True, type=int, metavar="N",
                         help="the temp space in bytes, from " + str(temp_space.MIN_BYTES) + " up")
+    # 07Y: the instance's default verification (its installed task document).
+    verifying = verbs.add_parser(
+        "set-verification",
+        help="print the instance's default verification command, or change it to CMD (one string split like a "
+             "shell line); Jobs created afterwards use it, Jobs created earlier keep theirs; a change is applied "
+             "with the bootstrap repeat, so a stopped instance only",
+        usage="%(prog)s --instance I [CMD]")
+    verifying.add_argument("verification", nargs="?", default=None, metavar="CMD",
+                           help="the new default, e.g. 'sh tests/verify.sh'; omit it to print the current one")
+    verifying.add_argument("--instance", required=True, metavar="I", help="the instance's instance.json")
     from tools import worker_image_upgrade, pool_policy, worker_image_install
     pool_policy.arguments(verbs)
     worker_image_upgrade.arguments(verbs)
@@ -1699,16 +1796,17 @@ def command_line():
     composing.add_argument("--work-id", default=None,
                            help="the Job this worker serves; omitted, the "
                                 "instance's own Job")
-    composing.add_argument("--template", default=TEMPLATE_VERSION,
-                           metavar="VERSION",
-                           help="the job template this worker is composed "
-                                "for: its role declaration binds the "
-                                "role-instructions identity and, for a "
-                                "handoff-capable template, the declared "
-                                "outputs (W385331). Omitted, "
-                                + TEMPLATE_VERSION + ", byte for byte what "
-                                "this verb has always written; a version "
-                                "this build does not carry is refused")
+    composing.add_argument("--template", default=None,
+                           metavar="T",
+                           help="required (07U; not for a publication "
+                                "worker): the job template this worker is "
+                                "composed for, e.g. implementation-review/4 "
+                                "or its exact version; its role declaration "
+                                "binds the role-instructions identity and, "
+                                "for a handoff-capable template, the "
+                                "declared outputs (W385331). There is no "
+                                "default; a version this build does not "
+                                "carry is refused")
     composing.add_argument("--no-inherit-policy-selection", action="store_true",
                            help="do not carry over the execution-policy selection and policy of the worker "
                                 "this deployment already configures under --worker-id")
@@ -1757,10 +1855,11 @@ def main(argv=None, *, stream=None, runner=None):
         if taken.verb in (VERB, "remove-worker"):
             from tools import pool_apply
             # 05Q: an unset --reasoning-level is no operand, so a request
-            # receipt written before the option existed still replays.
+            # receipt written before the option existed still replays; 07U:
+            # nor is an unset --template (a receipt from before it existed).
             selection = {name: value for name, value in sorted(vars(taken).items())
                          if name not in ("request_id", "instance")
-                         and not (name == "reasoning_level" and value is None)}
+                         and not (name in ("reasoning_level", "template") and value is None)}
             if taken.verb == VERB:
                 perform = lambda said: pool_apply.add_worker(taken.instance, taken.worker_id, taken, stream=said,
                                                              runner=runner)
@@ -1785,6 +1884,11 @@ def main(argv=None, *, stream=None, runner=None):
             print("temp-space " + str(taken.bytes) + " bytes for every worker attempt from the next one ("
                   + place + ")", file=stream)
             return 0
+        if taken.verb == "set-verification":
+            from tools import pool_apply
+            if taken.verification is None:
+                return pool_apply.show_verification(taken.instance, stream=stream)
+            return pool_apply.set_verification(taken.instance, taken.verification, stream=stream, runner=runner)
         if taken.verb == "transition-policy":
             return pool_policy.run(taken, stream)
         if taken.verb == "upgrade-image":
@@ -1804,6 +1908,7 @@ def main(argv=None, *, stream=None, runner=None):
                     "publication role has no provider to name them for. "
                     "Nothing was changed.")
         if taken.verb == VERB_COMPOSE:
+            from baton_v12.job_manager import templates
             compose(taken.deployment, into=taken.into, stream=stream,
                     admit_into_pool=taken.admit, worker_id=taken.worker_id,
                     role=taken.role, participant=taken.participant,
@@ -1823,7 +1928,7 @@ def main(argv=None, *, stream=None, runner=None):
                     workspace_group=taken.workspace_group,
                     task_document=taken.task_document,
                     record_path=taken.record, checkout=taken.checkout,
-                    work_id=taken.work_id, template_version=taken.template,
+                    work_id=taken.work_id, template_version=templates.version_named(taken.template),
                     verifier_layout=(
                         None if taken.verifier_layout is None else
                         _read(taken.verifier_layout, _MAX_MARKER_BYTES,
@@ -1840,7 +1945,8 @@ def main(argv=None, *, stream=None, runner=None):
             adding = taken.verb == VERB
             flag = {"provider": ("--account", "<account>") if adding else ("--provider", "<provider>"),
                     "identity": ("--reported-identity", "<identity>"),
-                    "model": ("--model" if adding else "--requested-model", "<model>"), "level": ("--reasoning-level", "<level>")}
+                    "model": ("--model" if adding else "--requested-model", "<model>"), "level": ("--reasoning-level", "<level>"),
+                    "template": ("--template", "<template>")}
             command, fill = template(["pool", *(sys.argv[1:] if argv is None else argv)],
                                      [word for one in missing for word in flag[one]])
             refusal.exits = [{"label": "complete", "command": command, "fill": fill,

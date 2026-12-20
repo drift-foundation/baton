@@ -8,8 +8,8 @@ the adapter finds is exactly what the caller delivered with the manager's own
 `temp_space.deliver`, less the one part `omitted` names.
 
 LABELLED SIMULATIONS, the same two `claude_foreground.py` uses: the verifier's
-bind is one synthetic mount-table line (an unprivileged test cannot mount), and
-only that path's ancestor proof is stood down. The provider is a scripted child
+binds are synthetic mount-table lines (an unprivileged test cannot mount), and
+only those paths' ancestor proofs are stood down. The provider is a scripted child
 at the adapter's own process seam. Nothing here is live-provider proof.
 
 GIT IS REAL. The integration's revision read is the workload's own
@@ -26,26 +26,16 @@ from pathlib import Path
 def delivered(root, omitted):
     """Point the adapter at the caller's delivery, less `omitted`."""
     import claude_agent
+    import runpy
     agent = claude_agent.ClaudeAgent
     agent.LAYOUT_DOCUMENT = str(root / 'absent-layout-selection')
     agent.LAYOUT_MARKER = str(root / 'absent-layout-marker')
     claude_agent.CREDENTIAL_ROOT = str(root / 'credentials')
     claude_agent.worker_response.ROOT = str(root / 'response')
     claude_agent.worker_response.PATH = str(root / 'response/response.json')
-    scratch = (root / 'storage').resolve() / 'attempt-1' / 'scratch'
-    verifier = scratch / '.baton-verifier-tmp'
-    if omitted == 'document':
-        (scratch / '.baton-temp-space.json').unlink()
-    claude_agent.TEMP_DISK_ROOT = str(root / 'no-scratch') if omitted == 'scratch' else str(scratch)
-    claude_agent.VERIFIER_TEMP_TARGET = str(verifier)
-    table = root / 'mountinfo'
-    table.write_text(Path('/proc/self/mountinfo').read_text()
-                     + ('' if omitted == 'verifier-mount' else
-                        '999999 1 0:999 / %s rw,relatime shared:1 - ext4 /dev/simulated rw\n' % verifier))
-    agent.MOUNTINFO = str(table)
-    proved = agent._proved_ancestors
-    agent._proved_ancestors = (
-        lambda self, place, facts: None if place == str(verifier) else proved(self, place, facts))
+    # 07X: the delivery's one interpreter, copied here by the parent harness
+    # (`tests.manager.worker_temp.for_child`).
+    runpy.run_path(str(root / 'verifier_roots_child.py'))['install'](claude_agent, root, omitted)
     return claude_agent
 
 

@@ -649,9 +649,10 @@ class JobRowsReferenceTheirRuns(TestCase):
             self.assertIs(work_views.run_document(document, row['acting_run']), run)
             from tools import job_observation
             self.assertIs(job_observation.referenced_run(document, row['acting_run']), run)
-        # The shared view resolves the reference: completed stages read READY, not UNCERTAIN.
+        # The shared view resolves the reference: completed stages read ALL PHASES COMPLETE (07F: the TUI's
+        # word), not UNKNOWN.
         from tools import job_observation
-        self.assertEqual({row['run_word'] for row in job_observation.project_jobs(document)['job_rows']}, {'READY'})
+        self.assertEqual({row['run_word'] for row in job_observation.project_jobs(document)['job_rows']}, {job_observation.ALL_PHASES_COMPLETE})
 
     def test_rows_grow_linearly_with_their_own_jobs_and_stay_under_the_tui_bound(self):
         small = self.size(self.document(20, 4)['job_rows'])

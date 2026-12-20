@@ -365,6 +365,14 @@ def _sweep(store, operations, *, now, recovered, attach):
     # projection's own `allocation_state`, `released_at` and `release_reason`,
     # which is what a status document carries.
     final = projection.stage_states(store, operations)
+    # 06A: AND EVERY CANCELLED OR DEADLINE-ENDED ATTEMPT IS CLEANED UP FROM DOCKER'S
+    # ANSWER, LAST, after every owner above has read what it needs from a
+    # stopped worker (the publication pass reads its exchange terminal) and
+    # before the capacity is settled from what this tick leaves.
+    cleaned = _clean_up_cancelled(store, operations, final, {})
+    if cleaned:
+        cancelled = list(cancelled) + cleaned
+        final = projection.stage_states(store, operations)
     scheduler.reconcile_allocations(store, final)
     manual_execution.collect_freezes(store, operations, now)
     manual_execution.finish(store, operations, final)
@@ -1409,6 +1417,63 @@ def _cancel(store, operations, held):
             stage_id=stage_id, episode=attempt["episode"],
             attempt_id=attempt["attempt_id"], effect=effect, outcome=outcome,
             **({} if detail is None else {"detail": detail})))
+    return acted
+
+
+# 06A (owner rules 2026-12-17/19): "job cancel cleans up"; "Docker is the source of truth".
+CLEAN_UP = "clean-up"
+
+
+def _clean_up_cancelled(store, operations, held, reasons):
+    """06A (H1): EVERY TICK, EVERY CANCELLED OR DEADLINE-ENDED ATTEMPT: THE CLEANUP, IN ORDER.
+
+    The owner (`clean_up_cancelled`) finds the attempt's containers by its
+    Docker labels, stops and removes them by id, returns its custody and
+    workspace token, releases its lease or target entry and its capacity.
+    Anything it cannot finish (Docker unavailable, an apply held for
+    inspection or awaiting its publication's own recovery) is `pending` and
+    tried again next tick; status reads what is left from current facts
+    (`cancellation.leftovers`) and prints the supported command for each.
+    A `released` answer is journalled only so later ticks stop asking
+    Docker about the attempt; `run settle-attempt` runs the same cleanup
+    again whatever is recorded. None: the attempt never asked Docker for
+    anything, and the pre-attach owners above settle it.
+    """
+    clean = getattr(operations, "clean_up_cancelled", None)
+    if clean is None:
+        return []
+    acted, tried = [], set()
+    for stage_id in sorted(held):
+        entry = held[stage_id]
+        record, attempt = entry.get("cancellation"), entry.get("attempt")
+        if record is None or attempt is None:
+            continue
+        job_id = attempt["job_id"]
+        if job_id not in tried:
+            # FIRST: from here a crash mid-sequence leaves the Run needing attention, never cleaned up.
+            cancellation.record_tried(store, job_id)
+            tried.add(job_id)
+        if cancellation.cleaned_of(store, attempt["attempt_id"]) is not None:
+            continue
+        if job_id not in reasons:
+            reasons[job_id] = cancellation.order_reason(store, job_id, record)
+        detail = None
+        try:
+            answer = clean(attempt, entry.get("job"), reason=reasons[job_id])
+        except ContractRefusal as refusal:
+            outcome, detail = ("refused" if refusal.durable else "pending"), _reason(refusal)
+        else:
+            if answer is None:
+                continue
+            outcome = answer["state"]
+            if outcome in cancellation.CLEANED_STATES:
+                cancellation.record_cleaned(store, job_id=job_id, attempt_id=attempt["attempt_id"], state=outcome,
+                                            acted=answer.get("acted") is True)
+            elif answer.get("why"):
+                detail = {"category": "runtime-observation", "code": "cleanup-pending", "message": answer["why"]}
+        acted.append(documents.stage_cancellation(
+            stage_id=stage_id, episode=attempt["episode"], attempt_id=attempt["attempt_id"],
+            effect=CLEAN_UP, outcome=outcome, **({} if detail is None else {"detail": detail})))
     return acted
 
 

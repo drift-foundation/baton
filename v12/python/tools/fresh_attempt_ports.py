@@ -569,12 +569,9 @@ class DeploymentBinding:
                              os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX)
-            if not runtime_upgrade and (self._root / "runtime-upgrade.json").exists():
-                raise BindingRefusal("finish the pending runtime upgrade before publishing configuration")
-            if not policy_transition and (self._root / "pool-policy-transition.json").exists():
-                raise BindingRefusal("retry the pending pool transition-policy before publishing configuration")
-            if not image_upgrade and (self._root / "worker-image-upgrade.json").exists():
-                raise BindingRefusal("retry the pending pool upgrade-image before publishing configuration")
+            for skipped, kind in ((runtime_upgrade, "runtime"), (policy_transition, "policy"), (image_upgrade, "image")):
+                if not skipped and (self._root / _PENDING[kind][0]).exists():
+                    raise pending_refusal(self._root, kind)
             yield
         finally:
             os.close(descriptor)
@@ -659,6 +656,25 @@ class DeploymentBinding:
                 f"there is nothing for a fresh attempt to be derived from")
         return document, jobs, prior
 
+    def declare_base(self, commit, before=lambda: None):
+        """07S (owner ruling 2026-12-19): the instance's own declared base becomes `commit`.
+
+        The instance's base lives in ONE place, its install document's `line_declared_base` and
+        `canonical_target_id` (`bootstrap.INSTANCE_SOURCE`, set together, as `bootstrap.declared_base`
+        derives them at install); the emitted `/2` configuration carries bases only inside Job
+        bindings, so a serving manager's configuration is unchanged and no stop is needed. Under the
+        one writer lock, so a creation binding a Job meanwhile reads the old base or the new one,
+        never half of each. `before` (the caller's effects) runs inside the lock, after every refusal
+        this can give. Bound Jobs keep their own bases. True when the document changed."""
+        with self._publishing():
+            document = self._install()
+            declared = dict(document, line_declared_base=commit, canonical_target_id=commit)
+            before()
+            if declared == document:
+                return False
+            self._publish_install(declared)
+            return True
+
     def _publish_install(self, document):
         """Keep the input document and the emitted configuration in step.
 
@@ -680,6 +696,10 @@ class DeploymentBinding:
         try:
             temporary.write_text(json.dumps(document, indent=2,
                                             sort_keys=True) + "\n")
+            # 07S round 4: THE MODE IS SET BEFORE THE RENAME, from the file it replaces (or the owner file
+            # mode), never the caller's umask -- a group-writable result is refused by every owner command.
+            from tools import bootstrap
+            bootstrap.owner_file(str(temporary), like=str(place))
             temporary.replace(place)
         finally:
             if temporary.exists():
@@ -810,3 +830,42 @@ class DeploymentBinding:
             # reports what the scheduler found rather than re-wording it.
             return []
         return [one["worker_id"] for one in compatible]
+
+
+# 07Y: THE PENDING UPGRADES THAT HOLD CONFIGURATION PUBLICATION, each with what its refusal says and the command that
+# finishes it, built from the operands its intent recorded (`pool.template`; a placeholder only where none was).
+_PENDING = {"runtime": ("runtime-upgrade.json", "finish the pending runtime upgrade before publishing configuration"),
+            "policy": ("pool-policy-transition.json",
+                       "retry the pending pool transition-policy before publishing configuration"),
+            "image": ("worker-image-upgrade.json", "retry the pending pool upgrade-image before publishing configuration")}
+
+
+def pending_refusal(root, kind):
+    """The guard's refusal for one pending upgrade, carrying its retry as an argv exit."""
+    from baton_v12.worker_manager.integration_retirement import _exit
+    from tools import instance, pool
+    name, said = _PENDING[kind]
+    try:
+        intent = json.loads((Path(root) / name).read_bytes())
+    except (OSError, ValueError):
+        intent = {}
+    chosen = (intent.get("selection") if type(intent) is dict else None) or {}
+    selector = instance.layout(str(root))["instance"]
+    if kind == "image":
+        words = ["pool", "upgrade-image", "--instance", selector] + [
+            word for flag, key in (("--worker-id", "worker"), ("--from-image", "from_image"), ("--image", "image"),
+                                   ("--cli-build", "cli_build"), ("--source", "source"))
+            for word in (flag, chosen.get(key) or "<" + flag[2:] + ">")]
+    elif kind == "policy":
+        words = ["pool", "transition-policy", "--instance", selector, "--request-id",
+                 chosen.get("operation") or "<request-id>", "--expected-configuration",
+                 chosen.get("expected_configuration") or "<expected-configuration>"]
+    else:
+        # The intent records the runtime's digest, not where its directory is, nor the selection file's path.
+        words = ["upgrade", "--instance", selector, "--distro", "<distro>"] + (
+            ["--worker-images", "<worker-images.json>"] if type(intent) is dict and intent.get("workers") else [])
+    command, fill = pool.template(words)
+    refusal = BindingRefusal(said)
+    refusal.exits = [_exit("retry", command, "finish the pending " + {"runtime": "runtime upgrade", "policy":
+                     "policy transition", "image": "image upgrade"}[kind] + " with its recorded operands", fill)]
+    return refusal

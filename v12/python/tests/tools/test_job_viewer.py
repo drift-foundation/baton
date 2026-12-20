@@ -68,6 +68,8 @@ def mine(listed):
     """
     held = []
     for one in listed:
+        if one.endswith("; admission evidence missing"):
+            continue  # 07F: the Run's own UNKNOWN reason line, not a stage row
         if one.startswith("  ") and "implementation" in one and not held:
             held.append(one)
         elif held and one.startswith("      "):

@@ -1351,13 +1351,19 @@ class EveryGeneratedCommandQuotesItsOperands(unittest.TestCase):
                 self.parsed("bootstrap.operating_instructions", line.strip(), *[places[key] for key in (
                     "destination", "justfile", "command", "instance") if places[key] in shlex.split(line, comments=True)])
         self.assertEqual(sum(places[key] in shlex.split(line, comments=True) for line in bootstrap.operating_instructions(places)
-                             for key in ("destination", "justfile", "command", "instance")), 4)
+                             for key in ("destination", "justfile", "command", "instance")), 2)       # 07R: start, status
+        for line in bootstrap.operating_instructions(places, "release"):
+            self.parsed("bootstrap.operating_instructions", line.strip(), places["command"], places["instance"])
         for line in bootstrap.commands(dict(places, job_store=hostile + "/jobs", control_store=hostile + "/control",
                                             configuration=hostile + "/c.json"), {"authority_uuid": "u $(touch $PWNED)"}).splitlines():
             self.parsed("bootstrap.commands", line)
             self.assertIn("$(touch $PWNED)", shlex.split(line)[1])
         source = (Path(replace_run.__file__)).read_text()
-        self.assertIn('"waiting: restart the stack (`just --justfile " + shlex.quote(places["justfile"])', source)
+        self.assertIn('"waiting: restart the stack (`" + instance.lifecycle(places, "stop"', source)
+        for channel in ("dev", "release"):                    # 07R: the one line, by channel
+            for verb in ("start", "stop", "status"):
+                self.parsed("instance.lifecycle", instance.lifecycle(places, verb, channel),
+                            places["justfile"] if channel == "dev" else places["command"])
         # 5. THE DEPLOYED JUSTFILE, written into the hostile directory and RUN through `just`: its comments' two
         #    commands, and each recipe with a stand-in command that records its arguments.
         text = bootstrap.deployed_justfile(places)

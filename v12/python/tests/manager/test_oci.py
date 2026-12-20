@@ -242,7 +242,8 @@ class TheVectorsAreClosedAndOrdered(Configured):
                 # carries (the attempt scratch and the verifier's temp), which
                 # are asserted exactly; the rest is still the 51.
                 # Job 063: 56 and 52 with Docker's own `--init`.
-                self.assertEqual(len(argv), 56)
+                # 07X: 62, with the verifier's HOME, cache and bytecode binds.
+                self.assertEqual(len(argv), 62)
                 self.assertEqual(len(scratch_fixture.without(argv)), 52)
                 self.assertEqual(
                     len([one for one in argv if one == "--tmpfs"]),
@@ -2501,8 +2502,10 @@ class TheScratchDeliveryIsOneWritableDiskBind(Configured):
         self._scratch = tempfile.TemporaryDirectory(prefix="v12-scratch-")
         self.addCleanup(self._scratch.cleanup)
         self.place = self._scratch.name
-        # 05J: the delivery makes the verifier's directory before any start.
-        os.mkdir(os.path.join(self.place, ".baton-verifier-tmp"), 0o700)
+        # 05J/07X: the delivery makes the verifier's directories before any start.
+        from baton_v12.worker_manager import temp_space
+        for directory in temp_space.VERIFIER_DIRECTORIES:
+            os.mkdir(os.path.join(self.place, directory), 0o700)
 
     def vector(self, **overrides):
         options = dict(image_digest=IMAGE, labels=LABELS,

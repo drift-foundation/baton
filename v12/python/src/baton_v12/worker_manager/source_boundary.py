@@ -143,6 +143,13 @@ SHARED_MEMORY_BYTES = 16 * 1024 * 1024
 # mounts; no mutable ancestor" -- so `/run` and `/run/baton-verifier` are
 # image scaffolding, and the worker proves that rather than trusting it.
 VERIFIER_PARENT = "/run/baton-verifier"
+# 07X: THESE ROOTS ARE MOUNTED AND PROVED BUT BACK NO VARIABLE. The worker
+# points TMPDIR (05J), HOME, XDG_CACHE_HOME and PYTHONPYCACHEPREFIX at the
+# manager's disk binds of the attempt's `pool temp-space` instead
+# (`temp_space.VERIFIER_DIRECTORIES` at `oci.VERIFIER_TARGETS`): 4 MiB filled
+# at once under a pip or npm cache. They stay because the image marker's
+# layout digest binds exactly this table, so dropping them would refuse every
+# built image; retiring them is a separate image-and-marker change.
 # name -> (target, bytes). The NAME is the verifier environment's own
 # vocabulary, so the manager and the worker cannot disagree about which root
 # is which; `claude_agent` reads these names and never invents one.

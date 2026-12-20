@@ -2964,10 +2964,33 @@ attempt names no runtime, you can end the Job:
 baton-v12-stack job cancel JOB --reason "why" --instance /absolute/instance.json
 ```
 
-That stops no preparation worker that may still exist and releases no held
-integration capacity; look for the worker on the host under the attempt the
-phase's reason names. If its apply names a runtime, keep the manager serving:
-the next tick asks Docker about it and a running apply goes on.
+The serving manager then cleans up (Job 06A) on its next tick: for each
+attempt of the Run it finds the containers by the attempt's Docker label,
+stops and removes them by id, returns the attempt's workspace custody,
+releases its target lease or entry and its integration capacity. It never
+undoes a publication: an apply whose target already carries its publication
+is settled by the integration's own recovery. `job status` reads the result
+from current facts: `CANCELLED` once nothing is held, or `CANCELLED -- cleanup
+needs attention` with, per leftover, the exact commands that clear it:
+
+```sh
+docker ps --all --no-trunc --filter label=baton.v12.runtime_attempt_id=ATTEMPT --format '{{.ID}}'
+docker rm --force CONTAINER_ID
+baton-v12-stack run settle-attempt RUN --phase PHASE --attempt ATTEMPT --request-id ID --instance /absolute/instance.json
+baton-v12-stack attempt end-integration --attempt ATTEMPT --instance /absolute/instance.json
+```
+
+The first Baton command runs the cleanup again (for a managed apply whose
+target already carries its publication, it first runs the integration step the
+next tick would, whose recovery settles the publication; nothing is undone);
+the second ends an apply held for inspection. Status prints each with its own request id.
+
+`run settle-attempt` refuses with the remaining commands while anything is
+still held. `attempt end-integration` on a cancelled Run's apply held for
+inspection abandons its lease and releases its capacity; the target keeps its
+block and evidence for human inspection. If its apply names a runtime and the
+Job is not cancelled, keep the manager serving: the next tick asks Docker
+about it and a running apply goes on.
 `run settlement-remove` and `attempt resolve-start` do not recover a managed
 integration.
 

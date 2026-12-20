@@ -318,8 +318,8 @@ class HostPhases(unittest.TestCase):
             row = job_observation.shared_job_view(document, dict(acting_run=dict(reference='jobs', job_id='job-a'),
                                                                  acting_run_id='job-a', job_id='job-a', job_word='ACTIVE', observation_state='available'))
             self.assertNotEqual(row['run_word'], 'HOST')
+            self.assertEqual(row['run_word'], expected)  # 07F: the one Run word, as every surface says it
             self.assertEqual(self.decision_count(document), 0)
-        self.assertEqual(row['run_word'], 'CODING')
 
     def test_manual_container_close_refused_while_host_phase_open(self):
         c = self.case

@@ -886,6 +886,28 @@ class TheDeploymentCarriesItsOwnJustfile(Fixture):
             self.assertNotIn(banned, self.text, banned)
 
     def test_installing_writes_it(self):
+        said = self.installed()
+        self.assertEqual(Path(self.places["justfile"]).read_text(), self.text)
+        # 07R: the dev channel is operated by its justfile (`instance.lifecycle`).
+        for verb in ("start", "status"):
+            self.assertIn("    just --justfile " + self.places["justfile"] + " " + verb + "\n", said)
+        self.assertIn("justfile      " + self.places["justfile"] + "\n", said)
+
+    def test_07R_a_release_install_writes_no_justfile_and_prints_the_installed_commands(self):
+        """07R (P2, Drift 3): a release operator needs no `just`, so a release install writes no justfile and
+        prints the installed command's `instance start` and `status`, and an upgrade does not add a justfile."""
+        said = self.installed(channel="release")
+        self.assertFalse(os.path.lexists(self.places["justfile"]))
+        for verb in ("instance start", "status"):
+            self.assertIn("    " + self.places["command"] + " " + verb + " --instance " + self.places["instance"] + "\n",
+                          said)
+        for development in ("just", "justfile", "BATON_V12_"):
+            self.assertNotIn(development, said)
+        self.assertFalse(self.bootstrap.rewrite_justfile(self.places, {"cli_spelling": 2}))
+        self.assertFalse(os.path.lexists(self.places["justfile"]))
+
+    def installed(self, **named):
+        import io
         admitted = None
         source = self.root / "built"
         (source / "_internal" / "rpds").mkdir(parents=True)
@@ -901,11 +923,11 @@ class TheDeploymentCarriesItsOwnJustfile(Fixture):
         with mock.patch.object(self.bootstrap, "_identity_of",
                                lambda command, runtime=None, distro=None: said):
             admitted = self.bootstrap.admit(self.destination, str(source))
-            with open(os.devnull, "w") as quiet:
-                self.bootstrap.install(self.destination, str(source),
-                                       {"authority_uuid": "0" * 31 + "a"},
-                                       stream=quiet, admitted=admitted, now=1.0)
-        self.assertEqual(Path(self.places["justfile"]).read_text(), self.text)
+            said = io.StringIO()
+            self.bootstrap.install(self.destination, str(source),
+                                   {"authority_uuid": "0" * 31 + "a"},
+                                   stream=said, admitted=admitted, now=1.0, **named)
+        return said.getvalue()
 
     def test_01L_S6e_a_fresh_justfile_uses_only_new_spellings(self):
         """Owner RULINGS 2026-12-15: every recipe of a fresh bootstrap's

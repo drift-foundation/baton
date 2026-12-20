@@ -344,6 +344,8 @@ def complete_run(pin, rest, *, authority, selector, clock=None):
                                                 "shutdown complete; nothing was done")
         refusal.exits = cancel
         return refusal
+    # I141: a cancelled Run whose cleanup is outstanding refuses with that reason (the one guard), not "live".
+    job_command.require_cleaned(place, [run], clock=clock)
     if is_live:
         raise live()
     item_selector.recheck(authority, pin)
@@ -380,11 +382,10 @@ def _git(repository, *argv):
     linked worktree; Git never looks above it)."""
     from baton_v12 import host_git
     try:
-        done = host_git.run(host_git.owner(repository, "--no-replace-objects", *argv), extra=host_git.READ,
-                            capture_output=True, timeout=120)
+        command = host_git.owner(repository, "--no-replace-objects", *argv)
     except host_git.Refused:
         return None
-    return done.stdout.decode("utf-8", "replace").strip() if done.returncode == 0 else None
+    return host_git.answer(command)
 
 
 def branch_of(repository):

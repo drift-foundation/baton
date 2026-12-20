@@ -1312,7 +1312,8 @@ def returned(control, token, *, cessation, reclaiming=False):
     # receipt cannot substitute for the trusted adapter's correlated evidence."
     cessation = boundaries.document(
         cessation, "a container cessation answer",
-        required=("domain", "generation", "launch", "container", "stopped", "helpers"))
+        required=("domain", "generation", "launch", "container", "stopped", "helpers"),
+        optional=("absent",))
     current = token_of(control, token["domain"], token["generation"])
     if current is None or current["owner"] != token["owner"]:
         raise ContractRefusal(
@@ -1360,7 +1361,8 @@ def returned(control, token, *, cessation, reclaiming=False):
             f"nobody has settled, so whether it is about to run is UNKNOWN; the resource "
             f"stays held until that activation is resolved, because a replacement taken "
             f"now could be joined by this one")
-    if current["container"] is None and current["launch"] is not None:
+    absent = _launch_absent(cessation.get("absent"), current)
+    if current["container"] is None and current["launch"] is not None and absent is None:
         raise ContractRefusal(
             "runtime-observation", "quiescence-unknown",
             f"generation {token['generation']} of {name_value(token['domain'])} journalled "
@@ -1385,6 +1387,8 @@ def returned(control, token, *, cessation, reclaiming=False):
     document = {"domain": token["domain"], "generation": token["generation"],
                 "owner": token["owner"], "container": current["container"],
                 "launch": current["launch"], "stopped": True}
+    if current["container"] is None and current["launch"] is not None:
+        document["absent"] = absent
 
     def returning(_connection):
         # W275774: WHO IS SETTLING MATTERS, and this is the distinction my own expiry
@@ -1431,6 +1435,31 @@ def returned(control, token, *, cessation, reclaiming=False):
     return control.transact(_returned_id(token["domain"], token["generation"]),
                             RETURNED_KIND,
                             manager_signature(RETURNED_KIND, document), returning)
+
+
+def _launch_absent(value, current):
+    """06A (D2): DOCKER'S ANSWER CONCLUDES A LAUNCH THAT BOUND NO CONTAINER, or None.
+
+    A journalled launch that never bound a container is unknown only until
+    Docker is asked: the evidence is the label query for exactly this token's
+    attempt (`docker ps --all --filter label=baton.v12.runtime_attempt_id=...`)
+    answering with an empty listing, which the caller states as
+    `{"attempt_id": ..., "listed": []}`. Anything else is no evidence."""
+    if value is None:
+        return None
+    # A member of the cessation document, so its shape is refused under that document's label.
+    if type(value) is not dict or set(value) != {"attempt_id", "listed"} or type(value["listed"]) is not list:
+        raise ContractRefusal(
+            "integrity", "schema",
+            "a container cessation answer: `absent` must be exactly {attempt_id, listed} with `listed` Docker's list")
+    answer = value
+    attempt = current.get("attempt") or current.get("execution")
+    if attempt is None or answer["attempt_id"] != attempt or answer["listed"] != []:
+        raise ContractRefusal(
+            "runtime-observation", "identity-mismatch",
+            f"the absence offered for generation {current['generation']} of {name_value(current['domain'])} is "
+            f"not Docker's empty label answer for its attempt {name_value(attempt)}")
+    return {"attempt_id": answer["attempt_id"], "listed": []}
 
 
 def _owning(control, token, what, *, reclaiming=False):

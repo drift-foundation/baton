@@ -2186,6 +2186,14 @@ class PreparationAdmission:
             return self._operations.admit(stage, job)
         return self._preparation.admit(self._operations, stage, job)
 
+    def clean_up_cancelled(self, stage, job=None, *, reason, release_held=False):
+        """06A: a cancelled attempt's cleanup; for a managed integration, its
+        preparation and apply workers and then its lease and capacity
+        (`ManagedPreparation.clean_up`)."""
+        if self._preparation is None or stage.get("kind") != "integration":
+            return self._operations.clean_up_cancelled(stage, job, reason=reason)
+        return self._preparation.clean_up(self._operations, stage, job, reason, release_held=release_held)
+
     def close(self):
         if self._preparation is not None:
             self._preparation.close()
@@ -2481,6 +2489,73 @@ class ManagedPreparation:
             f"orchestration {name_value(held['orchestration_id'])}; the parent "
             f"offer is not issued while the same actor holds this "
             f"reservation's preparation, and this admit stays owed")
+
+    def clean_up(self, operations, stage, job, reason, *, release_held=False):
+        """06A (H1): A CANCELLED RUN'S MANAGED INTEGRATION, CLEANED UP IN ORDER.
+
+        Its preparation worker (`PreparationRuntime.ended_by_cancellation`) and
+        its apply worker (the stage's own attempt, `clean_up_cancelled`) are
+        found by their Docker labels, stopped and removed by id, and their
+        custody returned. Then its target entry: queued or leased, refused
+        under its own grant (the target unchanged; a planned membership's lease
+        with it). Then each live membership ended, admission closed and the
+        reservation released: `released`. Two things are NOT done here and stay
+        a nondurable refusal (`pending`; status names the command):
+          * an apply whose target already carries its publication is never
+            undone; the integration's own recovery settles its entry and lease;
+          * an apply held for inspection (recovery could not prove its effect,
+            so the target is blocked) keeps everything until the owner's
+            `attempt end-integration` (`release_held`): its lease is abandoned,
+            the target keeps its block and evidence, and the rest is released."""
+        from baton_v12.job_manager.integration_capacity import (
+            LIVE_MEMBER_STATES, begin_integration_ending, end_integration_execution,
+            integration_capacity_of, preparation_intent_of, root_of_allocation)
+        from baton_v12.job_manager.scheduler import allocation_of, release
+        from baton_v12.worker_manager import attempt_runtime_of
+
+        allocation = allocation_of(self._jobs, stage["attempt_id"])
+        root = None if allocation is None or self._runtime is None else root_of_allocation(self._jobs, allocation["assignment_id"])
+        if root is None:
+            return operations.clean_up_cancelled(stage, job, reason=reason)   # no managed capacity: its own attempt only
+        orchestration = root["orchestration_id"]
+        members = {one["phase"]: one for one in integration_capacity_of(self._jobs, orchestration)["members"]}
+        preparation = members.get(PREPARATION_PHASE)
+        if preparation is not None and preparation["state"] != "planned":
+            intent = preparation_intent_of(self._jobs, orchestration)
+            held = self._runtime.configure(self._preserved(intent, self._operands(stage, job, intent)))
+            exclusion = self._runtime.ended_by_cancellation(held, reason)
+            if preparation["state"] in LIVE_MEMBER_STATES:
+                end_integration_execution(self._jobs, self._control, execution_attempt_id=preparation["execution_attempt_id"],
+                                          outcome="failed", exclusion=exclusion, port=self._port)
+        own = operations.clean_up_cancelled(stage, job, reason=reason)
+        if own is not None and own["state"] != "released":
+            raise ContractRefusal("refused", "precondition",
+                                  f"cancelled managed apply {stage['attempt_id']}: {own.get('why')}; its capacity stays "
+                                  f"held and the serving manager asks Docker again on its next tick")
+        apply = members.get("apply")
+        state = attempt_runtime_of(self._control, stage["attempt_id"])
+        exclusion = "fenced-before-start" if state is None or state["runtime_id"] is None else "runtime-destroyed"
+        published = self._runtime.published_apply(orchestration)
+        held = self._runtime.release_apply_hold(stage, orchestration, reason, published=published, release_held=release_held)
+        if held == "published":
+            raise ContractRefusal("refused", "precondition",
+                                  f"cancelled managed apply {stage['attempt_id']}: its target already carries its publication, "
+                                  f"which is never undone; the integration's own recovery settles its entry and lease")
+        if held == "held":
+            raise ContractRefusal("refused", "precondition",
+                                  f"cancelled managed apply {stage['attempt_id']}: held for inspection (its recovery could not "
+                                  f"prove whether it applied, so its target is blocked); `attempt end-integration --attempt "
+                                  f"{stage['attempt_id']}` releases its lease and capacity and keeps the target's block")
+        if apply is not None and apply["state"] in LIVE_MEMBER_STATES:
+            end_integration_execution(
+                self._jobs, self._control, execution_attempt_id=apply["execution_attempt_id"],
+                outcome="succeeded" if published and exclusion == "runtime-destroyed" else "failed",
+                exclusion=exclusion, port=self._port)
+        if integration_capacity_of(self._jobs, orchestration)["root"]["lifecycle"] == "open":
+            begin_integration_ending(self._jobs, orchestration_id=orchestration, reason="job cancelled: " + reason)
+        if allocation_of(self._jobs, allocation["assignment_id"])["allocation_state"] != "released":
+            release(self._jobs, allocation["assignment_id"], "job-cancelled")
+        return {"state": "released", "acted": True, "orchestration_id": orchestration, "attempt_id": stage["attempt_id"]}
 
     def _failed_start(self, intent, held):
         """END A START THAT FAILED AFTER CREATING A RUNTIME, before anything

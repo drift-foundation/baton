@@ -58,7 +58,7 @@ selector file:
 
 ```text
 baton-v12-stack job schedule FULL-WORK-ID --instance /absolute/instance.json \
-  --source-commit FULL-GIT-COMMIT --task "Implementation name" --job-scope v12 --test-scope v12/python/tests \
+  --source-commit FULL-GIT-COMMIT --template implementation-review/4 --task "Implementation name" --job-scope v12 --test-scope v12/python/tests \
   --acceptance "Observable result" --request-file /owner-storage/start.json
 baton-v12-stack job status FULL-WORK-ID --instance /absolute/instance.json
 ```

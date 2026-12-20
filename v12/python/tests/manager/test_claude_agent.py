@@ -599,27 +599,29 @@ class NeitherChildLeavesEphemeraInTheCandidate(AdapterCase):
         return provider["resolved_env"], verifier["resolved_env"]
 
     def test_the_verifier_inherits_the_exact_held_directory_objects(self):
-        """The provider-writable names are no longer launch authority."""
-        self.worked(edits={"harness.py": "print('now covered')\n"})
-        options = next(options for argv, options in self.calls
-                       if argv[0] != claude_agent.PROVIDER_PROGRAM)
-        passed = set(options["pass_fds"])
-        for name in ("HOME", *(one for one, _leaf
-                               in ClaudeAgent.EPHEMERA_ROOTS)):
-            place = options["env"][name]
-            if name == "TMPDIR":
-                # 05J: THE VERIFIER'S TMPDIR IS THE DISK MOUNT, an ordinary
-                # pathname that is a mount point under immutable ancestors,
-                # and its held descriptor still travels.
-                self.assertEqual(place, self.verifier_temp)
-                continue
-            self.assertRegex(place, r"\A/proc/self/fd/[0-9]+\Z")
-            self.assertIn(int(place.rsplit("/", 1)[1]), passed)
-            # 05J: HOME stays on the private scratch; the ephemera roots are
-            # on the attempt's disk temp space.
-            self.assertTrue(options["resolved_env"][name].startswith(
-                (self.scratch if name == "HOME" else self.temp_parent())
-                + os.sep), (name, options))
+        """The provider-writable names are no longer launch authority.
+
+        05J/07X: EVERY VERIFIER ROOT IS ITS DISK MOUNT, an ordinary pathname
+        that is a mount point under immutable ancestors (TMPDIR at
+        `VERIFIER_TEMP_TARGET`, HOME and the caches at
+        `VERIFIER_ROOT_TARGETS`), and a held descriptor of that very object
+        travels with the verifier. The provider's scratch roots are not
+        among them."""
+        inner, seen = self.provider(edits={"harness.py": "print('now covered')\n"}), {}
+        mounts = {"TMPDIR": self.verifier_temp, **dict(claude_agent.VERIFIER_ROOT_TARGETS)}
+
+        def run(argv, **options):
+            if argv[0] != claude_agent.PROVIDER_PROGRAM:
+                for name, place in mounts.items():
+                    seen[name] = (options["env"][name], any(
+                        os.path.samestat(os.fstat(one), os.lstat(place)) for one in options["pass_fds"]))
+            return inner(argv, **options)
+
+        answer = ClaudeAgent(run=run, home=self.scratch).work({"contract": "the frozen task"}, list(DECLARED))
+        self.assertEqual(answer["disposition"], "completed", answer)
+        self.assertEqual(seen, {name: (place, True) for name, place in mounts.items()})
+        for place in mounts.values():
+            self.assertTrue(place.startswith(self.temp_scratch + os.sep), place)
 
     def test_every_ephemeral_root_is_outside_the_candidate(self):
         provider, verifier = self.envs()
@@ -719,13 +721,17 @@ class NeitherChildLeavesEphemeraInTheCandidate(AdapterCase):
             os.path.join(provider["HOME"], claude_agent.PROVIDER_HOME_STATE,
                          claude_agent.PROVIDER_CREDENTIAL)))
 
-    def test_provider_symlinks_cannot_replace_the_verifiers_owned_roots(self):
+    def replaced_root(self, name):
         """Review 2026-09-04T14:44:23Z: predictable is attacker-known.
 
-        The provider runs as this uid and can name scratch siblings. Replacing
-        either verifier root with a link must be a refusal before verification,
-        never an `exist_ok` plus chmod that follows the link into candidate.
+        The provider runs as this uid. 07X: replacing ANY verifier root (the
+        TMPDIR, HOME, cache or bytecode mount) with a link into the candidate
+        must be a refusal before verification, never a path followed into
+        the candidate. In a real runtime each name is a mount point and the
+        rename itself fails (EBUSY); this simulation lets it succeed and
+        proves the re-proof catches it.
         """
+        place = dict((("TMPDIR", self.verifier_temp), *claude_agent.VERIFIER_ROOT_TARGETS))[name]
         self.calls = []
 
         def run(argv, **options):
@@ -735,36 +741,41 @@ class NeitherChildLeavesEphemeraInTheCandidate(AdapterCase):
                 candidate = options["cwd"]
                 self.write(os.path.join(candidate, "harness.py"),
                            "print('now covered')\n")
-                for name in (claude_agent.VERIFICATION_HOME,
-                             claude_agent.VERIFICATION_EPHEMERA):
-                    place = os.path.join(
-                        self.scratch if name == claude_agent.VERIFICATION_HOME
-                        else self.temp_parent(), name)
-                    shutil.rmtree(place)
-                    os.symlink(candidate, place)
+                os.rename(place, place + ".proved")
+                os.symlink(candidate, place)
                 return subprocess.CompletedProcess(argv, 0, None, None)
             self.fail("verification followed a provider-controlled root")
 
-        agent = ClaudeAgent(run=run, home=self.scratch)
         with self.assertRaises(TaskRefusal) as caught:
-            agent.work({"contract": "t"}, list(DECLARED))
-        self.assertIn("verifier root", str(caught.exception))
-        candidate = os.path.join(self.scratch, claude_agent.CANDIDATE)
-        for name in ("cache", "pycache", "tmp"):
-            self.assertFalse(os.path.lexists(os.path.join(candidate, name)))
+            ClaudeAgent(run=run, home=self.scratch).work({"contract": "t"}, list(DECLARED))
+        self.assertIn("no longer names the mounted directory", str(caught.exception))
         self.assertEqual(len(self.calls), 1)
+
+    def test_provider_symlinks_cannot_replace_the_verifiers_owned_roots(self):
+        self.replaced_root("TMPDIR")
+
+    def test_07x_a_provider_link_at_the_verifier_home_mount_refuses(self):
+        self.replaced_root("HOME")
+
+    def test_07x_a_provider_link_at_the_verifier_cache_mount_refuses(self):
+        self.replaced_root("XDG_CACHE_HOME")
+
+    def test_07x_a_provider_link_at_the_verifier_bytecode_mount_refuses(self):
+        self.replaced_root("PYTHONPYCACHEPREFIX")
 
     def test_a_descendant_cannot_redirect_a_root_after_final_validation(self):
         """Review 2026-09-04T18-59-48Z: discriminate the TOCTOU.
 
-        The replacement happens inside the injected process-launch seam,
-        after `_verify` has performed its final held-object validation and
-        before the real interpreter resolves its environment. The old
-        pathname environment wrote bytecode through this link into candidate;
-        the descriptor-bound environment keeps using the renamed object.
+        07X: the bytecode root is now a MOUNT POINT, and an unprivileged
+        process cannot rename one (EBUSY) -- the kernel fact the selected
+        layout's tmpfs roots relied on too. That cannot be driven here, so
+        this proves the two halves that can: the verifier is handed the
+        mount's own pathname and the held descriptor of that object, and a
+        real `compileall` writes its bytecode there and not into the candidate.
         """
         self.task(dict(TASK, verification=["python3", "-m", "compileall",
                                            "-q", "."]))
+        place = dict(claude_agent.VERIFIER_ROOT_TARGETS)["PYTHONPYCACHEPREFIX"]
         seen = {}
 
         def run(argv, **options):
@@ -773,17 +784,9 @@ class NeitherChildLeavesEphemeraInTheCandidate(AdapterCase):
                 self.write(os.path.join(options["cwd"], "harness.py"),
                            "print('now covered')\n")
                 return subprocess.CompletedProcess(argv, 0, None, None)
-            # 05J: the ephemera live on the attempt's disk temp space.
-            held = seen["held"] = os.path.join(
-                self.temp_parent(), claude_agent.VERIFICATION_EPHEMERA,
-                "pycache-held")
-            visible = os.path.join(self.temp_parent(),
-                                   claude_agent.VERIFICATION_EPHEMERA,
-                                   "pycache")
-            os.rename(visible, held)
-            os.symlink(options["cwd"], visible)
-            seen["resolved"] = os.path.realpath(
-                options["env"]["PYTHONPYCACHEPREFIX"])
+            seen["named"] = options["env"]["PYTHONPYCACHEPREFIX"]
+            seen["held"] = any(os.path.samestat(os.fstat(one), os.lstat(place))
+                               for one in options["pass_fds"])
             return subprocess.run(argv, **options)
 
         answered = ClaudeAgent(run=run, home=self.scratch).work(
@@ -791,11 +794,10 @@ class NeitherChildLeavesEphemeraInTheCandidate(AdapterCase):
         self.assertEqual(answered["disposition"], "completed")
         candidate = os.path.join(self.scratch, claude_agent.CANDIDATE)
         self.assertEqual(self.caches(candidate), [])
-        held = seen["held"]
-        self.assertEqual(seen["resolved"], held)
+        self.assertEqual(seen, {"named": place, "held": True})
         self.assertTrue(any(files for _base, _directories, files
-                            in os.walk(held)),
-                        "the verifier produced no bytecode in the held root")
+                            in os.walk(place)),
+                        "the verifier produced no bytecode in its mount")
 
     def test_a_real_compileall_leaves_the_candidate_cache_free(self):
         """THE DEFECT ITSELF, with a real interpreter rather than a double.
@@ -818,8 +820,7 @@ class NeitherChildLeavesEphemeraInTheCandidate(AdapterCase):
         # only "no caches in the candidate" would also pass if the command had
         # never compiled anything at all.
         made = [place for place in (
-            os.path.join(self.temp_parent(),
-                         claude_agent.VERIFICATION_EPHEMERA, "pycache"),)
+            dict(claude_agent.VERIFIER_ROOT_TARGETS)["PYTHONPYCACHEPREFIX"],)
             for _b, _d, files in os.walk(place) if files]
         self.assertTrue(made, "nothing compiled, so nothing was proved")
 
@@ -5597,8 +5598,9 @@ class ClaudeImplementationCapacity(unittest.TestCase):
         before = case.configuration()
         reviewer = next(w for w in before["workers"] if w["role"] == "review")
         template = reviewer["deployment"]
+        # 07U: a worker names the template it is composed for (no default); this pool serves the legacy `/1`.
         selection = dict(worker_id="impl-claude", role="implementation", participant="baton.impl-claude",
-            image_reference="baton-v12-worker:test", image_digest=template["image_digest"], cli_build="2.1.247",
+            template_version=pool.TEMPLATE_VERSION, image_reference="baton-v12-worker:test", image_digest=template["image_digest"], cli_build="2.1.247",
             network=template["network"], credential_sources=template["credential_sources"],
             credentials=["claude=operator-file:implementation-fixture"], workspace_group=template["workspace_group"],
             task_document=template["task_document"],

@@ -34,6 +34,70 @@ class ImplementationWorkerRequired(BindingRefusal):
     code = "implementation-worker-required"
 
 
+def _fits(worker, version):
+    """07U: whether a configured worker may be selected for a Run on `version`, by the rule admission holds it to
+    (`creation._declared_contract`): its declared outputs pass the result contract `version` binds
+    (`role_capability.declared_result_contract`, the one owned exactness); a baseline template binding none asks
+    nothing."""
+    from baton_v12.contracts import ContractRefusal
+    from baton_v12.job_manager import role_capability, role_contract
+    if not role_contract.is_handoff_capable(version):
+        return True
+    try:
+        role_capability.declared_result_contract(role_contract.contract_for(version), _outputs(worker))
+    except ContractRefusal:
+        return False
+    return True
+
+
+def _outputs(worker):
+    return ((worker.get("deployment") or {}).get("input_manifest") or {}).get("outputs") or []
+
+
+def _serves(worker, version):
+    """07U: whether a configured worker is ADVISED for `version` (`served_templates`): it fits (`_fits`), a baseline
+    template only with the legacy `proposal` alone it is composed with, and a provider-selecting REVIEW worker
+    declares the review result -- one declaring only `proposal` is refused by every provider adapter's review turn
+    (`claude_agent._selected`, Drift 33), so it is advised for no template."""
+    from baton_v12.job_manager import review_driver, role_contract
+    names = [one.get("name") for one in _outputs(worker)]
+    if worker.get("role") == "review" and (worker.get("deployment") or {}).get("provider_contract") \
+            and review_driver.FINDINGS_OUTPUT not in names:
+        return False
+    return _fits(worker, version) and (role_contract.is_handoff_capable(version) or names == ["proposal"])
+
+
+def served_templates(workers):
+    """07U: the job templates a pool serves -- every one each of whose roles has a configured worker of that role
+    that serves it (`_serves`)."""
+    from baton_v12.job_manager import templates
+    from baton_v12.job_manager.stage_roles import assignment_role
+    return sorted(version for version in templates.TEMPLATES
+                  if all(any(one.get("role") == assignment_role(role["kind"]) and _serves(one, version)
+                             for one in workers if type(one) is dict)
+                         for role in templates.template_of(version)["roles"]))
+
+
+def unserved(lanes, version, selector):
+    """07U (owner ruling 2026-12-19; review r2 G3): a Run on `version` is refused before admission when ANY selected
+    worker, implementer or reviewer, does not fit it (`_fits`); the refusal names every one and carries each one's
+    in-place rebuild for `version` as data (`pool.rebuild_exit`), so running them once makes the retry succeed."""
+    from baton_v12.job_manager import creation, templates
+    from tools import pool
+    wrong = {kind: [one for one in found if not _fits(one, version)] for kind, found in lanes.items()}
+    wrong = {kind: found for kind, found in wrong.items() if found}
+    if not wrong:
+        return
+    refusal = BindingRefusal(
+        "these selected workers of this pool do not serve " + templates.short_name(version) + ", their declared "
+        "outputs not the result it binds (" + creation.named_workers(
+            {kind: [one["worker_id"] for one in found] for kind, found in wrong.items()})
+        + "); with the instance stopped, rebuild each in place for it (the commands below), then run the same "
+        "command again. Nothing was created or scheduled")
+    refusal.exits = [pool.rebuild_exit(one["worker_id"], selector, version) for found in wrong.values() for one in found]
+    raise refusal
+
+
 class DeploymentDerivation:
     """The four Job facts this deployment holds about its installed workers.
 
@@ -137,14 +201,12 @@ class DeploymentDerivation:
                 # (015 cutover): this is the SCHEDULING check -- `job schedule`
                 # and `job create --schedule` bind here; a parked `job create`
                 # records no Run and needs no worker or role.
-                from tools import command_errors
+                from tools import command_errors, pool
                 raise BindingRefusal(
                     f"this instance configures no {kind!r} worker, and a Job "
                     f"with a {kind} stage that no worker can serve would "
-                    f"never run. Add one with `" + command_errors.installed_line(
-                        ["pool", "add-worker", "<worker-id>", "--instance", "<instance.json>", "--request-id",
-                         "<new-uuid>"] + (["--role", kind, "--account", "<account>", "--model", "<model>", "--reasoning-level", "<level>", "--reported-identity", "<identity>"]
-                                          if kind in ("implementation", "review") else ["--worker", "<document>"]))
+                    f"never run. Add one with `" + command_errors.installed_line(pool.add_worker_words(
+                        kind, template=(selection.get("template_version") if isinstance(selection, dict) else None) or "<template>"))
                     + "` before scheduling a Run that owes that stage; nothing was created or scheduled (a parked "
                     "`job create` without --schedule needs no worker)")
             if kind in choices:
@@ -155,6 +217,9 @@ class DeploymentDerivation:
                 if set(names) != {one["deployment"]["profile_name"] for one in found}:
                     raise BindingRefusal("requested profile is not installed for this role")
             lanes[kind] = found
+        if isinstance(selection, dict) and selection.get("template_version"):
+            from tools import instance
+            unserved(lanes, selection["template_version"], instance.layout(str(self._root))["instance"])
         # 05Q (review r2): EVERY selected worker is checked against the model
         # catalog as activation checks it -- the vendor of its model and
         # model@level entries (06D: never its level) -- whatever the Job's
@@ -338,9 +403,8 @@ class DeploymentDerivation:
     @staticmethod
     def add_reviewer_words():
         """05B: the one fix command both refusals below quote (tests parse it)."""
-        return ["pool", "add-worker", "<worker-id>", "--instance", "<instance.json>", "--request-id",
-                "<new-uuid>", "--role", "review", "--account", "<account>", "--model", "<model>", "--reasoning-level", "<level>",
-                "--reported-identity", "<identity>"]
+        from tools import pool
+        return pool.add_worker_words("review")
 
     def _provider_of(self, worker):
         """05C (SCH-3b): the worker's VENDOR, the level required diversity

@@ -556,6 +556,9 @@ class PhaseRowWording(Case):
                 self.assertEqual(phases[1]["row_position"], "waiting for implementation")
         impl.pop("allocation")
         impl["state"] = "running"
+        # 07F: positive running evidence is running, admission evidence or not; without it admission is unknown.
+        self.assertEqual(seen(document(job), "job-a")["phases"][0]["row_position"], "running")
+        impl["runtime"] = {"execution_runtime": "uncertain"}
         self.assertIn("admission unknown", seen(document(job), "job-a")["phases"][0]["row_position"])
 
 

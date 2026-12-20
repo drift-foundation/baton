@@ -1068,7 +1068,12 @@ the same disk at the fixed target `/scratch-verifier`: a mount point directly
 under the image's read-only, root-owned `/`, so no process sharing the worker's
 uid can rename or replace that pathname; it is proved before the provider runs,
 held by descriptor, re-proved (object and mount identity) before verification,
-and emptied of anything the provider placed there. The managed private verifier's
+and emptied of anything the provider placed there. The verifier's `HOME`,
+`XDG_CACHE_HOME` and `PYTHONPYCACHEPREFIX` are binds of their own directories on
+the same disk at `/scratch-verifier-home`, `/scratch-verifier-cache` and
+`/scratch-verifier-pycache`, under the same proofs, so package-manager caches use
+the temp space too (owner 2026-12-19, Job 07X); the selected layout's small
+tmpfs roots stay mounted and proved but back no variable. The managed private verifier's
 `TMPDIR` is its own provisioned `/scratch`. No `TMPDIR` is inside or above a
 credential or provider-home root, and each is exported to the provider and every
 child. NOEXEC RELAXATION: `TMPDIR` permits execution, like the workspace, so a
@@ -1529,8 +1534,9 @@ implementation attempt and for a review attempt of a Job's current Run; for any
 other phase attempt it is printed on the same rule and not separately run. One lost after
 the start was journalled, in the instant before the runtime composer proves it
 again, has no exit today either: nothing settles a journalled start that made no
-container, so a cancel does not complete, a re-run is refused and the reservation
-stays held (settling such a start is Job 06A). That refusal keeps its
+container, so a re-run is refused; cancelling the Run settles it (Job 06A): an
+empty Docker label answer for the attempt returns its unbound token and the
+reservation is released. That refusal keeps its
 classification, names no command and says that no supported command completes the
 recovery. The runtime
 `/tmp` and `/dev/shm` remain small private `noexec` tmpfs mounts for adapter
@@ -1554,8 +1560,8 @@ the two cannot drift.
 carries no attempt-scratch delivery is refused before the engine is asked to
 create anything, and a delivery without the verifier's directory, or whose
 verifier directory is a link, is refused the same way, so no execution runtime
-of any role exists without both the `/scratch` and the `/scratch-verifier`
-binds. Each refusal states that no supported command fixes it and what the
+of any role exists without the `/scratch` and every `/scratch-verifier*`
+bind. Each refusal states that no supported command fixes it and what the
 starting composition must pass, because the omission is the composition's and
 no operator setting supplies a bind. A verifier directory that is missing or
 invalid, or is a link, is split by role (owner ruling 2026-12-17):
@@ -2223,8 +2229,14 @@ explicit revision/operation. Mutable configuration must not reinterpret active R
 **SCH-1a. Versioned template creation (owner 2026-10-24).** Ordinary Run creation
 MUST accept an explicit template selection, task, source, scope, acceptance
 criteria and permitted explicit overrides. Resolve, record and show the exact
-template version and resolved selection. A configured default may save typing
-but MUST NOT hide that selection or reinterpret an already submitted Run.
+template version and resolved selection. The selection is REQUIRED, with no
+default anywhere (owner 2026-12-19, 07U): every command that composes a worker
+names the template it is composed for, and every command that creates or
+schedules a Run names its template. Before any effect, a Run is refused when a
+selected worker's declared outputs are not the result contract its template
+binds; the refusal names every such worker with its in-place rebuild for that
+template. Nothing may reinterpret an
+already submitted Run.
 The reusable template defines stages/roles, dependencies and consumed results,
 input/output contracts including candidate, verification evidence and review
 findings, completion/correction/failure rules, and default execution/verification
@@ -3202,8 +3214,8 @@ rules unchanged, including `uncertain`, `run settlement-preview` and
   status says so instead of naming one that refuses. Its preparation runs
   under another attempt than the phase's. While the phase attempt names no
   runtime, the command that works is the Job's cancellation, which ends the
-  Job, stops no preparation worker and releases none of the held capacity.
-  Once the apply names a runtime, the serving manager asks Docker about it on
+  Job; its cleanup (below, Job 06A) then stops and removes the integration
+  workers and releases the held capacity. Once the apply names a runtime, the serving manager asks Docker about it on
   every tick and a running apply goes on; only the read-only `status` is
   offered. Neither `run settlement-remove` nor `attempt resolve-start`
   recovers a managed integration.
@@ -3592,6 +3604,53 @@ acceptance or integration. Replay settles the original reservation once and
 preserves the timeout, attribution failure, prior checkpoint and review history.
 The unchanged-entry no-proposal ending remains supported.
 
+**Cancel cleans up (owner ruling 2026-12-17, Job 06A; supersedes 05L-D's
+"job cancel stops no preparation worker and releases no capacity"; re-scoped by
+the owner 2026-12-19 12:30).** Baton may fail to finish
+a cancel automatically; the owner and copilot always have a supported path
+(Baton or Docker commands, never store edits) to finish it safely.
+- **H1 (happy path, automatic).** Every tick, for each attempt of a cancelled
+  or deadline-ended Run, the serving manager runs the cleanup in order: finds
+  the containers by the attempt's Docker label
+  (`baton.v12.runtime_attempt_id`), stops and removes them by inspected id,
+  returns the attempt's custody and workspace token, releases its target lease
+  or entry and its capacity. A journalled start whose label query lists no
+  container returns its unbound workspace token on that empty answer.
+- **H2 (final check).** `job status`, `job cancel` and the TUI read the result
+  from current facts on every read: the runtime axes as Docker last answered,
+  the token, the allocation, the integration capacity root and members, the
+  target lease and entry (also an entry still queued with no lease), a
+  preparation worker's container, custody and token, and an attempt fenced
+  before it started. Only when nothing is held does the Run show
+  `CANCELLED` with its cleanup done; never otherwise.
+- **H3 (hiccups).** Once the cleanup has run and anything is still held (a crash
+  or restart mid-sequence, Docker unavailable, an unidentified container, an
+  apply held for inspection, an apply already published, a failed final
+  check), the Run shows `CANCELLED -- cleanup needs attention` and prints, per
+  leftover, the supported commands as argv: `docker ps --all --filter
+  label=...` and `docker rm --force <id>` for a container; `run settle-attempt
+  R --phase P --attempt A`, which runs the same cleanup again whatever is
+  recorded and then the final check (refusing with the remaining commands),
+  for custody, token, membership, lease, entry or capacity (for a managed
+  apply it first runs the integration step the tick owes it, so an already
+  published apply is settled by its own recovery; an attempt fenced before it
+  started is settled by the fence's owner first); and `attempt
+  end-integration --attempt A` for an apply held for inspection. Later ticks
+  retry by themselves; there is no special resume logic.
+- **Never undone.** A published apply is settled by the integration's own
+  recovery (the next tick, or `run settle-attempt` driving it), never by cancel. An apply held for inspection keeps everything
+  until the owner's `attempt end-integration`, which abandons its lease and
+  releases its membership and capacity; the target keeps its block and
+  evidence (no supported act reopens a blocked target; pre-existing for every
+  held integration ending).
+- **Nothing ends it early (owner ruling 2026-12-20, Job I141).** Every path
+  that records a terminal outcome for a cancelled Run (`job complete-run`, `job
+  close`, `job finish`, `job archive`, `job satisfied-elsewhere`, the owner
+  closure, mark-done, integration record and decline) refuses before any
+  receipt or effect while its cleanup is outstanding (the H2 final check is not
+  done), naming the leftovers and their commands (`run settle-attempt`). One
+  guard decides it, from the same facts status reads.
+
 D-l / Job 01I (2026-12-08) exercises both orders of these existing owners:
 cancellation before ordinary cleanup, and cancellation resumed after explicit
 owner settlement has already returned the exact token and released capacity.
@@ -3879,9 +3938,12 @@ check` (also `--inputs`), worker retirement, the producer check, deployment
 preparation and manager pool activation. **terminal**: a final disposition --
 COMPLETED or closed by the owner, integrated, declined, DONE, superseded, a
 closed host or MANUAL Run -- or a committed cancellation whose shutdown the
-cancellation owner reports `complete` (a fenced never-started claim is
-terminal at once; its still-reserved allocation is cleanup the manager settles
-later), or, when not live, a failure. **live**: otherwise, a worker executes R
+cancellation owner reports `complete` (only once its final check finds
+nothing left: a fenced never-started claim becomes terminal on the pass that
+releases its custody and capacity; every reader judges that from the same
+cleanup facts, its workspace token included), or, when not live, a failure of
+a Run with no cancellation (a cancellation whose cleanup is not done is never
+terminal). **live**: otherwise, a worker executes R
 (an unreleased allocation, a pending dispatch intent or episode ending of an
 attempt whose allocation is not released, an executing stage whose observed
 runtime has not ceased) or execution is still owed (a stage not ended, not
@@ -4498,6 +4560,41 @@ installed commands only, and every refusal names its fix.
      Jobs name their own bases derives nothing. A source with no HEAD commit is
      said (`base not derived`, naming both members), not refused. A creation on an instance without a base
      still refuses naming both members and the repeat that applies them.
+- **An installed instance takes new project commits (owner ruling 2026-12-19, Job 07S).** One
+  owner-run command, `instance repository update [--commit C] [--source PATH]`, brings a commit into
+  an installed instance; nobody deletes and re-bootstraps per commit. It reads the repository source
+  recorded at bootstrap (the target's `origin`, which the mirror clone of `--repository-source`
+  records; `--source PATH` names it for an instance whose target records none): its HEAD, or exactly
+  the full commit C. The source is only read. The commit is fetched into the instance's own
+  repositories the way bootstrap seeded them -- the target from the source, the workspace and every
+  worker source from the target -- under the one tag `refs/tags/baton/base/<C>` (a tag, because a
+  worker's line and a later worker source are plain clones, which carry branches and tags only); no
+  branch, HEAD or other ref moves. C then becomes the instance's declared base in its one owner, the
+  install document's `line_declared_base` and `canonical_target_id` (the `/2` configuration carries
+  bases only inside Job bindings), written under the creation port's writer lock. What that means
+  for Jobs: a Job created and scheduled afterwards with `job create --schedule` starts from C with
+  no further operand; a Job parked earlier (`job create` without `--schedule` pins no commit) is
+  scheduled from C with `job schedule J --source-commit C`; a MANUAL Run (`job create --schedule --mode manual`) names
+  `--source-commit C` (admitted because the registered source now holds C); Jobs already bound keep
+  their own bases.
+  `instance repository` lists C. No stop is needed: no ref a serving manager reads moves, and the
+  base is read only when a Job is created. The same C again is the same answer with no new effect
+  (`unchanged`). It prints the commit, both next steps and the `instance repository` line. Only the
+  installed owner may run it (authenticated as `job create` authenticates). Before the first fetch
+  it refuses, with nothing changed, when: the instance has no target (installed with
+  `--no-repositories`); a configured workspace or worker source is absent; no source is recorded and
+  none is named, or the source is not a Git repository; the source is, contains or sits inside one
+  of the instance's repositories or its Git directory -- by path, link, bind mount or a linked
+  worktree (`host_git.shared_storage`); the source has no HEAD, or C is not a full id whose object
+  is itself a commit (an annotated tag's id is refused); a destination cannot be read as the
+  repository bootstrap made (a probe that does not succeed, e.g. an empty `.git`); a destination
+  already holds a different object under the tag; or a pending runtime upgrade, pool transition or
+  image upgrade holds the instance's configuration. Each refusal says what is wrong; a runnable
+  command is printed only where one repairs it -- the retry with the operands given, the bootstrap
+  repeat for absent worker sources, `git clone --no-local <target> <workspace>` for an absent
+  workspace -- and otherwise it names the manual repair. A failure of Git itself during a fetch
+  comes after the fetches already done; those are kept, harmless, and the same command completes
+  them.
 
 ## 16. Deployment and compatibility
 

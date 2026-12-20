@@ -316,7 +316,7 @@ Paste a section like the following into your project's existing `AGENTS.md`
 
 This project coordinates work through Baton v12. Host agents and the owner
 follow the working conventions in Baton's guide `docs/EFFECTIVE-BATON.md`
-(shipped in each release under `distro/_internal/docs/`). Baton
+(shipped in each release's top-level `docs/`, beside `INSTALL.md`). Baton
 workers follow only the instructions delivered with their Run.
 
 Project rules:

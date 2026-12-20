@@ -63,7 +63,7 @@ from ..contracts import ContractRefusal
 from . import source_boundary, workspaces
 
 __all__ = ["SETTING", "CONFIG", "CONFIG_SCHEMA", "DELIVERY_SCHEMA",
-           "DOCUMENT", "VERIFIER_DIRECTORY", "TEMP_PREFIX", "LOCK",
+           "DOCUMENT", "VERIFIER_DIRECTORY", "VERIFIER_DIRECTORIES", "TEMP_PREFIX", "LOCK",
            "DEFAULT_BYTES", "MIN_BYTES", "MAX_BYTES",
            "Policy", "resolved", "configured", "write_setting", "deliver", "shortage",
            "assessment", "attempt_usage", "measured", "settle", "empty", "scratch_of",
@@ -80,6 +80,14 @@ DELIVERY_SCHEMA = "baton.v12.temp-space/3"
 # a structural test pins the two together.
 DOCUMENT = ".baton-temp-space.json"
 VERIFIER_DIRECTORY = ".baton-verifier-tmp"
+# 07X: AND THE VERIFIER'S HOME, CACHE AND BYTECODE ROOTS, each its own
+# directory beside it, bound at its own fixed target (`oci.VERIFIER_TARGETS`,
+# in this order). The image's 4 and 8 MiB tmpfs roots filled at once under a
+# pip or npm cache (Drift pilot); these are disk inside this reservation, and
+# each is a mount point in the runtime, so no process sharing the worker's uid
+# can rename or replace one. TMPDIR's directory first, as delivered since 05J.
+VERIFIER_DIRECTORIES = (VERIFIER_DIRECTORY, ".baton-verifier-home",
+                        ".baton-verifier-cache", ".baton-verifier-pycache")
 TEMP_PREFIX = "baton-temp-"
 # One lock over the workspace storage serializes deliveries.
 LOCK = ".baton-temp-space.lock"
@@ -224,9 +232,9 @@ EXITS_UNREAD_JOURNAL = "no command is printed by this read: the commands journal
 EXITS_AGAIN = "Evaluated again at each status read"
 
 
-VERIFIER_STARTED = ("No supported command completes this recovery. This attempt's start was already journalled, so the attempt "
-                    "cannot be ended completely: no container was made for it, nothing settles a journalled start without one, "
-                    "its temp-space reservation stays held, a cancel of the Run does not complete and a re-run is refused")
+VERIFIER_STARTED = ("No supported command completes this recovery. This attempt's start was already journalled and no "
+                    "container was made for it, so the attempt cannot be ended as finished and a re-run is refused; "
+                    "cancelling the Run ends it, releasing its custody once Docker lists no container for it")
 
 
 def _verifier_refusal(message, plain=None):
@@ -872,14 +880,15 @@ def _delivered(storage, scratch_delivered, attempt_id, limit, command):
                     f"mount; worker TMPDIR must permit executing what a build "
                     f"compiles there. No command changes this: remount the "
                     f"workspace storage {storage} without noexec", code="path")
-        verifier = os.path.join(scratch_delivered, VERIFIER_DIRECTORY)
-        try:
-            os.mkdir(verifier, 0o700)
-        except FileExistsError:
-            if not stat.S_ISDIR(os.lstat(verifier).st_mode):
-                raise _verifier_refusal(f"{verifier} is not an ordinary directory, so the verifier's disk TMPDIR cannot be delivered",
-                                        plain=f"{verifier} is not an ordinary directory")
-        os.chmod(verifier, 0o700)
+        for directory in VERIFIER_DIRECTORIES:
+            verifier = os.path.join(scratch_delivered, directory)
+            try:
+                os.mkdir(verifier, 0o700)
+            except FileExistsError:
+                if not stat.S_ISDIR(os.lstat(verifier).st_mode):
+                    raise _verifier_refusal(f"{verifier} is not an ordinary directory, so the verifier's disk TMPDIR cannot be delivered",
+                                            plain=f"{verifier} is not an ordinary directory")
+            os.chmod(verifier, 0o700)
         body = {"schema": DELIVERY_SCHEMA, "attempt_id": attempt_id,
                 "bytes": limit, "setting": SETTING, "command": command}
         _written(os.path.join(scratch_delivered, DOCUMENT),

@@ -970,7 +970,7 @@ CONTRACTS = {
     "job.cancellation-report": (("operation_id", "job_id", "reason",
                                  "requested_at", "trigger_at", "trigger",
                                  "shutdown_bound_seconds", "elapsed_seconds",
-                                 "shutdown", "targets"), ("observed_at",)),
+                                 "shutdown", "targets"), ("observed_at", "cleanup")),
     # One target the sweep's cancellation pass asked an owner about this tick.
     "stage.cancellation": (("stage_id", "episode", "attempt_id", "effect",
                             "outcome"), ("detail",)),

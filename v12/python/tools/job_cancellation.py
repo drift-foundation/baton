@@ -23,7 +23,7 @@ from pathlib import Path
 import sys
 
 from baton_v12.contracts import ContractRefusal
-from baton_v12.job_manager import (JobStore, cancellation, job_control,
+from baton_v12.job_manager import (JobStore, cancellation,
                                    submission)
 from baton_v12.worker_manager import ControlStore, boundaries
 from tools import instance
@@ -82,9 +82,6 @@ def execute(command, selector_path, *, job_id, reason=None, clock=None):
             incarnation="cancellation-reader", clock=clock))
         if submission.job_of(reader, job_id) is None:
             _refuse("cancellation Job does not exist in this instance")
-        control = opened.enter_context(ControlStore.open_readonly(
-            selector["control_store"], incarnation="cancellation-reader",
-            clock=clock))
         jobs = reader
         request = None
         if command == "cancel-job":
@@ -95,22 +92,37 @@ def execute(command, selector_path, *, job_id, reason=None, clock=None):
                 authority_uuid=selector["authority_uuid"],
                 incarnation="cancellation", clock=clock))
             request = cancellation.request(jobs, job_id=job_id, reason=reason)
-        # THE AXES ARE READ AFTER THE JOB STORE'S VIEW IS RELEASED; `report`
-        # materializes under one read boundary and asks `axes_of` outside it.
-        report = cancellation.report(
-            jobs, job_id, now=clock(),
-            observed_of=lambda entry: cancellation.observed_from(
-                control, entry["attempt"]["attempt_id"]))
-        answer = {"schema": SCHEMA, "command": command, "binding": binding,
-                  "job_id": job_id,
-                  "request": (request if request is not None
-                              else cancellation.fence_of(jobs, job_id)),
-                  "cancellation": report,
-                  "control": job_control.report(jobs, job_id, now=clock())}
-        exits = _owner_exits(jobs, control, report, configuration, selector_path)
-        if exits:
-            answer["waiting"] = exits
-        return answer
+        if request is None:
+            request = cancellation.fence_of(jobs, job_id)
+    # 07F round 5 (R1): ONE SNAPSHOT. The request is journalled and these stores released; the cancellation
+    # and control reports and the Run's word all come from THE status read scoped to this Run
+    # (`job_status.read`), so `job cancel` can never print `within-bound` beside a `shutdown complete` reason.
+    answer = {"schema": SCHEMA, "command": command, "binding": binding, "job_id": job_id, "request": request}
+    answer.update(_read(selector, job_id, clock))
+    with ExitStack() as opened:
+        jobs = opened.enter_context(JobStore.open_readonly(
+            selector["job_store"], authority_uuid=selector["authority_uuid"],
+            incarnation="cancellation-reader", clock=clock))
+        control = opened.enter_context(ControlStore.open_readonly(
+            selector["control_store"], incarnation="cancellation-reader",
+            clock=clock))
+        exits = _owner_exits(jobs, control, answer["cancellation"], configuration, selector_path)
+    if exits:
+        answer["waiting"] = exits
+    return answer
+
+
+def _read(selector, job_id, clock):
+    """`cancellation`, `control` and `run` (word, reason) of this Run, from one `job_status.read`."""
+    from tools import job_status
+    try:
+        document = job_status.read(instance.settings(selector), clock=clock, job_ids=[job_id])
+        job = next(one for one in document["jobs"] if one["job_id"] == job_id)
+        word, reason = job_status.run_words(document, [job_id])[job_id]
+    except Exception as failure:                              # noqa: BLE001 -- the request above stands either way
+        why = "this Run's status could not be read: " + str(getattr(failure, "message", failure))
+        return {"cancellation": None, "control": None, "run": {"word": "UNKNOWN", "reason": why}}
+    return {"cancellation": job.get("cancellation"), "control": job.get("control"), "run": {"word": word, "reason": reason}}
 
 
 def _owner_exits(jobs, control, report, configuration, selector_path):

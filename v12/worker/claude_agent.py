@@ -239,6 +239,15 @@ REVIEW_DISK_ROOT = "/scratch"
 # (DESIGN ART-1a); nothing here polls, signals or records.
 TEMP_DISK_ROOT = REVIEW_DISK_ROOT
 VERIFIER_TEMP_TARGET = "/scratch-verifier"
+# 07X: THE VERIFIER'S HOME, CACHE AND BYTECODE ROOTS ARE DISK MOUNTS TOO, each
+# the manager's bind of its own `temp_space.VERIFIER_DIRECTORIES` entry at a
+# fixed target (`oci.VERIFIER_TARGETS`), proved, held, re-proved and emptied
+# exactly as TMPDIR is. The selected layout's 4 and 8 MiB `noexec` tmpfs roots
+# were filled at once by pip, npm or cargo caches (Drift pilot); they are still
+# proved (the image marker binds them) but no longer back a variable.
+VERIFIER_ROOT_TARGETS = (("HOME", "/scratch-verifier-home"),
+                         ("XDG_CACHE_HOME", "/scratch-verifier-cache"),
+                         ("PYTHONPYCACHEPREFIX", "/scratch-verifier-pycache"))
 TEMP_SPACE_DOCUMENT = ".baton-temp-space.json"
 TEMP_SPACE_SCHEMA = "baton.v12.temp-space/3"
 TEMP_SPACE_MEMBERS = ("schema", "attempt_id", "bytes", "setting", "command")
@@ -3228,10 +3237,10 @@ class ClaudeAgent:
                 f"the review report destination already exists; a report is "
                 f"authored by this turn and never inherited")
         environments = self._child_environments(scratch)
-        # 05J: the reviewer's verification uses the verifier's proved disk
-        # TMPDIR, exactly as an implementation's verification does.
-        environments["verification"] = dict(environments["verification"],
-                                            TMPDIR=VERIFIER_TEMP_TARGET)
+        # 05J/07X: the reviewer's verification uses the verifier's proved
+        # disk mounts, exactly as an implementation's verification does.
+        environments["verification"] = self._verifier_disk_environment(
+            environments["verification"])
         # W385695 C2: THE REQUIRED REVIEWER VERIFICATION, BEFORE THE PROVIDER
         # and inside the same invocation bound. Nothing is run unless the
         # delivered recovery input requires it.
@@ -4810,9 +4819,28 @@ class ClaudeAgent:
         any child exists; it is held by descriptor and re-proved (object
         identity and the same mount) by `_revalidated_directories` before the
         verifier runs. Absent or wrong refuses: there is no fallback.
+
+        07X: the same proof, in full, for each `VERIFIER_ROOT_TARGETS` mount
+        (HOME, XDG_CACHE_HOME, PYTHONPYCACHEPREFIX).
         """
-        place = VERIFIER_TEMP_TARGET
         space = self._temp_space_delivered()
+        proved = {}
+        try:
+            for name, place in (("TMPDIR", VERIFIER_TEMP_TARGET),
+                                *VERIFIER_ROOT_TARGETS):
+                proved[name] = (place, *self._verifier_mount_proved(place, space))
+        except BaseException:
+            for _place, descriptor, _mount in proved.values():
+                os.close(descriptor)
+            raise
+        self.close()
+        self._verification_mounts = proved
+        (self._verification_temp, self._verification_temp_held,
+         self._verification_temp_mount) = proved["TMPDIR"]
+        return self._verification_temp
+
+    def _verifier_mount_proved(self, place, space):
+        """One verifier disk mount, proved: `(descriptor, mount identity)`."""
         try:
             descriptor = os.open(place, os.O_RDONLY | os.O_DIRECTORY
                                  | os.O_NOFOLLOW)
@@ -4843,15 +4871,14 @@ class ClaudeAgent:
         except BaseException:
             os.close(descriptor)
             raise
-        if self._verification_temp_held is not None:
-            os.close(self._verification_temp_held)
-        self._verification_temp_held = descriptor
-        self._verification_temp = place
-        self._verification_temp_mount = {one: carried[one] for one in
-                                         ("mount_id", "device", "root")}
-        return place
+        return descriptor, {one: carried[one] for one in
+                            ("mount_id", "device", "root")}
 
     _verification_temp_held = None
+    # 07X: name -> (place, held descriptor, mount identity), every verifier
+    # disk mount `_verifier_temp_proved` proved; TMPDIR's is also kept in the
+    # three `_verification_temp*` members above.
+    _verification_mounts = None
 
     def close(self):
         """Release the verifier temp pin `_verifier_temp_proved` holds.
@@ -4859,22 +4886,50 @@ class ClaudeAgent:
         A container's worker keeps it for its process's life and the kernel
         drops it at exit; an in-process host of this adapter (a test harness)
         calls this instead. Idempotent; a later turn proves the mount again."""
-        held, self._verification_temp_held = self._verification_temp_held, None
-        if held is not None:
+        mounts, self._verification_mounts = self._verification_mounts or {}, None
+        self._verification_temp_held = None
+        for _place, held, _mount in mounts.values():
             os.close(held)
 
     def _verifier_temp_pinned(self, pinned, held):
-        """The pinned verifier environment, its TMPDIR the proved mount."""
-        if self._verification_temp_held is None:
+        """The pinned verifier environment, every root a proved disk mount.
+
+        07X: TMPDIR, HOME and the caches are the held verifier mounts, so the
+        descriptors `_pinned_environment` opened (the selected layout's tmpfs
+        roots, or the legacy scratch roots) are released, and a duplicate of
+        each mount's is held instead."""
+        if self._verification_mounts is None:
             self._verifier_temp_proved()
-        kept = []
-        for name, one in held:
-            if name == "TMPDIR":
-                os.close(one)
-            else:
-                kept.append((name, one))
-        kept.append(("TMPDIR", os.dup(self._verification_temp_held)))
-        return dict(pinned, TMPDIR=self._verification_temp), tuple(kept)
+        for _name, one in held:
+            os.close(one)
+        kept = tuple((name, os.dup(descriptor)) for name, (_place, descriptor, _mount)
+                     in self._verification_mounts.items())
+        return self._verifier_disk_environment(pinned), kept
+
+    def _verifier_disk_environment(self, env):
+        """`env` with TMPDIR, HOME and the caches at the proved disk mounts."""
+        if self._verification_mounts is None:
+            self._verifier_temp_proved()
+        return dict(env, **{name: place for name, (place, _descriptor, _mount)
+                            in self._verification_mounts.items()})
+
+    def _verifier_mount_intact(self, name):
+        """The proved verifier mount `name` still names the held object and the
+        same mount, a 0700 directory this worker owns that was not removed."""
+        place, descriptor, mount = self._verification_mounts[name]
+        try:
+            state, current = os.fstat(descriptor), os.lstat(place)
+            carried = self._mount_facts().get(place)
+        except OSError:
+            return False
+        return (stat.S_ISDIR(state.st_mode)
+                and stat.S_IMODE(state.st_mode) == 0o700
+                and state.st_uid == os.geteuid()
+                and state.st_nlink != 0
+                and stat.S_ISDIR(current.st_mode)
+                and (current.st_dev, current.st_ino) == (state.st_dev, state.st_ino)
+                and carried is not None
+                and {one: carried[one] for one in ("mount_id", "device", "root")} == mount)
 
     def _verifier_temp_revalidated(self):
         """05R (review r1, finding 5): THE VERIFIER TMPDIR PINNED BEFORE THE
@@ -4890,39 +4945,27 @@ class ClaudeAgent:
         Whatever the provider planted in it is then removed, so the
         verification starts in an empty TMPDIR; contents that cannot be
         removed refuse too. Answers the proved path."""
-        place, descriptor = self._verification_temp, self._verification_temp_held
-        try:
-            state, current = os.fstat(descriptor), os.lstat(place)
-            carried = self._mount_facts().get(place)
-        except OSError as failed:
-            self._temp_space_unfixable(
-                f"the verifier temp mount {place} proved before the provider "
-                f"ran cannot be validated again ({type(failed).__name__})")
-        if (not stat.S_ISDIR(state.st_mode)
-                or stat.S_IMODE(state.st_mode) != 0o700
-                or state.st_uid != os.geteuid()
-                or state.st_nlink == 0
-                or not stat.S_ISDIR(current.st_mode)
-                or (current.st_dev, current.st_ino) != (state.st_dev, state.st_ino)
-                or carried is None
-                or {one: carried[one] for one in ("mount_id", "device", "root")}
-                != self._verification_temp_mount):
-            self._temp_space_unfixable(
-                f"the verifier temp mount {place} no longer names the mounted "
-                f"directory proved for it before the provider ran, so nothing "
-                f"is run with it as TMPDIR")
+        for name, (place, _descriptor, _mount) in self._verification_mounts.items():
+            if not self._verifier_mount_intact(name):
+                self._temp_space_unfixable(
+                    f"the verifier temp mount {place} no longer names the mounted "
+                    f"directory proved for it before the provider ran, so nothing "
+                    f"is run with it as {name}")
+        place = self._verification_temp
         try:
             self._verifier_temp_emptied()
         except (TaskRefusal, OSError) as failed:
             self._temp_space_unfixable(
-                f"the verifier temp mount {place} could not be emptied of what "
+                f"the verifier temp mounts could not be emptied of what "
                 f"the provider left there ({type(failed).__name__})")
         return place
 
-    def _verifier_temp_emptied(self):
-        """Remove whatever the provider planted in the verifier TMPDIR."""
-        place = self._verification_temp
+    def _verifier_temp_emptied(self, place=None):
+        """Remove whatever the provider planted in one verifier mount, or in
+        every one (07X) when `place` is not given."""
         if place is None:
+            for one, _descriptor, _mount in (self._verification_mounts or {}).values():
+                self._verifier_temp_emptied(one)
             return
         for name in os.listdir(place):
             one = os.path.join(place, name)
@@ -4975,26 +5018,16 @@ class ClaudeAgent:
             # design, so a compiler's grandchildren can resolve it; what is
             # re-proved is that the name still reaches the very object held
             # AND is still the same mount, after the provider ran.
-            if name == "TMPDIR" and named == self._verification_temp:
-                try:
-                    current = os.lstat(named)
-                except OSError as failed:
+            # 07X: and HOME and the caches, each its own proved mount.
+            mounted = (self._verification_mounts or {}).get(name)
+            if mounted is not None and named == mounted[0]:
+                if (not os.path.samestat(state, os.fstat(mounted[1]))
+                        or not self._verifier_mount_intact(name)):
                     raise TaskRefusal(
-                        f"the verification TMPDIR {named} cannot be "
-                        f"validated ({type(failed).__name__})") from failed
-                carried = self._mount_facts().get(named)
-                if (not stat.S_ISDIR(current.st_mode)
-                        or (current.st_dev, current.st_ino)
-                        != (state.st_dev, state.st_ino)
-                        or carried is None
-                        or {one: carried[one] for one in
-                            ("mount_id", "device", "root")}
-                        != self._verification_temp_mount):
-                    raise TaskRefusal(
-                        f"the verification TMPDIR {named} no longer names "
+                        f"the verification {name} {named} no longer names "
                         f"the mounted directory proved for it before the "
                         f"provider ran")
-                self._verifier_temp_emptied()
+                self._verifier_temp_emptied(named)
                 continue
             # THE SELECTED FORM IS RE-PROVED, NOT RE-ASSUMED. Review [R2]:
             # presence is not the topology, so the fs type, the options and

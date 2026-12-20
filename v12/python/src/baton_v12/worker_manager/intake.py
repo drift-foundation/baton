@@ -4218,7 +4218,7 @@ def _settle_prelaunch_custody(store, attempt_id, finish):
         return (row["runtime_id"] is None and row["execution_runtime"] in ("not-started", "cancel-requested")
                 and row["cleanup"] == "pending"
                 and store.operation_record(attempts._start_operation_id(row)) is None
-                and (attempts.provider_home_cessation_of(store, attempt_id) or {}).get("ended_before_start") is True)
+                and attempts.ended_before_start(store, attempt_id))
 
     if not proved(attempt):
         raise ContractRefusal("refused", "precondition",

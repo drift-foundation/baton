@@ -45,6 +45,7 @@ import os
 import sys
 import re
 import stat
+import subprocess
 from types import SimpleNamespace
 
 from baton_v12.records import read_rows
@@ -7314,6 +7315,25 @@ class StageExecution:
                 into["reconciled"] = reconciled
         return answer
 
+    def clean_up_cancelled(self, stage, job=None, *, reason, release_held=False):
+        """06A: a cancelled or deadline-ended attempt's cleanup, FROM DOCKER'S ANSWER,
+        through the worker that holds its allocation (`single_worker.clean_up_cancelled`;
+        a managed integration's preparation and apply through
+        `integration_worker.PreparationAdmission`). A direct integration is asked
+        the same way: it runs last in the tick, after 05L-D's reconciler had its
+        turn, so it finds what that left. None for an attempt with no recorded
+        allocation."""
+        recorded = allocation_of(self.pooled.store, stage["attempt_id"])
+        if recorded is None:
+            return None
+        operations = {one["worker_id"]: one["operations"] for one in self.workers}.get(recorded["worker_id"])
+        clean = getattr(operations, "clean_up_cancelled", None)
+        if clean is None:
+            _refuse(f"worker {recorded['worker_id']!r} composes no cancelled-attempt cleanup capability",
+                    category="refused", code="capability")
+        # `release_held`: only the owner's `attempt end-integration` asks it, of a managed apply.
+        return clean(stage, job, reason=reason, release_held=release_held)
+
     def _cancellation_committed(self, stage):
         """Whether this attempt's own cancellation is journalled (fenced first, then committed)."""
         from baton_v12.worker_manager import attempts, intake
@@ -9230,6 +9250,10 @@ class _PerJobIntegration:
     def settle_unstarted_attempt(self, stage):
         return self._owning(stage).settle_unstarted_attempt(stage)
 
+    def clean_up_cancelled(self, stage, job=None, *, reason, release_held=False):
+        # 06A: served under the stage's own Job, like `claim`.
+        return self._owning(stage).clean_up_cancelled(stage, job, reason=reason, release_held=release_held)
+
     def abandon_attempt(self, *, attempt_id, reason, stage, seconds=None, reclaim=None):
         return self._owning(stage, attempt_id).abandon_attempt(
             attempt_id=attempt_id, reason=reason, stage=stage, seconds=seconds, reclaim=reclaim)
@@ -9256,6 +9280,7 @@ class _PerJobIntegration:
         "temp_space_failure_refused": "stage", "settle_ended_attempt": "stage", "recover_failed_input": "stage",
         "fence_unstarted_attempt": "stage", "retire_ceased_writer": "stage", "settle_prelaunch_custody": "stage",
         "settle_unstarted_attempt": "stage", "abandon_attempt": "stage", "cancel_attempt": "attempt",
+        "clean_up_cancelled": "stage",
         "close": "every", "for_snapshot": "every"}
 
 
@@ -9864,6 +9889,110 @@ class PreparationRuntime:
             worker.session.end({"expect": fixed, "operation_id": "preparation.end-over-temp-space:" + attempt})
         worker._temp_space_settled(attempt)
         return True
+
+    def ended_by_cancellation(self, held, reason):
+        """06A (owner rules; review r1): THIS PREPARATION'S WORKER, CLEANED UP FROM
+        DOCKER'S ANSWER, and the exclusion that ends its membership.
+
+        The preparation runs under its own attempt, and its cleanup is the one
+        owner every cancelled attempt has (`single_worker.clean_up_cancelled`):
+        Docker is asked which containers carry its labels, what is listed is
+        stopped and removed by its id, and only Docker listing none releases
+        its custody -- whether or not its start ever named a runtime, so a
+        start whose reply was lost is never a permanent hold. An attempt that
+        never asked Docker for anything is fenced and settled by the
+        pre-attach owners. Anything Docker has not answered yet raises a
+        nondurable refusal: pending, asked again on the next tick. Answers
+        `runtime-destroyed`, or `fenced-before-start` when no runtime was ever
+        named."""
+        from baton_v12.worker_manager import assignment_of
+        from . import integration_worker
+
+        attempt = held["execution_attempt_id"]
+        operations = self._operations(held)
+        worker, stage = operations._worker, self._stage(held)
+        control = self.deployment.control
+        state = attempt_runtime_of(control, attempt)
+        if state is None or state["execution_runtime"] == "not-started":
+            if state is None:
+                worker.fence_unstarted_attempt(stage, reason=reason)
+            if attempt_runtime_of(control, attempt)["cleanup"] not in ("retained", "complete"):
+                worker.settle_prelaunch_custody(stage, reason=reason)
+        else:
+            answer = worker.clean_up_cancelled(stage, reason=reason)
+            if answer["state"] != "released":
+                raise ContractRefusal(
+                    "refused", "precondition",
+                    f"cancelled managed preparation {attempt}: {answer.get('why')}; its capacity stays held and the "
+                    f"serving manager asks Docker again on its next tick")
+        fixed = integration_worker._admissible(assignment_of(control, attempt))
+        if self.authority.assignment_of(fixed["work_ref"]["work_id"]) == fixed:
+            worker.session.end({"expect": fixed, "operation_id": "preparation.end-cancelled:" + attempt})
+        return "fenced-before-start" if attempt_runtime_of(control, attempt)["runtime_id"] is None else "runtime-destroyed"
+
+    def published_apply(self, orchestration_id):
+        """06A (R3): whether this managed apply's publication is a COMPLETED effect:
+        the configured target reference actually stands at the revision the
+        publication imports. A journalled intent, a membership state or any
+        other record is not; a cancellation never undoes a completed one."""
+        publication = reconciliation.publication_of(self.deployment.integration, orchestration_id, "apply")
+        if publication is None or publication["imported_revision"] == publication["admitted_old_revision"]:
+            return False
+        target = self.deployment._place("integration_target")["path"]
+        reference = self.deployment.given["integration_target_reference"]
+        return self.deployment.reconciliation_profile.revision(target, reference) == publication["imported_revision"]
+
+    def _apply_hold(self, stage, orchestration_id):
+        """06A: this managed apply's target entry and lease, as the coordinator holds them NOW."""
+        from baton_v12.integration import queue
+
+        attempt = stage["attempt_id"]
+        lease = queue.lease_of(self.deployment.integration, "managed-lease:" + attempt)
+        target_id = None if lease is None else lease["canonical_target_id"]
+        if target_id is None:
+            try:
+                target_id = reconciliation.managed_result_of(self.deployment.integration, orchestration_id)["canonical_target_id"]
+            except ContractRefusal:
+                return None, None       # no managed result yet: nothing was enqueued for its apply
+        entry = None if target_id is None else next(
+            (one for one in queue.entries_of(self.deployment.integration, target_id) if one["entry_id"] == "managed-entry:" + attempt), None)
+        return entry, lease
+
+    def release_apply_hold(self, stage, orchestration_id, reason, *, published=False, release_held=False):
+        """06A (H1): what a cancelled managed apply still holds at its target, released in
+        the state the coordinator has it: a queued entry refused, a leased one refused under
+        its own live grant (the target stays where it was). Answers what is left:
+        `published` (the target carries its publication: never undone, its own recovery
+        settles the entry and lease), `held` (an entry held for inspection over a blocked
+        target, left for the owner's `attempt end-integration`, which abandons its lease
+        under `release_held`), or the entry's state after."""
+        from baton_v12.integration import queue
+
+        entry, lease = self._apply_hold(stage, orchestration_id)
+        if entry is None:
+            return None
+        live = lease is not None and lease["state"] == "live"
+        if published:
+            return "published" if live or entry["state"] in ("queued", "leased") else entry["state"]
+        settlement = {"reason": "managed apply cancelled", "detail": {"cancellation": reason}}
+        if entry["state"] == "queued":
+            queue.refuse_entry(self.deployment.integration, settlement=settlement, canonical_target_id=entry["canonical_target_id"],
+                               entry_id=entry["entry_id"], lease_id=None, fence=None)
+        elif entry["state"] == "leased" and live:
+            queue.refuse_entry(self.deployment.integration, settlement=settlement,
+                               **{name: lease[name] for name in ("canonical_target_id", "entry_id", "lease_id", "fence")})
+        elif entry["state"] == "held":
+            if not live:
+                return "abandoned"      # its lease already ended; the target keeps its block
+            if not release_held:
+                return "held"
+            queue.abandon_lease(self.deployment.integration, lease_id=lease["lease_id"], fence=lease["fence"], recovery={
+                "attempt_id": lease["attempt_id"],
+                "evidence": "attempt end-integration for cancelled Run (" + reason + "): Docker lists no container "
+                            "under this attempt's labels and the target reference does not carry its publication"})
+            return "abandoned"
+        entry, _lease = self._apply_hold(stage, orchestration_id)
+        return entry["state"]
 
     def poll(self, held, parent, job, execution):
         from baton_v12.integration import managed_execution, reconciliation

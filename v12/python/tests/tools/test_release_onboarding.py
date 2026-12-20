@@ -126,11 +126,12 @@ class FromTheReleaseTarballToAScheduledJob(release_fixture.ReleaseTarballInstall
                        "--request-id", str(uuid.uuid4()), "--role", "implementation", "--account", "claude-team",
                        "--model", "claude-sonnet-5-5", "--reasoning-level", "medium", "--reported-identity", "claude-sonnet-5-5",
                        "--images", str(self.images), "--network", NETWORK, "--workspace-group", WORKSPACE_GROUP,
-                       "--verification", "sh tests/verify.sh")
+                       "--verification", "sh tests/verify.sh", "--template", "implementation-review/4")
         self.assertIn("added     claude-team-impl", done.stdout)
         done = self.ok(installed, "pool", "add-worker", "claude-team-review", "--instance", self.selector,
                        "--request-id", str(uuid.uuid4()), "--role", "review", "--account", "claude-team",
-                       "--model", "claude-opus-5-5", "--reasoning-level", "medium", "--reported-identity", "claude-opus-5-5")
+                       "--model", "claude-opus-5-5", "--reasoning-level", "medium", "--reported-identity", "claude-opus-5-5",
+                       "--template", "implementation-review/4")
         self.assertIn("added     claude-team-review", done.stdout)
         configured = json.loads((self.destination / "deployment.json").read_text())
         workers = {one["worker_id"]: one for one in configured["workers"]}
@@ -155,7 +156,7 @@ class FromTheReleaseTarballToAScheduledJob(release_fixture.ReleaseTarballInstall
                        "--authority-uuid", selector["authority_uuid"],
                        "--authority", str(self.destination / "db" / "authority.sqlite3"),
                        "--control", selector["control_store"], "--project", project, "--source", "installed",
-                       "--task", "First change", "--statement", "Make the agreed first change.",
+                       "--template", "implementation-review/4", "--task", "First change", "--statement", "Make the agreed first change.",
                        "--acceptance", "The change is implemented and verified.", "--job-scope", "tests",
                        "--verification", "sh tests/verify.sh",
                        "--request-file", str(self.disk / "first-run-request.json"))

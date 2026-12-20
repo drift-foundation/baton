@@ -29,7 +29,7 @@ def _selection_unknown(selector, why):
                  causes=[], fixes=[status])]
 
 
-def _waiting(jobs, job_ids):
+def _waiting(document, job_ids):
     """[{run, phase, stage_id, state: "WAITING", reason, detail, causes: [{kind, reason, detail, fix}], fixes}] of these Runs.
 
     Read from the scheduler's own WAITING observation in the status document,
@@ -38,13 +38,10 @@ def _waiting(jobs, job_ids):
     holds the exact `account resume` command(s). Round 3: a wait is listed for
     a queued phase and for a held attempt of any phase (`attempt`: a recovery
     analysis, a judgment or an integration preparation on a paused account)."""
-    from baton_v12.job_manager import Unobserved, status
     job_ids = [job_ids] if isinstance(job_ids, str) else list(job_ids)  # one Run or several
-    try:
-        document = status(jobs, Unobserved(), observed_at=jobs._now(), job_ids=job_ids)
-    except Exception as failure:                              # noqa: BLE001
+    if isinstance(document, Exception):
         # This view is also the recovery view: a status that cannot be derived never hides the rest of it.
-        return [dict(state="UNKNOWN", reason="this Job's Run status could not be read: " + str(getattr(failure, "message", failure)))]
+        return [dict(state="UNKNOWN", reason=_unread(document))]
     found = []
     for job in document.get("jobs", ()):
         for stage in job.get("stages", ()) if job.get("job_id") in job_ids else ():
@@ -58,39 +55,42 @@ def _waiting(jobs, job_ids):
     return found
 
 
-def _tiers(jobs, job_ids):
+def _tiers(document, job_ids):
     """06K (owner ruling 2026-12-17): [{run, current, no_progress_rounds, nominated_tier?, nominate?}] of these
     Runs, from the status document's `cost_tier`: the no-progress count and, below a placed higher tier, the
     owner's structured exits (`{label, command, text}`, each command complete) that nominate it."""
-    from baton_v12.job_manager import Unobserved, status
-    try:
-        document = status(jobs, Unobserved(), observed_at=jobs._now(), job_ids=list(job_ids))
-    except Exception as failure:                              # noqa: BLE001
-        return [dict(state="UNKNOWN", reason="this Job's Run status could not be read: " + str(getattr(failure, "message", failure)))]
+    if isinstance(document, Exception):
+        return [dict(state="UNKNOWN", reason=_unread(document))]
     keep = ("current", "no_progress_rounds", "nominated_tier", "nominate")
     return [dict(run=job["job_id"], **{key: job["cost_tier"][key] for key in keep if key in job["cost_tier"]})
             for job in document.get("jobs", ()) if job.get("job_id") in job_ids and type(job.get("cost_tier")) is dict
             and "no_progress_rounds" in job["cost_tier"]]
 
 
-def _headlines(selected, places, job_ids, clock):
-    """07A: [{run, headline, reason}] of these Runs, from the read status and the TUI use
-    (`read_status` and `job_observation.job_view`), so a READY FOR INTEGRATION Run names
-    `job candidate J --diff <file>` here exactly as it does there."""
-    from baton_v12.job_manager.reading import read_status
-    from tools import job_observation
+def _unread(failure):
+    return "this Job's Run status could not be read: " + str(getattr(failure, "message", failure))
+
+
+def _read(selected, job_ids, clock):
+    """07F (R1): THE status read (`job_status.read`, what `status --json` reads: the same loaders, stores,
+    Authority catalog and exchange observer), scoped to these Runs so it stays fast and no other Job's
+    records can change it. Headlines, waits and tiers all come from this one document; a read that fails
+    is returned as its exception, and each of them says UNKNOWN with its reason."""
+    from tools import instance, job_status
     try:
-        document = read_status(selected["job_store"], authority_uuid=selected["authority_uuid"], incarnation="work-show-status",
-                               clock=clock, control_store=selected["control_store"], authority_store=places["authority_store"],
-                               job_ids=list(job_ids))
+        return job_status.read(instance.settings(selected), clock=clock, job_ids=list(job_ids))
     except Exception as failure:                              # noqa: BLE001
-        return [dict(headline="UNKNOWN", reason="this Job's Run status could not be read: " + str(getattr(failure, "message", failure)))]
-    found = []
-    for job in document.get("jobs", ()):
-        if job.get("job_id") in job_ids:
-            seen = job_observation.job_view(document, job)
-            found.append(dict(run=job["job_id"], headline=seen["headline"], reason=seen["headline_reason"]))
-    return found
+        return failure
+
+
+def _headlines(document, job_ids):
+    """07A/07F: [{run, headline, reason}] of these Runs; each word is `job_observation.job_view`'s
+    (`run_word`), so `job status` says what every other surface says."""
+    from tools import job_status
+    if isinstance(document, Exception):
+        return [dict(run=run, headline="UNKNOWN", reason=_unread(document)) for run in job_ids]
+    words = job_status.run_words(document, job_ids)
+    return [dict(run=run, headline=word, reason=reason) for run, (word, reason) in words.items()]
 
 
 def main(argv):
@@ -142,9 +142,10 @@ def main(argv):
             # Round 3: read for the Job's CURRENT Runs, so a replacement Run's wait is shown. A current Run this
             # store has not created yet has no phase that could wait.
             admitted = [run for run in current if creation.created_job_of(jobs, run) is not None]
-            result["waiting"] = _waiting(jobs, admitted) if admitted else []
-            result["cost_tier"] = _tiers(jobs, admitted) if admitted else []
-        result["runs"] = _headlines(selected, places, admitted, clock) if admitted else []
+        document = _read(selected, admitted, clock) if admitted else None
+        result["waiting"] = _waiting(document, admitted) if admitted else []
+        result["cost_tier"] = _tiers(document, admitted) if admitted else []
+        result["runs"] = _headlines(document, admitted) if admitted else []
     if unread is not None:
         result["waiting"] = _selection_unknown(args.instance, unread)
     if nomination is None:

@@ -12,8 +12,7 @@ def _ceased(store, record):
     # Work 030: a fenced never-started attempt keeps its positive absence after
     # the fence moved its axis (and after its settlement made it terminal).
     if token is None and state.get('runtime_id') is None and state['execution_runtime'] in ('not-started', 'cancel-requested', 'destroyed'):
-        proof = attempts.provider_home_cessation_of(store, record['attempt_id'])
-        return bool(proof and proof.get('ended_before_start'))
+        return attempts.ended_before_start(store, record['attempt_id'])
     return (state['execution_runtime'] == 'destroyed' and state['cleanup'] in ('complete', 'retained')
             and token is not None and token['returned'])
 

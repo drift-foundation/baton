@@ -101,6 +101,9 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     "tests.tools.test_instance",
                     "tests.tools.test_runtime_upgrade",
                     "tests.tools.test_instance_maintenance",
+                    # Job 07S. `instance repository update`: fixture Git
+                    # repositories and a stand-in runtime under a temporary root.
+                    "tests.tools.test_repository_update",
                     # Job 04A. Builds, batch evidence, releases and deploys:
                     # a disposable fixture Git repository, stand-in runtimes
                     # and instances under temporary roots, an injected runner

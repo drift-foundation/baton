@@ -170,11 +170,10 @@ class ManualTakeover(unittest.TestCase):
         c.drive(c.job, c.ops, 'implementation', 'waiting')
         self.assertEqual(c.only_attempt(c.ops, 'implementation'), chosen['attempt_id'])
 
-    def test_cancelled_question_and_answering_review_are_ended_on_all_surfaces(self):
-        from copy import deepcopy
+    def cancelled_answering_review(self):
+        """A manual Run with a question awaiting its answer and an answering review,
+        cancelled and swept: (the review's attempt, each phase's episodes, the last status)."""
         from baton_v12.job_manager import cancellation
-        from tools import job_observation, job_viewer, job_tui, runtime_upgrade
-        from tests.tools import test_job_observation as displays
         from tests.tools import test_native_handoffs as native
         c = self.case
         engine_call = type(c.engine).__call__
@@ -204,6 +203,55 @@ class ManualTakeover(unittest.TestCase):
             doc = projection.status(c.job, c.ops, observed_at=fixtures.NOW)
             if doc['jobs'][0]['cancellation']['shutdown'] == 'complete':
                 break
+        return review, history, doc
+
+    def test_an_interrupted_cancelled_review_settlement_is_finished_by_the_owner_retry(self):
+        """I141 r1 review: the owner's settlement of the cancelled `unable` review is
+        interrupted after it holds the capacity for its settlement and before it confirms
+        the assignment ending; a manager sweep then settles the review's ending. Retrying
+        `run settle-attempt` finishes that exact pending settlement: capacity released,
+        nothing left over, shutdown complete."""
+        from baton_v12.job_manager import cancellation
+        c = self.case
+        review, _, doc = self.cancelled_answering_review()
+        self.assertEqual(doc['jobs'][0]['cancellation']['shutdown'], 'within-bound')
+        c.ops.close()
+        with mock.patch.object(scheduler, 'confirm_settlement', side_effect=RuntimeError('interrupted')), \
+                self.assertRaises(RuntimeError):
+            c.settle_exact(review, phase='review', operation='settle-cancelled-review')
+        self.assertTrue(scheduler.settlement_pending(c.job, review))
+        c.reconnect()
+        sweep(c.job, c.ops, now=fixtures.NOW)
+        self.assertIsNotNone(cancellation.fence_of(c.job, 'job-a'))
+        # THE MANAGER'S NEXT PASS SETTLES THE REVIEW'S ENDING (`_retire_ended_review`) without
+        # confirming the owner's hold. This fixture's review froze no result, so only the
+        # correlation of its frozen result is simulated; the conclude act and the ending are real.
+        from baton_v12.job_manager import ending, review_driver
+        [stage] = [one for act, one in projection.owed_exchange(projection.stage_states(c.job, c.ops))
+                   if act == 'conclude' and one['attempt_id'] == review]
+        with mock.patch.object(review_driver, 'cancelled_review_evidence',
+                               return_value={'result_id': 'simulated', 'manifest_digest': 'sha256:' + '0' * 64,
+                                             'receipt_digest': 'sha256:' + '0' * 64, 'outcome': 'cancelled'}):
+            c.ops.conclude(stage, submission.job_of(c.job, 'job-a'))
+        self.assertIsNotNone(ending.ending_of(c.job, 'job-a/review', 1)['settlement'])
+        self.assertEqual((scheduler.settlement_pending(c.job, review), scheduler.allocation_of(c.job, review)['allocation_state']),
+                         (True, 'reserved'))
+        c.ops.close()
+        c.settle_exact(review, phase='review', operation='settle-cancelled-review')
+        c.reconnect()
+        sweep(c.job, c.ops, now=fixtures.NOW)
+        self.assertFalse(scheduler.settlement_pending(c.job, review))
+        self.assertEqual(scheduler.allocation_of(c.job, review)['allocation_state'], 'released')
+        job = projection.status(c.job, c.ops, observed_at=fixtures.NOW)['jobs'][0]
+        self.assertEqual((job['cancellation']['shutdown'], job['cancellation'].get('cleanup', {}).get('leftovers', [])),
+                         ('complete', []), json.dumps(job['cancellation']))
+
+    def test_cancelled_question_and_answering_review_are_ended_on_all_surfaces(self):
+        from copy import deepcopy
+        from tools import job_observation, job_viewer, job_tui, runtime_upgrade
+        from tests.tools import test_job_observation as displays
+        c = self.case
+        review, history, doc = self.cancelled_answering_review()
         if doc['jobs'][0]['cancellation']['shutdown'] != 'complete':
             c.ops.close()
             c.settle_exact(review, phase='review', operation='settle-cancelled-review')

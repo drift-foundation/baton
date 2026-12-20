@@ -1778,3 +1778,136 @@ class HostGitIsTheOnlyGitSpawner(unittest.TestCase):
         for text in ('profile in ("git", "git-line")', 'GIT_PROFILE = "git"', 'host_git.worktree(place, "status")',
                      'run(["env", "python3", "git"])', 'run(["python3", "-m", "pytest"])'):
             self.assertFalse(self.spawns(text), text)
+
+
+class OneStatusReader(unittest.TestCase):
+    """07F (owner ruling R1/R3, 2026-12-19): `tools.job_status.read` is THE status read. `status` and
+    `status --json`, the publisher behind the TUI and the viewer, `job status J` and the report `job cancel`
+    prints all read through it; no other module calls `read_status` or composes the status projection over
+    stores and an observation itself. In `src/` and `tools/` this counts every such SITE: an import of
+    `read_status`/`_read_status` or of the projection's `status` from `baton_v12.job_manager` (or its
+    `reading`/`projection` modules), an attribute call `<x>.read_status(...)` / `reading.status(...)` /
+    `projection.status(...)`, and a constructed `_Observing(...)`.
+
+    OWNERS may hold sites: job_status (the read), `reading` (its composition) and the package's re-export.
+    DECIDERS hold exactly the sites listed, each with why: they decide inside an act over stores they
+    already hold and print no Run word."""
+
+    ROOT = HostGitIsTheOnlyGitSpawner.ROOT
+    OWNERS = {"tools/job_status.py", "src/baton_v12/job_manager/reading.py", "src/baton_v12/job_manager/__init__.py"}
+    DECIDERS = {
+        "tools/replace_run.py": 1,         # live_reason: is this Run still live, inside `job replace-run`
+        "tools/authoring_baseline.py": 1,  # _attempts_of: the attempts a supervisor act fences, under its own read
+        "src/baton_v12/job_manager/job_archive.py": 1,     # job_document: the Runs an archive act checks, in its transaction
+        "src/baton_v12/job_manager/admission_drain.py": 1,  # report: `drain-status`'s admission report, unless handed the read's Jobs
+    }
+    # What a status composition calls, by the fully qualified name Python binds it to.
+    TARGETS = {"baton_v12.job_manager.read_status", "baton_v12.job_manager._read_status", "baton_v12.job_manager.status",
+               "baton_v12.job_manager.reading.read_status", "baton_v12.job_manager.reading._read_status",
+               "baton_v12.job_manager.reading.status", "baton_v12.job_manager.projection.status"}
+
+    @staticmethod
+    def module_of(relative):
+        """`(module, is a package)`: the dotted module a file under `src/` or `tools/` is imported as."""
+        parts = relative[:-len(".py")].split(os.sep)
+        parts = parts[1:] if parts[0] == "src" else parts
+        return ".".join(parts[:-1] if parts[-1] == "__init__" else parts), parts[-1] == "__init__"
+
+    @classmethod
+    def sites(cls, text, module="tools.example", package=False):
+        """Each status-composition site in `text`, the source of `module`. 07F round 5 (R3): imports resolve as
+        Python resolves them -- absolute, package-relative (`from ..job_manager import read_status`) and aliased
+        (`import baton_v12.job_manager.reading as r`, `from .. import job_manager as jm`) -- so an import of a
+        target, or a call through an attribute chain that resolves to one, is a site whatever its spelling."""
+        import ast
+        here = module.split(".") if package else module.split(".")[:-1]
+        bound, found = {}, []
+
+        def absolute(node):
+            if not node.level:
+                return node.module or ""
+            base = here[:len(here) - (node.level - 1)] if node.level - 1 <= len(here) else []
+            return ".".join(base + ([node.module] if node.module else []))
+
+        def resolved(expression):
+            if isinstance(expression, ast.Name):
+                return bound.get(expression.id, expression.id)
+            if isinstance(expression, ast.Attribute):
+                owner = resolved(expression.value)
+                return owner and owner + "." + expression.attr
+            return None
+        tree = ast.parse(text)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for one in node.names:
+                    bound[one.asname or one.name.split(".")[0]] = one.name if one.asname else one.name.split(".")[0]
+            elif isinstance(node, ast.ImportFrom):
+                source = absolute(node)
+                for one in node.names:
+                    bound[one.asname or one.name] = source + "." + one.name
+                    if source + "." + one.name in cls.TARGETS:
+                        found.append((node.lineno, "import " + source + "." + one.name))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                target = resolved(node.func)
+                # A name bound nowhere in this text (a fragment) is read as the module it spells.
+                loose = (node.func.attr == "status" and isinstance(node.func.value, ast.Name)
+                         and node.func.value.id not in bound and node.func.value.id in ("reading", "projection", "job_manager"))
+                if target in cls.TARGETS or loose or node.func.attr in ("read_status", "_read_status"):
+                    found.append((node.lineno, "call " + (target or "?." + node.func.attr)))
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_Observing":
+                found.append((node.lineno, "_Observing"))
+        return found
+
+    def scan(self):
+        found = {}
+        for top in ("src", "tools"):
+            for directory, _subdirectories, names in os.walk(os.path.join(self.ROOT, top)):
+                for name in names:
+                    if name.endswith(".py"):
+                        place = os.path.join(directory, name)
+                        relative = os.path.relpath(place, self.ROOT)
+                        with open(place, encoding="utf-8") as handle:
+                            hits = self.sites(handle.read(), *self.module_of(relative))
+                        if hits and relative not in self.OWNERS:
+                            found[relative] = hits
+        return found
+
+    def test_only_job_status_reads_status(self):
+        found = self.scan()
+        composing = {relative: hits for relative, hits in found.items() if relative not in self.DECIDERS}
+        self.assertEqual(composing, {}, "read status through tools.job_status.read(settings, job_ids=...), never read_status "
+                                        "or the projection over stores of your own")
+        changed = {relative: (allowed, len(found.get(relative, ()))) for relative, allowed in self.DECIDERS.items()
+                   if len(found.get(relative, ())) != allowed}
+        self.assertEqual(changed, {}, "DECIDERS is exact (allowed, found)")
+
+    def test_the_scan_finds_every_spelling(self):
+        tool, manager = ("tools.example", False), ("baton_v12.worker_manager.example", False)
+        for text, where in (("from baton_v12.job_manager import read_status", tool), ("from baton_v12.job_manager.reading import read_status", tool),
+                            ("from baton_v12.job_manager import Unobserved, status", tool), ("document = projection.status(jobs, ops, observed_at=now)", ("baton_v12.job_manager.example", False)),
+                            ("operations = _Observing(control, observed)", tool), ("job_manager.read_status(store)", tool),
+                            # resolved as Python resolves them: package-relative and aliased (r4 review R3)
+                            ("from ..job_manager import read_status\nread_status(store)", manager),
+                            ("from ..job_manager import read_status as fetch\nfetch(store)", manager),
+                            ("from .. import job_manager as jm\njm.status(jobs, ops, observed_at=now)", manager),
+                            ("from ..job_manager import reading as r\nr.status(jobs, ops, observed_at=now)", manager),
+                            ("import baton_v12.job_manager.reading as r\nr.status(jobs, ops, observed_at=now)", tool),
+                            ("import baton_v12.job_manager\nbaton_v12.job_manager.status(jobs, ops, observed_at=now)", tool),
+                            ("from .reading import _read_status", ("baton_v12.job_manager.example", False)),
+                            ("from . import status", ("baton_v12.job_manager", True))):
+            with self.subTest(text=text):
+                self.assertTrue(self.sites(text, *where), text)
+        for text, where in (("from baton_v12.job_manager import cancellation", tool), ("worker_visibility.rows_of(x)", tool),
+                            ("job_status.read(settings, job_ids=[run])", tool), ("request_acceptance.status(store, request)", tool),
+                            ("from . import status", tool), ("from .. import status\nstatus.rows(x)", manager),
+                            ("from ..worker_manager import status as s\ns.status(x)", manager)):
+            with self.subTest(text=text):
+                self.assertFalse(self.sites(text, *where), text)
+
+    def test_the_scan_resolves_a_real_package_relative_reader(self):
+        """The r4 review's repro, as a file of the real tree would hold it."""
+        relative = os.path.join("src", "baton_v12", "worker_manager", "example.py")
+        self.assertEqual(self.module_of(relative), ("baton_v12.worker_manager.example", False))
+        self.assertEqual(self.sites("from ..job_manager import read_status\nread_status(store)", *self.module_of(relative)),
+                         [(1, "import baton_v12.job_manager.read_status")])

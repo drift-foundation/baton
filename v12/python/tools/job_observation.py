@@ -304,11 +304,14 @@ def decision_actions(job, phases):
     common = " " + job_id + " --instance <instance>"
     # 01L S6b: Job-level acts name the Job (J); they pin its current Run.
     cancel = "job cancel " + shlex.quote(str(run_work_id(job) or "<job>")) + " --instance <instance> --reason <reason>"
-    def add(phase, reason, command, verbatim=False):
+    def add(phase, reason, command, verbatim=False, decisive=False):
         action = dict(phase=phase, reason=reason, command=command)
         if verbatim:
             # 02Y R2: one complete, concrete command shown on its own line, never wrapped.
             action["verbatim"] = True
+        if decisive:
+            # 07F: the Run's own recovery decision; DECISION whatever its other phases do.
+            action["decisive"] = True
         if action not in actions:
             actions.append(action)
 
@@ -378,7 +381,7 @@ def decision_actions(job, phases):
                 operands += flags((("prior-successor", "successor_job_id"), ("prior-verification-attempt", "verification_attempt_id"),
                                    ("prior-verification-digest", "verification_result_digest")), lineage)
             add(phase, "Owner recovery decision required" + reason, "run recovery-item" + stores + selector
-                + "; run recovery-decide" + stores + selector + choice + operands)
+                + "; run recovery-decide" + stores + selector + choice + operands, decisive=True)
         elif record.get("kind") == "publication":
             selector = " --stage " + shlex.quote(phase) + " --episode " + str(record["episode"])
             operands = flag("expect-attempt", record["attempt_id"]) + flags((("expect-selection-digest", "selection_digest"),
@@ -514,7 +517,37 @@ def decision_actions(job, phases):
 ANALYSIS_FAILED = "failure reason unknown (analysis failed: %s)"
 
 
-def _job_headline(job, phases, display=None):
+# 06A (H3): a cancelled Run whose cleanup needs attention; what each leftover holds and its commands.
+CLEANUP_ATTENTION = "CANCELLED -- cleanup needs attention"
+
+
+def cleanup_leftovers(job):
+    """The cancelled Run's leftovers when its cleanup needs attention, else []."""
+    cleanup = _mapping(_mapping(job.get("cancellation")).get("cleanup"))
+    if cleanup.get("state") != "needs-attention":
+        return []
+    return [one for one in _rows(cleanup.get("leftovers")) if type(one) is dict]
+
+
+def _leftover(one):
+    what = ("" if one.get("phase") is None else _status_text(one.get("phase")) + " ") + "worker " + _status_text(one.get("attempt_id"))
+    return what[0].upper() + what[1:] + " still holds " + ", ".join(_status_text(hold) for hold in (one.get("holds") if type(one.get("holds")) is list else []))
+
+
+def cleanup_facts(job):
+    """Per leftover: what it holds, then each supported command that clears it, verbatim (a command is its own fact)."""
+    facts = []
+    for one in cleanup_leftovers(job):
+        facts.append("Cleanup needs attention: " + _leftover(one))
+        for exit_ in _rows(one.get("exits")):
+            argv = _mapping(exit_).get("command")
+            facts.append("  " + _status_text(exit_.get("label")) + ": " + _status_text(exit_.get("text")))
+            if type(argv) is list and argv and all(type(word) is str for word in argv):
+                facts.append(COMMAND_FACT + _command_text(shlex.join(argv)))
+    return facts
+
+
+def _job_headline(job, phases, display=None, owed=None, recovery=()):
     completed = _mapping(job.get("owner_closure"))
     if completed.get("completed"):
         # 07H (owner rulings 2026-12-17/18): the owner's completion is the Run's final disposition, with their message.
@@ -615,11 +648,16 @@ def _job_headline(job, phases, display=None):
     if dependencies and not dependencies["open"] and not job.get("cancellation"):
         observation = dependencies.get("observation") or {}
         return "BLOCKED", dependencies["state"] + "; observed " + str(observation.get("observed_at", "unknown"))
-    actions = decision_actions(job, phases)
+    actions = decision_actions(job, phases) if owed is None else owed
     held_phases = {action["phase"] for action in actions}
     moving = any(phase["execution_position"] in ("in progress", "admitted") and phase["stage_id"] not in held_phases for phase in phases)
-    if actions and not moving and not job.get("owner_closure"):
-        return "DECISION", "; ".join(action["phase"] + ": " + action["reason"] for action in actions)
+    # 07F: a recovery decision of this Run (`row_decisions`, or a pending or held `kind=recovery` owner
+    # decision) is DECISION whatever its other phases do. A
+    # phase's own pending action while ANOTHER phase is admitted or running keeps the Run moving
+    # (M386388); that action stays in the Run's detail.
+    owed = list(recovery) + [action for action in actions if action.get("decisive") or not moving]
+    if owed and not job.get("owner_closure"):
+        return "DECISION", "; ".join(action["phase"] + ": " + action["reason"] for action in owed)
     questions = _rows(job.get("owner_questions"))
     if questions and not moving and not job.get("cancellation") and all(one.get("state") != "open" for one in questions):
         return "ANSWER RECORDED", "; ".join(_status_text(one.get("phase")) + ": " + _status_text(one.get("question")) for one in questions) + "; awaiting delivery"
@@ -630,8 +668,14 @@ def _job_headline(job, phases, display=None):
         # within-bound, absent or unreadable -- is still a request. A failure or owner decision answered above
         # keeps priority while shutdown is pending. Completed shutdown owes no
         # owner action; recorded failures above keep their precedence.
+        # 06A (H2/H3): `complete` is the final check over current facts (nothing left: no container,
+        # custody, token, lease, entry or capacity). Once the manager has run the cleanup and something
+        # is left, it needs attention, and each leftover's commands are printed where detail opens.
         if job["cancellation"].get("shutdown") == "complete":
             return "CANCELLED", "Cancellation shutdown complete: every target has settled and nothing further is admitted."
+        left = cleanup_leftovers(job)
+        if left:
+            return CLEANUP_ATTENTION, "; ".join(_leftover(one) for one in left) + "; run the commands shown for each."
         return "CANCELLATION REQUESTED", ""
     # 05U round 3 (U3): AN ATTEMPT HELD BY A PAUSED ACCOUNT IS WAITING, whatever its phase's own word is (a
     # judgment or an integration preparation inside an admitted phase): nothing of it runs until the resume.
@@ -682,15 +726,6 @@ def _job_headline(job, phases, display=None):
     # no positive running evidence is not progress -- genuine activity
     # elsewhere was answered above. No exit is observed and nothing recorded
     # says what happens next, so the Job is honestly UNKNOWN, named by phase.
-    unconfirmed = []
-    for phase in phases:
-        if (phase["admission"] == "admitted"
-                and phase["execution_position"].startswith("not confirmed running")):
-            sentence = phase["stage_id"] + ": " + phase["reason"]
-            if sentence not in unconfirmed:
-                unconfirmed.append(sentence)
-    if unconfirmed:
-        return "UNKNOWN", "; ".join(unconfirmed)
     waits = [stage for stage, phase in zip(stages, phases) if waits_now(stage, phase["state"])]
     if waits:
         # 05U: a named cause (a paused account) is said; busy capacity keeps its wording.
@@ -703,8 +738,29 @@ def _job_headline(job, phases, display=None):
             if states and all(state == "completed" for state in states):
                 reason = "The planned phase finished." if len(states) == 1 else f"All {len(states)} planned phases finished."
             return "AWAITING ASSIGNMENT", reason
+    # 07F: a queued phase on a committed capacity reservation is admitted (the pooled reservation commits
+    # before its offer receipt); a released or recovery-required allocation is not.
+    reserved = [phase["stage_id"] for phase in phases if phase["state"] == "queued" and phase["admission"] == "admitted"
+                and _mapping(phase.get("live_allocation")).get("allocation_state") == "reserved"]
+    if reserved:
+        return "ADMITTED", "; ".join(one + ": capacity reserved; offer not yet recorded" for one in reserved)
     if any(state == "queued" and (not manual_open or stage.get("selected_at")) for stage, state in zip(stages, states)):
         return "QUEUED", ""
+    # 07F: UNKNOWN comes last and always says why, by phase.
+    unconfirmed = []
+    for phase in phases:
+        if (phase["admission"] == "admitted"
+                and phase["execution_position"].startswith("not confirmed running")):
+            sentence = phase["stage_id"] + ": " + phase["reason"]
+        elif (str(phase["execution_position"]).startswith("unknown (reported state:")
+              and _POSITIONS.get(phase["state"]) in ("admitted", "in progress")):
+            sentence = phase["stage_id"] + ": reported " + _status_text(phase["state"]) + "; admission evidence missing"
+        else:
+            continue
+        if sentence not in unconfirmed:
+            unconfirmed.append(sentence)
+    if unconfirmed:
+        return "UNKNOWN", "; ".join(unconfirmed)
     if states and all(state == "completed" for state in states):
         # W385263 (owner 2026-11-26): ALL PHASES COMPLETE, with the review
         # verdict beside it only when one durable verdict is bound to this
@@ -737,7 +793,7 @@ def _job_headline(job, phases, display=None):
         return "ANSWERED — HELD", ""
     if _externally_blocked(stages):
         return "BLOCKED", ""
-    return "UNKNOWN", ""
+    return "UNKNOWN", "no rule places its phase states (" + (", ".join(sorted({_status_text(state) for state in states})) or "none recorded") + ")"
 
 
 ALL_PHASES_COMPLETE = "ALL PHASES COMPLETE"
@@ -2887,7 +2943,9 @@ def _position(stage, held):
     elif state == "queued":
         position = "ready"
     elif type(state) is str and state in _POSITIONS:
-        position = _POSITIONS[state] if held["admission"] == "admitted" else "unknown (reported state: " + state + ")"
+        # 07F: positive running evidence of the current attempt is running, admission evidence or not.
+        running = _POSITIONS[state] == "in progress" and confirmed_running(stage)
+        position = _POSITIONS[state] if held["admission"] == "admitted" or running else "unknown (reported state: " + state + ")"
     else:
         position = UNKNOWN
     held["plan_position"] = position if state in HELD_STATES else UNKNOWN
@@ -3341,6 +3399,10 @@ def closed_index_word(observed, archived=False):
 
 def index_status(record, observed):
     """Index words only; preserve full observations and explanations for detail."""
+    if observed.get("job_state") and observed.get("kind") != "work":
+        # 07F: an open Job's state (PARKED) leads, and its Run's own word follows unchanged.
+        words, reason = index_status(record, dict(observed, job_state=None))
+        return observed["job_state"] + " · " + words, reason
     if observed.get("kind") != "work" and observed.get("closed_word"):
         # S5: a closed Job's row says its outcome in one word once its Run has
         # settled; a Run still live, held or uncertain keeps its own headline
@@ -3361,11 +3423,12 @@ def index_status(record, observed):
     if observed.get("kind") == "work":
         return "NOMINATED" if record.get("job_id") else str(record.get("phase", "unknown")).upper(), ""
     headline = observed["headline"]
-    if record.get("owner_closure") and headline not in ("FAILED", "DONE", "NOT INTEGRATED", COMPLETED):
-        headline = "CLOSED"
     # Verdicts belong in detail; keep the established lifecycle spelling.
     if headline.startswith(ALL_PHASES_COMPLETE + " · REVIEW "):
         headline = ALL_PHASES_COMPLETE
+    if record.get("owner_closure") and headline not in ("FAILED", "DONE", "NOT INTEGRATED", COMPLETED):
+        # 07F: the owner's Run closure is said beside the Run's own word, never in its place.
+        headline = "CLOSED · " + headline
     words = [headline]
     if record.get("archived"):
         words.append("ARCHIVED")
@@ -3475,15 +3538,16 @@ def earlier_run_progress(runs):
     return ["Earlier Run " + str(run.get("job_id")) + (": " + run_progress(run) if run_progress(run) else "") for run in runs]
 
 
-def job_view(document, job, *, labels=None, fault_sentence=None):
-    """Interpret one Job without I/O; callers supply shared project display labels."""
+def job_view(document, job, *, labels=None, fault_sentence=None, row=None):
+    """Interpret one Job without I/O; callers supply shared project display labels.
+    07F: `headline` is `run_word` (`row`: the Job row acting on this Run, else looked up)."""
     phases = [stage_view(stage, _mapping(document).get("observed_at"), job, fault_sentence=fault_sentence,
                          canonical=_mapping(document).get("canonical") is True)
               for stage in _rows(_mapping(job).get("stages"))]
     count = sum(phase["attempt_count"] for phase in phases if phase["state"] in _STATUS_STAGE_STATES and phase["state"] not in TERMINAL_STATES)
     if _mapping(job.get("cancellation")).get("shutdown") == "complete":
         count = 0
-    headline, reason = _job_headline(job, phases, display=job_display(document, job))
+    headline, reason = run_word(document, job, phases, row=row)
     actions = decision_actions(job, phases)
     if phases:
         for action in actions:
@@ -3494,6 +3558,7 @@ def job_view(document, job, *, labels=None, fault_sentence=None):
             else:
                 phases[0]["facts"].append("Pending action: " + action["phase"] + ": " + action["reason"] + "; " + action["command"])
         phases[0]["facts"].extend(nomination_facts(job))
+        phases[0]["facts"].extend(cleanup_facts(job))
         # 05U: a later phase waiting on a paused account is named where detail opens, with its resume.
         for stage, phase in list(zip(_rows(job.get("stages")), phases))[1:]:
             if waits_now(stage, phase["state"]) and wait_reason(stage) and type(job.get("cancellation")) is not dict:
@@ -3763,8 +3828,9 @@ def recovery_actions(row, run, phases, *, installed=None, managed_integration=Fa
                 actions.append(_owner_action(installed, ['job', 'cancel', shlex.quote(str(run_work_id(run) or run['job_id'])), '--reason', '<why>'],
                                              phase=stage['stage_id'], template=['<why>'],
                                              reason='Managed integration preparation is held for recovery and no supported command recovers it (the '
-                                                    "phase's recorded reason says what the manager found). Cancelling ends this Job; it stops no "
-                                                    'preparation worker that may still exist and releases no held integration capacity'))
+                                                    "phase's recorded reason says what the manager found). Cancelling ends this Job; the serving "
+                                                    'manager then stops and removes its integration workers through Docker and releases the held '
+                                                    'integration capacity, and status prints a command for anything it could not clean up'))
         elif (runtime.get('execution_runtime') == 'destroyed' and runtime.get('cleanup') == 'pending'
                 and ending is None and _mapping(stage.get('allocation')).get('allocation_state') == 'recovery-required'):
             actions.append(dict(phase=stage['stage_id'], blocked_dependency='reported pre-existing gap pending owner capture',
@@ -3797,7 +3863,7 @@ def recovery_actions(row, run, phases, *, installed=None, managed_integration=Fa
             command = ('run settle-attempt' + exact + ' --request-id <uuid>; ' if settle else '')
             command += 'run start-phase' + target + ' --request-id <uuid> --body <answer>'
             actions.append(dict(phase=stage['stage_id'], reason='Provider failure: ' + str(runtime['provider_failure']) if runtime.get('provider_failure') else ending or 'Failure before launch', command=command))
-    if row.get('review_uncertainty'):
+    if own_uncertainty(row, run):  # 07F: this Run's items only, never a predecessor's
         actions.append(dict(phase='review', reason='Read the delivered review uncertainty item; no automatic acceptance or retry',
             command='run review-uncertainty-items --jobs <job-store> --authority-uuid <authority-uuid>'))
     return actions
@@ -3815,37 +3881,24 @@ def referenced_run(document, summary):
     return next((run for run in _rows(_mapping(document).get('jobs')) if run.get('job_id') == summary.get('job_id')), None)
 
 
-def shared_job_view(document, row, *, now=None, installed=None, managed_integration=False):
-    """Job index presentation over the shared join; old Run wire facts stay intact.
+def job_row(document, job):
+    """07F: the Job row (`work_views.job_projection`) whose acting Run is `job`, or None. Read from
+    this document each time; nothing is kept between reads."""
+    run_id = _mapping(job).get("job_id")
+    return next((row for row in _rows(_mapping(document).get("job_rows"))
+                 if run_id is not None and _mapping(row.get("acting_run")).get("job_id") == run_id), None)
 
-    Commands are owner choices, never effects of observing. A read carries the
-    evidence timestamp so refresh and offline clients can apply the same age
-    rule without converting an old observation into current running evidence.
-    """
-    run = referenced_run(document, row.get('acting_run'))
-    word = row.get('job_word')
-    result = dict(job_word=word, run_word=None, next_actions=[], causes=[],
-                  evidence_state=row.get('observation_state', 'unavailable'))
-    if word != 'ACTIVE':
-        return result
-    if not isinstance(run, dict):
-        return dict(result, run_word='UNCERTAIN', evidence_state='unavailable')
-    if now is not None and stale_ages(observation_age(document.get('observed_at'), now)):
-        result['evidence_state'] = 'stale'
+
+def run_actions(row, run, phases, *, installed=None, managed_integration=False):
+    """(decisions, actions) owed to the owner for this Run: `decisions`, the stages whose worker asked
+    the owner (unable, awaiting an answer, a held ending), whose actions are exactly the three owner
+    choices; otherwise the recovery actions from typed attempt evidence and the Job row's recovery
+    records. An unreadable ending withdraws every act on its attempt and offers inspection only."""
+    row = _mapping(row)
     stages = _rows(run.get('stages'))
-    observed = job_view(document, run)
-    phases = observed['phases']
-    actions = []
     decisions = []
-    for stage, phase in zip(stages, phases):
+    for stage in stages:
         attempt = stage.get('attempt_id')
-        if attempt:
-            result['causes'].append(dict(run_id=run['job_id'], stage_id=stage['stage_id'], attempt_id=attempt,
-                                        recorded=attempt_cause_lines(stage, attempt) + ([str(_declared_fact(_diagnostic(stage, attempt), 'preparation_failure_message'))]
-                                            if _declared_fact(_diagnostic(stage, attempt), 'preparation_failure_recorded') is True else []) + ([_mapping(stage.get('runtime'))['model_attribution']]
-                                            if _mapping(stage.get('runtime')).get('provider_failure') and _mapping(stage.get('runtime')).get('model_attribution') else []),
-                                        refusals=outstanding_refusals(stage),
-                                        **({'commands': refresh_commands(stage), 'exits': refresh_exits(stage)} if refresh_exits(stage) else {})))
         declaration = _mapping(_diagnostic(stage, attempt).get(_DECLARATION_MEMBER))
         ending = _declared_fact(declaration, 'declared_ending')
         provider = _mapping(stage.get('runtime')).get('provider_failure')
@@ -3888,40 +3941,102 @@ def shared_job_view(document, row, *, now=None, installed=None, managed_integrat
     # 03Z: an accepted review interrupted at cleanup is no longer a blocked
     # dependency: `settle-attempt` settles its custody and the serving
     # manager then commits the accepted ending from that owner settlement.
-    result['next_actions'] = actions
-    if run.get('cancellation') and _mapping(run['cancellation']).get('shutdown') != 'complete':
-        run_word = 'STOPPING'
-    elif decisions:
-        run_word = 'DECISION'
-    elif result['evidence_state'] != 'available':
-        run_word = 'UNCERTAIN'
-    elif any(_mapping(stage.get('runtime')).get('execution_runtime') == 'uncertain' for stage in stages):
-        run_word = 'UNCERTAIN'
-    elif observed['headline'] == 'FAILED':
-        run_word = 'FAILED'
-    elif observed['headline'] == 'CORRECTING':
-        run_word = 'CORRECTING'
-    elif any(phase['state'] == UNKNOWN for phase in phases):
-        run_word = 'UNCERTAIN'
-    elif actions:
-        run_word = 'DECISION'
-    elif any(confirmed_running(stage) and stage.get('state') not in TERMINAL_STATES for stage in stages):
-        running = [stage for stage in stages if confirmed_running(stage) and stage.get('state') not in TERMINAL_STATES]
-        run_word = 'REVIEW' if any(stage.get('kind') in ('review', 'design-review') for stage in running) else run.get('activity_word', 'WORKING')
-    elif observed['headline'] == HOST:
-        run_word = 'HOST'  # SCH-2h: only once nothing runs and no decision, failure or cancellation remains
-    elif observed['headline'] == READY_FOR_INTEGRATION or (stages and all(stage.get('state') == 'completed' for stage in stages)):
-        run_word = 'READY'
-    elif any(stage.get('state') in ('running', 'waiting', 'reviewing', 'integrating', 'starting', 'answering') for stage in stages):
-        run_word = 'UNCERTAIN'
-    elif observed['headline'] in ('WAITING', 'BLOCKED', 'AWAITING ASSIGNMENT', 'CHANGES REQUESTED', 'WAITING FOR AN ANSWER', 'ANSWER RECORDED', 'BUDGET EXHAUSTED'):
-        # 05B: QUEUED means only "waiting for a resource that can become
-        # available"; a capacity wait, a closed dependency or an idle MANUAL
-        # Run keeps its own word rather than falling through to QUEUED.
-        run_word = observed['headline']
-    else:
-        run_word = 'QUEUED'
-    result['run_word'] = run_word
+    return decisions, actions
+
+
+def row_decisions(row, run):
+    """07F: the owner decisions only the Job row records (`work_views.job_projection`), as
+    `[{phase, reason}]`: an unreadable ending record, an answered implementation ending pending after
+    runtime loss, a failed credential initialization, a delivered review uncertainty item. They are
+    the row's own recovery choices `run_actions` offers; typed attempt evidence is the headline's."""
+    row = _mapping(row)
+    owed = []
+    for stage in _rows(_mapping(run).get('stages')):
+        attempt = stage.get('attempt_id')
+        if not attempt:
+            continue
+        ending = _mapping(_mapping(row.get('recovery_endings')).get(attempt))
+        if ending.get('availability') == 'unavailable':
+            owed.append(dict(phase=str(stage.get('stage_id')), reason='Ending record unavailable (' + _status_text(ending.get('reason', 'unreadable')) + '); inspect the exact attempt'))
+        elif answered_recovery_pending(row, stage):
+            owed.append(dict(phase=str(stage.get('stage_id')), reason='Answered implementation ending pending after runtime loss; select the retained Git head'))
+        elif _mapping(_mapping(row.get('credential_recovery')).get(attempt)).get('state') == 'initializing':
+            owed.append(dict(phase=str(stage.get('stage_id')), reason='Failed credential initialization; explicit withdrawal, no automatic retry'))
+    if own_uncertainty(row, run):
+        owed.append(dict(phase='review', reason='Read the delivered review uncertainty item; no automatic acceptance or retry'))
+    return owed
+
+
+def own_uncertainty(row, run):
+    """07F: the row's review uncertainty items of THIS Run; a predecessor's never count for it."""
+    run_id = _mapping(run).get('job_id')
+    return [item for item in _rows(_mapping(row).get('review_uncertainty')) if item.get('job_id') == run_id]
+
+
+def run_word(document, job, phases, *, row=None):
+    """07F (release 14.0): THE ONE derivation of a Run's word, `(word, reason)`. The TUI and viewer rows,
+    `stack status`, `status --json`'s `run_word` (`shared_job_view`), the installed `job status` and
+    `job cancel` (all reading through the one `job_status.read`) get it from `job_view`,
+    which calls this; none derives or rewrites it. Its inputs are the read document, the Run and the
+    acting Job row (`job_row`).
+
+    Precedence, strict and per Run, first match wins (`_job_headline` is the ordered chain):
+      1. terminal or decision: the Run's final disposition (COMPLETED, DONE, SUPERSEDED, CLOSED, declined,
+         replacement refused), FAILED, CORRECTING, a closed prerequisite (BLOCKED), DECISION, ANSWER
+         RECORDED, CANCELLED and CANCELLATION REQUESTED. FAILED comes first (DESIGN failure-first rule); a
+         pending or held `kind=recovery` decision, and one only the Job row records (`row_decisions`), is
+         otherwise DECISION whatever this Run's other phases do; a phase's own owner
+         action while ANOTHER phase is admitted or running keeps the Run moving (M386388), the action
+         staying in its detail;
+      2. confirmed running (IN PROGRESS) of a phase whose attempt is not itself held; positive runtime
+         evidence wins over missing admission evidence;
+      3. hold of an attempt (WAITING: a paused account or a changed account mapping), over any admission;
+      4. admission (ADMITTED: an admitted phase, or a queued one on a committed reservation);
+      5. HOST, design approval, budget, a frozen review or exited agent (BLOCKED), a capacity wait
+         (WAITING), AWAITING ASSIGNMENT;
+      6. QUEUED;
+      7. UNKNOWN, always with a reason naming the phase (unconfirmed running, admission evidence missing);
+      then the completed and answered words, and UNKNOWN with its reason when nothing places the Run.
+    Nothing is stored."""
+    if row is None:
+        row = job_row(document, job)
+    word, reason = _job_headline(job, phases, display=job_display(document, job), owed=decision_actions(job, phases),
+                                 recovery=row_decisions(row, job))
+    return word, reason
+
+
+def shared_job_view(document, row, *, now=None, installed=None, managed_integration=False):
+    """Job index presentation over the shared join; old Run wire facts stay intact.
+
+    Commands are owner choices, never effects of observing. A read carries the
+    evidence timestamp so refresh and offline clients can apply the same age
+    rule without converting an old observation into current running evidence.
+    07F: `run_word`/`run_reason` are `run_word`'s, for every row with a Run.
+    """
+    run = referenced_run(document, row.get('acting_run'))
+    word = row.get('job_word')
+    result = dict(job_word=word, run_word=None, run_reason=None, next_actions=[], causes=[],
+                  evidence_state=row.get('observation_state', 'unavailable'))
+    if not isinstance(run, dict):
+        if word != 'ACTIVE':
+            return result
+        return dict(result, run_word='UNKNOWN', run_reason='the acting Run is not in this observation', evidence_state='unavailable')
+    observed = job_view(document, run, row=row)
+    result.update(run_word=observed['headline'], run_reason=observed['headline_reason'])
+    if word != 'ACTIVE':
+        return result
+    if now is not None and stale_ages(observation_age(document.get('observed_at'), now)):
+        result['evidence_state'] = 'stale'
+    for stage in _rows(run.get('stages')):
+        attempt = stage.get('attempt_id')
+        if attempt:
+            result['causes'].append(dict(run_id=run['job_id'], stage_id=stage['stage_id'], attempt_id=attempt,
+                                        recorded=attempt_cause_lines(stage, attempt) + ([str(_declared_fact(_diagnostic(stage, attempt), 'preparation_failure_message'))]
+                                            if _declared_fact(_diagnostic(stage, attempt), 'preparation_failure_recorded') is True else []) + ([_mapping(stage.get('runtime'))['model_attribution']]
+                                            if _mapping(stage.get('runtime')).get('provider_failure') and _mapping(stage.get('runtime')).get('model_attribution') else []),
+                                        refusals=outstanding_refusals(stage),
+                                        **({'commands': refresh_commands(stage), 'exits': refresh_exits(stage)} if refresh_exits(stage) else {})))
+    result['next_actions'] = run_actions(row, run, observed['phases'], installed=installed, managed_integration=managed_integration)[1]
     return result
 
 
@@ -3930,6 +4045,9 @@ def project_jobs(document, *, now=None, installed=None, managed_integration=Fals
 
     05L round 9: `installed` renders an owner command complete for the instance
     the reader read (`_owner_action`); `managed_integration` is the deployment's
-    own word on who ends its integration attempts."""
+    own word on who ends its integration attempts. A document with no Job rows (a read with no
+    Authority catalog) is returned as it is."""
+    if 'job_rows' not in document:
+        return document
     return dict(document, job_rows=[dict(row, **shared_job_view(document, row, now=now, installed=installed, managed_integration=managed_integration))
                                     for row in document.get('job_rows', [])])

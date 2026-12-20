@@ -1644,6 +1644,57 @@ def _recorded_phase_names(store, job_id):
     return {}
 
 
+def facts_reader(control):
+    """06A (H2): one attempt's runtime axes now, with whether its workspace token is returned (None: no token)."""
+    if control is None:
+        return None
+    from ..worker_manager import attempts
+
+    def facts(attempt_id):
+        axes = attempts.attempt_runtime_of(control, attempt_id)
+        if axes is None:
+            return None
+        token = next((one["token"] for one in attempts.runtime_recovery_inventory(control)
+                      if one["attempt_id"] == attempt_id and one.get("token") is not None), None)
+        return dict(axes, token_returned=None if token is None else bool(token["returned"]))
+    return facts
+
+
+def cleanup_readers(operations):
+    """I141: THE ONE CONSTRUCTION of the readers a cancelled Run's leftovers are judged from
+    (`cancellation.reported`'s `facts_of`, `integration_of`), from the reader's `deployment`
+    (its control store and coordinator), so status and `admission_drain.run_states` read the same facts."""
+    return {"facts_of": facts_reader(getattr(getattr(operations, "deployment", None), "control", None)),
+            "integration_of": integration_reader(operations)}
+
+
+def integration_reader(operations):
+    """06A: an apply attempt's target entry and lease state now, when this reader has the coordinator."""
+    coordinator = getattr(getattr(operations, "deployment", None), "integration", None)
+    if coordinator is None or getattr(coordinator, "_connection", None) is None:
+        return None
+    from ..contracts import ContractRefusal
+    from ..integration import queue, reconciliation
+
+    def held(attempt_id, orchestration_id=None):
+        lease = queue.lease_of(coordinator, "managed-lease:" + attempt_id)
+        target_id = None if lease is None else lease["canonical_target_id"]
+        if target_id is None and orchestration_id is not None:
+            # 06A r5 (H4): AN ENTRY QUEUED BEFORE ITS LEASE WAS GRANTED: found at its managed result's target.
+            try:
+                target_id = reconciliation.managed_result_of(coordinator, orchestration_id)["canonical_target_id"]
+            except ContractRefusal:
+                return None     # no managed result yet: nothing was enqueued for its apply
+        if target_id is None:
+            return None
+        entry = next((one for one in queue.entries_of(coordinator, target_id)
+                      if one["entry_id"] == "managed-entry:" + attempt_id), None)
+        if entry is None and lease is None:
+            return None
+        return {"entry": None if entry is None else entry["state"], "lease": None if lease is None else lease["state"]}
+    return held
+
+
 def status(store, operations, *, observed_at, job_ids=None):
     """The read-only status document, versioned and whole.
 
@@ -1851,7 +1902,9 @@ def status(store, operations, *, observed_at, job_ids=None):
                 [held[row["stage_id"]]
                  for row in snapshot["stages_by_job"][job["job_id"]]],
                 observed_of=lambda entry: entry["observed"],
-                now=observed_at),
+                now=observed_at,
+                # 06A (H2): and what the Run still holds, from current facts.
+                store=store, **cleanup_readers(operations)),
             # W383217: ADDITIVE, AND DERIVED from the same read view: the
             # admitted profile, origins, deadlines, elapsed time, timing and
             # the fence that closed the Job, if one did.

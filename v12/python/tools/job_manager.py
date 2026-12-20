@@ -34,6 +34,7 @@ rather than being adopted or projected.
 """
 from tools import command_errors
 
+import contextvars
 import importlib
 from pathlib import Path
 import json
@@ -45,7 +46,7 @@ from baton_v12.contracts.errors import name_value
 from baton_v12.job_manager.reading import _ReadOnly, _Observing, _refuses
 from baton_v12.job_manager import (JobStore, ManagerOperations, Unobserved,
                                    admit_fresh_attempt, create_template_job,
-                                   read_submission, reconcile, serve, status,
+                                   read_submission, reconcile, serve,
                                    submit)
 from baton_v12.job_manager import templates
 from baton_v12.worker_manager import ControlStore
@@ -927,6 +928,12 @@ def _instance_stores(taken):
                                   + places[place] + "; omit --" + name + " (the instance's own is used)")
 
 
+# 07U: the operator command being served that schedules a Run -- (its name, `again(added)` -> (argv, fill): the same
+# command with `added` words) -- set by `job_command.run` and by this module run as a program; None for any other
+# caller of this parser (a serving manager performing a recorded request, a test).
+SCHEDULING_COMMAND = contextvars.ContextVar("scheduling_command", default=None)
+
+
 def _create(taken, clock, stream):
     """W361912 / DESIGN SCH-1a: THE CLI REQUESTS THE OPERATION AND REPORTS IT.
 
@@ -955,6 +962,12 @@ def _create(taken, clock, stream):
     from baton_v12.worker_manager import workspaces
 
     _instance_stores(taken)
+    command = SCHEDULING_COMMAND.get()
+    if command is not None and taken.template is None:
+        # 07U (owner ruling 2026-12-19): an operator's command scheduling a Run names its template; no default.
+        # Read after the selector is normalized, so every spelling of the instance finds the same pool.
+        from tools import job_command
+        raise job_command.required_template(*command, taken.instance)
     request = _creation_request(taken)
     if taken.command == "start-work":
         from baton_v12.authority import Authority
@@ -1229,7 +1242,7 @@ def _creation_request(taken):
     elif getattr(taken, 'verification_profile_revision', None) is not None:
         raise ContractRefusal('refused', 'schema', 'revision requires --verification-profile')
     if taken.template is not None:
-        request["template"] = taken.template
+        request["template"] = templates.version_named(taken.template)
     if taken.job_id is not None:
         request["task"]["job_id"] = taken.job_id
     if taken.submission_id is not None:
@@ -1292,10 +1305,11 @@ def _status(taken, clock, stream):
             "it adopts against lives in the Worker Manager control store. "
             "Rerun with --control, or drop --observe and accept "
             "`exchange: null`, which means nobody looked.")
-    from baton_v12.job_manager.reading import read_status
-
     from baton_v12.job_manager import project_views
+    from tools import job_status
     factory = None if taken.observe is None else lambda jobs, control: _observation_from(taken.observe, jobs, control)
+    # 07F (R1): the publisher's read is THE status read (`job_status.read`), over the stores named here.
+    settings = dict(BATON_V12_JOB_STORE=taken.store, BATON_V12_AUTHORITY_UUID=taken.authority_uuid, BATON_V12_CONTROL_STORE=taken.control)
 
     def read(warm=None):
         # 047c: ONE INSTANT FOR THE WHOLE READ. Every stamp the document carries
@@ -1303,10 +1317,8 @@ def _status(taken, clock, stream):
         # store's `_now()`) is this one, so the publisher's re-render of an
         # unchanged store can move them all to its new instant together.
         instant = clock()
-        document = read_status(taken.store, authority_uuid=taken.authority_uuid,
-                                incarnation=taken.incarnation, clock=lambda: instant,
-                                control_store=taken.control, observation_factory=factory, authority_store=taken.authority_store,
-                                warm=warm)
+        document = job_status.read(settings, clock=lambda: instant, warm=warm, observe=factory,
+                                   incarnation=taken.incarnation, authority_store=taken.authority_store)
         try:
             return project_views.select(document, taken.project)
         except ValueError as exc:
@@ -2179,9 +2191,11 @@ def main(argv, *, clock=None, stream=None):
     creating.add_argument("--verification-profile", default=None, help="installed provider-independent verifier name")
     creating.add_argument("--verification-profile-revision", type=int, default=None)
     creating.add_argument("--template", default=None,
-                          help="the exact template version; omitted resolves "
-                               "the configured default, which is still shown "
-                               "in the answer with its origin")
+                          help="the job template, e.g. implementation-review/4 "
+                               "(or its exact version); required: `job create "
+                               "--schedule` and `job schedule` name it and refuse "
+                               "without it, naming the templates this pool's "
+                               "workers serve (07U)")
     creating.add_argument("--project", help="explicit registered project UUID (required for new Jobs)")
     creating.add_argument("--source", default="installed",
                           help="which source this Job runs against. One "
@@ -2305,5 +2319,13 @@ def main(argv, *, clock=None, stream=None):
         return 1
 
 
+def _module_again(argv):
+    """07U: this module run as a program, again with `added` words (`SCHEDULING_COMMAND`)."""
+    def again(added):
+        return [sys.executable, "-m", "tools.job_manager", *argv, *added], [one for one in added if one[:1] + one[-1:] == "<>"]
+    return again
+
+
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    SCHEDULING_COMMAND.set(("python3 -m tools.job_manager", _module_again(sys.argv[1:])))
+    raise SystemExit(command_errors.run(main, sys.argv[1:]))

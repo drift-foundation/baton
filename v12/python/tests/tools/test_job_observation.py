@@ -1252,7 +1252,8 @@ class JobHeadlines(unittest.TestCase):
         for rendered in views(doc):
             lines = rendered.splitlines()
             idx = next(i for i, line in enumerate(lines) if line.startswith(("Job Unnamed (job-a) |", "JOB Unnamed (job-a) |")))
-            self.assertTrue(lines[idx].endswith(headline), lines[idx])
+            # 07F: an UNKNOWN index row carries its reason after the word.
+            self.assertTrue(lines[idx].endswith(headline) or (headline == "UNKNOWN" and "UNKNOWN · " in lines[idx]), lines[idx])
             if reason:
                 self.assertIn(reason, lines[idx + 1])
             for word in row_words:
@@ -3369,3 +3370,175 @@ class AdmissionTransitionFromRecordedSnapshots(unittest.TestCase):
             for text in self.surfaces(doc):
                 for word in self.RUNNING_WORDS:
                     self.assertNotIn(word, text)
+
+
+
+class OneRunWordOnEverySurface(unittest.TestCase):
+    """07F A2: one Run, one word. Each precedence case is replayed through every document reader --
+    `status --json` (`project_jobs`'s `run_word`), the TUI (`view_of`, its row and index words), the viewer
+    list and `stack status` -- and must say the same Run word everywhere. Synthetic documents (labelled):
+    the Job row is the REAL join (`work_views.job_projection`) of an open Job with a display ID; only its
+    two store inputs are stand-ins (the review uncertainty items and the ending records). The installed
+    `job status J` read is replayed through real stores in
+    `tests.tools.test_terminal_job_archive.OneRunWordInstalled`. Every assertion names only members both
+    this build and the base have, so the base FAILS here rather than erroring."""
+
+    MAPPING_WAIT = {"state": "WAITING", "reason": "account acct-1 was remapped to another login",
+                    "causes": [{"kind": "account-changed", "reason": "account acct-1 was remapped to another login"}],
+                    "attempt": {"attempt_id": "attempt-a", "role": "implementation", "worker_id": "worker-1"}}
+    UNREADABLE = "ending record unreadable: decode"
+
+    def joined(self, doc, *, history=("job-a",), uncertain=(), unreadable=()):
+        """`doc` with its Job (open, display ID 0AB) and the real Job row join."""
+        from types import SimpleNamespace
+        from unittest import mock
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import work_views
+        for run in doc["jobs"]:
+            for stage in run["stages"]:
+                stage["work_id"] = "work-a"
+        doc["works"] = [dict(authority_uuid="authority", work_id="work-a", display_id="0AB", display_name="Job A", status="open",
+                             phase="active", outcome=None, job_id="job-a", run_selection=dict(acting_job_id="job-a", selected_job_id="job-a"),
+                             run_history=dict(selected_job_id="job-a", acting_job_id="job-a", satisfying_job_id=None, done_receipt=None,
+                                              history=[dict(job_id=run, disposition="selected", receipt={}) for run in history]))]
+
+        def ending_of(store, stage_id, episode):
+            if stage_id in unreadable:
+                raise ContractRefusal("refused", "precondition", self.UNREADABLE)
+            return None
+        with mock.patch("baton_v12.job_manager.ending.ending_of", ending_of), \
+                mock.patch("baton_v12.job_manager.review_uncertainty.items_of", lambda store: [dict(item) for item in uncertain]):
+            doc.update(work_views.job_projection(doc, SimpleNamespace(), None))
+        doc["work_read"] = dict(schema=work_views.SCHEMA, state="available", observed_at=NOW)
+        return doc
+
+    def surfaces(self, doc, run="job-a"):
+        """{surface: (Run word, the row's text)} for one Run."""
+        import types
+        from tools import job_tui
+        rows = model.project_jobs(doc)["job_rows"]
+        shared = next(row for row in rows if model._mapping(row.get("acting_run")).get("job_id") == run)
+        view = job_tui.view_of(types.SimpleNamespace(document=doc, observed_at=None))
+        (_, seen, job), = [one for one in view.jobs if one[0] == run]
+        status, listed, _ = views(doc)
+        line = next(one for one in listed.splitlines() if one.startswith("JOB 0AB "))
+        said = next(one for one in status.splitlines() if one.startswith(("Job 0AB ", "Job Job A |")))
+        own = model.job_view(doc, doc["jobs"][0])["headline"]
+        return {"job_view": (own, own), "status --json": (shared.get("run_word"), str(shared.get("run_word"))),
+                "TUI": (seen["headline"], model.tui_job_headline(model.index_status(job, seen)[0])),
+                "viewer": (None, line), "stack status": (None, said)}
+
+    def same_everywhere(self, doc, word, reason=""):
+        before = copy.deepcopy(doc)
+        for surface, (structured, text) in self.surfaces(doc).items():
+            with self.subTest(surface=surface):
+                if structured is not None:
+                    self.assertEqual(structured, word)
+                self.assertIn(model.tui_job_headline(word) if surface == "TUI" else word, text)
+        self.assertIn(reason, model.job_view(doc, doc["jobs"][0])["headline_reason"])
+        self.assertEqual(doc, before, "reading is pure")
+
+    @staticmethod
+    def unadmitted(stage):
+        stage.pop("allocation")
+
+    def cases(self):
+        def plain(doc, run, stage):
+            pass
+
+        def cancelled(doc, run, stage):
+            stage.update(state="queued", runtime=None)
+            self.unadmitted(stage)
+            run["cancellation"] = {"trigger": "owner", "shutdown": "complete"}
+
+        def claimed(doc, run, stage):
+            stage.update(state="claimed", runtime={"execution_runtime": "not-started"})
+
+        def held(doc, run, stage):
+            claimed(doc, run, stage)
+            stage["capacity_wait"] = copy.deepcopy(self.MAPPING_WAIT)
+
+        def reserved(state):
+            def change(doc, run, stage):
+                stage.update(state="queued", runtime=None)
+                stage["allocation"].update(allocation_state=state)
+            return change
+
+        def queued(doc, run, stage):
+            for key in ("attempt_id", "episode", "episodes", "allocation", "runtime", "exchange"):
+                stage.pop(key)
+            stage["state"] = "queued"
+
+        def missing_admission(doc, run, stage):
+            claimed(doc, run, stage)
+            self.unadmitted(stage)
+
+        def unconfirmed(doc, run, stage):
+            stage["runtime"] = {"execution_runtime": "not-started"}
+
+        def finished_beside_a_running_review(doc, run, stage):
+            review = copy.deepcopy(stage)
+            review.update(stage_id="review", kind="review", attempt_id="attempt-r",
+                          episodes=[{"episode": 1, "attempt_id": "attempt-r"}], allocation={"episode": 1, "assignment_id": "attempt-r"})
+            stage.update(state="completed", runtime={"execution_runtime": "destroyed"})
+            run["stages"].append(review)
+
+        def predecessor(doc, run, stage):
+            queued(doc, run, stage)
+            prior = copy.deepcopy(run)
+            prior["job_id"] = "job-p"
+            doc["jobs"].append(prior)
+
+        prior_item = dict(job_id="job-p", item_id="u-1", evidence=dict(attempt_id="attempt-p"))
+        return [
+            # (name, document, word, reason fragment)
+            ("terminal: a cancelled Run of an open Job (r1: the TUI wrote PARKED over it; field: it read QUEUED)",
+             self.joined(self.make(cancelled)), "CANCELLED", "Cancellation shutdown complete"),
+            ("decision: an unreadable recovery ending only the Job row records (field: DECISION was lost)",
+             self.joined(self.make(plain), unreadable=("implementation",)), "DECISION", "Ending record unavailable"),
+            ("decision: the acting Run's recovery DECISION beats its other phase running (r1 repro)",
+             self.joined(self.make(finished_beside_a_running_review), unreadable=("implementation",)), "DECISION", "Ending record unavailable"),
+            ("a predecessor's review uncertainty is not the acting Run's (r1 repro)",
+             self.joined(self.make(predecessor), history=("job-p", "job-a"), uncertain=(prior_item,)), "QUEUED", ""),
+            ("confirmed running", self.joined(self.make(plain)), "IN PROGRESS", ""),
+            ("confirmed running wins over missing admission evidence (field case)",
+             self.joined(self.make(lambda doc, run, stage: self.unadmitted(stage))), "IN PROGRESS", ""),
+            ("hold: a claimed stage held by an account-mapping change (field case: it read ADMITTED)",
+             self.joined(self.make(held)), "WAITING", "acct-1 was remapped"),
+            ("admission: a claimed stage with admission evidence", self.joined(self.make(claimed)), "ADMITTED", ""),
+            ("admission: a queued phase on a committed reservation, before its offer receipt",
+             self.joined(self.make(reserved("reserved"))), "ADMITTED", "capacity reserved"),
+            ("a released allocation is no admission", self.joined(self.make(reserved("released"))), "QUEUED", ""),
+            ("queued", self.joined(self.make(queued)), "QUEUED", ""),
+            ("UNKNOWN with a reason: a claimed stage without admission evidence is never ADMITTED (field case)",
+             self.joined(self.make(missing_admission)), "UNKNOWN", "implementation: reported claimed; admission evidence missing"),
+            ("UNKNOWN with a reason: a running word without running evidence",
+             self.joined(self.make(unconfirmed)), "UNKNOWN", "implementation: agent not confirmed running"),
+        ]
+
+    @staticmethod
+    def make(change):
+        doc = document()
+        run = doc["jobs"][0]
+        change(doc, run, run["stages"][0])
+        return doc
+
+    def test_every_surface_says_the_same_word_in_precedence_order(self):
+        for name, doc, word, reason in self.cases():
+            with self.subTest(case=name):
+                self.same_everywhere(doc, word, reason)
+
+    def test_an_open_job_shows_PARKED_beside_its_cancelled_runs_word_never_in_its_place(self):
+        doc = self.cases()[0][1]
+        self.assertEqual(doc["job_rows"][0]["job_word"], "PARKED")
+        surfaces = self.surfaces(doc)
+        self.assertEqual(surfaces["TUI"][1], "PARKED · CANCELLED")
+        self.assertIn("   PARKED · CANCELLED", surfaces["viewer"][1])
+
+    def test_a_row_replaced_in_place_is_read_afresh_by_every_surface(self):
+        """r1 repro: a process-wide memo answered the old row after an in-place replacement."""
+        doc = self.joined(self.make(lambda doc, run, stage: None))
+        self.same_everywhere(doc, "IN PROGRESS")
+        row = doc["job_rows"][0]
+        doc["job_rows"][0] = dict(row, recovery_endings={"attempt-a": dict(availability="unavailable", reason=self.UNREADABLE)})
+        self.same_everywhere(doc, "DECISION", "Ending record unavailable")

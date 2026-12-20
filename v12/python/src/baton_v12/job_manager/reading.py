@@ -231,6 +231,15 @@ class _Observing:
             return None
 
     @property
+    def deployment(self):
+        """06A: the two read-only stores a cancelled Run's leftovers are read
+        from (`projection.facts_reader`, `projection.integration_reader`):
+        this read's control store and the observation's coordinator snapshot,
+        when it holds one. By name, for `_exchange_read`'s reason: nothing
+        else of the observation is passed through."""
+        return _deployment(self._control, getattr(self._observed, 'integration', None))
+
+    @property
     def temp_space_unassessed(self):
         """05J: True when this reader holds no installed temp-space policy,
         so status says the temp-space assessment is unavailable to it rather
@@ -324,6 +333,12 @@ def _integration_read(observed):
     return getattr(observed, "observe_integration", None)
 
 
+def _deployment(control, integration):
+    """06A/I141: the read-only stores a reader's `deployment` names, by name and nothing else."""
+    from types import SimpleNamespace
+    return SimpleNamespace(control=control, integration=integration)
+
+
 class _ReadOnly:
     """The manager's public READS, with every act refused.
 
@@ -359,6 +374,13 @@ class _ReadOnly:
         # nothing to use.
         self._operations = ManagerOperations(
             control, None, mint_bearer=_refuses, deliver_bearer=_refuses)
+
+    @property
+    def deployment(self):
+        """I141: this read's control store, as `_Observing.deployment` gives it, so a
+        cancelled Run's leftovers (its workspace token included) are judged from the same
+        facts on every reader (`projection.cleanup_readers`). No coordinator: it holds none."""
+        return _deployment(self._control, None)
 
     def for_snapshot(self, snapshot):
         from copy import copy

@@ -33,7 +33,8 @@ def place():
     """The process-wide delivered scratch directory (canonical)."""
     if not _PLACE:
         made = os.path.realpath(tempfile.mkdtemp(prefix="v12-05r-scratch-"))
-        os.mkdir(os.path.join(made, temp_space.VERIFIER_DIRECTORY), 0o700)
+        for directory in temp_space.VERIFIER_DIRECTORIES:
+            os.mkdir(os.path.join(made, directory), 0o700)
         atexit.register(shutil.rmtree, made, ignore_errors=True)
         _PLACE.append(made)
     return _PLACE[0]
@@ -63,15 +64,16 @@ def delivered(case, attempt_id="attempt-1"):
 
 
 def operands(scratch=None):
-    """The two `--mount` values an execution vector carries for `scratch`."""
+    """The `--mount` values an execution vector carries for `scratch`: the
+    scratch and (07X) each verifier directory at its fixed target."""
     scratch = os.path.realpath(scratch or place())
-    return [f"type=bind,source={scratch},target={oci.SCRATCH_TARGET},readonly=false",
-            f"type=bind,source={os.path.join(scratch, temp_space.VERIFIER_DIRECTORY)},"
-            f"target={oci.VERIFIER_TEMP_TARGET},readonly=false"]
+    return [f"type=bind,source={scratch},target={oci.SCRATCH_TARGET},readonly=false"] + [
+        f"type=bind,source={os.path.join(scratch, directory)},target={target},readonly=false"
+        for directory, target in zip(temp_space.VERIFIER_DIRECTORIES, oci.VERIFIER_TARGETS, strict=True)]
 
 
 def without(argv, scratch=None):
-    """`argv` less exactly the two scratch `--mount` pairs, which must both be
+    """`argv` less exactly the scratch `--mount` pairs, which must all be
     present: for a case that compares the rest of a vector word for word."""
     kept, wanted, found = [], operands(scratch), []
     index = 0

@@ -227,7 +227,7 @@ def create_template_job(store, operations, *, request, derivation,
     # recorded creation costs the deployment nothing and cannot start refusing
     # later because the pool moved on -- `fresh_attempt.admit`'s rule, and the
     # same stale-check defect it removes.
-    found, value = _recorded(store, operands)
+    found, value = _recorded(store, operands, asked)
     if found:
         return value
 
@@ -255,7 +255,7 @@ def create_template_job(store, operations, *, request, derivation,
         accepted = None
 
     with ownership.held() as owner, ownership.invocation(operands["job_id"]):
-        found, value = _recorded(store, operands)
+        found, value = _recorded(store, operands, asked)
         if found:
             return value
         # DERIVED AND RESOLVED EXACTLY ONCE, INSIDE THE GUARD. The derivation
@@ -335,15 +335,21 @@ def _identity_of(asked):
             "request_digest": asked["request_digest"]}
 
 
-def _recorded(store, operands):
+def _replayed(store, operands):
+    """The journal's `(found, answer)` for the creation these identity operands sign, or its collision."""
+    return store.replay(create_operation_id(operands["job_id"]), job_signature(CREATE_KIND, operands), kind=CREATE_KIND)
+
+
+def _recorded(store, operands, asked=None):
     """`(found, answer)` for a creation this store already completed."""
     try:
-        found, value = store.replay(create_operation_id(operands["job_id"]),
-                                    job_signature(CREATE_KIND, operands),
-                                    kind=CREATE_KIND)
+        found, value = _replayed(store, operands)
     except ContractRefusal as collision:
         if collision.code != "operation-collision":
             raise
+        legacy = _legacy_replay(store, asked)
+        if legacy is not None:
+            return True, legacy
         # AN OPERATION COLLISION HERE IS A CHANGED CALLER INTENT, and the
         # generic sentence does not say so. The operation identity is the Job
         # and the signature carries the digest of the REQUEST, so a second
@@ -354,6 +360,30 @@ def _recorded(store, operands):
         # normalized submission is byte-identical for three of those five.
         raise _changed(store, operands) from collision
     return found, value
+
+
+def _legacy_replay(store, asked):
+    """J141: the receipt of a creation recorded BEFORE 07U that this request, naming its template, repeats; else None.
+
+    07U (owner ruling 2026-12-19) made an operator's creation name its template, so a creation recorded before it --
+    no template in its request, which resolved the configured default -- is repeated today with `--template`. Its
+    identity stays exactly as recorded (the digest of the request without the template); the repeat replays it only
+    when the recorded Job resolved that very template from the configured default. Any other difference is the
+    changed intent `_changed` refuses."""
+    if asked is None or "template" not in asked["request"]:
+        return None
+    request = {name: value for name, value in asked["request"].items() if name != "template"}
+    operands = dict(_identity_of(asked), request_digest=digest(request))
+    try:
+        found, value = _replayed(store, operands)
+    except ContractRefusal as collision:
+        if collision.code != "operation-collision":
+            raise
+        return None
+    selected = (value or {}).get("template") or {}
+    if found and selected.get("origin") == "configured-default" and selected.get("version") == asked["request"]["template"]:
+        return value
+    return None
 
 
 def intent_of(request):
@@ -374,7 +404,8 @@ def recorded_creation(store, request):
     The replay `create_template_job` begins with, alone. A different request
     under the same Job identity is refused as the changed intent it is.
     """
-    return _recorded(store, _identity_of(_asked(request)))
+    asked = _asked(request)
+    return _recorded(store, _identity_of(asked), asked)
 
 
 def generated_work_id(authority_uuid, job_id):
@@ -955,6 +986,10 @@ def _declared_contract(derived, version):
                 f"against the actual composed inputs or not at all",
                 category="refused", code="precondition")
     kinds = {one["role"]: one["kind"] for one in templates.template_of(version)["roles"]}
+    # 07R (P6): EVERY configured worker of EVERY role is held to it (any of them may be handed the Run), and the
+    # refusal names every one that disagrees, in every role -- not the first by id or role -- with the templates
+    # they all fit and a retry the request file accepts.
+    refused = {}
     for declared in contract["roles"]:
         role = declared["role"]
         from .stage_roles import assignment_role
@@ -965,10 +1000,66 @@ def _declared_contract(derived, version):
                     f"declarations; a required role with no lane cannot be "
                     f"served", category="refused", code="precondition")
         for worker_id in sorted(lanes):
-            role_capability.declared_result_contract(
-                contract, lanes[worker_id],
-                what=f"the configured {role} worker {name_value(worker_id)}")
+            try:
+                role_capability.declared_result_contract(
+                    contract, lanes[worker_id],
+                    what=f"the configured {role} worker {name_value(worker_id)}")
+            except ContractRefusal as refusal:
+                refused[(role, worker_id)] = (refusal, lanes[worker_id])
+    if refused:
+        first = next(iter(refused.values()))[0]
+        raise ContractRefusal(first.category, first.code, str(first) + _fitting_templates(version, refused))
     return contract
+
+
+def _fitting_templates(version, refused):
+    """07R (P6): the refusal's fix. `refused` maps (role, worker id) to (refusal, declared outputs). Names every
+    refused worker by role, the installed templates of `version`'s shape whose result contract all of them fit, and
+    the retry: a changed template under the retained request file is refused as changed operands
+    (`creation_ports.retain_request`), so the retry names a new request file.
+
+    07U (owner ruling 2026-12-19, the template is required): only a template whose result contract the workers'
+    declarations pass is named -- a legacy single-output worker serves no review turn of `/1` or `/2` either (the
+    adapter refuses it) -- the requested template's own family first; and always the rebuild that makes the
+    requested one served: `pool add-worker W --template T` recomposes a configured worker in place for T."""
+    shape = [one["kind"] for one in templates.template_of(version)["roles"]]
+    fitting = []
+    for other in sorted(templates.TEMPLATES):
+        if (other == version or not role_contract.is_handoff_capable(other)
+                or [one["kind"] for one in templates.template_of(other)["roles"]] != shape):
+            continue
+        try:
+            for _, outputs in refused.values():
+                role_capability.declared_result_contract(role_contract.contract_for(other), outputs)
+        except ContractRefusal:
+            continue
+        fitting.append(other)
+    fitting.sort(key=lambda other: (other.split("/")[0] != version.split("/")[0], other))
+    roles = {}
+    for role, worker_id in refused:
+        roles.setdefault(role, []).append(worker_id)
+    # The fix comes before the list and the list is capped, so the installed CLI's bounded diagnostic
+    # (command_errors.MAX_DIAGNOSTIC) never cuts the retry off.
+    named = named_workers(roles)
+    rebuild = (f"rebuild each in place for {templates.short_name(version)} (INSTALL.md, \"Rebuild workers for a "
+               f"template\"), then run the same `job create` again")
+    if not fitting:
+        return f". No other installed template of this shape fits every configured worker that disagrees; {rebuild}. They are: {named}"
+    return (f". Run `job create` again with --template {templates.short_name(fitting[0])}, with a NEW --request-file "
+            f"(the retained one holds this template, and changed operands under it are refused) and without the "
+            f"original --run-id (leave it out and one is generated, or pass a new \"$(uuidgen)\"); or {rebuild}. "
+            f"Every configured worker that disagrees fits {', '.join(fitting)}: {named}")
+
+
+_NAMED_WORKERS = 8
+
+
+def named_workers(roles):
+    """`role: 'a', 'b' and N more; role: ...` for {role: [worker id]}, capped per role so a bounded diagnostic always
+    has room for what follows (07R P6; 07U shares it with the scheduling fit refusal)."""
+    return "; ".join(f"{role}: {', '.join(name_value(one) for one in workers[:_NAMED_WORKERS])}"
+                     + (f" and {len(workers) - _NAMED_WORKERS} more" if len(workers) > _NAMED_WORKERS else "")
+                     for role, workers in roles.items())
 
 
 def _servable(binding, resolution, *, reserved, task=None):

@@ -258,7 +258,7 @@ assert fault_detail.exception_detail(ValueError('publication failed token=privat
             (root / name).mkdir()
         (root / "credentials/claude").write_text("not-a-credential\n")
         from baton_v12.worker_manager import temp_space
-        from tests.manager import disk_roots
+        from tests.manager import disk_roots, worker_temp
         storage = disk_roots.disk_backed_under(self)
         (root / "storage").symlink_to(storage)
         scratch = pathlib.Path(storage, "attempt-1", "scratch")
@@ -266,6 +266,7 @@ assert fault_detail.exception_detail(ValueError('publication failed token=privat
         temp_space.deliver(storage, str(scratch), "attempt-1", temp_space.MIN_BYTES, None)
         (root / "launch.json").write_text(json.dumps(worker_fixture.LAUNCH))
         (root / "launch.json").chmod(0o444)
+        worker_temp.for_child(root, scratch, mounted=omitted != "verifier-mount")
         program = (WORKER.parent / "python/tests/fixtures/claude_foreground.py").read_text()
         request = worker_fixture.frames(worker_fixture.ask("work", worker_fixture.EXECUTION_SESSION)).getvalue()
         result = subprocess.run([sys.executable, "-B", "-c", program, str(root), *([omitted] if omitted else [])],
@@ -290,7 +291,7 @@ assert fault_detail.exception_detail(ValueError('publication failed token=privat
         (root / "credentials/claude").write_text("not-a-credential\n")
         # 05J: the manager's own admission and delivery of the disk temp space.
         from baton_v12.worker_manager import temp_space
-        from tests.manager import disk_roots
+        from tests.manager import disk_roots, worker_temp
         storage = disk_roots.disk_backed_under(self)
         (root / "storage").symlink_to(storage)
         scratch = pathlib.Path(storage, "attempt-1", "scratch")
@@ -298,6 +299,7 @@ assert fault_detail.exception_detail(ValueError('publication failed token=privat
         temp_space.deliver(storage, str(scratch), "attempt-1", temp_space.MIN_BYTES, None)
         (root / "launch.json").write_text(json.dumps(worker_fixture.LAUNCH))
         (root / "launch.json").chmod(0o444)
+        worker_temp.for_child(root, scratch)
         program = (WORKER.parent / "python/tests/fixtures/claude_foreground.py").read_text()
         request = worker_fixture.frames(worker_fixture.ask("work", worker_fixture.EXECUTION_SESSION)).getvalue()
         result = subprocess.run([sys.executable, "-B", "-c", program, str(root)],

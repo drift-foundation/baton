@@ -14,6 +14,7 @@ from baton_v12.contracts import ContractRefusal
 from baton_v12.job_manager import (activate_pool, attempting, correction_hold, cost_tier, episodes, live_of,
                                    model_catalog, reserve, scheduler)
 from baton_v12.job_manager.scheduler import POOL_SCHEMA
+from baton_v12.job_manager import Unobserved, status  # 07F: `job status`'s waits and tiers come from the read's document
 
 from tests.job_manager import test_correction_hold as holds
 from tests.job_manager import test_review_driver as driver
@@ -605,7 +606,7 @@ class NoAutomaticEscalation(TierCase):
             summary = cost_tier.summary(self.jobs, "job-a", driver.WORK_A)
             document = self.projected()
             from tools import work_show
-            shown = work_show._tiers(self.jobs, ["job-a"])
+            shown = work_show._tiers(status(self.jobs, Unobserved(), observed_at=self.jobs._now(), job_ids=["job-a"]), ["job-a"])  # 07F: the read's document
         self.assertEqual((summary["start"], summary["current"], summary["no_progress_rounds"], summary["nominated_tier"]),
                          (1, 1, 2, 2))
         # The owner's exits are structured, each command complete: cancel THIS Run, then re-run the Job at tier 2.

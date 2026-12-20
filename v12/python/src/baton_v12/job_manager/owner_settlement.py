@@ -121,7 +121,8 @@ def select(store, operands, *, control=None, managed_integration=False, installe
     # recovery-required allocation (a legacy `uncertain` integration row). They
     # are only SELECTED here; `settle` admits the ending and the release only
     # on what the runtime owner records (`_fenced`, `_recorded_ceased`).
-    if allocation['allocation_state'] == 'recovery-required' and operands.get('ending') not in ('resolve-start', 'direct-integration'):
+    if allocation['allocation_state'] == 'recovery-required' and operands.get('ending') not in ('resolve-start', 'direct-integration') \
+            and not _cancelled(store, stage):
         _refuse_recovery_required(operands, stage, managed_integration, installed, control)
     return stage, allocation
 
@@ -174,8 +175,9 @@ MANAGED_APPLY = ("no supported command recovers a managed integration while its 
 MANAGED_PREPARATION = ("no supported command recovers a managed integration whose phase attempt names no runtime: its preparation "
                        "runs under another attempt, which the phase's recorded reason in status names, and a preparation whose "
                        "start identified no runtime needs human inspection and cleanup on the host. The Job can be cancelled: "
-                       "that ends the Job, stops no preparation worker that may still exist and releases no held integration "
-                       "capacity")
+                       "that ends the Job, and the serving manager then stops and removes its preparation and apply workers, "
+                       "found through Docker by their attempt labels, and releases the integration capacity (06A); "
+                       "the Job's status lists any worker still being cleaned up")
 
 
 def _managed_recovery(stage, control, installed=None):
@@ -297,6 +299,16 @@ def settle(store, control, operations, operands, actor, binding, *, installed=No
         return store.transact(operation, KIND, signature, lambda _: result)
     if operands.get('accept_attribution') is not None:
         return _accept_unconfirmed(store, control, operations, stage, given, operation, signature)
+    if _cancelled(store, stage) and getattr(operations, 'clean_up_cancelled', None) is not None and (
+            operands.get('ending') is None or _managed_root(store, stage) is not None):
+        # 06A (H3/H4): A CANCELLED RUN'S ATTEMPT is settled by running its cleanup
+        # again (`run settle-attempt`), and a managed apply held for inspection is
+        # ended by the owner's `attempt end-integration`; then the final check. An attempt
+        # whose custody another owner settles (03U held-unable) goes on to that settlement.
+        cleaned = _cancelled_cleanup(store, control, operations, stage, given, operation, signature,
+                                     release_held=operands.get('ending') == 'direct-integration')
+        if cleaned is not None:
+            return cleaned
     if (allocation['allocation_state'] == 'recovery-required' and not _fenced(control, stage['attempt_id'])
             and not _recorded_ceased(control, stage)):
         # Selected for the direct ending, and nothing records the runtime settled.
@@ -326,7 +338,9 @@ def settle(store, control, operations, operands, actor, binding, *, installed=No
             from . import temp_space_ledger
             raise temp_space_ledger.with_exits(ContractRefusal('refused', 'precondition', 'this attempt has no direct integration grant; for its ordinary settlement ' + ordinary_said(store, operands)),
                                         ordinary_exits(store, operands))
-    finished = _finish_cleanup_hold(store, control, operations, stage)
+    # I141: A RETRY OF AN INTERRUPTED SETTLEMENT (its capacity hold recorded, its assignment ending not
+    # yet confirmed) finishes that settlement below, the path it was on; it is never answered as finished here.
+    finished = None if scheduler.settlement_pending(store, stage['attempt_id']) else _finish_cleanup_hold(store, control, operations, stage)
     if finished is not None:
         result = dict(given, operation_id=operation, job_id=stage['job_id'], work_id=stage['work_id'],
                       stage_id=stage['stage_id'], episode=stage['episode'], attempt_id=stage['attempt_id'],
@@ -371,6 +385,86 @@ def settle(store, control, operations, operands, actor, binding, *, installed=No
         result['integration_failure'] = failed
     return store.transact(operation, KIND, signature, lambda _: result)
 
+
+
+def _cancelled(store, stage):
+    from . import cancellation
+    return cancellation.fence_of(store, stage['job_id']) is not None
+
+
+def _managed_root(store, stage):
+    from .integration_capacity import root_of_allocation
+    return None if stage['kind'] != 'integration' else root_of_allocation(store, stage['attempt_id'])
+
+
+def _cancelled_cleanup(store, control, operations, stage, given, operation, signature, *, release_held):
+    """06A (H1+H2) for ONE attempt of a cancelled Run, at the owner's request.
+
+    The same cleanup the serving manager runs every tick, whatever any record
+    says, then the capacity reconciliation the tick runs, then the final check
+    from current facts (`cancellation.leftovers`). Anything still held refuses
+    with the supported command for each leftover, as data."""
+    from . import cancellation, projection
+    from ..worker_manager.integration_retirement import _exit, _refusal
+    record = cancellation.fence_of(store, stage['job_id'])
+    reason = cancellation.order_reason(store, stage['job_id'], record)
+    job = submission.job_of(store, stage['job_id'])
+    options = {'release_held': True} if release_held else {}
+    try:
+        settle = getattr(operations, 'settle_unstarted_attempt', None)
+        if settle is not None and cancellation.unstarted_settlement_owed(
+                {'runtime': attempts_of(control, stage['attempt_id'])}, cancellation.targets_of(store, stage['job_id'])):
+            # 06A r5 (H2): an attempt fenced before it started is ended by the fence's own owner (Work 030).
+            settle(stage)
+        if _managed_root(store, stage) is not None:
+            # 06A r5 (H3): A MANAGED APPLY WHOSE TARGET ALREADY CARRIES ITS PUBLICATION is
+            # settled by its integration's own recovery, never undone: the same exchange the
+            # serving manager's tick owes this attempt (`projection.owed_exchange`), run here
+            # first, exactly as the tick runs it before its cleanup.
+            for act, owed in projection.owed_exchange(projection.stage_states(store, operations)):
+                if act == 'conclude' and owed['attempt_id'] == stage['attempt_id']:
+                    operations.conclude(owed, job)
+        answer = operations.clean_up_cancelled(stage, job, reason=reason, **options)
+    except ContractRefusal as refusal:
+        answer = {'state': 'pending', 'why': str(refusal)}
+    if answer is not None and answer.get('deferred') is True:
+        return None
+    held = projection.stage_states(store, operations)
+    scheduler.reconcile_allocations(store, held)
+    entry = held.get(stage['stage_id']) or {}
+    if scheduler.settlement_pending(store, stage['attempt_id']) or cancellation.cancelled_ended_review(
+            entry.get('cancellation'), entry.get('ending'), (entry.get('observed') or {}).get('runtime'),
+            scheduler.allocation_of(store, stage['attempt_id'])):
+        # I141: THE CAPACITY BELONGS TO AN ORDINARY SETTLEMENT, which it goes on to (the rules
+        # `reconcile_allocations` defers to): an interrupted one already holding it for its exact
+        # assignment ending (whether or not the review's ending has settled since), or the one a
+        # held-unable review whose custody is settled still owes.
+        return None
+    axes = attempts_of(control, stage['attempt_id'])
+    if axes is not None and axes['execution_runtime'] == 'not-started':
+        axes = None
+    left = [one for one in cancellation.leftovers(
+        store, stage['job_id'], [(stage, axes)], facts_of=projection.facts_reader(control),
+        integration_of=projection.integration_reader(operations)) if one['stage_id'] == stage['stage_id']]
+    if left:
+        holds = sorted({hold for one in left for hold in one['holds']})
+        raise _refusal('refused', 'precondition',
+                       f"the cancelled attempt {stage['attempt_id']} still holds {', '.join(holds)}"
+                       + (f" ({answer['why']})" if answer and answer.get('why') else ''),
+                       [_exit(one['label'], one['command'], one['text']) for item in left for one in item['exits']])
+    if answer is not None and answer.get('state') == 'released' and cancellation.cleaned_of(store, stage['attempt_id']) is None:
+        cancellation.record_cleaned(store, job_id=stage['job_id'], attempt_id=stage['attempt_id'], state='released',
+                                    acted=answer.get('acted') is True)
+    result = dict(given, operation_id=operation, job_id=stage['job_id'], work_id=stage['work_id'],
+                  stage_id=stage['stage_id'], episode=stage['episode'], attempt_id=stage['attempt_id'],
+                  cancelled_cleanup='done', allocation=scheduler.allocation_of(store, stage['attempt_id']),
+                  recorded_at=store._now())
+    return store.transact(operation, KIND, signature, lambda _: result)
+
+
+def attempts_of(control, attempt_id):
+    from ..worker_manager import attempts
+    return attempts.attempt_runtime_of(control, attempt_id)
 
 
 def _released_for_ending(store, control, attempt_id, runtime, operands, installed=None):

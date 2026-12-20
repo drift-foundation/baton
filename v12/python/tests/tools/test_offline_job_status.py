@@ -461,14 +461,14 @@ class SharedJobDisplay(unittest.TestCase):
         return job_observation.project_jobs(document, **kwargs)['job_rows'][0]
 
     def test_activity_and_review_words_do_not_include_run_or_attempt_numbers(self):
+        # 07F: the Run word is `run_word`'s, the TUI's own: confirmed running is IN PROGRESS for every phase kind.
         document, run, stage = self.document()
         row = self.view(document)
-        self.assertEqual((row['job_word'], row['run_word']), ('ACTIVE', 'CODING'))
-        stage['kind'] = 'review'
-        self.assertEqual(self.view(document)['run_word'], 'REVIEW')
-        stage['kind'] = 'research'
-        run.pop('activity_word')
-        self.assertEqual(self.view(document)['run_word'], 'WORKING')
+        self.assertEqual((row['job_word'], row['run_word']), ('ACTIVE', 'IN PROGRESS'))
+        for kind in ('review', 'research'):
+            stage['kind'] = kind
+            self.assertEqual(self.view(document)['run_word'], 'IN PROGRESS')
+            self.assertNotRegex(self.view(document)['run_word'], '[0-9]')
 
     def test_stale_and_absent_running_evidence_are_uncertain_without_mutating_input(self):
         import copy
@@ -476,10 +476,12 @@ class SharedJobDisplay(unittest.TestCase):
         document, run, stage = self.document()
         before = copy.deepcopy(document)
         row = self.view(document, now=test_job_observation.EPOCH + 60)
-        self.assertEqual((row['run_word'], row['evidence_state']), ('UNCERTAIN', 'stale'))
+        # 07F: the Run word is the TUI's; the age is `evidence_state`'s (the STALE banner), not a second word.
+        self.assertEqual((row['run_word'], row['evidence_state']), ('IN PROGRESS', 'stale'))
         self.assertEqual(document, before)
         stage['runtime'] = None
-        self.assertEqual(self.view(document)['run_word'], 'UNCERTAIN')
+        self.assertEqual((self.view(document)['run_word'], self.view(document)['run_reason']),
+                         ('UNKNOWN', 'implementation: agent not confirmed running; runtime not observed'))
         document['job_rows'][0]['acting_run'] = None
         self.assertEqual(self.view(document)['evidence_state'], 'unavailable')
 
@@ -491,14 +493,17 @@ class SharedJobDisplay(unittest.TestCase):
                 document['job_rows'][0]['job_word'] = word
                 row = self.view(document, now=0)
                 self.assertEqual(row['job_word'], word)
-                self.assertIsNone(row['run_word'])
+                # 07F: the Run keeps its own word beside the Job's; a closed Job offers no Run action.
+                self.assertEqual(row['run_word'], 'FAILED')
                 self.assertEqual(row['next_actions'], [])
 
     def test_decision_has_exactly_three_owner_choices_and_never_fresh_attempt(self):
         document, run, stage = self.document()
         stage['state'] = 'awaiting-answer'
         row = self.view(document)
-        self.assertEqual(row['run_word'], 'DECISION')
+        # 07F: the stage state alone is no external decision (DECISION-STATUS.md); the Run word is the
+        # TUI's, and the three owner choices are still offered.
+        self.assertEqual(row['run_word'], 'WAITING FOR AN ANSWER')
         self.assertEqual([action['choice'] for action in row['next_actions']], ['answer', 'success', 'failed'])
         self.assertIn('run start-phase job-a --instance <instance> --phase implementation --request-id <uuid> --body <answer>', row['next_actions'][0]['command'])
         self.assertNotIn('fresh-attempt', json.dumps(row))
@@ -506,10 +511,10 @@ class SharedJobDisplay(unittest.TestCase):
     def test_pending_cancellation_and_ready_are_separate_from_job_closure(self):
         document, run, stage = self.document()
         run['cancellation'] = dict(shutdown='pending')
-        self.assertEqual(self.view(document)['run_word'], 'STOPPING')
+        self.assertEqual(self.view(document)['run_word'], 'CANCELLATION REQUESTED')
         run.pop('cancellation')
         stage['state'] = 'completed'
-        self.assertEqual(self.view(document)['run_word'], 'READY')
+        self.assertEqual(self.view(document)['run_word'], job_observation.ALL_PHASES_COMPLETE)
         self.assertEqual(self.view(document)['job_word'], 'ACTIVE')
 
     def test_project_selection_filters_shared_rows_and_unbound_diagnostics(self):

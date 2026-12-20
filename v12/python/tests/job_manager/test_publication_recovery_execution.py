@@ -2372,8 +2372,9 @@ class CancellationStopsNewEffectsAndRetainsEverything(
             self.tick(PUBLISHED)
         stops = [one for one in self.oci.vectors if one[1] == "stop"]
         self.assertTrue(stops, self.oci.vectors[-6:])
+        # 06A: the stopped worker of a fenced Job is then removed by its id.
         state = attempt_runtime_of(self.control, self.publication_attempt)
-        self.assertEqual(state["execution_runtime"], "quiescent")
+        self.assertEqual(state["execution_runtime"], "destroyed")
         self.assertEqual(len(self.oci.starts), 1)
         self.assertIsNone(publication_execution.result_of(
             self.jobs, self.recovery_job_id))
@@ -2433,8 +2434,9 @@ class CancellationStopsNewEffectsAndRetainsEverything(
                                               self.recovery_job_id))
         stops = [one for one in self.oci.vectors if one[1] == "stop"]
         self.assertTrue(stops, self.oci.vectors[-6:])
+        # 06A: the stopped worker of a fenced Job is then removed by its id.
         state = attempt_runtime_of(self.control, self.publication_attempt)
-        self.assertEqual(state["execution_runtime"], "quiescent")
+        self.assertEqual(state["execution_runtime"], "destroyed")
         self.assertIsNone(publication_execution.result_of(
             self.jobs, self.recovery_job_id))
         self.assertEqual(self.review_offers(), [])
@@ -7202,10 +7204,10 @@ class TheConnectedRecoveryFromARealPooledProducer(
         # THE REVIEWER IS POSITIVELY STOPPED and its runtime retained for
         # the ordinary operator settlement, which the item names.
         runtime = attempt_runtime_of(self.control, stage["attempt_id"])
-        self.assertEqual(runtime["execution_runtime"], "quiescent")
-        self.assertEqual(len(item["remaining"]), 1)
-        self.assertIn("run settlement-remove", item["remaining"][0])
-        self.assertIn(stage["stage_id"], item["remaining"][0])
+        # 06A: THE REVIEWER IS STOPPED AND THEN REMOVED by the serving manager
+        # (the Job is fenced), so the item names no manual removal step.
+        self.assertEqual(runtime["execution_runtime"], "destroyed")
+        self.assertEqual(item["remaining"], [])
         # EVERYTHING PUBLISHED IS RETAINED UNCHANGED, no verdict exists, no
         # third container was started and no second item is written.
         self.assertEqual(publication_execution.custody_of(self.jobs,
@@ -7225,15 +7227,11 @@ class TheConnectedRecoveryFromARealPooledProducer(
         self.assertEqual(status["recovery"]["outcome"], "published")
         self.assertEqual(status["recovery"]["review"], item["outcome"])
         self.assertIsNone(status["review"]["verdict"])
-        # AND THE NAMED OPERATOR STEP WORKS: the stopped reviewer's runtime is
-        # removed through the installed command, and the item is unchanged.
-        answer = self.removed(self.instance_selector(), recovery, stage,
-                              "stopped reviewer removed after " + item["outcome"])
-        self.assertTrue(answer["removed"], answer)
-        self.assertEqual(
-            attempt_runtime_of(self.control,
-                               stage["attempt_id"])["execution_runtime"],
-            "destroyed")
+        # 06A: the manager removed the stopped reviewer once, by its id, and
+        # the owner's item is unchanged.
+        reviewer = attempt_runtime_of(self.control, stage["attempt_id"])
+        self.assertEqual(reviewer["execution_runtime"], "destroyed")
+        self.assertEqual(len([one for one in self.engine.vectors if one[1] == "rm" and one[-1] == reviewer["runtime_id"]]), 1)
         self.assertEqual(
             publication_execution.review_item_of(self.jobs, recovery), item)
         return item

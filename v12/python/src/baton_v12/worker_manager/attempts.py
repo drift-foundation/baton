@@ -486,6 +486,26 @@ def _never_started_settled(store, row):
     return False
 
 
+def ended_before_start(store, attempt_id):
+    """I141: `provider_home_cessation_of(...)['ended_before_start']` alone, for
+    callers that need only that proof. It reads owner records only (no SQL of
+    its own), so it is safe inside a detached status snapshot, where the
+    observation time `provider_home_cessation_of` also answers is not readable."""
+    row = _attempt_row(store, attempt_id)
+    return row is not None and _ended_before_start(store, row)
+
+
+def _ended_before_start(store, row):
+    # A durable failed preparation plus no start intent is positive absence.
+    # The start gate checks this same immutable ending inside its transaction,
+    # so a delayed caller cannot start this holder after its home is released.
+    failure = attempt_preparation_failure_of(store, row["runtime_attempt_id"])
+    return ((row["execution_runtime"] == "not-started" and row["runtime_id"] is None
+             and store.operation_record(_start_operation_id(row)) is None
+             and failure is not None and failure["execution_runtime"] == "not-started"
+             and failure["runtime_id"] is None) or _never_started_settled(store, row))
+
+
 def provider_home_cessation_of(store, attempt_id):
     """Exact runtime observation time, not a later cleanup/update timestamp.
 
@@ -495,14 +515,7 @@ def provider_home_cessation_of(store, attempt_id):
     row = _attempt_row(store, attempt_id)
     if row is None:
         return None
-    # A durable failed preparation plus no start intent is positive absence.
-    # The start gate checks this same immutable ending inside its transaction,
-    # so a delayed caller cannot start this holder after its home is released.
-    failure = attempt_preparation_failure_of(store, attempt_id)
-    if (row["execution_runtime"] == "not-started" and row["runtime_id"] is None
-            and store.operation_record(_start_operation_id(row)) is None
-            and failure is not None and failure["execution_runtime"] == "not-started"
-            and failure["runtime_id"] is None) or _never_started_settled(store, row):
+    if _ended_before_start(store, row):
         return {"attempt_id": attempt_id, "runtime": "not-started",
                 "ended_before_start": True, "cleanup": row["cleanup"],
                 "observed_at": None, "last_activity_at": row["activity_at"] or row["created_at"]}
@@ -532,12 +545,11 @@ def execution_inert(store, attempt_id):
     launch another runtime. `start-requested`, `running`, `stopping`,
     `uncertain` and a cancellation of an attached runtime are not inert.
     """
-    cessation = provider_home_cessation_of(store, attempt_id)
-    if cessation is None:
-        return False
-    if cessation.get("ended_before_start") is True:
-        return True
     row = _attempt_row(store, attempt_id)
+    if row is None:
+        return False
+    if _ended_before_start(store, row):
+        return True
     start = store.operation_record(_start_operation_id(row))
     return (row["runtime_id"] is not None
             and row["execution_runtime"] in ("quiescent", "destroyed")

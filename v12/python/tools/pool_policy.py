@@ -56,8 +56,8 @@ def prepare(document, inputs):
         if not matching:
             # add-worker publishes deployment capacity without rewriting the
             # original install inputs. Retain that already configured identity.
-            installed = dict(worker_id=worker['worker_id'], role=worker['role'],
-                             participant=given['participant'], deployment=deepcopy(given))
+            from tools import pool
+            installed = pool.installed_worker(worker)
             new_inputs['workers'].append(installed)
         else:
             installed = worker_image_upgrade.worker_in(new_inputs, worker['worker_id'])

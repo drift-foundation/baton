@@ -4796,6 +4796,184 @@ class _SingleWorker:
         self._credential_converged(stage["attempt_id"])
         return settled
 
+    def clean_up_cancelled(self, stage, *, reason):
+        """06A (owner rule, review r1): A FENCED ATTEMPT'S CLEANUP FOLLOWS DOCKER'S ANSWER.
+
+        Asked on every tick until it answers `released`, whatever was recorded
+        before: Docker is asked which containers carry this attempt's labels.
+        Docker not answering is `pending` (asked again next tick). A container
+        listed is stopped and removed by its id (its custody settled through
+        the stopped-runtime owner); none listed is the proof the runtime is
+        gone, so the attempt's custody is settled (`destroyed` and the start
+        failure recorded for a start that named no runtime, as 06L's reconciler
+        records them) and its lane and token are given back. The Authority's
+        lease ends before anything is removed: every removal owner below fences it at the Authority
+        first (`abandon_attempt` replays the cancellation's fence; the
+        failed-start ending refuses a live lease, which the cancellation pass
+        fences). No recorded step (destroyed, an order, a membership) skips
+        any of this; records only say what Docker answered.
+
+        Answers None for an attempt that never asked Docker for anything
+        (`not-started`): the pre-attach fence and its settlement own it.
+
+        A HELD-UNABLE ATTEMPT (`stage.cancelled_unable`): 03U's retirement settles
+        its custody, with its own safety checks. Docker is still
+        asked: a running container listed is stopped by its id, and the answer
+        is `released` only once that owner has settled the custody and given
+        the token back; nothing here settles or removes in its place."""
+        from baton_v12.worker_manager import integration_retirement
+        attempt_id = boundaries.identity(stage["attempt_id"], "a runtime attempt id")
+        state = attempt_runtime_of(self.control, attempt_id)
+        if state is None or state["execution_runtime"] == "not-started":
+            return None
+        row = attempts._require_attempt(self.control, attempt_id)
+        look = ["docker", "ps", "--all", "--filter", "label=baton.v12.runtime_attempt_id=" + attempt_id]
+        if state["runtime_id"] is None and self.control.operation_record(attempts._start_operation_id(row)) is None:
+            # NO START WAS EVER JOURNALLED (it is journalled before Docker is asked), so no
+            # container can exist: released once the pre-start owners settled its custody,
+            # None (theirs, nothing to ask Docker) until then.
+            held = next((one["token"] for one in attempts.runtime_recovery_inventory(self.control)
+                         if one["attempt_id"] == attempt_id), None)
+            if state["cleanup"] in ("retained", "complete") and not (held and not held["returned"]):
+                return {"attempt_id": attempt_id, "state": "released", "inspect": None, "acted": False}
+            return None
+
+        acted = []
+
+        def answer(what, why=None, **more):
+            return dict({"attempt_id": attempt_id, "state": what, "inspect": None if what == "released" else look},
+                        **({} if why is None else {"why": why}), **more)
+
+        adapter = self._naming(attempt_id)
+        if adapter is None:
+            return answer("pending", "no adapter can be composed to ask Docker about it yet")
+
+        def listed():
+            return [one["runtime_id"] for one in adapter.list({"labels": attempts._runtime_labels(row)})]
+
+        def token():
+            return next((one["token"] for one in attempts.runtime_recovery_inventory(self.control)
+                         if one["attempt_id"] == attempt_id), None)
+
+        def activation_answered():
+            # A START WHOSE REPLY WAS LOST leaves its token's activation admitted and
+            # unanswered. Docker answered for that container (listed, or listing nothing
+            # under its labels), so the activation is settled `started` -- the strict
+            # answer, whose release still needs the runtime's proven absence.
+            held = token()
+            if held and held["activating"] and held["container"] is not None and not held["returned"]:
+                tokens.settle_activation(self.control, held, container=held["container"], started=True)
+        from baton_v12.worker_manager import frozen_output_of
+        frozen = frozen_output_of(self.control, attempt_id)
+        unable = getattr(getattr(self, "stage", None), "cancelled_unable", None)
+        if frozen is not None and unable is not None and unable(stage, frozen["disposition"]):
+            try:
+                for runtime_id in listed():
+                    if attempts._observed(adapter, runtime_id)[0] == "running":
+                        adapter.stop({"runtime_id": runtime_id, "operation_id": "cancel-cleanup:" + attempt_id})
+                found = listed()
+            except (ContractRefusal, OSError, subprocess.TimeoutExpired) as refused:
+                return answer("pending", f"Docker has not answered for it yet ({refused})")
+            current, held = attempt_runtime_of(self.control, attempt_id), token()
+            if found or current["cleanup"] not in ("retained", "complete") or (held and not held["returned"]):
+                return answer("pending", "its held-unable retirement settles its custody (03U)", deferred=True)
+            return answer("released", acted=False)
+        try:
+            found = listed()
+            if found:
+                if state["runtime_id"] is None and len(found) == 1:
+                    # THE LABELLED CONTAINER IS THIS ATTEMPT'S RUNTIME (06L): attached by the
+                    # reconciler, and the start's return recorded, so its owner can settle it.
+                    reconcile_runtime(self.control, adapter, attempt_id=attempt_id)
+                current = attempt_runtime_of(self.control, attempt_id)
+                if current["runtime_id"] is not None and not attempts.start_submission_returned(self.control, row):
+                    attempts._record_start_returned(self.control, attempt_id, attempts._start_operation_id(row))
+                activation_answered()
+                if current["runtime_id"] in found and current["cleanup"] in ("pending", "blocked-on-intake"):
+                    self._removed_cancelled(stage, attempt_id, adapter)
+                    acted.append("removed")
+                for runtime_id in found:
+                    if runtime_id != current["runtime_id"]:
+                        # ANOTHER CONTAINER UNDER THESE LABELS (an ambiguous start): stopped, then removed by its id.
+                        adapter.stop({"runtime_id": runtime_id, "operation_id": "cancel-cleanup:" + attempt_id})
+                        adapter.remove_stopped_writer(runtime_id)
+                        acted.append("removed")
+                found = listed()
+                if found:
+                    return answer("pending", f"Docker still lists container {', '.join(found)} under its labels")
+            # DOCKER LISTS NOTHING UNDER THIS ATTEMPT'S LABELS: its runtime is gone.
+            activation_answered()
+            current = attempt_runtime_of(self.control, attempt_id)
+            if current["execution_runtime"] != "destroyed":
+                acted.append("recorded-absent")
+                bound = token()
+                if current["runtime_id"] is None and bound and bound["container"] is not None:
+                    # ITS TOKEN BOUND A CONTAINER, which Docker no longer lists: that container is
+                    # this attempt's runtime, attached and recorded `destroyed` on Docker's answer.
+                    attempts._settled(self.control, attempts._require_attempt(self.control, attempt_id), bound["container"],
+                                      "destroyed", "Docker lists no container under this cancelled attempt's labels")
+                elif current["runtime_id"] is None:
+                    integration_retirement._record_nothing_started(
+                        self.control, attempt_id, "Docker lists no container labelled for this cancelled attempt")
+                else:
+                    integration_retirement._record_absent(self.control, attempt_id, current["runtime_id"])
+            if not attempts.start_submission_returned(self.control, row):
+                attempts._record_start_returned(self.control, attempt_id, attempts._start_operation_id(row))
+            current, held = attempt_runtime_of(self.control, attempt_id), token()
+            # THE CUSTODY, AND THE TOKEN WITH IT: a settled ending whose token is still held
+            # (its activation was answered only now) is replayed, and the replay gives it back.
+            if current["cleanup"] in ("pending", "blocked-on-intake") or (held and not held["returned"]):
+                acted.append("settled")
+                if current["runtime_id"] is None:
+                    if attempts.attempt_start_failure_of(self.control, attempt_id) is None:
+                        attempts._record_start_failure(self.control, attempt_id, {
+                            "kind": "refusal", "category": "refused", "code": "precondition",
+                            "message": "its Run was cancelled and Docker lists no container labelled for it"})
+                    intake.authorize_failed_start_cleanup(
+                        self.control, self.port, adapter, attempt_id=attempt_id,
+                        retention_policy_digest=self.given["retention_policy_digest"])
+                else:
+                    self._removed_cancelled(stage, attempt_id, adapter)
+            held = token()
+            if (held and not held["returned"] and held["container"] is None and held.get("launch") is not None
+                    and attempt_runtime_of(self.control, attempt_id)["cleanup"] in ("retained", "complete")):
+                # 06A (D2): A JOURNALLED LAUNCH THAT NEVER BOUND A CONTAINER is concluded by
+                # Docker's answer: the label query for this attempt listed nothing (above), so
+                # its unbound workspace token is returned on exactly that evidence.
+                current_token = tokens.token_of(self.control, held["domain"], held["generation"])
+                tokens.returned(self.control, current_token, reclaiming=True, cessation={
+                    "domain": held["domain"], "generation": held["generation"], "launch": held["launch"],
+                    "container": None, "stopped": True, "helpers": [],
+                    "absent": {"attempt_id": attempt_id, "listed": []}})
+                acted.append("token-returned")
+            self._credential_converged(attempt_id)
+        except (ContractRefusal, OSError, subprocess.TimeoutExpired) as refused:
+            return answer("pending", f"Docker has not answered for it yet, or its cleanup was refused ({refused})")
+        current = attempt_runtime_of(self.control, attempt_id)
+        if current["cleanup"] not in ("retained", "complete"):
+            return answer("pending", "its custody is not settled yet")
+        held = token()
+        if held and not held["returned"]:
+            return answer("pending", f"its workspace token generation {held['generation']} is not given back yet")
+        return answer("released", acted=bool(acted))
+
+    def _removed_cancelled(self, stage, attempt_id, adapter):
+        """06A: THE ONE REMOVAL OWNER for a cancelled attempt's attached runtime.
+
+        Docker is asked about the exact container: one still running is
+        stopped (the cancellation's fence has ended its lease), and the stopped
+        or already-absent container is then retired by its id through the
+        stopped-runtime owner (`settle_ended_attempt(retire_stopped=True)`),
+        which removes it, proves its absence and settles its custody retained
+        (every output byte kept), giving its lane and token back. A replay
+        answers what was committed."""
+        runtime_id = attempt_runtime_of(self.control, attempt_id)["runtime_id"]
+        if attempts._observed(adapter, runtime_id)[0] == "running":
+            adapter.stop({"runtime_id": runtime_id, "operation_id": "cancel-cleanup:" + attempt_id})
+        if attempt_runtime_of(self.control, attempt_id)["execution_runtime"] not in ("quiescent", "destroyed"):
+            reconcile_runtime(self.control, adapter, attempt_id=attempt_id)      # the record says what Docker answers now
+        self.settle_ended_attempt(stage=dict(stage), retire_stopped=True)
+
     def recover_failed_input(self, *, stage, selection, failure, authorization, profile, retention_policy_digest):
         from baton_v12.worker_manager import implementation_recovery
         attempt = stage['attempt_id']
@@ -5952,6 +6130,12 @@ class _Operations(ManagerOperations):
     def settle_unstarted_attempt(self, stage):
         """Work 030: the composed worker's own unstarted settlement."""
         return self._worker.settle_unstarted_attempt(stage)
+
+    def clean_up_cancelled(self, stage, job=None, *, reason, release_held=False):
+        """06A: the composed worker's own Docker-driven cleanup of a fenced attempt.
+        `release_held` is for a managed apply held for inspection; an ordinary worker holds none."""
+        del job, release_held
+        return self._worker.clean_up_cancelled(stage, reason=reason)
 
     def abandon_attempt(self, *, attempt_id, reason, stage, seconds=None,
                         reclaim=None):

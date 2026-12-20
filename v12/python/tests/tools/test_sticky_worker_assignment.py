@@ -150,7 +150,7 @@ class Admission(serving.ServingCase):
         self.pool(two_codex=True)
         given = self.configuration()
         template = next(w for w in given['workers'] if w['role'] == 'review')['deployment']
-        candidate = pool.composed(given, worker_id='review-b', role='review', participant='baton.review-b',
+        candidate = pool.composed(given, template_version=pool.TEMPLATE_VERSION, worker_id='review-b', role='review', participant='baton.review-b',
             image_reference='baton-v12-worker:test', image_digest=self.config['image_digest'], cli_build='0.169.0',
             network=self.config['network'], credential_sources=str(Path(self.root, 'credential-sources.json')),
             credentials=['codex=operator-file:shared'], workspace_group=self.config['workspace_group'],

@@ -135,3 +135,79 @@ class HeldIntegrationStatus(unittest.TestCase):
         self.assertEqual(self.evidence["stdout"], "")
         self.assertFalse(missing.exists())
         self.assert_preserved()
+
+
+class StatusReadersAgreeOverARealExchange(unittest.TestCase):
+    """07F r4 (owner ruling R1/R2): the r3 review's repro on the REAL composition -- the factory's own serving
+    object, real Job/Control/Authority stores, a certified provider-context profile and a context-delivered
+    worker turn over the deployment's exchange (`test_claude_context.ServingContextCase`), read by the
+    deployment's own exchange observer (`stage_execution.observation_from`); only the engine and the model
+    are simulated (the fixture's named seams). The context profile is a deployment-wide record that names
+    no Run: the r3 scoped read left it out, and its observation of this attempt failed. While the worker's provider turn is in flight its
+    exchange says `working` beside a running runtime, and every installed reader reads it through THE status
+    read (`job_status.read`): `job status J` (Job-scoped, `work_show`), `status --json` (whole) and the
+    publisher (`job_manager status --observe`, behind the TUI and the viewer). Each says IN PROGRESS with
+    the same reason -- never FAILED because a scoped read left out a deployment-wide record."""
+
+    RUN = "job-a"
+
+    def setUp(self):
+        from tests.manager.test_claude_context import ServingContextCase
+        self.fixture = ServingContextCase(methodName="runTest")
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.setUp()
+        fixture = self.fixture
+        configuration = Path(fixture.root) / "status-readers.json"
+        configuration.write_text(json.dumps(fixture.composed_document(line_declared_base=fixture.base)))
+        # The installed instance's own fields that `job status` reads its settings from (`instance.settings`).
+        self.selected = {"job_store": fixture.job_path, "control_store": fixture.control_path,
+                         "authority_uuid": fixture.config["authority_uuid"], "deployment": str(configuration)}
+        self.configuration = configuration
+
+    def readers(self):
+        """{reader: (word, reason, exchange state, runtime)} for this Run, each read the installed way."""
+        from tools import instance, job_status, work_show
+        found = {}
+        with mock.patch.object(stage_execution, "_checkout", return_value=self.fixture.checkout), \
+                mock.patch.dict(os.environ, {stage_execution.CONFIG_ENV: str(self.configuration)}):
+            documents = {"job status J": work_show._read(self.selected, [self.RUN], lambda: NOW),
+                         "status --json": job_status.read(instance.settings(self.selected), clock=lambda: NOW)}
+            stream = io.StringIO()
+            self.assertEqual(job_manager.main([
+                "--store", self.fixture.job_path, "--authority-uuid", self.fixture.config["authority_uuid"],
+                "--incarnation", "v12-stack-publisher", "status", "--control", self.fixture.control_path,
+                "--observe", "tools.stage_execution:observing_factory"], clock=lambda: NOW, stream=stream), 0)
+            documents["publisher"] = json.loads(stream.getvalue())
+        for reader, document in documents.items():
+            self.assertNotIsInstance(document, Exception, reader)
+            [shown] = work_show._headlines(document, [self.RUN]) if reader == "job status J" else [
+                dict(headline=word, reason=reason) for word, reason in job_status.run_words(document, [self.RUN]).values()]
+            [run] = [one for one in document["jobs"] if one["job_id"] == self.RUN]
+            stage = run["stages"][0]
+            found[reader] = (shown["headline"], shown["reason"], (stage.get("exchange") or {}).get("state"),
+                             (stage.get("runtime") or {}).get("execution_runtime"))
+        return found
+
+    def test_a_working_exchange_is_in_progress_on_every_installed_reader(self):
+        fixture = self.fixture
+        job, control, composed, attempt, roots = fixture.started()
+        waiting = self.readers()
+        seen, provider = {}, fixture.provider
+
+        def mid_turn(edits=None, status=0):
+            run = provider(edits, status)
+
+            def during(argv, **options):
+                if argv[0] == "claude" and "--model" in argv and not seen:
+                    # The worker has published its pre-dispatch receipt: the provider turn is in flight.
+                    fixture.drive(job, composed, "implementation", "running", ticks=3)
+                    seen.update(self.readers())
+                return run(argv, **options)
+            return during
+        fixture.provider = mid_turn
+        self.assertEqual(fixture.turn(control, "implementation", attempt, roots, edits={"harness.py": "print('the harness')\n"}), 0)
+        self.assertEqual(set(seen), {"job status J", "status --json", "publisher"})
+        self.assertEqual(set(seen.values()), {("IN PROGRESS", "", "working", "running")}, seen)
+        # Before the turn, the container is up and its exchange waits for a command: the same word everywhere.
+        self.assertEqual(len(set(waiting.values())), 1, waiting)
+        self.assertEqual(next(iter(waiting.values()))[2:], ("waiting", "running"))

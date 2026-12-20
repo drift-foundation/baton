@@ -842,7 +842,7 @@ def fix_spellings():
 
 def _add_worker_fix(lane):
     return (f"pool add-worker <worker-id> --instance <instance> --request-id <new-uuid> --role {lane} --account <account> "
-            f"--model <model> --reported-identity <identity>")
+            f"--model <model> --reported-identity <identity> --template <template>")
 
 
 def _decision(filter_name, stage_id, cause, fixes, advice=None):

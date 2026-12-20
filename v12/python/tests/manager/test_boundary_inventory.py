@@ -2238,6 +2238,7 @@ HANDOFF_OPERANDS = {
     "attempt_logs.py:complete_record": ("delivery limit stream", "attempt_logs.py:complete_record"),
     "attempts.py:provider_home_cessation_of": ("attempt_id", "attempts.py:_require_attempt"),
     "attempts.py:execution_inert": ("attempt_id", "attempts.py:_require_attempt"),
+    "attempts.py:ended_before_start": ("attempt_id", "attempts.py:_require_attempt"),
     "attempts.py:execution_blockers": ("participant", "attempts.py:execution_blockers"),
     "credentials.py:CredentialHome.adopt": ("file_slots", "credentials.py:CredentialHome.materialize"),
     "credentials.py:CredentialHome.materialize": ("file_slots", "credentials.py:CredentialHome.materialize"),
@@ -12331,6 +12332,21 @@ class EveryProbeProvesItArrived(BoundaryCase):
             found[(at(f"{T}:returned", f"cessation.{member}"),
                    "a container cessation answer")] = (
                 "a container cessation answer", without(member))
+
+        def unbound(absent):
+            # 06A (D2): a journalled launch that bound no container, offered Docker's
+            # (spoiled) absence answer as the cessation's optional `absent` member.
+            def run():
+                token = held()
+                tokens.journal_launch(self.store, token, "launch:probe")
+                tokens.returned(self.store, tokens.token_of(self.store, token["domain"], token["generation"]),
+                                cessation=cessation(container=None, absent=absent))
+            return run
+        for member, absent in (("absent", "not-a-document"), ("absent.attempt_id", {"listed": []}),
+                               ("absent.listed", {"attempt_id": "attempt-probe"})):
+            found[(at(f"{T}:returned", f"cessation.{member}"),
+                   "a container cessation answer")] = (
+                "a container cessation answer", unbound(absent))
         return found
 
     def deadline_probes(self):

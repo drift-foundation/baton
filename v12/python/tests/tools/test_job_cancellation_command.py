@@ -11,6 +11,7 @@ from contextlib import redirect_stdout
 import io
 import json
 import os
+import shlex
 from pathlib import Path
 from unittest import mock
 
@@ -112,6 +113,13 @@ class InstalledCancellation(composed_tests.ComposedOneJobCase):
     def stops(self):
         return [one for one in self.engine.vectors if one[1] == "stop"]
 
+    def restarted(self):
+        """The manager restarts and Docker does not: the same engine, its containers kept."""
+        engine = self.engine
+        self.composed.close()
+        with mock.patch.object(type(self), "quiescing", lambda _self: engine):
+            self.jobs, self.control, self.composed = self.serving()
+
     def logical(self):
         return tuple(tuple(owner._connection.iterdump())
                      for owner in (self.jobs, self.control))
@@ -132,29 +140,32 @@ class TheRequestWhileServing(InstalledCancellation):
         self.assertEqual(self.stops(), [])
         self.assertEqual(self.journalled("attempt.cancel"), 0)
         report = self.tick()
+        # THE ORDER, AND IN THE SAME TICK THE CLEANUP FROM DOCKER'S ANSWER (06A):
+        # Docker lists the stopped container under the attempt's labels, so it is
+        # removed by its id and the custody released.
         self.assertEqual([(one["effect"], one["outcome"])
                           for one in report["cancelled"]],
-                         [("order-cessation", "ordered")])
+                         [("order-cessation", "ordered"), ("clean-up", "released")])
         self.assertEqual(self.journalled("attempt.cancel"), 1)
         self.assertEqual(len(self.stops()), 1)
-        self.assertIn(self.axes()["execution_runtime"],
-                      ("cancel-requested", "stopping", "quiescent",
-                       "uncertain"))
+        runtime_id = self.axes()["runtime_id"]
+        self.assertEqual([one[-1] for one in self.engine.vectors if one[1] == "rm"], [runtime_id])
+        self.assertEqual(self.axes()["execution_runtime"], "destroyed")
         status = self.report(at=SOON)
-        self.assertEqual(status["targets"][0]["state"], "ordered")
-        self.assertEqual(status["shutdown"], "within-bound")
+        self.assertEqual(status["targets"][0]["state"], "ceased")
+        self.assertEqual(status["shutdown"], "complete")
         self.assertEqual(status["targets"][0]["orders"][0]["effect"],
                          "order-cessation")
         # THE OWNER FENCED ONCE; later ticks replay rather than re-fence,
-        # and nothing was started again.
+        # nothing was started again, and nothing is asked of Docker again.
+        before = len(self.engine.vectors)
         self.tick()
         self.tick()
         self.assertEqual(self.journalled("attempt.cancel"), 1)
         self.assertEqual(len(self.engine.starts), starts)
         self.assertEqual(len(cancellation.targets_of(self.jobs, self.RUN_UUID)), 1)
-        # AND ORDERED IS NOT CEASED: the bound keeps running from the
-        # request until an owner proves cessation.
-        self.assertEqual(self.report(at=MUCH_LATER)["shutdown"], "unresolved")
+        self.assertEqual([one for one in self.engine.vectors[before:] if one[1] in ("stop", "rm")], [])
+        self.assertEqual(self.report(at=MUCH_LATER)["shutdown"], "complete")
         self.assertEqual(self.report(at=MUCH_LATER)["requested_at"],
                          fixtures.NOW)
 
@@ -177,7 +188,23 @@ class TheRequestWhileServing(InstalledCancellation):
         self.assertEqual(self.journalled("attempt.abandon"), 1)
         status = self.report()
         self.assertEqual(status["targets"][0]["state"], "fenced-unstarted")
-        self.assertEqual(status["shutdown"], "complete")
+        # 06A r5 (H2): THE MANAGER STOPS RIGHT AFTER RECORDING THE FENCE (the
+        # settlement is the next tick's). Its custody and capacity are still
+        # held, so it is never done: it needs attention, with no container to
+        # remove, and the printed command run as printed finishes it.
+        self.restarted()
+        status, exits = self.needs_attention()
+        [item] = status["cleanup"]["leftovers"]
+        self.assertEqual(item["attempt_id"], self.attempt_id())
+        self.assertNotIn("container", item["holds"])
+        self.assertIn("capacity", item["holds"])
+        self.assertEqual([one["label"] for one in exits], ["clean-up"])
+        self.run_printed(exits)
+        done = self.report()
+        self.assertEqual((done["shutdown"], done["cleanup"]), ("complete", {"state": "done"}), done)
+        from baton_v12.job_manager import scheduler
+        self.assertEqual(scheduler.allocation_of(self.jobs, self.attempt_id())["allocation_state"], "released")
+        self.assertIn(self.axes()["cleanup"], ("retained", "complete"))
         # A LATE LAUNCH CANNOT REOPEN IT: the assignment is fenced at the
         # Authority, so the composition's own start refuses and the engine
         # is never asked to run anything.
@@ -194,9 +221,10 @@ class TheRequestWhileServing(InstalledCancellation):
 
     def test_07h_a_fenced_never_started_claim_is_terminal_and_pins_nothing_once_shutdown_completes(self):
         """07H round 3 item 1 (review r2 A4): once the cancellation owner reports shutdown `complete` for a fenced,
-        never-started claim, `run_states` calls the Run terminal (CANCELLED) at once -- its still-reserved
-        allocation is cleanup the manager settles later -- and no pin check counts it: removal (bindings and
-        allocations), recomposition, the producer check and activation (`validate_pool`)."""
+        never-started claim, `run_states` calls the Run terminal (CANCELLED) and no pin check counts it: removal
+        (bindings and allocations), recomposition, the producer check and activation (`validate_pool`).
+        integration join (06A x 07H): under 06A's final fact check `complete` waits for the pass that releases the
+        claim's custody and capacity, so the reserved-but-complete state no longer exists."""
         from baton_v12.job_manager import admission_drain, scheduler
         from tools import stage_execution
         observed = admission_drain.observer(self.control)
@@ -205,10 +233,18 @@ class TheRequestWhileServing(InstalledCancellation):
         self.assertTrue(admission_drain.outstanding_bindings(self.jobs, "implementation-worker", operations=observed))
         self.cancel()
         self.tick()
+        # 06A (accepted, final fact check): shutdown is `complete` only when nothing is left, so the
+        # first pass still reports the fenced claim's custody and reserved capacity as leftovers ...
+        first = self.report()
+        self.assertEqual(first["shutdown"], "within-bound")
+        [leftover] = first["cleanup"]["leftovers"]
+        self.assertEqual(leftover["holds"], ["custody", "capacity"])
+        self.tick()
+        # ... and the next pass settles them: complete, and then terminal with nothing pinned.
         self.assertEqual(self.report()["shutdown"], "complete")
         self.assertEqual(admission_drain.run_states(self.jobs, [self.RUN_UUID], observed)[self.RUN_UUID], (False, True, "cancelled"))
         [allocation] = scheduler.allocation_rows(self.jobs)
-        self.assertEqual(allocation["allocation_state"], "reserved")  # not yet released: the case under test
+        self.assertEqual(allocation["allocation_state"], "released")
         self.assertEqual(admission_drain.outstanding_bindings(self.jobs, "implementation-worker", operations=observed), [])
         self.assertEqual(admission_drain.live_allocations(self.jobs, "implementation-worker", operations=observed), [])
         workers = [dict(row, eligible_kinds=json.loads(row["eligible_kinds"])) for row in scheduler.pool_workers(self.jobs)]
@@ -221,6 +257,103 @@ class TheRequestWhileServing(InstalledCancellation):
         settled = admission_drain.terminal_runs(self.jobs, admission_drain.bound_runs(self.jobs), observed)
         admission_drain.validate_pool(self.jobs, {"workers": kept},
                                       {one["participant"]: one["canonical_principal"] for one in workers}, settled)
+
+    def installed_job(self, verb, *argv):
+        """(exit code, stdout, stderr) of one installed `job VERB J ... --instance I` line."""
+        from contextlib import redirect_stderr
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), mock.patch("tools.job_finish._clock", return_value=lambda: fixtures.NOW):
+            code = stack_command.cli(["job", verb, self.work, "--instance", self.places["instance"], *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def bare_status(self):
+        """`job_manager status --control C` (no observation factory): the `_ReadOnly` reader."""
+        from baton_v12.job_manager import reading
+        document = reading.read_status(self.job_path, authority_uuid=self.config["authority_uuid"], incarnation="bare-status",
+                                       clock=lambda: fixtures.NOW, control_store=self.control_path)
+        [job] = [one for one in document["jobs"] if one["job_id"] == self.RUN_UUID]
+        return job["cancellation"]
+
+    def test_i141_a_token_not_given_back_keeps_the_cancelled_run_unfinished_on_every_reader(self):
+        """I141 r2 review: a running implementation is cancelled; its custody commits and its capacity is
+        released, but the workspace token's return is refused (INJECTED at intake's token return). Until the
+        token comes back no reader calls the Run terminal: `job decisions` (no closure due), `job complete-run`
+        (not "already terminal"), `run_states` and bare status (cleanup outstanding, `token`). Once a later
+        pass gives the token back, every one of them says terminal (cancelled) / complete."""
+        from baton_v12.job_manager import admission_drain, scheduler
+        from baton_v12.worker_manager import intake
+        self.drive(self.jobs, self.composed, "implementation", "waiting")
+        self.cancel()
+        real, refused = intake._released, []
+
+        def released(*args, **kwargs):
+            if not refused:
+                refused.append(True)
+                raise ContractRefusal("refused", "precondition", "selected token-return refusal")
+            return real(*args, **kwargs)
+        with mock.patch.object(intake, "_released", released):
+            self.tick()
+        self.assertEqual(refused, [True])
+        [record] = [one for one in attempts.runtime_recovery_inventory(self.control) if one["attempt_id"] == self.attempt_id()]
+        self.assertFalse(record["token"]["returned"], record)
+        self.assertIn(self.axes()["cleanup"], ("retained", "complete"))
+        self.assertEqual(scheduler.allocation_of(self.jobs, self.attempt_id())["allocation_state"], "released")
+        # BEFORE THE TOKEN IS BACK: incomplete on every reader.
+        for status in (self.bare_status(), self.report()):
+            self.assertNotEqual(status["shutdown"], "complete", status)
+            [item] = status["cleanup"]["leftovers"]
+            self.assertEqual(item["holds"], ["token"], status)
+        observed = admission_drain.observer(self.control)
+        self.assertEqual(admission_drain.run_states(self.jobs, [self.RUN_UUID], observed)[self.RUN_UUID], (False, False, None))
+        code, out, err = self.installed_job("decisions")
+        self.assertEqual(code, 0, err)
+        run = json.loads(out)["run"]
+        self.assertEqual((run["terminal"], run["disposition"]), (False, None), run)
+        self.assertNotEqual(json.loads(out)["owner_action"], "closure-due", out)
+        # A LATER PASS GIVES THE TOKEN BACK: terminal (cancelled) and complete on every reader.
+        self.tick()
+        [record] = [one for one in attempts.runtime_recovery_inventory(self.control) if one["attempt_id"] == self.attempt_id()]
+        self.assertTrue(record["token"]["returned"], record)
+        for status in (self.bare_status(), self.report()):
+            self.assertEqual((status["shutdown"], status["cleanup"]), ("complete", {"state": "done"}), status)
+        self.assertEqual(admission_drain.run_states(self.jobs, [self.RUN_UUID], observed)[self.RUN_UUID], (False, True, "cancelled"))
+        code, out, err = self.installed_job("decisions")
+        self.assertEqual(code, 0, err)
+        decided = json.loads(out)
+        self.assertEqual((decided["run"]["terminal"], decided["run"]["disposition"], decided["owner_action"]),
+                         (True, "cancelled", "closure-due"), decided)
+
+    def test_07f_the_report_and_the_run_word_are_one_snapshot_even_if_the_worker_stops_between_reads(self):
+        """07F round 5 (R1): `cancel-status` takes its cancellation and control reports from THE status read
+        that gives the Run's word (`job_status.read`), never a composition of its own. The claimed attempt's
+        fence settles (the serving tick) after the request, just before that read; a report composed
+        beside the read would still say `within-bound` while the word says `shutdown complete`."""
+        from tools import job_status
+        self.claimed()
+        self.cancel()
+        self.assertNotEqual(self.report()["shutdown"], "complete")
+        real, reads = job_status.read, []
+
+        def read(settings, **named):
+            reads.append(named.get("job_ids"))
+            self.tick()                                   # the worker stops between the command's reads
+            return real(settings, **named)
+
+        def composed(*args, **named):
+            raise AssertionError("the cancellation command composed its own report")
+        from baton_v12.job_manager import job_control
+        with mock.patch.object(job_status, "read", read), mock.patch.object(cancellation, "report", composed), \
+                mock.patch.object(job_control, "report", composed):
+            answer = self.call("cancel-status")
+        self.assertEqual(reads, [[self.RUN_UUID]])
+        # One snapshot: the word says shutdown complete exactly when the report does.
+        complete = answer["cancellation"]["shutdown"] == "complete"
+        self.assertEqual((answer["run"]["word"] == "CANCELLED", "shutdown complete" in answer["run"]["reason"]), (complete, complete))
+        from tools import job_observation
+        if not hasattr(job_observation, "CLEANUP_ATTENTION"):
+            # Before 06A the fenced, never-started claim settles on that tick (with 06A its leftovers keep it open: 07h).
+            self.assertTrue(complete)
+        self.assertEqual(answer["control"], self.call("cancel-status")["control"])
 
     def test_a_queued_job_is_retired_and_the_pool_reserves_nothing(self):
         self.cancel()
@@ -248,8 +381,10 @@ class TheRequestWhileServing(InstalledCancellation):
         # second order of its own; the report reads the axis, not a record.
         self.assertEqual(self.journalled("attempt.cancel"), 1)
         self.assertEqual(cancellation.targets_of(self.jobs, self.RUN_UUID), [])
-        self.assertEqual(self.report()["targets"][0]["state"], "ordered")
+        # 06A: and the same tick's cleanup removed the stopped container by its id.
+        self.assertEqual(self.report()["targets"][0]["state"], "ceased")
         self.assertEqual(len(self.stops()), 1)
+        self.assertEqual(len([one for one in self.engine.vectors if one[1] == "rm"]), 1)
 
     def test_a_request_with_no_serving_manager_stays_pending_until_one_serves(self):
         self.drive(self.jobs, self.composed, "implementation", "waiting")
@@ -260,9 +395,11 @@ class TheRequestWhileServing(InstalledCancellation):
                          "pending")
         self.assertEqual(self.report(at=MUCH_LATER)["shutdown"], "unresolved")
         self.assertEqual(self.stops(), [])
-        # A later serving process picks the committed request up.
+        # A later serving process picks the committed request up (and, 06A,
+        # cleans it up from Docker's answer in the same tick).
         self.tick()
-        self.assertEqual(self.report()["targets"][0]["state"], "ordered")
+        self.assertEqual(self.report()["targets"][0]["state"], "ceased")
+        self.assertEqual(self.report()["shutdown"], "complete")
 
     def refusing_stop(self, count=1):
         """The reviewer's counterexample: the adapter's stop refuses `count`
@@ -281,42 +418,34 @@ class TheRequestWhileServing(InstalledCancellation):
         held.start()
         self.addCleanup(held.stop)
 
-    def test_a_transient_stop_refusal_is_retried_until_the_owner_records_the_order(self):
-        """Review 2026-11-18T19-56-12Z P1, reproduced and closed."""
+    def test_a_transient_stop_refusal_does_not_keep_the_container(self):
+        """Review 2026-11-18T19-56-12Z P1, and 06A R1: the owner's stop refuses once
+        and records it; Docker still lists the container, so the same tick's cleanup
+        removes it by its id (`rm --force`) and the cancellation completes."""
         self.drive(self.jobs, self.composed, "implementation", "waiting")
         self.cancel()
         self.refusing_stop(1)
         first = self.tick()
         self.assertEqual([(one["effect"], one["outcome"])
                           for one in first["cancelled"]],
-                         [("order-cessation", "deferred")])
-        self.assertEqual(self.stops(), [])
-        # THE OWNER'S OWN ACCOUNT: the fence crossed, the stop did not.
+                         [("order-cessation", "deferred"), ("clean-up", "released")])
+        # The owner's stop was refused; Docker still showed the container running,
+        # so the cleanup stopped it (one stop) and removed it by its id.
+        self.assertEqual(len(self.stops()), 1)
+        # THE OWNER'S OWN ACCOUNT is kept: the fence crossed, its stop did not.
         recorded = attempt_cessation_outcome_of(self.control, self.attempt_id(),
                                                 "cancellation")
         self.assertEqual(recorded["outcome"], "stop-failed")
-        self.assertEqual(self.axes()["execution_runtime"], "cancel-requested")
+        runtime_id = self.axes()["runtime_id"]
+        self.assertEqual([one[-1] for one in self.engine.vectors if one[1] == "rm"], [runtime_id])
+        self.assertEqual(self.axes()["execution_runtime"], "destroyed")
         status = self.report()
-        self.assertEqual(status["targets"][0]["state"], "order-failed")
-        self.assertEqual(status["targets"][0]["orders"], [])
-        self.assertEqual(status["targets"][0]["cessation"]["outcome"],
-                         "stop-failed")
-        self.assertNotEqual(status["shutdown"], "complete")
-        second = self.tick()
-        self.assertEqual([(one["effect"], one["outcome"])
-                          for one in second["cancelled"]],
-                         [("order-cessation", "ordered")])
-        self.assertEqual(len(self.stops()), 1)
-        self.assertEqual(self.journalled("attempt.cancel"), 1)
-        recorded = attempt_cessation_outcome_of(self.control, self.attempt_id(),
-                                                "cancellation")
-        self.assertEqual(recorded["outcome"], "ordered")
-        status = self.report()
-        self.assertEqual(status["targets"][0]["state"], "ordered")
-        self.assertEqual(len(status["targets"][0]["orders"]), 1)
+        self.assertEqual(status["targets"][0]["state"], "ceased")
+        self.assertEqual(status["shutdown"], "complete")
         for _ in range(3):
             self.assertNotIn("cancelled", self.tick())
         self.assertEqual(len(self.stops()), 1)
+        self.assertEqual(len([one for one in self.engine.vectors if one[1] == "rm"]), 1)
 
     def interrupted_start(self):
         """Review 2026-11-18T20-12-59Z: the adapter's start completes and
@@ -345,29 +474,28 @@ class TheRequestWhileServing(InstalledCancellation):
     def test_an_interrupted_start_reply_is_cancelled_through_the_stop_owner(self):
         """Review 2026-11-18T20-12-59Z P1, reproduced and closed: an in-flight
         start is not `never started`; the exact-generation owner resolves the
-        token-bound runtime and stops it."""
+        token-bound runtime and stops it -- and (06A) the same tick's cleanup
+        removes it by its id and gives its token back."""
         self.interrupted_start()
         self.cancel()
         self.assertEqual(self.report()["targets"][0]["state"], "pending")
         report = self.tick()
         self.assertEqual([(one["effect"], one["outcome"])
                           for one in report["cancelled"]],
-                         [("order-cessation", "ordered")])
+                         [("order-cessation", "ordered"), ("clean-up", "released")])
         self.assertEqual(len(self.stops()), 1)
         self.assertEqual(self.journalled("attempt.cancel"), 1)
-        self.assertEqual(self.journalled("attempt.abandon"), 0)
         recorded = attempt_cessation_outcome_of(self.control, self.attempt_id(),
                                                 "cancellation")
         self.assertEqual(recorded["outcome"], "ordered")
         self.assertEqual(recorded["runtime_id"], self.stops()[0][-1])
         status = self.report()
-        self.assertEqual(status["targets"][0]["state"], "ordered")
+        self.assertEqual(status["targets"][0]["state"], "ceased")
         self.assertEqual(len(status["targets"][0]["orders"]), 1)
-        self.assertNotEqual(status["shutdown"], "complete")
-        # THE HOLD IS RETAINED: the token is not returned by an order.
+        self.assertEqual(status["shutdown"], "complete")
         [record] = [one for one in attempts.runtime_recovery_inventory(self.control)
                     if one["attempt_id"] == self.attempt_id()]
-        self.assertFalse(record["token"]["returned"])
+        self.assertTrue(record["token"]["returned"])
         for _ in range(3):
             self.assertNotIn("cancelled", self.tick())
         self.assertEqual(len(self.stops()), 1)
@@ -375,45 +503,30 @@ class TheRequestWhileServing(InstalledCancellation):
     def test_an_interrupted_start_is_still_cancelled_after_a_restart_and_late_attachment(self):
         self.interrupted_start()
         self.cancel()
-        self.composed.close()
-        self.jobs, self.control, self.composed = self.serving()
+        self.restarted()
         report = self.tick()
         self.assertEqual([(one["effect"], one["outcome"])
-                          for one in report.get("cancelled", [])],
+                          for one in report.get("cancelled", [])][:1],
                          [("order-cessation", "ordered")])
         self.assertEqual(len(self.stops()), 1)
         self.assertEqual(self.journalled("attempt.cancel"), 1)
-        ordered = self.stops()[0][-1]
-        # A LATE ATTACHMENT OF THE SAME IDENTITY changes nothing: the owner's
-        # record names it, so later ticks replay rather than re-fence.
-        axes = self.axes()
-        self.assertIn(axes["runtime_id"], (None, ordered))
-        for _ in range(2):
-            self.assertNotIn("cancelled", self.tick())
+        # 06A: whatever the first tick's cleanup could finish, Docker's answer
+        # finishes it: no container, custody released, complete.
+        self.cleaned_up()
         self.assertEqual(self.journalled("attempt.cancel"), 1)
-        self.assertEqual(len(self.stops()), 1)
-        status = self.report()
-        self.assertIn(status["targets"][0]["state"],
-                      ("ordered", "held-unknown"))
-        self.assertNotEqual(status["shutdown"], "complete")
-        self.assertEqual(status["requested_at"], fixtures.NOW)
+        self.assertEqual(self.report()["requested_at"], fixtures.NOW)
 
-    def test_the_failed_stop_state_survives_a_restart_and_is_retried(self):
+    def test_the_failed_stop_state_survives_a_restart_and_the_container_is_still_removed(self):
         self.drive(self.jobs, self.composed, "implementation", "waiting")
         self.cancel()
         self.refusing_stop(1)
-        self.tick()
+        with mock.patch.object(type(self.composed), "clean_up_cancelled", return_value=None):
+            self.tick()                                   # the manager dies before its cleanup runs
         self.assertEqual(self.stops(), [])
-        self.assertEqual(self.report()["targets"][0]["state"], "order-failed")
-        self.composed.close()
-        self.jobs, self.control, self.composed = self.serving()
-        report = self.tick()
-        self.assertEqual([(one["effect"], one["outcome"])
-                          for one in report.get("cancelled", [])],
-                         [("order-cessation", "ordered")])
-        self.assertEqual(len(self.stops()), 1)
-        self.assertEqual(self.journalled("attempt.cancel"), 1)
-        self.assertEqual(self.report()["targets"][0]["state"], "ordered")
+        recorded = attempt_cessation_outcome_of(self.control, self.attempt_id(), "cancellation")
+        self.assertEqual(recorded["outcome"], "stop-failed")
+        self.restarted()
+        self.cleaned_up()
         self.assertEqual(self.report()["requested_at"], fixtures.NOW)
 
     def test_a_restarted_composition_replays_the_order_rather_than_re_fencing(self):
@@ -427,13 +540,340 @@ class TheRequestWhileServing(InstalledCancellation):
         self.tick()
         self.assertEqual(self.journalled("attempt.cancel"), 1)
         self.assertEqual(len(cancellation.targets_of(self.jobs, self.RUN_UUID)), 1)
-        # The restarted composition re-observes the runtime it did not start;
-        # an uncertain observation is an honest hold, never cessation.
         status = self.report()
-        self.assertIn(status["targets"][0]["state"],
-                      ("ordered", "held-unknown"))
-        self.assertNotEqual(status["shutdown"], "complete")
+        self.assertEqual(status["targets"][0]["state"], "ceased")
+        self.assertEqual(status["shutdown"], "complete")
         self.assertEqual(status["requested_at"], fixtures.NOW)
+        self.assertEqual(self.listed(), [])
+
+    # -- 06A R1/R2: cleanup follows Docker's answer, never a recorded step ----
+
+    def listed(self):
+        """What Docker lists now (the fake engine's own `ps`)."""
+        answer = self.engine(["docker", "ps", "--all", "--no-trunc", "--format", "{{json .}}"])
+        return [line for line in answer["stdout"].splitlines() if line.strip()]
+
+    def cleaned_up(self, ticks=8):
+        """Ticks until the report says complete; then Docker lists nothing, the
+        attempt's custody and its capacity are released, and a later tick acts on nothing."""
+        from baton_v12.job_manager import scheduler
+        for _ in range(ticks):
+            self.tick()
+            if self.report()["shutdown"] == "complete":
+                break
+        status = self.report()
+        self.assertEqual(status["shutdown"], "complete", status)
+        self.assertEqual(self.listed(), [])
+        axes = self.axes()
+        self.assertEqual(axes["execution_runtime"], "destroyed")
+        self.assertIn(axes["cleanup"], ("retained", "complete"))
+        [record] = [one for one in attempts.runtime_recovery_inventory(self.control)
+                    if one["attempt_id"] == self.attempt_id()]
+        self.assertTrue(record["token"] is None or record["token"]["returned"], record)
+        self.assertEqual(scheduler.allocation_of(self.jobs, self.attempt_id())["allocation_state"], "released")
+        before = len(self.engine.vectors)
+        self.assertNotIn("cancelled", self.tick())
+        self.assertEqual([one for one in self.engine.vectors[before:] if one[1] in ("rm", "stop")], [])
+        return status
+
+    def test_06a_an_interrupted_start_ends_with_no_container_and_its_custody_released(self):
+        """Review r1 A1: the start's reply was lost; Docker's label answer names its container."""
+        self.interrupted_start()
+        self.cancel()
+        self.cleaned_up()
+
+    def test_06a_a_container_docker_removed_before_the_settlement_is_still_settled(self):
+        """Review r1 A2: Docker removed the stopped container on its own before the settlement;
+        refresh records it destroyed, and custody and capacity are still released."""
+        self.drive(self.jobs, self.composed, "implementation", "waiting")
+        self.cancel()
+        self.tick()
+        runtime_id = self.axes()["runtime_id"]
+        self.engine(["docker", "rm", "--force", runtime_id])
+        self.cleaned_up()
+
+    def test_06a_a_crash_after_the_stop_before_the_target_record_still_cleans_up(self):
+        """Review r1 A4: the owner recorded its cessation and the manager died before
+        `record_target`; later ticks still stop, remove and release."""
+        self.drive(self.jobs, self.composed, "implementation", "waiting")
+        self.cancel()
+        with mock.patch.object(cancellation, "record_target", side_effect=RuntimeError("selected crash")):
+            with self.assertRaises(RuntimeError):
+                self.tick()
+        self.restarted()
+        self.cleaned_up()
+
+    # -- 06A round 4 (H2/H3): a hiccup needs attention, and the printed commands finish it ----
+
+    def run_printed(self, exits):
+        """Runs every printed command EXACTLY as status prints it, in order: Docker's on this
+        case's engine (LABELLED SIMULATION, the fixture's fake Docker), Baton's `run
+        settle-attempt` through the owner settlement with this case's composition (the
+        installed verb's own composition is the same `operations_from`)."""
+        from baton_v12.job_manager import owner_settlement
+        listed = []
+        for one in exits:
+            argv = one["command"]
+            if argv is None:
+                # "remove each container id the find lists": exactly that, by id.
+                for runtime_id in listed:
+                    self.engine(["docker", "rm", "--force", runtime_id])
+                continue
+            if argv[0] == "docker":
+                answer = self.engine(list(argv))
+                if argv[1] == "ps":
+                    listed = [json.loads(line)["ID"] for line in answer["stdout"].splitlines() if line.strip()]
+                continue
+            self.assertEqual(argv[:2], ["baton-v12-stack", "run"])
+            self.assertEqual(argv[2], "settle-attempt")
+            words = argv[1:]
+            # THE INSTALLED ROUTER SERVES IT AS PRINTED (every required operand present), and
+            # these are exactly its operands, request id and instance included.
+            from tests.tools.test_cli_help import installed_leaves, invocation_problems
+            self.assertEqual(invocation_problems(list(argv[1:]), installed_leaves()), [], argv)
+            self.assertEqual(words[words.index("--instance") + 1], self.places["instance"])
+            operands = {"job_id": words[2], "phase": words[words.index("--phase") + 1],
+                        "attempt_id": words[words.index("--attempt") + 1],
+                        "operation_id": words[words.index("--request-id") + 1]}
+            owner_settlement.settle(self.jobs, self.control, self.composed, operands, {"participant": "baton.slaw"},
+                                    {"runtime_digest": "sha256:" + "0" * 64})
+
+    def needs_attention(self):
+        """The Run reads CANCELLED -- cleanup needs attention, never cleaned up, with commands."""
+        from tools import job_observation
+        status = self.report()
+        self.assertNotEqual(status["shutdown"], "complete", status)
+        self.assertEqual(status["cleanup"]["state"], "needs-attention", status)
+        exits = [one for item in status["cleanup"]["leftovers"] for one in item["exits"]]
+        self.assertTrue(exits, status)
+        job = {"cancellation": status, "stages": []}
+        headline, reason = job_observation._job_headline(job, [])
+        self.assertEqual(headline, "CANCELLED -- cleanup needs attention")
+        facts = job_observation.cleanup_facts(job)
+        for one in exits:
+            if one["command"] is not None:
+                self.assertIn(job_observation.COMMAND_FACT + shlex.join(one["command"]), facts)
+        return status, exits
+
+    def finished_by_the_printed_commands(self):
+        from baton_v12.job_manager import scheduler
+        _status, exits = self.needs_attention()
+        self.run_printed(exits)
+        done = self.report()
+        self.assertEqual((done["shutdown"], done["cleanup"]), ("complete", {"state": "done"}), done)
+        self.assertEqual(self.listed(), [])
+        axes = self.axes()
+        self.assertEqual(axes["execution_runtime"], "destroyed")
+        self.assertIn(axes["cleanup"], ("retained", "complete"))
+        [record] = [one for one in attempts.runtime_recovery_inventory(self.control)
+                    if one["attempt_id"] == self.attempt_id()]
+        self.assertTrue(record["token"] is None or record["token"]["returned"], record)
+        self.assertEqual(scheduler.allocation_of(self.jobs, self.attempt_id())["allocation_state"], "released")
+
+    def test_06a_the_happy_path_is_cleaned_up_in_one_tick(self):
+        """H1+H2: one tick stops and removes the container found by its labels, returns
+        custody and token and releases capacity; the final check reads CANCELLED, done."""
+        from tools import job_observation
+        self.drive(self.jobs, self.composed, "implementation", "waiting")
+        self.cancel()
+        self.assertEqual(self.report()["cleanup"]["state"], "pending")      # not tried yet: still a request
+        self.tick()
+        status = self.cleaned_up(ticks=1)
+        self.assertEqual(status["cleanup"], {"state": "done"})
+        self.assertEqual(job_observation._job_headline({"cancellation": status, "stages": []}, [])[0], "CANCELLED")
+
+    def crashed_after(self, owner, name, when=lambda: True):
+        """H3: the manager crashes straight AFTER one real cleanup step (INJECTED FAULT).
+        Never cleaned up: the Run needs attention, and the printed commands finish it."""
+        real = getattr(owner, name)
+        crashed = []
+
+        def after(*args, **kwargs):
+            answer = real(*args, **kwargs)
+            if not crashed and when():
+                crashed.append(True)
+                raise RuntimeError("selected crash after " + name)
+            return answer
+        self.drive(self.jobs, self.composed, "implementation", "waiting")
+        self.cancel()
+        with mock.patch.object(owner, name, after):
+            with self.assertRaises(RuntimeError):
+                self.tick()
+        self.assertEqual(crashed, [True], name)
+        self.restarted()
+        self.finished_by_the_printed_commands()
+
+    def test_06a_a_crash_after_the_settlement_needs_attention_and_the_commands_finish_it(self):
+        from tools import single_worker
+        self.crashed_after(single_worker._SingleWorker, "settle_ended_attempt")
+
+    def test_06a_a_crash_after_the_cleanup_record_needs_attention_and_the_commands_finish_it(self):
+        """Review r2 A2: crash after `record_cleaned`, before allocation reconciliation."""
+        self.crashed_after(cancellation, "record_cleaned")
+
+    def test_06a_a_crash_after_everything_was_released_reads_cleaned_up_from_the_facts(self):
+        """H2 is the facts: the cleanup had released custody, token and capacity when the
+        tick's later reconciliation crashed, so the final check passes and nothing is owed."""
+        from baton_v12.job_manager import scheduler
+        real, crashed = scheduler.reconcile_allocations, []
+
+        def after(*args, **kwargs):
+            answer = real(*args, **kwargs)
+            if not crashed and cancellation.tried_of(self.jobs, self.RUN_UUID):
+                crashed.append(True)
+                raise RuntimeError("selected crash after the cleanup")
+            return answer
+        self.drive(self.jobs, self.composed, "implementation", "waiting")
+        self.cancel()
+        with mock.patch.object(scheduler, "reconcile_allocations", after):
+            with self.assertRaises(RuntimeError):
+                self.tick()
+        self.restarted()
+        self.assertEqual(self.report()["cleanup"], {"state": "done"})
+        self.cleaned_up(ticks=1)
+
+    def test_06a_docker_unavailable_needs_attention_and_the_docker_and_baton_commands_finish_it(self):
+        """H3: Docker does not answer the label query (INJECTED at the adapter): the
+        container stays; status prints the find and remove by id and `run settle-attempt`."""
+        self.drive(self.jobs, self.composed, "implementation", "waiting")
+        self.cancel()
+        with mock.patch.object(oci.OciAdapter, "list", side_effect=OSError("Docker is not answering")):
+            self.tick()
+        _status, exits = self.needs_attention()
+        self.assertEqual([one["label"] for one in exits], ["find", "remove", "clean-up"])
+        self.assertEqual(exits[1]["command"], ["docker", "rm", "--force", self.axes()["runtime_id"]])
+        self.finished_by_the_printed_commands()
+
+    def test_06a_an_unknown_container_needs_attention_and_is_found_by_its_label(self):
+        """H3: the start's reply was lost (no runtime id recorded) and Docker is not
+        answering: status prints the label find and `docker rm --force <id>` for each id."""
+        self.interrupted_start()
+        self.cancel()
+        with mock.patch.object(oci.OciAdapter, "list", side_effect=OSError("Docker is not answering")):
+            self.tick()
+        _status, exits = self.needs_attention()
+        self.assertEqual([(one["label"], one["command"] is None) for one in exits][:2], [("find", False), ("remove", True)])
+        self.finished_by_the_printed_commands()
+
+
+class TheOneCleanupGuard(InstalledCancellation):
+    """I141 r4 (owner ruling 2026-12-20): EVERY path that records a terminal outcome for a cancelled Run --
+    `job complete-run`, `job close`, `job finish`, `job archive`, `job satisfied-elsewhere`, the owner closure
+    (`close-job`), mark-done, integration record and decline -- goes through `cancellation.require_cleaned` and
+    refuses, before any receipt, while the cancellation's cleanup is outstanding, naming `run settle-attempt`.
+    An AUTHENTICATED owner (the installed owner_participant, with close authority) runs every command."""
+
+    def setUp(self):
+        super().setUp()
+        from baton_v12.authority import Authority
+        from tests.tools import test_native_handoffs as native
+        self.owner = native.OWNER
+        instance.publish(self.places["install_inputs"], {"owner_participant": self.owner})
+        with Authority.open(self.authority_path, expected_authority_uuid=self.config["authority_uuid"]) as authority:
+            authority.grant_capability(self.owner, "close", scope=authority.project_work(self.work)["scope"])
+        from tools.manual_job import _owner_actor
+        self.actor = _owner_actor(instance.read(self.places["instance"]), self.places["instance"])
+
+    def stack(self, *argv):
+        from contextlib import redirect_stderr
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), mock.patch("tools.job_finish._clock", return_value=lambda: fixtures.NOW), \
+                mock.patch("tools.job_manager._utc_clock", return_value=lambda: fixtures.NOW):
+            code = stack_command.cli(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def job(self, verb, *argv):
+        return self.stack("job", verb, self.work, "--instance", self.places["instance"], *argv)
+
+    def token_held(self):
+        """A running implementation is cancelled; its custody commits and its capacity is released, but the
+        workspace token's return is refused (INJECTED at intake's token return)."""
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import intake
+        self.drive(self.jobs, self.composed, "implementation", "waiting")
+        self.cancel()
+        real, refused = intake._released, []
+
+        def released(*args, **kwargs):
+            if not refused:
+                refused.append(True)
+                raise ContractRefusal("refused", "precondition", "selected token-return refusal")
+            return real(*args, **kwargs)
+        with mock.patch.object(intake, "_released", released):
+            self.tick()
+        [record] = [one for one in attempts.runtime_recovery_inventory(self.control) if one["attempt_id"] == self.attempt_id()]
+        self.assertFalse(record["token"]["returned"], record)
+        self.assertEqual(scheduler.allocation_of(self.jobs, self.attempt_id())["allocation_state"], "released")
+
+    def receipts(self):
+        """Every terminal record a Run or its Job can carry: none may appear while the cleanup is outstanding."""
+        from baton_v12.authority import Authority
+        from baton_v12.job_manager import job_integration, owner_closure, successful_done
+        work = Authority.open_readonly(self.authority_path, expected_authority_uuid=self.config["authority_uuid"])
+        with work as authority:
+            status = authority.project_work(self.work)["status"]
+        return (owner_closure.receipt_in(self.jobs._connection, self.RUN_UUID), successful_done.receipt_of(self.jobs, self.RUN_UUID),
+                job_integration.receipt_of(self.jobs, self.RUN_UUID), job_integration.declined_of(self.jobs, self.RUN_UUID), status)
+
+    def assert_cleanup_refusal(self, said):
+        self.assertIn(cancellation.CLEANUP_OUTSTANDING, said)
+        self.assertIn("token", said)
+        self.assertIn("settle-attempt", said)
+
+    def test_every_terminal_path_refuses_while_the_token_is_held_and_proceeds_once_it_is_back(self):
+        from baton_v12.authority import Authority
+        from baton_v12.job_manager import job_integration, successful_done
+        from tools import manual_job
+        self.token_held()
+        before = self.receipts()
+        self.assertEqual(before[:4], (None, None, None, None))
+        request = "c1d2e3f4-0000-4000-8000-000000000001"
+        installed = {
+            "complete-run": ("--run", self.RUN_UUID, "--message", "done elsewhere", "--json"),
+            "close": ("--participant", self.owner, "--request-id", request, "--outcome", "cancelled", "--rationale", "cancelled by the owner"),
+            "finish": ("--json",),
+            "archive": (),
+            "satisfied-elsewhere": ("--participant", self.owner, "--request-id", request, "--rationale", "fixed elsewhere",
+                                    "--evidence-kind", "main-commit", "--evidence-reference", "a" * 40),
+        }
+        for verb, argv in installed.items():
+            code, out, err = self.job(verb, *argv)
+            self.assertNotEqual(code, 0, verb + ": " + out + err)
+            self.assert_cleanup_refusal(out + err)
+            self.assertEqual(self.receipts(), before, verb)
+        # THE OWNER CLOSURE (`close-job`), MARK-DONE, AND THE INTEGRATION RECORD AND DECLINE: the same guard in their owners.
+        with self.assertRaises(ContractRefusal) as caught:
+            manual_job.main(["close-job", "--instance", self.places["instance"], "--job", self.RUN_UUID,
+                             "--comment", "closing it", "--request-id", request], clock=lambda: fixtures.NOW, stream=io.StringIO())
+        self.assert_cleanup_refusal(str(caught.exception))
+        with Authority.open_readonly(self.authority_path, expected_authority_uuid=self.config["authority_uuid"]) as authority:
+            for act in (lambda: successful_done.mark(self.jobs, authority, self.control, self.RUN_UUID, operation_id=request,
+                                                     reason="delivered", actor=self.actor),
+                        lambda: job_integration.record(self.jobs, self.RUN_UUID, candidate="b" * 40, target={"commit": "c" * 40, "tree": "d" * 40},
+                                                       actor=self.actor, operations=admission_drain_observer(self.control), control=self.control),
+                        lambda: job_integration.decline(self.jobs, self.RUN_UUID, candidate="b" * 40, reason="not wanted",
+                                                        actor=self.actor, operations=admission_drain_observer(self.control), control=self.control)):
+                with self.assertRaises(ContractRefusal) as caught:
+                    act()
+                self.assert_cleanup_refusal(str(caught.exception))
+                self.assertTrue(any("settle-attempt" in one["command"] for one in caught.exception.exits))
+        self.assertEqual(self.receipts(), before)
+        # THE TOKEN IS GIVEN BACK BY THE NEXT PASS: complete-run reports the terminal cancellation; close and finish proceed.
+        self.tick()
+        self.assertEqual(self.report()["shutdown"], "complete")
+        code, out, err = self.job("complete-run", "--run", self.RUN_UUID, "--message", "done elsewhere", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["result"], "already terminal (cancelled); nothing to complete")
+        self.assertIsNone(self.receipts()[0])
+        code, out, err = self.job("close", *installed["close"])
+        self.assertEqual(code, 0, err + out)
+        code, out, err = self.job("finish", "--json")
+        self.assertEqual(code, 0, err + out)
+
+
+def admission_drain_observer(control):
+    from baton_v12.job_manager import admission_drain
+    return admission_drain.observer(control)
 
 
 class TheCommandBoundary(InstalledCancellation):

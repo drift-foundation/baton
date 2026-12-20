@@ -183,6 +183,40 @@ def spawn(command, *, prefix=(), extra=None, **options):
                             cwd=command.cwd, **options)
 
 
+def answer(command, *, extra=READ, timeout=120, refuse=None, exact=False, status=False):
+    """THE ONE "run a host Git command and read its answer" helper (07S round 2; formerly
+    `job_finish._git` and `ordinary_proof._git`, which were this code twice): `run` the Command
+    (with `extra`, a read's `READ` by default) and answer its stripped stdout, or None when Git
+    exits non-zero or the repository is not the Command's kind (`Refused`). With `refuse` (an
+    exception class), a failure -- or Git that cannot be started -- raises
+    `refuse("<argv> failed: <stderr tail>")` instead. `exact`: only the one trailing newline Git
+    ends a line with is removed and bytes that are not UTF-8 are kept (`surrogateescape`), so a
+    recorded path names exactly the directory it recorded. `status` (07S round 5): answer
+    `(exit status, text)` -- stdout on success, the stderr tail otherwise, `(None, why)` when the
+    Command is refused -- so a caller can tell Git's "no such ref" (1) from "not a repository" (128)."""
+    try:
+        done = run(command, extra=extra, capture_output=True, timeout=timeout)
+    except (Refused, OSError) as failure:
+        if status and isinstance(failure, Refused):
+            return None, str(failure)
+        if refuse is None and isinstance(failure, Refused):
+            return None
+        if refuse is None:
+            raise
+        raise refuse(" ".join(command.argv) + " could not run (" + type(failure).__name__ + ": " + str(failure) + ")")
+    if done.returncode == 0:
+        said = done.stdout.decode("utf-8", "surrogateescape" if exact else "replace")
+        said = (said[:-1] if said.endswith("\n") else said) if exact else said.strip()
+        return (0, said) if status else said
+    failed = (done.stderr or done.stdout or b"").decode("utf-8", "replace").strip()[-600:]
+    if status:
+        return done.returncode, failed
+    if refuse is None:
+        return None
+    said = failed
+    raise refuse(" ".join(command.argv) + " failed: " + said)
+
+
 def run_at(command, directory, *, extra=None, **options):
     """Run one `here` Command in the repository open as `directory` (a
     descriptor): a worktree's `.git` must be a real directory, checked through

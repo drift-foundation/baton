@@ -57,7 +57,8 @@ class NominationCase(test_connected_creation.ConnectedCreationCase):
 
     def start_argv(self, **changes):
         options = dict(work=self.captures[1]['work_id'], task='Selected B', job_id=self.job,
-                       request_file=self.request_file, source_commit=self.nomination_commit, work_scope='v12', acceptance='Original Work is independently reviewed')
+                       request_file=self.request_file, source_commit=self.nomination_commit, work_scope='v12', acceptance='Original Work is independently reviewed',
+                       template='implementation-review/1')  # 07U: a scheduled Run names its template
         options.update(changes)
         argv = ['start-work', '--instance', self.selector]
         for key, value in options.items():

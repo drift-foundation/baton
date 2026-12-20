@@ -374,6 +374,61 @@ explanation first and the phase after it, so truncation keeps the explanation:
 missing · <phase>` for a non-terminal phase reported past admission without an
 admission fact; otherwise the headline reason.
 
+### One Run word (07F)
+
+A Run's word has ONE derivation, `job_observation.run_word`, from ONE input
+set (the read document, the Run and its acting Job row), and every reader takes
+it from there unchanged: the TUI and viewer rows, `stack status`, `status
+--json` (`run_word` and `run_reason` on each Job row, for every row with a Run)
+the installed `job status J` (`runs[].headline`, with its waits and tiers from
+the same document) and `job cancel` (`run.word`, `run.reason`, beside the
+`cancellation` and `control` reports taken from that same read). They all read
+through ONE status read, `job_status.read`: `status` and `status --json`, the
+publisher behind the TUI and the viewer, `job status J` and `job cancel`; no
+other module calls `read_status` or composes the stores and the exchange
+observer (`tests.manager.test_source_boundary.OneStatusReader`). A scoped read
+(`job status J`, `job cancel`) uses the whole read's own loaders, filtered by Run
+identity (`baton_v12.run_scope`). Only a record that BELONGS to a Run is
+filtered: a row by its own `*_id` columns, a journalled act by its subject (a
+top-level operand or result member); one that belongs to another Run and not
+to J is left out. A deployment-wide record (the workspace group's
+configuration, provider-context profiles, account pauses, worker locks) always
+comes along, even when it lists another Run's live work inside it. So
+it stays fast and no other Job's records can change it. First match wins, per
+Run:
+
+1. terminal or decision: the Run's final disposition, FAILED, CORRECTING, a
+   closed prerequisite (BLOCKED), DECISION, ANSWER RECORDED, CANCELLED,
+   CANCELLATION REQUESTED. Failure comes first (DESIGN's failure-first rule):
+   a retained FAILED stays FAILED beside a pending recovery decision, which its
+   detail names. Otherwise a recovery decision of this Run is DECISION whatever
+   its other phases do: a pending or held `kind=recovery` owner decision, or
+   one only its Job row records (an unreadable ending record, an answered
+   ending pending after runtime loss, a failed credential initialization, a
+   review uncertainty item of THIS Run, never a predecessor's). Any other
+   phase action while another phase of the Run is admitted or running keeps
+   the Run moving; the action stays in its detail.
+2. confirmed running: IN PROGRESS. Positive runtime evidence of the current
+   attempt is running even when its admission evidence is missing.
+3. hold: WAITING, an attempt held by a paused account or a changed account
+   mapping, whatever its stage state (a claimed stage too).
+4. admission: ADMITTED, including a queued phase on a committed capacity
+   reservation before its offer receipt (not a released or recovery-required
+   allocation).
+5. HOST, design approval, budget, a frozen review or exited agent (BLOCKED), a
+   capacity wait (WAITING), AWAITING ASSIGNMENT; then QUEUED.
+6. UNKNOWN, always with a reason by phase: a running word without running
+   evidence, or `reported <state>; admission evidence missing` for a phase in
+   an execution state without an admission fact.
+
+`status --json` uses the same vocabulary as the TUI (no separate
+CODING/REVIEW/WORKING, STOPPING, READY or UNCERTAIN words). No surface puts
+another word in place of the Run's: an open Job whose Run was cancelled shows
+`PARKED · CANCELLED` (with the resume hint on a `Job: PARKED; ...` line), and
+an owner-closed Run shows `CLOSED · <its word>`. An old observation keeps its
+word; the STALE banner and `evidence_state` say its age. Nothing is stored
+between reads.
+
 Only admitted rows are called attempts. Detail shows other reserved rows as
 “reserved identity — admission unknown”. Earlier admitted attempts retain their
 allocation, ending and exactly bound cancellation evidence; other facts are

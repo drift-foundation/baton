@@ -70,6 +70,12 @@ class JobArchiveCase(test_connected_creation.ConnectedCreationCase):
         self.assertEqual(prerequisite_command.main(["mark-done", "--job", job, "--request-id", str(uuid4()), "--reason", "Owner confirms successful completion",
                                                     "--instance", self.selector], stream=out), 0)
 
+    def workspace_group(self):
+        """The deployment's recorded workspace group, which the installed `status` and `job status` read (07F: one read)."""
+        from baton_v12.worker_manager import ControlStore, configure_workspace_group
+        with ControlStore.open(self.owned["control_store"], incarnation="07f", clock=lambda: NOW) as control:
+            configure_workspace_group(control, self.config["workspace_group"])
+
     def display(self, index):
         with Authority.open_readonly(self.owned["authority_store"]) as authority:
             return authority.work_display_id(self.captures[index]["work_id"])
@@ -1091,10 +1097,11 @@ class JobFinish(JobArchiveCase):
 
     def test_job_status_json_names_ready_for_integration_and_the_candidate_command(self):
         from unittest import mock
-        from baton_v12.job_manager import reading
+        from tools import job_status
         from tests.job_manager.test_job_integration import verdict
         self.candidate(None)
-        real = reading.read_status
+        self.workspace_group()
+        real = job_status.read_status  # 07F: `job status` reads as `status --json` does
 
         def accepted(*args, **kwargs):
             # Simulated as the readers above are: every phase finished and the review's verdict published.
@@ -1108,7 +1115,7 @@ class JobFinish(JobArchiveCase):
                     if stage["kind"] == "review":
                         stage["review_verdict"] = verdict(attempt_id=stage["attempt_id"], importable=True)
             return document
-        with mock.patch.object(reading, "read_status", side_effect=accepted):
+        with mock.patch.object(job_status, "read_status", side_effect=accepted):
             code, out, err = self.stack("job", "status", self.display(1), "--instance", self.selector)
         self.assertEqual(code, 0, err)
         runs = json.loads(out)["runs"]
@@ -1580,6 +1587,7 @@ class RunCompletion(JobArchiveCase):
         self.assertEqual((again["result"], again["receipt"]), ("already completed", receipt))
         self.assertEqual(self.receipt(), receipt)
         # Shown COMPLETED with the message in job status, the viewer and the TUI.
+        self.workspace_group()
         code, out, err = self.stack("job", "status", self.display(1), "--instance", self.selector)
         self.assertEqual(code, 0, err)
         [run] = json.loads(out)["runs"]
@@ -1918,5 +1926,266 @@ class RunCompletion(JobArchiveCase):
             shown = {key: dict(entry, state=state) for (key, entry), state in zip(sorted(real.items()), states)}
             with self.subTest(states=states), mock.patch.object(projection, "stage_states", return_value=shown):
                 self.assertEqual(admission_drain.run_states(store, [self.job])[self.job], expected)
+
+class OneRunWordInstalled(JobArchiveCase):
+    """07F S1/S3: the Run word through the INSTALLED readers -- `job status J` and `status --json` through
+    the dispatcher, then the TUI and the viewer over that `status --json` document -- on real stores with
+    the deployment's exchange observer composed (`stage_execution.observation_from`, real). Each precedence
+    case layers its stage evidence on the producer's real projection (`reading.status`; SIMULATED evidence,
+    labelled), so the stores, catalog, Job row join and observer are the real ones. `job status J` reads
+    only J's Runs. Assertions name only members both this build and the base have: the base FAILS."""
+
+    stack = HostRunEnd.stack
+    ok = HostRunEnd.ok
+    WAIT = {"state": "WAITING", "reason": "account acct-1 was remapped to another login",
+            "causes": [{"kind": "account-changed", "reason": "account acct-1 was remapped to another login"}],
+            "attempt": {"attempt_id": "attempt-07f", "role": "implementation", "worker_id": "worker-1"}}
+    UNREADABLE = "ending record unreadable: decode"
+
+    def setUp(self):
+        super().setUp()
+        self.workspace_group()
+        self.start()
+        self.other = str(uuid4())
+        self.start(work=self.captures[0]["work_id"], task="Selected A", job_id=self.other, request_file=str(Path(self.root, "other.json")))
+
+    # -- simulated stage evidence, layered on the real projection ---------------------------------------
+    @staticmethod
+    def attempt(stage, state, runtime=None, admitted=True, attempt="attempt-07f"):
+        stage.update(state=state, attempt_id=attempt, episode=1, episodes=[{"episode": 1, "attempt_id": attempt}],
+                     runtime=runtime)
+        if admitted:
+            stage["allocation"] = {"episode": 1, "assignment_id": attempt}
+        else:
+            stage.pop("allocation", None)
+
+    def cases(self):
+        running = {"execution_runtime": "running"}
+        from tools import job_observation
+        # 06A (accepted, not in this base) names cleanup that needs attention; before it, a cancellation still pending.
+        cleanup = getattr(job_observation, "CLEANUP_ATTENTION", "CANCELLATION REQUESTED")
+        cleanup_reason = (lambda held: "still holds " + held) if hasattr(job_observation, "CLEANUP_ATTENTION") else (lambda held: "")
+
+        def cancelled(run, stages):
+            run["cancellation"] = {"trigger": "owner", "shutdown": "complete"}
+
+        def closed_after_takeover(run, stages):
+            cancelled(run, stages)
+            run["control_mode"] = "MANUAL"
+            run["owner_closure"] = {"recorded_by": {"participant": "baton.slaw"}, "recorded_at": NOW, "comment": "taken over"}
+
+        def recovery_beside_running_review(run, stages):
+            self.attempt(stages[0], "completed", {"execution_runtime": "destroyed"})
+            self.attempt(stages[1], "running", running, attempt="attempt-review")
+            run["owner_decisions"] = [{"kind": "recovery", "state": "pending", "phase": stages[0]["stage_id"], "failure_key": "failure-1",
+                                       "decision": {}, "expected": {}}]
+
+        def unreadable_ending(run, stages):
+            self.attempt(stages[0], "running", running)
+
+        def confirmed(run, stages):
+            self.attempt(stages[0], "running", running)
+
+        def unadmitted_running(run, stages):
+            self.attempt(stages[0], "running", running, admitted=False)
+
+        def held(run, stages):
+            self.attempt(stages[0], "claimed", {"execution_runtime": "not-started"})
+            stages[0]["capacity_wait"] = dict(self.WAIT)
+
+        def claimed(run, stages):
+            self.attempt(stages[0], "claimed", {"execution_runtime": "not-started"})
+
+        def reserved(run, stages):
+            self.attempt(stages[0], "queued")
+            stages[0]["allocation"]["allocation_state"] = "reserved"
+
+        def queued(run, stages):
+            pass
+
+        def leftovers(*holds):
+            # 06A: the cancelled Run's final cleanup check found these left (SIMULATED leftovers record).
+            def change(run, stages):
+                self.attempt(stages[0], "claimed", {"execution_runtime": "not-started"})
+                run["cancellation"] = {"trigger": "owner", "shutdown": "pending", "cleanup": {"state": "needs-attention", "leftovers": [
+                    {"attempt_id": "attempt-07f", "phase": "implementation", "holds": list(holds),
+                     "exits": [{"label": "remove", "text": "remove it", "command": ["docker", "rm", "-f", "baton-07f"]}]}]}}
+            return change
+
+        def missing_admission(run, stages):
+            self.attempt(stages[0], "claimed", {"execution_runtime": "not-started"}, admitted=False)
+
+        def unconfirmed(run, stages):
+            self.attempt(stages[0], "running", {"execution_runtime": "not-started"})
+
+        return [
+            # (name, change, unreadable stage index or None, word, reason fragment, TUI index words)
+            ("terminal: a cancelled Run of an open Job", cancelled, None, "CANCELLED", "Cancellation shutdown complete", "PARKED · CANCELLED"),
+            ("terminal: CANCELLED stays after takeover, cancellation and owner closure (r2 repro)", closed_after_takeover, None,
+             "CANCELLED", "Cancellation shutdown complete", "PARKED · CLOSED · CANCELLED"),
+            ("decision: a pending kind=recovery decision beats another phase running (r2 repro)", recovery_beside_running_review, None,
+             "DECISION", "Owner recovery decision required", "DECISION"),
+            ("decision: an unreadable ending only the Job row records", unreadable_ending, 0, "DECISION", "Ending record unavailable", "DECISION"),
+            ("confirmed running", confirmed, None, "IN PROGRESS", "", "PROGRESS"),
+            ("confirmed running wins over missing admission evidence", unadmitted_running, None, "IN PROGRESS", "", "PROGRESS"),
+            ("hold: a claimed stage held by an account-mapping change", held, None, "WAITING", "acct-1 was remapped", "WAITING"),
+            ("admission: a claimed stage with admission evidence", claimed, None, "ADMITTED", "", "ADMITTED"),
+            ("admission: a queued phase on a committed reservation", reserved, None, "ADMITTED", "capacity reserved", "ADMITTED"),
+            ("queued", queued, None, "QUEUED", "", "QUEUED"),
+            # 06A's cancel leftovers: whatever word this build gives them, every reader gives the same one.
+            ("cleanup: a queued entry without a lease is left after cancellation (06A)", leftovers("entry"), None,
+             cleanup, cleanup_reason("entry"), None),
+            ("cleanup: a preparation container, custody and token are left after cancellation (06A)",
+             leftovers("container", "custody", "token"), None, cleanup, cleanup_reason("container, custody, token"), None),
+            ("UNKNOWN with a reason: claimed without admission evidence", missing_admission, None, "UNKNOWN", "admission evidence missing", "UNKNOWN"),
+            ("UNKNOWN with a reason: a running word without running evidence", unconfirmed, None, "UNKNOWN", "agent not confirmed running", "UNKNOWN"),
+        ]
+
+    def replay(self, change, unreadable=None, refuse_other=False):
+        """Patches layering one case on the real read; `seen` records each read's Runs and observer."""
+        import contextlib
+        from unittest import mock
+        from baton_v12.job_manager import ending, reading
+        real_status, real_ending = reading.status, ending.ending_of
+        from tools import job_status
+        real_read, seen, reads = job_status.read_status, [], []
+
+        def read_status(job_store, **named):
+            # What the one status read composed: its Runs and the deployment's exchange observer.
+            reads.append(dict(job_ids=named.get("job_ids"), observed=named.get("observation_factory") is not None))
+            return real_read(job_store, **named)
+
+        def status(jobs, operations, **named):
+            document = real_status(jobs, operations, **named)
+            ids = [one["job_id"] for one in document["jobs"]]
+            seen.append(dict(runs=ids))
+            if refuse_other and self.other in ids:
+                raise ContractRefusal("refused", "precondition", "the other Job's ending record is unreadable (simulated)")
+            for run in document["jobs"]:
+                if run["job_id"] == self.job:
+                    # Simulated as JobFinish's reader is: this Run's prerequisites are complete.
+                    run["work_dependencies"] = dict(run.get("work_dependencies") or {}, open=True, state="prerequisites complete")
+                    first = run["stages"][0]
+                    first.update(state="queued", gates=[dict(gate, open=True, state="completed") for gate in first.get("gates") or ()])
+                    change(run, run["stages"])
+            return document
+
+        def ending_of(store, stage_id, episode):
+            # Only the Job row's read of this Run's ending record is unreadable (`work_views.job_projection`).
+            import inspect
+            if (unreadable is not None and stage_id.startswith(self.job) and stage_id.endswith("/implementation")
+                    and inspect.stack()[1].function == "ending_or_unavailable"):
+                raise ContractRefusal("refused", "precondition", self.UNREADABLE)
+            return real_ending(store, stage_id, episode)
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(reading, "status", status))
+        stack.enter_context(mock.patch.object(ending, "ending_of", ending_of))
+        stack.enter_context(mock.patch.object(job_status, "read_status", read_status))
+        return stack, seen, reads
+
+    def readers(self):
+        """{surface: (word, reason or None, text)} for Run `self.job` through every installed reader."""
+        [shown] = json.loads(self.ok("job", "status", self.display(1), "--instance", self.selector))["runs"]
+        document = json.loads(self.ok("status", "--instance", self.selector, "--json"))
+        [row] = [one for one in document["job_rows"] if (one.get("acting_run") or {}).get("job_id") == self.job]
+        view = job_tui.view_of(job_viewer.Snapshot(document, received_at=0, connected=True))
+        [(seen, record)] = [(seen, record) for key, seen, record in view.jobs if key == self.job]
+        from tools import job_observation
+        lines = job_viewer.render_list(job_viewer.read_snapshot(document, received_at=0), now=0, wall_now=0)
+        [line] = [one for one in lines if one.startswith("JOB " + self.display(1) + " ")]
+        return {"job status": (shown["headline"], shown["reason"], shown["run"]),
+                "status --json": (row.get("run_word"), row.get("run_reason"), ""),
+                "TUI": (seen["headline"], seen["headline_reason"], job_observation.tui_job_headline(job_observation.index_status(record, seen)[0])),
+                "viewer": (None, None, line)}
+
+    def test_every_installed_reader_says_the_same_word_in_precedence_order(self):
+        for name, change, unreadable, word, reason, index in self.cases():
+            with self.subTest(case=name):
+                stack, seen, reads = self.replay(change, unreadable)
+                with stack:
+                    found = self.readers()
+                self.assertEqual([one["job_ids"] for one in reads], [[self.job], None], "job status J reads J's Runs, status --json all")
+                self.assertTrue(all(one["observed"] for one in reads), "every read composes the deployment's exchange observer")
+                for surface, (said, why, text) in found.items():
+                    with self.subTest(surface=surface):
+                        if said is not None:
+                            self.assertEqual(said, word)
+                        if why is not None:
+                            self.assertIn(reason, why)
+                            self.assertEqual(why, found["job status"][1])
+                if index is not None:
+                    self.assertEqual(found["TUI"][2], index)
+                self.assertIn(word, found["viewer"][2])
+                self.assertEqual("   PARKED · " in found["viewer"][2], (index or "").startswith("PARKED · "))
+
+    def test_job_status_reads_only_its_jobs_runs_and_another_jobs_fault_cannot_change_it(self):
+        """S1: J's Runs only, with the same inputs; an unreadable ending on the other Job (its projection
+        refuses, simulated) leaves `job status J` QUEUED."""
+        from unittest import mock
+        from tools import job_status
+        calls, real = [], job_status.read
+
+        def read(settings, **named):
+            calls.append(named.get("job_ids"))
+            return real(settings, **named)
+        stack, seen, reads = self.replay(lambda run, stages: None, refuse_other=True)
+        with stack, mock.patch.object(job_status, "read", read):
+            [shown] = json.loads(self.ok("job", "status", self.display(1), "--instance", self.selector))["runs"]
+        self.assertEqual(calls, [[self.job]])
+        self.assertEqual([one["runs"] for one in seen], [[self.job]])
+        self.assertEqual(reads, [dict(job_ids=[self.job], observed=True)])
+        self.assertEqual((shown["run"], shown["headline"]), (self.job, "QUEUED"))
+
+    def test_a_deployment_wide_act_naming_another_run_reaches_job_status(self):
+        """07F round 5 (R2, the r4 review repro): the sole worker is locked, or its account paused, while Run
+        002 holds it (SIMULATED: `live_on` reports 002's allocation, so the journalled act lists 002 inside its
+        result, as `worker_lock` and `account_pause` record a live Run); then 002 lets go. The lock and the
+        pause belong to no Run, so the scoped load behind `job status 001` holds the same locks and pauses as the
+        whole load behind `status --json`, and both installed readers give the same word and reason. (This fixture
+        never admits 001, so its word stays QUEUED on both; the review's DECISION/WAITING needs an admitted Run.)"""
+        from unittest import mock
+        from baton_v12.job_manager import JobStore, account_pause, scheduler, worker_lock
+        from tests.job_manager import test_scheduling as pools, test_worker_lock as locks
+        worker, account = "impl-a", "claude-team"   # the sole implementation worker and its account
+        document = pools.pool(workers=[locks.identified(worker, "implementation", ["implementation"], account),
+                                       locks.identified("review-a", "review", ["review"], "codex-solo")])
+        with JobStore.open(self.owned["job_store"], authority_uuid=self.owned["authority_uuid"], incarnation="07f-r5", clock=lambda: NOW) as jobs:
+            scheduler.activate_pool(jobs, document, pools.principals(document))
+            [stage] = [one["stage_id"] for one in submission.stage_rows(jobs) if one["job_id"] == self.other][:1]
+        holding = [dict(worker_id=worker, run=self.other, phase="implementation", stage_id=stage, attempt="attempt-002",
+                        state="reserved", stage={"stage_id": stage, "job_id": self.other, "kind": "implementation"})]
+
+        def pause():
+            # The owner operation itself: this fixture registers no account, which the installed `account pause` asks first.
+            from baton_v12.authority.catalog import _Owner
+            owner = _Owner(self.owned["authority_uuid"], "fixture.owner", "principal:owner", 0, (str(self.root),))
+            with JobStore.open(self.owned["job_store"], authority_uuid=self.owned["authority_uuid"], incarnation="07f-r5", clock=lambda: NOW) as jobs:
+                account_pause.pause(jobs, owner, operation_id="07f-r5-pause", account=account, selector=self.selector)
+        acts = [("pool lock", lambda: self.ok("pool", "lock", worker, "--reason", "07f r5", "--instance", self.selector, "--request-id", "07f-r5-lock")),
+                ("account pause", pause)]
+        for name, act in acts:
+            with self.subTest(act=name):
+                with mock.patch.object(worker_lock, "live_on", return_value=holding), \
+                        mock.patch.object(worker_lock, "_move_off", return_value={}):
+                    act()
+                with JobStore.open_readonly(self.owned["job_store"], authority_uuid=self.owned["authority_uuid"], incarnation="07f-r5", clock=lambda: NOW) as jobs:
+                    journalled = [row for row in jobs._connection.execute("SELECT result FROM operations WHERE operation_id LIKE '07f-r5-%' OR result LIKE '%07f-r5-%'")]
+                self.assertTrue(journalled and all(stage in row[0] for row in journalled), "the act lists Run 002 inside its result")
+                # The scoped load (`job status 001`) holds every lock and pause the whole load holds.
+                from baton_v12.job_manager import read_snapshot
+                with JobStore.open_readonly(self.owned["job_store"], authority_uuid=self.owned["authority_uuid"], incarnation="07f-r5", clock=lambda: NOW) as jobs:
+                    whole, scoped = read_snapshot.load(jobs), read_snapshot.load(jobs, job_ids=[self.job])
+                    for owner in (worker_lock.state, worker_lock.applying, account_pause.state):
+                        self.assertEqual(owner(scoped), owner(whole), owner.__qualname__)
+                    self.assertEqual(sorted(worker_lock.applying(scoped)), [worker])
+                    if name == "account pause":
+                        self.assertIn(account, account_pause.state(scoped))
+                stack, seen, reads = self.replay(lambda run, stages: None)    # 001's prerequisites complete (simulated)
+                with stack:
+                    [shown] = json.loads(self.ok("job", "status", self.display(1), "--instance", self.selector))["runs"]
+                    document = json.loads(self.ok("status", "--instance", self.selector, "--json"))
+                [row] = [one for one in document["job_rows"] if (one.get("acting_run") or {}).get("job_id") == self.job]
+                self.assertEqual((shown["headline"], shown["reason"]), (row.get("run_word"), row.get("run_reason")))
+
 
 del JobArchiveCase

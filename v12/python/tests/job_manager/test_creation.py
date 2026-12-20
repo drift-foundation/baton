@@ -608,6 +608,69 @@ class TheSelectedResultContractIsAdmittedBeforeAnyEffect(CreationCase):
         self.assertIn("implementation", str(caught))
         self.nothing_happened()
 
+    def test_07R_P6_every_disagreeing_worker_is_named_with_the_templates_it_fits(self):
+        """07R (P6, Drift 22): a `/4` creation over workers composed for `/3` is refused naming EVERY configured
+        worker that disagrees, in every role (reviewers too), the installed templates they all fit and a retry the
+        retained request file accepts (a new request file)."""
+        from baton_v12.job_manager import role_contract
+        declarations = self.contract_declarations()
+        declarations["implementation"]["impl-tier-1"] = list(declarations["implementation"][PRODUCER])
+        caught = str(self.refused(request=request(template=role_contract.PROPOSAL100M_TEMPLATE),
+                                  derivation=self.stating(declarations)))
+        self.assertIn("declares a different result contract", caught)
+        retry = caught.index("Run `job create` again with --template implementation-review/3, with a NEW --request-file")
+        self.assertIn("without the original --run-id (leave it out and one is generated, or pass a new "
+                      '"$(uuidgen)")', caught)
+        self.assertNotIn("--job-id", caught)
+        # 07U: or the rebuild that serves the requested template, never a default.
+        self.assertIn("; or rebuild each in place for implementation-review/4 (INSTALL.md, \"Rebuild workers for a "
+                      "template\"), then run the same `job create` again", caught)
+        self.assertNotIn("without --template", caught)
+        listed = caught.replace('"', "'").index(
+            "Every configured worker that disagrees fits " + self.HANDOFF + ", baton.v12.job-template.design-code/1: "
+            "implementation: 'impl-tier-1', "
+            + repr(PRODUCER) + "; review: " + repr(REVIEWER))
+        self.assertLess(retry, listed)
+        self.nothing_happened()
+
+    def test_07U_legacy_workers_are_told_to_rebuild_for_3_when_3_is_requested(self):
+        from baton_v12.job_manager import role_contract
+        self.legacy_workers_are_told_to_rebuild_for(role_contract.HANDOFF_TEMPLATE, "implementation-review/3")
+
+    def test_07U_legacy_workers_are_told_to_rebuild_for_4_when_4_is_requested(self):
+        from baton_v12.job_manager import role_contract
+        self.legacy_workers_are_told_to_rebuild_for(role_contract.PROPOSAL100M_TEMPLATE, "implementation-review/4")
+
+    def legacy_workers_are_told_to_rebuild_for(self, version, short):
+        """07U (Drift 22+33, review r1 concern 2): a legacy single-output worker serves no review turn under any
+        template, so no template is offered as a fit (never `/1` or `/2`): the fix is rebuilding every disagreeing
+        worker FOR THE REQUESTED TEMPLATE, so the same command succeeds after it."""
+        caught = str(self.refused(request=request(template=version), derivation=self.stating(self.legacy_declarations())))
+        self.assertIn("declares a different result contract than template '" + version + "'", caught.replace('"', "'"))
+        self.assertIn("No other installed template of this shape fits every configured worker that disagrees; "
+                      "rebuild each in place for " + short + " (INSTALL.md, \"Rebuild workers for a template\"), "
+                      "then run the same `job create` again", caught)
+        self.assertIn("implementation: " + repr(PRODUCER) + "; review: " + repr(REVIEWER), caught.replace('"', "'"))
+        self.assertNotIn("implementation-review/1", caught)
+        self.assertNotIn("implementation-review/2", caught)
+        self.nothing_happened()
+
+    def test_07R_P6_the_retry_survives_the_installed_diagnostic_bound_however_many_workers_disagree(self):
+        """07R review r2: the installed CLI bounds a diagnostic (`command_errors.MAX_DIAGNOSTIC`); the retry comes
+        before the worker list and the list is capped, so forty long-named workers never cut the fix off."""
+        from baton_v12.job_manager import role_contract
+        declarations = self.contract_declarations()
+        for number in range(40):
+            declarations["implementation"]["implementation-worker-with-a-long-name-%02d" % number] = list(
+                declarations["implementation"][PRODUCER])
+        caught = str(self.refused(request=request(template=role_contract.PROPOSAL100M_TEMPLATE),
+                                  derivation=self.stating(declarations)))
+        bound = 2048 - 3  # tools/command_errors.MAX_DIAGNOSTIC less its "..." (this group does not import tools)
+        self.assertLess(caught.index('"$(uuidgen)")'), bound)
+        self.assertLess(caught.index("with a NEW --request-file"), bound)
+        self.assertIn(" and 33 more; review: " + repr(REVIEWER), caught.replace('"', "'"))
+        self.nothing_happened()
+
     def test_a_3_creation_is_refused_when_the_deployment_states_no_declarations(self):
         caught = self.refused(request=request(template=self.HANDOFF),
                               derivation=self.stating(None))
@@ -1566,7 +1629,13 @@ class TheReplayIsTheCallersIntent(CreationCase):
             self.assertEqual(self.created(), first)
 
     def test_every_caller_stated_member_still_refuses_when_it_changes(self):
-        """THE CHANGED-INTENT CHECK IS NOT WEAKENED, member by member."""
+        """THE CHANGED-INTENT CHECK IS NOT WEAKENED, member by member.
+
+        J141: the template member changes the intent when it names ANOTHER template than the one the recorded
+        creation resolved. Naming the very template a template-less creation resolved from the configured default is
+        the repeat 07U requires of a creation recorded before it (an operator's creation names its template), and
+        replays it -- `test_naming_the_resolved_default_replays_a_template_less_creation`."""
+        from baton_v12.job_manager import role_contract
         first = self.created()
         for named in (
                 {"task": {"task_id": TASK, "job_id": JOB,
@@ -1575,7 +1644,7 @@ class TheReplayIsTheCallersIntent(CreationCase):
                 {"scope": {"work": ["v12/python/tools/job_manager.py"],
                            "tests": list(TEST_SCOPE)}},
                 {"scope": {"work": list(WORK_SCOPE), "tests": []}},
-                {"template": templates.IMPLEMENTATION_REVIEW},
+                {"template": role_contract.BASELINE_TEMPLATE},
                 {"overrides": {"execution_limits": {
                     "provider_turn_seconds": 5400}}}):
             with self.subTest(named=sorted(named)):
@@ -1588,6 +1657,29 @@ class TheReplayIsTheCallersIntent(CreationCase):
         self.assertEqual(len(self.rows()), 1)
         self.assertEqual([row["stage_id"] for row in stage_rows(self.jobs)],
                          [f"{JOB}/implementation", f"{JOB}/review"])
+
+    def test_naming_the_resolved_default_replays_a_template_less_creation(self):
+        """J141 (owner 2026-12-19): A REQUEST RECORDED BEFORE 07U KEEPS ITS IDENTITY. A creation whose request named
+        no template (it resolved the configured default) is repeated, now that an operator's creation must name one,
+        naming that template: it replays the recorded creation exactly -- the identity is the digest of the request
+        as recorded -- and performs nothing. Any other template is the changed intent and is refused."""
+        from baton_v12.job_manager import role_contract
+        first = self.created()
+        self.assertEqual(first["template"]["origin"], "configured-default")
+        self.assertEqual(self.created(request=self.moved(template=templates.DEFAULT_TEMPLATE)), first)
+        self.assertEqual(self.created(request=self.moved(template=templates.DEFAULT_TEMPLATE)), first)
+        caught = self.refused(request=self.moved(template=role_contract.BASELINE_TEMPLATE))
+        self.assertIn("DIFFERENT request", caught.message)
+        self.assertEqual(len(self.rows()), 1)
+        self.assertEqual(self.created(), first)
+
+    def test_a_request_naming_its_template_does_not_replay_a_template_less_one(self):
+        """J141: the legacy repeat is one way only -- a creation that NAMED its template is not replayed by the
+        same request without it (that request's identity never was the named one's)."""
+        first = self.created(request=self.moved(template=templates.DEFAULT_TEMPLATE))
+        self.assertEqual(first["template"]["origin"], "request")
+        caught = self.refused(request=request())
+        self.assertIn("DIFFERENT request", caught.message)
 
     def test_one_intent_spelled_two_ways_is_one_creation(self):
         """THE DIGEST IS OVER THE OWNED REQUEST, not the caller's bytes.

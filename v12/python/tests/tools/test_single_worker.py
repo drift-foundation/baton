@@ -189,7 +189,10 @@ class Engine:
         if argv[1] == "ps":
             if self.runtime_id is None:
                 return self.answer()
+            # 06A: Docker's listing always carries the container's name (one it
+            # generated when none was given); the cancel cleanup's removal reads it.
             row = {"ID": self.runtime_id, "Image": self.image,
+                   "Names": self.name or self.runtime_id,
                    "Labels": dict(self.labels)}
             return self.answer(stdout=json.dumps(row) + "\n")
         if argv[1] == "inspect":
@@ -2340,6 +2343,10 @@ class TheConnectedHANDOFFIsProvedEndToEnd(SingleWorkerCase):
             # 05J: the verifier's disk TMPDIR, the admitted directory bound again
             # at its fixed target under the image's read-only `/`.
             (os.path.join(home, "scratch", ".baton-verifier-tmp"), "/scratch-verifier", "rw"),
+            # 07X: and its HOME, cache and bytecode roots, each bound the same way.
+            (os.path.join(home, "scratch", ".baton-verifier-home"), "/scratch-verifier-home", "rw"),
+            (os.path.join(home, "scratch", ".baton-verifier-cache"), "/scratch-verifier-cache", "rw"),
+            (os.path.join(home, "scratch", ".baton-verifier-pycache"), "/scratch-verifier-pycache", "rw"),
             # THE SOURCE NOMINATION IS THE NOMINATED TREE ITSELF, mounted read-only
             # at the mountpoint inside the input root rather than copied into it.
             (self.source, "/input/source", "ro"),

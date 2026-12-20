@@ -126,7 +126,7 @@ class ServingCase(test_connected_creation.ConnectedCreationCase):
             model = "gpt-6-astra" if codex else "claude-fable-5" if two_codex else "claude-opus-5-5"
             selected = dict(provider="codex" if codex else "claude", requested_model=model, reported_identity=model,
                             cli_build=build, reasoning_level="high" if model == "claude-fable-5" else "medium")
-            worker = pool.composed(before, worker_id=worker_id, role=role, participant=participant,
+            worker = pool.composed(before, template_version=pool.TEMPLATE_VERSION, worker_id=worker_id, role=role, participant=participant,
                 image_reference="baton-v12-worker:test", image_digest=self.config["image_digest"], cli_build=build,
                 network=self.config["network"], credential_sources=os.path.join(self.root, "credential-sources.json"),
                 credentials=["codex=operator-file:" + worker_id if codex else "claude=operator-file:w202663-development"],
@@ -854,7 +854,7 @@ class AddingOrRemovingASubscription(ServingCase):
         from baton_v12.worker_manager import source_boundary
         from tools import pool
 
-        return pool.composed(self.before, worker_id=worker_id, role=role, participant=participant,
+        return pool.composed(self.before, template_version=pool.TEMPLATE_VERSION, worker_id=worker_id, role=role, participant=participant,
             image_reference="baton-v12-worker:test", image_digest=self.config["image_digest"], cli_build="2.1.247",
             network=self.config["network"], credential_sources=os.path.join(self.root, "credential-sources.json"),
             credentials=["claude=operator-file:" + reference], workspace_group=self.config["workspace_group"],
@@ -1003,6 +1003,42 @@ class AddingOrRemovingASubscription(ServingCase):
         self.assertEqual(removed.code, 0, removed.said)
         self.assertEqual([one["worker_id"] for one in self.configuration()["workers"]], ["impl-a", "review-b"])
         self.started()  # and the manager starts over the smaller pool
+
+    def test_07U_a_pinned_worker_is_not_rebuilt_for_another_template(self):
+        """07U (review r2 concern): a rebuild changes which template a worker's manifest binds (its
+        role-instructions identity), so a worker a live Run is bound to is held as a removal is: refused,
+        naming the Run, with nothing changed. Bound by the scheduler's own `bind_role` (as above)."""
+        from baton_v12.job_manager import scheduler, submission
+        from baton_v12.job_manager.store import job_signature
+
+        self.instance()
+        workers = [self.subscribed("impl-a", "implementation", "baton.impl-a"), self.subscribed("review-a", "review", "baton.reviewer"),
+                   self.subscribed("review-b", "review", "baton.reviewer-b", reference="claude-aggati")]
+        self.configured(workers)
+        self.register_creation_project()
+        code, said = self.created(task="pinned", statement="A Job whose review is bound.")
+        self.assertEqual(code, 0, said)
+        jobs, _ = self.started()
+        job_id = json.loads(said)["job_id"]
+        stage = next(one for one in submission.stages_of(jobs, job_id) if one["kind"] == "review")
+        pinned = next(one for one in scheduler.pool_workers(jobs) if one["worker_id"] == "review-b")
+        jobs.transact("fixture.bind:" + job_id, "fixture.bind", job_signature("fixture.bind", {"job_id": job_id}),
+                      lambda connection: scheduler.bind_role(connection, stage, pinned, jobs._now()) or {})
+        document = dict(self.install_document(), pool_generation=2)
+        configuration = Path(self.state, "deployment.json").read_bytes()
+
+        def rebuilt(worker):
+            if worker["worker_id"] != "review-b":
+                return worker
+            deployment = dict(worker["deployment"])
+            deployment["input_manifest"] = dict(deployment["input_manifest"], role_instructions_digest="sha256:" + "4" * 64)
+            return dict(worker, deployment=deployment)
+        refused = self.attempt(self.inputs(dict(document, workers=[rebuilt(one) for one in document["workers"]])))
+        self.assertEqual(refused.code, 2, refused.said)
+        self.assertEqual(refused.check, 2, refused.checked)
+        for text in (refused.said, refused.checked):
+            self.assertIn("'review-b' cannot be rebuilt for another template: it is pinned by " + job_id + "/review", text)
+        self.assertEqual(Path(self.state, "deployment.json").read_bytes(), configuration)
 
     # W02X (owner choice A): only LIVE Jobs and unreleased allocations pin a
     # worker. A terminal Job keeps naming its producer in its records and

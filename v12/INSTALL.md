@@ -72,14 +72,18 @@ Debian or Ubuntu; use your distribution's equivalents elsewhere.
 
 ## Where state goes
 
-Pick the locations once; the commands below use these variables. All of them are
-yours to choose, outside the unpacked release, on disk-backed storage:
+Pick the locations once: they are the variables set at the top of the first
+block below, and every later block uses only those variables. All of them are
+yours to choose, outside the unpacked release, on disk-backed storage. Two teams
+on one machine each choose their own `team_dir`, so neither writes the other's
+files:
 
 | What | Where (as below) | Holds |
 | --- | --- | --- |
-| Unpacked release | `$HOME/baton/release-<version>` | `distro/`, `worker-context/`, `INSTALL.md`, `docs/`; read-only use |
-| Image state | `$HOME/baton/images` | `worker-images.json` and the build logs; the images themselves live in Docker |
-| Inputs document | `$HOME/baton/config/inputs.json` | your bootstrap selections |
+| Team files (`team_dir`) | `$HOME/baton/<project>` | everything below that is this team's own, and nothing another team writes |
+| Unpacked release | `$team_dir/release-<version>` | `distro/`, `worker-context/`, `INSTALL.md`, `docs/`; read-only use |
+| Image state | `$team_dir/images` | `worker-images.json` and the build logs; the images themselves live in Docker |
+| Team inputs and records | `$team_dir` | `inputs.json` (your bootstrap selections), `ids.txt`, request files, `team-images/` |
 | Instance | `$HOME/baton-instances/<project>/instance` | `instance.json`, its copy of the runtime, stores (`db/`), configuration (`config/`, including the credential-source registry), logs, the cloned project repositories and the workspaces |
 | Broker root | `~/.config/baton/broker` (the default) | one directory per provider account (`claude-<name>`, `codex-<name>`); shared by every instance on this machine |
 
@@ -130,24 +134,37 @@ installation writes (below).
 
 ## Unpack and install the worker images
 
-In the directory holding the release files, verify them, then unpack. Replace
-`<version>` with the release's version and `<project>` with your project's
-name (the instance is named by the project it serves), and set **your project** repository (the project need not be Baton):
+In the directory holding the release files, verify them, then unpack. The
+block unpacks and runs nothing unless every checksum matches; each step runs
+only if the one before it succeeded, and a failure ends with a failing status.
+Replace `<version>` with the release's version and `<project>` with your project's
+name (the instance is named by the project it serves), and set **your project** repository (the project need not be Baton).
+These variables are every location this guide uses; set them once, in every
+shell you paste a later block into:
 
 ```sh
-sha256sum -c SHA256SUMS
-release_dir="$HOME/baton/release-<version>"
-image_state="$HOME/baton/images"
 project="<project>"
+team_dir="$HOME/baton/$project"                       # this team's own files (one per team)
+release_dir="$team_dir/release-<version>"
+image_state="$team_dir/images"
 instances_dir="$HOME/baton-instances"                 # the destination: the folder instances are placed in
 instance_dir="$instances_dir/$project/instance"       # where this one is installed
-inputs_file="$HOME/baton/config/inputs.json"
+inputs_file="$team_dir/inputs.json"
 project_repo=/abs/path/to/your-project
-mkdir -p "$release_dir" "$(dirname "$inputs_file")"
-tar -xzf "baton-<version>-linux-x86_64.tar.gz" -C "$release_dir"
 baton="$release_dir/distro/baton-v12-stack"
-"$baton" pool install-images --request-id "$(uuidgen)" --state "$image_state"
+sha256sum -c SHA256SUMS \
+  && mkdir -p "$release_dir" "$team_dir" \
+  && tar -xzf "baton-<version>-linux-x86_64.tar.gz" -C "$release_dir" \
+  && "$baton" pool install-images --request-id "$(uuidgen)" --state "$image_state" \
+  || { echo "STOPPED: a step failed (its message is above) and nothing after it ran; fix it (a failed checksum: get the release files again) and paste the block again" >&2; false; }
 ```
+
+`sha256sum -c SHA256SUMS` checks the archive, `MANIFEST.json` and
+`evidence.json`: verify before unpacking. For a tree that was unpacked before
+anyone checked, still run it in the release directory (it proves
+`MANIFEST.json`), and after bootstrap compare the installed runtime with the
+manifest ([below](#bootstrap-the-instance)); `pool install-images` verifies
+`worker-context/` against its `CONTEXT.json` by itself.
 
 Run `pool install-images` from the **unpacked release** as above, not from an
 instance's runtime: its default `--context` is the `worker-context/` beside the
@@ -190,9 +207,21 @@ These are the installed command spellings of this release. `job create` takes
 the instance directory; lifecycle and catalog take the `instance.json` selector.
 Install with an empty pool:
 `"$baton" instance bootstrap --example-inputs > "$inputs_file"` writes the
-minimal document. Edit `owner_participant` and the receipt participants to the
-names you want; the other members are installation selections, explained by
-`"$baton" instance bootstrap --help`. Bootstrap records the project's HEAD commit
+minimal document. Its members:
+
+| Member | What it is | What to write |
+| --- | --- | --- |
+| `owner_participant` | the human owner: catalog registration and Job decisions authenticate as it | your own name |
+| `receipt_participants` | the names recorded on the `verification`, `review` and `approval` receipts of every Run | your own names |
+| `integration_profile.integrator_participant` | the name integration is recorded under | your own name |
+| `schema`, `checkpoint_profile`, the rest of `integration_profile`, `retention_policy_digest` | the installation's fixed policy identities (the all-zero digests are the valid defaults) | keep the example's values |
+| `retention_disposition` | what happens to each artifact a Run hands in: `retain`, `quarantine` or `discard-after-intake` | `retain` |
+| `pool_generation`, `policy_generation` | counters; Baton keeps the pool generation in step itself (`pool add-worker`) | keep `1` |
+
+A participant name is `<team>.<role>`: lowercase letters, digits, `_` and `-`
+on each side of exactly one `.`, each side starting with a letter (for example
+`myteam.owner`). Use your team's own prefix, so two teams' records never share
+a name. Bootstrap records the project's HEAD commit
 as the revision new Jobs start from and prints it (`base`); name
 `line_declared_base` and `canonical_target_id` in the inputs to choose another.
 Bootstrap clones the project into the instance; it does not create a Job or
@@ -206,6 +235,19 @@ defaults from the image record above.
 baton="$instance_dir/distro/baton-v12-stack"
 selector="$instance_dir/instance.json"
 "$baton" status --instance "$selector"
+```
+
+Bootstrap prints the installed commands that operate the instance from now on;
+nothing else (no `just`, no environment variables) is needed. If the release
+tree was unpacked before its archive was checked, confirm the runtime the
+instance installed is the one `MANIFEST.json` names. Run it in the directory
+holding the release files; it prints `runtime matches`, or stops with both
+digests (then unpack the verified archive again into a new directory and
+install from that):
+
+```sh
+python3 -c 'import json,sys; m=json.load(open(sys.argv[1]))["runtime"]["digest"]; i=json.load(open(sys.argv[2]))["runtime"]["digest"]; print("runtime matches") if m == i else sys.exit("runtime DIFFERS: manifest " + m + ", installed " + i)' \
+  MANIFEST.json "$instance_dir/instance.json"
 ```
 
 ## Provider accounts and the broker
@@ -240,6 +282,7 @@ instance:
 
 ```sh
 "$baton" account add claude-team --instance "$selector" --request-id "$(uuidgen)"
+"$baton" account add codex-team --instance "$selector" --request-id "$(uuidgen)"
 ```
 
 A `claude-*` account runs `claude auth login`; a `codex-*` account runs
@@ -255,6 +298,7 @@ the same command, naming the account exactly as `account list` printed it:
 
 ```sh
 "$baton" account add claude-team --instance "$selector" --request-id "$(uuidgen)"
+"$baton" account add codex-team --instance "$selector" --request-id "$(uuidgen)"
 ```
 
 For an account that is present and logged in, `account add` only registers it:
@@ -292,28 +336,64 @@ custody guard.
 
 ## Add workers
 
-Add one implementation and one review worker. The first worker names the image
-state, the worker network, the workspace group and the default verification
-command; later workers inherit them. Each worker is applied on its own by the
+Add one implementation and one review worker. A review by another vendor's
+model is the strongest pairing, so the example implements with Claude and
+reviews with Codex: register both accounts first (`claude-team` and
+`codex-team`, as above). The first worker names the
+image state, the worker network, the workspace group and the instance's default
+verification command; later workers inherit them. Each worker is applied on its own by the
 bootstrap repeat; no role or number of workers is required per account.
 `pool check` then says whether the pool is ready to schedule (for example, "no
 review worker: Runs cannot complete review"):
 
 ```sh
 "$baton" pool add-worker claude-team-impl --instance "$selector" --request-id "$(uuidgen)" \
-  --role implementation --account claude-team --model claude-sonnet-5-5 --reasoning-level medium --reported-identity claude-sonnet-5-5 \
-  --images "$image_state" \
+  --role implementation --account claude-team --model claude-opus-5-5 --reasoning-level medium --reported-identity claude-opus-5-5 \
+  --template implementation-review/4 --images "$image_state" \
   --network baton-workers --workspace-group baton-workspace --verification 'sh tests/verify.sh'
-"$baton" pool add-worker claude-team-review --instance "$selector" --request-id "$(uuidgen)" \
-  --role review --account claude-team --model claude-opus-5-5 --reasoning-level medium --reported-identity claude-opus-5-5
+"$baton" pool add-worker codex-team-review --instance "$selector" --request-id "$(uuidgen)" \
+  --role review --account codex-team --model gpt-6.3-astra --reasoning-level medium --reported-identity gpt-6.3-astra \
+  --template implementation-review/4
 "$baton" pool check --instance "$selector"
 ```
 
-A Codex worker also names `--model` and `--reported-identity`. Every worker, of
-either provider, names its level too (`--reasoning-level medium`; owner ruling
-2026-12-17): a worker is a `model@level` pair, and with no level Baton records
-Astra as medium while the Codex CLI's own bundled default is low. Each refusal
-names its fix; a serving instance refuses with `instance stop`.
+Every worker names its model, its reasoning level and its reported identity; a
+worker is a `model@level` pair and a worker without `--reasoning-level` is
+refused (there is no default level). Every worker also names the job template it
+is composed for, `--template implementation-review/4` for this release's Runs:
+there is no default template either, and `job create` refuses a template that
+no implementation and review worker of the pool was composed for. Each refusal names its fix; a serving
+instance refuses with `instance stop`.
+
+- **Start tier.** The model catalog places each `model@level` at a cost tier.
+  A Run starts at the start tier, tier 1 unless the instance's overlay sets
+  `"start_tier"`; a higher tier is an upgrade used only when the owner
+  nominates it, a lower one only when asked. So at least one implementation
+  worker must be at the start tier: a pool whose implementation workers are
+  all at tier 2 (for example `claude-opus-5-5` at `high`) is NOT READY in
+  `pool check`, and every Run whose Job names no tier waits for an owner
+  decision. Both workers above are tier 1; `pool check` prints each worker's
+  tier.
+
+- **`--reported-identity`** is the model name the provider reports for
+  `--model`. For both providers it is normally the `--model` value itself, as
+  above. It is not checked when the worker is added. A Claude worker's identity
+  is compared with the model Claude Code reports on every turn of each Run: a
+  different name records that Run's model attribution as `conflicting`, and the
+  fix is to remove the worker and add it again with the reported name. Codex
+  reports no model per turn, so a Codex worker's identity is recorded as
+  configured.
+- **`--verification`** here takes the whole command as one string, split like a
+  shell line: the first worker's seeds the instance's default, the command every
+  Job's candidate is verified with unless the Job names its own. For a repository with no tests
+  yet, use `--verification 'git diff --check'` (it needs only git). `job create
+  --verification` (below) takes the command one word per flag instead.
+
+When your gate changes, change the default once with `"$baton" pool
+set-verification --instance "$selector" 'sh tests/verify.sh'` (a stopped
+instance only; leave out the command to print the current one). Jobs scheduled
+afterwards use it; a Job already scheduled keeps its command, and a parked Job
+takes the default in force when it is first scheduled.
 
 The model must be in the release's model catalog, which gives its vendor,
 family and cost tier. For a model it does not know, write the instance's own
@@ -349,7 +429,9 @@ base_ref=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["prov
   "$image_state/worker-images.json" "$provider")
 cli_build=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["providers"][sys.argv[2]]["cli_build"])' \
   "$image_state/worker-images.json" "$provider")
-team_image_dir="$HOME/baton/team-images/$project-$provider"   # one per project: teams sharing this user never overwrite each other's
+team_image_dir="$team_dir/team-images/$provider"   # under this team's own files
+team_tag=1                                         # a new tag for every rebuild
+team_image="$project-$provider:$team_tag"
 mkdir -p "$team_image_dir"
 ```
 
@@ -376,23 +458,68 @@ CLI's version command, so a changed layer is refused. Install everything the
 work needs at build time: a Run cannot count on reaching a package index. Label
 each tool whose faults you would need to trace (for example its version).
 
-Build the image, record the switch, and switch each of the provider's workers
-to it, one `pool upgrade-image` per worker, with the instance stopped
-(`"$baton" instance stop --instance "$selector"` if it is serving). The block
-runs in a subshell that stops at the first failure, so a failed build or a
-refused switch never reaches `pool check`. The next `instance start` runs the
-workers on the new image:
+Build the image:
 
 ```sh
-team_tag=1                                      # a new tag for every rebuild
+docker build --build-arg BASE="$base_ref" -t "$team_image" "$team_image_dir"
+```
+
+A Run does not run as the image's `USER`: a worker, and the verification
+command inside it, run as the instance's recorded runtime uid (the account that
+runs the instance) with the workspace group as their group, on a read-only
+image. So every file the image bakes in must be readable by that uid (for
+example `RUN chmod -R a+rX` on a cache or toolchain directory); a file left
+`0600` by 65532 is unreadable to it. Nothing under the image is writable at run
+time; `TMPDIR` is the writable place.
+
+Then check it yourself, before any worker uses it: run each tool your Jobs need
+the way a Run will, for example
+
+```sh
+runtime_uid=$(python3 -c 'import json,sys; print({w["deployment"]["provider_contract"]["runtime_profile"]["runtime_uid"] for w in json.load(open(sys.argv[1]))["workers"]}.pop())' \
+  "$instance_dir/deployment.json")
+group=$(python3 -c 'import json,sys; print({w["deployment"]["workspace_group"] for w in json.load(open(sys.argv[1]))["workers"]}.pop())' \
+  "$instance_dir/install-inputs.json")
+tool=make                                        # each tool your Jobs need, in turn
+docker run --rm --read-only --tmpfs /tmp:exec --user "$runtime_uid:$group" --group-add "$group" \
+  --entrypoint /usr/bin/env "$team_image" \
+  -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp TMPDIR=/tmp "$tool" --version
+```
+
+`env -i` drops the image's own `ENV`, as the verification gate does, so a tool
+found only through the image's `PATH` fails this check too.
+
+By default (verification isolation on) the verification command
+(`job create --verification`) gets exactly this environment:
+`PATH=/usr/local/bin:/usr/bin:/bin`, `HOME`, `TMPDIR`, `XDG_CACHE_HOME` and
+`PYTHONPYCACHEPREFIX`; `PYTHONPATH` only when the Job's task declares a
+verification context (Baton derives it from that context's import roots); and
+Baton's own bookkeeping variables `BATON_VERIFICATION_MOUNTINFO` and
+`BATON_PROCESS_ACCOUNTING`, which a worker with isolation turned off does not
+set. Nothing else: no `ENV` the image sets reaches it, its
+`PATH` included, so install tools on that `PATH`. Its `TMPDIR`, `HOME`,
+`XDG_CACHE_HOME` and `PYTHONPYCACHEPREFIX` are separate directories on the
+Run's disk temp space: they allow execution, share the size set by
+`"$baton" pool set-temp-space`, so package-manager caches fit there, and each
+starts empty for every verification command. Its network is the worker's.
+
+When your checks pass, record the switch and switch each of the provider's
+workers to the image, one `pool upgrade-image` per worker, with the instance
+stopped (`"$baton" instance stop --instance "$selector"` if it is serving). The
+block runs in a subshell that stops at the first failure, so a refused switch
+never reaches `pool check`. Paste it as is: wrapped in `( ... ) || { ... }`,
+`&&` or `if`, bash turns its `set -e` off, and a refused switch would still
+leave its `.done` marker, recording a switch that never happened. The next `instance start` runs the workers on the
+new image:
+
+```sh
 plan="$team_image_dir/switch-$team_tag.plan"    # the switch's operands, recorded once
 (
   set -e
   if [ ! -e "$plan" ]; then
-    docker build --build-arg BASE="$base_ref" -t "$project-$provider:$team_tag" "$team_image_dir"
-    next_image=$(docker image inspect --format '{{.Id}}' "$project-$provider:$team_tag")
+    next_image=$(docker image inspect --format '{{.Id}}' "$team_image")
     rm -f -- "$plan.new"
-    for worker in claude-team-impl claude-team-review; do
+    for worker in claude-team-impl; do          # this provider's workers
       current_image=$(python3 -c 'import json,sys; print(next(w["deployment"]["image_digest"] for w in json.load(open(sys.argv[1]))["workers"] if w["worker_id"] == sys.argv[2]))' \
         "$instance_dir/deployment.json" "$worker")
       printf '%s %s %s %s\n' "$worker" "$current_image" "$next_image" "$cli_build" >> "$plan.new"
@@ -410,23 +537,66 @@ plan="$team_image_dir/switch-$team_tag.plan"    # the switch's operands, recorde
 )
 ```
 
-List your own worker names in the loop (`pool check` prints them). The plan
+List your own worker names for this provider in the loop (`pool check` prints
+them). The plan
 file holds each worker's image before the switch, the new image's ID and the
 CLI build, read once, before any worker is switched. **If the block stops** (a
-failed build, a refused switch, an interrupted command), fix what its last
-message names and paste the same block again with the same `team_tag`. It
-skips the build and replays the recorded plan from the first worker not yet
+refused switch, an interrupted command), fix what its last
+message names and paste the same block again with the same `team_tag` (in a
+new shell, paste the block that sets `team_tag` first). It
+replays the recorded plan from the first worker not yet
 switched: each switch that succeeds leaves `$plan.<worker>.done`, and a worker
 with one is skipped. The interrupted worker is retried with its original
 operands, which resumes its pending selection (or reports `unchanged` if it had
 finished before its marker was written); the workers after it follow. Rereading
 a worker's current image, or switching a finished worker while another's
 switch is pending, would be refused, so never delete or edit the plan or its
-markers to retry. A failed build records no plan. A worker added later
+markers to retry. A worker added later
 with `pool add-worker` starts on the release's image; it, and a rebuilt team
 image, take a new `team_tag` (so a new plan, read from the images the workers
-run then) and the same block. A later Baton release brings a new
+run then) and the same build, check and switch. A later Baton release brings a new
 provider image: rebuild on its `reference` and switch again.
+
+## Rebuild workers for a template
+
+A worker an earlier release's `pool add-worker` composed was composed for
+`implementation-review/1`: it declares only one output, `proposal`, and serves
+no Run on this release's template (its reviewer refuses its first review turn).
+`job create --template implementation-review/4` refuses such a pool before
+anything is created, naming each worker and its rebuild. `pool add-worker W
+--template T` on a configured worker W, with no other option, rebuilds it in
+place for T from the selections its own document records: role, participant,
+account, model, reasoning level and reported identity, network, image (the
+release's or an explicit one) and verifier layout, record (with the checkout it
+was read from) and task. A worker a Run that is not finished still holds is
+refused, naming that Run. Its place
+in the pool and its participant stay, so the instance's native handoff routing
+is unchanged.
+
+First let every Run on these workers finish or end it (`job cancel`), then stop
+the instance (`"$baton" instance stop --instance "$selector"` if it is serving)
+and paste the block. It rebuilds every implementation and review worker and
+can be pasted again as is: rebuilding a worker already composed for the
+template composes it the same way again. On a refusal it stops, naming the worker,
+and runs no `pool check`; fix what the refusal names and paste it again. A
+rebuild also gives the instance its native handoff routing when it names none
+(questions to its first reviewer); a routing you configured is kept.
+
+```sh
+rebuilt=yes
+for worker in $(python3 -c 'import json,sys
+print(" ".join(w["worker_id"] for w in json.load(open(sys.argv[1]))["workers"] if w["role"] in ("implementation", "review")))' \
+    "$instance_dir/install-inputs.json"); do
+  "$baton" pool add-worker "$worker" --instance "$selector" --request-id "$(uuidgen)" \
+    --template implementation-review/4 || { echo "stopped at $worker"; rebuilt=; break; }
+done
+[ -n "$rebuilt" ] && "$baton" pool check --instance "$selector"
+```
+
+A worker composed before reasoning levels existed is refused naming
+`--reasoning-level`; rebuild it with that flag added (`pool add-worker W ...
+--template implementation-review/4 --reasoning-level <level>`) and paste the
+block again.
 
 ## Register the project and create the first Run
 
@@ -435,12 +605,14 @@ catalog knows your team and project by them. `source_dir` is the implementation
 worker's `nominated_source` in the instance's deployment,
 `$instance_dir/deployment.json` (normally `<instance>/repo/source-<worker_id>`),
 not the original project path. Register with stable request IDs so a retry is
-the same request:
+the same request. A request ID is this instance's own: `first-team` and
+`first-project` here never collide with another instance's, on this machine or
+any other.
 
 ```sh
 team_id=$(uuidgen -r)
 project_id=$(uuidgen -r)
-echo "team_id=$team_id project_id=$project_id" >> "$HOME/baton/config/ids.txt"
+echo "team_id=$team_id project_id=$project_id" >> "$team_dir/ids.txt"
 source_dir=$(python3 -c 'import json,sys; print(next(w["deployment"]["nominated_source"] for w in json.load(open(sys.argv[1]))["workers"] if w["worker_id"] == sys.argv[2]))' \
   "$instance_dir/deployment.json" claude-team-impl)
 "$baton" catalog register-team --instance "$selector" \
@@ -455,24 +627,61 @@ authority_uuid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))
   --authority-uuid "$authority_uuid" \
   --authority "$instance_dir/db/authority.sqlite3" \
   --control "$instance_dir/db/control.sqlite3" \
-  --project "$project_id" --source installed \
-  --template baton.v12.job-template.implementation-review/3 \
+  --project "$project_id" --source installed --template implementation-review/4 \
   --task 'First change' --statement 'Make the agreed first change in this project.' \
   --acceptance 'The agreed behavior is implemented and verified.' \
   --job-scope src --test-scope tests \
-  --verification 'sh tests/verify.sh' \
-  --request-file "$HOME/baton/config/first-run-request.json"
+  --verification sh --verification tests/verify.sh \
+  --request-file "$team_dir/first-run-request.json"
 "$baton" status --instance "$selector"
 "$baton" tui --instance "$selector"
 ```
 
 Replace the statement, acceptance, scopes and verification command with your
-project's actual task and runnable check before submission. Retain the creation
+project's actual task and runnable check before submission. The command names
+its template, `--template implementation-review/4`, the one the workers above
+were composed for; there is no default, and a command naming none refuses,
+naming the templates the pool's workers serve. The creation reply names the
+template it resolved.
+
+- `--job-scope` names a repository-relative path the task covers and
+  `--test-scope` one it may change tests at; each is repeatable, and
+  `--test-scope` may be left out. Name your layout's own, for example
+  `--job-scope docs` for a documentation repository, or
+  `--job-scope lib --job-scope include --test-scope spec`.
+- `--verification` takes ONE argument word per flag, in order:
+  `sh tests/verify.sh` is `--verification sh --verification tests/verify.sh`,
+  and `git diff --check` is `--verification git --verification diff
+  --verification=--check` (a word starting with a dash is written with `=`).
+  Leave it out to verify with the instance's default, the command `pool
+  set-verification` last set (the first worker's `--verification` until then). Retain the creation
 reply's Job and Run IDs; `job status J --instance "$selector"` reads that Job.
 A successful submission is not completion or acceptance; the TUI shows execution,
 review and any required owner action. Repeat the original request file/operands
 if the creation reply is lost. From here, [Effective Baton](docs/EFFECTIVE-BATON.md)
 covers working with Baton day to day.
+
+## Bring in new commits
+
+The instance's repositories hold the commit they were installed at. After you
+commit to the project, bring the new commit in, with the instance running or
+stopped:
+
+```sh
+"$baton" instance repository update --instance "$selector"
+```
+
+It reads the project checkout recorded at bootstrap (only reads it), fetches its
+HEAD into the instance's own repositories and makes it the instance's base.
+`--commit <full id>` brings in that exact commit instead, and `--source
+<project checkout>` names the checkout for an instance that recorded none.
+Afterwards a Job you create with `job create --schedule` (as above) starts from
+the new commit; a Job you parked earlier with plain `job create` is started from
+it with `job schedule J --source-commit <commit>`, which the command prints. A
+MANUAL Run (`job create --schedule --mode manual`) names it too: `--source-commit
+<commit>`.
+Running it again with the same commit changes nothing. If it stops, run what its
+message names, then the same command again.
 
 ## Known limits of this release
 

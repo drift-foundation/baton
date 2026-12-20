@@ -586,10 +586,17 @@ class ComposingCase(PoolCase):
                     # 06D: every worker but publication names its model and level.
                     provider_selection=dict(provider="claude", requested_model="claude-sonnet-5-5",
                                             reported_identity="claude-sonnet-5-5", cli_build="2.1.247",
-                                            reasoning_level="medium"))
+                                            reasoning_level="medium"),
+                    # 07U: every worker but publication names its template; these legacy cases name `/1`.
+                    template_version=pool.TEMPLATE_VERSION)
         held.update(changes)
         if held["role"] == bootstrap.PUBLICATION_ROLE and "provider_selection" not in changes:
             held.pop("provider_selection")
+        if held["role"] == bootstrap.PUBLICATION_ROLE and "template_version" not in changes:
+            held.pop("template_version")
+        if held["role"] == "research" and "template_version" not in changes:
+            from baton_v12.job_manager import research
+            held["template_version"] = research.TEMPLATE
         return held
 
     def composing(self, **changes):
@@ -866,7 +873,7 @@ class ComposingAWorkerForThisInstance(ComposingCase):
                 "--credential", "claude=operator-file:w202663-development",
                 "--workspace-group", str(self.config["workspace_group"]), "--task-document", self.task_file(),
                 "--record", self.RECORD, "--checkout", self.checkout, "--job", self.held["authority_uuid"][:8] + "-W1",
-                "--into", into, "--legacy-verifier-layout"]
+                "--into", into, "--legacy-verifier-layout", "--template", "implementation-review/1"]
         said = io.StringIO()
         with contextlib.redirect_stderr(said), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(stack_command.cli(argv), 2)
@@ -901,11 +908,15 @@ class ComposingAWorkerForThisInstance(ComposingCase):
         with contextlib.redirect_stderr(said), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(stack_command.cli(argv), 2)
         self.assertIn("this one names no provider and no identity and no model and no level", said.getvalue())
-        template = said.getvalue().split("first replace <provider> and <identity> and <model> and <level>: ")[1].splitlines()[0]
+        # 07U: and naming no template, the same one refusal names --template too, so the filled command runs once.
+        template = said.getvalue().split("first replace <provider> and <identity> and <model> and <level> and <template>: "
+                                         )[1].splitlines()[0]
         self.assertEqual(template, shlex.join(["baton-v12-stack", *argv, "--provider", "<provider>", "--reported-identity",
-                                               "<identity>", "--requested-model", "<model>", "--reasoning-level", "<level>"]))
+                                               "<identity>", "--requested-model", "<model>", "--reasoning-level", "<level>",
+                                               "--template", "<template>"]))
         self.assertFalse(os.path.lexists(into))
-        filled = {"<provider>": "claude", "<identity>": "claude-sonnet-5-5", "<model>": "claude-sonnet-5-5", "<level>": "high"}
+        filled = {"<provider>": "claude", "<identity>": "claude-sonnet-5-5", "<model>": "claude-sonnet-5-5", "<level>": "high",
+                  "<template>": "implementation-review/1"}
         with contextlib.redirect_stderr(said), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(stack_command.cli([filled.get(word, word) for word in shlex.split(template)[1:]]), 0,
                              said.getvalue())
@@ -931,7 +942,7 @@ class ComposingAWorkerForThisInstance(ComposingCase):
         self.record_in(self.checkout)
         cases = (("design", ["--template", role_contract.DESIGN_TEMPLATE_2], ["provider", "identity", "model", "level"]),
                  ("research", ["--requested-model", "claude-sonnet-5-5", "--reported-identity", "claude-sonnet-5-5",
-                               "--reasoning-level", "high"], ["provider"]))
+                               "--reasoning-level", "high", "--template", "baton.v12.manual-research/1"], ["provider"]))
         filled = {"<provider>": "claude", "<identity>": "claude-sonnet-5-5", "<model>": "claude-sonnet-5-5", "<level>": "high"}
         flag = {"provider": "--provider", "identity": "--reported-identity", "model": "--requested-model",
                 "level": "--reasoning-level"}
@@ -977,7 +988,7 @@ class ComposingAWorkerForThisInstance(ComposingCase):
         exit = pool.recompose_template(worker, self.place, "/inst/instance.json")
         self.assertEqual(exit["fill"], ["<image-reference>", "<checkout>", "<into>", "<level>"])
         line = shlex.join(exit["command"])
-        for needed in ("--template " + role_contract.DESIGN_TEMPLATE_2, "--cpu-millis 1000", "--memory-bytes 2147483648",
+        for needed in ("--template design-code/2", "--cpu-millis 1000", "--memory-bytes 2147483648",
                        "--job " + worker["deployment"]["input_manifest"]["work_ref"]["work_id"], "--legacy-verifier-layout"):
             self.assertIn(needed, line)
         self.assertIn("pool remove-worker design-c --instance /inst/instance.json --request-id '<remove-request-id>'", exit["text"])
@@ -1006,7 +1017,7 @@ class ComposingAWorkerForThisInstance(ComposingCase):
                 "--workspace-group", str(self.config["workspace_group"]),
                 "--task-document", self.task_file(),
                 "--record", self.RECORD, "--checkout", self.checkout,
-                "--into", into, "--legacy-verifier-layout"]
+                "--into", into, "--legacy-verifier-layout", "--template", "implementation-review/1"]
         said = io.StringIO()
         self.assertEqual(pool.main(argv, stream=said), 0, said.getvalue())
         written = json.loads(Path(into).read_text())
@@ -1249,10 +1260,14 @@ class ComposingAWorkerForASelectedTemplate(ComposingCase):
         self.assertIn("template  " + version, said.getvalue())
         self.unchanged()
 
-    def test_the_default_is_byte_identical_whether_omitted_or_named(self):
-        omitted = self.composing()
-        named = self.composing(template_version=pool.TEMPLATE_VERSION)
-        self.assertEqual(omitted["worker"], named["worker"])
+    def test_07U_no_template_is_refused_and_the_legacy_one_is_what_it_was(self):
+        """07U (owner ruling 2026-12-19): there is no default template; `/1` named composes what it always did."""
+        with self.assertRaises(pool.PoolRefusal) as caught:
+            self.composing(template_version=None)
+        self.assertIn("with --template, e.g. implementation-review/4", str(caught.exception))
+        self.assertEqual(caught.exception.missing, ["template"])
+        self.unchanged()
+        omitted = named = self.composing(template_version=pool.TEMPLATE_VERSION)
         self.assertEqual(self.outputs_of(omitted),
                          [("proposal", "git-change-proposal", True)])
         self.assertEqual(omitted["template"], pool.TEMPLATE_VERSION)
@@ -1491,7 +1506,7 @@ class ComposingAWorkerThatSelectsTheVerifierLayout(ComposingCase):
                 "--credential", "claude=operator-file:w202663-development",
                 "--workspace-group", str(self.config["workspace_group"]),
                 "--task-document", self.task_file(),
-                "--record", self.RECORD, "--checkout", self.checkout]
+                "--record", self.RECORD, "--checkout", self.checkout, "--template", "implementation-review/1"]
         trusted = os.path.join(self.root, "composed", "trusted.json")
         said = io.StringIO()
         self.assertEqual(pool.main(argv + ["--into", trusted, "--verifier-layout", marker],

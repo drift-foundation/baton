@@ -8,6 +8,7 @@ from unittest import mock
 from baton_v12.contracts import ContractRefusal, canonical_text
 from baton_v12.job_manager import design_approval as approval, episodes, main_thread, sweep, role_contract
 from baton_v12.worker_manager import review_cycles
+from baton_v12.job_manager import Unobserved, status  # 07F: `job status`'s waits come from the read's document
 from tests.tools import test_native_handoffs as fixture
 from tests.tools import test_provider_selection as providers
 
@@ -324,12 +325,12 @@ class DesignApproval(DesignApprovalCase):
                                 for fact in facts), facts)
             self.assertIn(job_observation.COMMAND_FACT + resume, facts)
             # The installed `job status J` reads the same observation, Job-scoped.
-            waiting, = work_show._waiting(held.job, self.job_id)
+            waiting, = work_show._waiting(status(held.job, Unobserved(), observed_at=held.job._now(), job_ids=[self.job_id]), self.job_id)
             self.assertEqual((waiting['state'], waiting['phase'], waiting['reason'], waiting['fixes']),
                              ('WAITING', 'implementation', 'account claude-team is paused', [resume]))
             self.assertEqual([(one['kind'], one['fix']) for one in waiting['causes']], [('account-paused', resume)])
             account_pause.resume(held.job, owner, operation_id='resume-team', account='claude-team')
-            self.assertEqual(work_show._waiting(held.job, self.job_id), [])
+            self.assertEqual(work_show._waiting(status(held.job, Unobserved(), observed_at=held.job._now(), job_ids=[self.job_id]), self.job_id), [])
             self.ticks()
         self.assertEqual(len(self.starts()) - self.design_starts, 1)
         self.assertIsNotNone(approval.continuation(held.job, self.job_id)['launched'])

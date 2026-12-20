@@ -481,7 +481,7 @@ class ARepeatProvisionsTheWorkerSourcesItNames(ValidFixture):
         registry.chmod(0o600)
         from baton_v12.worker_manager import source_boundary
         return pool.composed(
-            configured, worker_id=worker_id, role=role,
+            configured, template_version=pool.TEMPLATE_VERSION, worker_id=worker_id, role=role,
             participant=participant, image_reference="baton-v12-worker:test",
             image_digest=self.config["image_digest"], cli_build="2.1.247",
             network=self.config["network"],
@@ -2146,6 +2146,27 @@ class WhatItTELLSYouToDoNext(ValidFixture):
 
     def test_running_from_the_checkout_is_told_what_to_export(self):
         said = self.composing()
+        self.assertIn("Now export these", said)
+        self.assertIn("BATON_V12_JOB_STORE", said)
+
+    def test_07R_a_repeat_of_an_installed_release_instance_names_its_installed_command(self):
+        """07R (P1): a repeat (what `pool add-worker` runs) over a release instance prints the installed
+        `instance start`, never the checkout's recipe or the exports; a dev instance keeps them."""
+        from tools import instance
+        places = instance.layout(self.state)
+        with mock.patch.object(instance, "installed", lambda destination: {"channel": "release", "identity": {
+                "cli_spelling": 3}} if destination == self.state else None):
+            said = self.composing()
+        self.assertIn("    " + places["command"] + " instance start --instance " + places["instance"] + "\n", said)
+        for development in ("Now export these", "BATON_V12_", "just", "<baton-checkout>"):
+            self.assertNotIn(development, said)
+        # An installed dev instance is told its own justfile; only a checkout deployment (no selector) the exports.
+        with mock.patch.object(instance, "installed", lambda destination: {"channel": "dev"}):
+            said = self.composing()
+        self.assertIn("    just --justfile " + places["justfile"] + " start\n", said)
+        self.assertNotIn("BATON_V12_JOB_STORE", said)
+        with mock.patch.object(instance, "installed", lambda destination: None):
+            said = self.composing()
         self.assertIn("Now export these", said)
         self.assertIn("BATON_V12_JOB_STORE", said)
 
