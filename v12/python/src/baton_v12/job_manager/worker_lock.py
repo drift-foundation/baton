@@ -26,9 +26,9 @@ imports no credential, broker or account code and touches no file.
 import json
 import os
 import shlex
-import sys
 import uuid
 
+from ..command_line import COMMAND  # noqa: F401 -- 07Z: the one name, read as worker_lock.COMMAND
 from ..contracts import ContractRefusal
 from ..records import read_rows
 from ..worker_manager import boundaries
@@ -36,7 +36,6 @@ from .store import job_signature
 
 KIND = "worker.lock-control"
 SCHEMA = "baton.v12.worker-lock/1"
-COMMAND = "baton-v12-stack"
 # The namespace of every request id a printed recovery command carries.
 _REQUESTS = uuid.UUID("5d0f3c2e-02f9-4c51-9e0e-7a1d02e9b02e")
 NO_SELECTOR = "no command is printed: this Job store is not inside an installed instance, so none can name it"
@@ -50,9 +49,9 @@ def _refuse(message):
 
 
 def executable():
-    """The installed command a reader pastes: the bundle itself when frozen."""
-    frozen = bool(getattr(sys, "frozen", False)) and hasattr(sys, "_MEIPASS")
-    return sys.executable if frozen else COMMAND
+    """The installed command a reader pastes: the bundle itself when frozen (07Z: `baton_v12.command_line`)."""
+    from baton_v12 import command_line
+    return command_line.executable()
 
 
 def selector_of(store):

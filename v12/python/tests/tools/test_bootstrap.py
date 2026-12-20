@@ -281,7 +281,8 @@ class ADeploymentMayInstallOnePublicationWorker(ValidFixture):
                 network=None, credential_sources=None, credentials=None,
                 workspace_group=self.config["workspace_group"],
                 task_document=task, record_path=self.RECORD,
-                checkout=self.checkout, now="2026-11-23T00:00:00.000Z"),
+                checkout=self.checkout, now="2026-11-23T00:00:00.000Z",
+                template_version=pool.PUBLICATION_TEMPLATE),  # 080: named like every worker's
                 **changes))["worker"]
         self.publisher = self.composing()
         self.staging = bootstrap.publication_staging(self.state)
@@ -2275,7 +2276,7 @@ class TheGUIDES_OWN_EXAMPLE_COMPOSES_AND_SERVES_FROM_SOURCE(unittest.TestCase):
         # deployment COMPOSED, and the publisher wrote a freshly observed
         # snapshot during this start.
         self.assertIn("acknowledged that its deployment composed", said)
-        self.assertIn("empty configured stack is a valid idle state", said)
+        self.assertIn("this start submitted no Job; ", said)
 
         code, said = self.ran("status")
         self.assertEqual(code, 0, said)

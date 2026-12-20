@@ -1956,9 +1956,11 @@ def _bound(binding, store, *, job_id, prior_job_id, work_id, document,
             f"Job and this operation will not quietly move it", reserved)
     serving = {}
     for stage in entry["stages"]:
+        cap = creation.job_candidate_cap_of(store, prior_job_id)   # 07V
         workers = binding.serving(job_id, stage=dict(stage), job=dict(job),
                                   task=creation.job_task_of(store,
-                                                            prior_job_id))
+                                                            prior_job_id),
+                                  **({} if cap is None else {"cap": cap}))
         if not workers:
             raise _refusing(
                 f"no configured worker can serve Job {name_value(job_id)}'s "

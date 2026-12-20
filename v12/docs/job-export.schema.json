@@ -1,0 +1,264 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "baton.v12.job-export",
+ "title": "Baton Job export, export version 1",
+ "description": "The file `job export` writes and `job load` reads (DESIGN DEP-3a, JOB-EXPORT.md). Every member is required; no other member is accepted.",
+ "type": "object",
+ "additionalProperties": false,
+ "required": [
+  "schema",
+  "export_version",
+  "app_version",
+  "source_authority_uuid",
+  "exported_at",
+  "jobs"
+ ],
+ "properties": {
+  "schema": {
+   "const": "baton.v12.job-export"
+  },
+  "export_version": {
+   "type": "integer",
+   "const": 1,
+   "description": "The export schema version, an integer. `job load` accepts this version only; an importer converts any other."
+  },
+  "app_version": {
+   "type": [
+    "string",
+    "null"
+   ],
+   "description": "The producing release's VERSION (instance-specific stamp)."
+  },
+  "source_authority_uuid": {
+   "type": "string",
+   "description": "The exporting instance's Authority UUID (instance-specific stamp)."
+  },
+  "exported_at": {
+   "type": "string",
+   "description": "UTC instant of the export, RFC 3339 with milliseconds (instance-specific stamp)."
+  },
+  "jobs": {
+   "type": "array",
+   "items": {
+    "$ref": "#/$defs/job"
+   }
+  }
+ },
+ "$defs": {
+  "text": {
+   "type": "string",
+   "minLength": 1,
+   "pattern": "\\S"
+  },
+  "job": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "job_id",
+    "display_id",
+    "title",
+    "objective",
+    "tier",
+    "fit",
+    "labels",
+    "tags",
+    "prerequisites",
+    "state",
+    "outcome",
+    "rationale",
+    "evidence",
+    "threads",
+    "messages"
+   ],
+   "properties": {
+    "job_id": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{8}-W[1-9][0-9]*$",
+     "description": "The canonical Job ID; kept by load and the key load is idempotent by."
+    },
+    "display_id": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "pattern": "^[0-9A-Z]{3}$",
+     "description": "The three-character Job ID; kept by load. null asks the loading instance to assign one (and then matches any ID on a later load)."
+    },
+    "title": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "description": "Current title; null when the source recorded none (load then refuses the Job until one is written)."
+    },
+    "objective": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "description": "Current objective revision's text; null as for title."
+    },
+    "tier": {
+     "type": [
+      "integer",
+      "null"
+     ],
+     "minimum": 0,
+     "description": "The owner's starting cost tier, or null."
+    },
+    "fit": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "description": "The Job's task kind slug, or null."
+    },
+    "labels": {
+     "type": "array",
+     "items": {
+      "$ref": "#/$defs/text"
+     },
+     "description": "Sorted label set."
+    },
+    "tags": {
+     "type": "array",
+     "description": "Sorted by key.",
+     "items": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "key",
+       "value"
+      ],
+      "properties": {
+       "key": {
+        "$ref": "#/$defs/text"
+       },
+       "value": {
+        "$ref": "#/$defs/text"
+       }
+      }
+     }
+    },
+    "prerequisites": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-W[1-9][0-9]*$"
+     },
+     "description": "Canonical IDs of the Jobs this Job waits for (active edges, in order); each is carried in the same file."
+    },
+    "state": {
+     "enum": [
+      "open",
+      "closed"
+     ],
+     "description": "open loads parked; closed loads closed with its outcome."
+    },
+    "outcome": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "enum": [
+      "satisfying",
+      "non-satisfying",
+      "rejected",
+      "cancelled",
+      "satisfied-elsewhere",
+      null
+     ],
+     "description": "Set exactly when closed."
+    },
+    "rationale": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "description": "Set exactly when closed: the owner's prose only. Encoded receipts, candidates and Run identities of the source instance are not carried."
+    },
+    "threads": {
+     "type": "array",
+     "description": "In the order they were opened.",
+     "items": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "name",
+       "opened_by",
+       "opened_at"
+      ],
+      "properties": {
+       "name": {
+        "$ref": "#/$defs/text"
+       },
+       "opened_by": {
+        "$ref": "#/$defs/text"
+       },
+       "opened_at": {
+        "$ref": "#/$defs/text"
+       }
+      }
+     }
+    },
+    "evidence": {
+     "description": "Set exactly when the outcome is satisfied-elsewhere: what delivered the Job, when it names the same thing in every instance. A satisfied-elsewhere closure that cited a Run of the source is exported as satisfying, with its prose.",
+     "oneOf": [
+      {
+       "type": "null"
+      },
+      {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "kind",
+        "reference"
+       ],
+       "properties": {
+        "kind": {
+         "enum": [
+          "main-commit",
+          "work"
+         ]
+        },
+        "reference": {
+         "$ref": "#/$defs/text",
+         "description": "A full main commit hash (main-commit) or a canonical Job ID (work)."
+        }
+       }
+      }
+     ]
+    },
+    "messages": {
+     "type": "array",
+     "description": "Every message of every thread, in one publication order; load keeps the order, authors and times.",
+     "items": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "thread",
+       "author",
+       "at",
+       "body"
+      ],
+      "properties": {
+       "thread": {
+        "$ref": "#/$defs/text",
+        "description": "The name of one of this Job's threads."
+       },
+       "author": {
+        "$ref": "#/$defs/text"
+       },
+       "at": {
+        "$ref": "#/$defs/text"
+       },
+       "body": {
+        "$ref": "#/$defs/text"
+       }
+      }
+     }
+    }
+   }
+  }
+ }
+}

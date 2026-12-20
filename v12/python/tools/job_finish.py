@@ -614,6 +614,8 @@ def finish(pin, rest, *, authority, selector, clock=None):
     runs = job_command.runs_of(pin, selector, clock=clock)
     states = job_command.run_states(pin, selector, clock=clock, runs=runs)
     unfinished = [(run_, live) for run_, (live, terminal, _how) in states.items() if not terminal]
+    # 07W: the one guard first -- before --commit is resolved or any other refusal names its own exits.
+    job_command.require_cleaned(place, [run_ for run_, _live in unfinished], clock=clock)
     if work["status"] == "closed":
         # A closed Job -- archived or not -- is finished only when every Run is terminal (no historical shortcut).
         if unfinished:
@@ -999,37 +1001,42 @@ def candidate(pin, rest, *, authority, selector, clock=None):
 
 
 def _open_output(args, pin, selector):
-    """The output directory's fd and its real path, refused (naming the fix) when missing, unwritable,
-    inside the instance, or when FILE already exists."""
-    import os
+    """The output directory's fd and its real path for `job candidate --diff` (`open_new_output`)."""
     job = pin.display_id or pin.work_id
-    instance = ["--instance", selector["path"]]
-    again = [cli_renames.COMMAND, "job", "candidate", job, *instance, "--diff", "FILE"]
-    name = os.path.basename(args.diff)
-    parent = os.path.realpath(os.path.dirname(os.path.abspath(args.diff)))
-    home = os.path.realpath(selector["destination"])
+    again = [cli_renames.COMMAND, "job", "candidate", job, "--instance", selector["path"], "--diff", "FILE"]
+    return open_new_output(args.diff, "--diff", selector["destination"], again, "the diff")
+
+
+def open_new_output(path, flag, destination, again, what):
+    """The directory fd and real path for a NEW owner file `path` (operand `flag`), refused (naming the fix, `again`
+    with FILE to fill in) when missing, unwritable, inside the instance `destination`, or when the file already
+    exists. `_write_new` then creates it; `what` names its content in the refusals. 06C: `job export` too."""
+    import os
+    name = os.path.basename(path)
+    parent = os.path.realpath(os.path.dirname(os.path.abspath(path)))
+    home = os.path.realpath(destination)
     if not name or name in (".", ".."):
-        raise _candidate_refusal("--diff " + args.diff + " names a directory, not a file", [("New file", again, "writes the diff to a new file", ["FILE"])])
+        raise _candidate_refusal(flag + " " + path + " names a directory, not a file", [("New file", again, "writes " + what + " to a new file", ["FILE"])])
     directory, held = _output_directory(parent)
     if directory is None:
-        raise _candidate_refusal("the directory " + parent + " for --diff cannot be opened (" + (held.strerror or str(held)) + "); create it or choose "
+        raise _candidate_refusal("the directory " + parent + " for " + flag + " cannot be opened (" + (held.strerror or str(held)) + "); create it or choose "
                                  "a writable one", [("Create", ["mkdir", "-p", "--", parent], "creates the directory, then rerun this command"),
-                                                    ("Elsewhere", again, "writes the diff to a new file in a writable directory", ["FILE"])])
+                                                    ("Elsewhere", again, "writes " + what + " to a new file in a writable directory", ["FILE"])])
     try:
         if _inside(home, held):
-            raise _candidate_refusal("--diff " + args.diff + " is inside the instance directory " + home + "; name a file outside it",
-                                     [("Outside", again, "writes the diff outside the instance", ["FILE"])])
+            raise _candidate_refusal(flag + " " + path + " is inside the instance directory " + home + "; name a file outside it",
+                                     [("Outside", again, "writes " + what + " outside the instance", ["FILE"])])
         if not os.access(held, os.W_OK):
-            raise _candidate_refusal("the directory " + held + " for --diff is not writable; choose a writable one",
-                                     [("Elsewhere", again, "writes the diff to a new file in a writable directory", ["FILE"])])
+            raise _candidate_refusal("the directory " + held + " for " + flag + " is not writable; choose a writable one",
+                                     [("Elsewhere", again, "writes " + what + " to a new file in a writable directory", ["FILE"])])
         try:
             os.stat(name, dir_fd=directory, follow_symlinks=False)
         except FileNotFoundError:
             pass
         else:
             target = os.path.join(held, name)
-            raise _candidate_refusal("--diff " + target + " already exists; choose a new file or remove " + target,
-                                     [("New file", again, "writes the diff to a new file", ["FILE"])])
+            raise _candidate_refusal(flag + " " + target + " already exists; choose a new file or remove " + target,
+                                     [("New file", again, "writes " + what + " to a new file", ["FILE"])])
     except BaseException:
         os.close(directory)
         raise

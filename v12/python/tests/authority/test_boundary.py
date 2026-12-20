@@ -177,6 +177,8 @@ class ExportedSurface(unittest.TestCase):
                     "catalog_project", "select_job_project", "create_project_work", "work_project", "capture_work", "work_capture", "catalog_projects", "catalog_teams",
                     # Job 015: owner revision of a parked Job and its history.
                     "revise_work", "work_objective_history",
+                    # 06C (DESIGN DEP-3a): `job load` records exported Jobs in one owner transaction.
+                    "load_works",
                     # Job 015: the 10 -> 11 store step, run by upgrade-runtime.
                     "upgrade_store_in_place",
                     "register_project", "register_team", "rename_project",
@@ -699,6 +701,11 @@ class EveryDiagnosticIsBoundedByTheRule(unittest.TestCase):
             "an OS error number, which is an integer",
         ("store.py", "create", "failure.errno"):
             "the same",
+        ("store.py", "_check_compatibility", "_upgrade_fix()"):
+            "07Z: the runtime-upgrade command, rendered from this package's own "
+            "constant argv and the running executable -- no store or caller value",
+        ("store.py", "_check_compatibility", "_upgrade_fix(newer=True)"):
+            "the same command for the newer release, from constant placeholders",
         ("identity.py", "check_opaque_id", "fault"):
             "prose from `opaque_id_fault`, whose value is already bounded -- and "
             "MEASURED: injecting the value into that helper is caught by the "
@@ -1083,6 +1090,8 @@ class EveryDiagnosticIsBoundedByTheRule(unittest.TestCase):
             ("session.py", "_operands", "name"),
             ("session.py", "_operands", "name"),
             ("session.py", "_operands", "name"),
+            ("store.py", "_check_compatibility", "_upgrade_fix()"),
+            ("store.py", "_check_compatibility", "_upgrade_fix(newer=True)"),
             ("store.py", "_describe_target", "failure.errno"),
             ("store.py", "create", "failure.errno"),
         ])

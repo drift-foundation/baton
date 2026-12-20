@@ -1086,5 +1086,13 @@ class TheAuthorityStepsFromTenToElevenInPlace(Fixture):
         with closing(sqlite3.connect(self.places["authority_store"], isolation_level=None)) as connection:
             connection.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(schema.SCHEMA_VERSION + 1),))
         for opening in (Authority.open, Authority.open_readonly, Authority.upgrade_store_in_place):
-            with self.subTest(opening=opening.__name__), self.assertRaisesRegex(Refusal, "too old for this store.*from a Baton source checkout, `just --justfile <baton-checkout>/v12/justfile deploy <project> <version>`"):
+            with self.subTest(opening=opening.__name__), self.assertRaisesRegex(Refusal, "too old for this store.*from its unpacked release: `'<that release>/distro/baton-v12-stack' instance upgrade-runtime --instance '<instance.json>' --distro '<that release>/distro'` \\(from a Baton source checkout: `just --justfile <baton-checkout>/v12/justfile deploy <project> <version>`\\)"):
                 opening(self.places["authority_store"], expected_authority_uuid=self.authority_uuid)
+        # 07Z (07R/07Z review): a release is never handed the checkout's `just` line.
+        from baton_v12 import command_line
+        with mock.patch.object(command_line, "frozen", lambda: True):
+            for opening in (Authority.open, Authority.open_readonly):
+                with self.subTest(frozen=opening.__name__), self.assertRaises(Refusal) as raised:
+                    opening(self.places["authority_store"], expected_authority_uuid=self.authority_uuid)
+                self.assertIn("instance upgrade-runtime", str(raised.exception))
+                self.assertNotIn("just", str(raised.exception))

@@ -745,7 +745,7 @@ def _admissible_lane(role, candidate, contract, *, what):
             "job_input_identity": identity, "task_digest": task}
 
 
-def declared_result_contract(contract, outputs, *, what="this deployment"):
+def declared_result_contract(contract, outputs, *, what="this deployment", cap=None):
     """One lane's DECLARED outputs, held EXACTLY to the selected contract's.
 
     W385331 (review 2026-11-20T23-15-20Z C1; DESIGN "development role-contract
@@ -771,10 +771,15 @@ def declared_result_contract(contract, outputs, *, what="this deployment"):
     for index, one in enumerate(held):
         validate_fragment(one, "outputDescriptor",
                           what=f"{what}'s declared output {index}")
-    _exact(held, agreed["outputs"], "its declared outputs",
+    # 07V: `cap` IS A JOB'S OWN candidate cap (`role_contract.job_candidate_cap`,
+    # the instance's `pool set-candidate-cap` where larger than the template's),
+    # which the manifest served for that Job declares; every other member is
+    # still held exactly, and with no `cap` the candidate's is too.
+    expected = agreed["outputs"] if cap is None else role_contract.with_candidate_cap(agreed["outputs"], cap)
+    _exact(held, expected, "its declared outputs",
            f"{what} declares a different result contract than template "
            f"{name_value(agreed['template'])} binds")
-    return [dict(one) for one in agreed["outputs"]]
+    return [dict(one) for one in expected]
 
 
 def admissible_roles(contract, *, candidates, what="this deployment"):

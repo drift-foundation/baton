@@ -973,8 +973,10 @@ class TiersOfAnotherCatalogVersion(TierCase):
             self.assertIn(f"the owner's --tier 3 (job replace-run) was recorded for pool generation {active + 1}",
                           impossible["cause"])
             self.assertIn(f"this store's active pool generation is {active}", impossible["cause"])
-            self.assertIn("restart the stack (`just stop`, then `just start`, in this instance's directory)",
-                          impossible["advice"])
+            # 07Z (07R review r5): the installed lifecycle commands, never a `just` line a release cannot run.
+            self.assertIn("restart the stack (`baton-v12-stack instance stop --instance", impossible["advice"])
+            self.assertIn("then `baton-v12-stack instance start --instance", impossible["advice"])
+            self.assertNotIn("just ", impossible["advice"])
             self.assertEqual(impossible["fixes"], [scheduler.CANCEL_FIX])
             self.assertEqual(cost_tier.run_records(self.jobs, "job-a"), [])
             self.assertEqual(scheduler.allocation_rows(self.jobs, "job-a/implementation"), [])

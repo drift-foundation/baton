@@ -787,10 +787,16 @@ def no_choice_fix(store, stage, scale):
     else the overlay commands."""
     waiting = awaited(store, stage.get("work_id"))
     if waiting is not None:
-        return (f"the owner's --tier {waiting['tier']} waits for pool generation {waiting['awaits_generation']}; restart "
-                f"the stack (`just stop`, then `just start`, in this instance's directory) so its next start activates it, "
-                f"then reassign")
+        return (f"the owner's --tier {waiting['tier']} waits for pool generation {waiting['awaits_generation']}; "
+                f"{restart(scale.get('instance'))} so its next start activates it, then reassign")
     return untiered_fix(scale)
+
+
+def restart(selector):
+    """07Z: restarting the stack of the instance `selector` names, as its installed commands (never a `just` line)."""
+    lacking = "this pool generation froze no instance path"
+    return ("restart the stack (" + _catalog().instance_line(["instance", "stop"], selector, lacking=lacking) + ", then "
+            + _catalog().instance_line(["instance", "start"], selector, lacking=lacking) + ")")
 
 
 def untiered_fix(scale):
@@ -818,7 +824,7 @@ def empty_cause(stage, tiering, lane, profiles):
                 f"{held['awaits_generation']}, the refreshed pool of model catalog v{version_of(held)}, and this store's "
                 f"active pool generation is {held['active_generation']}; no worker is reserved on the stale pool, so the "
                 f"tier is neither applied on the old scale nor dropped",
-                f"restart the stack (`just stop`, then `just start`, in this instance's directory): its next start "
+                f"{restart(frozen.get('instance'))}: its next start "
                 f"activates pool generation {held['awaits_generation']} and this Run is admitted at tier {held['tier']} "
                 f"(if start refuses a configuration that has moved on, run {refresh} first); or cancel")
     if tiering.get("untiered") is not None:

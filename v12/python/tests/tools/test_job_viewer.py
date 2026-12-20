@@ -1780,6 +1780,86 @@ class JobsAndRunsAreNamedApart(ViewerCase):
         # The Run's own headline is the detail's evidence, not the Job's outcome word.
         self.assertNotIn("REJECTED", detail[1])
 
+    def status_lines(self, document):
+        """The `status` command's Jobs section over this document (`stack._print_job_outcomes`)."""
+        from tools import stack
+        printed = io.StringIO()
+        stack._print_job_outcomes(dict(state="fresh", canonical=True, document=document), printed)
+        return printed.getvalue().splitlines()
+
+    def test_status_shows_a_closed_job_and_its_outcome_not_a_bare_failed(self):
+        """081 (Drift pilot 35): `status` printed a non-satisfying closed Job's failed Run as `FAILED` with no
+        sign the Job is closed. Its row now leads with the Job's display ID and outcome word before the Run's
+        word, and the next line says the Job is CLOSED with its outcome -- in `status` and the viewer alike."""
+        document = self.with_works(self.document(), "non-satisfying")
+        for stage in next(one for one in document["jobs"] if one["job_id"] == "job-a")["stages"]:
+            stage["state"] = "exceptional"
+        printed = self.status_lines(document)
+        row = next(line for line in printed if line.startswith("Job 00H "))
+        self.assertTrue(row.startswith("Job 00H Ship it | "), row)
+        self.assertTrue(row.endswith(": UNSATISFIED · FAILED"), row)
+        self.assertEqual(printed[printed.index(row) + 1], "  Job: CLOSED, outcome non-satisfying")
+        listed = self.listed(self.snapshot(document)).splitlines()
+        row = next(line for line in listed if line.startswith("JOB 00H "))
+        self.assertTrue(row.endswith("   UNSATISFIED · FAILED"), row)
+        self.assertEqual(listed[listed.index(row) + 1], "  Job: CLOSED, outcome non-satisfying")
+        # An open Job's Run row carries no Job line.
+        open_row = next(line for line in printed if line.startswith("Job Unnamed (job-b) "))
+        self.assertFalse(printed[printed.index(open_row) + 1].startswith("  Job: "), printed)
+
+    def test_status_tells_two_jobs_of_one_name_apart_by_display_id(self):
+        """081 (Drift pilot 30): two Jobs named alike were told apart in `status` only by a Run-prefix suffix,
+        which a closed earlier Job carries too. Every `status` row now leads with its Job's display ID."""
+        document = self.with_works(self.document(), "non-satisfying")
+        document["works"].append(dict(authority_uuid=UUID, work_id="0000000a-W3", display_id="00K", display_name="Ship it",
+                                      status="open", phase="active", job_id="job-b"))
+        printed = self.status_lines(document)
+        rows = [line for line in printed if line.startswith("Job ") and " | " in line]
+        self.assertEqual([row.split(" | ")[0] for row in rows], ["Job 00H Ship it (job-a)", "Job 00K Ship it (job-b)"], printed)
+        self.assertTrue(rows[0].endswith(": UNSATISFIED · QUEUED"), rows[0])  # closed earlier Job, its Run not settled
+        self.assertTrue(rows[1].endswith(": QUEUED"), rows[1])
+
+    def test_a_project_filter_keeps_a_directly_created_job_beside_its_run(self):
+        """081 review r1: a Job created and scheduled directly has no capture, only its Run's admission receipt.
+        `status --project` kept the Run and dropped the Job, so the row lost its display ID and printed a bare
+        FAILED. The shared join binds such a Job from its Run's receipt, so the filter keeps both."""
+        from baton_v12.job_manager import project_views, work_views
+        document = self.document()
+        run = next(one for one in document["jobs"] if one["job_id"] == "job-a")
+        for stage in run["stages"]:
+            stage["state"] = "exceptional"
+        run["project_binding"] = dict(schema=project_views.SCHEMA, state="bound", project_id="project-p", team_id="team-t",
+                                      project_name="Project P", receipt=dict(work_id="0000000a-W1", project_uuid="project-p"))
+        snapshot = dict(authority_uuid=UUID, observed_at=NOW, works=[
+            dict(work_id="0000000a-W1", display_id="00H", status="closed", outcome="non-satisfying", phase=None)])
+        document.update(work_views.join(document, snapshot, [], {}))
+        [work] = project_views.select(document, "project-p")["works"]
+        self.assertEqual((work["display_id"], work["project_binding"]["project_id"]), ("00H", "project-p"))
+        printed = self.status_lines(project_views.select(document, "project-p"))
+        row = next(line for line in printed if line.startswith("Job ") and " | " in line)
+        self.assertTrue(row.startswith("Job 00H "), printed)
+        self.assertTrue(row.endswith(": UNSATISFIED · FAILED"), row)
+        self.assertEqual(printed[printed.index(row) + 1], "  Job: CLOSED, outcome non-satisfying")
+
+    def test_a_parked_job_says_its_state_and_prints_no_ungrounded_command(self):
+        """081 review r2 P: an open Job whose Run was cancelled is PARKED in `status` and the viewer. A snapshot
+        names no instance and cannot prove a replacement is not already pending, so the line states the Job's
+        state alone and prints no command (no placeholder, no possibly stale --expect-run)."""
+        from baton_v12.job_manager import work_views
+        document = self.with_works(self.document())
+        document["works"].append(dict(authority_uuid=UUID, work_id="0000000a-W3", display_id="00K", display_name="Again",
+                                      status="open", phase="active", job_id="job-b"))
+        next(one for one in document["jobs"] if one["job_id"] == "job-b")["cancellation"] = {"shutdown": "complete"}
+        expected = "  Job: PARKED; " + work_views.PARKED_HINT
+        printed = self.status_lines(document)
+        row = next(line for line in printed if line.startswith("Job 00K "))
+        self.assertIn(": PARKED · ", row)
+        self.assertEqual(printed[printed.index(row) + 1:printed.index(row) + 3].count(expected), 1, printed)
+        listed = self.listed(self.snapshot(document)).splitlines()
+        self.assertIn(expected, listed)
+        for mark in ("`", "<", "--", "job replace-run", "job close"):
+            self.assertNotIn(mark, expected)
+
     def test_an_empty_run_list_beside_backlog_jobs_says_runs(self):
         document = self.with_works(dict(self.document(), jobs=[]))
         listed = self.listed(self.snapshot(document))

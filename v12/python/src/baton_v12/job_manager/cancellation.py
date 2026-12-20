@@ -871,6 +871,16 @@ def report(jobs, job_id, *, observed_of, now, facts_of=None):
 CLEANUP_OUTSTANDING = "its cancellation cleanup is outstanding"
 
 
+def cleanup_outstanding(store, job_id, control):
+    """07W: the cancellation report of Run `job_id` while its cleanup is outstanding (shutdown not
+    `complete`), else None -- what `require_cleaned` refuses on, for a caller that waits instead."""
+    from .admission_drain import cancellation_report, observer
+    if fence_of(store, job_id) is None:
+        return None
+    report = cancellation_report(store, job_id, observer(control))
+    return None if report is None or report["shutdown"] == "complete" else report
+
+
 def require_cleaned(store, job_id, control):
     """I141 (owner ruling 2026-12-20): THE ONE GUARD. No receipt or effect that records a terminal
     outcome for a CANCELLED Run -- completion, closure, integration, decline, DONE, finish or archive --
@@ -880,12 +890,9 @@ def require_cleaned(store, job_id, control):
     facts are status's: `projection.cleanup_readers`, with the manager observation of `control`); a Run
     with no cancellation passes. The refusal names
     each leftover's supported commands (`run settle-attempt` for custody, token, capacity, ...) as data."""
-    from .admission_drain import cancellation_report, observer
     from ..worker_manager.integration_retirement import _exit, _refusal
-    if fence_of(store, job_id) is None:
-        return
-    report = cancellation_report(store, job_id, observer(control))
-    if report is None or report["shutdown"] == "complete":
+    report = cleanup_outstanding(store, job_id, control)
+    if report is None:
         return
     left = (report.get("cleanup") or {}).get("leftovers") or []
     exits = [one for item in left for one in item["exits"]]

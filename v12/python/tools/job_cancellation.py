@@ -25,7 +25,7 @@ import sys
 from baton_v12.contracts import ContractRefusal
 from baton_v12.job_manager import (JobStore, cancellation,
                                    submission)
-from baton_v12.worker_manager import ControlStore, boundaries
+from baton_v12.worker_manager import boundaries
 from tools import instance
 
 # W383217 moved this to /2: the answer carries `control`, the Job's admitted
@@ -98,34 +98,32 @@ def execute(command, selector_path, *, job_id, reason=None, clock=None):
     # and control reports and the Run's word all come from THE status read scoped to this Run
     # (`job_status.read`), so `job cancel` can never print `within-bound` beside a `shutdown complete` reason.
     answer = {"schema": SCHEMA, "command": command, "binding": binding, "job_id": job_id, "request": request}
-    answer.update(_read(selector, job_id, clock))
-    with ExitStack() as opened:
-        jobs = opened.enter_context(JobStore.open_readonly(
-            selector["job_store"], authority_uuid=selector["authority_uuid"],
-            incarnation="cancellation-reader", clock=clock))
-        control = opened.enter_context(ControlStore.open_readonly(
-            selector["control_store"], incarnation="cancellation-reader",
-            clock=clock))
-        exits = _owner_exits(jobs, control, answer["cancellation"], configuration, selector_path)
-    if exits:
-        answer["waiting"] = exits
+    answer.update(_read(selector, job_id, clock, configuration, selector_path))
     return answer
 
 
-def _read(selector, job_id, clock):
-    """`cancellation`, `control` and `run` (word, reason) of this Run, from one `job_status.read`."""
+def _read(selector, job_id, clock, configuration, selector_path):
+    """`cancellation`, `control` and `run` (word, reason) of this Run, from one `job_status.read`, and `waiting`
+    (what its unsettled integration targets wait for) when there is any. 07Q: ONE READ, ONE FALLBACK -- the
+    exits come from the same snapshot's stages and cancellation targets, never a second open of the stores,
+    and the request above stands either way, so a store that cannot be read answers UNKNOWN with its reason,
+    never an exception after the cancellation was committed."""
     from tools import job_status
     try:
         document = job_status.read(instance.settings(selector), clock=clock, job_ids=[job_id])
         job = next(one for one in document["jobs"] if one["job_id"] == job_id)
         word, reason = job_status.run_words(document, [job_id])[job_id]
+        exits = _owner_exits(job, configuration, selector_path)
     except Exception as failure:                              # noqa: BLE001 -- the request above stands either way
         why = "this Run's status could not be read: " + str(getattr(failure, "message", failure))
         return {"cancellation": None, "control": None, "run": {"word": "UNKNOWN", "reason": why}}
-    return {"cancellation": job.get("cancellation"), "control": job.get("control"), "run": {"word": word, "reason": reason}}
+    answer = {"cancellation": job.get("cancellation"), "control": job.get("control"), "run": {"word": word, "reason": reason}}
+    if exits:
+        answer["waiting"] = exits
+    return answer
 
 
-def _owner_exits(jobs, control, report, configuration, selector_path):
+def _owner_exits(job, configuration, selector_path):
     """05L-D: what an unsettled direct integration target waits for.
 
     The serving manager settles a cancelled integration itself: it finds the
@@ -134,29 +132,25 @@ def _owner_exits(jobs, control, report, configuration, selector_path):
     work, with the command that asks now and prints what it did, or the one ending that
     stays the owner's: a stopped runtime whose target evidence is kept until
     `attempt end-integration`. Each entry names the exact attempt and a
-    complete command; nothing is performed.
+    complete command; nothing is performed. 07Q: read from this Job's entry in the one status snapshot -- its
+    stages' kinds and its cancellation targets' `runtime` and `cleanup` -- so `waiting` always agrees with the
+    targets printed beside it.
     """
-    import shlex
-    from baton_v12.worker_manager import attempts
+    report = job.get("cancellation")
     if report is None or configuration.get("integration_preparation") is True:
         return []
-    kinds = {row["stage_id"]: row["kind"] for row in submission.stage_rows(jobs)}
+    kinds = {stage["stage_id"]: stage["kind"] for stage in job.get("stages") or ()}
     exits = []
     for target in report["targets"]:
         attempt_id = target["attempt_id"]
         if attempt_id is None or kinds.get(target["stage_id"]) != "integration":
             continue
-        try:
-            row = attempts._require_attempt(control, attempt_id)
-        except ContractRefusal:
-            continue
-        if row["execution_runtime"] == "not-started" or row["cleanup"] in ("complete", "retained"):
+        if target["runtime"] in (None, "not-started") or target["cleanup"] in ("complete", "retained"):
             continue
 
         def command(verb):
-            return command_errors.installed_line(["attempt", verb, "--attempt", shlex.quote(attempt_id),
-                                                  "--instance", shlex.quote(selector_path)])
-        if row["execution_runtime"] in ("quiescent", "destroyed"):
+            return command_errors.command_text(["attempt", verb, "--attempt", attempt_id, "--instance", selector_path])
+        if target["runtime"] in ("quiescent", "destroyed"):
             exits.append({"stage_id": target["stage_id"], "attempt_id": attempt_id, "state": "ending-pending",
                           "waiting_for": "the integration runtime has stopped; the serving manager ends a cancelled "
                                          "integration on its next tick unless its target is held, and the command "

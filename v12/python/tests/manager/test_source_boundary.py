@@ -46,7 +46,7 @@ from baton_v12.worker_manager.source_boundary import (
     check_disk_backed, compose_source_boundary, declared_profile,
     filesystem_of, nominate_source, source_consumption, workspace_capacity)
 
-from . import disk_roots, input_roots
+from . import disk_roots, input_roots, source_scopes
 from . import scratch_fixture  # 05R: execution starts deliver their scratch
 
 ATTEMPT = "attempt-w71917-1"
@@ -1821,7 +1821,7 @@ class OneStatusReader(unittest.TestCase):
         target, or a call through an attribute chain that resolves to one, is a site whatever its spelling."""
         import ast
         here = module.split(".") if package else module.split(".")[:-1]
-        bound, found = {}, []
+        found = []
 
         def absolute(node):
             if not node.level:
@@ -1829,34 +1829,56 @@ class OneStatusReader(unittest.TestCase):
             base = here[:len(here) - (node.level - 1)] if node.level - 1 <= len(here) else []
             return ".".join(base + ([node.module] if node.module else []))
 
-        def resolved(expression):
-            if isinstance(expression, ast.Name):
-                return bound.get(expression.id, expression.id)
-            if isinstance(expression, ast.Attribute):
-                owner = resolved(expression.value)
-                return owner and owner + "." + expression.attr
-            return None
-        tree = ast.parse(text)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for one in node.names:
-                    bound[one.asname or one.name.split(".")[0]] = one.name if one.asname else one.name.split(".")[0]
-            elif isinstance(node, ast.ImportFrom):
-                source = absolute(node)
-                for one in node.names:
-                    bound[one.asname or one.name] = source + "." + one.name
-                    if source + "." + one.name in cls.TARGETS:
-                        found.append((node.lineno, "import " + source + "." + one.name))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                target = resolved(node.func)
-                # A name bound nowhere in this text (a fragment) is read as the module it spells.
-                loose = (node.func.attr == "status" and isinstance(node.func.value, ast.Name)
-                         and node.func.value.id not in bound and node.func.value.id in ("reading", "projection", "job_manager"))
-                if target in cls.TARGETS or loose or node.func.attr in ("read_status", "_read_status"):
-                    found.append((node.lineno, "call " + (target or "?." + node.func.attr)))
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_Observing":
-                found.append((node.lineno, "_Observing"))
+        def own(scope):
+            """The nodes of `scope`'s own body (the shared `source_scopes` walk), and the parts of each nested scope
+            Python evaluates here: its decorators, defaults and bases."""
+            nodes = list(source_scopes.scope_nodes(scope))
+            for nested in [node for node in nodes if isinstance(node, source_scopes.SCOPES)]:
+                body = nested.body if isinstance(nested.body, list) else [nested.body]
+                nodes.extend(piece for child in ast.iter_child_nodes(nested) if all(child is not one for one in body) for piece in ast.walk(child))
+            return nodes
+
+        def scan(scope, outer):
+            # 07Q: ONE BINDING PER SCOPE, as Python binds an import: a function's `import x as api` names `api` in
+            # that function (and the scopes nested in it) only, so two functions importing different modules
+            # `as api` never hide each other's calls. A class body's names are not seen by its methods.
+            bound, nodes = {}, own(scope)
+            chain = [bound] + outer
+            inner = outer if isinstance(scope, ast.ClassDef) else chain
+
+            def lookup(name):
+                return next((one[name] for one in chain if name in one), None)
+
+            def resolved(expression):
+                if isinstance(expression, ast.Name):
+                    return lookup(expression.id) or expression.id
+                if isinstance(expression, ast.Attribute):
+                    owner = resolved(expression.value)
+                    return owner and owner + "." + expression.attr
+                return None
+            for node in nodes:
+                if isinstance(node, ast.Import):
+                    for one in node.names:
+                        bound[one.asname or one.name.split(".")[0]] = one.name if one.asname else one.name.split(".")[0]
+                elif isinstance(node, ast.ImportFrom):
+                    source = absolute(node)
+                    for one in node.names:
+                        bound[one.asname or one.name] = source + "." + one.name
+                        if source + "." + one.name in cls.TARGETS:
+                            found.append((node.lineno, "import " + source + "." + one.name))
+            for node in nodes:
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    target = resolved(node.func)
+                    # A name bound nowhere in this text (a fragment) is read as the module it spells.
+                    loose = (node.func.attr == "status" and isinstance(node.func.value, ast.Name)
+                             and lookup(node.func.value.id) is None and node.func.value.id in ("reading", "projection", "job_manager"))
+                    if target in cls.TARGETS or loose or node.func.attr in ("read_status", "_read_status"):
+                        found.append((node.lineno, "call " + (target or "?." + node.func.attr)))
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_Observing":
+                    found.append((node.lineno, "_Observing"))
+                if isinstance(node, source_scopes.SCOPES):
+                    scan(node, inner)
+        scan(ast.parse(text), [])
         return found
 
     def scan(self):
@@ -1905,9 +1927,416 @@ class OneStatusReader(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertFalse(self.sites(text, *where), text)
 
+    def test_the_scan_binds_an_import_in_its_own_scope(self):
+        """07Q: as Python binds names -- per function, and a class body's names unseen by its methods -- with the
+        real modules: `projection.status` composes status, `request_acceptance.status` does not."""
+        job_manager = ("baton_v12.job_manager.example", False)
+        siblings = ("def a():\n    from . import projection as api\n    return api.status(jobs, ops, observed_at=now)\n"
+                    "def b():\n    from . import request_acceptance as api\n    return api.status(jobs, request)\n")
+        self.assertEqual(self.sites(siblings, *job_manager), [(3, "call baton_v12.job_manager.projection.status")])
+        in_class = ("from . import projection as api\nclass C:\n    from . import request_acceptance as api\n"
+                    "    def m(self):\n        return api.status(jobs, ops, observed_at=now)\n")
+        self.assertEqual(self.sites(in_class, *job_manager), [(5, "call baton_v12.job_manager.projection.status")])
+        nested = ("def a():\n    from . import projection as api\n    async def b():\n        return api.status(jobs, ops, observed_at=now)\n"
+                  "    return b\ndef c():\n    return api.status(jobs, request)\n")
+        self.assertEqual(self.sites(nested, *job_manager), [(4, "call baton_v12.job_manager.projection.status")])
+
     def test_the_scan_resolves_a_real_package_relative_reader(self):
         """The r4 review's repro, as a file of the real tree would hold it."""
         relative = os.path.join("src", "baton_v12", "worker_manager", "example.py")
         self.assertEqual(self.module_of(relative), ("baton_v12.worker_manager.example", False))
         self.assertEqual(self.sites("from ..job_manager import read_status\nread_status(store)", *self.module_of(relative)),
                          [(1, "import baton_v12.job_manager.read_status")])
+
+
+class NoHandBuiltCommandText(unittest.TestCase):
+    """07Z (owner, release 14.2): a command an operator is told to run is an argv rendered by THE ONE renderer --
+    `baton_v12.command_line` (`text`, `own`), through `tools.command_errors` (`command_text`, `named`, `shown`,
+    `installed_argv`) and `tools.pool.template` -- never text assembled by hand, and no release operator is ever
+    handed a `just` line: `instance.lifecycle_argv` decides a lifecycle command by channel, and only named dev-only
+    recipes print one.
+
+    In `src/` and `tools/` this finds, by AST and per enclosing function: a non-docstring string holding a `just`
+    command -- `just --justfile` or `just` before a recipe of a v12 or root justfile -- (JUST); a call of
+    `instance_name.command`/`recipe_argv` (RECIPE); any use of the pre-quoted `installed_line` (RAW); an instance's
+    own command path joined to words by `+` (CONCAT, `x["command"] + " verb ..."`); a string spelling an installed
+    command with words (LITERAL) unless it is a parser's own name (a `prog=` argument, a `prog` parameter's default
+    or `PROG = ...`); and a string ending in a `--flag ` that `+` or an f-string completes with a value (FLAG).
+
+    JUST/RECIPE/RAW sites are allowed per function, each with why. CONCAT has none. LITERAL and FLAG sites that
+    predate this rule (owner ruling 2026-12-20: their migration is Job 082) are PINNED one by one by file,
+    enclosing function and the sha256 of the whole command expression holding the string (the outermost `+` chain
+    or f-string, its literal suffixes too; review r2): a new one fails, a changed one fails (the old pin goes
+    stale and the new string is unpinned), and a removed one must be dropped from PINNED (a stale pin fails)."""
+
+    ROOT = HostGitIsTheOnlyGitSpawner.ROOT
+    JUST = {
+        ("src/baton_v12/authority/store.py", ""): "SOURCE_DEPLOY: the dev-only `deploy` recipe, printed only on a source "
+                                                  "run ('from a Baton source checkout'); this package knows no checkout",
+        ("tools/bootstrap.py", ""): "DEPLOYED_JUSTFILE: the text of a dev instance's own justfile",
+        ("tools/instance_name.py", "promote"): "the retired dev recipe `just promote`, refused by name",
+        ("tools/instance_name.py", "main"): "help of the dev `bootstrap` recipe's helper",
+    }
+    RECIPE = {
+        ("tools/instance.py", "lifecycle_argv"): "THE channel decision: a dev instance keeps its own justfile",
+        ("tools/stack.py", "_lifecycle"): "a source run with no installed instance: the checkout's dev recipe",
+        ("tools/bootstrap.py", "_unusable_runtime"): "`build`, dev-only: printed only when not frozen",
+        ("tools/bootstrap.py", "prepare"): "a checkout deployment (no selector): the checkout's dev `start`",
+        ("tools/environment.py", "_just"): "`setup` and the environment recipes, dev-only",
+        ("tools/release.py", "_just"): "`build`/`release`/`deploy`, the dev-only release recipes",
+    }
+    RAW = {
+        ("tools/job_status.py", "installed_for"): "the `installed` renderer handed to src owners (pre-quoted words)",
+        ("tools/owner_settlement.py", "_installed"): "the `installed` renderer handed to src owners (pre-quoted words)",
+        ("tools/instance_name.py", "form"): "the fixed-form table, whose Blanks print bare by design (061)",
+    }
+    # PINNED: `PINNED_COMMAND_TEXT` below this class -- (kind, file, enclosing function, sha256[:16] of the string),
+    # the pre-existing hand-built forms, Job 082's list.
+
+    @classmethod
+    def recipes(cls):
+        """Every recipe name of the root and v12 justfiles."""
+        import re
+        found = set()
+        for place in ("../../justfile", "../justfile", "justfile"):
+            path = os.path.join(cls.ROOT, place)
+            if os.path.isfile(path):
+                with open(path, encoding="utf-8") as handle:
+                    found |= set(re.findall(r"(?m)^@?([a-z][a-z0-9-]*)\b[^:\n]*:(?!=)", handle.read()))
+        return found
+
+    @staticmethod
+    def sites(text, recipes=("start", "stop", "status", "build", "deploy", "setup")):
+        """Every (kind, enclosing function, line, sha256[:16] of the whole command expression or '') in `text`."""
+        import ast
+        import hashlib
+        import re
+        just = re.compile(r"\bjust\s+(?:--justfile\b|(?:" + "|".join(sorted(map(re.escape, recipes))) + r")\b)")
+        installed = re.compile(r"baton-v12-stack\s+[a-z]")
+        flag = re.compile(r"(?:^|[\s`(])--[a-z][\w-]*[ =]$")
+        tree = ast.parse(text)
+        docstrings = {id(node.body[0].value) for node in ast.walk(tree)
+                      if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                      and node.body and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant)}
+        parsers = set()
+        for node in ast.walk(tree):
+            held = []
+            if isinstance(node, ast.Call):
+                held = [one.value for one in node.keywords if one.arg == "prog"]
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                named = node.args.args[len(node.args.args) - len(node.args.defaults):] + node.args.kwonlyargs
+                given = node.args.defaults + node.args.kw_defaults
+                held = [value for arg, value in zip(named, given) if arg.arg == "prog" and value is not None]
+            elif isinstance(node, ast.Assign) and any(isinstance(one, ast.Name) and one.id == "PROG" for one in node.targets):
+                held = [node.value]
+            parsers |= {id(one) for value in held for one in ast.walk(value)}
+        digest = lambda value: hashlib.sha256(value.encode()).hexdigest()[:16]  # noqa: E731
+        found = []
+
+        def tail(expression):
+            while isinstance(expression, ast.BinOp) and isinstance(expression.op, ast.Add):
+                expression = expression.right
+            return expression
+
+        def visit(node, where, outer=None):
+            for child in ast.iter_child_nodes(node):
+                inside = where
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    inside = (where + "." if where else "") + child.name
+                # (review r2, C-e) a pin covers the WHOLE command expression -- the outermost `+` chain or f-string
+                # holding the string, its literal suffixes too -- so no part of it changes unnoticed.
+                joined = isinstance(child, ast.JoinedStr) or (isinstance(child, ast.BinOp) and isinstance(child.op, ast.Add))
+                within = (outer or child) if joined else outer if isinstance(child, (ast.Constant, ast.FormattedValue)) else None
+                whole = lambda: digest(ast.unparse(within or child))  # noqa: E731
+                if isinstance(child, ast.Constant) and type(child.value) is str and id(child) not in docstrings:
+                    if just.search(child.value):
+                        found.append(("JUST", where, child.lineno, ""))
+                    if installed.search(child.value) and id(child) not in parsers:
+                        found.append(("LITERAL", where, child.lineno, whole()))
+                if isinstance(child, (ast.Attribute, ast.Name)) and getattr(child, "attr", getattr(child, "id", None)) == "installed_line":
+                    found.append(("RAW", where, child.lineno, ""))
+                if isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute) \
+                        and child.func.attr in ("command", "recipe_argv") \
+                        and isinstance(child.func.value, ast.Name) and child.func.value.id == "instance_name":
+                    found.append(("RECIPE", where, child.lineno, ""))
+                if isinstance(child, ast.BinOp) and isinstance(child.op, ast.Add):
+                    if isinstance(child.left, ast.Subscript) and isinstance(child.left.slice, ast.Constant) \
+                            and child.left.slice.value == "command":
+                        found.append(("CONCAT", where, child.lineno, ""))
+                    left = tail(child.left)
+                    if isinstance(left, ast.Constant) and type(left.value) is str and flag.search(left.value) \
+                            and not isinstance(child.right, ast.Constant):
+                        found.append(("FLAG", where, child.lineno, whole()))
+                if isinstance(child, ast.JoinedStr):
+                    for before, after in zip(child.values, child.values[1:]):
+                        if isinstance(before, ast.Constant) and flag.search(before.value) and isinstance(after, ast.FormattedValue):
+                            found.append(("FLAG", where, child.lineno, whole()))
+                visit(child, inside, within)
+        visit(tree, "")
+        return found
+
+    def scan(self):
+        found, recipes = [], self.recipes()
+        for top in ("src", "tools"):
+            for directory, _subdirectories, names in os.walk(os.path.join(self.ROOT, top)):
+                for name in sorted(names):
+                    if name.endswith(".py"):
+                        place = os.path.join(directory, name)
+                        relative = os.path.relpath(place, self.ROOT)
+                        with open(place, encoding="utf-8") as handle:
+                            found += [(kind, relative, where, line, held)
+                                      for kind, where, line, held in self.sites(handle.read(), recipes)]
+        return found
+
+    def test_every_printed_command_is_rendered_from_an_argv(self):
+        from collections import Counter
+        found = self.scan()
+        allowed = {"JUST": self.JUST, "RECIPE": self.RECIPE, "RAW": self.RAW, "CONCAT": {}}
+        hand = [one for one in found if one[0] in allowed and (one[1], one[2]) not in allowed[one[0]]]
+        self.assertEqual(hand, [], "render the argv: command_errors.command_text/shown(words) (installed command), "
+                                   "baton_v12.command_line.text/own (src, an instance's own command), "
+                                   "instance.lifecycle_argv (start/stop/status), exits carried as data")
+        for table in (self.JUST, self.RECIPE, self.RAW):
+            for key in table:
+                with self.subTest(stale=key):
+                    self.assertTrue(any((one[1], one[2]) == key for one in found), "an allowed site no longer exists")
+        held = Counter((kind, relative, where, digest) for kind, relative, where, _line, digest in found
+                       if kind in ("LITERAL", "FLAG"))
+        pinned = Counter(PINNED_COMMAND_TEXT)
+        lines = {(kind, relative, where, digest): line for kind, relative, where, line, digest in found}
+        self.assertEqual(sorted((key, lines[key]) for key in held - pinned), [],
+                         "a new hand-built command: build it from an argv (command_errors.shown / command_line.text)")
+        self.assertEqual(sorted(pinned - held), [], "a stale pin: its string changed or is gone; drop it from PINNED")
+
+    def test_the_scan_finds_every_kind(self):
+        for text, kind in (('x = "run `just --justfile /j status`"', "JUST"), ('x = "just stop"', "JUST"),
+                           ('x = "run just --justfile /j status"', "JUST"), ('x = "then run just start here"', "JUST"),
+                           ('x = "restart (`just stop`, then `just start`)"', "JUST"),
+                           ("instance_name.command(['build'])", "RECIPE"),
+                           ("command_errors.installed_line(['status'])", "RAW"), ("f = installed or installed_line", "RAW"),
+                           ('x = places["command"] + " pool refresh --instance " + y', "CONCAT"),
+                           ('x = "fix: baton-v12-stack job cancel J --run R"', "LITERAL"),
+                           ('print("baton-v12-stack status")', "LITERAL"), ('NAME = "baton-v12-stack pool"', "LITERAL"),
+                           ("x = 'pool install-images --request-id ' + request + ' --state ' + state", "FLAG"),
+                           ('x = f"job cancel {job} --run {run}"', "FLAG")):
+            with self.subTest(text=text):
+                self.assertIn(kind, [one[0] for one in self.sites(text)])
+        for text in ('"""Run `just start` (a docstring)."""', 'x = "it should just work"', 'x = "just a moment"',
+                     'parser = argparse.ArgumentParser(prog="baton-v12-stack pool")', 'PROG = "baton-v12-stack account"',
+                     'def main(argv, prog="baton-v12-stack attempt logs"): pass',
+                     'run(prog=prog or "baton-v12-stack job create")',
+                     "command_errors.command_text(['status'])", 'x = "Run exactly as shown: " + one["command"]',
+                     "shlex.join([places['command'], 'pool'])", 'x = "--instance " + "fixed"'):
+            with self.subTest(text=text):
+                self.assertEqual(self.sites(text), [])
+        a, b = (self.sites('def f():\n    return "fix: baton-v12-stack job cancel ' + one + '"') for one in ("J", "K"))
+        self.assertNotEqual(a, b, "a pin is by content: a replaced literal is a new one")
+        # (review r2, C-e) the whole expression: a changed literal suffix or operand changes the pin too.
+        shape = 'def f(d):\n    return "baton-v12-stack job candidate " + (d if d else "J") + %r'
+        a, b = (self.sites(shape % one) for one in (" --diff <file>", " --json"))
+        self.assertNotEqual(a, b, "a changed suffix of a pinned command is a new one")
+        a, b = (self.sites('def f(r, s):\n    return "install-images --request-id " + r + %s' % one)
+                for one in ('" --state " + s', '" --context " + s'))
+        self.assertNotEqual(a, b, "a changed suffix of a pinned FLAG command is a new one")
+        a, b = (self.sites('def f(r, s):\n    return f"job cancel {r} --run {s}%s"' % one) for one in ("", " --force"))
+        self.assertNotEqual(a, b)
+
+
+# 07Z, owner ruling 2026-12-20: each pre-existing hand-built command string, by its whole expression, deferred to
+# Job 082 (see the class). Every string is as the release before 07Z has it; two whole expressions are 07Z's own rewrites of the
+# message around one (cost_tier.no_choice_fix "--tier ", pool_apply._add_worker "--worker ": prose naming a flag).
+PINNED_COMMAND_TEXT = [
+    ('FLAG', 'src/baton_v12/authority/run_selection.py', 'complete_withdrawal.act', '6513f4ee2f109ff7'),
+    ('FLAG', 'src/baton_v12/authority/run_selection.py', 'complete_withdrawal.act', '6513f4ee2f109ff7'),
+    ('FLAG', 'src/baton_v12/integration/git_profile.py', 'merge_tree_vector', '8dc71bcbc998cafd'),
+    ('FLAG', 'src/baton_v12/job_manager/correction_hold.py', 'commands', '13274405936091ec'),
+    ('FLAG', 'src/baton_v12/job_manager/correction_hold.py', 'commands', '7001c618346c7f81'),
+    ('FLAG', 'src/baton_v12/job_manager/correction_hold.py', 'commands', 'd772e40f13c141a8'),
+    ('FLAG', 'src/baton_v12/job_manager/cost_tier.py', 'check_fit', '2a5e32dae60c944b'),
+    ('FLAG', 'src/baton_v12/job_manager/cost_tier.py', 'check_fit', 'de5bf2e02a0e1caa'),
+    ('FLAG', 'src/baton_v12/job_manager/cost_tier.py', 'empty_cause', 'a75fa1bee580a081'),
+    ('FLAG', 'src/baton_v12/job_manager/cost_tier.py', 'no_choice_fix', 'ac83da430618fb2c'),
+    ('FLAG', 'src/baton_v12/job_manager/cost_tier.py', 'nomination_exits', 'a963cdb28de23b50'),
+    ('FLAG', 'src/baton_v12/job_manager/cost_tier.py', 'replayed_owner_tier', '88c4413d4687b043'),
+    ('FLAG', 'src/baton_v12/job_manager/cost_tier.py', 'replayed_owner_tier', '88c4413d4687b043'),
+    ('FLAG', 'src/baton_v12/job_manager/creation.py', '_fitting_templates', 'b22fdad08c999687'),
+    ('FLAG', 'src/baton_v12/job_manager/creation.py', '_own_work_changed', '32344e91d5078cbc'),
+    ('FLAG', 'src/baton_v12/job_manager/creation.py', '_own_work_changed', '32344e91d5078cbc'),
+    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', '_require_open', '13446e766bd3c9d8'),
+    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', '_require_open', '499440e32085c29f'),
+    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', '_require_open', '499440e32085c29f'),
+    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', '_target', '0786ac0f0425408f'),
+    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', '_target', '0786ac0f0425408f'),
+    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', '_target', '1f40807912ae849d'),
+    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', '_target', '4e39000430ce93a3'),
+    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'add_phase.perform', 'd6fb007596f690d6'),
+    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'add_phase.perform', 'd6fb007596f690d6'),
+    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'close_run', '21967f492c011aac'),
+    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'close_run', 'b9bd379aa2e732fb'),
+    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'close_run.perform', '0cc601782dd5fc11'),
+    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'close_run.perform', '0cc601782dd5fc11'),
+    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'finish.conflict', '7100e43b956d5aa7'),
+    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'require_no_open_phase', '950824a4916d7829'),
+    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'require_no_open_phase', '950824a4916d7829'),
+    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'start_phase', '499440e32085c29f'),
+    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'start_phase', '499440e32085c29f'),
+    ('FLAG', 'src/baton_v12/job_manager/manual.py', 'add_phase', 'ec20609997a52f40'),
+    ('FLAG', 'src/baton_v12/job_manager/owner_closure.py', 'close', '19f4032722108fb0'),
+    ('FLAG', 'src/baton_v12/job_manager/owner_settlement.py', '_refuse_recovery_required', '70388cd13e94af3c'),
+    ('FLAG', 'src/baton_v12/job_manager/publication_execution.py', 'deliver_review_item', '813ca6fc596cdc2f'),
+    ('FLAG', 'src/baton_v12/job_manager/publication_execution.py', 'deliver_review_item', '813ca6fc596cdc2f'),
+    ('FLAG', 'src/baton_v12/job_manager/run_replacement.py', '_command', '29805e7933defab0'),
+    ('FLAG', 'src/baton_v12/job_manager/run_replacement.py', '_command', '29805e7933defab0'),
+    ('FLAG', 'src/baton_v12/job_manager/run_replacement.py', 'acceptance', '4ef8c9ae5f5f53ce'),
+    ('FLAG', 'src/baton_v12/job_manager/run_replacement.py', 'reported', '16772575422b9520'),
+    ('FLAG', 'src/baton_v12/job_manager/run_replacement.py', 'reported', '8808a10a23f4ba47'),
+    ('FLAG', 'src/baton_v12/job_manager/run_replacement.py', 'reported', 'a0f2af9e16fa4712'),
+    ('FLAG', 'src/baton_v12/job_manager/run_replacement.py', 'reported', 'a0f2af9e16fa4712'),
+    ('FLAG', 'src/baton_v12/job_manager/run_replacement.py', 'withdraw.act', '3f1315ba40d9bbe6'),
+    ('FLAG', 'src/baton_v12/job_manager/scheduler.py', '_reassign_fix', '52367e6efd58ff5d'),
+    ('FLAG', 'src/baton_v12/job_manager/scheduler.py', '_reassign_fix', '52367e6efd58ff5d'),
+    ('FLAG', 'src/baton_v12/worker_manager/intake.py', 'settle_ended_attempt', 'e2e0af96835b01e4'),
+    ('FLAG', 'src/baton_v12/worker_manager/integration_retirement.py', '_resolve_step', 'ddd79162edc84b57'),
+    ('FLAG', 'src/baton_v12/worker_manager/integration_retirement.py', 'remediation', '0510fd377a1aa91f'),
+    ('FLAG', 'src/baton_v12/worker_manager/review_cycles.py', '_cleaned_review', '2c921321b82bd2fc'),
+    ('FLAG', 'src/baton_v12/worker_manager/review_cycles.py', '_cleaned_review', '5347b0e91ef490d2'),
+    ('FLAG', 'src/baton_v12/worker_manager/review_cycles.py', '_cleaned_review', '5347b0e91ef490d2'),
+    ('FLAG', 'src/baton_v12/worker_manager/writer_trust.py', '_properties', '5c1696abceece38f'),
+    ('FLAG', 'src/baton_v12/worker_response.py', 'preflight_instruction', '2a2c96156b5c0755'),
+    ('FLAG', 'tools/account_command.py', 'Context._root', '52e7e9aefd4064e2'),
+    ('FLAG', 'tools/attempt_logs_command.py', '_follow', 'dadd895a1f251f46'),
+    ('FLAG', 'tools/cli_renames.py', 'former_request', '2644506ff9ed89f8'),
+    ('FLAG', 'tools/host_phase.py', '_threads', '2bcff43f70d91b92'),
+    ('FLAG', 'tools/host_phase.py', '_threads', '2bcff43f70d91b92'),
+    ('FLAG', 'tools/host_phase.py', 'main', 'a38060434094e3a3'),
+    ('FLAG', 'tools/instance_name.py', '_folder', '281214bf56a52128'),
+    ('FLAG', 'tools/instance_name.py', '_folder', 'dab34c08c0fb48d5'),
+    ('FLAG', 'tools/integration_worker.py', 'ManagedPreparation.clean_up', 'ed6ace25ae1f0c2a'),
+    ('FLAG', 'tools/job_capture_command.py', 'read_file', '975976b5b644f030'),
+    ('FLAG', 'tools/job_capture_command.py', 'select_project', '949bba3530ed5cf1'),
+    ('FLAG', 'tools/job_command.py', '_job_closure_refusal', '413fd6e7826d1a66'),
+    ('FLAG', 'tools/job_command.py', 'cited_job', '5713d570fb760499'),
+    ('FLAG', 'tools/job_finish.py', '_candidate', '6e25cb77bfd29ff8'),
+    ('FLAG', 'tools/job_finish.py', '_candidate', 'd54f56602bbe6592'),
+    ('FLAG', 'tools/job_finish.py', '_finish_open', 'e263ab0b5972a054'),
+    ('FLAG', 'tools/job_finish.py', 'repositories', 'c6d360cad28170e9'),
+    ('FLAG', 'tools/job_observation.py', 'decision_actions', '15f75e6de7d35b65'),
+    ('FLAG', 'tools/job_observation.py', 'decision_actions', '15f75e6de7d35b65'),
+    ('FLAG', 'tools/job_observation.py', 'decision_actions', '1d776d65e90010a6'),
+    ('FLAG', 'tools/job_observation.py', 'decision_actions', '2823dedbff83a300'),
+    ('FLAG', 'tools/job_observation.py', 'decision_actions', '2823dedbff83a300'),
+    ('FLAG', 'tools/job_observation.py', 'decision_actions', '2e5df0c9e836a129'),
+    ('FLAG', 'tools/job_observation.py', 'decision_actions', '2e5df0c9e836a129'),
+    ('FLAG', 'tools/job_observation.py', 'decision_actions', '2e5df0c9e836a129'),
+    ('FLAG', 'tools/job_observation.py', 'decision_actions', '63d28bb988b1e456'),
+    ('FLAG', 'tools/job_observation.py', 'decision_actions', '88013fb8b1533707'),
+    ('FLAG', 'tools/job_observation.py', 'decision_actions', '88013fb8b1533707'),
+    ('FLAG', 'tools/job_observation.py', 'decision_actions', 'c9b16186edb3de82'),
+    ('FLAG', 'tools/job_observation.py', 'decision_actions', 'c9b16186edb3de82'),
+    ('FLAG', 'tools/job_observation.py', 'decision_actions', 'df2e0990dcb64e60'),
+    ('FLAG', 'tools/job_observation.py', 'decision_actions', 'fe730edc97cc0778'),
+    ('FLAG', 'tools/job_observation.py', 'decision_actions', 'fe730edc97cc0778'),
+    ('FLAG', 'tools/job_observation.py', 'decision_actions.review_replacement', '12c0e04e3fc6d246'),
+    ('FLAG', 'tools/job_observation.py', 'recovery_actions', '682cc4ae33a967b8'),
+    ('FLAG', 'tools/job_observation.py', 'recovery_actions', '682cc4ae33a967b8'),
+    ('FLAG', 'tools/job_observation.py', 'recovery_actions', '682cc4ae33a967b8'),
+    ('FLAG', 'tools/job_observation.py', 'recovery_actions', 'ad4ccf17950b1c69'),
+    ('FLAG', 'tools/job_observation.py', 'recovery_actions', 'b9602df523e20306'),
+    ('FLAG', 'tools/job_observation.py', 'recovery_actions', 'b9602df523e20306'),
+    ('FLAG', 'tools/job_observation.py', 'recovery_actions', 'f2e4b0ef736b1a44'),
+    ('FLAG', 'tools/job_observation.py', 'recovery_actions', 'ff58b0c2b9485818'),
+    ('FLAG', 'tools/job_observation.py', 'run_actions', '6fe8a7843e50dc7b'),
+    ('FLAG', 'tools/job_observation.py', 'run_actions', '6fe8a7843e50dc7b'),
+    ('FLAG', 'tools/job_observation.py', 'run_actions', 'c0b7c1d96d1bfb95'),
+    ('FLAG', 'tools/manual_job.py', '_owner_actor', 'af52a7f2d0855fa8'),
+    ('FLAG', 'tools/manual_job.py', 'main', '207d20da7ff45a3f'),
+    ('FLAG', 'tools/manual_job.py', 'main', '207d20da7ff45a3f'),
+    ('FLAG', 'tools/pool_apply.py', '_add_worker', '49f4b555fac97642'),
+    ('FLAG', 'tools/pool_apply.py', '_add_worker', '5d269cf5561cc9d7'),
+    ('FLAG', 'tools/pool_apply.py', '_add_worker', '7437ba776f0051dc'),
+    ('FLAG', 'tools/release.py', '_main_checks', '2a34db12692a901b'),
+    ('FLAG', 'tools/release.py', '_worker_images', '6596d21f8d4c19c6'),
+    ('FLAG', 'tools/release.py', 'record_evidence', 'd43e7d213df7d203'),
+    ('FLAG', 'tools/replace_run.py', 'live_reason', 'b464b052ac699144'),
+    ('FLAG', 'tools/replace_run.py', 'live_reason', 'b464b052ac699144'),
+    ('FLAG', 'tools/repository_update.py', 'update', '0dd56d70e568c723'),
+    ('FLAG', 'tools/stage_execution.py', 'StageComposition.correction_exit_for', 'a02a51305de86143'),
+    ('FLAG', 'tools/stage_execution.py', 'StageComposition.correction_exit_for', 'a02a51305de86143'),
+    ('FLAG', 'tools/stage_execution.py', 'StageDeployment.line_for', '2ffce4401b16c5fe'),
+    ('FLAG', 'tools/stage_execution.py', 'StageDeployment.line_for', '2ffce4401b16c5fe'),
+    ('FLAG', 'tools/stage_execution.py', 'StageDeployment.line_for', 'd27c7f36ca66511f'),
+    ('FLAG', 'tools/stage_execution.py', 'StageDeployment.line_for', 'd27c7f36ca66511f'),
+    ('FLAG', 'tools/stage_execution.py', 'StageDeployment.line_for', 'ecc99017dad0455a'),
+    ('FLAG', 'tools/stopped_settlement.py', '_removal_plan', '1b06f966cf784cf9'),
+    ('FLAG', 'tools/stopped_settlement.py', '_removal_plan', '1b06f966cf784cf9'),
+    ('FLAG', 'tools/stopped_settlement.py', 'remove', '8c00e87ed0d1fbda'),
+    ('FLAG', 'tools/stopped_settlement.py', 'remove', '8c00e87ed0d1fbda'),
+    ('FLAG', 'tools/stopped_settlement.py', 'remove', 'ca867b4bcc2fa5f0'),
+    ('FLAG', 'tools/stopped_settlement.py', 'remove', 'ca867b4bcc2fa5f0'),
+    ('FLAG', 'tools/work_annotations.py', '_check_progress', 'b7a0734d160993b8'),
+    ('FLAG', 'tools/work_command.py', '_resolve', 'b7a5cf534c8a973c'),
+    ('FLAG', 'tools/work_command.py', 'main', '0fdc9b4dcc3b1786'),
+    ('FLAG', 'tools/work_command.py', 'main', 'ebea8cfff1ef0d75'),
+    ('FLAG', 'tools/worker_image_install.py', 'install', '5795d8f5ca93a202'),
+    ('FLAG', 'tools/worker_image_install.py', 'install', '5795d8f5ca93a202'),
+    ('LITERAL', 'src/baton_v12/authority/job_archive.py', '', '2c4c0746bde24706'),
+    ('LITERAL', 'src/baton_v12/authority/job_archive.py', '', '5b8c6f67b15f58a8'),
+    ('LITERAL', 'src/baton_v12/authority/job_archive.py', '', 'b544205e92b37a42'),
+    ('LITERAL', 'src/baton_v12/authority/job_archive.py', '', 'ce300a72c90adf9c'),
+    ('LITERAL', 'src/baton_v12/authority/job_archive.py', '', 'd758d789e3508f82'),
+    ('LITERAL', 'src/baton_v12/authority/objective_revision.py', '', '5b8c6f67b15f58a8'),
+    ('LITERAL', 'src/baton_v12/authority/objective_revision.py', '', '796d3060cc4dfe57'),
+    ('LITERAL', 'src/baton_v12/authority/objective_revision.py', '', 'c6efbbe368aed93a'),
+    ('LITERAL', 'src/baton_v12/job_manager/creation.py', '_own_work_changed', '76c98168df36e618'),
+    ('LITERAL', 'src/baton_v12/job_manager/creation.py', '_own_work_changed', 'de47f9d972ba6900'),
+    ('LITERAL', 'src/baton_v12/job_manager/creation.py', '_relabel_sentence', 'fb6bc02ae62c997c'),
+    ('LITERAL', 'src/baton_v12/job_manager/creation.py', '_unrelated_after_reservation', 'e6d4755470b2b276'),
+    ('LITERAL', 'src/baton_v12/job_manager/host_phases.py', '_target', '4e39000430ce93a3'),
+    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', '0248d840a825c77f'),
+    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', '2c4c0746bde24706'),
+    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', '41ca1f809c468fff'),
+    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', '5b8c6f67b15f58a8'),
+    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', '62d5122030610843'),
+    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', '6641d207453d7c1b'),
+    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', '97637ab107a04dab'),
+    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', '9b4bee60f2c4dc7d'),
+    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', 'ac19c98e5dd4a186'),
+    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', 'b544205e92b37a42'),
+    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', 'b73414e6e184ba23'),
+    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', 'd11d1cec30511ddf'),
+    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', 'd758d789e3508f82'),
+    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', 'ee9d66da4bdd02db'),
+    ('LITERAL', 'src/baton_v12/job_manager/run_replacement.py', 'require_unfenced', 'ef0f63e914d302b7'),
+    ('LITERAL', 'src/baton_v12/job_manager/store.py', 'JobStore._validate', '5e5a3f86ca61263e'),
+    ('LITERAL', 'src/baton_v12/worker_manager/attempts.py', '_settled', '49034072eb2c8fb3'),
+    ('LITERAL', 'src/baton_v12/worker_manager/integration_retirement.py', '_resolve_step', 'ddd79162edc84b57'),
+    ('LITERAL', 'src/baton_v12/worker_manager/integration_retirement.py', 'remediation', '0510fd377a1aa91f'),
+    ('LITERAL', 'src/baton_v12/worker_manager/provider_context.py', '', '7729b25359ed497f'),
+    ('LITERAL', 'src/baton_v12/worker_manager/provider_context.py', '_verdict_attachments', '3536cb6e59045509'),
+    ('LITERAL', 'src/baton_v12/worker_manager/review_response.py', 'refuse', '9876c457bbf2d715'),
+    ('LITERAL', 'tools/attempt_diagnostics.py', '', 'df38a0a31b36cb1e'),
+    ('LITERAL', 'tools/broker_custody.py', 'custody_faults', 'd8f358e1a8910113'),
+    ('LITERAL', 'tools/credential_broker.py', 'HttpRefresher.__call__', '3ca86ac9295ea2cc'),
+    ('LITERAL', 'tools/host_phase.py', '_threads', '2bcff43f70d91b92'),
+    ('LITERAL', 'tools/host_phase.py', 'main', 'a38060434094e3a3'),
+    ('LITERAL', 'tools/item_selector.py', 'job', '20854e6349c5d203'),
+    ('LITERAL', 'tools/item_selector.py', 'job', '7ee26e339478de4c'),
+    ('LITERAL', 'tools/item_selector.py', 'job', '8bc47a5ef0bcd79e'),
+    ('LITERAL', 'tools/item_selector.py', 'run', '6562234640a6afd5'),
+    ('LITERAL', 'tools/job_archive_command.py', 'main', '007f6b6c69c804e8'),
+    ('LITERAL', 'tools/job_archive_command.py', 'retired', 'fd4955fd2132a3bb'),
+    ('LITERAL', 'tools/job_capture_command.py', '', '3121ba309bb7c1b5'),
+    ('LITERAL', 'tools/job_capture_command.py', '', '87597f6446c19f61'),
+    ('LITERAL', 'tools/job_capture_command.py', '', 'c7e4b812a9a9bde2'),
+    ('LITERAL', 'tools/job_capture_command.py', '', 'e8df5a578add2ad5'),
+    ('LITERAL', 'tools/job_manager.py', 'main', 'f762cd2cf256f5e8'),
+    ('LITERAL', 'tools/job_observation.py', 'candidate_command', '055ebc1f0c6a9a82'),
+    ('LITERAL', 'tools/job_observation.py', 'decision_actions', '66a2735533266063'),
+    ('LITERAL', 'tools/job_store_conversion.py', '_complete', '6ef5e7043fa65057'),
+    ('LITERAL', 'tools/job_store_conversion.py', '_settled', '0c25a9bb4b902b3f'),
+    ('LITERAL', 'tools/stack.py', 'admin_main', 'deb0b7f35919a72f'),
+    ('LITERAL', 'tools/stack_command.py', '_identity', '3ff2aa0b68651a64'),
+    ('LITERAL', 'tools/stage_execution.py', 'StageComposition.correction_exit_for', 'a02a51305de86143'),
+    ('LITERAL', 'tools/stage_execution.py', 'StageComposition.correction_exit_for', 'a02a51305de86143'),
+    ('LITERAL', 'tools/stage_execution.py', '_pool_generation', 'd923e3d4f843036f'),
+]

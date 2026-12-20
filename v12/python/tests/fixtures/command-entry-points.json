@@ -46,6 +46,7 @@
   {"module": "pool", "argv": ["pool", "refresh"]},
   {"module": "pool", "argv": ["pool", "set-temp-space"]},
   {"module": "pool", "argv": ["pool", "set-verification"]},
+  {"module": "pool", "argv": ["pool", "set-candidate-cap"]},
   {"module": "pool", "argv": ["pool", "transition-policy"]},
   {"module": "pool", "argv": ["pool", "policy-identity"]},
   {"module": "pool", "argv": ["pool", "upgrade-image"]},
@@ -143,6 +144,8 @@
   {"module": "job_finish", "argv": ["job", "finish"]},
   {"module": "job_finish", "argv": ["job", "candidate"]},
   {"module": "job_finish", "argv": ["job", "end-host-run"]},
+  {"module": "job_export", "argv": ["job", "export"]},
+  {"module": "job_export", "argv": ["job", "load"]},
   {"module": "job_finish", "argv": ["job", "complete-run"]},
   {"module": "job_command", "argv": ["run", "close"]}
 ]

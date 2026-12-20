@@ -82,6 +82,17 @@ _BUSY_TIMEOUT_MS = 5000
 SOURCE_DEPLOY = "just --justfile <baton-checkout>/v12/justfile deploy <project> <version>"
 
 
+def _upgrade_fix(newer=False):
+    """07Z: the runtime upgrade that serves this store, by the one renderer (`baton_v12.command_line`): THIS
+    installed runtime's own, or (`newer`) the newer release's executable, run from its unpacked release. The
+    source-checkout `deploy` recipe is added only when this is a source run: a release has no `just` and no checkout."""
+    from ..command_line import frozen, own, text
+    words = ["instance", "upgrade-runtime", "--instance", "<instance.json>", "--distro"]
+    line = (own([*words, "<that release>/distro"], "<that release>/distro/baton-v12-stack") if newer
+            else text([*words, "<this runtime's distro>"]))
+    return "`" + line + "`" + ("" if frozen() else f" (from a Baton source checkout: `{SOURCE_DEPLOY}`)")
+
+
 def _require_path(path, *, what="the authority store path"):
     # The LABEL is caller text at every exported helper, so it is
     # bound by the rule here, once, where it is accepted.
@@ -836,17 +847,15 @@ def _check_compatibility(path, recorded, expected_authority_uuid, *, readable=()
             f"the authority at {name_of(path)} is schema {name_of(version)} "
             f"and this build speaks schema {SCHEMA_VERSION}; it upgrades in "
             f"place when this runtime is installed over the instance: "
-            f"`baton-v12-stack instance upgrade-runtime --instance INSTANCE "
-            f"--distro <this runtime's distro>` (from a Baton source checkout: "
-            f"`{SOURCE_DEPLOY}`). Nothing was changed")
+            f"{_upgrade_fix()}. Nothing was changed")
     elif version.isdigit() and int(version) > SCHEMA_VERSION if type(version) is str else False:
         raise Refusal(
             f"the authority at {name_of(path)} is schema {name_of(version)}, "
             f"written by a newer runtime, and this runtime speaks schema "
             f"{SCHEMA_VERSION}: it is too old for this store and nothing goes "
-            f"back. Nothing was changed; deploy a runtime that serves schema "
-            f"{name_of(version)} or later: from a Baton source checkout, "
-            f"`{SOURCE_DEPLOY}`")
+            f"back. Nothing was changed; install a runtime that serves schema "
+            f"{name_of(version)} or later over the instance, from its unpacked release: "
+            f"{_upgrade_fix(newer=True)}")
     elif version != str(SCHEMA_VERSION):
         # W16821, approver ruling M33752.  A store of OUR kind at a version
         # this build does not speak is refused READ-ONLY and the operator is

@@ -97,12 +97,13 @@ from .schema import check_authority
 from .store import job_signature
 
 __all__ = ["generated_work_id", "intent_of", "job_work_of", "project_binding_of",
-           "recorded_creation", "project_source_of", "project_pool_of",
+           "recorded_creation", "project_source_of", "project_pool_of", "job_candidate_cap_of",
            "ACQUIRE_KIND", "CREATE_KIND", "DERIVATION_MEMBERS",
            "INSTALLED_SOURCE", "INTENT_KIND", "PROFILE_MEMBERS",
            "create_operation_id", "create_template_job", "created_job_of",
            "created_job_rows", "intent_operation_id",
-           "job_task_of", "resolution_of", "submission_id_for"]
+           "job_task_of", "job_verification_of", "resolution_of", "submission_id_for",
+           "task_verification"]
 
 START_REQUEST_SCHEMA = "baton.v12.start-work-request/1"
 START_SNAPSHOT = "template_job.start-snapshot"
@@ -485,7 +486,8 @@ def _owned(store, *, resolution, operands, derived, authorization,
     #    EVERY resolved stage, because a review worker on another Work is the
     #    exact case `_job_workers` was corrected for.
     servable = _servable(binding, resolution, reserved=job_id,
-                         task=derived.get("task_document"))
+                         task=derived.get("task_document"),
+                         cap=_manifest_cap(derived.get("input_manifest"), resolution["template"]["version"]))
 
     # -- THE ACCEPTED CONSUMPTION CONTRACT, inside the operation. W361910's
     #    review: "W361912 owns those existing acceptance obligations and must
@@ -1062,7 +1064,7 @@ def named_workers(roles):
                      for role, workers in roles.items())
 
 
-def _servable(binding, resolution, *, reserved, task=None):
+def _servable(binding, resolution, *, reserved, task=None, cap=None):
     """Every resolved stage can be served by a worker this deployment holds.
 
     THE TASK THIS JOB WILL BE DELIVERED IS AN OPERAND, and it has to be.
@@ -1110,6 +1112,9 @@ def _servable(binding, resolution, *, reserved, task=None):
         # always asked.
         selection = ({"template": version}
                      if role_contract.is_handoff_capable(version) else {})
+        # 07V: and the candidate cap the Job is created with, beside its task.
+        if cap is not None:
+            selection["cap"] = cap
         held = binding.serving(entry["job_id"], stage=stage, job=entry,
                                task=task, **selection)
         answered[stage["kind"]] = sorted(held or ())
@@ -1741,6 +1746,9 @@ def _completed(store, operands, *, resolution, derivation, work, bound,
         derivation=derivation, work=work, binding=bound,
         stages=list(recorded["stages"]), servable=servable,
         recorded_at=recorded["recorded_at"],
+        # 081 (Drift 28): the command this Job is verified by, at the top level (else only inside the
+        # derivation's task-document string); null when the deployment composed no per-Job task.
+        verification=task_verification(derivation.get("task_document")),
         # W383217: the control profile the request selected, visibly.
         **({"verification_profile": resolution["verification_profile"]} if "verification_profile" in resolution else {}),
         **({"control": dict(resolution["control"])}
@@ -1767,17 +1775,20 @@ def _completed(store, operands, *, resolution, derivation, work, bound,
 
 # -- the owned reads ---------------------------------------------------------
 
-def display_name_of(store, job_id):
-    """The name in the committed creation receipt; legacy Jobs have none."""
+def created_receipt(store, job_id):
+    """The committed creation receipt of this Run, or None (none committed here)."""
     record = store.operation_record(create_operation_id(job_id))
     if record is None or record["kind"] != CREATE_KIND or record["state"] != "committed":
         return None
     result = record["result"]
     if isinstance(result, str):
         result = json.loads(result)
-    if not isinstance(result, dict) or result.get("job_id") != job_id:
-        return None
-    name = result.get("display_name")
+    return result if isinstance(result, dict) and result.get("job_id") == job_id else None
+
+
+def display_name_of(store, job_id):
+    """The name in the committed creation receipt; legacy Jobs have none."""
+    name = (created_receipt(store, job_id) or {}).get("display_name")
     return name if isinstance(name, str) and name.strip() else None
 
 
@@ -1894,6 +1905,25 @@ def job_task_of(store, job_id):
     return None if created is None else created["task_document"]
 
 
+def task_verification(task_document):
+    """081 (Drift pilot 28): the verification argv a Job's own task document carries -- the request's
+    `verification` when it stated one, else the deployment's installed command the task was composed from --
+    or `None` for no own task (or one that is not a JSON document with an argv; the delivery's own reader
+    refuses such a task, and a report of it never aborts here). THE ONE READ of that member for the
+    creation reply and `job status`; the task document stays the single record of it."""
+    try:
+        held = json.loads(task_document) if isinstance(task_document, str) else None
+    except ValueError:
+        return None
+    held = held.get("verification") if isinstance(held, dict) else None
+    return list(held) if type(held) is list and all(type(one) is str for one in held) else None
+
+
+def job_verification_of(store, job_id):
+    """081: `task_verification` of this Job's own task (`job_task_of`, retry lineage included)."""
+    return task_verification(job_task_of(store, job_id))
+
+
 def job_work_of(store, job_id):
     """W386365: the Work GENERATED for the creation behind this Job, or `None`.
 
@@ -1915,6 +1945,35 @@ def job_work_of(store, job_id):
         return bound["work_id"]
     generated = generated_work_id(store.authority_uuid, created["job_id"])
     return generated if created["work_id"] == generated else None
+
+
+def _snapshot_derived(store, job_id):
+    """The derivation a created Job's ONE input snapshot froze (`SOURCE_SNAPSHOT` or `START_SNAPSHOT`), or None
+    when it has not exactly one."""
+    snapshots = [store.operation_record(f'{kind}:{job_id}') for kind in (SOURCE_SNAPSHOT, START_SNAPSHOT)]
+    snapshots = [row for row in snapshots if row is not None]
+    if len(snapshots) != 1:
+        return None
+    return json.loads(json.loads(snapshots[0]['result'])['derived'])
+
+
+def job_candidate_cap_of(store, job_id):
+    """07V: the candidate cap THIS Job was created with where it is not its template's own, else None.
+
+    Read from the manifest its creation froze (`_snapshot_derived`), along the retry lineage `job_task_of` follows;
+    a replacement Run's own snapshot inherits its predecessor's (`admit_replacement`). So every Run of a Job is
+    served under the cap the Job was created with, whatever `pool set-candidate-cap` says now."""
+    created = _creation_behind(store, job_id)
+    derived = None if created is None else _snapshot_derived(store, created["job_id"])
+    return None if derived is None else _manifest_cap(derived.get("input_manifest"), created["template_version"])
+
+
+def _manifest_cap(manifest, version):
+    """The candidate cap a Job's own manifest declares where it is larger than `version`'s own, else None."""
+    from . import role_contract
+    if type(manifest) is not dict:
+        return None
+    return role_contract.job_candidate_cap(role_contract.candidate_cap(manifest.get("outputs") or []), version)
 
 
 def _creation_behind(store, job_id):
@@ -2096,11 +2155,9 @@ def admit_replacement(store, binding):
     prior = _creation_behind(store, reserved['predecessor'])
     if prior is None:
         _refuse('replacement predecessor has no frozen creation inputs')
-    snapshots = [store.operation_record(f'{kind}:{prior["job_id"]}') for kind in (SOURCE_SNAPSHOT, START_SNAPSHOT)]
-    snapshots = [row for row in snapshots if row is not None]
-    if len(snapshots) != 1:
+    derived = _snapshot_derived(store, prior['job_id'])
+    if derived is None:
         _refuse('replacement predecessor has no exact input snapshot')
-    derived = json.loads(json.loads(snapshots[0]['result'])['derived'])
     _task_agrees(resolution, derived, recorded=True)
     derived = dict(derived, project_source=reserved['source'])
     prior_binding = project_binding_of(store, prior['job_id'])

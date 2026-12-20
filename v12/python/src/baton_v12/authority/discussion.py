@@ -42,13 +42,25 @@ def _body(value):
     return value
 
 
-def open_thread(core, owner, *, work, thread, operation_id):
-    """One named thread on one Work, as a replayable owner act."""
+def _recorded(core, owner, recorded):
+    """(author, instant, journal instant) of an act: the owner now, or (06C `job load`) the
+    author and time a loaded thread or post was originally recorded with."""
     actor = _owner(core, owner)
+    now = core._now()
+    if recorded is None:
+        return actor["participant"], now, now
+    author, at = recorded
+    check_text(author, "a recorded author")
+    check_text(at, "a recorded time")
+    return author, at, now
+
+
+def open_thread(core, owner, *, work, thread, operation_id, recorded=None):
+    """One named thread on one Work, as a replayable owner act."""
+    author, at, now = _recorded(core, owner, recorded)
     check_opaque_id(operation_id, "every mutating operation needs an operation id, and one")
     named = _thread_name(thread)
     work_id = resolve(core, work)
-    at = core._now()
 
     def act():
         core._work(work_id)
@@ -57,24 +69,24 @@ def open_thread(core, owner, *, work, thread, operation_id):
             raise Refusal(f"Job {name_of(work_id)} already carries the thread {name_of(named)}")
         core._store.run(
             "INSERT INTO work_thread (work_id, thread, opened_by, operation_id, opened_at) "
-            "VALUES (?, ?, ?, ?, ?)", work_id, named, actor["participant"], operation_id, at)
+            "VALUES (?, ?, ?, ?, ?)", work_id, named, author, operation_id, at)
         return dict(schema="baton.v12.work-thread/1", authority_uuid=core.authority_uuid,
                     work_id=work_id, display_id=display_of(core, work_id), thread=named,
-                    opened_by=actor["participant"], operation_id=operation_id, at=at)
+                    opened_by=author, operation_id=operation_id, at=at)
 
     return core._store.replay(
-        operation_id, signature_of("work-thread-open", dict(work_id=work_id, thread=named)),
-        act, at=at)
+        operation_id, signature_of("work-thread-open", dict(
+            work_id=work_id, thread=named, **({} if recorded is None else dict(recorded=[author, at])))),
+        act, at=now)
 
 
-def post(core, owner, *, work, thread, body, operation_id):
+def post(core, owner, *, work, thread, body, operation_id, recorded=None):
     """One ordered post in one open thread; no scheduling effect of any kind."""
-    actor = _owner(core, owner)
+    author, at, now = _recorded(core, owner, recorded)
     check_opaque_id(operation_id, "every mutating operation needs an operation id, and one")
     named = _thread_name(thread)
     said = _body(body)
     work_id = resolve(core, work)
-    at = core._now()
 
     def act():
         core._work(work_id)
@@ -84,19 +96,20 @@ def post(core, owner, *, work, thread, body, operation_id):
                 f"Job {name_of(work_id)} has no thread {name_of(named)}; open it first")
         core._store.run(
             "INSERT INTO work_discussion (work_id, thread, author, body, operation_id, recorded_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)", work_id, named, actor["participant"], said,
+            "VALUES (?, ?, ?, ?, ?, ?)", work_id, named, author, said,
             operation_id, at)
         seq = core._store.get("SELECT seq FROM work_discussion WHERE operation_id=?",
                               operation_id)["seq"]
         return dict(schema="baton.v12.work-post/1", authority_uuid=core.authority_uuid,
                     work_id=work_id, display_id=display_of(core, work_id), thread=named,
-                    seq=seq, author=actor["participant"], body=said,
+                    seq=seq, author=author, body=said,
                     operation_id=operation_id, at=at)
 
     return core._store.replay(
         operation_id,
-        signature_of("work-post", dict(work_id=work_id, thread=named, body=said)),
-        act, at=at)
+        signature_of("work-post", dict(work_id=work_id, thread=named, body=said,
+                                       **({} if recorded is None else dict(recorded=[author, at])))),
+        act, at=now)
 
 
 def discussion(core, work, thread=None):

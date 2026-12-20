@@ -2231,11 +2231,14 @@ MUST accept an explicit template selection, task, source, scope, acceptance
 criteria and permitted explicit overrides. Resolve, record and show the exact
 template version and resolved selection. The selection is REQUIRED, with no
 default anywhere (owner 2026-12-19, 07U): every command that composes a worker
-names the template it is composed for, and every command that creates or
-schedules a Run names its template. Before any effect, a Run is refused when a
-selected worker's declared outputs are not the result contract its template
-binds; the refusal names every such worker with its in-place rebuild for that
-template. Nothing may reinterpret an
+names the template it is composed for (a publication worker: the recovery
+template its lane serves), and every command that creates or schedules a Run
+names its template (a MANUAL Run: the template its research phases are served
+under). Before any effect, a Run is refused when a selected worker's declared
+outputs are not the result contract its template binds, compared for every
+template (080: a worker declaring the handoff outputs serves no baseline
+template, whose Runs carry no handoff context); the refusal names every such worker with its in-place rebuild
+for that template, which reads the worker's record again. Nothing may reinterpret an
 already submitted Run.
 The reusable template defines stages/roles, dependencies and consumed results,
 input/output contracts including candidate, verification evidence and review
@@ -4728,6 +4731,72 @@ writes, the new format is authoritative. There is no downgrade command, reverse
 converter, dual writing or post-cutover restore. Historical formats and their
 converters are retained as release records. Other stores keep their own
 contracts.
+
+**DEP-3a. Job export and load: the release upgrade path (owner rulings 2026-12-17
+and 2026-12-19; Job 06C).** A team on a release has no in-place upgrade. It
+moves by export, then a fresh install of the new release, then load: "if I can
+export/import then the rest is easy - some importer will be written or hand
+rolled" (2026-12-17); "export/import as THE upgrade path" (2026-12-19). After
+06C, legacy record handling lives only in an importer; new work adds no
+in-place legacy-compatibility branch without the owner's approval.
+
+- **What is carried: Jobs only.** `job export --instance I --output FILE` writes
+  every Job of the instance (open, parked, closed and archived) to one JSON file.
+  Each Job carries its canonical ID and display ID, its title and objective at
+  the current revision, its owner tier and kind (`fit`), its labels, tags,
+  prerequisite Jobs (canonical IDs), its state (`open` or `closed`) with the
+  outcome and the owner's rationale prose, and its threads with every message
+  (thread, author, time, body) in one publication order across threads.
+  A satisfied-elsewhere closure keeps its typed evidence when it names the same
+  thing in every instance (a main commit, or a Job, whose ID is kept); receipt,
+  candidate and Run identities of the source are not carried, so an acceptance
+  line is dropped and a satisfied-elsewhere closure citing a Run is exported as
+  `satisfying` with its prose (review r1 C-c). A Job created with its first Run
+  takes its title and objective from that Run's creation receipt, or from its
+  retained request when the creation never committed. Runs, attempts, evidence
+  records, credentials, pool and catalog configuration, projects, earlier
+  objective revisions and archive visibility are not carried. Export is
+  read-only: the Authority's read API and the Job store's readers, through the
+  one read-only instance opener (`instance.read_stores`).
+- **Export reads an earlier release's instance (owner ruling 2026-12-20,
+  option A).** `job export` is the one command allowed to cross versions, and
+  only to read: the NEW release's export is run against the OLD instance's
+  `instance.json`. It verifies no runtime, opens the stores read-only and
+  starts, stops, migrates and writes nothing there. A source is named by its
+  store formats, never by a release number: any instance whose stores are in
+  the formats this release reads (`source_formats` in `tools/job_export.py`,
+  printed by `job export --help`); a store it cannot read is refused, naming
+  why. Knowledge of older formats lives only in export and
+  load, never in another command.
+- **Schema and version.** The file is `baton.v12.job-export` with an integer
+  `export_version` (currently 1). It is stamped with the producing release's
+  `VERSION` (`app_version`), the source Authority UUID and the export instant;
+  only these stamps are instance-specific. The schema is published as
+  `v12/docs/job-export.schema.json` and described in `v12/docs/JOB-EXPORT.md`;
+  a release ships both under `docs/`, so an outside importer can be written
+  against it.
+- **Load.** `job load --instance I --input FILE --request-id O [--project P]`
+  reads a file of the current `export_version` only. Any other version is
+  refused, naming the version found, the version supported and that an importer
+  must convert the file first; Baton has no built-in conversion chain. The whole
+  file is checked first, then every new Job is recorded in one Authority
+  transaction under O, so no Job is half loaded. Each Job's tier and kind are
+  then journalled in the Job store, where they live; an interrupted load
+  completes them only when that same load (its O) is rerun; a later load
+  never adds a tier or kind to an existing Job. A Job keeps its canonical ID,
+  display ID, authors and message times. A closed Job loads closed with its
+  outcome and rationale. An open Job loads parked, because no Run is carried.
+  All loaded Jobs belong to one project of the new instance.
+- **Idempotent by canonical ID.** A Job whose canonical ID already exists with
+  the same carried content is left unchanged, so loading a file twice creates
+  no duplicates. A Job whose canonical ID exists with different content, or
+  whose display ID is held by another Job, refuses the whole load. Nothing is
+  written, and the refusal names the Job and the fix: load into a fresh
+  instance, or remove that Job from the file. The same O with the same file
+  replays its first result. A file's null display ID asks the instance to
+  assign one and matches any ID on a later load.
+- **Round trip.** Export, load into a fresh instance and export again yields the
+  same Jobs: every carried field is equal, and only the stamps differ.
 
 **DEP-4.** Rollout and authority cutover are explicit operational decisions.
 This v12 design neither prescribes the running v11 architecture nor authorizes

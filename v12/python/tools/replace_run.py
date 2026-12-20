@@ -20,7 +20,7 @@ from uuid import uuid4
 
 from baton_v12.authority import Authority, Refusal
 from baton_v12.contracts import ContractRefusal
-from baton_v12.job_manager import JobStore, creation, documents, projection, run_replacement, scheduler, templates
+from baton_v12.job_manager import JobStore, cancellation, creation, documents, projection, run_replacement, scheduler, templates
 from baton_v12.job_manager.reading import _ReadOnly
 from baton_v12.worker_manager import ControlStore, boundaries
 from tools import instance, project_catalog
@@ -62,11 +62,9 @@ def live_reason(jobs, control, authority, *, work_id, run):
             return "Run " + run + " is live: phase " + stage["kind"] + " is " + stage["state"]
         if stage.get("owner_start_pending"):
             return "Run " + run + " is live: phase " + stage["kind"] + " has a pending owner Start"
-    cancellation = job.get("cancellation")
-    shutdown = (cancellation or {}).get("shutdown")
-    if cancellation is not None and shutdown != "complete":
-        return "Run " + run + " is live: its cancellation has not completed (shutdown " + str(shutdown) + ")"
-    if shutdown != "complete" and not any(stage["state"] in _ENDED_STATES for stage in job["stages"]):
+    # 07W: a cancellation whose cleanup is outstanding is THE ONE GUARD's (`cancellation.require_cleaned`,
+    # asked by the command before this), never a separate check here.
+    if job.get("cancellation") is None and not any(stage["state"] in _ENDED_STATES for stage in job["stages"]):
         return "Run " + run + " is live: no phase failed and it was not cancelled"
     barrier = scheduler.replacement_barrier(jobs, authority, control, dict(work_id=work_id, predecessor=run, job_id=run))
     if barrier["holds"]:
@@ -286,13 +284,8 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=N
                 # Review r4 (a): a stale active generation is no acceptance
                 # gate once the configured pool was refreshed (JR-2); the
                 # successor's dispatch waits for its activation.
-                from tools import pool
-                scale = cost_tier.owner_scale(jobs, selector["destination"], rerun="rerun this command (nothing was "
-                                              "replaced, so the same --request-id is still unused)",
-                                              configured=lambda: pool.configured_scale(selector["destination"], store=jobs))
-                cost_tier.check_tier(tier, tiers=scale["tiers"])
-                attached = dict(catalog_version=scale["version"],
-                                **({"awaits_generation": scale["awaits_generation"]} if scale.get("awaits_generation") else {}))
+                from tools import job_capture_command
+                attached = job_capture_command.checked_tier(jobs, selector["destination"], tier, nothing="replaced")
         except ContractRefusal as refusal:
             _refuse(refusal.message + "; nothing was replaced")
         if reserved is not None:
@@ -308,6 +301,7 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=N
             # 05S round 4 (T1): THE STANDING CHECKS ARE `run_replacement.acceptance`,
             # the one function a printed `job replace-run` is asked of before it
             # is printed. Whether the Run has ended is asked between them, as before.
+            cancellation.require_cleaned(jobs, expect_run, control)  # 07W: the one guard first, with its exits
             accepted = run_replacement.acceptance(jobs, authority, work_id=work_id, run=expect_run, display=display)
             if accepted["selection"] is not None:
                 _refuse(accepted["selection"])

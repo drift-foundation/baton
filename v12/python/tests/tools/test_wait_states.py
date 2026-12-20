@@ -251,7 +251,7 @@ class ImpossibleAdmission(scheduling.PoolCase, tui.Case):
         self.assertEqual(row["run_word"], "DECISION")
         commands = [action["command"] for action in row["next_actions"]]
         self.assertTrue(any(command.startswith("job cancel work:04D --reason <reason>")
-                            and "; job create --project <project>" in command and "--review-profile <profile-of-another-provider> --schedule" in command
+                            and "; job create --project <project>" in command and "--review-profile <profile-of-another-provider> --template <template> --schedule" in command
                             for command in commands), commands)
         self.assertIn("--provider-diversity preferred in place of --review-profile", view["headline_reason"])
         self.assertIn("replace-run reuses this Run's frozen selection", view["headline_reason"])

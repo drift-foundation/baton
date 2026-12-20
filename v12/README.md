@@ -75,6 +75,15 @@ and `J`/`R` are a Job's display ID and a Run's UUID.
 9. **Ways of working.** [Effective Baton](docs/EFFECTIVE-BATON.md) covers handoffs,
    rulings, review rounds and evidence, and ends with a section for your AGENTS.md.
 
+### Moving to a later release
+
+There is no in-place upgrade. The NEW release's `baton-v12-stack job export --instance <old instance.json> --output <file>`,
+run from its unpacked archive, reads the old instance read-only and writes every Job (open, parked, closed
+and archived, with its threads) to one versioned JSON file; install the new release fresh, then `baton-v12-stack job load --instance I --input <file> --request-id <new-uuid>`
+loads them (closed Jobs closed, open Jobs parked; a second load changes nothing). A file of another
+export version is converted by an importer first ([JOB-EXPORT.md](docs/JOB-EXPORT.md),
+[INSTALL.md](INSTALL.md#move-to-a-later-release)).
+
 ### A second instance on the same machine
 
 A second team can run its own instance beside an existing one on the same machine. Each instance is

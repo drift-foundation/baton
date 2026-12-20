@@ -47,13 +47,12 @@ def _progress_line(places, job, text, operation_id, author=None):
     (text such as `--help`) is emitted joined to its option, `--text=VALUE`,
     as ONE quoted word: spelled apart, the installed parser reads it as an
     option (review round 3)."""
-    import shlex
     words = ["job", "progress", job]
     for option, value in (("--instance", places["instance"]), ("--text", text), ("--request-id", operation_id),
                           ("--as", author)):
         if value is not None:
             words += [option + "=" + value] if value.startswith("-") else [option, value]
-    return command_errors.installed_line([shlex.quote(word) for word in words])
+    return command_errors.command_text(words)
 
 
 def _progress_owner(selector, selector_path):

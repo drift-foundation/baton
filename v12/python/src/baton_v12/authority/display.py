@@ -59,15 +59,20 @@ def backfill(connection):
         connection.execute("INSERT INTO work_short_id (work_id, display_id) VALUES (?, ?)", (work_id, chosen))
 
 
-def assign(core, work_id, at):
-    """Assign inside the Work creation transaction, reserving every old alias."""
+def assign(core, work_id, at, wanted=None):
+    """Assign inside the Work creation transaction, reserving every old alias.
+    `wanted` (06C `job load`): keep this exact three-character ID, refused when held."""
     check_work_id(work_id)
     if not _table(core):
         return None
     taken = {row["display_id"] for row in core._store.all("SELECT display_id FROM work_display")}
     if _short_table(core):
         taken.update(row["display_id"] for row in core._store.all("SELECT display_id FROM work_short_id"))
-    chosen = next(_available(taken), None)
+    if wanted is not None and (type(wanted) is not str or not re.fullmatch(r"[A-Z0-9]{3}", wanted)):
+        raise Refusal(f"a kept Job ID is three characters 0-9/A-Z, not {name_of(wanted)}")
+    if wanted is not None and wanted in taken:
+        raise Refusal(f"Job ID {name_of(wanted)} is already held by another Job of this instance")
+    chosen = wanted if wanted is not None else next(_available(taken), None)
     if chosen is None:
         raise Refusal("three-character Job ID space exhausted; no IDs were reassigned")
     core._store.run("INSERT INTO work_display (work_id, display_id, at) VALUES (?, ?, ?)", work_id, chosen, at)

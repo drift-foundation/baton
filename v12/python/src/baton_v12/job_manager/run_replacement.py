@@ -62,8 +62,9 @@ def acceptance(store, authority, *, work_id, run, display=None):
 
     NOT HERE, because it passes: whether the Run has ENDED (a phase still
     worked, a cancellation not complete, an allocation or a runtime not yet
-    settled). The command answers that itself with what to follow
-    (`tools.replace_run.live_reason`); it is what the printed cancel is for.
+    settled). The command answers that itself with what to follow (a cancellation
+    whose cleanup is outstanding: THE ONE GUARD, `cancellation.require_cleaned`;
+    the rest: `tools.replace_run.live_reason`); it is what the printed cancel is for.
 
     {"selection": that refusal or None, "refusals": every refusal as the
     command says it (selection first; [] accepts), "runs", "source",
@@ -155,13 +156,16 @@ def superseded_summary(requested, incarnation, at):
             + str(incarnation) + ' at ' + str(at))
 
 
-def supersede(store, reserved):
+def supersede(store, reserved, control):
     """03F2: record the predecessor of an ADMITTED replacement as superseded.
 
     The final disposition of the replaced Run: it names its successor and the
     owner who replaced it; it leaves the default view (03L) and is never archived on its own. Replay-safe;
-    refused (and nothing written) unless the replacement is admitted.
+    refused (and nothing written) unless the replacement is admitted, or (07W, THE ONE GUARD,
+    `cancellation.require_cleaned`) while a cancelled predecessor's cleanup is outstanding.
     """
+    from . import cancellation
+    cancellation.require_cleaned(store, reserved['predecessor'], control)
     operation = reserved['operation_id']
     operands = dict(operation_id=operation, job_id=reserved['predecessor'], superseded_by=reserved['job_id'], work_id=reserved['work_id'])
     def act(connection):
@@ -177,7 +181,7 @@ def supersede(store, reserved):
     return store.transact(SUPERSEDED + ':' + operation, SUPERSEDED, job_signature(SUPERSEDED, operands), act)
 
 
-def supersede_admitted(store):
+def supersede_admitted(store, control):
     """03F2: every admitted, not yet superseded replacement supersedes its predecessor.
 
     Called by every serving tick, so instances whose replacements were
@@ -185,14 +189,19 @@ def supersede_admitted(store):
     item: a refusal is recorded once per incarnation and the rest proceed.
     """
     from ..authority import Refusal
+    from . import cancellation
     done = []
     for reserved in reservations(store._connection):
         operation = reserved['operation_id']
         if (store.operation_record(SUPERSEDED + ':' + operation) is not None or not admitted_in(store._connection, operation)
                 or refused_this_incarnation(store, operation, SUPERSEDE_REFUSED)):
             continue
+        if cancellation.cleanup_outstanding(store, reserved['predecessor'], control) is not None:
+            # 07W: level-triggered, nothing recorded -- the first pass after the cleanup is done supersedes it
+            # (status names the leftover and its `run settle-attempt`); `supersede` itself still refuses.
+            continue
         try:
-            done.append(supersede(store, reserved))
+            done.append(supersede(store, reserved, control))
         except (ContractRefusal, Refusal) as refusal:
             record_refusal(store, reserved, refusal, SUPERSEDE_REFUSED)
     return done

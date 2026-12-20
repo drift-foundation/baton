@@ -360,7 +360,9 @@ class ThreeCharacterLegacyIndex(StableWorkIdCase):
         # aliases. No historical receipt is rewritten during the upgrade.
         old_compact_schema = authority_store.SCHEMA.split('CREATE TABLE IF NOT EXISTS work_short_id')[0] + RUN_HISTORY_SCHEMA
         aliases = iter(('000', 'W12', 'W1234', 'W12345'))
-        def legacy_assign(core, work_id, at):
+        def legacy_assign(core, work_id, at, wanted=None):
+            # `display.assign`'s signature (06C: `wanted`, for `job load`); a capture never asks for one.
+            self.assertIsNone(wanted)
             alias = next(aliases)
             core._store.run('INSERT INTO work_display VALUES (?, ?, ?)', work_id, alias, at)
             return alias

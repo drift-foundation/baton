@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import unittest
 import uuid
+import re
 from unittest import mock
 
 from baton_v12.job_manager import model_catalog
@@ -31,10 +32,33 @@ GROUP = "4242"
 from tests.tools import assert_provider_cli_guarded, install_provider_cli_guard as setUpModule  # noqa: E402,F401  06Q
 
 
+def filled_template(case, hint, values):
+    """080 (review r2 C-e): a printed template command, with ONLY the words its label names replaced by `values`,
+    parses under the installed router (no argparse exit 2) and its Job word resolves (`item_selector.job`)."""
+    from types import SimpleNamespace
+    from tests.tools import test_terminal_job_archive
+    from tools import item_selector, job_observation
+    start = hint.index(job_observation.TEMPLATE_FACT)
+    label, command = job_observation.split_command_fact(hint[start:])
+    named = label[len(job_observation.TEMPLATE_FACT):-1].split(" and ")
+    argv = [values[word] if word in named else word for word in shlex.split(command[1:command.index("`", 1)])]
+    case.assertEqual([word for word in argv if word.startswith("<")], [], hint)
+    test_terminal_job_archive.RefusalCommandsParse("test_every_named_command_parses_through_the_release_router").parses(shlex.join(argv))
+    held = SimpleNamespace(authority_uuid="0" * 32, resolve_work=lambda value: value, work_display_id=lambda work: work,
+                           job_runs=lambda work: {"revision": 1, "selected_job_id": None, "acting_job_id": None})
+    item_selector.job(held, argv[argv.index("schedule") + 1])
+    return argv
+
+
 class NoLiveProviderCli(unittest.TestCase):
     def test_every_test_here_runs_behind_refusing_provider_cli_stand_ins(self):
         """06Q: no test in this module can reach a real `claude` or `codex` login."""
         assert_provider_cli_guarded(self)
+
+
+def fresh_ids(text):
+    """07Z: `text` with every request id a printed retry generated (a fresh UUID) as `<fresh>`."""
+    return re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", "<fresh>", text)
 
 
 class InstalledPoolCase(connected.ConnectedCreationCase):
@@ -115,6 +139,46 @@ class InstalledPoolCase(connected.ConnectedCreationCase):
     def inputs(self):
         return json.loads(Path(self.state, "install-inputs.json").read_text())
 
+    def fixes(self, said):
+        """The argv every printed command line runs (each rendered by the shared renderer)."""
+        from tools import job_observation
+        return [shlex.split(job_observation.split_command_fact(line)[1]) for line in said.splitlines()
+                if job_observation.is_command_fact(line)]
+
+    def run_printed(self, argv):
+        """07Z (review r1, C-b): EXECUTE a printed `pool` retry exactly as printed (its installed executable aside)."""
+        from tools import command_errors
+        self.assertEqual(argv[0], command_errors.installed_argv([])[0])
+        self.assertEqual(argv[1], "pool")
+        return self.pool(*argv[2:])
+
+    def compose_review_doc(self, into):
+        """The `pool compose-worker` operands (no --template) writing review worker `review-doc` to `into`, for this
+        instance once its first worker is added."""
+        record = self.write_images()["providers"]["claude"]
+        marker = os.path.join(self.root, "marker.json")
+        Path(marker).write_text(json.dumps(record["marker"]))
+        return (
+            "compose-worker", "--deployment", os.path.join(self.state, "deployment.json"), "--worker-id",
+            "review-doc", "--role", "review", "--participant", "worker.review-doc", "--image-reference",
+            record["reference"], "--image-digest", record["digest"], "--cli-build", record["cli_build"],
+            "--provider", "claude", "--requested-model", "claude-sonnet-5-5", "--reported-identity", "claude-sonnet-5-5",
+            "--reasoning-level", "medium",
+            "--network", self.config["network"], "--credential-sources",
+            os.path.join(self.state, "config", "credential-sources.json"), "--credential",
+            "claude=operator-file:claude-team", "--workspace-group", GROUP, "--task-document",
+            os.path.join(self.state, "config", "task.json"), "--record", "config/pool-record", "--checkout",
+            self.state, "--verifier-layout", marker, "--into", into)
+
+    def know_mystery(self):
+        """Writes this instance's model catalog overlay, which knows the `mystery-*` models; returns its path."""
+        from baton_v12.job_manager import model_catalog
+        overlay = Path(model_catalog.overlay_path(self.state))
+        overlay.parent.mkdir(parents=True, exist_ok=True)
+        overlay.write_text(json.dumps({"schema": model_catalog.SCHEMA, "models": [
+            {"pattern": "mystery-*", "vendor": "anthropic", "family": "mystery", "tier": 2, "fitted_for": []}]}))
+        return overlay
+
     def pair(self, review_account="claude-team", *review_extra):
         """implementation, then review: each is installed on its own by the repeat (owner 2026-12-15)."""
         self.registered()
@@ -133,18 +197,22 @@ class InstalledPoolCase(connected.ConnectedCreationCase):
 
     def before_07u(self):
         """SIMULATED, AND SAID SO: `pool add-worker` as an earlier release ran it -- composing for `/1` when no
-        template is named (its receipt names none) and keeping no native handoff routing -- so the pool, its
-        receipts and its install document are what a pre-07U instance holds."""
+        template is named (its receipt names none), keeping no native handoff routing and printing no `template`
+        line (080, review r3 G4: a genuine 07R receipt holds none, `old_lines`) -- so the pool, its receipts and its
+        install document are what a pre-07U instance holds."""
         from baton_v12.job_manager import templates
         stack_ = contextlib.ExitStack()
         stack_.enter_context(mock.patch.object(pool, "named_template", lambda name: templates.version_named(name)
                                                if name else pool.TEMPLATE_VERSION))
         stack_.enter_context(mock.patch.object(pool_apply, "_routed", lambda document, amended: None))
+        stack_.enter_context(mock.patch.object(account_command._Tee, "lines",
+                                               lambda tee, real=account_command._Tee.lines: old_lines(real(tee))))
         return stack_
 
-    def rebuilt_by_the_guide(self):
+    def rebuilt_by_the_guide(self, checkout=None):
         """INSTALL.md's "Rebuild workers for a template" block, PASTED into bash with the installed command
-        recording each call; each recorded call is then run by the real `pool.main`, in order. Answers the calls."""
+        recording each call; each recorded call is then run by the real `pool.main`, in order. Answers the calls.
+        080: `checkout` is the one the guide says to set for workers bound to a repository record."""
         import re
         import subprocess
         import tempfile
@@ -157,6 +225,7 @@ class InstalledPoolCase(connected.ConnectedCreationCase):
             (top / "baton").write_text("#!/bin/sh\npython3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' \"$@\" >> '%s/calls'\n" % top)
             (top / "baton").chmod(0o755)
             setup = 'team_dir="%s"; instance_dir="%s"; selector="%s"; baton="%s/baton"\n' % (top, self.state, self.selector, top)
+            setup += 'checkout="%s"\n' % checkout if checkout else ""
             done = subprocess.run(["bash"], input=setup + block, text=True, capture_output=True, timeout=60)
             self.assertEqual(done.returncode, 0, done.stderr)
             calls = [json.loads(one) for one in (top / "calls").read_text().splitlines()]
@@ -491,15 +560,23 @@ class AddWorker(InstalledPoolCase):
         and the same request id naming a level is another request. 06D: the
         receipt is replayed before the level rule refuses anything."""
         import hashlib
-        self.pair()
+        self.registered()
+        with self.before_07u():  # 080 (review r1 item 10): the historical fixture, as an earlier release wrote it
+            self.assertEqual(self.first(template=None)[0], 0)
+            code, said = self.add("review-1", role="review", template=None)
+            self.assertEqual(code, 0, said)
         before = self.snapshot()
         place = Path(self.state, "config", "pool-requests", hashlib.sha256(b"add-review-1").hexdigest() + ".json")
         kept = json.loads(place.read_text())
-        self.assertEqual((kept["selection"]["reasoning_level"], kept["selection"]["template"]),
-                         ("medium", "implementation-review/1"))
-        # A GENUINE OLD RECEIPT: written before --reasoning-level and --template existed, it names neither.
-        kept["selection"].pop("reasoning_level")
-        kept["selection"].pop("template")
+        # A GENUINE OLD RECEIPT (40c61001d): written before --reasoning-level and --template existed, it names
+        # neither; its own lines are the four that release printed, after the repeat's -- no template, no routing.
+        self.assertEqual(kept["selection"].pop("reasoning_level"), "medium")
+        self.assertNotIn("template", kept["selection"])
+        self.assertEqual(set(kept), {"schema", "request_id", "selection", "code", "lines"})
+        self.assertEqual((kept["request_id"], kept["code"]), ("add-review-1", 0))
+        at = next(index for index, one in enumerate(kept["lines"]) if one.startswith("added     "))
+        self.assertEqual([one.split()[0] for one in kept["lines"][at:]], ["added", "image", "task", "generation"])
+        self.assertEqual(kept["lines"][at], "added     review-1 (review, participant worker.review-1)")
         place.write_text(json.dumps(kept))
         code, said = self.add("review-1", role="review", level=None, template=None)
         self.assertEqual(code, 0, said)
@@ -513,20 +590,7 @@ class AddWorker(InstalledPoolCase):
         self.registered()
         self.assertEqual(self.first()[0], 0)
         into = os.path.join(self.root, "composed-review.json")
-        record = self.write_images()["providers"]["claude"]
-        marker = os.path.join(self.root, "marker.json")
-        Path(marker).write_text(json.dumps(record["marker"]))
-        compose = (
-            "compose-worker", "--deployment", os.path.join(self.state, "deployment.json"), "--worker-id",
-            "review-doc", "--role", "review", "--participant", "worker.review-doc", "--image-reference",
-            record["reference"], "--image-digest", record["digest"], "--cli-build", record["cli_build"],
-            "--provider", "claude", "--requested-model", "claude-sonnet-5-5", "--reported-identity", "claude-sonnet-5-5",
-            "--reasoning-level", "medium",
-            "--network", self.config["network"], "--credential-sources",
-            os.path.join(self.state, "config", "credential-sources.json"), "--credential",
-            "claude=operator-file:claude-team", "--workspace-group", GROUP, "--task-document",
-            os.path.join(self.state, "config", "task.json"), "--record", "config/pool-record", "--checkout",
-            self.state, "--verifier-layout", marker, "--into", into)
+        compose = self.compose_review_doc(into)
         # 07U: neither composition nor a precomposed add names no template; each refusal carries itself + the flag.
         code, said = self.pool(*compose)
         self.assertEqual(code, 2, said)
@@ -553,7 +617,7 @@ class AddWorkerRefusals(InstalledPoolCase):
         self.assertEqual(code, 2, said)
         self.assertIn("refused: ", said)
         for needle in needles:
-            self.assertIn(needle, said)
+            self.assertIn(needle, fresh_ids(said))
         self.assertEqual(self.inputs()["workers"], [])
         self.assertFalse(Path(self.state, "config", "task.json").exists())
         self.assertFalse(Path(self.state, "config", "pool-requests").exists()
@@ -566,7 +630,12 @@ class AddWorkerRefusals(InstalledPoolCase):
     def test_a_serving_instance_names_instance_stop(self):
         self.registered()
         with mock.patch.object(stack, "ownership", lambda record: stack.LIVE):
-            self.assert_refused(self.first(), "is live", " instance stop --instance " + self.selector)
+            # 07Z (07R review r5): the instance's own lifecycle commands, by its channel (this one is dev).
+            held = instance.read(self.selector)
+            for verb in ("stop", "start"):
+                self.assert_refused(self.first(), "is live", instance.lifecycle(
+                    instance.layout(held["destination"]), verb, instance.channel(held), held.get("identity"),
+                    self.selector))
 
     def test_the_first_worker_names_verification_network_and_images(self):
         self.registered()
@@ -575,7 +644,7 @@ class AddWorkerRefusals(InstalledPoolCase):
         self.assert_refused(self.add("impl-1", "--images", str(self.images), "--verification", "true"),
                             "--network", "--workspace-group")
         self.assert_refused(self.add("impl-1", "--network", "n", "--workspace-group", GROUP, "--verification",
-                                     "true"), " pool install-images --request-id <new-uuid> --state <dir>", "--images")
+                                     "true"), " pool install-images --request-id <fresh> --state '<dir>'", "--images")
 
     def test_an_image_record_of_another_release_refuses(self):
         self.registered()
@@ -583,13 +652,13 @@ class AddWorkerRefusals(InstalledPoolCase):
         shipped.write_text(json.dumps(worker_image_install.released(self.write_images(context="d" * 64))))
         self.write_images()
         self.assert_refused(self.first(), "this instance's runtime was released with dddddddddddddddd",
-                            " pool install-images --request-id <new-uuid>")
+                            " pool install-images --request-id <fresh>")
 
     def test_a_missing_or_unbuilt_record_names_install_images(self):
         self.registered()
         (self.images / worker_image_install.RECORD).unlink()
         self.assert_refused(self.first(), "there is no worker-image record at",
-                            " pool install-images --request-id <new-uuid> --state " + str(self.images))
+                            " pool install-images --request-id <fresh> --state " + str(self.images))
 
     def test_a_codex_worker_needs_a_selected_model(self):
         self.registered("codex-team")
@@ -644,26 +713,44 @@ class AddWorkerRefusals(InstalledPoolCase):
         from baton_v12.job_manager import model_catalog
         self.registered()
         overlay = Path(self.state, "config", "model-catalog.json")
-        self.assert_refused(self.first("--model", "mystery-1", "--reported-identity", "mystery-1"),
-                            "model 'mystery-1' is not in the model catalog",
-                            "add an entry for 'mystery-1' to this instance's model catalog overlay " + str(overlay),
-                            # 05Q review r2: the complete command, not "rerun this command".
-                            "then run `", "pool add-worker impl-1 --instance " + self.selector + ' --request-id "$(uuidgen)" '
-                            "--role implementation --account claude-team",
-                            "--model mystery-1 --reported-identity mystery-1 --template implementation-review/1 --reasoning-level medium`")
+        printed = []
+        for _ in range(2):
+            code, said = self.first("--model", "mystery-1", "--reported-identity", "mystery-1")
+            self.assert_refused((code, said), "model 'mystery-1' is not in the model catalog",
+                                "add an entry for 'mystery-1' to this instance's model catalog overlay " + str(overlay),
+                                # 05Q review r2: the complete command, not "rerun this command"; 07Z: as an exit.
+                                "then run the command below", "again: add the worker once the catalog knows its model")
+            printed += self.fixes(said)
         self.assertEqual(self.inputs().get("workers") or [], [])
         self.assertNotIn(str(Path(self.state, "distro")), model_catalog.overlay_path(self.state))
+        # 07Z (review r1, C-a/C-b): each printed retry carries its OWN fresh request id, an ordinary word, and runs
+        # as printed once the catalog knows the model.
+        ids = [one[one.index("--request-id") + 1] for one in printed]
+        self.assertEqual(len(set(ids)), 2, ids)
+        for one in ids:
+            self.assertEqual(str(uuid.UUID(one)), one)
+        self.assertEqual(printed[0][printed[0].index("--model"):], ["--model", "mystery-1", "--reported-identity", "mystery-1",
+                                                                     "--template", "implementation-review/1",
+                                                                     "--reasoning-level", "medium"])
+        self.assertEqual(self.know_mystery(), overlay)
+        code, said = self.run_printed(printed[0])
+        self.assertEqual(code, 0, said)
+        self.assertEqual([one["worker_id"] for one in self.configuration()["workers"]], ["impl-1"])
+
+    def test_a_placeholder_is_never_a_request_id(self):
+        """07Z (review r1, C-a): the literal `<new-uuid>` of a template is refused before any receipt, naming a fresh id."""
+        self.registered()
+        code, said = self.first(request="<new-uuid>")
+        self.assertEqual(code, 2, said)
+        self.assertIn("<new-uuid> is a placeholder, not a request id; use a fresh UUID", said)
+        self.assertFalse(Path(self.state, "config", "pool-requests").exists())
 
     def test_the_named_overlay_fix_admits_the_model_on_an_installed_instance(self):
         """05C review R2: the fix the refusal names works, and distro/ is untouched."""
-        from baton_v12.job_manager import model_catalog
         self.registered()
         code, said = self.first("--model", "mystery-1", "--reported-identity", "mystery-1")
         self.assertEqual(code, 2, said)
-        overlay = Path(model_catalog.overlay_path(self.state))
-        overlay.parent.mkdir(parents=True, exist_ok=True)
-        overlay.write_text(json.dumps({"schema": model_catalog.SCHEMA, "models": [
-            {"pattern": "mystery-*", "vendor": "anthropic", "family": "mystery", "tier": 2, "fitted_for": []}]}))
+        overlay = self.know_mystery()
         code, said = self.first("--model", "mystery-1", "--reported-identity", "mystery-1")
         self.assertEqual(code, 0, said)
         self.assertEqual([one["worker_id"] for one in self.configuration()["workers"]], ["impl-1"])
@@ -677,7 +764,7 @@ class AddWorkerRefusals(InstalledPoolCase):
 
     def test_another_role_names_compose_worker(self):
         self.registered()
-        self.assert_refused(self.add("pub-1", role="publication"), " pool compose-worker --help", "--worker DOC")
+        self.assert_refused(self.add("pub-1", role="publication"), " pool compose-worker --help", "--worker '<document>' --template '<template>'")
         self.assert_refused(self.pool("add-worker", "impl-1", "--instance", self.selector, "--request-id", "r",
                                       "--account", "claude-team"), "--role implementation or --role review")
 
@@ -696,8 +783,8 @@ class AddWorkerRefusals(InstalledPoolCase):
         # 07U: and the in-place rebuild, the one form an existing worker id takes.
         self.assertIn("rebuild it in place for a template naming no other option but --reasoning-level", said)
         self.assertIn("Rebuild impl-1: rebuild impl-1 in place for <template>\n", said)
-        self.assertIn(" pool add-worker impl-1 --instance " + self.selector + " --request-id '<new-uuid>' --template "
-                      "'<template>'\n", said)
+        self.assertIn(" pool add-worker impl-1 --instance " + self.selector + " --request-id <fresh> --template "
+                      "'<template>'\n", fresh_ids(said))
 
     def test_the_former_deployment_spelling_names_the_new_one(self):
         code, said = self.pool("add-worker", "--deployment", "/x/deployment.json", "--worker", "/x/w.json")
@@ -724,8 +811,8 @@ class OneRolePools(InstalledPoolCase):
         # A Job that owes review is refused before any effect, naming the role and the command that adds one.
         caught, _said = self.refused(expected=BindingRefusal)
         self.assertIn("configures no 'review' worker", str(caught))
-        self.assertIn(" pool add-worker <worker-id> --instance <instance.json> --request-id <new-uuid> --role review",
-                      str(caught))
+        self.assertIn(" pool add-worker '<worker-id>' --instance '<instance.json>' --request-id <fresh> --role review",
+                      fresh_ids(str(caught)))
 
     def test_the_manager_composes_an_implementation_only_pool_and_serves_idle(self):
         from baton_v12.job_manager import JobStore, status, sweep
@@ -889,12 +976,11 @@ class TheReleaseTemplate(InstalledPoolCase):
         self.assertFalse(os.path.exists(held[held.index("--request-file") + 1]))
 
     def run_exits(self, refusal):
-        """Each command a refusal carries, run once as an operator would: its one placeholder, the request id,
-        filled with a new one."""
+        """Each command a refusal carries, run once as an operator would -- 07Z: exactly as printed, its request id
+        a fresh one of its own (no placeholder to fill)."""
         for one in refusal.exits:
-            self.assertEqual(one["fill"], ["<new-uuid>"], one)
-            self.assertEqual(one["command"][:2], [stack_command.COMMAND, "pool"])
-            code, said = self.pool(*[str(uuid.uuid4()) if word == "<new-uuid>" else word for word in one["command"][2:]])
+            self.assertNotIn("fill", one)
+            code, said = self.run_printed(one["command"])
             self.assertEqual(code, 0, said)
 
     def test_the_fit_refusal_names_every_selected_worker_of_another_template_and_its_advice_once_serves_the_retry(self):
@@ -906,17 +992,85 @@ class TheReleaseTemplate(InstalledPoolCase):
         self.release_pair()
         code, said = self.add("review-3", role="review", template="implementation-review/3")
         self.assertEqual(code, 0, said)
+        # 080 (review r3 C-b): a template is advised only when EVERY worker of each role serves it -- admission may
+        # select any of them -- so this mixed pool is advised none.
+        from tools import creation_ports
+        self.assertEqual(creation_ports.served_templates(creation_ports.DeploymentDerivation(self.state).held()["workers"]),
+                         [])
         caught, _said = self.refused(BindingRefusal, task="on-3", template="implementation-review/3")
         self.assertIn("these selected workers of this pool do not serve implementation-review/3, their declared outputs "
                       "not the result it binds (implementation: 'impl-1'; review: 'review-1')", str(caught))
         self.assertEqual([one["command"][2:4] for one in caught.exits], [["add-worker", "impl-1"], ["add-worker", "review-1"]])
-        self.assertEqual({tuple(one["command"][4:]) for one in caught.exits},
-                         {("--instance", self.selector, "--request-id", "<new-uuid>", "--template", "implementation-review/3")})
+        self.assertEqual({tuple(fresh_ids(word) for word in one["command"][4:]) for one in caught.exits},
+                         {("--instance", self.selector, "--request-id", "<fresh>", "--template", "implementation-review/3")})
+        self.assertEqual(len({one["command"][one["command"].index("--request-id") + 1] for one in caught.exits}), 2)
         store, _creation = self.rows()
         self.assertEqual(store._connection.execute("SELECT COUNT(*) FROM template_jobs").fetchone()[0], 0)
         self.run_exits(caught)
         code, said = self.created(task="on-3", template="implementation-review/3")
         self.assertEqual(code, 0, said)
+
+    def test_080_every_add_worker_command_is_built_once(self):
+        """Review r3 K: the scheduler's fix form and every pool command adding a worker come from one builder
+        (`templates.add_worker_words`), the reasoning level included."""
+        from baton_v12.job_manager import scheduler, templates
+        for lane in ("implementation", "review"):
+            self.assertEqual(scheduler._add_worker_fix(lane), " ".join(templates.add_worker_words(lane, "<instance>")))
+            self.assertIn("--model <model> --reasoning-level <level>", scheduler._add_worker_fix(lane))
+        words = pool.add_worker_words(None, "/i.json", "baton.v12.job-template.implementation-review/4", worker_id="w",
+                                      document="/w.json")
+        self.assertEqual([words[:6], words[7:]], [["pool", "add-worker", "w", "--instance", "/i.json", "--request-id"],
+                                                  ["--worker", "/w.json", "--template", "implementation-review/4"]])
+        self.assertIn("--template <template>", scheduler.CREATE_FIX)
+
+    def test_080_every_printed_job_schedule_hint_names_its_template(self):
+        """Review r3 C-e / 07Z r2 EDGE: `job schedule` refuses without --template, so every hint naming it names
+        the flag; `account add`'s hint names the account label template the validator expects."""
+        from baton_v12.authority import objective_revision
+        from tools import job_capture_command, job_command
+        # 14.2 assembly: 081 (review r2 P) made work_views.PARKED_HINT a state explanation with no command, so it is
+        # not a scheduling hint here.
+        for hint in (job_capture_command._schedule("0AB", "/a b/it's.json"), objective_revision.step("schedule", job="0AB"),
+                     job_command._schedule_line("<job>", "<instance.json>")):
+            # 080 (review r1 K/C-e): the one argv, rendered by the one renderer, every word quoted (tools prose:
+            # labelled, `command_errors.shown`; src prose: `command_line.text`).
+            self.assertIn(" job schedule ", hint)
+            self.assertIn(" --template '<template>' ", hint)
+        self.assertIn("--instance '/a b/it'\"'\"'s.json'", job_capture_command._schedule("0AB", "/a b/it's.json"))
+        # 080 (review r2 C-e): the help's parked-Job hint names <job> among its words to replace, and filling only those resolves.
+        help_out = io.StringIO()
+        with contextlib.redirect_stdout(help_out):
+            stack_command.cli(["job", "create", "--help"])
+        hint = next(line for line in help_out.getvalue().splitlines() if line.startswith("Parked Job (no --schedule"))
+        self.assertIn("first replace <job> and ", hint)
+        filled_template(self, hint, {"<job>": "0AB", "<instance.json>": "INSTANCE", "<task>": "t", "<criterion>": "c",
+                                     "<path>": "p", "<commit>": "0" * 40, "<template>": "implementation-review/4", "<new-file>": "/r.json"})
+        code, out, err = self.account_check()
+        self.assertNotEqual(code, 0)
+        self.assertIn("Template, not runnable as shown; first replace claude-<label>: ", out + err)
+        self.assertIn("account add 'claude-<label>' --instance", out + err)
+
+    def account_check(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = stack_command.cli(["account", "check", "--instance", self.selector])
+            except SystemExit as exit:
+                code = exit.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_080_a_4_only_pool_refuses_a_1_run_naming_every_worker(self):
+        """Review r3 G3: declared outputs are compared for EVERY template -- a baseline one's is `proposal` alone --
+        so a pool composed for `/4` given a `/1` Run is refused before admission, naming both workers with their
+        rebuilds, and nothing is created."""
+        from tools.fresh_attempt_ports import BindingRefusal
+        self.release_pair()
+        caught, _said = self.refused(BindingRefusal, task="on-1", template="implementation-review/1")
+        self.assertIn("these selected workers of this pool do not serve implementation-review/1, their declared outputs "
+                      "not the result it binds (implementation: 'impl-1'; review: 'review-1')", str(caught))
+        self.assertEqual([one["command"][-2:] for one in caught.exits], [["--template", "implementation-review/1"]] * 2)
+        store, _creation = self.rows()
+        self.assertEqual(store._connection.execute("SELECT COUNT(*) FROM template_jobs").fetchone()[0], 0)
 
     def test_forty_workers_of_another_template_keep_every_rebuild_whole(self):
         """Review r2 C-d: the diagnostic is bounded, so the refusal names a capped list and carries every rebuild
@@ -1180,13 +1334,15 @@ class APoolBuiltOnlyWithAddWorkerRunsAJob(InstalledPoolCase, connected_startup.C
                                   role="review", template=None)
             self.assertEqual(code, 0, said)
         for request in ("add-impl-1", "add-review-1"):
-            receipt = Path(self.state, "config", "pool-requests", hashlib.sha256(request.encode()).hexdigest() + ".json")
-            self.assertNotIn("template", json.loads(receipt.read_text())["selection"])
+            receipt = json.loads(Path(self.state, "config", "pool-requests", hashlib.sha256(request.encode()).hexdigest()
+                                      + ".json").read_text())
+            self.assertNotIn("template", receipt["selection"])
+            self.assertEqual([one for one in receipt["lines"] if one.startswith("template")], [], receipt["lines"])
         self.assertNotIn("native_handoff_routing", self.inputs())
         bound = {one["worker_id"]: one["deployment"]["input_manifest"]["record_binding"] for one in self.inputs()["workers"]}
         self.assertEqual({one["root"] for one in bound.values()}, {"baton-repository"})
         with held_group:
-            calls = self.rebuilt_by_the_guide()
+            calls = self.rebuilt_by_the_guide(checkout=self.state)  # 080: the guide's checkout for a repository record
         self.assertEqual([one[2] for one in calls[:-1]], ["impl-1", "review-1"])
         self.assertEqual(self.inputs()["native_handoff_routing"],
                          {"reviewer": "worker.review-1", "decision_recipient": self.inputs()["owner_participant"]})
@@ -1197,6 +1353,45 @@ class APoolBuiltOnlyWithAddWorkerRunsAJob(InstalledPoolCase, connected_startup.C
         stage = self.driven(held, job_id)
         self.assertEqual(self.turn(held, "implementation", stage["attempt_id"], job_id), 0)
         self.assertEqual(len(self.produced), 1)
+
+
+    def test_080_a_rebuild_reads_its_record_again(self):
+        """Review r3 G2: a rebuilt worker's record binding is READ AGAIN, never its old digests copied -- so after
+        the record changes it equals what a fresh add composes. A repository record is read from the checkout the
+        rebuild names: without --checkout the rebuild is refused, carrying itself naming the flag, and nothing
+        changes; run as printed (the checkout filled in) it succeeds."""
+        import hashlib
+        self.registered()
+        held_group, group = self.grouped()
+        record = Path(self.state, pool_apply.RECORD_DIRECTORY)
+        record.mkdir(parents=True, exist_ok=True)
+        (record / "FINDING.md").write_text("# Pool record\n")
+        (record / "PLAN.md").write_text("# Plan\n")
+        with held_group:
+            code, said = self.add("impl-1", "--images", str(self.images), "--network", self.config["network"],
+                                  "--workspace-group", group, "--verification", "true", "--record",
+                                  pool_apply.RECORD_DIRECTORY, "--checkout", self.state)
+            self.assertEqual(code, 0, said)
+            (record / "PLAN.md").write_text("# Plan, revised\n")
+            before = self.snapshot()
+            code, said = self.pool("add-worker", "impl-1", "--instance", self.selector, "--request-id", "rebuild-1",
+                                   "--template", "implementation-review/4")
+            self.assertEqual(code, 2, said)
+            self.assertIn("is a repository's, read again from the checkout its rebuild names: add --checkout", said)
+            self.assertEqual(self.snapshot(), before)
+            [argv] = self.fixes(said)
+            self.assertEqual(argv[-2:], ["--checkout", "<checkout>"])
+            code, said = self.run_printed([*argv[:-1], self.state])
+            self.assertEqual(code, 0, said)
+        [worker] = self.inputs()["workers"]
+        self.assertEqual(pool.composed_for(worker), "baton.v12.job-template.implementation-review/4")
+        self.assertEqual(worker["deployment"]["input_manifest"]["record_binding"]["plan_digest"],
+                         "sha256:" + hashlib.sha256(b"# Plan, revised\n").hexdigest())
+
+
+def old_lines(lines):
+    """080 (review r3 G4): the lines a pre-07U `pool add-worker` printed, which named no template."""
+    return [one for one in lines if not one.startswith("template  ")]
 
 
 class RemoveAndCheck(InstalledPoolCase):
@@ -1224,6 +1419,81 @@ class RemoveAndCheck(InstalledPoolCase):
                       + shlex.quote(str(self.broker)) + "`", said)
 
 
+    def test_07T_check_names_each_recorded_image_switch_not_applied(self):
+        """07T (Drift 21): `pool check` said ready while every team-image switch was refused. A switch plan under
+        config/image-switches/ whose worker still runs its from-image, and a pending selection, are NOT READY,
+        each naming its exact `pool upgrade-image`; a worker already on the plan's image, or on another (a later
+        plan), and a removed worker are not."""
+        from tools import worker_image_upgrade
+        self.pair()
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertEqual(code, 0, said)
+        destination = pool_apply.Instance(self.selector).destination
+        current = {one["worker_id"]: one["deployment"]["image_digest"] for one in self.configuration()["workers"]}
+        new, other = "sha256:" + "e" * 64, "sha256:" + "f" * 64
+        source = str(Path(self.root) / "release dir" / "worker-context")
+        plans = destination / worker_image_upgrade.SWITCHES
+        plans.mkdir(parents=True)
+        (plans / "claude-1.plan").write_text("impl-1 %s %s 2.1.0 %s\nreview-1 %s %s 2.1.0 %s\ngone-1 %s %s 2.1.0 %s\n" % (
+            current["impl-1"], new, source, other, new, source, current["impl-1"], new, source))
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertEqual(code, 1, said)
+        found = [line for line in said.splitlines() if line.startswith("NOT READY")]
+        self.assertEqual(len(found), 1, said)
+        fix = (" pool upgrade-image --instance " + shlex.quote(self.selector) + " --worker-id impl-1 --from-image "
+               + current["impl-1"] + " --image " + new + " --cli-build 2.1.0 --source " + shlex.quote(source) + "`")
+        self.assertIn("NOT READY worker impl-1 still runs " + current["impl-1"] + ": team-image switch plan "
+                      + str(plans / "claude-1.plan") + " switches it to " + new + " and is not applied; fix, with the "
+                      "instance stopped: `", said)
+        self.assertTrue(found[0].endswith(fix), said)
+        # A selection left pending, recorded as `upgrade-image` records it, is named once with its own operands;
+        # every other unapplied switch names it as the prerequisite (its own switch refuses until then).
+        (plans / "claude-1.plan").write_text("impl-1 %s %s 2.1.0 %s\nreview-1 %s %s 2.1.0 %s\n" % (
+            current["impl-1"], new, source, current["review-1"], new, source))
+        pending = dict(worker="impl-1", from_image=current["impl-1"], image=new, cli_build="2.1.0", source=source)
+        intent = dict(selection=pending, qualification={}, before=["0" * 64, "1" * 64], after=[{}, {}])
+        intent["content_digest"] = worker_image_upgrade.file_identity(intent)
+        (destination / worker_image_upgrade.INTENT).write_text(json.dumps(intent))
+        code, said = self.pool("check", "--instance", self.selector)
+        found = [line for line in said.splitlines() if line.startswith("NOT READY")]
+        self.assertEqual(len(found), 2, said)
+        self.assertTrue(found[0].startswith("NOT READY an image switch of worker impl-1 to " + new + " is pending"), said)
+        self.assertTrue(found[0].endswith(fix), said)
+        self.assertIn("worker review-1 still runs " + current["review-1"], found[1])
+        self.assertIn("; fix, after the pending switch of worker impl-1 finishes, with the instance stopped: `", found[1])
+        self.assertTrue(found[1].endswith(" --worker-id review-1 --from-image " + current["review-1"] + " --image " + new
+                                          + " --cli-build 2.1.0 --source " + shlex.quote(source) + "`"), said)
+        (destination / worker_image_upgrade.INTENT).unlink()
+        # Review r1 item 1: switched A -> B and back B -> A, the worker runs A again. `upgrade-image` marks each plan
+        # line recording exactly its switch, so neither plan asks to switch it back.
+        (plans / "claude-2.plan").write_text("impl-1 %s %s 2.1.0 %s\n" % (new, current["impl-1"], source))
+        worker_image_upgrade.mark_plans(destination, dict(pending, worker="impl-1"))
+        worker_image_upgrade.mark_plans(destination, dict(pending, worker="review-1", from_image=current["review-1"]))
+        worker_image_upgrade.mark_plans(destination, dict(pending, from_image=new, image=current["impl-1"]))
+        self.assertEqual(sorted(path.name for path in plans.glob("*.done")),
+                         ["claude-1.plan.impl-1.done", "claude-1.plan.review-1.done", "claude-2.plan.impl-1.done"])
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertEqual(code, 0, said)
+        # Review r2 item 1: a third tag switches it A -> B again with the same build. Completion is the plan's own,
+        # so the earlier plan's marker never hides the new plan's unapplied line.
+        (plans / "claude-3.plan").write_text("impl-1 %s %s 2.1.0 %s\n" % (current["impl-1"], new, source))
+        code, said = self.pool("check", "--instance", self.selector)
+        found = [line for line in said.splitlines() if line.startswith("NOT READY")]
+        self.assertEqual(len(found), 1, said)
+        self.assertIn("team-image switch plan " + str(plans / "claude-3.plan"), found[0])
+        self.assertTrue(found[0].endswith(fix), said)
+        (plans / "claude-3.plan").unlink()
+        # Applied (the worker runs the plan's image): ready. A torn line is named, never skipped.
+        (plans / "claude-2.plan").unlink()
+        (plans / "claude-1.plan").write_text("impl-1 %s %s 2.1.0 %s\n" % (other, current["impl-1"], source))
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertEqual(code, 0, said)
+        (plans / "claude-1.plan").write_text("impl-1 %s\n" % current["impl-1"])
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertEqual(code, 1, said)
+        self.assertIn("claude-1.plan line 1 is not `worker from-image image cli-build source`", said)
+
+
 class SetVerification(InstalledPoolCase):
     """07Y (Drift P8): `pool set-verification` changes the instance's default verification for Jobs created
     afterwards; earlier Jobs keep theirs. config/pool.json names the default task document (the seed a future first
@@ -1241,12 +1511,6 @@ class SetVerification(InstalledPoolCase):
     def job_task(self, job_id):
         store, creation = self.rows()
         return json.loads(creation.job_task_of(store, job_id))
-
-    def fixes(self, said):
-        """The argv every printed command line runs (each rendered by the shared renderer)."""
-        from tools import job_observation
-        return [shlex.split(job_observation.split_command_fact(line)[1]) for line in said.splitlines()
-                if job_observation.is_command_fact(line)]
 
     def set_argv(self, command, selector=None):
         from tools import command_errors
@@ -1425,6 +1689,19 @@ class SetVerification(InstalledPoolCase):
         self.interrupted(bootstrap, "record_after_repeat", lambda *operands: True)
         self.converges(settled=True)
 
+    def test_the_first_worker_fix_filled_adds_the_first_worker(self):
+        """07Z (review r2, item 7): every placeholder of the first-worker fix filled, it runs and adds the worker."""
+        self.registered()
+        said = self.assert_refused(self.set("true"), "no default verification yet")
+        fix, = self.fixes(said)
+        filled = {"<worker-id>": "impl-1", "<account>": "claude-team", "<model>": "claude-sonnet-5-5",
+                  "<identity>": "claude-sonnet-5-5", "<level>": "medium", "<dir>": str(self.images),
+                  "<network>": self.config["network"], "<group>": str(GROUP), "<template>": "implementation-review/1"}
+        self.assertEqual({word for word in fix if word.startswith("<")}, set(filled))
+        code, said = self.run_printed([filled.get(word, word) for word in fix])
+        self.assertEqual(code, 0, said)
+        self.assertEqual([one["worker_id"] for one in self.configuration()["workers"]], ["impl-1"])
+
     def test_every_refusal_carries_a_complete_fix_that_survives_a_spaced_selector(self):
         """Q: each refusal of set-verification prints its commands as argv, rendered by the shared renderer; with a
         selector holding a space each splits back to the exact words, and nothing changes."""
@@ -1446,13 +1723,15 @@ class SetVerification(InstalledPoolCase):
         self.pair()
         before = self.snapshot(), sorted(Path(self.state, "config").iterdir())
         with patched:
-            for empty in ("", "  ", "'unbalanced"):
+            for empty in ("", "  ", "'unbalanced", "''", "sh ''"):
                 said = self.assert_refused(self.set(empty), "CMD names a command")
                 self.assertEqual(self.fixes(said), [self.set_argv("git diff --check", spaced)])
             with mock.patch.object(stack, "ownership", lambda record: stack.LIVE):
                 said = self.assert_refused(self.set("true"), "is live")
-                from tools import command_errors
-                self.assertEqual(self.fixes(said), [command_errors.installed_argv(["instance", verb, "--instance", spaced])
+                # 07Z (07R review r5): through `instance.lifecycle_argv`, by the instance's channel, the selector as given.
+                held = instance.read(self.selector)
+                self.assertEqual(self.fixes(said), [instance.lifecycle_argv(instance.layout(held["destination"]), verb,
+                                                                            instance.channel(held), held.get("identity"), spaced)
                                                     for verb in ("stop", "start")])
         # A PENDING UPGRADE (the publication guard) names its retry with every operand its intent recorded.
         destination = Path(instance.read(self.selector)["destination"])
@@ -1490,6 +1769,191 @@ class SetVerification(InstalledPoolCase):
         self.assertEqual(self.fixes(said), [self.set_argv("make check")])
 
 
+class SetCandidateCap(InstalledPoolCase):
+    """07V (owner ruling 2026-12-19): `pool set-candidate-cap SIZE` makes the implementer's candidate (`proposal`)
+    cap one instance setting (`candidate_cap` in config/pool.json). A Job is created with it where it is larger than
+    its template's own and keeps it -- its replacement Runs inherit it with its frozen manifest -- and the manifest
+    served for the Job declares it, so the worker, the manager's seal and the freeze enforce it. Workers are not
+    recomposed: they keep their template's exact declarations and serve every Job, whatever cap it was created with.
+    Shaped like set-verification: a stopped instance, no SIZE prints the setting, the same SIZE again is unchanged,
+    and every refusal carries its runnable fix."""
+
+    RELEASE = TheReleaseTemplate.RELEASE
+    release_pair = TheReleaseTemplate.release_pair
+    RAISED = 200 * 1024 ** 2
+    fixes = SetVerification.fixes
+    assert_refused = SetVerification.assert_refused
+
+    def cap(self, *size):
+        return self.pool("set-candidate-cap", "--instance", self.selector, *[str(one) for one in size])
+
+    def cap_argv(self, size):
+        from tools import command_errors
+        return command_errors.installed_argv(["pool", "set-candidate-cap", "--instance", self.selector, str(size)])
+
+    def candidate(self, manifest):
+        from baton_v12.job_manager import role_contract
+        return next(one for one in manifest["outputs"] if one["name"] == role_contract.CANDIDATE_OUTPUT)
+
+    def job_manifest(self, job_id):
+        """The manifest the Job's creation froze (and its replacements inherit)."""
+        store, creation = self.rows()
+        return creation._snapshot_derived(store, job_id)["input_manifest"]
+
+    def serving(self, job_id, template, cap):
+        """Which workers the real admission selector (`fresh_attempt_ports.DeploymentBinding.serving`, asked by a
+        fresh attempt, a retained recovery and a creation) finds for each stage of the Job, asked with `cap`."""
+        from baton_v12.job_manager import submission
+        from tools import fresh_attempt_ports
+        store, creation = self.rows()
+        binding = fresh_attempt_ports.DeploymentBinding(self.state)
+        job = submission.job_of(store, job_id)
+        return {stage["kind"]: binding.serving(job_id, stage=stage, job=job, task=creation.job_task_of(store, job_id),
+                                               template=template, cap=cap)
+                for stage in submission.stages_of(store, job_id)}
+
+    def assert_workers_unchanged(self, version):
+        from baton_v12.job_manager import role_contract
+        contract = role_contract.contract_for(version)
+        for document in (self.inputs(), self.configuration()):
+            for worker in document["workers"]:
+                self.assertEqual(worker["deployment"]["input_manifest"]["outputs"], contract["outputs"],
+                                 worker["worker_id"])
+
+    def checked(self, declaration, size):
+        """The manager's freeze check of one present candidate of `size` bytes against `declaration`."""
+        from baton_v12.worker_manager import output
+        media = declaration["constraints"]["allowed_media_types"][0]
+        output._check_limits(declaration["name"], declaration, {
+            "status": "present", "content_manifest": {"total_bytes": size, "entry_count": 1},
+            "artifact": {"bytes": size, "media_type": media}})
+
+    def test_a_raised_cap_admits_a_candidate_above_the_old_one_and_every_job_stays_served(self):
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import creation, role_contract
+        self.release_pair()
+        old, full = role_contract.MAX_PROPOSAL_BYTES, role_contract.PROPOSAL100M_TEMPLATE
+        code, said = self.cap()
+        self.assertEqual(code, 0, said)
+        self.assertIn("candidate-cap not set: each Job takes its template's own (", said)
+        self.assertIn("implementation-review/4 " + str(old), said)
+        earlier = self.answered(task="earlier", template=self.RELEASE)["job_id"]
+        before = self.snapshot()
+        code, said = self.cap(self.RAISED)
+        self.assertEqual(code, 0, said)
+        self.assertIn("candidate-cap " + str(self.RAISED) + " bytes for Jobs on ", said)
+        self.assertIn("A Job takes the cap in force when it is first scheduled (a parked Job when it is scheduled) "
+                      "and keeps it, for each of its replacement Runs too", said)
+        self.assertEqual(json.loads(Path(self.state, "config", pool_apply.SETTINGS).read_text())["candidate_cap"],
+                         self.RAISED)
+        # NOTHING ELSE CHANGES: no worker is recomposed, no generation is raised.
+        self.assertEqual(self.snapshot(), before)
+        self.assert_workers_unchanged(full)
+        code, said = self.cap()
+        self.assertEqual(code, 0, said)
+        self.assertIn("candidate-cap " + str(self.RAISED) + " bytes for Jobs on ", said)
+        later = self.answered(task="later", template=self.RELEASE)["job_id"]
+        store, _creation = self.rows()
+        self.assertEqual(creation.job_candidate_cap_of(store, later), self.RAISED)
+        self.assertIsNone(creation.job_candidate_cap_of(store, earlier))
+        # THE CHECK THE MANAGER ENFORCES, over each Job's own declaration: above the old cap and below the new one
+        # is accepted for the later Job and refused for the earlier one; above the new one is refused.
+        raised, kept = self.candidate(self.job_manifest(later)), self.candidate(self.job_manifest(earlier))
+        self.assertEqual((raised["constraints"]["max_bytes"], kept["constraints"]["max_bytes"]), (self.RAISED, old))
+        self.checked(raised, old + 1)
+        self.checked(raised, self.RAISED)
+        for declaration, size in ((raised, self.RAISED + 1), (kept, old + 1)):
+            with self.assertRaises(ContractRefusal) as caught:
+                self.checked(declaration, size)
+            self.assertIn("declares at most " + str(declaration["constraints"]["max_bytes"]) + " bytes",
+                          str(caught.exception))
+        # BOTH JOBS STAY SERVED BY THE CURRENT WORKERS, each under its own cap -- the question a replacement or a
+        # fresh attempt asks before admission (`creation.job_candidate_cap_of` beside its task).
+        for job_id in (earlier, later):
+            answered = self.serving(job_id, full, creation.job_candidate_cap_of(store, job_id))
+            self.assertEqual(answered, {"implementation": ["impl-1"], "review": ["review-1"]}, job_id)
+        # Asked without the later Job's cap, no worker would serve it: the cap must travel, and it does.
+        self.assertEqual(self.serving(later, full, None), {"implementation": [], "review": []})
+        # AND THE POOL WORKER'S SERVING COMPOSITION (`single_worker.given_for_job`) delivers each Job its own cap,
+        # under the very input identity the Job recorded.
+        from baton_v12.contracts import job_input_identity
+        from baton_v12.job_manager import submission
+        from tools import single_worker
+        reader = single_worker.job_task_reader(store)
+        for worker in stage_execution.held_configuration(self.configuration())["workers"]:
+            for job_id, cap in ((earlier, old), (later, self.RAISED)):
+                served = single_worker.given_for_job(worker["deployment"], reader, {"job_id": job_id})
+                self.assertEqual(self.candidate(served["input_manifest"])["constraints"]["max_bytes"], cap)
+                self.assertEqual(job_input_identity(served["input_manifest"]),
+                                 submission.job_of(store, job_id)["input_digest"], (worker["worker_id"], job_id))
+        # A WORKER ADDED LATER is composed as always and serves both.
+        code, said = self.add("impl-2", template=self.RELEASE)
+        self.assertEqual(code, 0, said)
+        self.assert_workers_unchanged(full)
+
+    def test_a_setting_made_before_workers_exist_applies_per_template_only_where_larger(self):
+        """2 MiB before any worker: a `/3` Job takes it (its own is 1 MiB) and is served; a `/4` pool's Job keeps
+        its template's 100 MiB -- a setting never makes a template's workers unable to serve it."""
+        from baton_v12.job_manager import creation, role_contract
+        two = 2 * 1024 ** 2
+        code, said = self.cap(two)
+        self.assertEqual(code, 0, said)
+        self.assertIn("candidate-cap " + str(two) + " bytes for Jobs on ", said)
+        self.assertIn("implementation-review/3; ", said)
+        self.assertIn("implementation-review/4 " + str(role_contract.MAX_PROPOSAL_BYTES) + " bytes keep their own",
+                      self.cap()[1])
+        self.release_pair()
+        job_id = self.answered(task="on-4", template=self.RELEASE)["job_id"]
+        store, _creation = self.rows()
+        self.assertIsNone(creation.job_candidate_cap_of(store, job_id))
+        self.assertEqual(self.candidate(self.job_manifest(job_id))["constraints"]["max_bytes"],
+                         role_contract.MAX_PROPOSAL_BYTES)
+
+    def test_a_3_pool_raised_to_the_4_size_still_serves_3(self):
+        from baton_v12.job_manager import creation, role_contract
+        self.registered()
+        self.assertEqual(self.first(template="implementation-review/3")[0], 0)
+        self.assertEqual(self.add("review-1", role="review", template="implementation-review/3")[0], 0)
+        self.assertEqual(self.cap(role_contract.MAX_PROPOSAL_BYTES)[0], 0)
+        job_id = self.answered(task="on-3", template="implementation-review/3")["job_id"]
+        store, _creation = self.rows()
+        self.assertEqual(creation.job_candidate_cap_of(store, job_id), role_contract.MAX_PROPOSAL_BYTES)
+        self.assertEqual(self.serving(job_id, role_contract.HANDOFF_TEMPLATE,
+                                      creation.job_candidate_cap_of(store, job_id)),
+                         {"implementation": ["impl-1"], "review": ["review-1"]})
+        self.assert_workers_unchanged(role_contract.HANDOFF_TEMPLATE)
+
+    def test_the_same_size_again_is_unchanged_even_while_serving(self):
+        self.release_pair()
+        self.assertEqual(self.cap(self.RAISED)[0], 0)
+        before = self.snapshot(), Path(self.state, "config", pool_apply.SETTINGS).read_bytes()
+        with mock.patch.object(stack, "ownership", lambda record: stack.LIVE):
+            code, said = self.cap(self.RAISED)
+        self.assertEqual(code, 0, said)
+        self.assertIn("is already this instance's; unchanged", said)
+        self.assertEqual((self.snapshot(), Path(self.state, "config", pool_apply.SETTINGS).read_bytes()), before)
+
+    def test_every_refusal_names_its_runnable_fix_and_changes_nothing(self):
+        from baton_v12.job_manager import role_contract
+        from baton_v12.worker_manager import workspaces
+        self.release_pair()
+        before = self.snapshot(), Path(self.state, "config", pool_apply.SETTINGS).read_bytes()
+        said = self.assert_refused(self.cap(role_contract.MAX_OUTPUT_BYTES - 1),
+                                   "from " + str(role_contract.MAX_OUTPUT_BYTES))
+        self.assertEqual(self.fixes(said), [self.cap_argv(role_contract.MAX_OUTPUT_BYTES)])
+        # NO MORE THAN MANAGER CUSTODY COPIES OF ONE OUTPUT.
+        said = self.assert_refused(self.cap(workspaces.MAX_BYTES + 1), "up to " + str(workspaces.MAX_BYTES))
+        self.assertEqual(self.fixes(said), [self.cap_argv(workspaces.MAX_BYTES)])
+        with mock.patch.object(stack, "ownership", lambda record: stack.LIVE):
+            said = self.assert_refused(self.cap(self.RAISED), "is live")
+        # 07Z: through `instance.lifecycle_argv`, by the instance's channel, the selector as given.
+        held = instance.read(self.selector)
+        self.assertEqual(self.fixes(said), [instance.lifecycle_argv(instance.layout(held["destination"]), verb,
+                                                                    instance.channel(held), held.get("identity"), self.selector)
+                                            for verb in ("stop", "start")])
+        self.assertEqual((self.snapshot(), Path(self.state, "config", pool_apply.SETTINGS).read_bytes()), before)
+
+
 class TheOwnerRefusalNamesItsFix(InstalledPoolCase):
     def test_an_instance_without_owner_participant_names_the_install_document_and_the_repeat(self):
         from baton_v12.contracts import ContractRefusal
@@ -1504,7 +1968,7 @@ class TheOwnerRefusalNamesItsFix(InstalledPoolCase):
         said = str(caught.exception)
         self.assertIn("has no configured owner_participant; add \"owner_participant\"", said)
         self.assertIn(str(place), said)
-        self.assertIn(" instance bootstrap --inputs <that copy>", said)
+        self.assertIn(" instance bootstrap --inputs '<that copy>'", said)
 
 
 class TheStartingRevisionRefusalNamesItsFix(InstalledPoolCase):
@@ -1524,7 +1988,7 @@ class TheStartingRevisionRefusalNamesItsFix(InstalledPoolCase):
         said = str(caught.exception)
         self.assertIn(str(place) + " names no line_declared_base", said)
         self.assertIn("\"canonical_target_id\"", said)
-        self.assertIn(" instance bootstrap --inputs <that copy>", said)
+        self.assertIn(" instance bootstrap --inputs '<that copy>'", said)
 
 
 class TheDeclaredBaseIsDerived(unittest.TestCase):
@@ -1978,19 +2442,31 @@ class AWorkerNamesItsReasoningLevel(InstalledPoolCase):
 
     def test_a_precomposed_worker_takes_no_reasoning_level(self):
         self.registered()
-        code, said = self.pool("add-worker", "impl-1", "--instance", self.selector, "--request-id", str(uuid.uuid4()),
-                               "--worker", str(Path(self.state, "worker.json")), "--reasoning-level", "high",
-                               "--template", "implementation-review/1")
+        self.assertEqual(self.first()[0], 0)
+        into = os.path.join(self.root, "composed-review.json")
+        code, said = self.pool(*self.compose_review_doc(into), "--template", "implementation-review/1")
+        self.assertEqual(code, 0, said)
+        add = ("add-worker", "review-doc", "--instance", self.selector, "--worker", into, "--reasoning-level", "high",
+               "--template", "implementation-review/1")
+        code, said = self.pool(*add[:4], "--request-id", str(uuid.uuid4()), *add[4:])
         self.assertNotEqual(code, 0)
         self.assertIn("--reasoning-level composes a worker, and --worker", said)
-        # 05Q review r2: the one complete command is printed; the recomposition has none, and says so.
-        self.assertIn("pool add-worker impl-1 --instance " + self.selector + ' --request-id "$(uuidgen)" --worker '
-                      + str(Path(self.state, "worker.json")) + " --template implementation-review/1", said)
+        # 05Q review r2: the one complete command is printed (07Z: as an exit, with a fresh request id, and it runs as
+        # printed); the recomposition has none, and says so.
+        again, = self.fixes(said)
+        self.assertEqual(again[again.index("--worker"):], ["--worker", into, "--template", "implementation-review/1"])
         self.assertIn("no complete command can be printed here: the document does not record the `baton-v12-stack pool "
                       "compose-worker` operands that wrote it", said)
         self.assertIn("with --reasoning-level high and --into a new file", said)
         self.assertNotIn("same operands", said)
-        self.assertEqual(self.inputs().get("workers") or [], [])
+        code, again_said = self.pool(*add[:4], "--request-id", str(uuid.uuid4()), *add[4:])
+        second, = self.fixes(again_said)
+        self.assertNotEqual(again[again.index("--request-id") + 1], second[second.index("--request-id") + 1])
+        self.assertEqual([one["worker_id"] for one in self.inputs()["workers"]], ["impl-1"])
+        # 07Z (review r2, C-b): the printed retry runs as printed.
+        code, said = self.run_printed(again)
+        self.assertEqual(code, 0, said)
+        self.assertEqual([one["worker_id"] for one in self.configuration()["workers"]], ["impl-1", "review-doc"])
 
     def recompose_template(self, worker_id, said):
         """06D: the one recomposition template, as printed: each operand the

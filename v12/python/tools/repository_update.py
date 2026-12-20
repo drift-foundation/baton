@@ -239,13 +239,12 @@ def update(selector, destination, *, revision=None, source=None, stream):
           file=stream)
     if not changed and all(what != "fetched" for _role, what in said):
         print("unchanged: this instance already holds and declares " + commit, file=stream)
-    from tools import job_capture_command
     print("\nNext:", file=stream)
     print("  a new Job created and scheduled with `job create --schedule` starts from " + commit
           + " (Jobs already bound keep their bases);", file=stream)
     print("  a Job parked before now (`job create` without --schedule) is scheduled from it with:", file=stream)
-    schedule = shlex.split(job_capture_command.STEPS["schedule"].format(job="J", instance=shlex.quote(selector)))[1:]
-    print("    " + _shown([commit if word == "COMMIT" else word for word in schedule]), file=stream)
+    from baton_v12.job_manager import templates
+    print("    " + command_errors.shown(templates.schedule_words("<job>", selector, source_commit=commit)), file=stream)
     print("  this instance's repositories and declared base: "
           + _shown(["instance", "repository", "--instance", selector]), file=stream)
     return 0

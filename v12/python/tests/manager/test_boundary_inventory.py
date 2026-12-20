@@ -63,7 +63,7 @@ from baton_v12.worker_manager.offers import certified_profile
 from baton_v12.worker_manager import (attempts, lanes, review_cycles,
                                       source_boundary, workspaces)
 
-from . import scratch_fixture
+from . import scratch_fixture, source_scopes
 from .test_handshake import acp_profile
 from .test_output import (AUTHORITY, COMPLETION, JOB, POLICY, OutputCase)
 from .test_offers import (FakeSession, PRINCIPAL, PROFILE, ROUTE, SCOPE,
@@ -595,14 +595,7 @@ def _extend_origin(origin, suffix):
     return _join_origins(value + suffix for value in _origin_values(origin))
 
 
-def _scope_nodes(node):
-    """Walk this body's syntax, without entering another lexical body."""
-    pending = list(reversed(node.body))
-    while pending:
-        piece = pending.pop()
-        yield piece
-        if not isinstance(piece, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            pending.extend(reversed(list(ast.iter_child_nodes(piece))))
+_scope_nodes = source_scopes.scope_nodes   # 07Q: the one lexical-scope walk, shared with test_source_boundary
 
 
 class _OriginBindings(dict):

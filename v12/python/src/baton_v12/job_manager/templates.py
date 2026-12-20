@@ -765,15 +765,36 @@ def template_of(version):
 TEMPLATE_PREFIX = "baton.v12.job-template."
 
 
-def version_named(name):
+def version_named(name, also=()):
     """The exact version an operator's `--template` names: its short name completed, else the words as given (an
-    unknown one is refused by `template_of` in its own words)."""
-    return TEMPLATE_PREFIX + name if type(name) is str and TEMPLATE_PREFIX + name in TEMPLATES else name
+    unknown one is refused by `template_of` in its own words). `also`: versions beyond `TEMPLATES` a caller composes
+    for (080: the publication worker's recovery template)."""
+    return TEMPLATE_PREFIX + name if type(name) is str and TEMPLATE_PREFIX + name in (*TEMPLATES, *also) else name
 
 
 def short_name(version):
     """The name an operator types for `version` (`implementation-review/4`)."""
     return version[len(TEMPLATE_PREFIX):] if version.startswith(TEMPLATE_PREFIX) else version
+
+
+def schedule_words(job, selector="<instance>", *, source_commit="<commit>", run_id=None):
+    """THE ONE `job schedule J` command a hint names (080, review r1 K/C-e): every operand it requires, its template
+    (07U: refused without one) included; `run_id`, given, names a new Run id."""
+    return ["job", "schedule", str(job), "--instance", str(selector), "--task", "<task>", "--acceptance", "<criterion>",
+            "--job-scope", "<path>", "--source-commit", source_commit, "--template", "<template>",
+            *(["--run-id", run_id] if run_id else []), "--request-file", "<new-file>"]
+
+
+def add_worker_words(role, selector="<instance.json>", *, template="<template>", worker_id="<worker-id>",
+                     request_id="<new-uuid>", document="<document>"):
+    """THE ONE `pool add-worker` command adding a new worker (080, review r3 K: every printer -- the pool commands,
+    the scheduler's fix forms -- builds it here): an implementation or review worker names its account, model, level
+    and reported identity; any other role is a precomposed `--worker <document>`; every one names its template
+    (07U), the Job's own when known. Each operand the operator chooses is a placeholder."""
+    chosen = (["--role", role, "--account", "<account>", "--model", "<model>", "--reasoning-level", "<level>",
+               "--reported-identity", "<identity>"] if role in ("implementation", "review") else ["--worker", document])
+    return ["pool", "add-worker", worker_id, "--instance", str(selector), "--request-id", request_id, *chosen,
+            "--template", short_name(template)]
 
 
 def phase_names(version):

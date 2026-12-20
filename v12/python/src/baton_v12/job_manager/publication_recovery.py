@@ -2792,12 +2792,16 @@ def _bound(binding, jobs, *, job_id, prior_job_id, work_id, document, worker,
             f"under {name_value(work_id)}; a Job's Work is a fact about the "
             f"Job and this operation will not quietly move it", reserved)
     serving = {}
+    cap = creation.job_candidate_cap_of(jobs, prior_job_id)
     for stage in entry["stages"]:
         workers = binding.serving(
             job_id, stage=dict(stage),
             job=dict(publication if stage["kind"] == PUBLICATION_STAGE
                      else job),
-            task=creation.job_task_of(jobs, prior_job_id))
+            task=creation.job_task_of(jobs, prior_job_id),
+            # 07V: the original Job's candidate cap, as its task; the publisher
+            # keeps its own declaration (`job_task.served_cap`).
+            **({} if cap is None else {"cap": cap}))
         if not workers:
             raise _refusing(
                 f"no configured worker can serve Job {name_value(job_id)}'s "

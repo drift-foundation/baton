@@ -35,7 +35,6 @@ import json
 import os
 import re
 import shlex
-import sys
 
 SCHEMA = "baton.v12.model-catalog/1"
 FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model-catalog.json")
@@ -78,12 +77,9 @@ def destination_of(configuration):
 
 
 def stack_command():
-    """05Q (review r4): the installed command a fix names, as
-    `tools.command_errors.installed_line` spells it: the running bundle's
-    own executable when frozen, so a release user can run the line as
-    printed; from source, the installed command's name."""
-    frozen = bool(getattr(sys, "frozen", False)) and hasattr(sys, "_MEIPASS")
-    return shlex.quote(sys.executable) if frozen else "baton-v12-stack"
+    """05Q (review r4): the installed command a fix names, quoted (07Z: `baton_v12.command_line`, the one owner)."""
+    from baton_v12 import command_line
+    return shlex.quote(command_line.executable())
 
 
 NO_SELECTOR = "Baton holds no instance path here"
@@ -95,10 +91,10 @@ def instance_line(words, selector, *, lacking=NO_SELECTOR):
     When it is not, NO PLACEHOLDER is printed: the line stops at
     `--instance` and the text says plainly that the complete command cannot
     be printed, why, and which path completes it."""
-    command = stack_command() + " " + " ".join(words) + " --instance"
+    from baton_v12 import command_line
     if selector:
-        return "`" + command + " " + shlex.quote(str(selector)) + "`"
-    return ("`" + command + "` followed by the path of this instance's " + INSTANCE_FILE + " (no complete command can be "
+        return "`" + command_line.text([*words, "--instance", selector]) + "`"
+    return ("`" + command_line.text([*words, "--instance"]) + "` followed by the path of this instance's " + INSTANCE_FILE + " (no complete command can be "
             "printed: " + lacking + ")")
 
 

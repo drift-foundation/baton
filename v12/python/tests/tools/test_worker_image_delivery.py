@@ -238,12 +238,22 @@ class WorkerDelivery(unittest.TestCase):
         self.build()
         state = str(self.root / 'state')
         code, out, err = self.invoke('--request-id', 'r-1', '--context', str(self.destination), '--state', state)
-        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(code, 0, err)
         record = json.loads(out)
+        said = err.splitlines()
         self.assertEqual(record['requests'], {'r-1': {'context': str(self.destination.resolve())}})
         self.assertEqual(len(self.calls), 2)
+        # 07T (Drift 8): one line per provider says it was built now, and where its log shows Docker's cache use.
+        resolved = Path(state).resolve()
+        self.assertEqual(sorted(said), sorted(
+            f"built    {provider} {record['providers'][provider]['digest']} by docker build; its log "
+            f"{resolved / (provider + '.log')} shows any layer Docker took from its cache" for provider in record['providers']))
         code, again, err = self.invoke('--request-id', 'r-1', '--context', str(self.destination), '--state', state)
         self.assertEqual((code, again, len(self.calls)), (0, out, 2))
+        said = err.splitlines()
+        self.assertEqual(sorted(said), sorted(
+            f"replayed {provider} {record['providers'][provider]['digest']} from {resolved / installer.RECORD}; "
+            "nothing was built" for provider in record['providers']))
         # The same id with another context refuses before building anything.
         other = self.root / 'other-context'
         context.write_context(self.source, other, wheels=self.wheels)
@@ -253,9 +263,16 @@ class WorkerDelivery(unittest.TestCase):
         self.assertEqual(len(self.calls), 2)
 
     def test_installed_command_without_a_context_names_the_operand(self):
-        code, out, err = self.invoke('--request-id', 'r-2', '--state', str(self.root / 'state'))
+        # 07Z (review r1 concern): the retry is rendered from its argv -- a spaced --state stays one word -- and is
+        # labelled the template it is.
+        import shlex
+        state = str(self.root / 'my state')
+        code, out, err = self.invoke('--request-id', 'r-2', '--state', state)
         self.assertEqual((code, out), (1, ''))
-        self.assertIn('--context <release>/worker-context', err)
+        self.assertIn('Template, not runnable as shown; first replace <release>/worker-context: `', err)
+        printed = shlex.split(err.split('`')[1])
+        self.assertEqual(printed[1:], ['pool', 'install-images', '--request-id', 'r-2', '--state', state,
+                                       '--context', '<release>/worker-context'])
         code, out, err = self.invoke('--state', str(self.root / 'state'))
         self.assertEqual(code, 2)
         self.assertIn('--request-id', err)
@@ -272,7 +289,8 @@ class WorkerDelivery(unittest.TestCase):
         with mock.patch.object(stack_command, 'frozen', return_value=True), \
                 mock.patch.object(stack_command, 'executable', return_value=str(release / 'distro/baton-v12-stack')):
             code, out, err = self.invoke('--request-id', 'r-3', '--state', str(self.root / 'state'))
-            self.assertEqual((code, err), (0, ''))
+            self.assertEqual(code, 0, err)
+            self.assertTrue(all(line.startswith('built    ') for line in err.splitlines()), err)
             self.assertEqual(json.loads(out)['context_sha256'], identity)
             own.write_text(json.dumps({'schema': installer.SCHEMA, 'context_sha256': '0' * 64, 'providers': {}}))
             code, out, err = self.invoke('--request-id', 'r-4', '--state', str(self.root / 'state2'))

@@ -106,7 +106,13 @@ class RepositoryUpdate(unittest.TestCase):
         self.assertIn("commit        " + second + " (HEAD of " + self.source + ")", out)
         self.assertIn("declared base " + second + " (recorded in install-inputs.json)", out)
         self.assertIn("instance repository --instance " + self.selector, out)
-        self.assertIn("job schedule J --instance " + self.selector, out)
+        self.assertIn("job schedule '<job>' --instance " + self.selector, out)
+        # 080 (review r2 C-e): filling only the words its label names resolves; nothing else is left to guess.
+        from tests.tools.test_pool_apply import filled_template
+        hint = out.splitlines()[out.splitlines().index("  a Job parked before now (`job create` without --schedule) is scheduled from it with:") + 1]
+        self.assertIn("first replace <job> and ", hint)
+        filled_template(self, hint, {"<job>": "0AB", "<task>": "t", "<criterion>": "c", "<path>": "p",
+                                     "<template>": "implementation-review/4", "<new-file>": "/r.json"})
         self.assertIn("`job create --schedule` starts from " + second, out)
         self.assertIn("--source-commit " + second, out)
         tag = "refs/tags/baton/base/" + second

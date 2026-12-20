@@ -1251,7 +1251,9 @@ The publisher exists because the viewer reads a **document**, and
 scheduling** — the monitor only ever reads a file.
 
 **Starting selects no work.** No Run is submitted, and an empty configured stack
-is a valid idle state.
+is a valid idle state. `start` ends by saying so and how many Jobs the instance
+holds (`this start submitted no Job; N Jobs present`), naming the instance as
+you typed it.
 
 `start` is repeatable: a second `just start` reports the processes already
 running rather than starting a second manager. It is also **safe to run
@@ -1762,14 +1764,20 @@ manifest declares exactly the `/3` role contract's own output descriptors —
 `proposal`, `findings`, `logs`, `handoff`, `response`, each with the contract's
 type, media and limits, none required — and whose role-instructions identity
 names `/3`. The template is required on every worker composition (`pool
-compose-worker`, `pool add-worker`, `--worker DOC` included) and on every Run
-(`job create --schedule`, `job schedule`): there is no default (07U). A worker
+compose-worker`, `pool add-worker`, `--worker DOC` included; a publication
+worker names `output-publication-review/1`, the recovery template its lane
+serves) and on every Run (`job create --schedule`, `job schedule`; a MANUAL Run
+names `baton.v12.manual-research/1`): there is no default (07U, 080). A worker
 composed for another template -- every earlier release's `pool add-worker`
 worker was composed for `/1`, declaring `proposal` alone -- cannot be given a
 `/3` Run: `job create --schedule --template implementation-review/3` refuses
 BEFORE the reservation, the Job and the binding, naming every selected worker
-whose declared outputs are not the result `/3` binds, with its in-place rebuild
-(`pool add-worker W --template implementation-review/3`), and leaves nothing
+whose declared outputs are not the result `/3` binds (compared for every
+template: a worker declaring the handoff outputs serves no baseline template,
+whose Runs carry no handoff context), with its in-place rebuild
+(`pool add-worker W --template implementation-review/3`, plus `--checkout
+<checkout>` for a worker bound to a repository record, which is read again),
+and leaves nothing
 durable behind; the deployment
 holds the same compatibility again when it selects a worker for a `/3`
 stage. A template this build does not carry is refused by
@@ -1785,6 +1793,9 @@ limit to 104857600. Other outputs retain their 1048576-byte limits; the
 Both worker publication and manager custody enforce the declared limit. A `/3`
 worker cannot serve a `/4` Run; compose both implementation and review workers
 for the selected revision. Defaults and previously admitted Runs do not change.
+`pool set-candidate-cap SIZE` instead sets one instance cap (INSTALL.md): each
+Job first scheduled afterwards declares it where it is larger than its template's
+own and keeps it; workers are unchanged and serve every Job.
 This selection does not retry or repair publication of an already failed Run.
 
 **Configuration.** The bootstrap input selects the routing once, as the
@@ -1994,10 +2005,11 @@ prescribe is not a supported path: it could not reach its own snapshot.
 
 A team crosses such a release by exporting its Jobs from the old instance and
 loading them into a fresh instance of the new version: `job export`, then
-`job load` (Job 06C). Those two commands are not built yet. Until they are, the
-instance stays on a version that `just releases` marks `deployable`, and
-`just deploy <project> <version>` of such a version upgrades it in place as
-above.
+`job load` (Job 06C). Export on the old instance, install the new version
+fresh and load there ([INSTALL.md](../INSTALL.md#move-to-a-later-release)).
+Otherwise the instance stays on a version that `just releases` marks
+`deployable`, and `just deploy <project> <version>` of such a version upgrades
+it in place as above.
 
 ### Add or remove a subscription (worker)
 

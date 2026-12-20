@@ -49,7 +49,8 @@ def reassign(selector_path, *, job_id, role, worker_id, expected_worker_id, oper
             raise ContractRefusal("refused", "precondition", "deployment differs from retained project admission")
         compatible = stage_execution.servable_workers(given, binding, stage, submission.job_of(jobs, job_id),
             creation.job_task_of(jobs, job_id), template_version=native_handoffs.template_of(jobs, job_id),
-            execution_worker=worker_id if binding.get("project_source") else None)
+            execution_worker=worker_id if binding.get("project_source") else None,
+            cap=creation.job_candidate_cap_of(jobs, job_id))
         keeping = {w['worker_id'] for w in compatible}
         excluded = {'worker_ids': [w['worker_id'] for w in given['workers'] if w['worker_id'] not in keeping]}
         return scheduler.reassign(jobs, **operands, excluded=excluded, expected_generation=generation["generation"])

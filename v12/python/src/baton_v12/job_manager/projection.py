@@ -73,6 +73,17 @@ _RUNNING = {"design": "running", "design-review": "reviewing", "research": "runn
             "publication": "running"}
 
 
+def _verification(store, job_id):
+    """081 (Drift 28; review r1 K): this Run's verification argv for the status document
+    (`creation.job_verification_of`), contained to THIS Run: a task its delivery reader refuses (a corrupt row,
+    an empty document) reads UNKNOWN with that refusal here and never aborts the projection of other Jobs."""
+    from . import creation
+    try:
+        return creation.job_verification_of(store, job_id)
+    except (ContractRefusal, ValueError) as refused:
+        return {"state": "UNKNOWN", "reason": "this Run's task document could not be read: " + str(getattr(refused, "message", refused))}
+
+
 def receipt_rows(store):
     return [boundaries.row(record, "a persisted receipt",
                            schema.RECEIPT_COLUMNS)
@@ -956,6 +967,7 @@ def materialized(store, stages=None, *, job_ids=None):
                 "project_bindings": {job["job_id"]: project_views.binding(store, job["job_id"]) for job in jobs},
                 "verification_profiles": {job["job_id"]: verification_profiles.for_job(store, job["job_id"]) or {"state": "legacy-unselected"} for job in jobs},
                 "display_names": {job["job_id"]: creation.display_name_of(store, job["job_id"]) for job in jobs},
+                "verifications": {job["job_id"]: _verification(store, job["job_id"]) for job in jobs},
                 "stages_by_job": grouped,
                 "owner_decisions": {job["job_id"]: _decision_records(store, job["job_id"]) for job in jobs},
                 "owner_questions": {job["job_id"]: main_thread.outstanding(store, job["job_id"]) for job in jobs},
@@ -1869,6 +1881,9 @@ def status(store, operations, *, observed_at, job_ids=None):
             **({"display_name": snapshot["display_names"][job["job_id"]]}
                if snapshot["display_names"][job["job_id"]] is not None else {}),
             verification_profile=snapshot.get("verification_profiles", {}).get(job["job_id"], {"state": "legacy-unselected"}),
+            # 081 (Drift 28): the command this Run's task is verified by (or UNKNOWN); absent for a Run with no own task.
+            **({"verification": snapshot["verifications"][job["job_id"]]}
+               if snapshot.get("verifications", {}).get(job["job_id"]) is not None else {}),
             created_at=snapshot["job_origins"][job["job_id"]],
             input_digest=job["input_digest"],
             policy_digest=job["policy_digest"],

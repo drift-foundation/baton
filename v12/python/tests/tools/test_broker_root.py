@@ -409,7 +409,7 @@ class ContractAcrossReleases(_SharedRoot):
         # team's installed bundle, which has no checkout and no upgrade in place.
         ruling = ("No command upgrades a release installation in place (owner ruling 2026-12-17): a team moves to a later "
                   "release by exporting its Jobs and loading them into a fresh installation of that release (`job export`, "
-                  "then `job load`; Job 06C), and those two commands are not built yet.")
+                  "then `job load`; INSTALL.md, \"Move to a later release\").")
         self.assertIn(f"The fix is a release whose broker contract is at least {newer}. " + ruling, str(caught.exception))
         self.assertNotIn("just ", str(caught.exception))
         self.assertNotIn(" deploy ", str(caught.exception))

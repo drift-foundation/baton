@@ -1487,11 +1487,9 @@ class IntegrationRuntimePort:
         DATA: every refusal here carries its commands as `exits`, and its
         prose names none.
         """
-        import shlex
         from baton_v12.worker_manager import attempts, intake, oci
         from baton_v12.worker_manager import integration_retirement as retirement
         from baton_v12.worker_manager.integration_retirement import _exit
-        from tools import command_errors
         held = boundaries.identity(attempt_id, "an integrator attempt id")
         row = attempts._require_attempt(self.manager, held)
         if row["assignment_generation"] is None:
@@ -1514,7 +1512,8 @@ class IntegrationRuntimePort:
             self._jobs_bound[held] = job_id
         name = oci._runtime_name(start)
         # THE COMMAND THAT RUNS THIS RECONCILER NOW, as an argv built with the installed renderer.
-        again = _exit("settle", shlex.split((installed or command_errors.installed_line)(["attempt", "resolve-start", "--attempt", shlex.quote(held)])),
+        from baton_v12.job_manager import owner_settlement
+        again = _exit("settle", owner_settlement._argv(installed, ["attempt", "resolve-start", "--attempt", held]),
                       "settle this integration start now, from Docker's answer")
         tick = ("; the serving manager's next tick asks again", [again])
 

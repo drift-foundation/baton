@@ -204,7 +204,7 @@ class Configuration(Fixture):
             stack.configured({"HOME": self.temp.name})
         said = str(raised.exception)
         self.assertNotIn("STACK.md", said)
-        self.assertIn("`baton-v12-stack status --instance <instance.json>`", said)
+        self.assertIn("`baton-v12-stack status --instance '<instance.json>'`", said)
         self.assertEqual(stack.observe(self.root, environ={"HOME": self.temp.name})["configuration"],
                          {"state": "unconfigured", "detail": said})
 
@@ -259,7 +259,9 @@ class Lifecycle(Fixture):
         self.assertIn(self.environ["BATON_V12_JOB_STORE"], manager)
         # AND NO JOB IS SUBMITTED BY STARTING.
         self.assertNotIn("submit", manager)
-        self.assertIn("no Job was submitted", text)
+        # 07Z: what is true -- this start submitted nothing; this stand-in snapshot carries no Job rows, so the
+        # count is not guessed (from Runs or anything else).
+        self.assertIn("this start submitted no Job; Jobs present: unknown", text)
         # THE PUBLISHER ARGV IS ACCEPTED BY ITS OWN PARSER. The first version
         # put `--root` after the subcommand, argparse refused it, and the
         # publisher exited immediately -- a failure only running the recipes
@@ -2100,6 +2102,8 @@ class AnExistingManagerNeedsEvidenceToo(Fixture):
         self.assertEqual(code, 0)
         self.assertEqual(text.count("already running"), len(stack.PROCESSES))
         self.assertNotIn("has now acknowledged", text)
+        # 07Z (review r1, D): a repeated successful start ends with the same summary as a first one.
+        self.assertIn("this start submitted no Job; ", text)
 
     def test_a_repeated_start_waits_bounded_and_then_refuses(self):
         self.start_both(acknowledge=False)
@@ -3324,6 +3328,96 @@ class WhileRunsAreLiveTheCycleRunsAtTheFloor(_PublisherStores):
         self.assertEqual({pause for pause, _age in seen}, {stack.PUBLISH_FLOOR_SECONDS})
         self.assertLessEqual(self.gate.renders - renders, 3)
         self.assertTrue(all(age is not None and age <= stack.PUBLISH_SECONDS for _pause, age in seen))
+
+
+class NoReleaseIsHandedAJustLine(unittest.TestCase):
+    """07Z (07R review r5): a lifecycle line printed by a release names the installed command -- for a stack root no
+    installed instance owns, by `--root`, the root absolute however it was typed -- and never a `just` line; and
+    `instance start` names the instance as the operator typed it."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name, "state")
+
+    def frozen(self):
+        from tools import stack_command
+        return mock.patch.object(stack_command, "frozen", lambda: True)
+
+    def test_a_release_names_an_unowned_root_by_its_installed_command(self):
+        from tools import command_errors
+        with self.frozen():
+            for typed in (str(self.root), os.path.relpath(self.root)):
+                for verb, spoken in (("status", ["status"]), ("stop", ["instance", "stop"]), ("start", ["instance", "start"])):
+                    with self.subTest(typed=typed, verb=verb):
+                        line = stack._lifecycle(verb, typed)
+                        # absolute, but `..` kept: the kernel resolves it after any symlink (review r1 concern)
+                        self.assertEqual(line, command_errors.command_text([*spoken, "--root", os.path.join(os.getcwd(), typed)]))
+                        self.assertNotIn("just", line)
+            # And the admission timeout that prints it (the review's repro: `instance stop --root state`).
+            with stack.admission(self.root):
+                with self.assertRaises(stack.StackRefusal) as raised:
+                    with stack.admission(os.path.relpath(self.root), wait=0.01, sleep=lambda _: None):
+                        pass
+            self.assertIn("Run `" + command_errors.command_text(["status", "--root", os.path.join(
+                os.getcwd(), os.path.relpath(self.root))]) + "`", str(raised.exception))
+        self.assertNotIn("just", str(raised.exception))
+
+    def test_a_release_with_no_instance_of_its_own_names_a_placeholder_not_a_justfile(self):
+        from tools import command_errors
+        with self.frozen():
+            line = stack._lifecycle("status")
+            self.assertEqual(line, command_errors.command_text(["status", "--instance", "<instance.json>"]))
+        self.assertNotIn("just", line)
+
+    def test_the_summary_counts_Jobs_not_Runs(self):
+        """07Z (review r1, item 9): one parked Job (no Run) is one Job; one Job with a replaced Run is one Job."""
+        # (review r2: as the production projection writes them, every Job row says archived=False; the snapshot's
+        # `works` -- or its `work_archives` receipts -- say which Job is archived)
+        rows = [{"work_id": "w-parked", "runs": [], "archived": False},
+                {"work_id": "w-replaced", "runs": [{}, {}], "archived": False},
+                {"work_id": "w-old", "archived": False}, {"work_id": "w-older", "archived": False}]
+        works = [{"work_id": "w-parked"}, {"work_id": "w-replaced"}, {"work_id": "w-old", "archived": True},
+                 {"work_id": "w-older"}]
+        published = {"state": "fresh", "document": {"job_rows": rows, "works": works, "jobs": [{"job_id": "r1"}, {"job_id": "r2"}],
+                                                     "work_archives": {"w-older": {"archived": True}}}}
+        said = io.StringIO()
+        with mock.patch.object(stack, "snapshot", return_value=published):
+            stack._started(self.root, "~/baton-instances/acme/instance.json", said)
+        self.assertEqual(said.getvalue(), "instance: ~/baton-instances/acme/instance.json\n"
+                                          "this start submitted no Job; 2 Jobs present (2 archived)\n")
+        said = io.StringIO()
+        with mock.patch.object(stack, "snapshot", return_value=dict(published, document={"job_rows": rows[:1]})):
+            stack._started(self.root, None, said)
+        self.assertEqual(said.getvalue(), "state root: " + str(self.root) + "\nthis start submitted no Job; 1 Job present\n")
+
+    def test_a_root_with_dotdot_is_printed_as_typed_not_collapsed(self):
+        """07Z (review r1 concern): `..` after a symlink is the kernel's to resolve; the printed root keeps it."""
+        from tools import command_errors
+        real = Path(self.temp.name, "real", "inner")
+        real.mkdir(parents=True)
+        os.symlink(real, Path(self.temp.name, "link"))
+        typed = os.path.join(self.temp.name, "link", "..", "state")
+        with self.frozen():
+            line = stack._lifecycle("status", typed)
+            self.assertEqual(line, command_errors.command_text(["status", "--root", typed]))
+
+    def test_start_names_the_instance_as_the_operator_typed_it(self):
+        from tools import stack_command
+        real = Path(self.temp.name, "20261220T000000Z", "instance.json")
+        real.parent.mkdir()
+        real.write_text("{}")
+        typed = Path(self.temp.name, "project")
+        typed.symlink_to(real.parent)
+        argv = stack_command.selected(["start", "--instance", str(typed / "instance.json")])
+        self.assertEqual(argv, ["start", "--instance=" + str(real.resolve())])
+        self.assertEqual(stack_command.typed(str(real.resolve())), str(typed / "instance.json"))
+        logs = Path(self.temp.name, "logs")
+        with mock.patch.object(stack, "instance_settings", return_value=({"state": str(self.root), "logs": str(logs)}, {})), \
+                mock.patch.object(stack, "start", return_value=0) as started:
+            head, rest = stack.selection(argv)   # as the installed dispatcher hands it on (`stack_command._stack`)
+            self.assertEqual(stack.main(head + rest, stream=io.StringIO(), environ={}), 0)
+        self.assertEqual(started.call_args.kwargs["selector"], str(typed / "instance.json"))
 
 
 def job_observation_stale():

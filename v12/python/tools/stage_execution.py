@@ -6373,9 +6373,10 @@ class StageDeployment:
                     f"one deployment names one integrator",
                     category="refused", code="precondition")
         binding = self.binding_for(job_id)
+        reader = single_worker.job_task_reader(self.jobs)
         return _served_deployment(
-            self.given, named[0], binding,
-            single_worker.job_task_reader(self.jobs)(job_id=job_id))
+            self.given, named[0], binding, reader(job_id=job_id),
+            cap=reader.candidate_cap(job_id))
 
     def integration_port_for(self, job_id, *, line_id, proposal_id,
                              canonical_target_id):
@@ -8455,7 +8456,7 @@ def _producer_of(given, binding):
             f"configure", category="refused", code="precondition")
 
 
-def _with_job_task(held, binding, job_task):
+def _with_job_task(held, binding, job_task, cap=None):
     """One held deployment, serving this Job's own task if it has one.
 
     `job_task` is the answer `single_worker.job_task_reader` gives for this
@@ -8493,7 +8494,9 @@ def _with_job_task(held, binding, job_task):
         return held
     from tools import job_task as composer
 
-    manifest = composer.manifest_for(held["input_manifest"], job_task)
+    # 07V: `cap` is this Job's own candidate cap (`job_task_reader(...).
+    # candidate_cap`), None for its template's own.
+    manifest = composer.manifest_for(held["input_manifest"], job_task, cap)
     return dict(held, input_manifest=manifest,
                 task_bytes=composer.delivered_bytes(job_task))
 
@@ -8599,7 +8602,7 @@ def publication_input_identity(given, binding, job_task=None):
     return None
 
 
-def _served_deployment(given, worker, binding, job_task=None, policy_digest=None):
+def _served_deployment(given, worker, binding, job_task=None, policy_digest=None, cap=None):
     """The held deployment this worker actually serves THIS Job's stage under.
 
     W130216 review [P1]. THE INTEGRATION ROLE IS THE ONE THAT CANNOT BE
@@ -8654,8 +8657,10 @@ def _served_deployment(given, worker, binding, job_task=None, policy_digest=None
     # submitted by hand, created before the relation existed, or created
     # against a deployment that composes none -- and its delivery is the
     # installed one exactly as before.
-    held = _on_created_work(given, _with_job_task(held, binding, job_task),
-                            binding)
+    # 07V: this Job's candidate cap, as the worker's role is served it.
+    from tools import job_task as composer
+    held = _on_created_work(given, _with_job_task(
+        held, binding, job_task, composer.served_cap(worker["role"], cap)), binding)
     if worker["role"] == PUBLICATION_ROLE and binding["job_id"] is not None:
         # W385695 / REC-9 (review 2026-11-23T18-55-03Z R3): THE PUBLICATION
         # ROLE IS THE OTHER ONE THAT IS NOT CONFIGURED PER JOB. It is
@@ -8713,9 +8718,14 @@ def _declared_contract_disagreement(manifest, template_version):
             or not role_contract.is_handoff_capable(template_version):
         return None
     contract = role_contract.contract_for(template_version)
+    # 07V: a manifest served for a Job created with a larger candidate cap
+    # declares that cap (`_with_job_task`), and is held to the contract with it.
+    cap = role_contract.job_candidate_cap(
+        role_contract.candidate_cap(manifest["outputs"]), template_version)
     try:
         role_capability.declared_result_contract(
-            contract, manifest["outputs"], what="this configured worker")
+            contract, manifest["outputs"], what="this configured worker",
+            cap=cap)
     except ContractRefusal:
         return (digest(manifest["outputs"]), digest(contract["outputs"]))
     return None
@@ -8852,16 +8862,17 @@ def _job_workers(deployment, stage, job=None):
     # 03K: a replacement successor's stage reads its predecessor's upgrade.
     from baton_v12.job_manager.run_replacement import inherited_stage_upgrades
     given = inherited_stage_upgrades(deployment.jobs._connection, deployment.given) if getattr(deployment, "jobs", None) is not None else deployment.given
+    reader = single_worker.job_task_reader(deployment.jobs)
     return binding, servable_workers(
-        given, binding, stage, job,
-        single_worker.job_task_reader(deployment.jobs)(
-            job_id=stage["job_id"]),
+        given, binding, stage, job, reader(job_id=stage["job_id"]),
         # THE CREATED TEMPLATE, read from the Job store's own creation
         # record; `None` for a legacy or hand-submitted Job (W385331 C1).
         template_version=native_handoffs.template_of(deployment.jobs,
                                                      stage["job_id"]),
         execution_worker=assigned["worker_id"] if assigned and binding.get("project_source") else None,
-        worker_request=_worker_request(deployment.jobs, stage))
+        worker_request=_worker_request(deployment.jobs, stage),
+        # 07V: the candidate cap this Job was created with.
+        cap=reader.candidate_cap(stage["job_id"]))
 
 
 def _recorded_input(deployment, job_id):
@@ -8890,7 +8901,7 @@ def _worker_request(jobs, stage):
 
 def servable_workers(given, binding, stage, job, job_task=None,
                      template_version=None, execution_worker=None,
-                     worker_request=None):
+                     worker_request=None, cap=None):
     """The same rule, from DOCUMENTS alone. W358969.
 
     SPLIT OUT RATHER THAN COPIED, and the split is the point. A caller that
@@ -8925,7 +8936,7 @@ def servable_workers(given, binding, stage, job, job_task=None,
     # the provider from the same derivation, so a worker admitted here is one
     # whose own validator holds the operands this compared.
     served = {one["worker_id"]: _served_deployment(given, one, binding,
-                                                   job_task, job["policy_digest"])
+                                                   job_task, job["policy_digest"], cap)
               for one in lane}
     compatible = [one for one in lane
                   if not _disagreements(served[one["worker_id"]], stage, job,
@@ -10109,13 +10120,13 @@ def _integration_operations(given, worker, provider, control_store, authority,
     reference to.
     """
     composed = []
+    tasks = single_worker.job_task_reader(job_store)
     try:
         for binding in given["job_bindings"]:
             composed.append((binding["job_id"], single_worker.worker_operations(
                 _served_deployment(
-                    given, worker, binding,
-                    single_worker.job_task_reader(job_store)(
-                        job_id=binding["job_id"])),
+                    given, worker, binding, tasks(job_id=binding["job_id"]),
+                    cap=tasks.candidate_cap(binding["job_id"])),
                 control_store,
                 authority, provider, engine_run=engine_run, clock=clock,
                 checkpoint=checkpoint, dispose=lambda: None,

@@ -28,6 +28,7 @@ differs named. Safe refusal is the whole answer the owner selected; there is no
 migration or repair interface, and a running stack is never overwritten.
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -205,17 +206,38 @@ def has_justfile(channel_name):
     return channel_name != "release"
 
 
-def lifecycle(places, verb, channel_name, identity=None):
-    """07R: THE ONE PRINTED LINE that runs lifecycle `verb` (`start`, `stop`, `status`) of the instance at `places`
-    from any directory, and THE ONE PLACE its form is decided by channel (review r1: nothing else asks). A release instance has no justfile and needs nothing but its installed
-    command, in the spelling its runtime speaks (`identity`; None is this build); a dev instance keeps its own
-    justfile's recipe. Each operand is one quoted shell word."""
-    import shlex
-    from tools import cli_renames, instance_name
+def lifecycle_argv(places, verb, channel_name, identity=None, selector=None):
+    """07R: THE ONE COMMAND that runs lifecycle `verb` (`start`, `stop`, `status`) of the instance at `places`
+    from any directory, as an argv, and THE ONE PLACE its form is decided by channel (review r1: nothing else asks).
+    A release instance has no justfile and needs nothing but its installed command, in the spelling its runtime
+    speaks (`identity`; None is this build), naming the instance by `selector` -- the operator's own spelling of
+    it -- or its layout's instance.json; a dev instance keeps its own justfile's recipe."""
+    from tools import instance_name
     if not has_justfile(channel_name):
-        spoken = cli_renames.spoken_by(identity or {"cli_spelling": cli_renames.SPELLING}, [verb])
-        return " ".join([shlex.quote(places["command"])] + spoken + ["--instance", shlex.quote(places["instance"])])
-    return instance_name.command([verb], places["justfile"])
+        return own_argv(places, [verb], identity, selector)
+    return instance_name.recipe_argv([verb], places["justfile"])
+
+
+def own_argv(places, words, identity=None, selector=None):
+    """THE ONE ARGV that runs `words` on the instance at `places` with that instance's OWN installed command
+    (`verify` refuses any other executable), in the spelling its runtime speaks (`identity`; None is this build),
+    naming the instance by `selector` or its layout's instance.json. 06C review r3 K: a command printed for ANOTHER
+    instance than the running one names it so (14.2 assembly: shared with `lifecycle_argv`)."""
+    from tools import cli_renames
+    spoken = cli_renames.spoken_by(identity or {"cli_spelling": cli_renames.SPELLING}, words)
+    return [places["command"], *spoken, "--instance", str(selector or places["instance"])]
+
+
+def own_command(places, words, identity=None):
+    """The printed line of `own_argv`, every operand one quoted shell word."""
+    import shlex
+    return shlex.join(own_argv(places, words, identity))
+
+
+def lifecycle(places, verb, channel_name, identity=None, selector=None):
+    """07R: the printed line of `lifecycle_argv`, every operand one quoted shell word (07Z: by `shlex.join`)."""
+    import shlex
+    return shlex.join(lifecycle_argv(places, verb, channel_name, identity, selector))
 
 
 def emit(destination, *, authority_uuid, identity, runtime, now=None,
@@ -414,6 +436,65 @@ def verify(document):
             + document["runtime"]["digest"][:16] + "... Nothing here upgrades a "
             "deployment in place; prepare a new destination.")
     return held
+
+
+class StoreInaccessible(InstanceRefusal):
+    """Round 3 (U4): the Job store PATH cannot be examined, or holds something
+    that is not a store file. That is not an absent store: one may be there."""
+
+    def __init__(self, place, why):
+        self.place, self.why = place, why
+        super().__init__("this instance's Job store path " + str(place) + " is inaccessible (" + why + "); that is not "
+                         "an absent store, because one may exist there")
+
+
+def job_store_place(document):
+    """This instance's Job store path, or None when the instance HAS NONE YET.
+
+    ABSENT IS PROVEN, NOT ASSUMED (05U round 3, U4). None is answered only when
+    the path does not exist. A path that cannot be examined (permission, a
+    parent that is not a directory), a dangling link, or anything that is not a
+    regular file raises `StoreInaccessible`, so no caller reads "cannot look"
+    as "nothing journalled". The one check: `account` and every read-only store
+    opener (`read_stores`) ask it."""
+    import stat
+    place = layout(document["destination"])["job_store"]
+    try:
+        found = os.stat(place)
+    except FileNotFoundError:
+        if os.path.lexists(place):
+            raise StoreInaccessible(place, "it is a link to nothing")
+        return None
+    except OSError as failure:
+        raise StoreInaccessible(place, type(failure).__name__ + ": " + str(failure.strerror or failure))
+    if not stat.S_ISREG(found.st_mode):
+        raise StoreInaccessible(place, "it is not a regular file")
+    return place
+
+
+@contextlib.contextmanager
+def read_stores(document, *, incarnation, clock=None):
+    """THE read-only opener of one instance's stores (06C review D): a context
+    manager yielding `(Authority, Job store or None)`, both opened read-only, so
+    nothing is created, migrated, locked or written. The Job store is None only
+    when it is proven absent (`job_store_place`). The runtime is NOT verified:
+    reading needs no runtime of the instance's own (`job export` reads an
+    instance an earlier release installed)."""
+    from baton_v12.authority import Authority
+    from baton_v12.job_manager import JobStore
+    with contextlib.ExitStack() as stack:
+        authority = stack.enter_context(Authority.open_readonly(
+            layout(document["destination"])["authority_store"], expected_authority_uuid=document["authority_uuid"]))
+        place = job_store_place(document)
+        if place is None:
+            jobs = None
+        else:
+            if clock is None:
+                from tools.job_manager import _utc_clock
+                clock = _utc_clock()
+            jobs = stack.enter_context(JobStore.open_readonly(place, authority_uuid=document["authority_uuid"],
+                                                              incarnation=incarnation, clock=clock))
+        yield authority, jobs
 
 
 def settings(document):

@@ -47,7 +47,7 @@ import sys
 import time
 from types import SimpleNamespace
 
-from tools import command_errors
+from tools import command_errors, instance
 
 PROG = "baton-v12-stack account"
 REGISTRY = "credential-sources.json"
@@ -72,11 +72,14 @@ class AccountRefusal(command_errors.CommandRefusal):
 
 
 def _line(*words):
-    return "`" + command_errors.installed_line(list(words)) + "`"
+    """080 (review r1 C-e): one installed command named in prose, its template label naming any word to fill."""
+    return command_errors.shown(list(words))
 
 
 def _fresh():
-    return "<new-uuid>"
+    """07Z: a printed retry's request id, fresh so it runs as shown (`command_line.fresh_request_id`)."""
+    from baton_v12 import command_line
+    return command_line.fresh_request_id()
 
 
 # -- the instance, its registry and its broker root ---------------------------
@@ -124,7 +127,7 @@ class Context(Selected):
         except (UnicodeDecodeError, ValueError):
             raise AccountRefusal("the credential registry " + str(self.registry) + " is not one JSON document; "
                                  "move it aside and re-add each account with "
-                                 + _line("account", "add", "ACCOUNT", "--instance", self.selector, "--request-id", _fresh())
+                                 + _line("account", "add", "claude-<label>", "--instance", self.selector, "--request-id", _fresh())
                                  + ". Nothing was changed.")
         self._proved(user_credentials.held_registry, document)
         return document
@@ -167,7 +170,6 @@ class Context(Selected):
         same verb, account and options -- except a `login` of an account not yet under that root, whose one working
         step is the `add` that creates it (and logs it in). A registry whose root is not a full path has no retry
         that works, and says what to repair instead."""
-        import shlex
         from tools import broker_accounts
 
         args = self.request
@@ -184,7 +186,7 @@ class Context(Selected):
         words = ["account", verb, args.account, "--instance", self.selector, "--broker-root", root,
                  *(("--force",) if verb == "login" and getattr(args, "force", False) else ()),
                  *(("--request-id", _uuid()) if verb == "add" else ())]
-        return "run `" + command_errors.installed_line([shlex.quote(word) for word in words]) + "`"
+        return "run `" + command_errors.command_text(words) + "`"
 
     def _held_root(self):
         from tools import credential_broker
@@ -448,7 +450,7 @@ def cmd_check(context, args, stream, now):
     registered = context.registered()
     if not registered:
         raise AccountRefusal("no account is registered with this instance (" + str(context.registry) + "); add one with "
-                             + _line("account", "add", "ACCOUNT", "--instance", context.selector, "--request-id", _fresh()))
+                             + _line("account", "add", "claude-<label>", "--instance", context.selector, "--request-id", _fresh()))
     unknown = sorted(set(args.accounts) - set(registered))
     if unknown:
         raise AccountRefusal("not registered with this instance: " + ", ".join(unknown) + "; add each with "
@@ -560,7 +562,7 @@ def cmd_refresh(context, args, stream, now, refresher=None, opener=None, clock=N
     registered = context.registered()
     if not registered:
         raise AccountRefusal("no account is registered with this instance; add one with "
-                             + _line("account", "add", "ACCOUNT", "--instance", context.selector, "--request-id", _fresh()))
+                             + _line("account", "add", "claude-<label>", "--instance", context.selector, "--request-id", _fresh()))
     unknown = sorted(set(args.accounts) - set(registered))
     if unknown:
         raise AccountRefusal("not registered with this instance: " + ", ".join(unknown) + "; add each with "
@@ -590,14 +592,10 @@ def cmd_login(context, args, stream, now):
 # -- pause and resume (05U) ---------------------------------------------------
 
 
-class StoreInaccessible(AccountRefusal):
-    """Round 3 (U4): the Job store PATH cannot be examined, or holds something
-    that is not a store file. That is not an absent store: one may be there."""
-
-    def __init__(self, place, why):
-        self.place, self.why = place, why
-        super().__init__("this instance's Job store path " + str(place) + " is inaccessible (" + why + "); that is not "
-                         "an absent store, because one may exist there")
+# Round 3 (U4): the Job store PATH cannot be examined, or holds something that
+# is not a store file. The one check and its refusal are `instance`'s (06C
+# review r2 D); every `account` caller turns it into its own refusal.
+StoreInaccessible = instance.StoreInaccessible
 
 
 def _job_store(context, *, write, clock=None):
@@ -608,23 +606,13 @@ def _job_store(context, *, write, clock=None):
     parent that is not a directory), a dangling link, or anything that is not
     a regular file raises `StoreInaccessible`, so no caller reads "cannot
     look" as "nothing journalled and nothing paused"."""
-    import stat
-
     from baton_v12.job_manager import JobStore
     from tools import instance, stage_execution
 
     held = instance.read(context.selector)
-    place = instance.layout(held["destination"])["job_store"]
-    try:
-        found = os.stat(place)
-    except FileNotFoundError:
-        if os.path.lexists(place):
-            raise StoreInaccessible(place, "it is a link to nothing")
+    place = instance.job_store_place(held)
+    if place is None:
         return None
-    except OSError as failure:
-        raise StoreInaccessible(place, type(failure).__name__ + ": " + str(failure.strerror or failure))
-    if not stat.S_ISREG(found.st_mode):
-        raise StoreInaccessible(place, "it is not a regular file")
     return (JobStore.open if write else JobStore.open_readonly)(
         place, authority_uuid=held["authority_uuid"], incarnation="account-pause", clock=clock or stage_execution._now)
 
@@ -656,20 +644,17 @@ def _paused_words(one):
 
 
 def _resume_words(context, one):
-    return one.get("resume") or command_errors.installed_line(
+    return one.get("resume") or command_errors.command_text(
         ["account", "resume", one["account"], "--instance", context.selector, "--request-id", _uuid()])
 
 
-def _uuid():
-    import uuid
-    return str(uuid.uuid4())
+_uuid = _fresh
 
 
 def _requested(context, args, request_id):
-    import shlex
-    return "`" + command_errors.installed_line([shlex.quote(word) for word in (
+    return "`" + command_errors.command_text([
         "account", args.verb, args.account, "--instance", context.selector,
-        *(("--reason", args.reason) if getattr(args, "reason", None) else ()), "--request-id", request_id)]) + "`"
+        *(("--reason", args.reason) if getattr(args, "reason", None) else ()), "--request-id", request_id]) + "`"
 
 
 def _fresh_pause(context, args, store):
@@ -816,12 +801,11 @@ def _unjournalled(context, args):
     Job store journal already recorded (`account pause` / `account resume`
     keep theirs there). An instance with no Job store has journalled nothing.
     A Job store that cannot be read refuses too: the id cannot be shown unused."""
-    import shlex
 
     words = ["account", args.verb, *([args.account] if hasattr(args, "account") else sorted(args.accounts)),
              "--instance", context.selector,
              *(("--broker-root", args.broker_root) if getattr(args, "broker_root", None) else ())]
-    rerun = "`" + command_errors.installed_line([shlex.quote(word) for word in (*words, "--request-id", _uuid())]) + "`"
+    rerun = "`" + command_errors.command_text([*words, "--request-id", _uuid()]) + "`"
     from baton_v12.contracts import ContractRefusal
     from baton_v12.worker_manager import boundaries
 

@@ -4178,7 +4178,8 @@ class OneInstalledPublisherServesRecoveriesOnTwoWorks(_InstalledFixture):
             network=None, credential_sources=None, credentials=None,
             workspace_group=self.config["workspace_group"],
             task_document=self.publication_task, record_path=POOLED_RECORD,
-            checkout=self.checkout, now="2026-11-23T00:00:00.000Z")
+            checkout=self.checkout, now="2026-11-23T00:00:00.000Z",
+            template_version=pool.PUBLICATION_TEMPLATE)
         self.publisher = self.composed_publisher["worker"]
         self.policy = self.publisher["deployment"]["policy_digest"]
 
@@ -4871,6 +4872,50 @@ class OneInstalledPublisherServesRecoveriesOnTwoWorks(_InstalledFixture):
                            "profile_digest":
                                admitted["worker"]["profile_digest"]},
                     job=job, task=task), [])
+
+    def test_a_capped_original_job_selects_its_recovery_under_its_cap(self):
+        """07V: A JOB'S CANDIDATE CAP TRAVELS INTO ITS RECOVERY'S SELECTION.
+        The admission asks the binding for each stage under the original
+        Job's cap. The fixture's Job was created uncapped, so the recorder
+        answers from the shipped selector without it; how a capped Job is
+        served (the publisher keeping its own declaration) is
+        test_pool_apply.SetCandidateCap's."""
+        from unittest import mock
+
+        cap = 2 * role_contract.MAX_OUTPUT_BYTES
+        originals = {one["job_id"] for one in self.failed.values()}
+        real = creation.job_candidate_cap_of
+        asked = []
+        with mock.patch.object(
+                creation, "job_candidate_cap_of",
+                lambda store, job_id: cap if job_id in originals
+                else real(store, job_id)):
+            held = self.ports()
+            serving = held["binding"].serving
+
+            def recorded(job_id, **given):
+                asked.append(given.pop("cap", None))
+                return serving(job_id, **given)
+
+            held["binding"].serving = recorded
+            for failed in self.failed.values():
+                self.decided(failed, held)
+            first = {name: self.admit(failed, held)
+                     for name, failed in self.failed.items()}
+            self.serving()
+            for _ in range(2):
+                self.tick()
+            second = {name: self.admit(failed, held)
+                      for name, failed in self.failed.items()}
+        self.assertTrue(asked)
+        self.assertEqual(set(asked), {cap}, asked)
+        for name, reviewer in (("a", "review-a"), ("b", "review-b")):
+            with self.subTest(recovery=name):
+                self.assertEqual(second[name]["state"], "admitted",
+                                 (first[name], second[name]))
+                self.assertEqual(second[name]["binding"]["serving"],
+                                 {"publication": ["publisher"],
+                                  "review": [reviewer]})
 
     def test_a_cancelled_recovery_is_stopped_and_settled_through_the_pool(self):
         """CANCELLATION IN FLIGHT, in the pooled composition. The pool routes
@@ -5973,7 +6018,8 @@ class TheConnectedRecoveryFromARealPooledProducer(
             network=None, credential_sources=None, credentials=None,
             workspace_group=self.config["workspace_group"],
             task_document=task, record_path=POOLED_RECORD,
-            checkout=self.checkout, now="2026-11-23T00:00:00.000Z")["worker"]
+            checkout=self.checkout, now="2026-11-23T00:00:00.000Z",
+            template_version=pool.PUBLICATION_TEMPLATE)["worker"]
         self.assertEqual(self.publisher["deployment"]["policy_digest"],
                          self.policy)
         # ONE WORKSPACE ROOT PER INSTANCE: this fixture pool's own.

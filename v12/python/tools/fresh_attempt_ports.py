@@ -793,7 +793,7 @@ class DeploymentBinding:
             self._configuration(),
             {"job_id": job_id, "job_work_id": work_id}, task)
 
-    def serving(self, job_id, *, stage, job, task=None, template=None):
+    def serving(self, job_id, *, stage, job, task=None, template=None, cap=None):
         """Which configured workers can serve THIS stage of THIS Job.
 
         THE OPERANDS ARE THE SUBMITTED ONES. The first cut of this adapter
@@ -822,7 +822,7 @@ class DeploymentBinding:
         try:
             compatible = stage_execution.servable_workers(
                 configured, binding, dict(stage, job_id=job_id), job, task,
-                template_version=template)
+                template_version=template, cap=cap)
         except ContractRefusal:
             # THE SELECTOR'S OWN REFUSAL IS AN ANSWER HERE, not a failure.
             # `_job_workers` refuses when nothing can serve the stage, and
@@ -852,10 +852,8 @@ def pending_refusal(root, kind):
     chosen = (intent.get("selection") if type(intent) is dict else None) or {}
     selector = instance.layout(str(root))["instance"]
     if kind == "image":
-        words = ["pool", "upgrade-image", "--instance", selector] + [
-            word for flag, key in (("--worker-id", "worker"), ("--from-image", "from_image"), ("--image", "image"),
-                                   ("--cli-build", "cli_build"), ("--source", "source"))
-            for word in (flag, chosen.get(key) or "<" + flag[2:] + ">")]
+        from tools import worker_image_upgrade
+        words = worker_image_upgrade.retry_words(selector, chosen)
     elif kind == "policy":
         words = ["pool", "transition-policy", "--instance", selector, "--request-id",
                  chosen.get("operation") or "<request-id>", "--expected-configuration",

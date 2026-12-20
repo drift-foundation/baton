@@ -39,8 +39,10 @@ def frozen():
 
     PyInstaller sets `sys.frozen` and `sys._MEIPASS`; both are read rather than
     one, because a bundle that set only the first would be some other tool's.
+    07Z: asked of the one owner, `baton_v12.command_line.frozen`.
     """
-    return bool(getattr(sys, "frozen", False)) and hasattr(sys, "_MEIPASS")
+    from baton_v12 import command_line
+    return command_line.frozen()
 
 
 def executable():
@@ -422,7 +424,19 @@ def selected(argv):
         return list(argv)
     if missing or short or len(values) > 1:
         _refuse_selector(argv, rest, first, values, short, missing)
-    return [*rest[:first], INSTANCE + "=" + os.path.realpath(values[0]), *rest[first:]]
+    resolved = os.path.realpath(values[0])
+    _TYPED[resolved] = values[0]
+    return [*rest[:first], INSTANCE + "=" + resolved, *rest[first:]]
+
+
+# 07Z: the one selector of this invocation as the operator typed it, by the real path `selected` handed on.
+_TYPED = {}
+
+
+def typed(selector):
+    """The instance selector as the operator typed it, when `selected` resolved it to `selector`; else `selector`.
+    Only what is PRINTED uses it: every read goes through the resolved path."""
+    return _TYPED.get(selector, selector)
 
 
 def _refuse_selector(argv, rest, first, values, short, missing):

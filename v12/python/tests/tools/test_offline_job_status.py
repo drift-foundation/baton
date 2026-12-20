@@ -228,7 +228,8 @@ class OfflineJobStatus(test_connected_creation.ConnectedCreationCase,
         self.assertEqual(queued['job_id'], test_connected_creation.fixture_job_id('job-offline-queued'))
         self.assertEqual(queued['binding']['job_work_id'], self.job_work(test_connected_creation.fixture_job_id('job-offline-queued')))
         shown = self.client('status')
-        self.assertIn('Job Unnamed (study) | Unassigned | Unknown (no project binding): MANUAL · CLOSED', shown)
+        # 081: every row leads with its Job's display ID.
+        self.assertIn('Job 000 Unnamed (study) | Unassigned | Unknown (no project binding): MANUAL · CLOSED', shown)
         self.assertIn('offline-queued |', shown)
         self.assertIn('Retained findings:', shown)
         exported = json.loads(self.client('status', '--json'))
@@ -253,7 +254,9 @@ class OfflineJobStatus(test_connected_creation.ConnectedCreationCase,
         self.assertIn('last at ' + activity['observed_at'], shown)
         for job in exported['jobs']:
             view = job_observation.job_view(exported, job, labels=project_views.labels(exported, job))
-            self.assertIn('Job ' + view['job_name'] + ' | ' + view['project_name'] + ' | ' + view['team_name'] + ': ' + view['labelled_headline'], shown)
+            from tools import job_viewer
+            row = job_viewer.run_row(exported, job, view)  # 081: the Job's display ID and the row's word
+            self.assertIn('Job ' + row['display'] + ' ' + view['job_name'] + ' | ' + view['project_name'] + ' | ' + view['team_name'] + ': ' + row['words'], shown)
             for phase in view['phases']:
                 self.assertIn(phase['stage_id'] + ': ' + phase['position'], shown)
                 for fact in phase['facts']:

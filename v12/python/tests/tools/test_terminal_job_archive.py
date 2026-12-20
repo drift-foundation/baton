@@ -689,7 +689,8 @@ class HostRunEnd(JobArchiveCase):
         self.assertNotIn(again, earlier)
         self.assertIsNone(self.host(again)["closure"])
         self.assertEqual({run: self.host(run) for run in earlier}, before)
-        self.assertIn("Job B | Fixture project | Fixture team: MANUAL OPEN   HOST", self.ok("status", "--instance", self.selector))
+        # 081: the reopened host Run's row leads with its Job's display ID, like every `status` row.
+        self.assertIn("Job " + job + " B | Fixture project | Fixture team: MANUAL OPEN   HOST", self.ok("status", "--instance", self.selector))
         self.assertIn("HOST", self.viewer_row())
         view = self.tui()
         self.assertIn(again, view.ids())
@@ -2137,6 +2138,20 @@ class OneRunWordInstalled(JobArchiveCase):
         self.assertEqual((shown["run"], shown["headline"]), (self.job, "QUEUED"))
 
     def test_a_deployment_wide_act_naming_another_run_reaches_job_status(self):
+        self.deployment_wide_acts("07f r5")
+
+    def test_07q_a_reason_spelling_another_runs_identity_is_no_ownership(self):
+        """07Q (07F r5 R2): the operator's free-text lock and pause reason is Run 002's own UUID. A reason is no
+        ownership field, so the scoped load behind `job status 001` still holds the lock and the pause."""
+        self.deployment_wide_acts(self.other)
+
+    def test_07q_a_request_id_spelling_another_runs_identity_is_no_ownership(self):
+        """07Q r2 (07Q r1 review item 1): the operator's `--request-id` (the act's `operation_id`) is Run 002's
+        UUID for the lock and its stage id for the pause. An operation id is the operator's choice, no ownership
+        field, so the scoped load behind `job status 001` still holds the lock and the pause."""
+        self.deployment_wide_acts("07q r2", lock_id=self.other, pause_id=None)
+
+    def deployment_wide_acts(self, reason, lock_id="07f-r5-lock", pause_id="07f-r5-pause"):
         """07F round 5 (R2, the r4 review repro): the sole worker is locked, or its account paused, while Run
         002 holds it (SIMULATED: `live_on` reports 002's allocation, so the journalled act lists 002 inside its
         result, as `worker_lock` and `account_pause` record a live Run); then 002 lets go. The lock and the
@@ -2160,8 +2175,8 @@ class OneRunWordInstalled(JobArchiveCase):
             from baton_v12.authority.catalog import _Owner
             owner = _Owner(self.owned["authority_uuid"], "fixture.owner", "principal:owner", 0, (str(self.root),))
             with JobStore.open(self.owned["job_store"], authority_uuid=self.owned["authority_uuid"], incarnation="07f-r5", clock=lambda: NOW) as jobs:
-                account_pause.pause(jobs, owner, operation_id="07f-r5-pause", account=account, selector=self.selector)
-        acts = [("pool lock", lambda: self.ok("pool", "lock", worker, "--reason", "07f r5", "--instance", self.selector, "--request-id", "07f-r5-lock")),
+                account_pause.pause(jobs, owner, operation_id=pause_id or stage, account=account, reason=reason, selector=self.selector)
+        acts = [("pool lock", lambda: self.ok("pool", "lock", worker, "--reason", reason, "--instance", self.selector, "--request-id", lock_id)),
                 ("account pause", pause)]
         for name, act in acts:
             with self.subTest(act=name):
@@ -2169,7 +2184,7 @@ class OneRunWordInstalled(JobArchiveCase):
                         mock.patch.object(worker_lock, "_move_off", return_value={}):
                     act()
                 with JobStore.open_readonly(self.owned["job_store"], authority_uuid=self.owned["authority_uuid"], incarnation="07f-r5", clock=lambda: NOW) as jobs:
-                    journalled = [row for row in jobs._connection.execute("SELECT result FROM operations WHERE operation_id LIKE '07f-r5-%' OR result LIKE '%07f-r5-%'")]
+                    journalled = [row for row in jobs._connection.execute("SELECT result FROM operations WHERE kind IN (?, ?)", (worker_lock.KIND, account_pause.KIND))]
                 self.assertTrue(journalled and all(stage in row[0] for row in journalled), "the act lists Run 002 inside its result")
                 # The scoped load (`job status 001`) holds every lock and pause the whole load holds.
                 from baton_v12.job_manager import read_snapshot

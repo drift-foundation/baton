@@ -52,7 +52,7 @@ Building those images is not documented yet; that is a known gap.
 > --worker-images` the plan moving every provider worker to them at its same CLI build ([Stack
 > guide](STACK.md)). A target without `worker-context/` (a commit from before 04T) is refused
 > for an instance with provider workers, naming the commands to do it by hand. A release that needs a store conversion
-> is not deployed in place: deploy refuses before stopping anything, and the path across it is `job export` and `job load` (Job 06C, not built yet; owner ruling 2026-12-17). The clean-install gate (a fresh container installing the archive and completing one Job)
+> is not deployed in place: deploy refuses before stopping anything, and the path across it is `job export` and `job load` (Job 06C; owner ruling 2026-12-17). The clean-install gate (a fresh container installing the archive and completing one Job)
 > is not yet part of `just release`.
 
 ### What a release is

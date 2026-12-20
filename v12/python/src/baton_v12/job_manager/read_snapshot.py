@@ -60,9 +60,9 @@ def load(store, job_ids=None):
 
 def _scope(connection, rendered):
     """`(selected, others, other works)`: the identities of these Runs and of their related closure
-    (dependency states, MANUAL phases, recovery ancestry), those of every other Run of this store, and the
+    (dependency states, MANUAL phases, recovery ancestry, replacement lineage both ways), those of every other Run of this store, and the
     other Runs' Works (which the control store's records name)."""
-    from .run_replacement import BIND
+    from .run_replacement import BIND, RESERVE
     selected = {row[0] for row in connection.execute(
         "WITH RECURSIVE related(job_id) AS ("
         "SELECT value FROM json_each(?) "
@@ -71,8 +71,11 @@ def _scope(connection, rendered):
         "UNION SELECT json_extract(dependency.value, '$.job_id') FROM stages stage JOIN related ON stage.job_id = related.job_id, json_each(stage.depends_on) dependency "
         "UNION SELECT fresh.prior_job_id FROM fresh_attempts fresh JOIN related ON fresh.job_id = related.job_id "
         "UNION SELECT json_extract(op.result, '$.prior_job_id') FROM operations op JOIN related ON json_extract(op.result, '$.job_id') = related.job_id WHERE op.state = 'committed' AND json_extract(op.result, '$.prior_job_id') IS NOT NULL "
-        "UNION SELECT json_extract(op.result, '$.predecessor') FROM operations op JOIN related ON json_extract(op.result, '$.job_id') = related.job_id WHERE op.state = 'committed' AND op.kind = ?"
-        ") SELECT job_id FROM related", (json.dumps(sorted(rendered)), BIND))}
+        "UNION SELECT json_extract(op.result, '$.predecessor') FROM operations op JOIN related ON json_extract(op.result, '$.job_id') = related.job_id WHERE op.state = 'committed' AND op.kind = ? "
+        # J142: and a replaced Run's reserved successor, whose replacement records name the replaced Run only as
+        # `predecessor` -- no ownership field (07Q) -- so the replaced Run's status still reads its replacement.
+        "UNION SELECT json_extract(op.result, '$.job_id') FROM operations op JOIN related ON json_extract(op.result, '$.predecessor') = related.job_id WHERE op.state = 'committed' AND op.kind = ?"
+        ") SELECT job_id FROM related", (json.dumps(sorted(rendered)), BIND, RESERVE))}
     wanted = json.dumps(sorted(selected))
     stages = "(SELECT stage_id FROM stages WHERE job_id IN (SELECT value FROM json_each(?)))"
     selected |= run_scope.identities(connection, (

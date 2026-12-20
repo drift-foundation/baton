@@ -574,7 +574,7 @@ def held(document):
             "this instance configures no " + repr(role) + " worker, and "
             + ", ".join("jobs[%d]" % index for index in owing) + " owe a "
             + role + " stage no worker can serve. Add one with `"
-            + command_errors.installed_line(_add_worker_words(role))
+            + command_errors.command_text(_add_worker_words(role))
             + "` before installing Jobs that owe that stage, or install without them")
     for role in set(by_role) - set(WORKER_ROLES):
         faults.append("this deployment serves " + ", ".join(WORKER_ROLES)
@@ -772,7 +772,8 @@ def record_after_repeat(state_root, workers, *, stream, holds_admission=False):
                     return None
             except Exception:                    # noqa: BLE001 -- unreadable now: the deferral below says what to run
                 pass
-            _group_deferred(places, gid, channel, identity, str(refusal)[:300], stream=stream)
+            # 07Z (07R review r5): the reason WHOLE -- a cut could halve a command it names.
+            _group_deferred(places, gid, channel, identity, str(refusal), stream=stream)
             return None
         return record_workspace_group(places, workers, channel, identity, stream=stream)
 
@@ -2252,7 +2253,7 @@ def first_inputs(existing=False):
     from tools import command_errors, instance_name
 
     label, line = fixed_form()
-    example = command_errors.installed_line(instance_name.INSTALLER_COMMAND.split() + ["--example-inputs"])
+    example = command_errors.command_text(instance_name.INSTALLER_COMMAND.split() + ["--example-inputs"])
     if existing:
         return (" Write the example beside it: `" + example + " > <inputs.example.json>`, copy the missing selections "
                 "from it into your document, then run " + label + ": `" + line + "`.")
@@ -2751,16 +2752,11 @@ def admit(destination, distro):
             + tree + ", and the whole point of an installed instance is "
             "that development in that checkout cannot change a running Job.")
     custody(places, destination)
-    # 061 (review r2, R3): the build recipe by the checkout's absolute justfile, so the line runs from anywhere.
-    from tools import instance_name
+    # 07Z (07R review r5): every missing runtime is refused by `_unusable_runtime`, whose fix knows a release.
     if not distro:
-        raise BootstrapRefusal(
-            "installing into " + destination + " needs a built runtime; name "
-            "it with --distro, or build one with `" + instance_name.command(["build"]) + "`.")
+        raise _unusable_runtime("installing into " + destination + " needs a built runtime, named with --distro")
     if not Path(distro).is_dir():
-        raise BootstrapRefusal(
-            "there is no built runtime at " + str(distro)
-            + ". Build one with `" + instance_name.command(["build"]) + "` first.")
+        raise _unusable_runtime("there is no built runtime at " + str(distro))
     # AND THE RUNTIME IS DIGESTIBLE AND SUITABLE BEFORE ANYTHING IS COPIED.
     # [K3]: the identity was asked of the INSTALLED command, so a digestible
     # but unsuitable runtime got as far as a composed Authority, a created

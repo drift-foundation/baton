@@ -296,8 +296,7 @@ def _owner_of(selector):
 
 def _command(*words):
     """One complete, shell-quoted command line of this installed command."""
-    import shlex
-    return command_errors.installed_line([shlex.join(words)])
+    return command_errors.command_text(words)
 
 
 def _help_line():

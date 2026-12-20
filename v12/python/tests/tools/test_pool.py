@@ -24,6 +24,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
 import unittest
 from unittest import mock
@@ -1063,7 +1064,8 @@ class ComposingTheDeterministicPublicationWorker(ComposingCase):
                     credential_sources=None, credentials=None,
                     legacy_layout=False,
                     image_reference="baton-v12-publication:test",
-                    task_document=self.publication_task())
+                    task_document=self.publication_task(),
+                    template_version="output-publication-review/1")  # 080: named like every worker's
         held.update(changes)
         return self.selection(**held)
 
@@ -1208,10 +1210,21 @@ class ComposingTheDeterministicPublicationWorker(ComposingCase):
                   "--workspace-group", str(self.config["workspace_group"]),
                   "--task-document", self.publication_task(),
                   "--record", self.RECORD, "--checkout", self.checkout]
+        # 080 (review r3 G1): ITS TEMPLATE IS REQUIRED, the recovery template its lane serves and no other; the
+        # refusal carries this same command naming --template, and nothing is written.
+        publisher = common + ["--worker-id", "publisher", "--role", "publication", "--into", into]
         said = io.StringIO()
-        self.assertEqual(pool.main(
-            common + ["--worker-id", "publisher", "--role", "publication",
-                      "--into", into], stream=said), 0, said.getvalue())
+        self.assertEqual(pool.main(publisher, stream=said), 2, said.getvalue())
+        self.assertIn("there is no default", said.getvalue())
+        self.assertIn(shlex.join([*publisher, "--template", "<template>"]), said.getvalue())
+        said = io.StringIO()
+        self.assertEqual(pool.main(publisher + ["--template", "implementation-review/4"], stream=said), 2)
+        self.assertIn("a publication worker is composed for output-publication-review/1", said.getvalue())
+        self.assertFalse(os.path.exists(into))
+        said = io.StringIO()
+        self.assertEqual(pool.main(publisher + ["--template", "output-publication-review/1"], stream=said), 0,
+                         said.getvalue())
+        self.assertIn("template  " + pool.PUBLICATION_TEMPLATE, said.getvalue())
         self.assertIn("recovery-provenance", said.getvalue())
         self.assertEqual(json.loads(Path(into).read_text())["role"],
                          "publication")

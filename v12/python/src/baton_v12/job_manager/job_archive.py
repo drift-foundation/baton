@@ -338,10 +338,14 @@ def change(store, work, *, display, archived, operation_id, actor, operations, s
 
 
 def _archive_safety(store, control, work_id, runs, integration_account):
-    """Positive cessation from the actual resource owners, including old episodes."""
-    from . import admission_drain, ending, episodes, scheduler, submission
+    """Positive cessation from the actual resource owners, including old episodes. 07W: a cancelled Run whose
+    cleanup is outstanding refuses first through THE ONE GUARD (`cancellation.require_cleaned`, naming
+    `run settle-attempt`), never through this check's removal advice."""
+    from . import admission_drain, cancellation, ending, episodes, scheduler, submission
     from ..worker_manager import attempts, owner_phase_start as custody
     members = {run['job_id'] for run in runs}
+    for run in runs:
+        cancellation.require_cleaned(store, run['job_id'], control)
     def refuse(condition, identity, how):
         _refuse('Job ' + work_id + ' cannot be archived: ' + condition + ' ' + identity + '; ' + how + ', then retry ' + step('archive', job=work_id))
     # The serving scheduler (a daemon, not an operator step) owns these.

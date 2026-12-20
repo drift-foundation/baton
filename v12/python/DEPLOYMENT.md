@@ -1429,7 +1429,9 @@ credential. Install it once per instance:
    `pool compose-worker --role publication --deployment <deployment.json>
    --worker-id <id> --participant <dedicated participant> --image-reference
    <image> --image-digest <sha256:…> --workspace-group <gid> --task-document
-   <absolute path> --record <dossier path> --into <new file>`. The provider
+   <absolute path> --record <dossier path> --template
+   output-publication-review/1 --into <new file>` (the recovery template its
+   lane serves, named like every worker's template). The provider
    operands (`--cli-build`, `--network`, `--credential-sources`,
    `--credential`, the verifier-layout selection) are refused for this role.
 2. Name that document in the instance's install document and run the ordinary

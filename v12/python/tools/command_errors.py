@@ -62,25 +62,43 @@ RETIRED_REQUEST_OPERANDS = ("--operation", "--operation-id", "--request")
 
 
 def installed_line(words):
-    """04S: the installed command line a refusal names as its fix.
-
-    Frozen, the running bundle's own executable, so a release user holding no
-    checkout can run it as printed; from source, the installed command's name.
-    Placeholder words such as `<inputs.json>` are kept as written."""
+    """04S: the installed command line of words ALREADY shell-quoted by the caller (the frozen launcher's and the
+    tests' form). 07Z: no Baton source calls it -- a printed command is `command_text` of its exact words."""
     import shlex
-    from tools import stack_command
-    command = shlex.quote(sys.executable) if stack_command.frozen() else "baton-v12-stack"
-    return " ".join([command, *words])
+    return " ".join([shlex.quote(installed_argv([])[0]), *words])
 
 
 def installed_argv(words):
-    """05L-D round 3: `installed_line` for EXACT words, as the argv it splits back into.
+    """05L-D round 3: the argv of the installed command with these EXACT words.
 
     An owner command is carried as data (an argv), never read out of prose.
-    The words are quoted here, by the one rule, and the line every reader
-    prints is `shlex.join` of this argv, which is that same line."""
+    Frozen, the running bundle's own executable, so a release user holding no
+    checkout can run it as printed; from source, the installed command's name.
+    The line every reader prints is `shlex.join` of this argv (`command_text`)."""
+    from baton_v12 import command_line
+    from tools import stack_command
+    return command_line.argv(words, stack_command.frozen())
+
+
+def command_text(words):
+    """07Z: THE ONE printed line of an installed command named in prose -- `shlex.join(installed_argv(words))`,
+    every word quoted by the one rule (a `<placeholder>` too), so a paste splits back into exactly these words."""
     import shlex
-    return shlex.split(installed_line([shlex.quote(str(word)) for word in words]))
+    return shlex.join(installed_argv(words))
+
+
+def named(argv, fill=()):
+    """07Z: a command named INSIDE prose: its line in backticks, after the shared template label when it has words
+    to fill (`fill`, as `pool.template` reports them) -- never said to run as shown when it does not."""
+    import shlex
+    from tools import job_observation
+    return (job_observation.template_label(fill) if fill else "") + "`" + shlex.join(argv) + "`"
+
+
+def shown(words):
+    """`named` for an installed command of these exact words; its `<placeholder>` words are the fill."""
+    from baton_v12 import command_line
+    return named(installed_argv(words), [word for word in words if command_line.placeholder(str(word))])
 
 
 def selecting(words, selector):
@@ -151,6 +169,15 @@ def exit_lines(error):
     return lines
 
 
+def _request_word(value):
+    """07Z: a `<placeholder>` (`<new-uuid>`) is a template's blank, never a request id: refused before any receipt."""
+    from baton_v12 import command_line
+    if command_line.placeholder(value):
+        raise argparse.ArgumentTypeError(value + " is a placeholder, not a request id; use a fresh UUID, e.g. "
+                                         + command_line.fresh_request_id())
+    return value
+
+
 class _RetiredOperand(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         parser.error("renamed: `" + option_string + "` is now `" + REQUEST_ID + "`; use `" + REQUEST_ID + " "
@@ -159,7 +186,7 @@ class _RetiredOperand(argparse.Action):
 
 def request_id(parser, *, dest="request_id", required=False, retired=RETIRED_REQUEST_OPERANDS):
     """Add `--request-id` (stored under `dest`, the owner's own name) and refuse the retired spellings."""
-    parser.add_argument(REQUEST_ID, dest=dest, required=required, metavar="ID", help=REQUEST_ID_HELP)
+    parser.add_argument(REQUEST_ID, dest=dest, required=required, metavar="ID", help=REQUEST_ID_HELP, type=_request_word)
     for old in retired:
         parser.add_argument(old, action=_RetiredOperand, dest="retired_" + old.lstrip("-").replace("-", "_"),
                             default=argparse.SUPPRESS, help=argparse.SUPPRESS)

@@ -86,7 +86,7 @@ class ParkedCreateAndRevise(test_connected_creation.ConnectedCreationCase):
                          ('Brainstorm one', 'Try the first idea', ['idea'], 1))
         self.assertEqual(self.runs(), runs, 'a parked Job has no Run')
         self.assertTrue(out.startswith('created parked Job ' + receipt['display_id'] + ' (' + work + '): Brainstorm one'), out)
-        self.assertIn('`' + job_capture_command.STEPS['schedule'].format(job=receipt['display_id'], instance=self.selector) + '`', out)
+        self.assertIn(job_capture_command._schedule(receipt['display_id'], self.selector), out)  # 080: built once
         self.assertEqual([entry['revision'] for entry in history], [1])
 
     def test_exact_replay_returns_the_same_job_and_changed_arguments_refuse(self):
@@ -952,6 +952,12 @@ class EveryNamedCommandParses(unittest.TestCase):
                        else module.STEPS[key].format(**self.SAMPLE))
             with self.subTest(step=key, command=command):
                 self.parses(command)
+        # 080: the one `job schedule J` argv every hint renders (`templates.schedule_words`), with and without a Run id.
+        import shlex
+        from baton_v12.job_manager import templates
+        for words in (templates.schedule_words('0AB', 'INSTANCE'), templates.schedule_words('0AB', run_id='<new-uuid>')):
+            with self.subTest(step='schedule', command=words):
+                self.parses(shlex.join(['baton-v12-stack', *words]))
 
     def test_no_refusal_text_names_a_command_outside_steps(self):
         import ast, re

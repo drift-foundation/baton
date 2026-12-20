@@ -158,6 +158,12 @@ class Authority:
                                     source=source, display_name=display_name, objective=objective,
                                     operation_id=operation_id, labels=labels)
 
+    def load_works(self, owner, *, project_uuid, source, jobs, operation_id):
+        """Job 06C: record exported Jobs (checked, all new) in one owner transaction."""
+        from . import job_load
+        return job_load.load(self._core, owner, project_uuid=project_uuid, source=source, jobs=jobs,
+                             operation_id=operation_id)
+
     def revise_work(self, owner, *, work, operation_id, display_name=None, objective=None):
         """Job 015: append one title/objective revision to a parked Job."""
         from . import objective_revision

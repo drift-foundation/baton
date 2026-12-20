@@ -1677,7 +1677,7 @@ class ADeployRefusesBeforeStopping(DeployFixture):
     def test_stores_needing_a_forward_conversion_are_not_deployed_in_place_and_no_dead_command_is_printed(self):
         """061 review r3, owner ruling 2026-12-17: this refusal printed the new runtime's `upgrade`, which could
         not reach its own snapshot. No upgrade in place crosses a store conversion: the refusal says so, names
-        the path the owner ruled (job export, job load; Job 06C, not built yet) and the listing that marks the
+        the path the owner ruled (job export, job load; Job 06C) and the listing that marks the
         versions that do deploy, by a line that runs from the repository root."""
         place = self.instance(schemas=dict(release_fixture.SCHEMAS, authority_store=9))
         said = self.refused(place, VERSION)
@@ -1685,7 +1685,7 @@ class ADeployRefusesBeforeStopping(DeployFixture):
         self.assertNotIn("upgrade --instance", said)
         self.assertNotIn("<dir>/distro", said)
         self.assertIn("no upgrade in place crosses one (owner ruling 2026-12-17). Nothing was stopped or changed.", said)
-        self.assertIn("`job export` and `job load`, which is Job 06C and is not built yet", said)
+        self.assertIn("`job export` and `job load` (INSTALL.md, \"Move to a later release\")", said)
         self.assertTrue(said.endswith("Those are marked deployable in: " + self.just("releases")), said)
 
     def test_a_runtime_older_than_job_015_is_refused_for_a_schema_11_authority(self):

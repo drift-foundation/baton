@@ -25,13 +25,16 @@ STEPS = dict(
     create='baton-v12-stack job create --title TITLE --objective TEXT --request-id NEW_UUID --instance INSTANCE',
     ruling='baton-v12-stack run thread ruling {run} --instance INSTANCE --body TEXT --request-id NEW_UUID',
     status='baton-v12-stack job status {job} --instance INSTANCE',
-    schedule=('baton-v12-stack job schedule {job} --instance INSTANCE --task TASK --acceptance TEXT --job-scope PATH'
-              ' --source-commit COMMIT --run-id NEW_UUID --request-file NEW_FILE'),
 )
 
 
 def step(name, **operands):
-    """One named command, quoted for a refusal; `close` is the archive owner's."""
+    """One named command, quoted for a refusal; `close` is the archive owner's; `schedule` (080) is the one
+    `job schedule J` argv (`templates.schedule_words`), rendered by the one renderer."""
+    if name == 'schedule':
+        from .. import command_line
+        from ..job_manager import templates
+        return '`' + command_line.text(templates.schedule_words(operands['job'], run_id='<new-uuid>')) + '`'
     if name == 'close':
         from .job_archive import step as archive_step
         return archive_step(name, **operands)

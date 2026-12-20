@@ -216,6 +216,8 @@ class TheWorkedJobRunFlow(unittest.TestCase):
                          'for ' + work + '), so which Run is current and what it waits on is unknown, not absent')
         self.assertIn('the original nomination is not shown in its place', unknown['detail'])
         self.assertIn('No supported command repairs a Run selection', unknown['detail'])
+        # 081 (review r1): the current Run's verification is UNKNOWN too, never a null that reads as "none".
+        self.assertEqual(unread['verification'], dict(state='UNKNOWN', reason=unknown['reason']))
         self.assertEqual(cli.invocation_problems(shlex.split(listing)[1:], cli.installed_leaves()), [])
         self.assertEqual(unread['nomination'], shown['nomination'])  # the rest of the recovery view is still there
         # THE INSTALLED `job status J` SAYS THE SAME: the `job` router, which pins the selection for every act,

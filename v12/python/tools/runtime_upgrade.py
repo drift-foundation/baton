@@ -41,6 +41,7 @@ import os
 import tempfile
 from pathlib import Path
 
+from baton_v12 import command_line
 from baton_v12.job_manager import scheduler
 from tools import instance, stack
 
@@ -481,8 +482,9 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
                 pools.rederive(places["destination"], stream=stream)
         except (_Refused, _Uncatalogued, pools.PoolRefusal, ValueError, OSError) as refusal:
             print("pool      generation not re-derived (" + (getattr(refusal, "message", None) or str(refusal))
-                  + "); after correcting it run `" + places["command"] + " pool refresh --instance "
-                  + places["instance"] + "` before starting", file=stream)
+                  + "); after correcting it run `"
+                  + command_line.own(["pool", "refresh", "--instance", places["instance"]], places["command"])
+                  + "` before starting", file=stream)
         # 05O: THE CONFIGURED OWNER GAINS `manage-work-labels` where it is
         # missing -- the deployment scope and every existing Work's own --
         # and no other grant, so a revoked owner grant stays revoked.

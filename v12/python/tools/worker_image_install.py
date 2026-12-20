@@ -159,12 +159,14 @@ def _held(path, identity, providers, declared):
     return record
 
 
-def install(context, state, *, run=command, request_id=None, rerun=None):
+def install(context, state, *, run=command, request_id=None, rerun=None, report=None):
     """Build every provider image a verified context pins, once; the record, replayed when complete.
 
     `request_id` is the installed command's `--request-id`: the same id with the
     same context replays; with another context it refuses. `rerun` is the
-    caller's own command line, named by a failed build's refusal.
+    caller's own command line, named by a failed build's refusal. 07T (Drift 8):
+    given a `report` list, one line per provider is appended saying whether
+    this call built it or replayed it from the record.
     """
     context, state = Path(context).resolve(), Path(state).resolve()
     if state == context or state.is_relative_to(context):
@@ -184,6 +186,9 @@ def install(context, state, *, run=command, request_id=None, rerun=None):
                                      'the same id with different arguments refuses: generate a fresh UUID')
         for provider, recipe in manifest['providers'].items():
             if provider in record['providers']:
+                if report is not None:
+                    report.append(f"replayed {provider} {record['providers'][provider]['digest']} from {path}; "
+                                  "nothing was built")
                 continue
             tag = reference(provider, identity)
             try:
@@ -196,6 +201,9 @@ def install(context, state, *, run=command, request_id=None, rerun=None):
                 raise InstallRefusal(str(error) + ('; rerun: ' + rerun if rerun else '')) from error
             record['providers'][provider] = dict(reference=tag, digest=image, **declared[provider])
             save(path, record)
+            if report is not None:
+                report.append(f"built    {provider} {image} by docker build; its log {state / (provider + '.log')} "
+                              "shows any layer Docker took from its cache")
         if request_id is not None and request_id not in record['requests']:
             record['requests'][request_id] = {'context': str(context)}
             save(path, record)
@@ -258,9 +266,10 @@ def run_command(taken, stream, *, run=None):
     context = taken.context or default
     if context is None or not (Path(context) / 'CONTEXT.json').is_file():
         where = (' (none at ' + str(context) + ')') if context is not None else ''
+        from tools import command_errors
         raise InstallRefusal('no worker-context to build' + where + '; name the one unpacked from the release: '
-                             'pool install-images --request-id ' + taken.request_id + ' --state ' + taken.state
-                             + ' --context <release>/worker-context')
+                             + command_errors.shown(['pool', 'install-images', '--request-id', taken.request_id,
+                                                     '--state', taken.state, '--context', '<release>/worker-context']))
     shipped = read(own) if own is not None else None
     if shipped is not None and shipped['context_sha256'] != digest(Path(context) / 'CONTEXT.json'):
         raise InstallRefusal('the worker-context at ' + str(context) + ' is not the one released with this runtime ('
@@ -268,6 +277,11 @@ def run_command(taken, stream, *, run=None):
                              + '); name the worker-context unpacked from the same release with --context')
     rerun = shlex.join(['baton-v12-stack', 'pool', VERB, '--request-id', taken.request_id, '--state', taken.state,
                         '--context', str(context)])
-    record = install(context, taken.state, run=run or command, request_id=taken.request_id, rerun=rerun)
+    said = []
+    record = install(context, taken.state, run=run or command, request_id=taken.request_id, rerun=rerun,
+                     report=said)
+    # 07T: stdout stays the one JSON record; what was built or replayed goes to stderr.
+    for line in said:
+        print(line, file=sys.stderr)
     print(json.dumps(record, sort_keys=True), file=stream)
     return 0

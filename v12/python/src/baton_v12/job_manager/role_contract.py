@@ -67,6 +67,8 @@ __all__ = ["CONTRACT_SCHEMA", "CONTRACT_MEMBERS", "CONSTRAINT_MEMBERS",
            "HANDOFF_TEMPLATE", "RESPONSE_OUTPUT",
            "PROPOSAL100M_CONTRACT_SCHEMA", "PROPOSAL100M_TEMPLATE",
            "MAX_PROPOSAL_BYTES",
+           # 07V
+           "candidate_cap", "with_candidate_cap", "template_candidate_cap", "job_candidate_cap",
            "check_any_role_contract", "check_handoff_role_contract",
            "handoff_document", "is_handoff_capable"]
 
@@ -98,6 +100,8 @@ CONSUME_MEMBERS = ("role", "output", "delivery")
 # not guessed compatibility." A validator that accepted a LOWER limit would be
 # deciding that smaller is safer on an owner's behalf, and one that accepted a
 # higher one would be widening a bound nobody selected.
+# 07V (owner ruling 2026-12-19): the owner now selects one higher bound per instance -- a Job's candidate max_bytes
+# (`job_candidate_cap` below, `pool set-candidate-cap`); a declaration is still held to these exactly otherwise.
 MAX_OUTPUT_BYTES = 1048576
 MAX_OUTPUT_ENTRIES = 100
 LINK_POLICY = "forbid"
@@ -656,6 +660,38 @@ def contract_for(version):
     if version not in TEMPLATE_CONTRACTS:
         return None
     return _authored(_BY_TEMPLATE[version])
+
+
+# 07V (owner ruling 2026-12-19): THE CANDIDATE CAP IS AN INSTANCE SETTING (`pool set-candidate-cap`). Workers keep
+# declaring their template's exact outputs; a JOB's own manifest declares the instance's cap where it is larger than
+# its template's (`job_candidate_cap`), fixed when the Job is created and inherited by its replacements, and the
+# dispatch check holds a served manifest to the contract with that one cap (`role_capability`).
+def candidate_cap(outputs):
+    """The max_bytes a list of output descriptors declares for the candidate (`proposal`), or None."""
+    return next((one["constraints"]["max_bytes"] for one in outputs
+                 if type(one) is dict and one.get("name") == CANDIDATE_OUTPUT), None)
+
+
+def with_candidate_cap(outputs, cap):
+    """A fresh copy of `outputs` whose candidate declares `cap` bytes; every other member is unchanged."""
+    return [dict(one, constraints=dict(one["constraints"], **(
+        {"max_bytes": cap} if one.get("name") == CANDIDATE_OUTPUT else {}))) for one in outputs]
+
+
+def template_candidate_cap(version):
+    """The candidate cap `version` declares by default: its contract's, or the legacy one-output declaration's
+    (`MAX_OUTPUT_BYTES`) for a template bound to none."""
+    contract = contract_for(version)
+    return MAX_OUTPUT_BYTES if contract is None else candidate_cap(contract["outputs"])
+
+
+def job_candidate_cap(setting, version):
+    """THE ONE RULE for the cap a Job on `version` is created with under the instance's `setting`: the setting where
+    it is larger than the template's own, else None (the template's own, the installed declaration unchanged) -- so
+    a setting never makes a template's workers unable to serve it."""
+    if setting is None or version is None or setting <= template_candidate_cap(version):
+        return None
+    return setting
 
 
 def handoff_document():

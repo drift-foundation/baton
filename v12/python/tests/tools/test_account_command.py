@@ -840,7 +840,7 @@ class TheAccountNoun(AccountCase):
         code, out, err = self.account("check", "--instance", str(self.selector))
         self.assertEqual(code, 2)
         self.assertIn("no account is registered with this instance", err)
-        self.assertIn("baton-v12-stack account add ACCOUNT --instance " + str(self.selector), err)
+        self.assertIn("baton-v12-stack account add 'claude-<label>' --instance " + str(self.selector), err)  # 080: a label template
 
     def test_remove_refuses_while_a_worker_delivers_it_and_then_drops_the_entry(self):
         self.broker_account("claude-a", fixtures.claude_doc(T0 + 86400))

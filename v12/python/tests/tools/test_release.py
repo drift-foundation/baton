@@ -671,7 +671,8 @@ class TheReleaseIsSelfContained(Fixture):
         self.assertIn("copilot", section.split("\n- ")[1])
         self.assertEqual(sorted(listed), ["docs/BROKER-ACCOUNTS.md", "docs/EFFECTIVE-BATON.md", "docs/README.md",
                                           "docs/V12-WORKER-INSTRUCTIONS.md", "docs/effective_baton/README.md"])
-        # And every shipped page is reachable from INSTALL.md by links.
+        # And every shipped page is reachable from INSTALL.md by links (06C: a linked non-page file, the Job
+        # export's JSON Schema, is reached by its link and read no further).
         reached, todo = set(), [release.INSTALL]
         while todo:
             page = todo.pop()
@@ -682,6 +683,8 @@ class TheReleaseIsSelfContained(Fixture):
                 target = release._doc_target(page, link)
                 if target is not None and target[0].endswith(".md"):
                     todo.append(target[0])
+                elif target is not None:
+                    reached.add(target[0])
         self.assertEqual(sorted(reached), sorted(place for _, place in release.SHIPPED_DOCS))
 
     def test_a_broken_link_refuses_naming_the_page_and_link(self):

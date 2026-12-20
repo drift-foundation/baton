@@ -67,6 +67,16 @@ def _tiers(document, job_ids):
             and "no_progress_rounds" in job["cost_tier"]]
 
 
+def _verification(document, job_ids):
+    """081 (Drift pilot 28): the argv the Job's current Run is verified by, top-level rather than only inside its
+    task document: the status document's `verification` (`creation.job_verification_of`) of the first current
+    Run that carries one, else null (no Run yet, or no own task). UNKNOWN with its reason when the read failed."""
+    if isinstance(document, Exception):
+        return dict(state="UNKNOWN", reason=_unread(document))
+    found = {job.get("job_id"): job.get("verification") for job in document.get("jobs", ())}
+    return next((found[run] for run in job_ids if found.get(run)), None)
+
+
 def _unread(failure):
     return "this Job's Run status could not be read: " + str(getattr(failure, "message", failure))
 
@@ -146,8 +156,12 @@ def main(argv):
         result["waiting"] = _waiting(document, admitted) if admitted else []
         result["cost_tier"] = _tiers(document, admitted) if admitted else []
         result["runs"] = _headlines(document, admitted) if admitted else []
+        result["verification"] = _verification(document, admitted) if admitted else None
     if unread is not None:
         result["waiting"] = _selection_unknown(args.instance, unread)
+        # 081 (review r1): which Run is current is unknown, so its verification is too -- never null.
+        result["verification"] = dict(state="UNKNOWN", reason=result["waiting"][0]["reason"])
+    result.setdefault("verification", None)
     if nomination is None:
         result["admission"] = "not-selected"
     print(json.dumps(result, indent=2, sort_keys=True))

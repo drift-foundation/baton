@@ -100,8 +100,8 @@ the installation in it (`--project`): the instance is always
 directory itself (owner ruling 2026-12-17). This guide gives
 no command that upgrades it in place (owner ruling 2026-12-17). A team moves to
 a later release by exporting its Jobs and loading them into a fresh
-installation of that release (`job export`, then `job load`), and those two
-commands are not in this release yet. An installation made earlier under a
+installation of that release (`job export`, then `job load`; see "Move to a
+later release" below). An installation made earlier under a
 timestamp directory name keeps that path too. Give it its project name with a link
 beside it: `ln -s -- <timestamp directory name> ~/baton-instances/<project>`.
 
@@ -173,7 +173,10 @@ refuses, naming `--context <release>/worker-context`). It verifies
 `worker-context/` against `CONTEXT.json`, refuses
 a context other than the one this runtime was released with, and builds each
 provider recipe once with `docker build` (logs in `$image_state/<provider>.log`).
-It writes and prints `$image_state/worker-images.json`
+For each provider it says on stderr whether it `built` the image now (its log
+shows any layer Docker reused from its cache) or `replayed` it from an earlier
+run's record (nothing was built). It writes `$image_state/worker-images.json`
+and prints it, alone, on stdout
 (`baton.v12.worker-images/1`):
 
 ```
@@ -395,6 +398,19 @@ instance only; leave out the command to print the current one). Jobs scheduled
 afterwards use it; a Job already scheduled keeps its command, and a parked Job
 takes the default in force when it is first scheduled.
 
+An implementer's candidate (its proposal) is capped at its template's size,
+1 MiB for `implementation-review/3` and 100 MiB for `/4`. To allow larger ones,
+raise the instance's cap once, for example to 200 MiB: `"$baton" pool
+set-candidate-cap --instance "$selector" 209715200` (bytes; a stopped instance
+only; leave the size out to print the current cap). It needs no new template, image
+or worker rebuild, and it may be set before any worker is added. A Job takes the
+cap in force when it is first scheduled (`job create --schedule`, or a parked
+Job's `job schedule`), where it is larger than its template's own (a `/4` Job
+keeps 100 MiB under a smaller setting), and keeps it: a Job scheduled before a
+change, and each replacement Run of it, keeps its cap. The current workers serve
+every Job whatever cap it carries. A candidate over its Job's cap is refused when
+the Run's result is collected.
+
 The model must be in the release's model catalog, which gives its vendor,
 family and cost tier. For a model it does not know, write the instance's own
 overlay `<instance>/config/model-catalog.json` (never edit `distro/`):
@@ -508,54 +524,73 @@ workers to the image, one `pool upgrade-image` per worker, with the instance
 stopped (`"$baton" instance stop --instance "$selector"` if it is serving). The
 block runs in a subshell that stops at the first failure, so a refused switch
 never reaches `pool check`. Paste it as is: wrapped in `( ... ) || { ... }`,
-`&&` or `if`, bash turns its `set -e` off, and a refused switch would still
-leave its `.done` marker, recording a switch that never happened. The next `instance start` runs the workers on the
+`&&` or `if`, bash turns its `set -e` off, and the block would run on past a
+refused switch. The next `instance start` runs the workers on the
 new image:
 
 ```sh
-plan="$team_image_dir/switch-$team_tag.plan"    # the switch's operands, recorded once
+plan="$instance_dir/config/image-switches/$provider-$team_tag.plan"   # the switch's operands, one line per worker
 (
   set -e
-  if [ ! -e "$plan" ]; then
+  mkdir -p "$(dirname "$plan")"
+  if [ -s "$plan" ]; then                        # a joining worker takes the plan's recorded operands
+    read -r _ _ next_image plan_build plan_source < "$plan"
+    cp -f -- "$plan" "$plan.new"
+  else
     next_image=$(docker image inspect --format '{{.Id}}' "$team_image")
-    rm -f -- "$plan.new"
-    for worker in claude-team-impl; do          # this provider's workers
-      current_image=$(python3 -c 'import json,sys; print(next(w["deployment"]["image_digest"] for w in json.load(open(sys.argv[1]))["workers"] if w["worker_id"] == sys.argv[2]))' \
-        "$instance_dir/deployment.json" "$worker")
-      printf '%s %s %s %s\n' "$worker" "$current_image" "$next_image" "$cli_build" >> "$plan.new"
-    done
-    mv -f "$plan.new" "$plan"
+    plan_build=$cli_build plan_source="$release_dir/worker-context"
+    : > "$plan.new"
   fi
-  while read -r worker from_image image build <&3; do
+  for worker in claude-team-impl; do          # this provider's workers
+    cut -d' ' -f1 "$plan.new" | grep -qxF "$worker" && continue    # already in the plan: read once
+    current_image=$(python3 -c 'import json,sys; print(next(w["deployment"]["image_digest"] for w in json.load(open(sys.argv[1]))["workers"] if w["worker_id"] == sys.argv[2]))' \
+      "$instance_dir/deployment.json" "$worker")
+    printf '%s %s %s %s %s\n' "$worker" "$current_image" "$next_image" "$plan_build" "$plan_source" >> "$plan.new"
+  done
+  mv -f "$plan.new" "$plan"
+  while read -r worker from_image image build source <&3; do
     [ -e "$plan.$worker.done" ] && continue       # switched on an earlier paste
     "$baton" pool upgrade-image --instance "$selector" --worker-id "$worker" \
       --from-image "$from_image" --image "$image" --cli-build "$build" \
-      --source "$release_dir/worker-context"
-    touch "$plan.$worker.done"
+      --source "$source"
   done 3< "$plan"
   "$baton" pool check --instance "$selector"
 )
 ```
 
 List your own worker names for this provider in the loop (`pool check` prints
-them). The plan
-file holds each worker's image before the switch, the new image's ID and the
-CLI build, read once, before any worker is switched. **If the block stops** (a
+them). The plan, under the instance's `config/image-switches/`, holds one line
+per worker: its image before the switch, the new image's ID, the CLI build and
+the release's `worker-context`, each read once, when the worker joins the plan.
+`pool check` reads every plan there: while a worker still runs a plan's
+before-image (a switch refused or never run), it is NOT READY, naming that
+worker's exact `pool upgrade-image`. **If the block stops** (a
 refused switch, an interrupted command), fix what its last
 message names and paste the same block again with the same `team_tag` (in a
 new shell, paste the block that sets `team_tag` first). It
 replays the recorded plan from the first worker not yet
-switched: each switch that succeeds leaves `$plan.<worker>.done`, and a worker
-with one is skipped. The interrupted worker is retried with its original
+switched: each switch that succeeds leaves `$plan.<worker>.done`, written by
+`pool upgrade-image` alone for every plan line recording exactly that switch (so
+a switch run by hand from `pool check`'s fix counts too), and a worker with one
+is skipped; `pool check` reads the same marker, per plan and worker. The interrupted worker is retried with its original
 operands, which resumes its pending selection (or reports `unchanged` if it had
 finished before its marker was written); the workers after it follow. Rereading
 a worker's current image, or switching a finished worker while another's
 switch is pending, would be refused, so never delete or edit the plan or its
-markers to retry. A worker added later
-with `pool add-worker` starts on the release's image; it, and a rebuilt team
-image, take a new `team_tag` (so a new plan, read from the images the workers
-run then) and the same build, check and switch. A later Baton release brings a new
-provider image: rebuild on its `reference` and switch again.
+markers to retry. **A worker added later** with `pool add-worker` starts on
+the release's image: add its name to the loop and paste the same block again
+with the same `team_tag`. It joins the existing plan (its current image read
+then; the plan's image, CLI build and `worker-context` kept), the workers
+already switched are skipped, and it is switched to the same image. Only a rebuilt team image takes
+a new `team_tag` (so a new plan) and the same build, check and switch. A later
+Baton release brings a new provider image: rebuild on its `reference` and
+switch again.
+
+A plan an earlier release's block recorded under `$team_dir/team-images/` is
+not one `pool check` reads. If one of its switches is still pending, finish it
+with that block first. Then paste this block with the same `team_tag` (the tag
+still naming the image that plan recorded): workers already switched report
+`unchanged`, and the rest are switched and now checked.
 
 ## Rebuild workers for a template
 
@@ -567,8 +602,11 @@ anything is created, naming each worker and its rebuild. `pool add-worker W
 --template T` on a configured worker W, with no other option, rebuilds it in
 place for T from the selections its own document records: role, participant,
 account, model, reasoning level and reported identity, network, image (the
-release's or an explicit one) and verifier layout, record (with the checkout it
-was read from) and task. A worker a Run that is not finished still holds is
+release's or an explicit one) and verifier layout, record and task. Its record
+is read again: the instance's own record from the instance; a record in a
+repository (a worker added with `--record`) from the checkout the rebuild names
+with `--checkout` -- set `checkout=<that checkout>` before pasting the block (a
+rebuild without it is refused, naming the flag). A worker a Run that is not finished still holds is
 refused, naming that Run. Its place
 in the pool and its participant stay, so the instance's native handoff routing
 is unchanged.
@@ -588,7 +626,7 @@ for worker in $(python3 -c 'import json,sys
 print(" ".join(w["worker_id"] for w in json.load(open(sys.argv[1]))["workers"] if w["role"] in ("implementation", "review")))' \
     "$instance_dir/install-inputs.json"); do
   "$baton" pool add-worker "$worker" --instance "$selector" --request-id "$(uuidgen)" \
-    --template implementation-review/4 || { echo "stopped at $worker"; rebuilt=; break; }
+    --template implementation-review/4 ${checkout:+--checkout "$checkout"} || { echo "stopped at $worker"; rebuilt=; break; }
 done
 [ -n "$rebuilt" ] && "$baton" pool check --instance "$selector"
 ```
@@ -677,11 +715,55 @@ HEAD into the instance's own repositories and makes it the instance's base.
 <project checkout>` names the checkout for an instance that recorded none.
 Afterwards a Job you create with `job create --schedule` (as above) starts from
 the new commit; a Job you parked earlier with plain `job create` is started from
-it with `job schedule J --source-commit <commit>`, which the command prints. A
+it with `job schedule J --source-commit <commit> --template <template>`, which the command prints. A
 MANUAL Run (`job create --schedule --mode manual`) names it too: `--source-commit
 <commit>`.
 Running it again with the same commit changes nothing. If it stops, run what its
 message names, then the same command again.
+
+## Move to a later release
+
+There is no in-place upgrade (owner rulings 2026-12-17 and 2026-12-19). A team
+moves its Jobs instead: the NEW release exports them from the old instance,
+then you install the new release fresh and load them there. `job export` is the
+one command that reads an instance an earlier release installed (owner ruling
+2026-12-20); it only reads, so the old instance is not started, migrated or
+changed, and the old release needs no export command of its own. Stop the old
+instance first, with its own command, so no Job changes after the export.
+Nothing else of the old instance (Runs, evidence, accounts, workers) is carried,
+and its directory stays as it was. `job export --help` names the store
+formats it reads.
+
+```sh
+old_instance_dir="$instances_dir/<old project>/instance"
+"$old_instance_dir/distro/baton-v12-stack" instance stop --instance "$old_instance_dir/instance.json"
+# The NEW release's command, from its unpacked archive (not the old instance's runtime):
+"$release_dir/distro/baton-v12-stack" job export --instance "$old_instance_dir/instance.json" \
+  --output "$HOME/jobs-export.json"
+```
+
+Install the new release as a new project name with this guide (unpack, worker
+images, bootstrap, accounts, workers, project). Then, with `baton` and
+`selector` naming the NEW instance:
+
+```sh
+"$baton" job load --instance "$selector" --input "$HOME/jobs-export.json" --request-id "$(uuidgen)"
+"$baton" status --instance "$selector"
+```
+
+Every Job keeps its Job ID (`0AB`) and full ID, title, objective, tier, kind,
+labels, tags, prerequisites and threads with their authors and times. A closed
+Job loads closed with its outcome; an open Job loads parked, and you start it
+with `job schedule J`. Loading the same file again changes nothing. A load
+refuses, and records nothing, when the new instance already holds one of the
+Jobs with other content; it names the Job and the fix. `--project` names the
+project the Jobs belong to when the instance has several.
+
+`job load` reads files of its own export version only. A file of another
+version (from an older or newer release) is refused, naming both versions:
+convert it first with an importer written against the published schema
+([docs/job-export.schema.json](docs/job-export.schema.json), described in
+[docs/JOB-EXPORT.md](docs/JOB-EXPORT.md)), then load the converted file.
 
 ## Known limits of this release
 

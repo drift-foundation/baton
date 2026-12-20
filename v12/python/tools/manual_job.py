@@ -7,6 +7,7 @@ from pathlib import Path
 import stat
 import sys
 
+from baton_v12 import command_line
 from baton_v12.contracts import ContractRefusal
 from baton_v12.job_manager import JobStore, manual
 from tools import instance
@@ -68,7 +69,8 @@ def _missing_owner_path(selector, places, name):
         # Job 003: installs before installation initialized the Job store.
         return ("owner commands require this instance's Job store, and " + places["job_store"] + " does not exist "
                 "(this instance was installed before installation initialized it). Initialize it with the one-operand "
-                "repeat: " + places["command"] + " instance bootstrap --inputs " + places["install_inputs"] + " ; then retry")
+                "repeat: `" + command_line.own(["instance", "bootstrap", "--inputs", places["install_inputs"]], places["command"])
+                + "`; then retry")
     from tools import instance_name
     return ("owner commands require an owner-controlled installation path: " + name + " at " + places[name]
             + " does not exist; this destination is not a complete installation. Install a new one with `"
@@ -117,13 +119,32 @@ def _owner_actor(selector, selector_path):
             # 04S: and names its fix (the instance's own install document, reapplied by the repeat).
             raise ContractRefusal("refused", "precondition", "the installed deployment has no configured owner_participant; "
                                   "add \"owner_participant\": \"<domain>.<owner>\" to a copy of " + places["install_inputs"]
-                                  + " and apply it to the stopped instance with `" + command_errors.installed_line(
+                                  + " and apply it to the stopped instance with `" + command_errors.command_text(
                                       ["instance", "bootstrap", "--inputs", "<that copy>"]) + "`")
         with Authority.open_readonly(places["authority_store"], expected_authority_uuid=selector["authority_uuid"]) as authority:
             return {"participant": participant, "principal": authority.principal_of(participant),
                     "uid": uid, "authority_uuid": authority.authority_uuid}
     except (OSError, ValueError, Refusal) as exc:
         raise ContractRefusal("refused", "precondition", "could not verify the installed owner binding: " + str(exc)) from exc
+
+
+def _template(named, argv):
+    """080 (owner ruling 2026-12-19, review r3 G1): a MANUAL Run names its template like every Run, no default:
+    `research.TEMPLATE`, the one its research phases are served under. Refused before anything is retained,
+    carrying the same command naming it (the operator's own, `job_manager.SCHEDULING_COMMAND`; the last --template
+    is the one parsed)."""
+    from baton_v12.job_manager import research
+    from baton_v12.worker_manager.integration_retirement import _exit
+    from tools import job_manager, pool
+    if named == research.TEMPLATE:
+        return
+    said, again = job_manager.SCHEDULING_COMMAND.get() or ("job create --schedule", lambda added: pool.template(
+        ["job", "create", "--schedule", *argv[1:], *added]))
+    refusal = command_errors.CommandRefusal(
+        "`" + said + "` names its job template with --template; a MANUAL Run's is " + research.TEMPLATE + (
+            "" if named is None else ", not " + repr(named)) + ". Nothing was created or scheduled")
+    refusal.exits = [_exit("Template", again(["--template", research.TEMPLATE])[0], "the same command naming it")]
+    raise refusal
 
 
 def main(argv, *, clock=None, stream=None):
@@ -141,6 +162,9 @@ def main(argv, *, clock=None, stream=None):
             sub.add_argument("--project", required=True)
             sub.add_argument("--source-commit", required=True)
             sub.add_argument("--route", required=True)
+            from baton_v12.job_manager import research
+            sub.add_argument("--template", default=None, help="required (080): the job template, " + research.TEMPLATE
+                             + " -- the one a MANUAL Run's research phases are served under; there is no default")
         else:
             sub.add_argument("--job", required=True)
         if command in ("add-phase", "start-phase", "finish-phase"):
@@ -170,6 +194,8 @@ def main(argv, *, clock=None, stream=None):
                               " (or started directly with run start-host-phase " + args.job + " ... --statement <text>)")
     if args.command == "create" and not document.get("job_id"):
         parser.error("the MANUAL Job document requires job_id")
+    if args.command == "create":
+        _template(args.template, argv)
     with JobStore.open(selector["job_store"], authority_uuid=selector["authority_uuid"],
                        incarnation="manual-operator", clock=clock or _utc_clock()) as store:
         if args.command == "create":
@@ -178,7 +204,7 @@ def main(argv, *, clock=None, stream=None):
             from baton_v12.job_manager import request_acceptance
             from tools.job_manager import _document_request
             from tools.request_file import retain
-            retain(args.request_file, dict(request_id=args.request_id, project_uuid=args.project,
+            retain(args.request_file, dict(request_id=args.request_id, project_uuid=args.project, template=args.template,
                    source_commit=args.source_commit, instance=selector["destination"], route=args.route, document=document))
             places = instance.layout(selector["destination"])
             taken = SimpleNamespace(store=selector["job_store"], control=selector["control_store"],

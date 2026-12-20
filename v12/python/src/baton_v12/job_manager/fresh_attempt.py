@@ -340,7 +340,8 @@ def _owned(store, operations, *, prior, operands, document, exclusion,
     from . import creation
     bound = _bound(binding, project_source=creation.project_source_of(store, job_id), job_id=job_id, prior_job_id=prior_job_id,
                    work_id=work_id, document=document, reserved=job_id,
-                   task=creation.job_task_of(store, prior_job_id))
+                   task=creation.job_task_of(store, prior_job_id),
+                   cap=creation.job_candidate_cap_of(store, prior_job_id))
 
     # -- CUT C: the submission, and the completion that closes the intent.
     #    A refusal HERE is a refusal with effects already published, so it is
@@ -696,7 +697,7 @@ def _authorized(authorization, work_id, job_id, *, reserved=None):
 
 
 def _bound(binding, *, job_id, prior_job_id, work_id, document,
-           reserved=None, task=None, project_source=None):
+           reserved=None, task=None, project_source=None, cap=None):
     """The deployment binds the fresh Job, and a worker can serve every stage.
 
     `task` IS THE TASK THIS FRESH JOB WILL BE DELIVERED, and W364834 is that
@@ -742,8 +743,9 @@ def _bound(binding, *, job_id, prior_job_id, work_id, document,
             f"the Job and this operation will not quietly move it", reserved)
     serving = {}
     for stage in entry["stages"]:
+        # 07V: the candidate cap the Job was created with travels like its task.
         workers = binding.serving(job_id, stage=dict(stage), job=dict(job),
-                                  task=task)
+                                  task=task, **({} if cap is None else {"cap": cap}))
         if not workers:
             raise _refusing(
                 f"no configured worker can serve Job {name_value(job_id)}'s "

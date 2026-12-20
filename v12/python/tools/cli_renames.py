@@ -207,6 +207,13 @@ _JOB = tuple(Rename(old, new, purpose, handler, extra, slot, "--work" if slot el
            "End the Job's open MANUAL host Runs and keep the Job open (it shows PARKED again); reopen with job open-host-run.",
            "tools.job_finish:end_host_run", (), "pin"),
     # 07H (owner rulings 2026-12-17/18): the owner's free-text completion of a Run that is not live. A new verb.
+    # 06C (owner rulings 2026-12-17/19): the release upgrade path, export -> fresh install -> load. New verbs.
+    Rename((), ("job", "export"),
+           "Write every Job (open, parked, closed, archived) with its threads to one versioned JSON file; read-only.",
+           "tools.job_export:main", (("verb", "export"),)),
+    Rename((), ("job", "load"),
+           "Load a `job export` file of this release's export version: closed Jobs closed, open ones parked; replays.",
+           "tools.job_export:main", (("verb", "load"),)),
     Rename((), ("job", "complete-run"),
            "Mark a Run that is not live COMPLETED with your free-text message (--message TEXT); no commit proof needed.",
            "tools.job_finish:complete_run", (), "pin"),

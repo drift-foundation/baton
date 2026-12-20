@@ -89,13 +89,13 @@ class TheUnpackedBundleServesTheReleaseCommands(unittest.TestCase):
         self.assertEqual(listed.returncode, 0, listed.stderr or listed.stdout)
         self.assertIn("broker root: " + str(broker), listed.stdout)
         self.assertIn("0 accounts, 0 registered here", listed.stdout)
-        self.assertIn(str(self.command) + " account add claude-<label> --instance", listed.stdout)
+        self.assertIn(str(self.command) + " account add 'claude-<label>' --instance", listed.stdout)  # 080: quoted, labelled
         self.assertEqual(listed.stderr, "")
         checked = self.ran("account", "check", "--instance", str(destination / instance.FILENAME),
                            BATON_BROKER_ROOT=str(broker), BATON_INSTANCES_ROOT=str(self.root / "instances"))
         self.assertEqual(checked.returncode, 2)
         self.assertIn("refused: no account is registered with this instance", checked.stderr)
-        self.assertIn(str(self.command) + " account add ACCOUNT --instance", checked.stderr)
+        self.assertIn(str(self.command) + " account add 'claude-<label>' --instance", checked.stderr)
         self.assertNotIn("Traceback", checked.stderr)
 
     def test_c_without_a_repository_source_the_refusal_names_both_fixes_and_the_bundle(self):

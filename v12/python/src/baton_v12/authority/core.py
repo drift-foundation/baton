@@ -690,7 +690,7 @@ class Core:
     # -- Work and route ------------------------------------------------------
 
     def create_work(self, work_id, route, *, operation_id, contract=V11,
-                    phase="queued", gate=None, scope=None, labels=()):
+                    phase="queued", gate=None, scope=None, labels=(), display_id=None):
         """Mint an UNCLAIMED Work.
 
         The frozen host accepted `phase="active"` and committed a
@@ -769,7 +769,7 @@ class Core:
             # concurrent creation cannot race the uniqueness check. A later
             # collision extends the LATER Work's spelling; this row is never
             # renamed (`display.assign`).
-            display.assign(self, work_id, at)
+            display.assign(self, work_id, at, wanted=display_id)
             # THE ANSWER IS THE ORDINARY PROJECTION, which now carries the
             # attribution itself -- see `_projected`. Composing it here as
             # well would have been two spellings of one answer.
@@ -787,7 +787,9 @@ class Core:
             signature_of("work-create", {
                 "work_id": work_id, "route": route, "contract": contract,
                 "phase": phase, "gate": gate, "scope": effective,
-                "labels": list(wanted)}),
+                "labels": list(wanted),
+                # 06C: a kept display ID is part of the act; absent, the signature is unchanged.
+                **({"display_id": display_id} if display_id is not None else {})}),
             body, at=at)
 
     def _creation_by_operation(self, operation_id):
@@ -2829,8 +2831,6 @@ class Core:
                                                 scope=work["scope"])
             if work["status"] != "open":
                 raise Refusal("Job is already closed")
-            if outcome not in INTAKE_OUTCOMES:
-                raise Refusal(f"unknown outcome {name_of(outcome)}")
             live = self.assignment_of(work_id)
             if live is not None and expect is ABSENT:
                 raise Refusal(
@@ -2844,10 +2844,7 @@ class Core:
                 self._end_assignment(expect, phase=None, gate=None,
                                      cause=f"close:{outcome}", fence=True,
                                      reason=rationale)
-            self._store.run(
-                "UPDATE work SET status = 'closed', phase = NULL, gate = NULL, "
-                "outcome = ?, rationale = ? WHERE work_id = ?",
-                outcome, rationale, work_id)
+            self._closed(work_id, outcome, rationale)
             # RETAINED FOR THE CLOSE ITSELF, whether or not there was ever an
             # assignment: an unclaimed close is still a directly authorized
             # act, and it used to leave nothing behind that said who was
@@ -2861,6 +2858,17 @@ class Core:
             signature_of("close", {"work_id": work_id, "outcome": outcome,
                                    "rationale": rationale, "actor": actor,
                                    "expect": expect}), body)
+
+    def _closed(self, work_id, outcome, rationale):
+        """The terminal Work row: `close` and a loaded closed Job (06C `job load`) write it here alone, and its outcome
+        is checked here alone (06C review r2 D). A refusal rolls back the act's savepoint (`_store.replay`), so a close
+        refused here has ended no assignment."""
+        if outcome not in INTAKE_OUTCOMES:
+            raise Refusal(f"unknown outcome {name_of(outcome)}")
+        self._store.run(
+            "UPDATE work SET status = 'closed', phase = NULL, gate = NULL, "
+            "outcome = ?, rationale = ? WHERE work_id = ?",
+            outcome, rationale, work_id)
 
     # -- the operation journal -----------------------------------------------
 

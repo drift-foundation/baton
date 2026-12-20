@@ -65,7 +65,7 @@ __all__ = ["CONTRACT_MEDIA_TYPE", "MAX_INSTRUCTIONS", "SELECTION_MEMBERS",
            "SELECTION_OPTIONAL", "OPTIONAL_SUBSTITUTED",
            "CALLER_SELECTION", "SUBSTITUTED", "compose_task",
            "delivered_bytes",
-           "instructions_for", "manifest_for", "per_job_delivery"]
+           "instructions_for", "manifest_for", "per_job_delivery", "served_cap"]
 
 # The members a caller's request owns. CLOSED, and deliberately short. The
 # first two are every created Job's; `verification` is substituted ONLY when
@@ -303,8 +303,12 @@ def delivered_bytes(task):
     return task.encode("utf-8")
 
 
-def manifest_for(manifest, task):
+def manifest_for(manifest, task, cap=None):
     """The installed manifest naming THIS Job's task, and identifying itself.
+
+    07V: AND THIS JOB'S OWN CANDIDATE CAP, `cap` (`role_contract.job_candidate_cap`; None keeps the installed
+    declaration): the one projection creation and both serving compositions share, so what a Job records and what
+    its workers are served under are one computation.
 
     THE ARTIFACT KEEPS EVERY MEMBER IT HAD EXCEPT THE THREE THAT DESCRIBE THE
     BYTES. `artifact_id` and `locator` are provenance the deployment wrote and
@@ -337,12 +341,20 @@ def manifest_for(manifest, task):
     held = dict(manifest)
     held["human_contract"] = dict(contract, bytes=len(raw),
                                   content_digest=digest_of_bytes(raw))
+    if cap is not None:
+        from baton_v12.job_manager import role_contract
+        held["outputs"] = role_contract.with_candidate_cap(manifest["outputs"], cap)
+    # PROVED BY ITS OWN OWNER before anybody is handed it.
+    return _identified(held, "a created Job's input manifest")
+
+
+def _identified(held, what):
+    """One substituted input manifest, its digest recomputed by section 12's rule and proved by its own owner --
+    the one step `manifest_for` and `manifest_on_work` share."""
     held["manifest_digest"] = digest(
         {name: value for name, value in held.items()
          if name != "manifest_digest"})
-    # PROVED BY ITS OWN OWNER before anybody is handed it.
-    return check_manifest_structure(held, "inputManifest",
-                                    what="a created Job's input manifest")
+    return check_manifest_structure(held, "inputManifest", what=what)
 
 
 def manifest_on_work(manifest, work_id):
@@ -363,15 +375,17 @@ def manifest_on_work(manifest, work_id):
         return manifest
     held = dict(manifest)
     held["work_ref"] = dict(manifest["work_ref"], work_id=work_id)
-    held["manifest_digest"] = digest(
-        {name: value for name, value in held.items()
-         if name != "manifest_digest"})
-    return check_manifest_structure(
-        held, "inputManifest",
-        what="a Job's input manifest on its own Work")
+    return _identified(held, "a Job's input manifest on its own Work")
 
 
-def per_job_delivery(installed_task, installed_manifest, selection):
+def served_cap(role, cap):
+    """07V: THE ONE RULE for the candidate cap a worker of `role` is served a Job under: the Job's own `cap`, except
+    for the publication role, which keeps its recovery's own bounded declarations (`publication_recovery`)."""
+    from tools.bootstrap import PUBLICATION_ROLE
+    return None if role == PUBLICATION_ROLE else cap
+
+
+def per_job_delivery(installed_task, installed_manifest, selection, cap=None):
     """One created Job's task bytes and the manifest that names them.
 
     THE TWO TOGETHER, in one call, because they are one fact and the product
@@ -390,4 +404,4 @@ def per_job_delivery(installed_task, installed_manifest, selection):
                         verification=selection.get("verification"),
                         source_revision=selection.get("source_revision"))
     return {"task_document": task,
-            "input_manifest": manifest_for(installed_manifest, task)}
+            "input_manifest": manifest_for(installed_manifest, task, cap)}

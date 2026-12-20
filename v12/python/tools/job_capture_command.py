@@ -33,8 +33,6 @@ REQUEST_ID_HELP = command_errors.REQUEST_ID_HELP
 # Every command this module names, with its operands; the tests parse each one
 # under the installed router (review 2026-12-15).
 STEPS = dict(
-    schedule=('baton-v12-stack job schedule {job} --instance {instance} --task TASK --acceptance TEXT'
-              ' --job-scope PATH --source-commit COMMIT --request-file NEW_FILE'),
     status='baton-v12-stack job status {job} --instance {instance}',
     register=('baton-v12-stack catalog register-project --instance INSTANCE --project NEW_UUID --name NAME'
               ' --team TEAM_UUID --source SOURCE --request-id NEW_UUID'),
@@ -293,8 +291,14 @@ def _asked(held, work_id, request_id):
 
 def _line(state, receipt, selector_path):
     return (state + ' parked Job ' + str(receipt.get('display_id')) + ' (' + receipt['work_id'] + '): '
-            + receipt['display_name'] + '; start it with `' + STEPS['schedule'].format(job=receipt.get('display_id') or receipt['work_id'],
-                                                                                 instance=selector_path) + '`')
+            + receipt['display_name'] + '; start it with ' + _schedule(receipt.get('display_id') or receipt['work_id'], selector_path))
+
+
+def _schedule(job, selector):
+    """080 (review r1 K/C-e): `job schedule J`, built once (`templates.schedule_words`) and rendered by the one
+    renderer, its selector quoted and its template label naming what to fill."""
+    from baton_v12.job_manager import templates
+    return command_errors.shown(templates.schedule_words(job, selector))
 
 
 def create_main(argv, *, prog='baton-v12-stack job create', stream=None):
@@ -449,8 +453,9 @@ class _Jobs:
         self.selector, self.store, self._opened = instance.read(selector_path), None, ExitStack()
 
     def __enter__(self):
-        import os
-        if os.path.exists(self.selector['job_store']):
+        from tools import instance
+        # 06C review r2 D: the one absence rule; an inaccessible store refuses instead of reading as absent.
+        if instance.job_store_place(self.selector) is not None:
             self.ensure()
         return self
 
@@ -477,18 +482,27 @@ def _checked(jobs, args, held):
     request a build before bindings left unfinished keeps the tier it
     already recorded."""
     from baton_v12.job_manager import cost_tier
-    from tools import pool
     if held is not None:
         return None
     if args.fit is not None:
         cost_tier.check_fit(args.fit)
     if args.tier is None:
         return None
-    destination = jobs.selector['destination']
-    rerun = 'rerun this command (nothing was recorded, so the same --request-id is still unused)'
-    scale = cost_tier.owner_scale(jobs.store, destination, rerun=rerun,
-                                  configured=lambda: pool.configured_scale(destination, store=jobs.store))
-    cost_tier.check_tier(args.tier, tiers=scale['tiers'])
+    return checked_tier(jobs.store, jobs.selector['destination'], args.tier)
+
+
+def checked_tier(store, destination, tier, *, nothing='recorded'):
+    """THE ONE CHECK of an owner tier before a request is bound (`job create`, `job revise`, `job load`): `tier`
+    against THE ONE SCALE it is recorded under (`cost_tier.owner_scale`, with the configured pool a refresh has
+    already re-derived). Returns the scale facts the binding keeps (`attached`), which `cost_tier.record_asked`
+    journals with the tier, so a retry records it without asking again. `nothing`: what the refused command did not do
+    (`replace-run`: replaced), for its rerun advice."""
+    from baton_v12.job_manager import cost_tier
+    from tools import pool
+    rerun = 'rerun this command (nothing was ' + nothing + ', so the same --request-id is still unused)'
+    scale = cost_tier.owner_scale(store, destination, rerun=rerun,
+                                  configured=lambda: pool.configured_scale(destination, store=store))
+    cost_tier.check_tier(tier, tiers=scale['tiers'])
     return dict(catalog_version=scale['version'],
                 **({'awaits_generation': scale['awaits_generation']} if scale.get('awaits_generation') else {}))
 

@@ -1272,3 +1272,74 @@ class TheTwoTaskReadersAgree(unittest.TestCase):
                 for word in ("claude_agent", "scripted_agent", "tools",
                              "job_task"):
                     self.assertNotIn(word, line)
+
+
+
+class TheCandidateCapIsTheOneRange(unittest.TestCase):
+    """07V (owner ruling 2026-12-19): the candidate (`proposal`) cap is one instance setting. A Job is created with
+    it where it is larger than its template's own (`role_contract.job_candidate_cap`), and the manifest served for
+    that Job declares it; `declared_result_contract` holds such a manifest to the contract with that one cap. With
+    no cap -- every installed worker -- the candidate is held exactly, as every other member always is."""
+
+    def contract(self, version=role_contract.HANDOFF_TEMPLATE):
+        return role_contract.contract_for(version)
+
+    def test_each_template_names_its_own_default(self):
+        self.assertEqual(role_contract.template_candidate_cap(role_contract.HANDOFF_TEMPLATE),
+                         role_contract.MAX_OUTPUT_BYTES)
+        self.assertEqual(role_contract.template_candidate_cap(role_contract.PROPOSAL100M_TEMPLATE),
+                         role_contract.MAX_PROPOSAL_BYTES)
+        self.assertEqual(role_contract.template_candidate_cap("baton.v12.job-template.implementation-review/1"),
+                         role_contract.MAX_OUTPUT_BYTES)
+
+    def test_a_setting_applies_per_template_only_where_it_is_larger(self):
+        handoff, release = role_contract.HANDOFF_TEMPLATE, role_contract.PROPOSAL100M_TEMPLATE
+        two, raised = 2 * 1024 ** 2, 200 * 1024 ** 2
+        for setting, version, wanted in ((None, release, None), (two, handoff, two), (two, release, None),
+                                         (role_contract.MAX_PROPOSAL_BYTES, release, None),
+                                         (role_contract.MAX_PROPOSAL_BYTES, handoff, role_contract.MAX_PROPOSAL_BYTES),
+                                         (role_contract.MAX_OUTPUT_BYTES, handoff, None), (raised, release, raised),
+                                         (raised, None, None)):
+            with self.subTest(setting=setting, version=version):
+                self.assertEqual(role_contract.job_candidate_cap(setting, version), wanted)
+
+    def test_a_job_cap_is_admitted_only_when_named(self):
+        contract = self.contract()
+        for cap in (role_contract.MAX_OUTPUT_BYTES + 1, role_contract.MAX_PROPOSAL_BYTES, 200 * 1024 ** 2):
+            with self.subTest(cap=cap):
+                declared = role_contract.with_candidate_cap(contract["outputs"], cap)
+                answered = role_capability.declared_result_contract(contract, declared, cap=cap)
+                self.assertEqual(answered, declared)
+                # AN INSTALLED WORKER NAMES NO CAP: its candidate is held to the template's exactly, so which
+                # templates a worker fits is unchanged (a `/4` worker never fits `/3`).
+                with self.assertRaises(ContractRefusal):
+                    role_capability.declared_result_contract(contract, declared)
+        role_capability.declared_result_contract(contract, contract["outputs"])
+
+    def test_every_other_change_is_refused_with_a_cap_too(self):
+        contract = self.contract(role_contract.PROPOSAL100M_TEMPLATE)
+        cap = 200 * 1024 ** 2
+        other = role_contract.with_candidate_cap(contract["outputs"], cap)
+        other[1]["constraints"]["max_bytes"] += 1        # not the candidate
+        entries = role_contract.with_candidate_cap(contract["outputs"], cap)
+        entries[0]["constraints"] = dict(entries[0]["constraints"], max_entries=entries[0]["constraints"]["max_entries"] + 1)
+        mismatched = role_contract.with_candidate_cap(contract["outputs"], cap + 1)
+        self.assertEqual(contract["outputs"][0]["name"], role_contract.CANDIDATE_OUTPUT)
+        for declared in (other, entries, mismatched):
+            with self.subTest(declared=declared):
+                with self.assertRaises(ContractRefusal) as caught:
+                    role_capability.declared_result_contract(contract, declared, cap=cap)
+                self.assertIn("declares a different result contract", str(caught.exception))
+
+    def test_the_helpers_copy_and_change_only_the_candidate(self):
+        outputs = self.contract()["outputs"]
+        before = copy.deepcopy(outputs)
+        capped = role_contract.with_candidate_cap(outputs, 5 * 1024 ** 2)
+        self.assertEqual(outputs, before)
+        for one, was in zip(capped, outputs):
+            wanted = dict(was, constraints=dict(was["constraints"], max_bytes=5 * 1024 ** 2)) \
+                if was["name"] == role_contract.CANDIDATE_OUTPUT else was
+            self.assertEqual(one, wanted)
+        self.assertEqual(role_contract.candidate_cap(capped), 5 * 1024 ** 2)
+        self.assertIsNone(role_contract.candidate_cap([one for one in outputs
+                                                       if one["name"] != role_contract.CANDIDATE_OUTPUT]))

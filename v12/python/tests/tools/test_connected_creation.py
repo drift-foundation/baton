@@ -681,11 +681,13 @@ class TheConnectedCreation(ConnectedCreationCase):
         """W321608: through the real command and the real install, two
         defined Jobs on one installed task -- one naming its own verification,
         one not -- each receive their intended instructions and verification;
-        nothing of the installation was written per Job."""
+        nothing of the installation was written per Job.
+        081 (Drift pilot 28): the creation reply and `job status` name that argv in a top-level `verification`."""
         self.installed()
         before = Path(self.owned["configuration"]).read_bytes() \
             if "configuration" in self.owned else None
-        self.answered()
+        first = self.answered()
+        self.assertEqual(first["verification"], ["python3", "-c", "raise SystemExit(0)"])
         argv = self.argv(task="cli-verified", statement="The verified task.")
         argv += ["--verification", "python3", "--verification=-c",
                  "--verification", "raise SystemExit(3)"]
@@ -703,6 +705,15 @@ class TheConnectedCreation(ConnectedCreationCase):
         self.assertIn("The verified task.", verified["instructions"])
         self.assertNotEqual(verified["instructions"], plain["instructions"])
         self.assertEqual(answer["job_id"], fixture_job_id("job-cli-verified"))
+        self.assertEqual(answer["verification"], ["python3", "-c", "raise SystemExit(3)"])
+        # `job status` reads it through the one status read (`job_status.read`'s Run `verification`).
+        from contextlib import redirect_stdout
+        from tools import instance, work_show
+        shown = io.StringIO()
+        with redirect_stdout(shown):
+            self.assertEqual(work_show.main(["--instance", instance.layout(self.state)["instance"],
+                                             "--work", self.job_work(fixture_job_id("job-cli-verified"))]), 0)
+        self.assertEqual(json.loads(shown.getvalue())["verification"], ["python3", "-c", "raise SystemExit(3)"])
         self.assertEqual(sorted(self.bindings()),
                          sorted(["job-a", fixture_job_id("job-cli-first"), fixture_job_id("job-cli-verified")]))
         # THE SAME COMMAND AGAIN CONVERGES; another verification is refused.
@@ -714,6 +725,23 @@ class TheConnectedCreation(ConnectedCreationCase):
         with self.assertRaises(ContractRefusal):
             job_manager.main(changed, stream=io.StringIO())
         del before
+
+    def test_a_corrupt_task_reads_unknown_verification_and_never_hides_other_jobs(self):
+        """081 review r1 (K, C-c): the status read's `verification` is contained per Run. A Job whose task
+        document its delivery reader refuses (here emptied) reads UNKNOWN with that refusal; every other Job of
+        the same read still carries its own argv, and the read itself never fails."""
+        from tools import instance, job_status
+        self.installed()
+        first = self.answered()
+        verified = self.answered(task="cli-verified", statement="The verified task.")
+        store, _creation = self.rows()
+        with store._connection:
+            store._connection.execute("UPDATE template_jobs SET task_document = '' WHERE job_id = ?", (first["job_id"],))
+        selected = instance.read(instance.layout(self.state)["instance"])
+        jobs = {job["job_id"]: job for job in job_status.read(instance.settings(selected))["jobs"]}
+        self.assertEqual(jobs[first["job_id"]]["verification"]["state"], "UNKNOWN")
+        self.assertIn("task_document is durable text", jobs[first["job_id"]]["verification"]["reason"])
+        self.assertEqual(jobs[verified["job_id"]]["verification"], ["python3", "-c", "raise SystemExit(0)"])
 
     def test_two_ordinary_creations_bind_two_jobs(self):
         self.installed()
@@ -1321,7 +1349,10 @@ class TheReusableInstanceComposesHandoffCapableWorkers(
         self.assertIn("these selected workers of this pool do not serve implementation-review/3, their declared "
                       "outputs not the result it binds (implementation: 'impl-a'; review: 'review-a')",
                       str(caught).replace('"', "'"))
-        self.assertEqual({tuple(one["command"][-2:]) for one in caught.exits}, {("--template", "implementation-review/3")})
+        # 080 (review r3 G2): these workers are bound to a repository record, which their rebuild reads again from
+        # the checkout it names.
+        self.assertEqual({tuple(one["command"][-4:]) for one in caught.exits},
+                         {("--template", "implementation-review/3", "--checkout", "<checkout>")})
         store, _creation = self.rows()
         self.assertEqual(store._connection.execute(
             "SELECT count(*) FROM template_jobs").fetchone()[0], 0)

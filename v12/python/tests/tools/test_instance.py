@@ -438,6 +438,26 @@ class TheAdmissionDecidesBeforeAnythingHappens(BootstrapFixture):
                       self.refusing(distro=str(self.root / "nothing")))
         self.assertFalse(os.path.exists(self.destination))
 
+    def test_FROZEN_an_absent_runtime_names_no_build_recipe(self):
+        """07Z (07R review r5): a release has no `just build`; `_unusable_runtime` names the bundle instead."""
+        with mock.patch.object(stack_command, "frozen", lambda: True):
+            for said in (self.refusing(distro=""), self.refusing(distro=str(self.root / "nothing"))):
+                self.assertIn("Leave --distro out to install the bundle this command runs from", said)
+                self.assertNotIn("just", said)
+        self.assertFalse(os.path.exists(self.destination))
+
+    def test_a_release_lifecycle_names_the_selector_as_given_and_quotes_it(self):
+        """07Z: `lifecycle_argv` is the one decision; a release's line runs as printed whatever the path holds."""
+        import shlex
+        places = instance.layout(str(self.root / "my instance"))
+        spaced = str(self.root / "typed path" / "instance.json")
+        for verb in ("start", "stop", "status"):
+            argv = instance.lifecycle_argv(places, verb, "release", None, spaced)
+            self.assertEqual(argv[0], places["command"])
+            self.assertEqual(argv[-2:], ["--instance", spaced])
+            self.assertEqual(shlex.split(instance.lifecycle(places, verb, "release", None, spaced)), argv)
+        self.assertEqual(instance.lifecycle_argv(places, "stop", "dev")[:2], ["just", "--justfile"])
+
 
 class TheIdentityHasToMeanSomething(BootstrapFixture):
     """K3's remainder: what a build SAYS about itself may not widen what counts

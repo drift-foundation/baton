@@ -30,37 +30,53 @@ def capture_work(core, owner, *, project_uuid, source, display_name, objective,
                  operation_id, labels=()):
     actor = _owner(core, owner)
     _uuid(operation_id)
+    operands = checked(core, owner, project_uuid=project_uuid, source=source, display_name=display_name,
+                       objective=objective, labels=labels)
+    at = core._now()
+
+    def act():
+        # The operation UUID supplies a stable native identity without a Job ID.
+        work_id = f'{core.authority_uuid[:8]}-W{UUID(operation_id).int}'
+        return record(core, owner, work_id=work_id, operation_id=operation_id, at=at, **operands)
+
+    return core._store.replay(operation_id, signature_of('work-capture', dict(operands, actor=actor)), act, at=at)
+
+
+def checked(core, owner, *, project_uuid, source, display_name, objective, labels=()):
+    """A capture's operands, checked before any transaction; labels canonical."""
+    _owner(core, owner)
     _uuid(project_uuid)
     _name(display_name)
     check_text(source, 'capture source')
     check_text(objective, 'capture objective')
     if not objective.strip():
         raise Refusal('capture objective must be nonblank')
-    wanted = canonical_label_set(labels)
-    operands = dict(project_uuid=project_uuid, source=source, display_name=display_name,
-                    objective=objective, labels=list(wanted), actor=actor)
-    at = core._now()
+    return dict(project_uuid=project_uuid, source=source, display_name=display_name,
+                objective=objective, labels=list(canonical_label_set(labels)))
 
-    def act():
-        selected = select_project(core, owner, project_uuid, source)
-        # The operation UUID supplies a stable native identity without a Job ID.
-        work_id = f'{core.authority_uuid[:8]}-W{UUID(operation_id).int}'
-        if core.work_creation(work_id) is not None:
-            raise Refusal('capture cannot adopt an existing Job')
-        created = core.create_work(work_id, 'parked', contract=V12, phase='parked',
-                                   labels=wanted, operation_id=operation_id + ':work')
-        # The compact operator-facing Work ID is part of the capture answer:
-        # it is what the operator writes down. Historical receipts without the
-        # member keep their bytes; readers use the projection either way.
-        receipt = dict(schema='baton.v12.work-capture/1', authority_uuid=core.authority_uuid,
-                       work_id=work_id, display_id=created['display_id'],
-                       project_uuid=project_uuid, source=source,
-                       team_uuid=selected['team_uuid'], project_name=selected['display_name'],
-                       catalog_revision=selected['history'][-1]['operation_id'],
-                       display_name=display_name, objective=objective, objective_revision=1,
-                       labels=list(wanted), operation_id=operation_id, actor=actor, at=at)
-        core._store.run('INSERT INTO work_capture VALUES (?, ?, ?, ?)', work_id,
-                        project_uuid, operation_id, json.dumps(receipt, sort_keys=True))
-        return receipt
 
-    return core._store.replay(operation_id, signature_of('work-capture', operands), act, at=at)
+def record(core, owner, *, work_id, project_uuid, source, display_name, objective, labels, operation_id, at,
+           display_id=None, load_request_id=None):
+    """Capture one parked Work under `work_id`, inside the caller's transaction.
+    06C `job load`: `display_id` keeps a loaded Job's three-character ID, and the
+    receipt names the load (`load_request_id`) that recorded it."""
+    actor = _owner(core, owner)
+    selected = select_project(core, owner, project_uuid, source)
+    if core.work_creation(work_id) is not None:
+        raise Refusal('capture cannot adopt an existing Job')
+    created = core.create_work(work_id, 'parked', contract=V12, phase='parked',
+                               labels=labels, operation_id=operation_id + ':work', display_id=display_id)
+    # The compact operator-facing Work ID is part of the capture answer:
+    # it is what the operator writes down. Historical receipts without the
+    # member keep their bytes; readers use the projection either way.
+    receipt = dict(schema='baton.v12.work-capture/1', authority_uuid=core.authority_uuid,
+                   work_id=work_id, display_id=created['display_id'],
+                   project_uuid=project_uuid, source=source,
+                   team_uuid=selected['team_uuid'], project_name=selected['display_name'],
+                   catalog_revision=selected['history'][-1]['operation_id'],
+                   display_name=display_name, objective=objective, objective_revision=1,
+                   labels=list(labels), operation_id=operation_id, actor=actor, at=at,
+                   **({'load_request_id': load_request_id} if load_request_id is not None else {}))
+    core._store.run('INSERT INTO work_capture VALUES (?, ?, ?, ?)', work_id,
+                    project_uuid, operation_id, json.dumps(receipt, sort_keys=True))
+    return receipt

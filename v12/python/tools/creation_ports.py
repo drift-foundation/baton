@@ -35,14 +35,16 @@ class ImplementationWorkerRequired(BindingRefusal):
 
 
 def _fits(worker, version):
-    """07U: whether a configured worker may be selected for a Run on `version`, by the rule admission holds it to
-    (`creation._declared_contract`): its declared outputs pass the result contract `version` binds
-    (`role_capability.declared_result_contract`, the one owned exactness); a baseline template binding none asks
-    nothing."""
+    """07U (080, review r3 G3): THE ONE rule whether a configured worker may be selected for a Run on `version`, its
+    declared outputs compared for EVERY template: a handoff-capable template's result contract
+    (`role_capability.declared_result_contract`, the rule admission holds it to, `creation._declared_contract`); a
+    baseline one's, no handoff output -- a worker declaring `handoff` or `response` owes a turn the native handoff
+    context drives, which a baseline Run never delivers (`stage_execution.handoff_document_for`)."""
     from baton_v12.contracts import ContractRefusal
     from baton_v12.job_manager import role_capability, role_contract
     if not role_contract.is_handoff_capable(version):
-        return True
+        return not {role_contract.HANDOFF_OUTPUT, role_contract.RESPONSE_OUTPUT} & {
+            one.get("name") for one in _outputs(worker)}
     try:
         role_capability.declared_result_contract(role_contract.contract_for(version), _outputs(worker))
     except ContractRefusal:
@@ -55,26 +57,26 @@ def _outputs(worker):
 
 
 def _serves(worker, version):
-    """07U: whether a configured worker is ADVISED for `version` (`served_templates`): it fits (`_fits`), a baseline
-    template only with the legacy `proposal` alone it is composed with, and a provider-selecting REVIEW worker
-    declares the review result -- one declaring only `proposal` is refused by every provider adapter's review turn
-    (`claude_agent._selected`, Drift 33), so it is advised for no template."""
-    from baton_v12.job_manager import review_driver, role_contract
-    names = [one.get("name") for one in _outputs(worker)]
+    """07U: whether a configured worker is ADVISED for `version` (`served_templates`): it fits (`_fits`), and a
+    provider-selecting REVIEW worker declares the review result -- one declaring only `proposal` is refused by every
+    provider adapter's review turn (`claude_agent._selected`, Drift 33), so it is advised for no template."""
+    from baton_v12.job_manager import review_driver
     if worker.get("role") == "review" and (worker.get("deployment") or {}).get("provider_contract") \
-            and review_driver.FINDINGS_OUTPUT not in names:
+            and review_driver.FINDINGS_OUTPUT not in [one.get("name") for one in _outputs(worker)]:
         return False
-    return _fits(worker, version) and (role_contract.is_handoff_capable(version) or names == ["proposal"])
+    return _fits(worker, version)
 
 
 def served_templates(workers):
-    """07U: the job templates a pool serves -- every one each of whose roles has a configured worker of that role
-    that serves it (`_serves`)."""
+    """07U: the job templates a pool serves -- every one each of whose roles has configured workers, EVERY one of
+    them serving it (`_serves`; 080, review r3 C-b: admission may select any of them, so one that does not would
+    refuse the advised command)."""
     from baton_v12.job_manager import templates
     from baton_v12.job_manager.stage_roles import assignment_role
+    held = [one for one in workers if type(one) is dict]
     return sorted(version for version in templates.TEMPLATES
-                  if all(any(one.get("role") == assignment_role(role["kind"]) and _serves(one, version)
-                             for one in workers if type(one) is dict)
+                  if all([one for one in held if one.get("role") == assignment_role(role["kind"])]
+                         and all(_serves(one, version) for one in held if one.get("role") == assignment_role(role["kind"]))
                          for role in templates.template_of(version)["roles"]))
 
 
@@ -94,7 +96,7 @@ def unserved(lanes, version, selector):
             {kind: [one["worker_id"] for one in found] for kind, found in wrong.items()})
         + "); with the instance stopped, rebuild each in place for it (the commands below), then run the same "
         "command again. Nothing was created or scheduled")
-    refusal.exits = [pool.rebuild_exit(one["worker_id"], selector, version) for found in wrong.values() for one in found]
+    refusal.exits = [pool.rebuild_exit(one, selector, version) for found in wrong.values() for one in found]
     raise refusal
 
 
@@ -205,7 +207,7 @@ class DeploymentDerivation:
                 raise BindingRefusal(
                     f"this instance configures no {kind!r} worker, and a Job "
                     f"with a {kind} stage that no worker can serve would "
-                    f"never run. Add one with `" + command_errors.installed_line(pool.add_worker_words(
+                    f"never run. Add one with `" + command_errors.command_text(pool.add_worker_words(
                         kind, template=(selection.get("template_version") if isinstance(selection, dict) else None) or "<template>"))
                     + "` before scheduling a Run that owes that stage; nothing was created or scheduled (a parked "
                     "`job create` without --schedule needs no worker)")
@@ -332,9 +334,15 @@ class DeploymentDerivation:
         # once for the deployment's facts and once for the task -- and two
         # readings of one configuration are two chances to compose a Job from
         # halves of different ones.
+        # 07V: AND THIS INSTANCE'S CANDIDATE CAP, read now, where it is larger than the template's own: the Job
+        # declares it from here on, and its replacement Runs inherit it with this manifest.
+        from baton_v12.job_manager import role_contract
+        from tools import pool_apply
+        cap = role_contract.job_candidate_cap(pool_apply.candidate_cap_of(self._root),
+                                              selection.get("template_version"))
         held = job_task.per_job_delivery(
             installed_task, installed_manifest,
-            dict(selection, work_id=work_id))
+            dict(selection, work_id=work_id), cap)
         # THE SAME TWO STEPS IN THE SAME ORDER AS THE SERVING SIDE
         # (`single_worker.given_for_job`, `stage_execution._served_deployment`):
         # this Job's task, then this
@@ -451,7 +459,7 @@ class DeploymentDerivation:
                 raise BindingRefusal(
                     f"no eligible review worker (profiles {profiles}) is independent of {one['role']} worker "
                     f"{one['worker_id']!r}, so this Job's review could never be admitted. Fix: change or drop "
-                    f"--review-profile, or add an independent reviewer with `" + command_errors.installed_line(self.add_reviewer_words()) + "`; nothing was created")
+                    f"--review-profile, or add an independent reviewer with `" + command_errors.command_text(self.add_reviewer_words()) + "`; nothing was created")
             if diversity != "required":
                 continue
             provider = self._provider_of(one)
@@ -465,7 +473,7 @@ class DeploymentDerivation:
                     f"{'vendor ' + provider if provider is not None else 'an unrecorded vendor'} and every eligible review "
                     f"profile ({profiles}) runs vendor {runs}, so this Job's review could never be admitted. Fix: change or "
                     f"drop --review-profile to include a reviewer of another vendor, add a reviewer of another "
-                    f"vendor with `" + command_errors.installed_line(self.add_reviewer_words())
+                    f"vendor with `" + command_errors.command_text(self.add_reviewer_words())
                     + "`" + pinned + ", or use --provider-diversity preferred; nothing was created")
 
     def _profile_choices(self, kind, found, choices, diversity):
@@ -640,7 +648,7 @@ class NewJobBinding(DeploymentBinding):
                     + (str(len(bases)) + " different Job bases" if bases else "no line_declared_base")
                     + ". Add \"line_declared_base\" and \"canonical_target_id\", both the project commit new Jobs "
                     "start from (`git -C <project> rev-parse HEAD`), to a copy of it and apply that to the stopped "
-                    "instance with `" + command_errors.installed_line(["instance", "bootstrap", "--inputs",
+                    "instance with `" + command_errors.command_text(["instance", "bootstrap", "--inputs",
                                                                        "<that copy>"]) + "`")
             revision = next(iter(bases))
         return dict(project_uuid=project_uuid, source=source, revision=revision)

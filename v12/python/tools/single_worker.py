@@ -6312,7 +6312,10 @@ def given_for_job(given, reader, stage):
         return given
     from tools import job_task as composer
 
-    manifest = composer.manifest_for(given["input_manifest"], held)
+    # 07V: and this Job's own candidate cap (a supplied reader without one serves the installed declaration).
+    capped = getattr(reader, "candidate_cap", None)
+    manifest = composer.manifest_for(given["input_manifest"], held, composer.served_cap(
+        given.get("launch_role"), None if capped is None else capped(stage.get("job_id"))))
     # W386365: AND THIS JOB'S OWN WORK, when it was created under one. The
     # installed manifest names the Work the pool was installed against; an
     # ordinary Job runs under a Work generated for it, and the Job owner's
@@ -6353,13 +6356,28 @@ def job_task_reader(job_store):
     """
     def reader(*, job_id):
         from baton_v12.job_manager import creation as job_creation
+
+        source = task_source(job_id)
+        return None if source is None else job_creation.job_task_of(job_store, source)
+
+    def candidate_cap(job_id):
+        """07V: the candidate cap the Job whose task this is was created with (`creation.job_candidate_cap_of`),
+        None for its template's own -- the cap its served manifest declares (`given_for_job`, `stage_execution.
+        _with_job_task`)."""
+        from baton_v12.job_manager import creation as job_creation
+
+        source = task_source(job_id)
+        return None if source is None else job_creation.job_candidate_cap_of(job_store, source)
+
+    def task_source(job_id):
+        """The Job whose creation holds this Job's task: itself, or the lineage below; None for none."""
+        from baton_v12.job_manager import creation as job_creation
         from baton_v12.job_manager import publication_recovery
 
         if job_id is None:
             return None
-        held = job_creation.job_task_of(job_store, job_id)
-        if held is not None:
-            return held
+        if job_creation.job_task_of(job_store, job_id) is not None:
+            return job_id
         # W385695 (review 2026-11-23T18-55-03Z R3): A PUBLICATION RECOVERY'S
         # TASK IS THE ORIGINAL JOB'S. The recovery Job is submitted by the
         # recovery owner and has no creation of its own, so the read above
@@ -6374,9 +6392,7 @@ def job_task_reader(job_store):
             from baton_v12.job_manager import same_job_recovery
             nomination = same_job_recovery.review_nomination(job_store, job_id)
             prior = nomination['job_id'] if nomination else None
-        if prior is None:
-            return None
-        return job_creation.job_task_of(job_store, prior)
+        return prior
 
     def created_work(job_id):
         """W386365: the Work generated for the creation behind this Job;
@@ -6400,6 +6416,7 @@ def job_task_reader(job_store):
 
     reader.for_snapshot = job_task_reader
     reader.created_work = created_work
+    reader.candidate_cap = candidate_cap
     from baton_v12.job_manager import submission
     reader.policy = lambda job_id: submission.job_of(job_store, job_id)["policy_digest"]
     from baton_v12.job_manager import manual, research
@@ -6657,7 +6674,6 @@ class _TempSpaceOwner:
         from `work_id`, the Job the attempt's own stage names, reading
         nothing, so status can still evaluate it later; where that cannot be
         done either (no selector, no Job) the answer carries no pair."""
-        import shlex
         from baton_v12.job_manager import account_pause, run_replacement, worker_lock
         from tools import account_identities, command_errors
         given = dict(job_id=job_id, attempt_id=attempt_id, worker_id=None, act="05S:replace-run",
@@ -6675,11 +6691,11 @@ class _TempSpaceOwner:
                 if leave is None:
                     leave = account_identities.cancel_exit(self._jobs, selector, job=work_id, **given) if selector and type(work_id) is str and work_id else {}
                 if leave.get("replace"):
-                    leave["status"] = command_errors.installed_line(["status", "--instance", shlex.quote(str(selector))])
+                    leave["status"] = command_errors.command_text(["status", "--instance", str(selector)])
             except Exception:                               # noqa: BLE001 -- no pair, and the answer says so
                 leave = {}
             return dict({name: leave[name] for name in ("cancel", "replace", "status") if leave.get("replace")}, unread=unread)
-        leave["status"] = command_errors.installed_line(["status", "--instance", shlex.quote(str(selector))])
+        leave["status"] = command_errors.command_text(["status", "--instance", str(selector)])
         return dict(leave, refusals=refusals) if refusals else leave
 
     def reservation(self, attempt_id):

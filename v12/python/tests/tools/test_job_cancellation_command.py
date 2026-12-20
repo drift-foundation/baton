@@ -124,6 +124,28 @@ class InstalledCancellation(composed_tests.ComposedOneJobCase):
         return tuple(tuple(owner._connection.iterdump())
                      for owner in (self.jobs, self.control))
 
+    def token_held(self):
+        """I141/07W: THE ONE token-return failure fixture. A running implementation is cancelled; its custody
+        commits and its capacity is released, but the workspace token's return is refused exactly once
+        (INJECTED at intake's token return), so the cancellation's cleanup stays outstanding (`token`)."""
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import intake
+        self.drive(self.jobs, self.composed, "implementation", "waiting")
+        self.cancel()
+        real, refused = intake._released, []
+
+        def released(*args, **kwargs):
+            if not refused:
+                refused.append(True)
+                raise ContractRefusal("refused", "precondition", "selected token-return refusal")
+            return real(*args, **kwargs)
+        with mock.patch.object(intake, "_released", released):
+            self.tick()
+        self.assertEqual(refused, [True])
+        [record] = [one for one in attempts.runtime_recovery_inventory(self.control) if one["attempt_id"] == self.attempt_id()]
+        self.assertFalse(record["token"]["returned"], record)
+        self.assertEqual(scheduler.allocation_of(self.jobs, self.attempt_id())["allocation_state"], "released")
+
 
 class TheRequestWhileServing(InstalledCancellation):
 
@@ -280,24 +302,9 @@ class TheRequestWhileServing(InstalledCancellation):
         token comes back no reader calls the Run terminal: `job decisions` (no closure due), `job complete-run`
         (not "already terminal"), `run_states` and bare status (cleanup outstanding, `token`). Once a later
         pass gives the token back, every one of them says terminal (cancelled) / complete."""
-        from baton_v12.job_manager import admission_drain, scheduler
-        from baton_v12.worker_manager import intake
-        self.drive(self.jobs, self.composed, "implementation", "waiting")
-        self.cancel()
-        real, refused = intake._released, []
-
-        def released(*args, **kwargs):
-            if not refused:
-                refused.append(True)
-                raise ContractRefusal("refused", "precondition", "selected token-return refusal")
-            return real(*args, **kwargs)
-        with mock.patch.object(intake, "_released", released):
-            self.tick()
-        self.assertEqual(refused, [True])
-        [record] = [one for one in attempts.runtime_recovery_inventory(self.control) if one["attempt_id"] == self.attempt_id()]
-        self.assertFalse(record["token"]["returned"], record)
+        from baton_v12.job_manager import admission_drain
+        self.token_held()
         self.assertIn(self.axes()["cleanup"], ("retained", "complete"))
-        self.assertEqual(scheduler.allocation_of(self.jobs, self.attempt_id())["allocation_state"], "released")
         # BEFORE THE TOKEN IS BACK: incomplete on every reader.
         for status in (self.bare_status(), self.report()):
             self.assertNotEqual(status["shutdown"], "complete", status)
@@ -785,26 +792,6 @@ class TheOneCleanupGuard(InstalledCancellation):
     def job(self, verb, *argv):
         return self.stack("job", verb, self.work, "--instance", self.places["instance"], *argv)
 
-    def token_held(self):
-        """A running implementation is cancelled; its custody commits and its capacity is released, but the
-        workspace token's return is refused (INJECTED at intake's token return)."""
-        from baton_v12.job_manager import scheduler
-        from baton_v12.worker_manager import intake
-        self.drive(self.jobs, self.composed, "implementation", "waiting")
-        self.cancel()
-        real, refused = intake._released, []
-
-        def released(*args, **kwargs):
-            if not refused:
-                refused.append(True)
-                raise ContractRefusal("refused", "precondition", "selected token-return refusal")
-            return real(*args, **kwargs)
-        with mock.patch.object(intake, "_released", released):
-            self.tick()
-        [record] = [one for one in attempts.runtime_recovery_inventory(self.control) if one["attempt_id"] == self.attempt_id()]
-        self.assertFalse(record["token"]["returned"], record)
-        self.assertEqual(scheduler.allocation_of(self.jobs, self.attempt_id())["allocation_state"], "released")
-
     def receipts(self):
         """Every terminal record a Run or its Job can carry: none may appear while the cleanup is outstanding."""
         from baton_v12.authority import Authority
@@ -815,10 +802,18 @@ class TheOneCleanupGuard(InstalledCancellation):
         return (owner_closure.receipt_in(self.jobs._connection, self.RUN_UUID), successful_done.receipt_of(self.jobs, self.RUN_UUID),
                 job_integration.receipt_of(self.jobs, self.RUN_UUID), job_integration.declined_of(self.jobs, self.RUN_UUID), status)
 
-    def assert_cleanup_refusal(self, said):
+    def assert_guard_refusal(self, said, exits=None):
+        """THE ONE GUARD's refusal (07W r2): its reason and the held token, never removal advice, and the RUNNABLE
+        `run settle-attempt R --phase P --attempt A` -- among `exits` (an owner's refusal, as data), or, with
+        `exits` None, printed whole in `said` (an installed command's output)."""
         self.assertIn(cancellation.CLEANUP_OUTSTANDING, said)
         self.assertIn("token", said)
-        self.assertIn("settle-attempt", said)
+        self.assertNotIn("removal", said)
+        settle = ["run", "settle-attempt", self.RUN_UUID, "--phase", "implementation", "--attempt", self.attempt_id()]
+        if exits is None:
+            self.assertIn(shlex.join(settle), said)
+        else:
+            self.assertTrue(any((one["command"] or [])[1:1 + len(settle)] == settle for one in exits), exits)
 
     def test_every_terminal_path_refuses_while_the_token_is_held_and_proceeds_once_it_is_back(self):
         from baton_v12.authority import Authority
@@ -839,13 +834,13 @@ class TheOneCleanupGuard(InstalledCancellation):
         for verb, argv in installed.items():
             code, out, err = self.job(verb, *argv)
             self.assertNotEqual(code, 0, verb + ": " + out + err)
-            self.assert_cleanup_refusal(out + err)
+            self.assert_guard_refusal(out + err)
             self.assertEqual(self.receipts(), before, verb)
         # THE OWNER CLOSURE (`close-job`), MARK-DONE, AND THE INTEGRATION RECORD AND DECLINE: the same guard in their owners.
         with self.assertRaises(ContractRefusal) as caught:
             manual_job.main(["close-job", "--instance", self.places["instance"], "--job", self.RUN_UUID,
                              "--comment", "closing it", "--request-id", request], clock=lambda: fixtures.NOW, stream=io.StringIO())
-        self.assert_cleanup_refusal(str(caught.exception))
+        self.assert_guard_refusal(caught.exception.message, caught.exception.exits)
         with Authority.open_readonly(self.authority_path, expected_authority_uuid=self.config["authority_uuid"]) as authority:
             for act in (lambda: successful_done.mark(self.jobs, authority, self.control, self.RUN_UUID, operation_id=request,
                                                      reason="delivered", actor=self.actor),
@@ -855,8 +850,7 @@ class TheOneCleanupGuard(InstalledCancellation):
                                                         actor=self.actor, operations=admission_drain_observer(self.control), control=self.control)):
                 with self.assertRaises(ContractRefusal) as caught:
                     act()
-                self.assert_cleanup_refusal(str(caught.exception))
-                self.assertTrue(any("settle-attempt" in one["command"] for one in caught.exception.exits))
+                self.assert_guard_refusal(caught.exception.message, caught.exception.exits)
         self.assertEqual(self.receipts(), before)
         # THE TOKEN IS GIVEN BACK BY THE NEXT PASS: complete-run reports the terminal cancellation; close and finish proceed.
         self.tick()
@@ -869,6 +863,78 @@ class TheOneCleanupGuard(InstalledCancellation):
         self.assertEqual(code, 0, err + out)
         code, out, err = self.job("finish", "--json")
         self.assertEqual(code, 0, err + out)
+
+    def test_07w_finish_with_an_unresolvable_commit_names_the_cleanup_not_complete_run(self):
+        """07W (2): `job finish --commit C` asks the one guard before resolving C."""
+        self.token_held()
+        before = self.receipts()
+        code, out, err = self.job("finish", "--commit", "0" * 40, "--json")
+        self.assertNotEqual(code, 0, out + err)
+        self.assert_guard_refusal(out + err)
+        self.assertNotIn("complete-run", out + err)
+        self.assertEqual(self.receipts(), before)
+
+    def test_07w_replace_run_refuses_through_the_one_guard_with_its_exits(self):
+        """07W (3): `job replace-run` has no cancellation check of its own; the one guard refuses, naming
+        `run settle-attempt`, and nothing is reserved. Once the token is back the guard passes."""
+        from baton_v12.job_manager import run_replacement
+        from tools import replace_run
+        self.token_held()
+        request = "c1d2e3f4-0000-4000-8000-000000000007"
+        replace = lambda: replace_run.replace(self.places["instance"], job=self.work, expect_run=self.RUN_UUID,
+                                              request_id=request, reason="start over", clock=lambda: fixtures.NOW)
+        with self.assertRaises(ContractRefusal) as caught:
+            replace()
+        self.assert_guard_refusal(caught.exception.message, caught.exception.exits)
+        self.assertEqual(run_replacement.reservations(self.jobs._connection), [])
+        self.tick()
+        self.assertEqual(self.report()["shutdown"], "complete")
+        cancellation.require_cleaned(self.jobs, self.RUN_UUID, self.control)
+
+    def test_07w_an_admitted_replacement_supersedes_its_predecessor_only_once_the_cleanup_is_done(self):
+        """07W (3): the superseded disposition is a terminal record. Through the UNCHANGED serving entry point
+        (`scheduler.resume_replacements`), an admitted replacement of a Run whose cleanup is outstanding records
+        nothing (no disposition, no refusal) and the first pass after the cleanup is done supersedes it; its
+        owner (`run_replacement.supersede`) refuses through the one guard. SIMULATED: the reservation and its
+        admission are seeded as committed records (one admitted before the guard existed); this fixture's Run
+        has no Authority selection, so `job replace-run` cannot reserve it."""
+        from baton_v12.authority import Authority
+        from baton_v12.job_manager import run_replacement, scheduler
+        from baton_v12.job_manager.store import job_signature
+        self.token_held()
+        operation = "c1d2e3f4-0000-4000-8000-000000000008"
+        reserved = dict(operation_id=operation, predecessor=self.RUN_UUID, job_id="c1d2e3f4-0000-4000-8000-000000000009",
+                        work_id=self.work, actor=dict(self.actor))
+        for kind, value in ((run_replacement.RESERVE, reserved), (run_replacement.ADMITTED, dict(operation_id=operation))):
+            self.jobs.transact(kind + ":" + operation, kind, job_signature(kind, value), lambda connection, value=value: value)
+        with Authority.open(self.authority_path, expected_authority_uuid=self.config["authority_uuid"]) as authority:
+            scheduler.resume_replacements(self.jobs, authority, self.control)
+            self.assertIsNone(run_replacement.superseded_in(self.jobs._connection, self.RUN_UUID))
+            self.assertEqual(run_replacement.refusals(self.jobs, operation, run_replacement.SUPERSEDE_REFUSED), [])
+            with self.assertRaises(ContractRefusal) as caught:
+                run_replacement.supersede(self.jobs, reserved, self.control)
+            self.assert_guard_refusal(caught.exception.message, caught.exception.exits)
+            self.tick()  # the token comes back
+            self.assertEqual(self.report()["shutdown"], "complete")
+            scheduler.resume_replacements(self.jobs, authority, self.control)
+        self.assertEqual(run_replacement.superseded_in(self.jobs._connection, self.RUN_UUID)["superseded_by"], reserved["job_id"])
+
+    def test_07w_the_authority_archive_api_refuses_through_the_one_guard(self):
+        """07W (3): `Authority.change_job_archive` (job_archive.change_authorized) asks the one guard before its
+        own safety check, so a held token names `run settle-attempt`, never the attempt's removal. The Job is
+        closed at the Authority directly: a Job closed before the guard existed."""
+        from baton_v12.authority import Authority
+        from tools import project_catalog
+        self.token_held()
+        owner = project_catalog._authenticate(instance.read(self.places["instance"]), self.places["instance"])
+        with Authority.open(self.authority_path, expected_authority_uuid=self.config["authority_uuid"]) as authority:
+            authority.session(self.owner).close(dict(work_id=self.work, operation_id="close-before-the-guard",
+                                                     outcome="non-satisfying", rationale="closed before the cleanup guard"))
+            with self.assertRaises(ContractRefusal) as caught:
+                authority.change_job_archive(owner, work=self.work, archived=True, operation_id="archive-held",
+                                             store=self.jobs, operations=admission_drain_observer(self.control), control=self.control)
+            self.assert_guard_refusal(caught.exception.message, caught.exception.exits)
+            self.assertIsNone(authority.job_archive(self.work))
 
 
 def admission_drain_observer(control):
@@ -908,6 +974,66 @@ class TheCommandBoundary(InstalledCancellation):
             self.cancel()
         self.assertEqual(self.logical(), before)
         self.assertIsNone(cancellation.fence_of(self.jobs, self.RUN_UUID))
+
+    def test_07q_an_unavailable_control_store_answers_unknown_after_the_committed_request(self):
+        """07Q (07F r5 concern): the control store cannot be opened (SIMULATED: its read-only open refuses). The
+        request is committed and `job cancel` answers it with the UNKNOWN fallback and its reason -- the
+        integration exits are read through the same one reader -- never an exception after the commit."""
+        self.drive(self.jobs, self.composed, "implementation", "waiting")
+        with mock.patch.object(ControlStore, "open_readonly", side_effect=ContractRefusal("refused", "precondition", "control store unavailable")):
+            answer = self.cancel()
+        self.assertEqual(answer["request"]["reason"], REASON)
+        self.assertEqual(cancellation.fence_of(self.jobs, self.RUN_UUID), answer["request"])
+        self.assertEqual((answer["cancellation"], answer["control"], answer["run"]["word"]), (None, None, "UNKNOWN"))
+        self.assertIn("control store unavailable", answer["run"]["reason"])
+        self.assertNotIn("waiting", answer)
+
+    def test_07q_the_report_opens_no_store_after_its_one_status_read(self):
+        """07Q r2 (07Q r1 review item 3): `waiting` comes from the same snapshot as the targets. After the one
+        `job_status.read` returns, nothing reopens the Job or control store (an open then fails, SIMULATED), so
+        the answer is the read's own word, never the UNKNOWN fallback a second read would produce."""
+        from tools import job_status
+        self.drive(self.jobs, self.composed, "implementation", "waiting")
+        real, done = job_status.read, []
+
+        def read(*given, **named):
+            document = real(*given, **named)
+            done.append(True)
+            return document
+
+        def guard(original):
+            def opened(*given, **named):
+                if done:
+                    raise AssertionError("a store reopened after the status read")
+                return original(*given, **named)
+            return opened
+        with mock.patch.object(job_status, "read", read), \
+                mock.patch.object(JobStore, "open_readonly", guard(JobStore.open_readonly)), \
+                mock.patch.object(ControlStore, "open_readonly", guard(ControlStore.open_readonly)):
+            answer = self.cancel()
+        self.assertEqual(done, [True])
+        self.assertNotEqual(answer["run"]["word"], "UNKNOWN", answer["run"])
+        self.assertEqual(answer["cancellation"]["targets"][0]["state"], "pending")
+
+    def test_07q_waiting_follows_the_snapshots_integration_targets(self):
+        """07Q r2: each exit is derived from the printed target itself (SYNTHETIC Job entry): a runtime the
+        snapshot says is running waits for the start settlement, a stopped one for `end-integration`, and a
+        not-started, cleaned-up or non-integration target waits for nothing."""
+        from tools import job_cancellation
+
+        def target(stage, runtime, cleanup="pending"):
+            return {"stage_id": stage, "attempt_id": "attempt-" + stage + "-" + str(runtime), "runtime": runtime, "cleanup": cleanup}
+        job = {"stages": [{"stage_id": "s-int", "kind": "integration"}, {"stage_id": "s-impl", "kind": "implementation"}],
+               "cancellation": {"targets": [target("s-int", "running"), target("s-int", "quiescent"), target("s-int", "not-started"),
+                                            target("s-int", None), target("s-int", "destroyed", "retained"), target("s-impl", "running")]}}
+        exits = job_cancellation._owner_exits(job, {}, "/i/instance.json")
+        self.assertEqual([(one["attempt_id"], one["state"]) for one in exits],
+                         [("attempt-s-int-running", "start-settlement-pending"), ("attempt-s-int-quiescent", "ending-pending")])
+        self.assertEqual([one["command"].split()[-4:] for one in exits],
+                         [["--attempt", "attempt-s-int-running", "--instance", "/i/instance.json"],
+                          ["--attempt", "attempt-s-int-quiescent", "--instance", "/i/instance.json"]])
+        self.assertEqual(job_cancellation._owner_exits(job, {"integration_preparation": True}, "/i/instance.json"), [])
+        self.assertEqual(job_cancellation._owner_exits({"stages": job["stages"], "cancellation": None}, {}, "/i/instance.json"), [])
 
     def test_cancel_status_opens_nothing_writable_and_changes_nothing(self):
         self.drive(self.jobs, self.composed, "implementation", "waiting")
@@ -1009,7 +1135,8 @@ class ManualOperatorCommands(InstalledCancellation):
             if command == 'create':
                 request_id = str(uuid4())
                 operands += ('--request-id', request_id, '--request-file', str(Path(self.root) / (request_id + '.json')),
-                             '--project', project, '--source-commit', commit, '--route', fixtures.ROUTE)
+                             '--project', project, '--source-commit', commit, '--route', fixtures.ROUTE,
+                             '--template', 'baton.v12.manual-research/1')  # 080: a MANUAL Run names its template
             output = io.StringIO()
             with redirect_stdout(output), mock.patch.object(job_manager, "_utc_clock", return_value=lambda: fixtures.NOW):
                 if command == "close-job":
@@ -1026,6 +1153,21 @@ class ManualOperatorCommands(InstalledCancellation):
         job_id = "manual-research"
         document = Path(self.root) / "request.json"
         document.write_text(json.dumps({"job_id": job_id, "scope": ["src"], "wall_seconds": 60}))
+        # 080 (review r3 G1): a MANUAL Run names its template like every Run; omitted, the command is refused
+        # before anything is retained, carrying itself naming it.
+        request_id = str(uuid4())
+        bare = installed(["manager", "create", "--instance", self.places["instance"], "--mode", "manual", "--document",
+                          str(document), "--request-id", request_id, "--request-file", str(Path(self.root) / (request_id + '.json')),
+                          "--project", project, "--source-commit", commit, "--route", fixtures.ROUTE])
+        from tools import command_errors
+        with self.assertRaises(command_errors.CommandRefusal) as caught:
+            stack_command.main(bare)
+        self.assertIn("names its job template with --template; a MANUAL Run's is baton.v12.manual-research/1",
+                      str(caught.exception))
+        [carried] = caught.exception.exits
+        self.assertEqual((carried["command"][1:4], carried["command"][-2:]),
+                         (["job", "create", "--schedule"], ["--template", "baton.v12.manual-research/1"]))
+        self.assertFalse((Path(self.root) / (request_id + '.json')).exists())
         created = run("create", "--mode", "manual", "--document", str(document))
         self.assertEqual(created["job_id"], job_id)
         from baton_v12 import provider_policy

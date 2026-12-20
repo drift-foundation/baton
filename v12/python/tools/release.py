@@ -112,6 +112,9 @@ SHIPPED_DOCS = (
     ("v12/docs/effective_baton/finish-and-archive.md", "docs/effective_baton/finish-and-archive.md"),
     ("v12/README.md", "docs/README.md"),
     ("v12/docs/BROKER-ACCOUNTS.md", "docs/BROKER-ACCOUNTS.md"),
+    # 06C: the Job export file's page and its JSON Schema, for a team writing an importer.
+    ("v12/docs/JOB-EXPORT.md", "docs/JOB-EXPORT.md"),
+    ("v12/docs/job-export.schema.json", "docs/job-export.schema.json"),
     ("docs/V12-WORKER-INSTRUCTIONS.md", "docs/V12-WORKER-INSTRUCTIONS.md"),
 )
 # Shipped byte for byte: the instruction text every worker adapter embeds (its
@@ -1421,8 +1424,8 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
         # used to print the new runtime's `upgrade`, which never reached its snapshot (review r3).
         raise ReleaseRefusal(chosen + " needs a one-time store conversion (" + detail + "), and no upgrade in place "
                              "crosses one (owner ruling 2026-12-17). Nothing was stopped or changed. This instance's "
-                             "Jobs move to a fresh instance of " + chosen + " by `job export` and `job load`, which "
-                             "is Job 06C and is not built yet; until then it stays on a version that serves its "
+                             "Jobs move to a fresh instance of " + chosen + " by `job export` and `job load` (INSTALL.md, "
+                             "\"Move to a later release\"); otherwise it stays on a version that serves its "
                              "stores. Those are marked deployable in: " + _just("releases"))
     old_command = document["command"]
     common = ["--instance", str(place)]

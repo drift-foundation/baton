@@ -1,0 +1,460 @@
+"""`job export` and `job load`: the release upgrade path (Job 06C; DESIGN DEP-3a).
+
+Owner rulings 2026-12-17 and 2026-12-19: a team moves to a new release by
+exporting its Jobs, installing the new release fresh and loading them. Baton
+loads its OWN current export version only; a file of any other version is
+converted by an importer first (no built-in conversion chain). Jobs only:
+no Run, evidence record, credential, pool or catalog configuration is carried.
+
+`job export --instance I --output FILE` is read-only. Owner ruling 2026-12-20
+(option A): it is the one command that reads an instance an EARLIER release
+installed (stores in the formats `source_formats` names), so the NEW release's export reads the old
+instance; it verifies no runtime, opens the stores read-only through
+`instance.read_stores` and starts, stops, migrates and writes nothing there.
+Every old-format rule lives here and in the load, nowhere else.
+`job load --instance I --input FILE --request-id O` checks the whole file,
+then records every new Job in one Authority transaction (`Authority.load_works`).
+A Job already present with the same content is left unchanged; one present
+with other content, or whose display ID another Job holds, refuses the load.
+The schema is v12/docs/job-export.schema.json, described in v12/docs/JOB-EXPORT.md (both ship in a release).
+"""
+import hashlib
+import json
+import sys
+
+from tools import cli_renames, command_errors
+
+SCHEMA = 'baton.v12.job-export'
+EXPORT_VERSION = 1
+STATES = ('open', 'closed')
+# Every member of one exported Job, in the schema's order; nothing else is written or accepted.
+JOB_MEMBERS = ('job_id', 'display_id', 'title', 'objective', 'tier', 'fit', 'labels', 'tags', 'prerequisites',
+               'state', 'outcome', 'rationale', 'evidence', 'threads', 'messages')
+FILE_MEMBERS = ('schema', 'export_version', 'app_version', 'source_authority_uuid', 'exported_at', 'jobs')
+# Delivering evidence that names the same thing in every instance: a main commit, or a Job (IDs are kept).
+CARRIED_EVIDENCE = ('main-commit', 'work')
+LOAD_FLAGS = dict(input='--input', project='--project')
+# Owner ruling 2026-12-20 (option A): `job export` reads an instance any release installed whose stores are in the formats
+# this release reads. Named by format, never by release number (07J: the version lives in VERSION alone).
+def source_formats():
+    from baton_v12.authority import schema as authority_schema
+    from baton_v12.job_manager import schema as job_schema
+    return ('Authority store schema ' + str(authority_schema.SCHEMA_VERSION) + ' and Job store schema '
+            + str(job_schema.SCHEMA_VERSION))
+
+
+class LoadRefusal(command_errors.CommandRefusal):
+    """A file `job load` cannot load; nothing was recorded."""
+
+
+def _refuse(message):
+    raise LoadRefusal(message + '; nothing was loaded')
+
+
+# -- one Job, as exported -----------------------------------------------------
+
+def _scheduled_text(authority, store, work_id):
+    """(title, objective) of a Job created with its first Run (`job create --schedule`): that Run's committed
+    creation receipt, else (a creation interrupted before it committed) the Run's retained request."""
+    from baton_v12.job_manager import creation, creation_requests
+    run = (authority.work_project(work_id) or {}).get('job_id')
+    if store is None or not run:
+        return None, None
+    created = creation.created_receipt(store, run)
+    if created is not None:
+        return created.get('display_name'), (created.get('task') or {}).get('statement')
+    task = ((creation_requests.retained_request(store, run) or {}).get('request') or {}).get('task') or {}
+    return task.get('task_id'), task.get('statement')
+
+
+def _closure(work):
+    """(outcome, the owner's prose, carried evidence or None) of a closed Job (review C-c). Receipt and Run
+    identities of the source instance are not carried: an acceptance line is dropped, and a satisfied-elsewhere
+    closure citing a Run (07H) is carried as `satisfying` with its prose."""
+    from baton_v12.authority import satisfied_elsewhere
+    from tools import disposition_command
+    if work['outcome'] == satisfied_elsewhere.OUTCOME:
+        prose, cited = satisfied_elsewhere.parse(work['rationale'], work['work_id'])
+        if cited['kind'] in CARRIED_EVIDENCE:
+            return work['outcome'], prose, dict(kind=cited['kind'], reference=cited['reference'])
+        return 'satisfying', prose, None
+    return work['outcome'], disposition_command._rationale_parts(work['rationale'])[0], None
+
+
+def job_document(authority, store, work_id):
+    """One Job's carried fields, read through the Authority's read API and the
+    Job store's tier, kind and creation readers (`store` None: an instance with no Job store)."""
+    from baton_v12.job_manager import cost_tier
+    work = authority.project_work(work_id)
+    captured = authority.work_capture(work_id)
+    if captured is not None:
+        title, objective = captured['display_name'], captured['objective']
+    else:
+        title, objective = _scheduled_text(authority, store, work_id)
+    said = authority.work_discussion(work_id)
+    closed = work['status'] != 'open'
+    outcome, rationale, evidence = _closure(work) if closed else (None, None, None)
+    return dict(job_id=work_id, display_id=work['display_id'], title=title, objective=objective,
+                tier=(cost_tier.owner_tier(store, work_id) or {}).get('tier') if store is not None else None,
+                fit=cost_tier.fit_of(store, work_id) if store is not None else None,
+                labels=list(work['labels']),
+                tags=[dict(key=tag['key'], value=tag['value']) for tag in authority.work_tags(work_id)['tags']],
+                prerequisites=[edge['requires'] for edge in authority.prerequisites(work_id)['edges'] if not edge['removal']],
+                state='closed' if closed else 'open', outcome=outcome, rationale=rationale, evidence=evidence,
+                threads=[dict(name=thread['thread'], opened_by=thread['opened_by'], opened_at=thread['opened_at'])
+                         for thread in said['threads']],
+                # Publication order across every thread (review C-b).
+                messages=[dict(thread=post['thread'], author=post['author'], at=post['recorded_at'], body=post['body'])
+                          for post in said['posts']])
+
+
+# The placeholder the export's next step names for the fresh instance's directory.
+NEW_INSTANCE_DIR = 'NEW_INSTANCE_DIR'
+
+
+def _installed(words):
+    """Review r2 K: a printed command, as this installed release runs it (`command_errors.installed_argv`)."""
+    import shlex
+    return shlex.join(command_errors.installed_argv(words))
+
+
+# -- job export ---------------------------------------------------------------
+
+def _export_parser(prog):
+    parser = command_errors.ArgumentParser(prog=prog, description='Write every Job of the instance (open, parked, '
+                                           'closed and archived) to one versioned JSON file; read-only. It also reads '
+                                           'an instance an earlier release installed whose stores are in the formats this release reads (' + source_formats()
+                                           + ').')
+    parser.add_argument('--instance', required=True, help='the instance.json of the instance to read, of this release '
+                        'or an earlier one; nothing in it is started, stopped, migrated or written')
+    parser.add_argument('--output', required=True, metavar='FILE',
+                        help='a NEW file outside the instance directory (mode 0600; an existing file is refused)')
+    return parser
+
+
+def _read_jobs(selector, path):
+    """Every Job of the instance, through the shared read-only opener (`instance.read_stores`). Owner ruling
+    2026-12-20 (option A): the one command that reads an instance an EARLIER release installed, so its runtime is
+    not verified; a store it cannot read is refused, naming why, and nothing is written."""
+    from baton_v12.authority import Refusal
+    from baton_v12.contracts import ContractRefusal
+    from tools import instance
+    try:
+        with instance.read_stores(selector, incarnation='job-export') as (authority, store):
+            return [job_document(authority, store, work_id) for work_id in authority.works_with_labels()]
+    except (Refusal, ContractRefusal, instance.InstanceRefusal) as exc:
+        raise command_errors.CommandRefusal(
+            'this `job export` cannot read the instance at ' + path + ': ' + str(getattr(exc, 'message', None) or exc)
+            + '. It reads an instance whose stores are in the formats this release reads (' + source_formats() + '), opening them '
+            'read-only; an earlier store is exported by an importer written against docs/JOB-EXPORT.md. Nothing was '
+            'written') from exc
+
+
+def export_main(argv, *, prog=None, stream=None):
+    import os
+    from datetime import datetime, timezone
+    from tools import build_stamp, instance, job_finish
+    stream = stream or sys.stdout
+    prog = prog or cli_renames.spelled(['job', 'export'])
+    args = _export_parser(prog).parse_args(argv)
+    # Option A: never `instance.selector_path`, which verifies the runtime an earlier release installed.
+    path = os.path.abspath(args.instance)
+    selector = instance.read(path)
+    again = command_errors.installed_argv(['job', 'export', '--instance', path, '--output', 'FILE'])
+    directory, held = job_finish.open_new_output(args.output, '--output', selector['destination'], again, 'the export')
+    try:
+        jobs = _read_jobs(selector, path)
+        document = dict(schema=SCHEMA, export_version=EXPORT_VERSION,
+                        app_version=build_stamp.stamped(observe=False).get('version'),
+                        source_authority_uuid=selector['authority_uuid'],
+                        exported_at=datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z'),
+                        jobs=jobs)
+        data = (json.dumps(document, indent=1, sort_keys=True, ensure_ascii=False) + '\n').encode('utf-8')
+        name = os.path.basename(args.output)
+        job_finish._write_new(directory, name, data)
+    finally:
+        os.close(directory)
+    target = os.path.join(held, name)
+    print('exported ' + str(len(jobs)) + ' Jobs (' + str(sum(job['state'] == 'closed' for job in jobs)) + ' closed) to '
+          + target + ' (sha256 ' + hashlib.sha256(data).hexdigest() + ', export version ' + str(EXPORT_VERSION) + ')',
+          file=stream)
+    # Review r3 K: the load runs on the FRESH instance, so it names that instance's own installed command.
+    print('next, with this release installed fresh, replace NEW_INSTANCE_DIR with the directory holding its '
+          'instance.json and run: ' + instance.own_command(instance.layout(NEW_INSTANCE_DIR), [
+              'job', 'load', '--input', target, '--request-id', 'NEW_UUID']) + ' (NEW_UUID from uuidgen)', file=stream)
+    return 0
+
+
+# -- job load: the file -------------------------------------------------------
+
+def _text(value, where, *, nullable=False):
+    if value is None and nullable:
+        return value
+    if type(value) is not str or not value.strip():
+        _refuse(where + ' must be nonblank text')
+    return value
+
+
+def _list(value, where):
+    if type(value) is not list:
+        _refuse(where + ' must be a list')
+    return value
+
+
+def _members(value, members, where):
+    if type(value) is not dict:
+        _refuse(where + ' must be an object')
+    if set(value) != set(members):
+        missing, extra = sorted(set(members) - set(value)), sorted(set(value) - set(members))
+        _refuse(where + (' lacks ' + ', '.join(missing) if missing else '') + (' and' if missing and extra else '')
+                + (' has unknown member(s) ' + ', '.join(extra) if extra else '') + ' (export version '
+                + str(EXPORT_VERSION) + ' members: ' + ', '.join(members) + ')')
+    return value
+
+
+def _job(raw, where):
+    job = _members(raw, JOB_MEMBERS, where)
+    _text(job['job_id'], where + ' job_id')
+    where = where + ' (' + job['job_id'] + ')'
+    _text(job['display_id'], where + ' display_id', nullable=True)
+    for name in ('title', 'objective'):
+        if type(job[name]) is not str or not job[name].strip():
+            _refuse(where + ' has no ' + name + ' (the source instance did not record one); write one into the file, '
+                    'or remove this Job from it, then rerun the load')
+    if job['tier'] is not None and type(job['tier']) is not int:
+        _refuse(where + ' tier must be an integer or null')
+    _text(job['fit'], where + ' fit', nullable=True)
+    for name in ('labels', 'prerequisites'):
+        for one in _list(job[name], where + ' ' + name):
+            _text(one, where + ' ' + name + ' entry')
+    for tag in _list(job['tags'], where + ' tags'):
+        _members(tag, ('key', 'value'), where + ' tag')
+        _text(tag['key'], where + ' tag key')
+        _text(tag['value'], where + ' tag value')
+    if job['state'] not in STATES:
+        _refuse(where + ' state is ' + repr(job['state']) + '; it is one of ' + ', '.join(STATES))
+    closed = job['state'] == 'closed'
+    for name in ('outcome', 'rationale'):
+        if closed:
+            _text(job[name], where + ' ' + name)
+        elif job[name] is not None:
+            _refuse(where + ' is open, so its ' + name + ' is null')
+    evidence = job['evidence']
+    if (job['outcome'] == 'satisfied-elsewhere') != (evidence is not None):
+        _refuse(where + ' carries evidence exactly when its outcome is satisfied-elsewhere')
+    if evidence is not None:
+        _members(evidence, ('kind', 'reference'), where + ' evidence')
+        if evidence['kind'] not in CARRIED_EVIDENCE:
+            _refuse(where + ' evidence kind is ' + repr(evidence['kind']) + '; it is one of ' + ', '.join(CARRIED_EVIDENCE))
+        _text(evidence['reference'], where + ' evidence reference')
+    names = set()
+    for thread in _list(job['threads'], where + ' threads'):
+        _members(thread, ('name', 'opened_by', 'opened_at'), where + ' thread')
+        for name in ('name', 'opened_by', 'opened_at'):
+            _text(thread[name], where + ' thread ' + name)
+        names.add(thread['name'])
+    for message in _list(job['messages'], where + ' messages'):
+        _members(message, ('thread', 'author', 'at', 'body'), where + ' message')
+        for name in ('thread', 'author', 'at', 'body'):
+            _text(message[name], where + ' message ' + name)
+        if message['thread'] not in names:
+            _refuse(where + ' has a message in thread ' + repr(message['thread']) + ', which its threads do not list')
+    return job
+
+
+def read_export(path):
+    """Every Job of an export FILE of the current version, checked; refuses the whole file on any defect."""
+    try:
+        with open(path, encoding='utf-8') as handle:
+            document = json.load(handle)
+    except (OSError, UnicodeError, ValueError) as exc:
+        _refuse('cannot read the export file ' + path + ' as JSON: ' + str(exc))
+    if type(document) is not dict or document.get('schema') != SCHEMA:
+        _refuse(path + ' is not a Job export (its schema is not ' + SCHEMA + ')')
+    found = document.get('export_version')
+    # An integer, and exactly this one (review C-d: JSON true is not version 1).
+    if type(found) is not int or found != EXPORT_VERSION:
+        _refuse(path + ' is export version ' + json.dumps(found) + ' (written by Baton ' + str(document.get('app_version'))
+                + '), and this Baton loads export version ' + str(EXPORT_VERSION) + ' only. An importer must convert the '
+                'file to export version ' + str(EXPORT_VERSION) + ' first (docs/JOB-EXPORT.md describes the schema); Baton has '
+                'no built-in conversion')
+    _members(document, FILE_MEMBERS, path)
+    jobs = [_job(raw, path + ' Job ' + str(number)) for number, raw in enumerate(_list(document['jobs'], path + ' jobs'), 1)]
+    for name in ('job_id', 'display_id'):
+        seen = [job[name] for job in jobs if job[name] is not None]
+        twice = sorted({one for one in seen if seen.count(one) > 1})
+        if twice:
+            _refuse(path + ' names ' + name + ' ' + ', '.join(twice) + ' more than once; each Job appears once')
+    known = {job['job_id'] for job in jobs}
+    for job in jobs:
+        for requires in job['prerequisites']:
+            if requires not in known:
+                _refuse(path + ' Job ' + job['job_id'] + ' requires ' + requires + ', which the file does not carry; '
+                        'add that Job or remove the prerequisite')
+    return jobs
+
+
+# -- job load: against the instance --------------------------------------------
+
+def _present(authority, work_id):
+    from baton_v12.authority import Refusal
+    try:
+        authority.project_work(work_id)
+    except Refusal:
+        return False
+    return True
+
+
+def _differences(held, wanted):
+    """The carried members that differ. A file's null display ID asks for none, so it matches any (review C-e)."""
+    return [name for name in JOB_MEMBERS if held[name] != wanted[name]
+            and not (name == 'display_id' and wanted[name] is None)]
+
+
+def _load_command(selector_path, path, request_id, project):
+    return _installed(['job', 'load', '--instance', selector_path, '--input', path, '--request-id', request_id]
+                               + (['--project', project] if project else []))
+
+
+def _interrupted(authority, owner, store, job, loaded_by, arguments):
+    """Review r2 C-f: is `job` (present, differing from the file in tier or kind only) a Job the load `loaded_by`
+    recorded and did not finish? Only when that load was bound to THIS file and project (its rerun replays) and a
+    tier or kind it asked for has no record under its request id."""
+    from baton_v12.job_manager import cost_tier
+    if authority.owner_request(owner, request_id=loaded_by, verb='job load', arguments=arguments)['state'] != 'bound':
+        return False
+    return ((job['tier'] is not None and cost_tier.owner_receipt(store, job['job_id'], loaded_by) is None)
+            or (job['fit'] is not None and cost_tier.fit_receipt(store, job['job_id'], loaded_by) is None))
+
+
+def _sorted_by_need(jobs, authority, owner, store, path, selector_path, project, arguments):
+    """New Jobs, or a refusal naming the Job that clashes and the fix."""
+    from baton_v12.authority import Refusal
+    new = []
+    fresh = ' Load into a fresh instance (`instance bootstrap` of the new release), or remove that Job from ' + path + ' and rerun'
+    for job in jobs:
+        shown = (job['display_id'] or '-') + ' (' + job['job_id'] + ')'
+        if _present(authority, job['job_id']):
+            differs = _differences(job_document(authority, store, job['job_id']), job)
+            loaded_by = (authority.work_capture(job['job_id']) or {}).get('load_request_id')
+            if differs and loaded_by and set(differs) <= {'tier', 'fit'} and _interrupted(
+                    authority, owner, store, job, loaded_by, arguments):
+                # Review C-f: only the load that recorded this Job completes its tier and kind.
+                _refuse('Job ' + shown + ' was recorded by the load ' + loaded_by + ', which did not finish recording its '
+                        + ' and '.join(differs) + '; complete it by rerunning that load: ' + _load_command(
+                            selector_path, path, loaded_by, project))
+            if differs:
+                _refuse('this instance already holds Job ' + shown + ' with other ' + ', '.join(differs) + ' than '
+                        + path + '; a load never changes an existing Job.' + fresh + ' ('
+                        + _installed(['job', 'status', job['display_id'] or job['job_id'], '--instance', selector_path])
+                        + ' shows the instance\'s Job)')
+            continue
+        if job['display_id'] is not None:
+            try:
+                other = authority.resolve_work(job['display_id'])
+            except Refusal:                                    # an unknown display ID is free
+                other = None
+            if other is not None:
+                _refuse('Job ID ' + job['display_id'] + ' of ' + job['job_id'] + ' is held by another Job of this instance ('
+                        + other + ').' + fresh)
+        new.append(job)
+    return new
+
+
+def _check_tiers(jobs, store, destination, path):
+    """A tier or kind to record must mean something on this instance, checked before anything is written. Review r3
+    D: a tier is checked as `job create` checks it (`job_capture_command.checked_tier`, the one owner scale); returns
+    the scale facts the binding keeps for recording (one scale for every Job of the load), or None for no tier."""
+    from baton_v12.contracts import ContractRefusal
+    from baton_v12.job_manager import cost_tier
+    from tools import job_capture_command
+    facts = None
+    for job in jobs:
+        try:
+            if job['tier'] is not None:
+                facts = job_capture_command.checked_tier(store, destination, job['tier'])
+            if job['fit'] is not None:
+                cost_tier.check_fit(job['fit'])
+        except ContractRefusal as exc:
+            _refuse(path + ' Job ' + job['job_id'] + ': ' + exc.message
+                    + '; set its tier or fit to null (or a value this instance places) in the file and rerun')
+    return facts
+
+
+def _record_tiers(jobs, store, request_id, proved):
+    """The tier and kind of each Job THIS load recorded, into the Job store (journalled under this request id, so
+    a rerun of the same command completes an interrupted load and replays a finished one). `proved`: the scale
+    facts `_check_tiers` kept in the request's binding, so a rerun records under the scale that was checked."""
+    from baton_v12.job_manager import cost_tier
+    for job in jobs:
+        if job['tier'] is not None or job['fit'] is not None:
+            # Review r2 D: both in one act (`cost_tier.record_asked`), as `job create` records them.
+            cost_tier.record_asked(store, dict(proved, work_id=job['job_id'], request_id=request_id, origin='job load',
+                                               tier=job['tier'], fit=job['fit']))
+
+
+def _load_parser(prog):
+    parser = command_errors.ArgumentParser(prog=prog, description='Load the Jobs of a `job export` file of the current '
+                                           'export version: closed Jobs closed, open Jobs parked (no Runs are carried).')
+    parser.add_argument('--instance', required=True)
+    parser.add_argument('--input', required=True, metavar='FILE', help='a `job export` file of this release\'s export version')
+    command_errors.request_id(parser, required=True)
+    parser.add_argument('--project', help='project UUID or name the Jobs belong to; omitted selects the only registered project')
+    parser.add_argument('--json', action='store_true', help='print the load receipt as JSON')
+    return parser
+
+
+def load_main(argv, *, prog=None, stream=None):
+    from baton_v12.authority.job_load import jobs_sha256
+    from baton_v12.contracts import ContractRefusal
+    from tools import job_capture_command, owner_request
+    stream = stream or sys.stdout
+    prog = prog or cli_renames.spelled(['job', 'load'])
+    args = _load_parser(prog).parse_args(argv)
+    job_capture_command._request_id(args.request_id, prog)
+    jobs = read_export(args.input)
+    selector_path, owner, opened = job_capture_command._open(args.instance)
+    request = dict(request_id=args.request_id, verb='job load', flags=LOAD_FLAGS,
+                   arguments=dict(input=jobs_sha256(jobs), project=args.project))
+    with opened as authority, job_capture_command._Jobs(selector_path) as held_jobs:
+        try:
+            held = owner_request.matched(authority, owner, **request)
+            receipt = authority.operation_result(args.request_id) if held is not None else None
+            if receipt is None:
+                store = held_jobs.ensure()
+                new = _sorted_by_need(jobs, authority, owner, store, args.input, selector_path, args.project,
+                                      request['arguments'])
+                attached = _check_tiers(new, store, held_jobs.selector['destination'], args.input)
+                project, source = job_capture_command.select_project(authority, owner, args.project)
+                act = lambda: authority.load_works(owner, project_uuid=project, source=source, jobs=new,  # noqa: E731
+                                                   operation_id=args.request_id)
+                held, created, receipt = owner_request.bound(authority, owner, **request, attached=attached, act=act)
+                receipt = receipt if created else authority.operation_result(args.request_id)
+        except ContractRefusal as refusal:
+            raise command_errors.CommandRefusal(refusal.message + '; nothing was loaded') from refusal
+        mine = {one['job_id'] for one in receipt['loaded']}
+        try:
+            _record_tiers([job for job in jobs if job['job_id'] in mine], held_jobs.ensure(), args.request_id,
+                          held.get('attached') or {})
+        except ContractRefusal as refusal:
+            # The Authority transaction committed: say so, and how to finish (review concern 1).
+            raise command_errors.CommandRefusal(
+                str(len(mine)) + ' Jobs were loaded, but recording their tiers and kinds failed: ' + refusal.message
+                + '; rerun this same command to complete them: '
+                + _load_command(selector_path, args.input, args.request_id, args.project)) from refusal
+    loaded = {one['job_id']: one['state'] for one in receipt['loaded']}
+    if args.json:
+        print(json.dumps(receipt, sort_keys=True), file=stream)
+        return 0
+    for job in jobs:
+        state = loaded.get(job['job_id'])
+        print(('loaded ' + state if state else 'unchanged') + ' Job ' + str(job['display_id']) + ' (' + job['job_id'] + '): '
+              + job['title'], file=stream)
+    print(str(len(loaded)) + ' loaded, ' + str(len(jobs) - len(loaded)) + ' unchanged; '
+          + _installed(['status', '--instance', selector_path]) + ' lists them', file=stream)
+    return 0
+
+
+def main(argv, *, verb, prog=None, stream=None):
+    """The installed entry: `job export` (`verb` export) and `job load` (`verb` load)."""
+    return (export_main if verb == 'export' else load_main)(argv, prog=prog, stream=stream)

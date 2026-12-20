@@ -159,19 +159,28 @@ def _lifecycle(verb, root=None):
     07R (review r4): AN INSTALLED STACK IS NAMED BY ITS OWN INSTANCE, whoever runs the command -- the unpacked
     release CLI targeting it has no instance of its own. `root` is the stack root this refusal is about; the
     instance installed around it (its layout's `state`) decides, through `instance.lifecycle`."""
-    from tools import instance, instance_name, stack_command
+    from tools import cli_renames, instance, instance_name, stack_command
+    spoken = cli_renames.spoken_by({"cli_spelling": cli_renames.SPELLING}, [verb])
     selector = None
     if root is not None:
-        held = instance.installed(Path(root).parent)
-        if held is not None and Path(instance.layout(held["destination"])["state"]) == Path(root):
+        # 07Z (07R review r5): `--root state` names the root as typed. It is compared by its real path and printed
+        # absolute WITHOUT collapsing `..` (which the kernel resolves after a symlink, not before).
+        shown = os.path.join(os.getcwd(), str(root))
+        real = os.path.realpath(root)
+        held = instance.installed(os.path.dirname(real))
+        if held is not None and os.path.realpath(instance.layout(held["destination"])["state"]) == real:
             selector = held
+        elif stack_command.frozen():
+            # A stack root no installed instance owns, from a release: the bundle's own command reaches it by --root.
+            return command_errors.command_text([*spoken, "--root", shown])
     if selector is None and not stack_command.frozen():
         return instance_name.command([verb])
     if selector is None:
         try:
             selector = instance.read(instance.own_selector())
         except instance.InstanceRefusal:
-            return "just --justfile " + instance_name.shown(instance_name.Blank("<instance-directory>/justfile")) + " " + verb
+            # 07Z: never a `just` line from a release: the installed command, its instance a placeholder.
+            return command_errors.command_text([*spoken, "--instance", "<instance.json>"])
     # 07R: by the instance's channel, in the one place that decides it: a release instance has no justfile.
     return instance.lifecycle(instance.layout(selector["destination"]), verb, instance.channel(selector),
                               selector.get("identity"))
@@ -399,7 +408,7 @@ def configured(environ=None):
         raise StackRefusal(
             "the v12 stack is not configured: set " + ", ".join(missing)
             + ", or name the installed instance, whose instance.json sets them all: `"
-            + command_errors.installed_line(command_errors.selecting(["status"], "<instance.json>"))
+            + command_errors.command_text(command_errors.selecting(["status"], "<instance.json>"))
             + "` (the same --instance after start, stop or monitor). Nothing is defaulted "
               "into the checkout, because runtime state belongs outside it.")
     settings = {name: environ[name] for name in REQUIRED}
@@ -743,7 +752,8 @@ def _take_back(root, record, stream):
 
 
 def start(root, environ=None, *, stream=sys.stdout, ready_seconds=None,
-          sleep=time.sleep, monotonic=time.monotonic):
+          sleep=time.sleep, monotonic=time.monotonic, selector=None):
+    """`selector`: the instance as the operator typed it, printed as given (07Z)."""
     # Resolved here rather than bound as a default, so the module constant
     # stays the one place the bound lives.
     ready_seconds = READY_SECONDS if ready_seconds is None else ready_seconds
@@ -759,11 +769,11 @@ def start(root, environ=None, *, stream=sys.stdout, ready_seconds=None,
     with admission(root, sleep=sleep, monotonic=monotonic):
         return _start_admitted(root, settings, environ, stream=stream,
                                ready_seconds=ready_seconds, sleep=sleep,
-                               monotonic=monotonic)
+                               monotonic=monotonic, selector=selector)
 
 
 def _start_admitted(root, settings, environ, *, stream, ready_seconds, sleep,
-                    monotonic):
+                    monotonic, selector=None):
     if (Path(settings[CONFIG_ENV]).parent / "runtime-upgrade.json").exists():
         raise StackRefusal("retry the pending runtime upgrade before starting this instance")
     if (Path(settings[CONFIG_ENV]).parent / "pool-policy-transition.json").exists():
@@ -814,6 +824,7 @@ def _start_admitted(root, settings, environ, *, stream, ready_seconds, sleep,
         for name in PROCESSES:
             print("already running: %s pid %d" % (name, running[name]["pid"]),
                   file=stream)
+        _started(root, selector, stream)
         return 0
     for name in PROCESSES:
         # Only a POSITIVELY gone process has its record cleared.
@@ -856,10 +867,29 @@ def _start_admitted(root, settings, environ, *, stream, ready_seconds, sleep,
     print("ready: every manager this start ran acknowledged that its deployment "
           "composed, and the publisher wrote a valid, freshly observed snapshot",
           file=stream)
-    print("state root: " + str(root), file=stream)
-    print("no Job was submitted; an empty configured stack is a valid idle state",
-          file=stream)
+    _started(root, selector, stream)
     return 0
+
+
+def _started(root, selector, stream):
+    """07Z: THE ONE closing summary of every successful start, a repeated one too: what is TRUE -- this start
+    submitted nothing, and how many Jobs (`job_rows`, never Runs; archived ones apart) the published snapshot
+    holds; the instance as the operator named it, never its resolved directory."""
+    print(("instance: " + str(selector)) if selector else ("state root: " + str(root)), file=stream)
+    from baton_v12.job_manager import job_archive
+    published = snapshot(root, time.time())
+    document = published.get("document") or {}
+    rows = document.get("job_rows")
+    if type(rows) is not list:
+        held = "Jobs present: " + (published["state"] if published["state"] in ("absent", "unreadable") else "unknown "
+                                   "(this snapshot carries no Job rows)")
+    else:
+        # (review r2: a Job row says archived=False; whether a Job is archived is the snapshot's `works`/`work_archives`)
+        gone = job_archive._archived_works(document)
+        archived = sum(1 for row in rows if type(row) is dict and (row.get("archived") or row.get("work_id") in gone))
+        count = len(rows) - archived
+        held = "%d Job%s present" % (count, "" if count == 1 else "s") + (" (%d archived)" % archived if archived else "")
+    print("this start submitted no Job; " + held, file=stream)
 
 
 # -- stop --------------------------------------------------------------------
@@ -1255,9 +1285,16 @@ def _print_job_outcomes(published, stream):
                                       else "; idle" if published["state"] == "fresh" and published["canonical"] else "; current workload unknown"), file=stream)
     for job in jobs:
         observed = job_observation.job_view(published["document"], job, fault_sentence=fault_sentence, labels=project_views.labels(published["document"], job))
-        print("Job " + observed["job_name"] + " | " + observed["project_name"] + " | " + observed["team_name"] + ": " + observed["labelled_headline"], file=stream)
+        # 081 (Drift 30, 35): the viewer's row facts -- the Job's display ID on every row, and a closed Job's
+        # outcome (or PARKED) before its Run's word, with the Job's own state on the next line.
+        from tools import job_viewer
+        row = job_viewer.run_row(published["document"], job, observed)
+        print("Job " + (row["display"] + " " if row["display"] else "") + observed["job_name"] + " | " + observed["project_name"]
+              + " | " + observed["team_name"] + ": " + row["words"], file=stream)
         if observed["headline_reason"]:
             print("  " + observed["headline_reason"], file=stream)
+        if row["job_line"]:
+            print("  " + row["job_line"], file=stream)
         if earlier.get(job.get("job_id")):
             print("  " + job_archive.earlier_line(earlier[job["job_id"]]), file=stream)
         print("  Job age " + job_observation.job_age(job, published["document"].get("observed_at")), file=stream)
@@ -2402,8 +2439,8 @@ def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack"):
         from tools import authority_conversion, instance as instances
         import sqlite3
         if not taken.instance:
-            command_errors.diagnostic("refused: `admin authority-store` requires --instance: baton-v12-stack admin "
-                                      "authority-store --instance <instance.json> " + taken.step, file=stream)
+            command_errors.diagnostic("refused: `admin authority-store` requires --instance: " + command_errors.command_text(
+                ["admin", "authority-store", "--instance", "<instance.json>", taken.step]), file=stream)
             return 2
         try:
             if taken.step == "convert":
@@ -2421,7 +2458,8 @@ def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack"):
 
         if not taken.instance:
             command_errors.diagnostic("refused: `admin run-store` converts an instance's Run store, so it "
-                  "needs --instance: baton-v12-stack admin run-store --instance <instance.json> " + taken.step, file=stream)
+                  "needs --instance: " + command_errors.command_text(["admin", "run-store", "--instance",
+                                                                       "<instance.json>", taken.step]), file=stream)
             return 2
         try:
             if taken.step == "convert":
@@ -2451,7 +2489,9 @@ def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack"):
         return 2
     try:
         if taken.command == "start":
-            return start(root, environ, stream=stream)
+            from tools import stack_command
+            return start(root, environ, stream=stream,
+                         selector=stack_command.typed(taken.instance) if taken.instance else None)
         if taken.command == "stop":
             return stop(root, stream=stream)
         if taken.command == "status":

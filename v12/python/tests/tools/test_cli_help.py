@@ -976,7 +976,8 @@ class TheDocsNameInstancesByProject(unittest.TestCase):
         # is not named -pre-<version>). So the shipped pages say plainly that they give NO upgrade command
         # and name neither that one nor a bare `instance upgrade-runtime`. Round 4: the owner ruled on decision C
         # (2026-12-17): no command upgrades a release installation in place; a team moves to a later release by
-        # `job export` and `job load` (Job 06C, not built yet). The pages say that instead of "decision pending".
+        # `job export` and `job load` (Job 06C). The pages say that instead of "decision pending", and (06C, built)
+        # point at INSTALL.md's "Move to a later release", which gives both commands.
         for page in (V12 / "docs" / "BROKER-ACCOUNTS.md", V12 / "INSTALL.md", V12 / "README.md"):
             shipped = page.read_text()
             self.assertNotIn("upgrade-runtime", shipped, page.name)
@@ -984,12 +985,16 @@ class TheDocsNameInstancesByProject(unittest.TestCase):
         broker = (V12 / "docs" / "BROKER-ACCOUNTS.md").read_text()
         flat = lambda text: " ".join(text.split())                                      # noqa: E731
         ruled = ("(owner ruling 2026-12-17). A team moves to a later release by exporting its Jobs and loading them "
-                 "into a fresh installation of that release (`job export`, then `job load`), and those two commands "
-                 "are not in this release yet.")
+                 "into a fresh installation of that release (`job export`, then `job load`; ")
         # 07R (Drift 7): the broker page is written for any team and carries no ruling date.
         self.assertIn("**This page gives no upgrade command.** No command upgrades a release installation in place. "
-                      + ruled.split(". ", 1)[1], flat(broker))
-        self.assertIn("This guide gives no command that upgrades it in place " + ruled, flat((V12 / "INSTALL.md").read_text()))
+                      + ruled.split(". ", 1)[1] + "INSTALL.md, \"Move to a later release\").", flat(broker))
+        install = flat((V12 / "INSTALL.md").read_text())
+        self.assertIn("This guide gives no command that upgrades it in place " + ruled + "see \"Move to a later release\" below).",
+                      install)
+        self.assertIn("## Move to a later release", install)
+        for command in ('"$release_dir/distro/baton-v12-stack" job export --instance "$old_instance_dir/instance.json" \\', '"$baton" job load --instance "$selector" --input'):
+            self.assertIn(command, install)
         for page in (V12 / "docs" / "BROKER-ACCOUNTS.md", V12 / "INSTALL.md", V12 / "docs" / "STACK.md"):
             self.assertNotIn("decision pending", page.read_text(), page.name)
         # Review r3: the packaged converting `upgrade` could not reach its own snapshot. The guide no longer
@@ -1001,7 +1006,8 @@ class TheDocsNameInstancesByProject(unittest.TestCase):
         self.assertIn("(#a-release-that-needs-a-store-conversion)", stack)
         self.assertIn("No upgrade in place crosses a store conversion, and this guide gives no command for one (owner "
                       "ruling 2026-12-17).", flat(stack))
-        self.assertIn("`job export`, then `job load` (Job 06C). Those two commands are not built yet.", flat(stack))
+        self.assertIn("`job export`, then `job load` (Job 06C). Export on the old instance, install the new version fresh and "
+                      "load there ([INSTALL.md](../INSTALL.md#move-to-a-later-release)).", flat(stack))
         # Rule B (owner 2026-12-17): the guide states that a recipe takes the project name and never a path, the
         # one link a recipe follows, and the safe link removal.
         self.assertIn("**No recipe takes a path** (owner ruling 2026-12-17). A word with a `/` in it is refused as it "
@@ -1073,8 +1079,11 @@ class TheInstallGuideBuildsTheTeamImage(unittest.TestCase):
         quotes = [doc_argv(placeholders_whole(quoted)) for _, quoted, _ in doc_quotes(guide)]
         upgrades = [argv for argv in quotes if argv[:2] == ["pool", "upgrade-image"]]
         self.assertEqual(len(upgrades), 1, quotes)
-        # The bundle ships no source checkout: the adapter comparison reads the release's own worker-context.
-        self.assertIn('--source "$release_dir/worker-context"', text)
+        # The bundle ships no source checkout: the adapter comparison reads the release's own worker-context,
+        # recorded in the plan (07T) and passed on from it.
+        self.assertIn('plan_build=$cli_build plan_source="$release_dir/worker-context"', text)
+        self.assertIn('"$plan_build" "$plan_source" >> "$plan.new"', text)
+        self.assertIn('--source "$source"', text)
         leaves = installed_leaves()
         self.assertEqual(invocation_problems(upgrades[0], leaves), [])
         self.assertIn("A second instance on the same machine, run by the same user, reuses that existing broker: "
@@ -1094,10 +1103,12 @@ class TheInstallGuideBuildsTheTeamImage(unittest.TestCase):
     # SIMULATED `pool upgrade-image`: the rules of worker_image_upgrade.upgrade (316-337) that decide a replay. A
     # pending selection other than this one refuses (exit 2); with none pending, a worker already on the image is
     # `unchanged`, one not on --from-image refuses; otherwise the selection is made pending, then applied and
-    # cleared. INTERRUPT=<where>:<worker> stops once: `during` leaves the selection pending (the command is killed),
-    # `after` kills the pasted block after the switch, before its marker; `check:` kills `pool check`.
+    # cleared. A switch made or found `unchanged` writes its plan markers through the REAL `mark_plans` (07T r4: the
+    # CLI alone writes them). INTERRUPT=<where>:<worker> stops once: `during` leaves the selection pending (the
+    # command is killed), `after` kills the pasted block after the switch; `check:` kills `pool check`.
     STAND_IN = r'''#!/usr/bin/env python3
 import json, os, signal, sys
+from tools.worker_image_upgrade import mark_plans
 state = os.environ["STAND_IN_STATE"]
 held = json.load(open(state + "/state.json"))
 def save():
@@ -1116,12 +1127,14 @@ if argv[:2] == ["pool", "check"]:
     sys.exit(130 if interrupt("check:") else 0)
 words = dict(zip(argv[2::2], argv[3::2]))
 worker, selection = words["--worker-id"], [words[k] for k in ("--worker-id", "--from-image", "--image", "--cli-build", "--source")]
+chosen = dict(zip(("worker", "from_image", "image", "cli_build", "source"), selection))
 if held["pending"] is not None:
     if held["pending"] != selection:
         print("refused: another image upgrade is pending; retry its exact selection", file=sys.stderr)
         sys.exit(2)
 else:
     if held["current"][worker] == words["--image"]:
+        mark_plans(state + "/instance", chosen)
         print("unchanged  worker already configured for selected image and CLI build")
         sys.exit(0)
     if held["current"][worker] != words["--from-image"]:
@@ -1133,6 +1146,7 @@ else:
         sys.exit(130)
 held["current"][worker], held["pending"] = words["--image"], None
 save()
+mark_plans(state + "/instance", chosen)
 open(state + "/switched", "a").write(worker + "\n")
 if interrupt("after:" + worker):
     os.kill(os.getppid(), signal.SIGKILL)
@@ -1141,7 +1155,7 @@ if interrupt("after:" + worker):
     WORKERS = ("claude-team-impl", "claude-team-middle", "claude-team-review")
     OLD, NEW = "sha256:" + "a" * 64, "sha256:" + "b" * 64
 
-    def paste(self, top, *, build=0, building=True):
+    def paste(self, top, *, build=0, building=True, workers=WORKERS, image=NEW):
         """INSTALL.md's blocks (the loop naming WORKERS), PASTED into bash: docker is a recording stand-in, the
         installed command is STAND_IN, python3 is real. Returns (exit, calls since the last paste).
 
@@ -1154,13 +1168,13 @@ if interrupt("after:" + worker):
         self.assertIn("docker build", blocks[1])
         self.assertIn('--user "$runtime_uid:$group" --group-add "$group"', blocks[2])
         self.assertIn("for worker in claude-team-impl; do", blocks[3])
-        switch = blocks[3].replace("for worker in claude-team-impl;", "for worker in " + " ".join(self.WORKERS) + ";")
+        switch = blocks[3].replace("for worker in claude-team-impl;", "for worker in " + " ".join(workers) + ";")
         if building:
             switch = blocks[1] + "[ $? -eq 0 ] || exit 1\n" + switch
         (top / "bin").mkdir(exist_ok=True)
         (top / "bin" / "docker").write_text("#!/bin/sh\necho \"docker $*\" >> '%s/calls'\ncase \"$1\" in build) exit %d;; "
-                                            "image) echo %s;; esac\n" % (top, build, self.NEW))
-        (top / "bin" / "baton-v12-stack").write_text(self.STAND_IN)
+                                            "image) echo %s;; esac\n" % (top, build, image))
+        (top / "bin" / "baton-v12-stack").write_text(self.STAND_IN.replace("#!/usr/bin/env python3", "#!" + sys.executable, 1))
         for name in ("docker", "baton-v12-stack"):
             (top / "bin" / name).chmod(0o755)
         setup = ('project=acme; image_state="%s/images"; instance_dir="%s/instance"; selector="$instance_dir/instance.json"; '
@@ -1168,6 +1182,7 @@ if interrupt("after:" + worker):
                  % (top, top, top, top))
         done = subprocess.run(["bash"], input=setup + blocks[0] + switch, text=True, capture_output=True, timeout=60,
                               env={"HOME": str(top / "home"), "STAND_IN_STATE": str(top),
+                                   "PYTHONPATH": os.pathsep.join(str(V12 / "python" / one) for one in ("", "src")),
                                    "PATH": str(top / "bin") + os.pathsep + os.environ["PATH"]})
         calls = (top / "calls").read_text().splitlines() if (top / "calls").exists() else []
         (top / "calls").unlink(missing_ok=True)
@@ -1182,7 +1197,8 @@ if interrupt("after:" + worker):
         (top / "state.json").write_text(json.dumps({"current": {w: self.OLD for w in self.WORKERS}, "pending": None}))
         (top / "instance" / "deployment.json").write_text(json.dumps(
             {"workers": [{"worker_id": w, "deployment": {"image_digest": self.OLD}} for w in self.WORKERS]}))
-        return top / "home" / "baton" / "acme" / "team-images" / "claude" / "switch-1.plan"
+        # 07T: the plan is recorded under the instance, where `pool check` reads it.
+        return top / "instance" / "config" / "image-switches" / "claude-1.plan"
 
     def test_07R_the_check_runs_each_tool_as_the_instance_runtime_uid_with_the_workspace_group(self):
         """07R (Drift 31/32, P10): a Run runs as the instance's recorded runtime uid with the workspace group, not
@@ -1234,7 +1250,7 @@ if interrupt("after:" + worker):
             self.assertNotEqual(code, 0)
             self.assertFalse(plan.exists())
             self.assertEqual([one.split()[:2] for one in calls], [["docker", "build"]])
-            self.assertEqual(plan.parent, top / "home" / "baton" / "acme" / "team-images" / "claude")
+            self.assertEqual(plan.parent, top / "instance" / "config" / "image-switches")
             (top / "state.json").write_text((top / "state.json").read_text().replace(self.OLD, "sha256:" + "c" * 64, 1))
             code, calls, said = self.paste(top)
             self.assertEqual(code, 2, said)
@@ -1268,13 +1284,42 @@ if interrupt("after:" + worker):
                 state = json.loads((top / "state.json").read_text())
                 self.assertEqual((state["current"], state["pending"]), ({w: self.NEW for w in self.WORKERS}, None))
                 self.assertEqual(sorted((top / "switched").read_text().split()), sorted(self.WORKERS))
-                self.assertEqual(recorded, "".join("%s %s %s 2.1.0\n" % (w, self.OLD, self.NEW) for w in self.WORKERS))
+                self.assertEqual(recorded, "".join("%s %s %s 2.1.0 %s/release/worker-context\n" % (w, self.OLD, self.NEW, top)
+                                                   for w in self.WORKERS))
                 for w in self.WORKERS:
                     self.assertTrue(Path(str(plan) + "." + w + ".done").exists(), w)
                 # A third paste changes nothing and switches nothing.
                 code, calls, _ = self.paste(top, building=False)
                 self.assertEqual((code, calls), (0, ["pool check"]))
                 self.assertEqual(sorted((top / "switched").read_text().split()), sorted(self.WORKERS))
+
+    def test_07T_a_worker_added_later_joins_the_existing_plan(self):
+        """07T (Drift 20): a later worker needs no new team tag. Pasting the same block with it added to the loop
+        appends its line (its current image read then, the plan's image, build and source kept), leaves the recorded
+        lines and the finished workers alone, and switches only it. The worker inspection is not repeated."""
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as held:
+            top = Path(held)
+            plan = self.instance(top)
+            code, calls, said = self.paste(top, workers=self.WORKERS[:2])
+            self.assertEqual(code, 0, said)
+            first = plan.read_text()
+            self.assertEqual(len(first.splitlines()), 2)
+            self.assertEqual(sorted((top / "switched").read_text().split()), sorted(self.WORKERS[:2]))
+            # The team image tag now names another image and the shell another CLI build (review r1 item 2): a
+            # joining worker still takes the plan's recorded image, build and worker-context.
+            images = top / "images" / "worker-images.json"
+            images.write_text(images.read_text().replace('"2.1.0"', '"2.9.9"'))
+            code, calls, said = self.paste(top, building=False, image="sha256:" + "d" * 64)
+            self.assertEqual(code, 0, said)
+            self.assertFalse([one for one in calls if one.startswith("docker")], calls)
+            self.assertEqual(plan.read_text(), first + "%s %s %s 2.1.0 %s/release/worker-context\n"
+                             % (self.WORKERS[2], self.OLD, self.NEW, top))
+            self.assertEqual(calls, ["pool upgrade-image", "pool check"])
+            self.assertEqual(sorted((top / "switched").read_text().split()), sorted(self.WORKERS))
+            state = json.loads((top / "state.json").read_text())
+            self.assertEqual(state["current"], {w: self.NEW for w in self.WORKERS})
 
     def test_the_stand_in_refuses_a_replay_that_ignores_the_markers(self):
         """The repro of review r2: without the markers, a replay re-sends worker one while worker two's selection
@@ -1289,6 +1334,31 @@ if interrupt("after:" + worker):
             code, calls, said = self.paste(top, building=False)
             self.assertEqual(code, 2, said)
             self.assertIn("another image upgrade is pending", said)
+
+class TheHowToPagesNameTheirFlags(unittest.TestCase):
+    """07T (Drift 6): each effective_baton how-to page spells the commands it describes in full, with their flags,
+    instead of deferring to `--help`. Every full quote parses completely through the router
+    (EveryDocumentedCommandIsInstalled), and every `noun verb` a page names is spelled in full on some page."""
+
+    def test_every_how_to_page_quotes_its_commands_with_their_flags(self):
+        leaves, nouns = installed_leaves(), stack_nouns()
+        pages = sorted(page for page in (V12 / "docs" / "effective_baton").glob("*.md") if page.name != "README.md")
+        self.assertGreaterEqual(len(pages), 4)
+        full, named = {}, []
+        for page in pages:
+            # A `--help` quote defers to the parser: it names no flag the page describes.
+            quotes = [argv for argv in (doc_argv(placeholders_whole(quoted)) for _, quoted, _ in doc_quotes(page))
+                      if "--help" not in argv]
+            self.assertTrue(quotes, page.name + " quotes no full command")
+            for argv in quotes:
+                self.assertEqual(invocation_problems(argv, leaves), [], (page.name, argv))
+                self.assertTrue([word for word in argv if word.startswith("--")], (page.name, argv))
+                full.setdefault(tuple(argv[:2]), page.name)
+            named += [(page.name, tuple(words[:2])) for words in map(str.split, re.findall(r"`([^`]+)`", page.read_text()))
+                      if len(words) > 1 and words[0] in nouns]
+        self.assertEqual([one for one in named if one[1] not in full], [])
+        self.assertIn(("job", "schedule"), full)
+
 
 class LivingDocsStateNoReleaseVersion(unittest.TestCase):
     """07K (owner rule 2026-12-19): a living page states no concrete Baton version (`12.0.0`, `rc.13`):
@@ -1507,10 +1577,7 @@ class EveryPrintedRecipeRunsFromTheRepositoryRoot(unittest.TestCase):
         ("bootstrap.py", "stop"): "a comment inside the DEPLOYED justfile's own text",
         ("instance_name.py", "promote"): "names the retired recipe it refuses; no line to run",
         ("instance_name.py", "bootstrap"): "names the recipe whose DESTINATION it refuses; the line to run follows it, by absolute justfile",
-        # Round 4 (review r3): the product package is read too. These two say where to stand, and that directory
-        # holds the deployed justfile whose `start` and `stop` they mean; the reviewer ruled them acceptable.
-        ("job_manager/cost_tier.py", "start"): "printed as `just stop`, then `just start`, in this instance's directory",
-        ("job_manager/cost_tier.py", "stop"): "printed as `just stop`, then `just start`, in this instance's directory",
+        # 07Z: the product package is read too; cost_tier names `instance stop`/`instance start` now, never `just`.
     }
     PACKAGE = V12 / "python" / "src" / "baton_v12"
 
@@ -1554,7 +1621,9 @@ class EveryPrintedRecipeRunsFromTheRepositoryRoot(unittest.TestCase):
         with mock.patch.object(instance_name, "source_justfile", return_value=None):
             self.assertEqual(store.SOURCE_DEPLOY, instance_name.command(["deploy", instance_name.PROJECT, instance_name.Blank("<version>")]))
         source = (self.PACKAGE / "authority" / "store.py").read_text()
-        self.assertEqual(source.count("{SOURCE_DEPLOY}"), 2)
+        # 07Z: printed once, by `_upgrade_fix`, which both refusals use -- and only on a source run.
+        self.assertEqual(source.count("{SOURCE_DEPLOY}"), 1)
+        self.assertEqual(source.count("_upgrade_fix("), 3)
         self.assertNotIn("just deploy", source)
         line = store.SOURCE_DEPLOY.replace(instance_name.CHECKOUT, str(V12.parent)).replace(" deploy ", " --show deploy ")
         done = subprocess.run(["bash", "-c", line.split(" <")[0]], capture_output=True, text=True, timeout=60, cwd=str(self.root))

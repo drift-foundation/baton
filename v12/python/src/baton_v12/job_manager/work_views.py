@@ -13,6 +13,11 @@ def join(document, snapshot, projects, teams):
     jobs = {row['job_id'] for row in document.get('jobs', [])}
     # 03H: the Job's own visibility decision (Runs follow it in the projection).
     archives = document.get('work_archives') or {}
+    # 081 (review r1): a Job created and scheduled directly has no capture; its project is its Run's
+    # admission receipt, so a project filter keeps the Job beside its Run instead of only the Run.
+    from .job_archive import run_work
+    admitted = {run_work(job): job['project_binding'] for job in document.get('jobs', [])
+                if (job.get('project_binding') or {}).get('state') == 'bound' and run_work(job)}
     works = []
     for raw in snapshot['works']:
         capture = raw.get('capture') or {}
@@ -26,6 +31,8 @@ def join(document, snapshot, projects, teams):
             binding.update(state='bound' if valid else 'unavailable', project_id=project,
                            team_id=capture['team_uuid'], project_name=row['display_name'] if valid else project,
                            team_name=teams.get(capture['team_uuid']), receipt=capture)
+        elif raw['work_id'] in admitted:
+            binding = dict(admitted[raw['work_id']])
         works.append(dict(raw, authority_uuid=snapshot['authority_uuid'], display_name=capture.get('display_name'),
                           objective=capture.get('objective'), objective_revision=capture.get('objective_revision'),
                           project_binding=binding, job_id=link,
@@ -53,7 +60,9 @@ def availability(document):
     return 'Jobs observed ' + str(envelope.get('observed_at', 'unknown'))
 
 
-PARKED_HINT = 'Run cancelled; Job open: resume with `job replace-run <job> --expect-run <run>` (or `job schedule <job>`), or close it with `baton-v12-stack job close <job>`'
+# 03W; 081 review r2: the state alone. A snapshot names no instance and cannot prove a replacement is not
+# already pending, so no command this line could print would be grounded and runnable as shown.
+PARKED_HINT = 'Run cancelled; Job open: it runs again only when its Run is replaced, and ends only when the Job is closed'
 
 
 def run_cancelled(run):

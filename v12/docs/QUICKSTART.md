@@ -145,7 +145,8 @@ instance="$DEST/instance.json"
 # source_commit to its exact commit, and route to the implementation route.
 created=$("$stack" job create --schedule --instance "$instance" --mode manual --document research-job.json \
   --request-id "$request_id" --request-file research-request.json \
-  --project "$project" --source-commit "$source_commit" --route "$route")
+  --project "$project" --source-commit "$source_commit" --route "$route" \
+  --template baton.v12.manual-research/1)
 # The creation receipt names the MANUAL research Run it made: the document's
 # job_id (here project-survey). An exact retry returns the same receipt.
 job=$(printf '%s' "$created" | jq -r .job_id)

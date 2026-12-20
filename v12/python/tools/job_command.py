@@ -159,8 +159,7 @@ def _run(row, rest):
             selected = current_run(pin, selector, verb=row.new, explicit=explicit, authority=authority)
             if selected is None:
                 _refuse("Job " + (pin.display_id or pin.work_id) + " has no Run yet, so `" + said + "` has nothing to act on; "
-                        "schedule its first Run with `" + cli_renames.spelled(["job", "schedule", pin.display_id or pin.work_id])
-                        + " --instance <instance.json> ...`")
+                        "schedule its first Run with " + _schedule_line(pin.display_id or pin.work_id, "<instance.json>"))
             if selected in runs["host"]:
                 _host_run_refusal(pin, [selected], row.new, selector, others=runs["stage"], authority=authority)
             argv = words + rest + ["--job", selected]
@@ -190,10 +189,9 @@ def _label_selection(said, rest):
     """05O: `--instance` alone, `--authority-store` with `--authority-uuid`,
     or neither (the command's own instance); anything else names what is
     wrong and a runnable help line, before any default or open."""
-    import shlex
     given = {flag for flag in ("--instance", "--authority-store", "--authority-uuid")
              if any(word == flag or word.startswith(flag + "=") for word in rest)}
-    helped = command_errors.installed_line([shlex.join([*said.split()[1:], "--help"])])
+    helped = command_errors.command_text([*said.split()[1:], "--help"])
     if "--instance" in given and given - {"--instance"}:
         _refuse(" ".join(said.split()[1:]) + " names the Authority twice, by --instance and by " + " and ".join(sorted(given - {"--instance"}))
                 + "; give --instance alone or --authority-store with --authority-uuid; see `" + helped + "`")
@@ -202,6 +200,12 @@ def _label_selection(said, rest):
         missing = "--authority-uuid" if present == "--authority-store" else "--authority-store"
         _refuse(" ".join(said.split()[1:]) + " was given " + present + " without " + missing + "; name both, or --instance alone; see `"
                 + helped + "`")
+
+
+def _schedule_line(job, selector):
+    """080 (review r1 C-e): `job schedule J`, built once (`templates.schedule_words`, its template included)."""
+    from baton_v12.job_manager import templates
+    return command_errors.shown(templates.schedule_words(job, selector))
 
 
 def required_template(said, again, place):
@@ -301,12 +305,16 @@ def cited_job(authority, pin, words, flag, *, selector):
 
 @contextlib.contextmanager
 def _selector_refusals():
-    """J resolution and the pin check refuse like any other usage refusal (exit 2)."""
+    """J resolution and the pin check refuse like any other usage refusal (exit 2), keeping the commands
+    the refusal carries as data (07W: e.g. the cleanup guard's `run settle-attempt`)."""
     from baton_v12.contracts import ContractRefusal
+    from baton_v12.worker_manager.integration_retirement import _exits_of
     try:
         yield
     except ContractRefusal as refusal:
-        raise command_errors.CommandRefusal(refusal.message) from None
+        refused = command_errors.CommandRefusal(refusal.message)
+        refused.exits = _exits_of(refusal)
+        raise refused from None
 
 
 @contextlib.contextmanager
@@ -323,10 +331,7 @@ def _run_stores(rest):
             path = instance.selector_path(place)
             selector = instance.read(path)
             places = instance.layout(selector["destination"])
-            authority = stack.enter_context(Authority.open_readonly(places["authority_store"],
-                                                                    expected_authority_uuid=selector["authority_uuid"]))
-            jobs = stack.enter_context(JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
-                                                              incarnation="run-selector", clock=_utc_clock()))
+            authority, jobs = stack.enter_context(instance.read_stores(selector, incarnation="run-selector", clock=_utc_clock()))
             yield authority, jobs, dict(selector, path=path, authority_store=places["authority_store"])
             return
         store = cli_renames._take(rest, "--store")[0] or cli_renames._take(rest, "--jobs")[0]
@@ -659,7 +664,7 @@ def _help(row):
     if row.new == ("job", "create"):
         # 015: three forms. Without --schedule, a parked Job with no Run.
         from tools import job_capture_command
-        print("Parked Job (no --schedule; no Run until `" + cli_renames.spelled(["job", "schedule", "J"]) + "`):")
+        print("Parked Job (no --schedule; no Run until " + _schedule_line("<job>", "<instance.json>") + "):")
         job_capture_command._parser(cli_renames.spelled(row.new), revise=False).print_help(sys.stdout)
         print("\nCreate and schedule its first Run (--schedule):")
     parser.print_help(sys.stdout)
@@ -753,6 +758,8 @@ def require_cleaned(place, runs, *, clock=None):
     """I141: THE ONE GUARD (`cancellation.require_cleaned`) for each of `runs` of the instance at `place`:
     a cancelled Run whose cancellation cleanup is outstanding refuses with that reason and its
     `run settle-attempt` exits, before any command's own refusal, receipt or effect."""
+    if not runs:
+        return
     from baton_v12.job_manager import JobStore, cancellation
     from baton_v12.worker_manager import ControlStore
     from tools import instance

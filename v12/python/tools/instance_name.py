@@ -190,11 +190,16 @@ def shown(word):
     return str(word) if isinstance(word, Blank) else shlex.quote(str(word))
 
 
-def command(words, justfile=None):
-    """One `just` line of the v12 source recipes that runs from ANY directory: the justfile by absolute path
+def recipe_argv(words, justfile=None):
+    """THE ONE `just` argv of a v12 source (dev) recipe that runs from ANY directory: the justfile by absolute path
     (R3). From an installed bundle, which knows no checkout, the path is a blank to fill in."""
     justfile = source_justfile() if justfile is None else justfile
-    return " ".join(shown(word) for word in ["just", "--justfile", justfile or Blank(CHECKOUT + "/v12/justfile")] + list(words))
+    return ["just", "--justfile", justfile or Blank(CHECKOUT + "/v12/justfile"), *words]
+
+
+def command(words, justfile=None):
+    """The printed line of `recipe_argv`: each word quoted, a Blank as it is."""
+    return " ".join(shown(word) for word in recipe_argv(list(words), justfile))
 
 
 def slot(root):

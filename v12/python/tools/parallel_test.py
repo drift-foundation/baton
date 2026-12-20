@@ -158,6 +158,8 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     "tests.tools.test_project_job_binding",
                     "tests.tools.test_project_source_scaling",
     "tests.tools.test_job_capture_command",
+    # 06C: job export / job load between two installed instances; the same fixture shape.
+    "tests.tools.test_job_export",
     "tests.tools.test_parked_work_nomination",
     "tests.tools.test_parked_work_dependencies",
     "tests.tools.test_stable_work_id",

@@ -269,6 +269,29 @@ def _shaped(held):
     return held
 
 
+def run_row(document, job, observed):
+    """081 (Drift pilot 30, 35): what a Run's list row says about its Job, for the viewer and `status` alike.
+
+    `display`: the Job's display ID, on EVERY row whose Job the snapshot lists (else None), so two Jobs of one name
+    are told apart by their IDs and not by a Run prefix. `words`: the row's status -- a closed Job's outcome word
+    (`UNSATISFIED`, `DONE · ef0e36a4`, ...) once its Run settles, that word before the Run's own while the Run still
+    runs or owes a decision (S5), `PARKED · ` before the Run's word for an open Job whose Run was cancelled
+    (03W/07F), else the Run's labelled headline. `job_line`: the Job's own state for the row's detail --
+    `Job: CLOSED, outcome <outcome>` or the PARKED hint -- else None. `observed`: `observed` with the closed
+    marks (`job_observation.closed_marks`), which the row's bounded reason reads."""
+    work_id = job_observation.run_work_id(job)
+    work = next((one for one in (document or {}).get("works", ()) if isinstance(one, dict) and one.get("work_id") == work_id), None) if work_id else None
+    observed = dict(observed, **job_observation.closed_marks(work, job, observed))
+    word, job_line = observed["closed_word"], None
+    if word:
+        job_line = "Job: CLOSED, outcome " + str(work.get("outcome") or "unknown")
+    elif work is not None and work.get("status") == "open" and work_views.run_cancelled(job):
+        word, job_line = "PARKED", "Job: PARKED; " + work_views.PARKED_HINT
+    words = (job_observation.closed_index_word(observed) if observed["closed_settled"]
+             else word + " · " + observed["labelled_headline"] if word else observed["labelled_headline"])
+    return {"display": (work or {}).get("display_id"), "words": words, "job_line": job_line, "observed": observed}
+
+
 def render_list(snapshot, *, now, width=100, wall_now=None,
                 stale_seconds=None, todo=False):
     """The list view: every Job, and how old this reading is."""
@@ -290,10 +313,6 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
             return lines + ["  No open MANUAL Runs in this snapshot."]
     lines.append("Jobs: " + (snapshot.document or {}).get("archive_filter", "visible"))
     lines.append(work_views.availability(snapshot.document or {}))
-    # The compact Work ID leads every row whose Work has one; the full
-    # identities stay in the detail view. Display only, never a selector here.
-    displays = {work.get('work_id'): work.get('display_id')
-                for work in (snapshot.document or {}).get('works', []) if isinstance(work, dict)}
     backlog = work_views.backlog(snapshot.document or {})
     for work in backlog:
         seen = work_views.view(snapshot.document, work)
@@ -310,30 +329,25 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
                      + ")")
         return lines
     observed_at = snapshot.observed_at
-    closing = {work.get('work_id'): work for work in (snapshot.document or {}).get('works', []) if isinstance(work, dict)}
     for job in jobs:
         lines.append("")
         observed = job_observation.job_view(snapshot.document, job, fault_sentence=fault_sentence, labels=project_views.labels(snapshot.document, job))
-        held = next((stage.get("work_id") for stage in (job.get("stages") or ())
-                     if isinstance(stage, dict)), None) or (job.get("host") or {}).get("work_id")
-        front = (displays[held] + " ") if displays.get(held) else ""
-        # S5: a closed Job's row says its outcome in one word; its Run's own
-        # headline and reason stay in this row's detail lines and in --job.
-        observed = dict(observed, **job_observation.closed_marks(closing.get(held), job, observed))
-        word = observed["closed_word"]
-        if closing.get(held, {}).get("status") == "open" and work_views.run_cancelled(job):
-            word = "PARKED"  # 03W/07F: the open Job's state, beside its Run's own word (as the TUI row)
+        # S5/081: the Job's display ID and its closed or PARKED state (`run_row`, which `status` prints too); its
+        # Run's own headline and reason stay in this row's detail lines and in --job.
+        row = run_row(snapshot.document, job, observed)
+        observed = row["observed"]
+        front = (row["display"] + " ") if row["display"] else ""
         lines.append("JOB " + front + observed["job_name"] + " | " + observed["project_name"] + " | " + observed["team_name"]
                      + "   submission " + str(job.get("submission_id") or UNKNOWN)
                      # 04N: the Run's counts are their own field BEFORE the
                      # headline, which stays the row's last field.
                      + ("   " + observed["progress"] if observed["progress"] else "")
-                     + "   " + (job_observation.closed_index_word(observed) if observed["closed_settled"] else word + " · " + observed["labelled_headline"] if word else observed["labelled_headline"])
+                     + "   " + row["words"]
                      + (" · " + job_observation.index_reason(observed) if job_observation.index_reason(observed) else ""))
         if observed["headline_reason"]:
             lines.append("  " + observed["headline_reason"])
-        if word == "PARKED":
-            lines.append("  Job: PARKED; " + work_views.PARKED_HINT)
+        if row["job_line"]:
+            lines.append("  " + row["job_line"])
         if earlier.get(job.get("job_id")):
             lines.append("  " + job_archive.earlier_line(earlier[job["job_id"]]) + " (Run detail: view --run RUN_UUID)")
         lines.append("  Run age " + job_observation.job_age(job, observed_at))

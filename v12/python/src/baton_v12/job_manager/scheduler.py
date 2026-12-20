@@ -732,7 +732,7 @@ def _eligible_workers(store, stage, excluded=None, *, before_tier=False):
 CANCEL_FIX = "job cancel <job> --reason <reason>"
 CREATE_FIX = ("job create "
               "--project <project> --task <task> --statement <statement> --acceptance <criterion> "
-              "--job-scope <path> --review-profile <profile-of-another-provider> --schedule")
+              "--job-scope <path> --review-profile <profile-of-another-provider> --template <template> --schedule")
 CORRECTED_RUN_FIXES = (CANCEL_FIX, CREATE_FIX)
 CORRECTED_RUN_ADVICE = ("cancel this Run, then create the work again with a review profile of another provider, "
                         "or with --provider-diversity preferred in place of --review-profile; job replace-run "
@@ -841,8 +841,9 @@ def fix_spellings():
 
 
 def _add_worker_fix(lane):
-    return (f"pool add-worker <worker-id> --instance <instance> --request-id <new-uuid> --role {lane} --account <account> "
-            f"--model <model> --reported-identity <identity> --template <template>")
+    """080 (review r3 K): the one add-worker command (`templates.add_worker_words`), its level included."""
+    from . import templates
+    return " ".join(templates.add_worker_words(lane, "<instance>"))
 
 
 def _decision(filter_name, stage_id, cause, fixes, advice=None):
@@ -2532,7 +2533,7 @@ def resume_replacements(store, authority, control, *, integration_account=None):
             answers.append(answer)
     # 03F2: an admitted replacement supersedes its predecessor (contained per
     # item); this also heals replacements admitted before the disposition existed.
-    run_replacement.supersede_admitted(store)
+    run_replacement.supersede_admitted(store, control)
     return answers
 
 

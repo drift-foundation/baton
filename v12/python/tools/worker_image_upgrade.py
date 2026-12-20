@@ -18,6 +18,10 @@ from tools import pool, runtime_upgrade, stack
 from tools.fresh_attempt_ports import DeploymentBinding
 
 INTENT = "worker-image-upgrade.json"
+# 07T: where INSTALL.md's team-image switch block records its plans, so `pool check` reads them.
+SWITCHES = os.path.join("config", "image-switches")
+# A switch's identity: what a receipt's selection and a plan line record (the source path aside).
+KEYS = ("worker", "from_image", "image", "cli_build")
 
 
 def file_identity(document):
@@ -277,6 +281,77 @@ def completed_receipt(root, selected):
     return found[0]
 
 
+def marker(plan, worker):
+    """THE completion marker of one worker's line in one switch plan (INSTALL.md's block skips a marked worker)."""
+    return Path(str(plan) + "." + worker + ".done")
+
+
+def plan_lines(root):
+    """THE reader of the recorded switch plans: (plan, line number, selection or None for a torn line) of every
+    line `worker from-image image cli-build source` under `<instance>/SWITCHES`."""
+    for plan in sorted((Path(root) / SWITCHES).glob("*.plan")):
+        for number, line in enumerate(plan.read_text().splitlines(), 1):
+            fields = line.split(" ", 4)
+            yield plan, number, (dict(zip(KEYS + ("source",), fields)) if len(fields) == 5 and all(fields) else None)
+
+
+def mark_plans(root, selected):
+    """07T: this switch completed (or was already in place), so every plan line recording exactly it is applied:
+    mark it, scoped to that plan and worker. Only this command writes the marker, for the switch block and a
+    hand-run fix alike."""
+    wanted = tuple(selected[key] for key in KEYS)
+    for plan, _, recorded in plan_lines(root):
+        if recorded is not None and tuple(recorded[key] for key in KEYS) == wanted:
+            marker(plan, selected["worker"]).touch()
+
+
+def retry_words(selector, selected):
+    """The `pool upgrade-image` words of one recorded selection (an intent's or a switch plan line's), generated
+    from the parser by `pool.generated`; a field it lacks is a `<placeholder>`. Pass them to `pool.template`."""
+    return pool.generated("upgrade-image", dict(instance=selector, worker_id=selected.get("worker"),
+                                                **{key: selected.get(key) for key in KEYS[1:] + ("source",)}))
+
+
+def unapplied(selector, destination, deployment):
+    """07T (Drift 21): `pool check`'s finding for each recorded image switch not applied, naming its exact fix.
+
+    A pending selection is this command's own record. A team-image switch plan (INSTALL.md's switch block) keeps
+    one line `worker from-image image cli-build source` per worker under `<instance>/SWITCHES`; a line is unapplied
+    while its plan has no completion marker for that worker (`mark_plans`; a receipt is not scoped to one plan) and
+    deployment.json still runs that worker on its from-image. A worker on
+    another image has moved on (a later plan) and a removed worker has nothing to switch. While a selection is
+    pending, every other switch refuses until it finishes, so their fixes say so."""
+    import shlex
+    root, found = Path(destination), []
+
+    def fix(selected, after=""):
+        return ("; fix, " + after + "with the instance stopped: `"
+                + shlex.join(pool.template(retry_words(selector, selected))[0]) + "`")
+    pending, first = None, ""
+    try:
+        if (root / INTENT).is_file():
+            pending = json.loads((root / INTENT).read_bytes())["selection"]
+            found.append("an image switch of worker " + pending["worker"] + " to " + pending["image"]
+                         + " is pending" + fix(pending))
+            first = "after the pending switch of worker " + pending["worker"] + " finishes, "
+        images = {one["worker_id"]: one["deployment"]["image_digest"]
+                  for one in pool.read_configuration(deployment)["workers"]} if os.path.isfile(deployment) else {}
+        for plan, number, selected in plan_lines(root):
+            if selected is None:
+                found.append("%s line %d is not `worker from-image image cli-build source`; restore the lines "
+                             "INSTALL.md's switch block wrote" % (plan, number))
+            elif images.get(selected["worker"]) == selected["from_image"] != selected["image"] \
+                    and not marker(plan, selected["worker"]).exists() \
+                    and (pending or {}).get("worker") != selected["worker"]:
+                found.append("worker " + selected["worker"] + " still runs " + selected["from_image"]
+                             + ": team-image switch plan " + str(plan) + " switches it to " + selected["image"]
+                             + " and is not applied" + fix(selected, first))
+    except (OSError, ValueError, KeyError, TypeError, pool.PoolRefusal) as failure:
+        found.append("the recorded image switches cannot be read (" + type(failure).__name__ + ": "
+                     + str(failure)[:300] + ")")
+    return found
+
+
 def run(args, stream):
     try:
         upgrade(args, stream)
@@ -330,9 +405,11 @@ def upgrade(args, stream):
                 if stale_layout(worker["deployment"], args.from_image) is not None:
                     receipt = completed_receipt(root, selected)
                     retired = retire_stale_layout(worker["deployment"], args.from_image)
+                    mark_plans(root, selected)
                     print(f"recovered  {args.worker_id}: retired the verifier layout delivered for {args.from_image} "
                           f"to {retired}; receipt {receipt} unchanged", file=stream)
                     return
+                mark_plans(root, selected)
                 print("unchanged  worker already configured for selected image and CLI build", file=stream)
                 return
             new_inputs, new_deployment = prepare(deployment, inputs, upgrade_stages(selector, status), selected)
@@ -362,4 +439,5 @@ def upgrade(args, stream):
         else:
             instance.create(receipt, evidence)
         pending.unlink()
+        mark_plans(root, selected)
         print(f"upgraded   {args.worker_id} to {args.image}, CLI {args.cli_build}; receipt {receipt}", file=stream)

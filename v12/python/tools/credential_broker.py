@@ -294,7 +294,7 @@ def _contract_fix(compatible):
             f"{BROKER_CONTRACT_VERSION}; nothing was read or written. The fix is a release whose broker contract is "
             f"at least {compatible}. No command upgrades a release installation in place (owner ruling 2026-12-17): "
             "a team moves to a later release by exporting its Jobs and loading them into a fresh installation of "
-            "that release (`job export`, then `job load`; Job 06C), and those two commands are not built yet. Do "
+            "that release (`job export`, then `job load`; INSTALL.md, \"Move to a later release\"). Do "
             "not move or copy the instance directory to make the new one; its records hold absolute paths")
 
 

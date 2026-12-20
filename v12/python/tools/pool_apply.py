@@ -67,7 +67,16 @@ TASK_INSTRUCTIONS = ("Each Job replaces these instructions with its own statemen
 
 
 def _line(*words):
-    return "`" + command_errors.installed_line(list(words)) + "`"
+    """07Z: a command named in prose -- the EXACT words, built by `pool.template` (the one builder of a printed pool
+    command, whose fill labels a template) and rendered by `command_errors.named`. No caller quotes a word."""
+    from tools import pool
+    return command_errors.named(*pool.template(words))
+
+
+def _fresh():
+    """07Z: a printed retry's request id -- fresh, so it runs as shown (`command_line.fresh_request_id`)."""
+    from baton_v12 import command_line
+    return command_line.fresh_request_id()
 
 
 class Instance:
@@ -77,7 +86,7 @@ class Instance:
         from tools import instance
 
         self.selector = os.path.abspath(selector)
-        held = instance.read(self.selector)
+        held = self.held = instance.read(self.selector)
         self.destination = Path(held["destination"])
         self.places = instance.layout(self.destination)
         self.state = held["state"]
@@ -95,37 +104,49 @@ class Instance:
         return pool.read_configuration(self.places["deployment"])
 
     def stopped(self, verb):
-        from tools import stack
+        from tools import instance, stack
+        from baton_v12.worker_manager.integration_retirement import _exit
 
         for name in stack.PROCESSES:
             held = stack.ownership(stack.read_record(self.state, name))
             if held in (stack.LIVE, stack.UNKNOWN):
-                raise _refusal(
+                # 07Z: the instance's own lifecycle commands (`instance.lifecycle_argv`, by its channel), naming it as
+                # the operator did.
+                refusal = PoolRefusal(
                     "the " + name + " of this instance is " + held + ", and `pool " + verb + "` reconfigures what it "
-                    "serves: stop it, rerun this command, then start it again.",
-                    ("stop", ["instance", "stop", "--instance", self.selector], "stop the instance"),
-                    ("then", ["instance", "start", "--instance", self.selector], "start it again after this command"))
+                    "serves: stop it, rerun this command, then start it again. Nothing was changed.")
+                lifecycle = lambda step: instance.lifecycle_argv(  # noqa: E731
+                    self.places, step, instance.channel(self.held), self.held.get("identity"), self.selector)
+                refusal.exits = [_exit("stop", lifecycle("stop"), "stop the instance"),
+                                 _exit("then", lifecycle("start"), "start it again after this command")]
+                raise refusal
 
     def settings(self):
-        place = self.config / SETTINGS
-        try:
-            held = json.loads(place.read_bytes())
-        except FileNotFoundError:
-            return {}
-        except (OSError, ValueError) as failure:
-            raise PoolRefusal(str(place) + " is not readable as this instance's pool settings ("
-                              + type(failure).__name__ + "); move it aside and name --images, --network and "
-                              "--workspace-group again. Nothing was changed.")
-        if type(held) is not dict or held.get("schema") != SETTINGS_SCHEMA:
-            raise PoolRefusal(str(place) + " is not a " + SETTINGS_SCHEMA + " document; move it aside and name "
-                              "--images, --network and --workspace-group again. Nothing was changed.")
-        return held
+        return settings_of(self.destination)
 
     def keep_settings(self, settings):
         from tools import account_command
 
         self.config.mkdir(mode=0o700, parents=True, exist_ok=True)
         account_command._publish_private(self.config / SETTINGS, dict(settings, schema=SETTINGS_SCHEMA))
+
+
+def settings_of(destination):
+    """The pool settings (`config/pool.json`) of the instance at `destination`; {} when it has none. 07V: the one
+    reader, `Instance.settings` and a Job's creation (`candidate_cap_of`) alike."""
+    place = Path(destination) / "config" / SETTINGS
+    try:
+        held = json.loads(place.read_bytes())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as failure:
+        raise PoolRefusal(str(place) + " is not readable as this instance's pool settings ("
+                          + type(failure).__name__ + "); move it aside and name --images, --network and "
+                          "--workspace-group again. Nothing was changed.")
+    if type(held) is not dict or held.get("schema") != SETTINGS_SCHEMA:
+        raise PoolRefusal(str(place) + " is not a " + SETTINGS_SCHEMA + " document; move it aside and name "
+                          "--images, --network and --workspace-group again. Nothing was changed.")
+    return held
 
 
 # -- S3: the defaults ---------------------------------------------------------
@@ -140,18 +161,18 @@ def _images(instance, directory, provider):
         record = images.read(place)
     except images.InstallRefusal as refusal:
         raise PoolRefusal(str(refusal) + "; rebuild the record with "
-                          + _line("pool", "install-images", "--request-id", "<new-uuid>", "--state", str(directory))
+                          + _line("pool", "install-images", "--request-id", _fresh(), "--state", str(directory))
                           + ". Nothing was changed.")
     if record is None:
         raise PoolRefusal(
             "there is no worker-image record at " + str(place) + "; build this machine's images from the unpacked "
-            "release with " + _line("pool", "install-images", "--request-id", "<new-uuid>", "--state", str(directory))
+            "release with " + _line("pool", "install-images", "--request-id", _fresh(), "--state", str(directory))
             + " and rerun. Nothing was changed.")
     entry = record["providers"].get(provider)
     if entry is None or entry["digest"] is None:
         raise PoolRefusal(
             str(place) + " records no built " + provider + " image; rerun "
-            + _line("pool", "install-images", "--request-id", "<new-uuid>", "--state", str(directory))
+            + _line("pool", "install-images", "--request-id", _fresh(), "--state", str(directory))
             + " from the unpacked release. Nothing was changed.")
     # THE RELEASE COPY beside this instance's runtime names the context the runtime was released with; an
     # installation record of another release would pair this manager with another release's workers.
@@ -167,7 +188,7 @@ def _images(instance, directory, provider):
                 str(place) + " records the images of worker-context " + record["context_sha256"][:16]
                 + ", and this instance's runtime was released with " + shipped["context_sha256"][:16] + " ("
                 + instance.places["distro"] + "/" + images.RECORD + "); install the images of THIS release with "
-                + _line("pool", "install-images", "--request-id", "<new-uuid>", "--state", "<new state directory>")
+                + _line("pool", "install-images", "--request-id", _fresh(), "--state", "<new state directory>")
                 + " from its unpacked tarball, and name that directory with --images. Nothing was changed.")
     return entry["reference"], entry["digest"], entry["cli_build"], entry["marker"]
 
@@ -293,9 +314,8 @@ def composition(instance, worker_id, args, document, settings, runner):
             "`pool add-worker` composes " + " and ".join(APPLIED_ROLES) + " workers; a " + str(role) + " worker is "
             "composed into a document first (no complete compose command can be printed: its image, credentials, task "
             "document and record are the owner's choice, and " + _line("pool", "compose-worker", "--help") + " lists "
-            "them), then added with " + _line("pool", "add-worker", shlex.quote(worker_id), "--instance",
-                                              shlex.quote(instance.selector), "--request-id", '"$(uuidgen)"', "--worker",
-                                              "DOC") + ", DOC being the file compose-worker wrote (--into). Nothing "
+            "them), then added with " + _line(*pool.add_worker_words(None, instance.selector, worker_id=worker_id))
+            + ", <document> being the file compose-worker wrote (--into). Nothing "
             "was changed.")
     next_run_bindings.provider_choice(role, {"provider": args.account, "reported_identity": args.reported_identity,
                                              "requested_model": args.model, "reasoning_level": args.reasoning_level},
@@ -304,7 +324,7 @@ def composition(instance, worker_id, args, document, settings, runner):
     if args.account not in accounts.registered():
         raise PoolRefusal(
             args.account + " is not registered with this instance; register it (it logs in only if needed) with "
-            + _line("account", "add", args.account, "--instance", instance.selector, "--request-id", "<new-uuid>")
+            + _line("account", "add", args.account, "--instance", instance.selector, "--request-id", _fresh())
             + " and rerun. Nothing was changed.")
     provider = args.account.split("-", 1)[0]
     # 05C (SCH-3b/SCH-3c): every worker names its model, which the model
@@ -325,7 +345,7 @@ def composition(instance, worker_id, args, document, settings, runner):
     else:
         raise PoolRefusal(
             "this instance has no worker-image record selected. Build this machine's images from the unpacked "
-            "release with " + _line("pool", "install-images", "--request-id", "<new-uuid>", "--state", "<dir>")
+            "release with " + _line("pool", "install-images", "--request-id", _fresh(), "--state", "<dir>")
             + " and name that directory with --images <dir> (remembered for later workers), or name "
             "--image-reference, --image-digest, --cli-build and --verifier-layout explicitly. Nothing was changed.")
     network = args.network or settings.get("network") or _inherited(document, "network")
@@ -424,16 +444,15 @@ _RERUN = (("--role", "role"), ("--account", "account"), ("--images", "images"), 
 
 
 def _rerun(worker_id, instance, args, level):
-    """05Q: the same `pool add-worker` with a fresh request id and `level`,
-    each operand shell-quoted so the printed line runs as is."""
-    import shlex
-    words = ["pool", "add-worker", shlex.quote(worker_id), "--instance", shlex.quote(instance.selector), "--request-id", '"$(uuidgen)"']
+    """05Q: the words of the same `pool add-worker` with a fresh request id and `level` (07Z: carried as an exit, so
+    a long one is never cut)."""
+    words = ["pool", "add-worker", worker_id, "--instance", instance.selector, "--request-id", _fresh()]
     for flag, name in _RERUN:
         if getattr(args, name, None) is not None:
-            words += [flag, shlex.quote(str(getattr(args, name)))]
+            words += [flag, str(getattr(args, name))]
     if getattr(args, "legacy_verifier_layout", False):
         words.append("--legacy-verifier-layout")
-    return _line(*words, *(["--reasoning-level", shlex.quote(level)] if level else []))
+    return [*words, *(["--reasoning-level", level] if level else [])]
 
 
 def _catalogued(model, instance, provider, level=None, again=None):
@@ -447,11 +466,13 @@ def _catalogued(model, instance, provider, level=None, again=None):
     try:
         catalog = model_catalog.for_instance(instance.destination)
         if model_catalog.resolve(provider, model, catalog) is None:
-            raise PoolRefusal("model " + repr(model) + " is not in the model catalog, so its vendor, family and cost tier "
-                              "are unknown: " + model_catalog.unknown_model_fix(
-                                  model, instance.destination,
-                                  then="run " + again if again else "rerun this command with a fresh --request-id")
-                              + ". Nothing was changed.")
+            message = ("model " + repr(model) + " is not in the model catalog, so its vendor, family and cost tier "
+                       "are unknown: " + model_catalog.unknown_model_fix(
+                           model, instance.destination,
+                           then="run the command below" if again else "rerun this command with a fresh --request-id"))
+            if again:
+                raise _refusal(message + ".", ("again", again, "add the worker once the catalog knows its model"))
+            raise PoolRefusal(message + ". Nothing was changed.")
         if level and model_catalog.resolve_pair(provider, model, level, catalog) is None:
             return ("note      " + model_catalog.pair(provider, model, level, catalog) + " is untiered: the tier choice never "
                     "picks it until you " + model_catalog.unknown_pair_fix(provider, model, level, instance.destination,
@@ -461,20 +482,13 @@ def _catalogued(model, instance, provider, level=None, again=None):
     return None
 
 
-def _as_composed_line(worker_id, selector, place, template):
-    """The one `pool add-worker W --worker DOC` line adding the precomposed worker at `place` as composed; 07U:
-    naming `template`, the one it was composed for."""
-    return _line("pool", "add-worker", shlex.quote(worker_id), "--instance", shlex.quote(selector), "--request-id",
-                 '"$(uuidgen)"', "--worker", shlex.quote(place), "--template", shlex.quote(template))
-
-
 def _no_compose_line(place, level):
     """05Q (review r2): a precomposed worker document does not record the
     `pool compose-worker` operands that wrote it, so no complete command can
     be printed for recomposing it; this says so plainly and names the one
     operand to change (`level`; None: drop it)."""
     return ("recompose " + place + " (no complete command can be printed here: the document does not record the "
-            "`baton-v12-stack pool compose-worker` operands that wrote it, so run your own compose-worker command "
+            + _line("pool", "compose-worker") + " operands that wrote it, so run your own compose-worker command "
             "line again, " + ("with " + level if level else "leaving out --reasoning-level")
             + " and --into a new file, and name that file as --worker)")
 
@@ -510,34 +524,37 @@ def _add_worker(instance, worker_id, args, *, stream, runner=None):
     _settled(instance)
     bootstrap._safe_name(worker_id)
     document = instance.inputs()
-    if any(type(one) is dict and one.get("worker_id") == worker_id for one in bootstrap.workers_of(document)):
-        if args.worker or any(getattr(args, name, None) for flag, name in _RERUN if flag != "--template") \
+    configured = [one for one in bootstrap.workers_of(document) if type(one) is dict and one.get("worker_id") == worker_id]
+    if configured:
+        if args.worker or any(getattr(args, name, None) for flag, name in _RERUN if flag not in ("--template", "--checkout")) \
                 or getattr(args, "legacy_verifier_layout", False):
-            # 07U: the in-place rebuild takes no selection but its template (and a level a worker lacks); the
-            # commands are carried as data, each whole (`pool.rebuild_exit`).
+            # 07U: the in-place rebuild takes no selection but its template (and a level a worker lacks; 080: the
+            # checkout a repository record is read from); the commands are carried as data (`pool.rebuild_exit`).
             refusal = PoolRefusal(
                 "worker " + repr(worker_id) + " is already configured in this instance; rebuild it in place for a "
-                "template naming no other option but --reasoning-level (every selection it was composed with is "
-                "kept), or remove it first (the commands below), or choose another worker id. Nothing was changed.")
+                "template naming no other option but --reasoning-level and, for a repository record, --checkout "
+                "(every selection it was composed with is kept), or remove it first (the commands below), or "
+                "choose another worker id. Nothing was changed.")
             from baton_v12.worker_manager.integration_retirement import _exit
             remove, fill = pool.template(["pool", "remove-worker", worker_id, "--instance", instance.selector,
-                                          "--request-id", "<new-uuid>"])
-            refusal.exits = [pool.rebuild_exit(worker_id, instance.selector, "<template>"),
+                                          "--request-id", _fresh()])
+            refusal.exits = [pool.rebuild_exit(configured[0], instance.selector, "<template>"),
                              _exit("Remove " + worker_id, remove, "or remove it first", fill)]
             raise refusal
         return _rebuilt(instance, worker_id, getattr(args, "template", None), document,
-                        getattr(args, "reasoning_level", None), stream=stream, runner=runner)
+                        getattr(args, "reasoning_level", None), getattr(args, "checkout", None), stream=stream,
+                        runner=runner)
     settings = instance.settings()
     writes = {}
     if args.worker and getattr(args, "reasoning_level", None) is not None:
         # 05Q: a precomposed worker already names its level (or none).
-        raise PoolRefusal("--reasoning-level composes a worker, and --worker " + args.worker + " is already composed "
-                          "with its own level (or none). To add it as composed, run "
-                          + _as_composed_line(worker_id, instance.selector, args.worker,
-                                              getattr(args, "template", None) or "<template>")
-                          + ". To change its level, " + _no_compose_line(args.worker, "--reasoning-level "
-                                                                           + shlex.quote(args.reasoning_level))
-                          + ", then run that add-worker command. Nothing was changed.")
+        raise _refusal("--reasoning-level composes a worker, and --worker " + args.worker + " is already composed "
+                       "with its own level (or none). To add it as composed, run the command below. To change its level, "
+                       + _no_compose_line(args.worker, "--reasoning-level " + shlex.quote(args.reasoning_level))
+                       + ", then run that add-worker command.",
+                       ("add", pool.add_worker_words(None, instance.selector, getattr(args, "template", None)
+                                                     or "<template>", worker_id=worker_id, document=args.worker),
+                        "add it as composed"))
     if args.worker:
         worker = pool.read_worker(args.worker)
         if worker["worker_id"] != worker_id:
@@ -563,8 +580,8 @@ def _add_worker(instance, worker_id, args, *, stream, runner=None):
                                   "--template " + args.template + "`, or add it as composed (the command below). "
                                   "Nothing was changed.")
             from baton_v12.worker_manager.integration_retirement import _exit
-            argv, fill = pool.template(["pool", "add-worker", worker_id, "--instance", instance.selector, "--request-id",
-                                        "<new-uuid>", "--worker", args.worker, "--template", templates.short_name(composed)])
+            argv, fill = pool.template(pool.add_worker_words(None, instance.selector, composed, worker_id=worker_id,
+                                                             document=args.worker))
             refusal.exits = [_exit("Add " + worker_id + " as composed", argv, "add it for the template it was composed for", fill)]
             raise refusal
     else:
@@ -585,8 +602,8 @@ def _add_worker(instance, worker_id, args, *, stream, runner=None):
     if selected.get("requested_model"):
         untiered = _catalogued(selected["requested_model"], instance, selected.get("provider"),
                                selected.get("reasoning_level"),
-                               again=_as_composed_line(worker_id, instance.selector, args.worker,
-                                                       templates.short_name(pool.composed_for(worker)))
+                               again=pool.add_worker_words(None, instance.selector, pool.composed_for(worker),
+                                                           worker_id=worker_id, document=args.worker)
                                if args.worker else None)
     amended = dict(document, workers=list(bootstrap.workers_of(document)) + [worker],
                    pool_generation=int(document.get("pool_generation") or 1) + 1)
@@ -618,17 +635,28 @@ def _add_worker(instance, worker_id, args, *, stream, runner=None):
     return 0
 
 
-def _rebuilt(instance, worker_id, template, document, level=None, *, stream, runner=None):
+def _rebuilt(instance, worker_id, template, document, level=None, checkout=None, *, stream, runner=None):
     """07U: `pool add-worker W --template T` on a configured worker W recomposes it IN PLACE for T from the
     selections its own document records (`pool.recorded_composition`: network, image, verifier layout, participant,
     account, model and level, record, task, policy). Its entry keeps its place and participant, so the instance's
     native handoff routing and everything else that names it are unchanged. `level` (--reasoning-level) is the one
-    selection a rebuild may name: a worker composed before levels existed records none (05Q)."""
+    selection a rebuild may name: a worker composed before levels existed records none (05Q). 080 (review r3 G2):
+    its record is read again, like a fresh add's -- the instance's own from the instance, a repository record from
+    the `checkout` the rebuild names (required: no old digest is copied)."""
     from baton_v12.job_manager import templates
     from tools import pool
     workers = list(bootstrap.workers_of(document))
     at = next(index for index, one in enumerate(workers) if type(one) is dict and one.get("worker_id") == worker_id)
     composing = pool.recorded_composition(workers[at])
+    if pool.repository_bound(workers[at]) != (checkout is not None):
+        refusal = PoolRefusal(
+            "worker " + repr(worker_id) + "'s record " + str(composing["record_path"]) + (
+                " is a repository's, read again from the checkout its rebuild names: add --checkout"
+                if checkout is None else " is this instance's own, read again from the instance: drop --checkout")
+            + " (the command below). Nothing was changed.")
+        refusal.exits = [pool.rebuild_exit(workers[at], instance.selector, template or "<template>")]
+        raise refusal
+    composing["checkout"] = checkout or str(instance.destination)
     if level is not None:
         composing["provider_selection"] = dict(composing["provider_selection"] or {}, reasoning_level=level)
     worker = pool.composed(instance.deployment(), **composing, template_version=template)["worker"]
@@ -762,10 +790,9 @@ def _onto(worker, place, body):
 
 
 def _first_worker(instance):
+    from tools import pool
     return _refusal("this instance has no default verification yet: its first worker writes it from --verification.",
-                    ("fix", ["pool", "add-worker", "<worker-id>", "--instance", instance.selector, "--request-id",
-                             "<new-uuid>", "--role", "implementation", "--account", "<account>", "--model", "<model>",
-                             "--reasoning-level", "<level>", "--reported-identity", "<identity>", "--images", "<dir>",
+                    ("fix", [*pool.add_worker_words("implementation", instance.selector), "--images", "<dir>",
                              "--network", "<network>", "--workspace-group", "<group>", "--verification",
                              "git diff --check"], "add the first worker, naming its verification"))
 
@@ -809,9 +836,10 @@ def _set_verification(instance, verification, *, stream, runner=None):
         words = shlex.split(verification)
     except ValueError as failure:
         words, verification = None, verification + " (" + str(failure) + ")"
-    if not words:
-        raise _refusal("CMD names a command, as one string split like a shell line; this is " + repr(verification)
-                       + ".", ("fix", _set_words(instance, "git diff --check"), "set a command (this one needs only "
+    if not words or not all(words):
+        # 07Z: an empty word too (CMD `''`): a task's verification is non-empty words (`job_task.compose_task`).
+        raise _refusal("CMD names a command, as one string split like a shell line, each word non-empty; this is "
+                       + repr(verification) + ".", ("fix", _set_words(instance, "git diff --check"), "set a command (this one needs only "
                                                                                  "git)"))
     place, raw, task, settled = _default_task(instance)
     if raw is None:
@@ -867,6 +895,71 @@ def _set_verification(instance, verification, *, stream, runner=None):
     return 0
 
 
+# -- 07V: the instance's candidate cap ---------------------------------------
+#
+# Owner ruling 2026-12-19: the implementer's candidate (`proposal`) cap is ONE instance setting, `candidate_cap` in
+# the pool settings, set by `pool set-candidate-cap`. It is read when a Job's manifest is composed (`job create`,
+# a parked Job's first scheduling): the Job declares it where it is larger than its template's own
+# (`role_contract.job_candidate_cap`), keeps it, and its replacement Runs inherit it with the rest of its frozen
+# inputs. Workers keep declaring their template's exact outputs and serve every Job, whatever cap it carries.
+CANDIDATE_CAP = "candidate_cap"
+
+
+def candidate_cap_of(destination):
+    """The instance's candidate-cap setting, or None (each Job takes its template's own)."""
+    return settings_of(destination).get(CANDIDATE_CAP)
+
+
+def _cap_words(instance, size):
+    return ["pool", "set-candidate-cap", "--instance", instance.selector, str(size)]
+
+
+def _cap_range():
+    """(smallest, largest) SIZE: the smallest template's own cap, and what manager custody copies at most."""
+    from baton_v12.job_manager import role_contract
+    from baton_v12.worker_manager import workspaces
+    return role_contract.MAX_OUTPUT_BYTES, workspaces.MAX_BYTES
+
+
+def _cap_said(instance, cap):
+    """THE ONE RENDERING of the setting (`show_candidate_cap`, `set_candidate_cap`): which templates' Jobs take it and
+    which keep their own (`role_contract.job_candidate_cap`), and when a Job takes it."""
+    from baton_v12.job_manager import role_contract, templates
+    raised, kept = [], []
+    for version in sorted(templates.TEMPLATES):
+        (raised if role_contract.job_candidate_cap(cap, version) else kept).append(
+            templates.short_name(version) + " " + str(role_contract.template_candidate_cap(version)) + " bytes")
+    if cap is None:
+        return "candidate-cap not set: each Job takes its template's own (" + ", ".join(kept) + ")"
+    return ("candidate-cap " + str(cap) + " bytes for Jobs on " + (", ".join(one.split(" ")[0] for one in raised)
+            or "no template") + ("; " + ", ".join(kept) + " keep their own" if kept else "") + ". A Job takes the "
+            "cap in force when it is first scheduled (a parked Job when it is scheduled) and keeps it, for each of "
+            "its replacement Runs too (" + str(instance.config / SETTINGS) + ")")
+
+
+def show_candidate_cap(selector, *, stream):
+    """`pool set-candidate-cap --instance I` with no SIZE: the current setting, read-only."""
+    instance = Instance(selector)
+    print(_cap_said(instance, candidate_cap_of(instance.destination)), file=stream)
+    return 0
+
+
+def set_candidate_cap(selector, size, *, stream):
+    instance = Instance(selector)
+    low, high = _cap_range()
+    if not low <= size <= high:
+        raise _refusal("SIZE is the candidate cap in bytes, from " + str(low) + " up to " + str(high) + " (what the "
+                       "manager copies of one output at most); this is " + str(size) + ".",
+                       ("fix", _cap_words(instance, min(max(size, low), high)), "set a cap in range"))
+    if candidate_cap_of(instance.destination) == size:
+        print("candidate-cap " + str(size) + " bytes is already this instance's; unchanged", file=stream)
+        return 0
+    instance.stopped("set-candidate-cap")
+    instance.keep_settings(dict(instance.settings(), **{CANDIDATE_CAP: size}))
+    print(_cap_said(instance, size), file=stream)
+    return 0
+
+
 def _identity_text(worker, notes, instance, catalog, faults):
     """05C (SCH-3b): `  vendor/family/model` from the instance's model catalog,
     or a note that the worker's model is unknown (ranked as the same as any
@@ -892,7 +985,7 @@ def _identity_text(worker, notes, instance, catalog, faults):
     except model_catalog.CatalogRefusal as refusal:
         faults.append("worker " + worker["worker_id"] + ": " + str(refusal))
         return "  identity refused"
-    refresh = "run " + _line("pool", "refresh", "--instance", shlex.quote(instance.selector)) + " and restart the stack"
+    refresh = "run " + _line("pool", "refresh", "--instance", instance.selector) + " and restart the stack"
     shown = model_catalog.pair(provider, model, level, catalog)
     if entry is None:
         if model:
@@ -945,7 +1038,7 @@ def _tier_note(workers, catalog, instance=None):
             unknown.setdefault(worker.get("role"), []).append(worker["worker_id"])
     start = model_catalog.start_tier(catalog)
     overlay = model_catalog.overlay_path(instance.destination) if instance else model_catalog.overlay_place()
-    refresh = _line("pool", "refresh", "--instance", shlex.quote(instance.selector)) if instance else model_catalog.refresh_line()
+    refresh = _line("pool", "refresh", "--instance", instance.selector) if instance else model_catalog.refresh_line()
     notes, faults = [], []
     implementation = sorted(set(tiers.get("implementation") or []))
     if not implementation and untiered.get("implementation"):
@@ -1032,7 +1125,7 @@ def check_instance(selector, *, stream):
             faults.append("workers " + ", ".join(named) + " share participant " + str(participant)
                           + "; review is independent only across participants: remove one with "
                           + _line("pool", "remove-worker", named[-1], "--instance", instance.selector,
-                                  "--request-id", "<new-uuid>"))
+                                  "--request-id", _fresh()))
     accounts = account_command.Context(instance.selector)
     registered = accounts.registered()
     for worker in workers:
@@ -1047,7 +1140,7 @@ def check_instance(selector, *, stream):
             faults.append("worker " + worker["worker_id"] + " delivers account " + str(name) + ", which is not "
                           "registered with this instance; fix: " + _line(
                               "account", "add", str(name), "--instance", instance.selector, "--request-id",
-                              "<new-uuid>"))
+                              _fresh()))
     from baton_v12.job_manager import model_catalog
     try:
         catalog = model_catalog.for_instance(instance.destination)
@@ -1057,6 +1150,9 @@ def check_instance(selector, *, stream):
     stale = _stale_generation(instance)
     if stale:
         faults.append(stale + "; fix: " + _line("pool", "refresh", "--instance", instance.selector))
+    from tools import worker_image_upgrade
+    faults.extend(worker_image_upgrade.unapplied(instance.selector, instance.destination,
+                                                 instance.places["deployment"]))
     notes = []
     for worker in workers:
         print("worker    %-24s %-14s %s%s" % (worker["worker_id"], worker.get("role"), worker.get("participant"),

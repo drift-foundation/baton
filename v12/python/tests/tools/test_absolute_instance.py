@@ -320,7 +320,7 @@ class AbsoluteInstance(unittest.TestCase):
             'job record cite', 'job record verify', 'attempt logs locators', 'attempt logs read', 'attempt logs follow',
             'view', 'admin writer-preflight', 'run credential-recovery-withdraw', 'run review-uncertainty-items',
             'scheduler serve', 'admin recovery-check', 'attempt diagnostics']))
-        self.assertEqual(len(checked), 123)  # 07D: + job end-host-run; 07H: + job complete-run; 07Y: + pool set-verification
+        self.assertEqual(len(checked), 126)  # 07D: + job end-host-run; 07H: + job complete-run; 07Y: + pool set-verification; 06C: + job export, job load; 07V: + pool set-candidate-cap
         for must in ('account list', 'pool check', 'job status', 'status', 'instance start', 'admin run-store show', 'job end-host-run',
                      'pool set-verification'):
             self.assertIn(must, checked)
@@ -403,6 +403,10 @@ class AbsoluteInstance(unittest.TestCase):
         broker = Path(self.cwd, 'broker')
         broker.mkdir(mode=0o700)
         self.enterContext(mock.patch.dict(os.environ, {'BATON_BROKER_ROOT': str(broker)}))
+        # 07Z: a printed retry carries a fresh request id each run (`command_line.fresh_request_id`); one fixed id
+        # here, so the two runs compare exactly in everything else.
+        from baton_v12 import command_line
+        self.enterContext(mock.patch.object(command_line, 'fresh_request_id', return_value='00000000-0000-4000-8000-000000000142'))
         for argv in (['pool', 'check', '--instance'], ['account', 'list', '--instance']):
             results = []
             for selector in (self.selector, typed):

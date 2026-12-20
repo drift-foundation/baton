@@ -776,7 +776,9 @@ CONTRACTS = {
                               "source", "scope", "acceptance", "overrides",
                               "rules", "execution_limits", "derivation",
                               "work", "binding", "stages", "servable",
-                              "recorded_at"), ("control", "display_name", "project_binding", "verification_profile")),
+                              "recorded_at"), ("control", "display_name", "project_binding", "verification_profile",
+                                               # 081: the argv the Job's own task carries (`creation.task_verification`).
+                                               "verification")),
     "stage.act": (("stage_id", "job_id", "kind", "episode", "act",
                    "operation_id", "offer_id", "attempt_id", "work_id"), ()),
     "stage.receipt": (("stage_id", "episode", "act", "operation_id", "state",
@@ -914,7 +916,9 @@ CONTRACTS = {
                     "policy_digest", "test_scope", "terminal_policy",
                     "execution_limits", "stages"), ("cancellation",
                                                     "control", "created_at", "mode", "lifecycle", "budget", "closed_at",
-                                                    "integration", "integration_declined", "display_name", "project_binding", "archived", "archive_receipt", "control_mode", "manual_takeover", "owner_closure", "successful_done", "work_dependencies", "verification_profile", "superseded", "host", "review_rounds", "correction_hold", "superseded_attempts", "cost_tier", "fit")),
+                                                    "integration", "integration_declined", "display_name", "project_binding", "archived", "archive_receipt", "control_mode", "manual_takeover", "owner_closure", "successful_done", "work_dependencies", "verification_profile", "superseded", "host", "review_rounds", "correction_hold", "superseded_attempts", "cost_tier", "fit",
+                                                    # 081: the argv the Job's own task carries (`creation.job_verification_of`).
+                                                    "verification")),
     # W385263 / M386422 added the OPTIONAL `integration` member: the owner's
     # integration receipt (`job_integration.record`), present only once it is
     # recorded. Optional and additive, so a reader that ignores it is unchanged.

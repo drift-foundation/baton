@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -142,5 +143,6 @@ class ReleaseTarballInstall(packaging.Fixture):
         shutil.rmtree(self.unpacked / release.WORKER_CONTEXT)
         done = self.install("--request-id", str(uuid.uuid4()), "--state", str(self.state))
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-        self.assertIn("--context <release>/worker-context", done.stderr)
+        # 07Z: the printed template quotes its placeholder as one shell word.
+        self.assertIn("--context " + shlex.quote("<release>/worker-context"), done.stderr)
         self.assertEqual(self.engine_calls(), [])
