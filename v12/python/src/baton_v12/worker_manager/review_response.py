@@ -6,14 +6,14 @@ from contextlib import ExitStack
 from urllib.parse import unquote, urlsplit
 
 from .. import worker_response
-from ..contracts import ContractRefusal, digest, digest_of_bytes
+from ..contracts import ContractRefusal, digest, digest_of_bytes, errors
 from . import manifests, output, review_cycles, failure_cause
 
 DOCUMENT = 'implementation-response.json'
 
 
 def refuse(reason):
-    raise ContractRefusal('refused', 'precondition', 'review response evidence: ' + reason
+    errors.refuse('review response evidence: ' + reason
         + '; fix: restore the named digest from backup to its recorded custody locator and retry. '
           'If the original evidence cannot be recovered, select a fresh implementation with '
           '`baton-v12-stack run start-phase RUN --phase implementation --request-id NEW-ID` '

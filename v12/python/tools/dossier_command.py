@@ -250,15 +250,6 @@ def _contained_open(root, reference):
                 pass
 
 
-def _say(value):
-    print(json.dumps(value, indent=2, sort_keys=True))
-
-
-def _refused(message):
-    command_errors.diagnostic("refused: " + message, file=sys.stderr)
-    return 2
-
-
 def _authority(taken, *, writable):
     """Open the named authority, read-only unless an act needs otherwise.
 
@@ -284,7 +275,7 @@ def _instance(path):
 
 def _bind(taken):
     with _authority(taken, writable=True) as authority:
-        _say(authority.bind_dossier(taken.work, taken.locator,
+        command_errors.say(authority.bind_dossier(taken.work, taken.locator,
                                     operation_id=taken.operation_id))
     return 0
 
@@ -302,7 +293,7 @@ def _read(taken):
             held = authority.dossier_work(taken.locator)
         else:
             held = authority.dossier_of(taken.work)
-        _say({"authority_uuid": authority.authority_uuid, "dossier": held,
+        command_errors.say({"authority_uuid": authority.authority_uuid, "dossier": held,
               "evidence": (authority.dossier_evidence(held["work_id"])
                            if held is not None else [])})
     return 0
@@ -323,16 +314,16 @@ def _cite(taken):
     check_evidence_reference(taken.reference)
     state, digest, held = _contained_read(taken.root, taken.reference)
     if state != EVIDENCE_PRESENT:
-        return _refused(
+        return command_errors.refused(
             f"{taken.reference!r} resolves under {taken.root!r} as "
             f"{state!r}, so there is nothing citable there; a dossier records "
             f"evidence that exists as a contained regular file, and bytes "
-            f"reached through a symbolic link are not under this root")
+            f"reached through a symbolic link are not under this root", code=2)
     with _authority(taken, writable=True) as authority:
         said = authority.record_dossier_evidence(
             taken.work, taken.reference, digest,
             operation_id=taken.operation_id)
-    _say(dict(said, bytes=held, root=os.path.abspath(taken.root)))
+    command_errors.say(dict(said, bytes=held, root=os.path.abspath(taken.root)))
     return 0
 
 
@@ -354,9 +345,9 @@ def _verify(taken):
     with _authority(taken, writable=False) as authority:
         held = authority.dossier_of(taken.work)
         if held is None:
-            return _refused(
+            return command_errors.refused(
                 f"Job {taken.work!r} has no canonical dossier in this "
-                f"authority, so there is no evidence to verify")
+                f"authority, so there is no evidence to verify", code=2)
         cited = authority.dossier_evidence(held["work_id"])
         # THE AUTHORITY'S OWN IDENTITY, asked of the authority rather than
         # sliced off a Work id, which merely LOOKS like a UUID.
@@ -380,17 +371,17 @@ def _verify(taken):
               "locator": held["locator"], "root": taken.root,
               "cited": len(findings), "intact": len(intact),
               "evidence": findings}
-    _say(answer)
+    command_errors.say(answer)
     if not findings:
-        return _refused(
+        return command_errors.refused(
             f"dossier {held['locator']!r} cites no evidence, so its evidence "
-            f"cannot be reported intact")
+            f"cannot be reported intact", code=2)
     if len(intact) != len(findings):
-        return _refused(
+        return command_errors.refused(
             f"dossier {held['locator']!r} cites {len(findings)} pieces of "
             f"evidence and {len(findings) - len(intact)} did not resolve "
             f"intact under {taken.root!r}; the states above say which and why, "
-            f"and nothing was changed")
+            f"and nothing was changed", code=2)
     return 0
 
 
@@ -526,8 +517,8 @@ def _manifest(taken):
     try:
         instance = _instance(taken.instance)
     except (OSError, ValueError) as failure:
-        return _refused(f"{taken.instance!r} did not read as an instance "
-                        f"document: {type(failure).__name__}: {failure}")
+        return command_errors.refused(f"{taken.instance!r} did not read as an instance "
+                        f"document: {type(failure).__name__}: {failure}", code=2)
     # THE REAL VALIDATOR, not a hand-rolled subset. Review 2026-10-18T09-04-00Z
     # P1: this checked schema, UUID and destination itself and then looked for
     # an `authority_store` MEMBER -- which `tools.instance.emit` does not emit.
@@ -537,10 +528,10 @@ def _manifest(taken):
     
     wrong = instance_contract.malformed(instance, taken.instance)
     if wrong:
-        return _refused(
+        return command_errors.refused(
             f"{taken.instance!r} is not a supported instance selector: "
             f"{wrong}. A recovery set is derived from the instance contract, "
-            f"not from a document that merely resembles one")
+            f"not from a document that merely resembles one", code=2)
     # AND THE STORES COME FROM THE LAYOUT, which is the contract's own answer
     # to where they live -- "derived, never configured twice". The authority
     # store has no selector member precisely because the layout owns it.
@@ -554,11 +545,11 @@ def _manifest(taken):
             faults.append(f"the selector's {name} is {declared[name]!r} and "
                           f"its destination derives {places[name]!r}")
     if faults:
-        return _refused(
+        return command_errors.refused(
             f"{taken.instance!r} describes a different deployment than its own "
             f"destination: " + "; ".join(faults) + ". Every path an instance "
             f"owns is derived from that destination, so one that disagrees is "
-            f"not this instance's recovery set")
+            f"not this instance's recovery set", code=2)
     # THE STORE'S OWN IDENTITY IS READ FIRST, and the order is a correction
     # rather than a preference. A `mode=ro` connection to a WAL database
     # CREATES the shared-memory sidecar when the directory allows it -- W316915
@@ -666,22 +657,22 @@ def _manifest(taken):
                          "are operator acts, and Slawomir owns production "
                          "backup and restore"),
     }
-    _say(answer)
+    command_errors.say(answer)
     if missing:
-        return _refused(
+        return command_errors.refused(
             "this instance is missing recovery-set members "
             + ", ".join(sorted(missing))
-            + "; a partial set is not a recoverable deployment")
+            + "; a partial set is not a recoverable deployment", code=2)
     held = answer["stored_identity"] or {}
     if held.get("store_kind") != AUTHORITY_STORE_KIND \
             or held.get("authority_uuid") != instance["authority_uuid"]:
-        return _refused(
+        return command_errors.refused(
             f"the authority store's own metadata says kind "
             f"{held.get('store_kind')!r} and UUID "
             f"{held.get('authority_uuid')!r}, which is not this instance's "
             f"{AUTHORITY_STORE_KIND!r}/{instance['authority_uuid']!r}; a set "
             f"whose store is not the instance's own store is not its recovery "
-            f"set")
+            f"set", code=2)
     return 0
 
 
@@ -726,12 +717,12 @@ def _check(taken):
         with open(taken.manifest, "r", encoding="utf-8") as handle:
             manifest = json.load(handle)
     except (OSError, ValueError) as failure:
-        return _refused(f"{taken.manifest!r} did not read as a recovery set: "
-                        f"{type(failure).__name__}: {failure}")
+        return command_errors.refused(f"{taken.manifest!r} did not read as a recovery set: "
+                        f"{type(failure).__name__}: {failure}", code=2)
     if not isinstance(manifest, dict) \
             or manifest.get("schema") != RECOVERY_SCHEMA:
-        return _refused(
-            f"{taken.manifest!r} is not a {RECOVERY_SCHEMA} document")
+        return command_errors.refused(
+            f"{taken.manifest!r} is not a {RECOVERY_SCHEMA} document", code=2)
     faults, writers = [], []
     required = list(manifest.get("required_members") or STORES)
     if sorted(required) != sorted(STORES):
@@ -1055,7 +1046,7 @@ def _check(taken):
               "operator_must_account_for_writers": True,
               "writable_admission": "refused"}
     if answer["faults"] or writers or not compatible:
-        _say(answer)
+        command_errors.say(answer)
         why = []
         if answer["faults"]:
             why.append("recovery-set portions " + ", ".join(answer["faults"])
@@ -1069,9 +1060,9 @@ def _check(taken):
                 f"{(stored or {}).get('schema_version')!r} and this build "
                 f"speaks {_authority_schema_version()}, and this authority "
                 f"does not migrate in either direction")
-        return _refused(
+        return command_errors.refused(
             "; ".join(why) + ". No writable admission is possible, nothing "
-            "was changed, and no hold was cleared")
+            "was changed, and no hold was cleared", code=2)
     # NOT AN ADMISSION, AND NOT A CESSATION FINDING. Review P1: fixture or
     # destination deletion is not proof that a runtime stopped, so this says
     # what these checks did and leaves the accounting where it belongs.
@@ -1080,7 +1071,7 @@ def _check(taken):
         "establish that the previous instance stopped: admitting this set "
         "writably requires the operator to positively account for every "
         "runtime and launch of it, and no absence of a directory proves that")
-    _say(answer)
+    command_errors.say(answer)
     return 0
 
 
@@ -1121,7 +1112,7 @@ def main(argv=None, *, prog=None, verb=None):
         _recovery_verbs(verbs)
     taken = parser.parse_args(argv)
     if taken.verb == "read" and (taken.work is None) == (taken.locator is None):
-        return _refused("read names exactly one of --work or --locator")
+        return command_errors.refused("read names exactly one of --work or --locator", code=2)
     from baton_v12.authority.errors import Refusal
 
     try:
@@ -1129,9 +1120,9 @@ def main(argv=None, *, prog=None, verb=None):
     except Refusal as refusal:
         # THE AUTHORITY'S OWN SENTENCE, not a traceback. Every refusal this
         # command can reach is a contract answer an operator is meant to read.
-        return _refused(str(refusal))
+        return command_errors.refused(str(refusal), code=2)
     except OSError as failure:
-        return _refused(f"{type(failure).__name__}: {failure}")
+        return command_errors.refused(f"{type(failure).__name__}: {failure}", code=2)
 
 
 def _record_verbs(verbs, store_operands):

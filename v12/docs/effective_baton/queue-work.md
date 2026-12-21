@@ -24,3 +24,5 @@ baton-v12-stack job schedule J --instance I --template implementation-review/4 -
 - `--request-file` keeps the original operands. If the manager replies `pending`, run the same command with the same file to collect the receipt.
 
 You can schedule while workers are occupied. Baton can assign the eligible phase when capacity becomes available. `baton-v12-stack job schedule --help` lists the remaining operands (verification command, labels, profiles).
+
+Put the detailed brief in the objective (up to 32 KiB) and keep each criterion to one line; a longer brief goes into a committed repository file the objective names. See [write a Job](write-a-job.md).

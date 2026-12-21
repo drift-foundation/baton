@@ -40,8 +40,8 @@ the line or any clock.
 
 import json
 
-from ..contracts import ContractRefusal
-from ..contracts.errors import name_value
+from .. import command_line
+from ..contracts.errors import name_value, refuse as _refuse
 from ..records import read_rows
 from ..worker_manager import boundaries
 from .store import job_signature
@@ -49,7 +49,7 @@ from .store import job_signature
 __all__ = ["KIND", "REASONS", "EXHAUSTED", "IDENTICAL", "GATE_STATE",
            "operation_id", "record", "hold_exhausted", "hold_identical",
            "identical_to_rejected", "holds_of", "current", "current_in",
-           "refuse_held", "require_unheld", "commands", "message"]
+           "refuse_held", "require_unheld", "exits", "commands", "message"]
 
 KIND = "run.correction-hold"
 EXHAUSTED = "allowance-exhausted"
@@ -58,10 +58,6 @@ REASONS = (EXHAUSTED, IDENTICAL)
 # The dependency-gate state a held stage shows; `projection.gates_of`.
 GATE_STATE = "correction-hold"
 SCHEMA = "baton.v12.correction-hold/1"
-
-
-def _refuse(message, *, category="refused", code="precondition"):
-    raise ContractRefusal(category, code, message)
 
 
 def operation_id(job_id, checkpoint_id):
@@ -313,21 +309,27 @@ def require_unheld(store, job_id, what):
         _refuse(f"{what} is not admitted: " + message(held))
 
 
-def commands(held, *, instance="<instance>"):
-    """The owner's exact installed commands for one hold, as (label, line)."""
+def exits(held, *, instance="<instance>"):
+    """The owner's three exits for one hold, as (label, words): each the exact words of an installed command, whose
+    printed line `commands` renders (`command_line.text`) and whose argv a refusal carries as data (08W).
+
+    The continue starts the held producer stage the record binds (its `bound` stage identity, `documents.stage_id`),
+    never a fixed stage name."""
     run = held["job_id"]
+    phase = held["bound"]["implementation"]["stage_id"].removeprefix(f"{run}/")
     job = held.get("work_id") or "<job>"
-    prefix = "baton-v12-stack "
     return [
         ("continue one more round",
-         prefix + f"run start-phase {run} --instance {instance} --phase "
-         f"implementation --request-id <fresh-uuid> --body <guidance>"),
+         ["run", "start-phase", run, "--instance", instance, "--phase", phase, "--request-id", "<fresh-uuid>", "--body", "<guidance>"]),
         ("revise the direction (then continue as above)",
-         prefix + f"run thread ruling {run} --instance {instance} --body "
-         f"<revised direction> --request-id <fresh-uuid>"),
-        ("cancel",
-         prefix + f"job cancel {job} --instance {instance} --reason <reason>"),
+         ["run", "thread", "ruling", run, "--instance", instance, "--body", "<revised direction>", "--request-id", "<fresh-uuid>"]),
+        ("cancel", ["job", "cancel", job, "--run", run, "--instance", instance, "--reason", "<reason>"]),
     ]
+
+
+def commands(held, *, instance="<instance>"):
+    """The owner's exact installed commands for one hold, as (label, line): `exits` rendered."""
+    return [(label, command_line.text(words)) for label, words in exits(held, instance=instance)]
 
 
 def message(held, *, instance="<instance>"):

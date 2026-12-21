@@ -27,14 +27,10 @@ closed Work.
 # The structural bounds live with the canonicalizer, because BOTH public doors
 # have to enforce them and only one of them used to.
 from .canonical import MAX_DEPTH, MAX_MEMBERS, MAX_SAFE_INTEGER
-from .errors import (ContractRefusal, counted_sample_of, label_of,
-                     name_value)
+from .errors import counted_sample_of, label_of, name_value
+from .errors import refuse_schema as _refuse
 
 __all__ = ["own", "own_record", "MAX_DEPTH", "MAX_MEMBERS"]
-
-def _refuse(message):
-    raise ContractRefusal("integrity", "schema", message)
-
 
 def own(value, *, what="operand"):
     """Take a FRESH built-in copy of an exact built-in JSON value.

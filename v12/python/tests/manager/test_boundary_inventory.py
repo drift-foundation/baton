@@ -1841,7 +1841,7 @@ _DUPLICATE_COLUMN_CHECKS = {
         "sha256:ec4f2987efc7ee3e5cd342dd2691a66b2f45d4559872f8d7272ade353e774f83",
         "sha256:82f4d9b3ae3b9f6c3fb574022a0cde25607dec2ac8c230190018b44672e3d303"),
 }
-_DUPLICATE_COLUMN_RULE = "sha256:58cd8a456eccd398647c36292ba22a74fafaeb7ec8ae387b4171684d819a3a60"
+_DUPLICATE_COLUMN_RULE = "sha256:b6d91d8eb21e62bcdabaa7c90a0d5e66cef6b1fd2af3486c959797b4ad04feb7"  # 08Q F13c: `_refuse` now imported from contracts.errors (refuse_schema); same pair
 
 
 def _column_check_sources():
@@ -4991,6 +4991,10 @@ STAGE_C_STATED = {
     **{("caller", f"exchange.py:{site}", "operation"): "inline closed set: `operation not in OPERATIONS -> _refuse`" for site in ("state_document", "worker_operation_id")},
 
     # -- failure_cause -----------------------------------------------------------------
+    ("caller", "failure_cause.py:retained_patch", "attempt_id"):
+        "`output.frozen_output_of` validates the attempt id and `_retained_binding` binds the measured custody entry (Job 086)",
+    ("caller", "failure_cause.py:provider_exit_text", "value"):
+        "inline type and range check: anything but a non-bool int naming a signal exit answers None (Job 086)",
     ("caller", "failure_cause.py:retained_cause_of", "attempt_id"):
         "`output.frozen_output_of` validates the attempt id and reads the exact sealed output before `_retained_declaration` checks its binding",
     ("caller", "failure_cause.py:raw_logs_of", "attempt_id"):

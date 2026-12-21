@@ -75,6 +75,7 @@ the storage or privilege model.
 """
 
 from contextlib import contextmanager
+import functools
 import hashlib
 import json
 import os
@@ -82,7 +83,8 @@ import re
 import stat
 
 from ..contracts import ContractRefusal, check_no_durable_secret
-from ..contracts.errors import label_of, name_value
+from ..contracts.errors import label_of, name_value, refuse_schema
+from .. import durable
 from . import boundaries, workspaces
 
 __all__ = ["SOURCE_NAME", "SOURCE_TARGET", "WORKSPACE_TARGET",
@@ -286,8 +288,7 @@ MAX_WORKSPACE_BYTES = workspaces.MAX_BYTES
 _MINT = object()
 
 
-def _refuse(message, code="path"):
-    raise ContractRefusal("integrity", code, message)
+_refuse = functools.partial(refuse_schema, code="path")
 
 
 def _denied(message):
@@ -1489,6 +1490,8 @@ def _retire_delivered(root, primary, found, payload, proof):
             layout_directory(POLICY_LAYOUTS, parent=primary, optional=True) as alternates:
         if alternates is not None:
             for name in sorted(os.listdir(alternates)):
+                if durable.is_staging(name):
+                    continue  # a staged layout a process death stranded: never delivered
                 raw = _delivered_layout(name, alternates)
                 if raw is not None:
                     moves.append((name, alternates, raw))
@@ -1513,44 +1516,32 @@ def _retire_delivered(root, primary, found, payload, proof):
         handle = os.open(RETIREMENT_JOURNAL, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC,
                          0o600, dir_fd=destination)
         try:
-            os.write(handle, line)
+            durable.write_whole(handle, line)
             os.fsync(handle)
         finally:
             os.close(handle)
         for name, directory, target, retained in replaced:
             if retained:
                 os.unlink(name, dir_fd=directory)
+                durable.sync_directory(directory)
             else:
-                os.rename(name, target, src_dir_fd=directory, dst_dir_fd=destination)
-            os.fsync(directory)
-        os.fsync(destination)
+                durable.move(name, target, source_directory=directory, target_directory=destination)
+        durable.sync_directory(destination)
     return record
 
 
 def _write_layout(place, payload, directory):
-    """EXCLUSIVE CREATION, NO-FOLLOW, AND CREATED UNREADABLE, then made
+    """EXCLUSIVE AND ATOMIC (`durable.create`: staged, synced, linked, so a
+    crash never leaves a partial document under its name), CREATED UNREADABLE, then made
     readable on the DESCRIPTOR this function wrote -- `launch.materialize`'s
     rule and its reason: a creation mode is filtered by the umask, so a
     manager under the ordinary service umask 077 would author a document the
     container's execution identity cannot read, and `fchmod` after the last
     byte means the document becomes readable exactly when it becomes whole.
     """
-    handle = os.open(place,
-                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                     0o000, dir_fd=directory)
     try:
-        written = 0
-        while written < len(payload):
-            step = os.write(handle, payload[written:])
-            if type(step) is not int or step <= 0:
-                _refuse(f"writing the verifier-layout document made no "
-                        f"progress after {written} of {len(payload)} bytes; a "
-                        f"partly written document is one the worker refuses "
-                        f"and this manager believes it delivered")
-            written += step
-        os.fchmod(handle, 0o444)
-    except BaseException:
-        os.close(handle)
-        os.unlink(place, dir_fd=directory)
-        raise
-    os.close(handle)
+        durable.create(place, payload, mode=0o000, exact_mode=0o444, directory=directory)
+    except durable.NoProgress as fault:
+        _refuse(f"writing the verifier-layout document {fault.strerror}; a "
+                f"partly written document is one the worker refuses "
+                f"and this manager believes it delivered")

@@ -75,6 +75,7 @@ from ..records import read_rows
 import json
 
 from ..contracts import ContractRefusal, digest, digest_of_bytes, own
+from ..contracts.errors import refuse as _refuse
 from ..contracts.errors import name_value
 from ..worker_manager import (attempts, boundaries, frozen_output_of,
                               load_manifest)
@@ -122,10 +123,6 @@ __all__ = ["ANALYSIS_DEFINITION", "ANALYSIS_DEFINITION_BYTES",
            "declared_analysis_worker", "analysis_attempt_id",
            "triggered_ending", "check_analysis_seam",
            "settled_trigger_endings", "advance_recovery"]
-
-
-def _refuse(message, *, category="refused", code="precondition"):
-    raise ContractRefusal(category, code, message)
 
 
 def _denied(message):

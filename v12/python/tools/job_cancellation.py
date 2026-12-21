@@ -22,7 +22,7 @@ import json
 from pathlib import Path
 import sys
 
-from baton_v12.contracts import ContractRefusal
+from baton_v12.contracts.errors import refuse as _refuse
 from baton_v12.job_manager import (JobStore, cancellation,
                                    submission)
 from baton_v12.worker_manager import boundaries
@@ -33,10 +33,6 @@ from tools import instance
 # trigger (an operator request or a deadline expiry).
 SCHEMA = "baton.v12.installed-cancellation/2"
 COMMANDS = ("cancel-job", "cancel-status")
-
-
-def _refuse(message):
-    raise ContractRefusal("refused", "precondition", message)
 
 
 def _document(path):

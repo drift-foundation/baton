@@ -2269,6 +2269,8 @@ class ClaudeAgent:
                 with self._activity_lock:
                     if child.poll() is not None and self._invocation is not None:
                         self._invocation["ended_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                        # Job 086 (D44): how the direct child ended, published only once it has (143 is SIGTERM).
+                        self._invocation["exit_status"] = child.returncode
             return subprocess.CompletedProcess(argv, child.returncode, stdout, stderr)
 
     # -- the provider turn, for a workload this adapter does not own ---------

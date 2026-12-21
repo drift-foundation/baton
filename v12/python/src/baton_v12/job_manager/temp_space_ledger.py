@@ -120,6 +120,7 @@ import os
 import shlex
 
 from ..contracts import ContractRefusal
+from ..exits import exit
 from ..records import Records, read_rows
 from ..worker_manager import temp_space as sizing
 from .store import job_signature
@@ -1082,24 +1083,10 @@ AUTOMATIC_SETTLEMENT = ("no command is needed, and none ends it: the failed atte
                         "and releases the Run's worker")
 
 
-def exit_of(label, text, argv=None):
-    """05R round 4 (G3a), round 6: ONE EXIT, in the one shape every exit of
-    this instance has -- `{"label", "command", "text"}`, built by the one
-    constructor (`integration_retirement._exit`, through `sizing._exit`).
-    `command` is the complete ARGV (the words a reader runs, exactly), or
-    None for a remedy that is not a command; `text` is prose."""
-    return sizing._exit(label, text, argv)
-
-
 def line_of(exit):
     """Round 6: an exit's command as the ONE SHELL LINE every reader prints
     for it (`shlex.join` of its argv), or None when it names no command."""
     return None if exit["command"] is None else shlex.join(exit["command"])
-
-
-def with_exits(refusal, exits):
-    """The same refusal, carrying its exits as its own member (`exits`)."""
-    return sizing._with_exits(refusal, exits)
 
 
 def integration_exits(store, attempt_id):
@@ -1133,8 +1120,8 @@ def integration_exits(store, attempt_id):
             "evidence, a managed apply releases its lease and its capacity once no publication is proved")
     selector = worker_lock.selector_of(store)
     if selector is None:
-        return [exit_of("end", text + ". " + NO_INTEGRATION_EXIT)]
-    return [exit_of("end", text, [worker_lock.executable(), "attempt", "end-integration", "--attempt", attempt_id, "--instance", selector])]
+        return [exit("end", None, text + ". " + NO_INTEGRATION_EXIT)]
+    return [exit("end", [worker_lock.executable(), "attempt", "end-integration", "--attempt", attempt_id, "--instance", selector], text)]
 
 
 def integration_exit_said(exits):
@@ -1154,17 +1141,17 @@ def automatic_settlement_exits():
 def automatic_exits(text):
     """05R round 4 (G3a): the remedy NO COMMAND IS NEEDED, as an exit: the
     manager does it itself, and `text` says when."""
-    return [exit_of("automatic", text)]
+    return [exit("automatic", None, text)]
 
 
 def no_command_exits(text):
     """05R round 4 (G3a): the remedy NO SUPPORTED COMMAND EXISTS, as an exit."""
-    return [exit_of("none", text)]
+    return [exit("none", None, text)]
 
 
 def refused(category, code, message, exits):
     """05R round 4 (G3a): ONE REFUSAL WITH ITS REMEDY, as a sentence of its
-    message AND as its `exits` member (`with_exits`), so a
+    message AND as its `exits` member (`exits.attach`), so a
     refusal raised here states no remedy it does not also carry."""
     return ContractRefusal(category, code, message, exits=exits)
 
@@ -1193,12 +1180,12 @@ def rerun_exits(store, run_id, attempt_id, why=PREPARATION_FAILED):
     text = "run the Job again as a new Run: " + why
     selector, job = worker_lock.selector_of(store), account_pause.job_of_run(store, run_id)
     if selector is None:
-        return [exit_of("re-run", text + ". " + NO_RERUN_INSTANCE)]
+        return [exit("re-run", None, text + ". " + NO_RERUN_INSTANCE)]
     if job is None:
-        return [exit_of("re-run", text + ". " + NO_RERUN_JOB)]
+        return [exit("re-run", None, text + ". " + NO_RERUN_JOB)]
     request = uuid.UUID(bytes=uuid.uuid5(uuid.NAMESPACE_URL, "baton:05R:replace-run:" + attempt_id).bytes, version=4)
-    return [exit_of("re-run", text, [worker_lock.executable(), "job", "replace-run", job, "--instance", selector,
-                                            "--expect-run", run_id, "--request-id", str(request), "--reason", why])]
+    return [exit("re-run", [worker_lock.executable(), "job", "replace-run", job, "--instance", selector,
+                            "--expect-run", run_id, "--request-id", str(request), "--reason", why], text)]
 
 
 def rerun_exit_said(exits):

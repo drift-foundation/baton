@@ -42,17 +42,29 @@ def capture_work(core, owner, *, project_uuid, source, display_name, objective,
     return core._store.replay(operation_id, signature_of('work-capture', dict(operands, actor=actor)), act, at=at)
 
 
-def checked(core, owner, *, project_uuid, source, display_name, objective, labels=()):
-    """A capture's operands, checked before any transaction; labels canonical."""
+def checked(core, owner, *, project_uuid, source, display_name, objective, labels=(), carried=False):
+    """A capture's operands, checked before any transaction; labels canonical. `carried` (06C load):
+    an exported Job keeps its objective as recorded, even one past `MAX_STATEMENT` from before 08B;
+    scheduling it refuses until `job revise` shortens it."""
     _owner(core, owner)
     _uuid(project_uuid)
     _name(display_name)
     check_text(source, 'capture source')
-    check_text(objective, 'capture objective')
-    if not objective.strip():
-        raise Refusal('capture objective must be nonblank')
+    check_objective(objective, 'capture objective', bounded=not carried)
     return dict(project_uuid=project_uuid, source=source, display_name=display_name,
                 objective=objective, labels=list(canonical_label_set(labels)))
+
+
+def check_objective(objective, what, *, bounded=True):
+    """08B: a Job objective is nonblank durable text of at most `templates.MAX_STATEMENT` characters --
+    the bound its scheduled request's statement holds, so a captured or revised Job always schedules."""
+    from ..job_manager.templates import MAX_STATEMENT, statement_over
+    check_text(objective, what)
+    if not objective.strip():
+        raise Refusal(what + ' must be nonblank')
+    if bounded and len(objective) > MAX_STATEMENT:
+        raise Refusal(statement_over(len(objective), what='a Job objective'))
+    return objective
 
 
 def record(core, owner, *, work_id, project_uuid, source, display_name, objective, labels, operation_id, at,

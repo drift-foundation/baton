@@ -6,7 +6,7 @@ Old producer and retained-verification records are deliberately not widened.
 """
 import json
 
-from ..contracts import ContractRefusal, canonical, digest, own
+from ..contracts import ContractRefusal, canonical, digest, errors, own
 from . import boundaries
 
 REQUEST_SCHEMA = "baton.private-verifier-request/1"
@@ -27,7 +27,7 @@ ACCOUNTING_MEMBERS = ("required", "collected", "executed", "passed", "failed", "
 
 def refuse(message, code="precondition"):
     category = "integrity" if code in ("schema", "digest", "path") else "ambiguous" if code == "operation" else "refused"
-    raise ContractRefusal(category, code, message)
+    errors.refuse(message, category=category, code=code)
 
 
 def _closed(value, members, what):

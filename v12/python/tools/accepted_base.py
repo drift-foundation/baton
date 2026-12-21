@@ -36,8 +36,8 @@ THE THREE MEASURED CORRECTIONS (review221684), each one a probe:
   unless prior evidence -- a byte-identical intent or the committed
   operation -- says so.
 
-DURABILITY: intent and receipt writes stage, fsync the file, `os.replace`,
-and fsync the containing directory, so the durable-before-effects order is
+DURABILITY: intent and receipt writes go through `baton_v12.durable.replace`
+(stage, write whole, fsync the file, replace, fsync the directory), so the durable-before-effects order is
 real rather than named. The `accepted-bases` custody directory is 0o700.
 
     PYTHONPATH=src:. python3 -m tools.accepted_base \
@@ -51,6 +51,8 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+
+from baton_v12 import durable
 
 SCHEMA = "baton.w202663.accepted-base/1"
 RECEIPT_SCHEMA = "baton.w202663.accepted-base-receipt/1"
@@ -89,46 +91,6 @@ def _ran(store, *argv, allowed=(0,)):
         raise Refused(f"git {' '.join(argv[:2])}... exited "
                       f"{answer.returncode}: {answer.stderr.strip()[:400]}")
     return answer
-
-
-def _durable_write(place, payload):
-    """Staged, WHOLLY written, synced, replaced, and the DIRECTORY synced:
-    durable, not merely atomic naming. `os.write` may write fewer bytes
-    than asked and does not call that an error (review221748), so every
-    byte is accounted and no progress refuses."""
-    staged = place.with_suffix(".staging")
-    handle = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        written = 0
-        while written < len(payload):
-            step = os.write(handle, payload[written:])
-            if type(step) is not int or step <= 0:
-                raise Refused(f"writing {place.name} made no progress after "
-                              f"{written} of {len(payload)} bytes; a partly "
-                              f"written record must not become durable")
-            written += step
-        os.fsync(handle)
-    finally:
-        os.close(handle)
-    os.replace(staged, place)
-    _sync_directory(place.parent)
-
-
-def _durable_directory(place):
-    """A custody directory whose ENTRY is durable before anything inside it:
-    made if absent, then its PARENT synced, in creation order."""
-    made = not place.is_dir()
-    place.mkdir(mode=0o700, exist_ok=True)
-    if made:
-        _sync_directory(place.parent)
-
-
-def _sync_directory(place):
-    handle = os.open(place, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(handle)
-    finally:
-        os.close(handle)
 
 
 def _validated(document):
@@ -184,15 +146,15 @@ def _committed(root, uuid, operation_id):
 
 
 def _finalize(receipt, document, answer, operation_id, intent):
-    _durable_directory(receipt.parent)
+    durable.make_directory(receipt.parent, 0o700)
     finished = {"schema": RECEIPT_SCHEMA, "acceptance": document,
                 "authority": answer, "operation_id": operation_id,
                 "performed_at": _now()}
-    _durable_write(receipt, json.dumps(finished, indent=2, sort_keys=True)
-                   .encode("utf-8") + b"\n")
+    durable.replace(receipt, json.dumps(finished, indent=2, sort_keys=True)
+                    .encode("utf-8") + b"\n", mode=0o600)
     try:
         os.unlink(intent)
-        _sync_directory(intent.parent)
+        durable.sync_directory(intent.parent)
     except OSError:
         pass
 
@@ -331,9 +293,9 @@ def _admitted(document, root, uuid, target_git, payload, operation_id,
         # ORDER -- each new directory's PARENT is synced before anything is
         # written inside it (review221748's durability completion).
         if not resumed:
-            _durable_directory(custody)
-            _durable_directory(intent.parent)
-            _durable_write(intent, payload)
+            durable.make_directory(custody, 0o700)
+            durable.make_directory(intent.parent, 0o700)
+            durable.replace(intent, payload, mode=0o600)
 
         # The accepted objects, present in the dedicated target. Additive:
         # on any later refusal they remain as recoverable same-operation

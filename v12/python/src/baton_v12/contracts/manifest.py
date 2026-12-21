@@ -28,6 +28,7 @@ import re
 
 from .canonical import digest
 from .errors import ContractRefusal, label_of, name_value
+from .errors import refuse_schema as _refuse
 from .secrets import check_no_durable_secret
 from .validate import validate_fragment, verify_manifest_digest
 
@@ -92,10 +93,6 @@ _PATH_CHARACTERS = frozenset(
     "-._~!$&'()*+,;=:@/")
 
 _AUTHORITY_PREFIX = 8
-
-
-def _refuse(message, code="schema"):
-    raise ContractRefusal("integrity", code, message)
 
 
 def check_work_ref(work_ref, what="a Work reference"):

@@ -127,9 +127,10 @@ class TheAllowanceIsExhaustedAndTheRunHolds(HoldCase):
         for needle in ("HOLDS for the owner", "used 5 of 5 (default; rounds count this Run and its "
                        "predecessor Runs in the replacement lineage)",
                        sixth["verdict_id"], "custody/review-attempt-6/findings",
+                       # 08W: rendered from its argv (`correction_hold.exits`), placeholders quoted.
                        "baton-v12-stack run start-phase job-a --instance "
-                       "<instance> --phase implementation --request-id "
-                       "<fresh-uuid>",
+                       "'<instance>' --phase implementation --request-id "
+                       "'<fresh-uuid>'",
                        "baton-v12-stack run thread ruling job-a",
                        "baton-v12-stack job cancel "):
             self.assertIn(needle, text)

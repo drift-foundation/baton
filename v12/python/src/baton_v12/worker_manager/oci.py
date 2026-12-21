@@ -64,7 +64,8 @@ import re
 
 from ..contracts import ContractRefusal, check_no_durable_secret
 from ..contracts.pod import own
-from ..contracts.errors import name_value
+from ..contracts.errors import name_value, refuse_schema as _refuse
+from ..exits import attach, exit
 from . import (attempt_logs, boundaries, credentials, documents, exchange,
                launch, sealing, source_boundary, workspaces)
 
@@ -384,10 +385,6 @@ def _identity(identity):
                     f"not a sha256 digest; a delivery is made under an "
                     f"identity this manager can name exactly", code="digest")
     return taken
-
-
-def _refuse(message, code="schema"):
-    raise ContractRefusal("integrity", code, message)
 
 
 # W6636: the three retention dispositions, and which of them KEEP the bytes.
@@ -1119,8 +1116,7 @@ def _no_command(refusal, remedy):
     structured exit too (`[{label, command, text}]`): no supported
     command exists, so `command` is None and `text` is the
     sentence it states."""
-    from . import temp_space
-    return temp_space._with_exits(refusal, [temp_space._exit("none", remedy)])
+    return attach(refusal, [exit("none", None, remedy)])
 
 
 _SCRATCH_REMEDY = (
@@ -3563,7 +3559,7 @@ class OciAdapter:
         # (the scratch delivery's) keeps it through this exit.
         exits = getattr(refusal, "exits", None)
         if exits:
-            denied.exits = [dict(one) for one in exits]
+            attach(denied, exits)
         raise denied
 
     def _undelivered(self, labels):
@@ -4009,7 +4005,7 @@ class OciAdapter:
 
     def _volume_regions(self, mount):
         """Where one writable named volume writes on the host, or a refusal."""
-        from .answered_recovery import refuse, prospective_regions
+        from .answered_recovery import refuse, lexical_regions
         name = mount.get("Name")
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
             refuse("volume mount has no usable volume name")
@@ -4033,11 +4029,13 @@ class OciAdapter:
             refuse(f"volume {name!r} mountpoint {point!r} is not {expected!r} under the engine root")
         if mount.get("Source") not in (None, point):
             refuse(f"volume {name!r} mount source differs from its mountpoint")
-        # M386591: the engine's path is a name, not a location. The data directory,
-        # or any ancestor, may be a link, so it is walked physically like a bind
-        # source; where this operator cannot traverse the engine root, its backing
-        # is unknown and recovery holds.
-        return prospective_regions(point)
+        # M386591 walked this path physically and held recovery wherever the
+        # engine root was untraversable (root:710 /srv/docker-data, finding D45).
+        # Owner ruling 2026-12-20, "we trust Docker": a plain local volume at its
+        # engine-managed <root>/volumes/<name>/_data is where Docker says it is,
+        # so its region is taken lexically. Binds, option volumes, other drivers
+        # and a mismatched mountpoint keep their proof above.
+        return lexical_regions(expected)
 
     def _local_option_regions(self, name, options):
         """Classify a local volume's driver options as exactly one backing, or hold.

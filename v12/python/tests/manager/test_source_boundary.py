@@ -1648,6 +1648,19 @@ def _memory_backed_directory(case):
         "temporary directory")
 
 
+def _python_sources(root):
+    """(path relative to `root`, text) of every Python module under `root`'s `src/` and `tools/`, in a stable
+    order: the one walk every source scan below reads."""
+    for top in ("src", "tools"):
+        for directory, subdirectories, names in os.walk(os.path.join(root, top)):
+            subdirectories.sort()
+            for name in sorted(names):
+                if name.endswith(".py"):
+                    place = os.path.join(directory, name)
+                    with open(place, encoding="utf-8") as handle:
+                        yield os.path.relpath(place, root), handle.read()
+
+
 class HostGitIsTheOnlyGitSpawner(unittest.TestCase):
     """07C (owner rule 2026-12-18): `baton_v12.host_git` is the ONLY module
     that builds or spawns a Git command; every other module asks it for a
@@ -1736,14 +1749,7 @@ class HostGitIsTheOnlyGitSpawner(unittest.TestCase):
 
     def scan(self):
         import ast
-        sources = {}
-        for top in ("src", "tools"):
-            for directory, _subdirectories, names in os.walk(os.path.join(self.ROOT, top)):
-                for name in names:
-                    if name.endswith(".py"):
-                        place = os.path.join(directory, name)
-                        with open(place, encoding="utf-8") as handle:
-                            sources[os.path.relpath(place, self.ROOT)] = handle.read()
+        sources = dict(_python_sources(self.ROOT))
         named = set()
         for text in sources.values():
             for node in ast.walk(ast.parse(text)):
@@ -1778,6 +1784,156 @@ class HostGitIsTheOnlyGitSpawner(unittest.TestCase):
         for text in ('profile in ("git", "git-line")', 'GIT_PROFILE = "git"', 'host_git.worktree(place, "status")',
                      'run(["env", "python3", "git"])', 'run(["python3", "-m", "pytest"])'):
             self.assertFalse(self.spawns(text), text)
+
+
+class DurableIsTheOnlyFileReplacer(unittest.TestCase):
+    """08E (07O D1; owner rule 2026-12-19: no duplicated code): `baton_v12.durable`
+    is the ONE durable file replacement -- staged, written whole, synced,
+    replaced, the directory synced. In `src/` and `tools/` outside it this counts
+    every SITE of the intention, by the rules of 07O's `sites.py` D1:
+    `os.replace`/`os.rename`; a one-operand `<x>.replace(..)`/`<x>.rename(..)`
+    (`Path.replace`; `str.replace` takes two); a directory-fsync helper (a
+    function named `*sync_dir*`/`*sync_directory*`/`*durable_directory*`, or one
+    of at most 15 lines holding both an `O_DIRECTORY` and an `fsync(`); and an
+    inline directory fsync (a larger function holding both).
+
+    REMAINING maps each not-yet-routed module to its EXACT site count: a module
+    above its count fails, one below must lower its count, and an unlisted
+    module with any site fails. F1b and F1c (07O SITES.md) lower it.
+
+    NOT COUNTED BY ANY RULE, AND DEFERRED TO F1b WITH THE IMAGE-SIDE SITES:
+    `tools/environment.py` `_publish` writes its marker in place. It runs as the
+    verifier image's `/opt/baton/environment.py` against a candidate's source, so
+    it may use the facility only once F1b ships `durable.py` into that image."""
+
+    ROOT = HostGitIsTheOnlyGitSpawner.ROOT
+    ALLOWED = {"src/baton_v12/durable.py"}
+    REMAINING = {
+        # F1b, IMAGE-SIDE (owner, 08E r2): these travel ALONE into worker/verifier images (Dockerfile
+        # COPY to /opt/baton), where `baton_v12` does not exist. They are routed once F1b ships
+        # `durable.py` INTO those images; until then they cannot import it, and they must never load it
+        # from a candidate's source (PYTHON-VERIFIER-PROFILE.md: the verifier prepares with image-owned
+        # code only). They are not exempt: each is a counted F1b site.
+        "src/baton_v12/attempt_log_format.py": 2,           # write_declaration, _write_carried
+        "src/baton_v12/worker_response.py": 1,              # reserve_repair: exclusive create
+        "src/baton_v12/provider_policy/home.py": 5,         # credential seed/state/mount/managed writers
+        # Kept with a reason: DIRECTORY moves, not file replacements.
+        "src/baton_v12/job_manager/publication_execution.py": 1,  # an interrupted staging tree set aside
+        "src/baton_v12/worker_manager/context_delivery.py": 1,    # a staged generation tree published
+        # Kept with a reason: the carried transcript's staging is synced as a FILE while its validating
+        # sink runs, before the destination HOME is opened; `durable.move` publishes it. The rule counts
+        # that function's file fsync beside its O_DIRECTORY opens.
+        "src/baton_v12/worker_manager/provider_home.py": 1,
+        # F1b (07O SITES.md): routed by the next slice.
+        "tools/authoring_enforcement.py": 3,
+        "tools/authoring_shutdown.py": 1,
+        "tools/authority_conversion.py": 3,
+        "tools/bootstrap.py": 2,
+        "tools/creation_ports.py": 1,
+        "tools/credential_broker.py": 3,
+        "tools/dogfood_operator.py": 1,
+        "tools/fresh_attempt_ports.py": 1,
+        "tools/instance.py": 1,
+        "tools/instance_maintenance.py": 3,
+        "tools/integration_bundle.py": 3,
+        "tools/integration_placement.py": 1,
+        "tools/integration_worker.py": 2,
+        "tools/job_finish.py": 1,
+        "tools/job_manager.py": 1,
+        "tools/job_store_conversion.py": 4,
+        "tools/next_run.py": 1,
+        "tools/next_run_managed.py": 2,
+        "tools/parallel_test.py": 1,
+        # F1c (07O SITES.md): routed by the slice after.
+        "tools/pool_apply.py": 1,
+        "tools/qualification_credentials.py": 1,
+        "tools/release.py": 5,
+        "tools/request_file.py": 1,
+        "tools/runtime_upgrade.py": 3,
+        "tools/stack.py": 1,
+        "tools/stage_execution.py": 1,
+        "tools/worker_image_install.py": 2,
+        "tools/worker_image_upgrade.py": 1,
+    }
+
+    @staticmethod
+    def sites(text):
+        """The (line, class) of every durable-replacement site in `text`."""
+        import ast
+        import re
+        tree = ast.parse(text)
+        lines = text.splitlines()
+        parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+        def dotted(node):
+            if isinstance(node, ast.Name):
+                return node.id
+            if isinstance(node, ast.Attribute):
+                inner = dotted(node.value)
+                return None if inner is None else inner + "." + node.attr
+            return None
+
+        def innermost(node):
+            node = parents.get(node)
+            while node is not None and not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                node = parents.get(node)
+            return node
+
+        found = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("replace", "rename"):
+                if dotted(node.func) in ("os.replace", "os.rename"):
+                    found.append((node.lineno, "os.replace/os.rename"))
+                elif len(node.args) == 1 and not node.keywords and not isinstance(node.func.value, ast.Constant) \
+                        and not isinstance(node.args[0], ast.Starred):
+                    found.append((node.lineno, "Path.replace/rename"))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                source = "\n".join(lines[node.lineno - 1:node.end_lineno])
+                directory = [one for one in ast.walk(node) if isinstance(one, ast.Attribute) and one.attr == "O_DIRECTORY"
+                             and innermost(one) is node]
+                small = node.end_lineno - node.lineno + 1 <= 15
+                named = re.search(r"(fsync|sync)_?(directory|dir|parent)|durable_directory", node.name) is not None
+                if named or (directory and "fsync(" in source and small):
+                    found.append((node.lineno, "directory fsync helper def"))
+                elif directory and "fsync(" in source:
+                    found.append((directory[0].lineno, "directory fsync inline"))
+        return found
+
+    def scan(self):
+        found = {}
+        for top in ("src", "tools"):
+            for directory, _subdirectories, names in os.walk(os.path.join(self.ROOT, top)):
+                for name in names:
+                    if name.endswith(".py"):
+                        place = os.path.join(directory, name)
+                        relative = os.path.relpath(place, self.ROOT)
+                        with open(place, encoding="utf-8") as handle:
+                            hits = self.sites(handle.read())
+                        if relative not in self.ALLOWED and hits:
+                            found[relative] = hits
+        return found
+
+    def test_only_durable_replaces_files(self):
+        found = self.scan()
+        unrouted = {relative: hits for relative, hits in found.items() if relative not in self.REMAINING}
+        self.assertEqual(unrouted, {}, "replace a file with baton_v12.durable (replace/create/move/sync_directory/"
+                                       "make_directory)")
+        changed = {relative: (allowed, len(found.get(relative, ()))) for relative, allowed in self.REMAINING.items()
+                   if len(found.get(relative, ())) != allowed}
+        self.assertEqual(changed, {}, "REMAINING is exact (allowed, found): a module above its count replaces files "
+                                      "outside baton_v12.durable; one below must lower its count")
+
+    def test_the_scan_finds_every_spelling(self):
+        for text in ("os.replace(a, b)", "os.rename(a, b, src_dir_fd=d, dst_dir_fd=d)", "Path(a).replace(b)",
+                     "staged.rename(place)",
+                     "def _sync_dir(p):\n    pass",
+                     "def f(p):\n    h = os.open(p, os.O_RDONLY | os.O_DIRECTORY)\n    os.fsync(h)"):
+            self.assertTrue(self.sites(text), text)
+        for text in ("text.replace('a', 'b')", "field.replace(*pair)", "'x'.replace(y)",
+                     "durable.replace(place, b'x', mode=0o600)",
+                     "def f(p):\n    h = os.open(p, os.O_RDONLY | os.O_DIRECTORY)\n    os.close(h)"):
+            self.assertFalse(self.sites(text), text)
 
 
 class OneStatusReader(unittest.TestCase):
@@ -1883,16 +2039,10 @@ class OneStatusReader(unittest.TestCase):
 
     def scan(self):
         found = {}
-        for top in ("src", "tools"):
-            for directory, _subdirectories, names in os.walk(os.path.join(self.ROOT, top)):
-                for name in names:
-                    if name.endswith(".py"):
-                        place = os.path.join(directory, name)
-                        relative = os.path.relpath(place, self.ROOT)
-                        with open(place, encoding="utf-8") as handle:
-                            hits = self.sites(handle.read(), *self.module_of(relative))
-                        if hits and relative not in self.OWNERS:
-                            found[relative] = hits
+        for relative, text in _python_sources(self.ROOT):
+            hits = self.sites(text, *self.module_of(relative))
+            if hits and relative not in self.OWNERS:
+                found[relative] = hits
         return found
 
     def test_only_job_status_reads_status(self):
@@ -1949,6 +2099,127 @@ class OneStatusReader(unittest.TestCase):
                          [(1, "import baton_v12.job_manager.read_status")])
 
 
+class ExitsAreBuiltByTheOneFacility(unittest.TestCase):
+    """08I (07O F5, owner rule 2026-12-19: no duplicated code): `baton_v12.exits`
+    is the ONLY place an exit is built or attached. Every other module calls
+    `exits.exit` for one exit and `exits.attach` / `exits.refusal` to give a
+    holder its exits. In `src/` and `tools/` outside that module, every SITE is
+    counted: a dict literal or `dict(...)` call with both `label` and `command`
+    keys, an own constructor (`def _exit` / `def exit_of`), and any assignment
+    to `<x>.exits` (a tuple target too).
+
+    REMAINING maps each not-yet-routed module to its EXACT site count: a module
+    above its count fails, one below must lower its count, and an unlisted
+    module with any site fails."""
+
+    ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    ALLOWED = {"src/baton_v12/exits.py"}
+    REMAINING = {
+        # module: exact site count (08I = F5a; F5b and the modules other Jobs held then route the rest)
+        "src/baton_v12/job_manager/account_pause.py": 4,     # held by 08Q
+        "src/baton_v12/job_manager/cancellation.py": 2,      # held by 08Q: `_exit` drops str() and fill
+        "src/baton_v12/job_manager/cost_tier.py": 5,         # held by 084, which 14.3 does not ship
+        "src/baton_v12/job_manager/projection.py": 4,        # held by 084, which 14.3 does not ship
+        "tools/creation_ports.py": 1,                        # held by 084, which 14.3 does not ship
+        "tools/job_command.py": 8,                           # held by 084, which 14.3 does not ship
+        "tools/job_observation.py": 3,                       # F5b: readers copying an exit for display
+        "tools/manual_job.py": 1,                            # F5b
+        "tools/pool.py": 3,                                  # F5b
+        "tools/pool_apply.py": 8,                            # F5b
+        "tools/single_worker.py": 3,                         # F5b
+        "tools/stack_command.py": 5,                         # F5b
+        "tools/stage_execution.py": 1,                       # F5b
+    }
+
+    @staticmethod
+    def sites(text):
+        import ast
+        found = []
+        for node in ast.walk(ast.parse(text)):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in ("_exit", "exit_of"):
+                found.append((node.lineno, "constructor"))
+            elif isinstance(node, ast.Dict) and {"label", "command"} <= {getattr(key, "value", None) for key in node.keys}:
+                found.append((node.lineno, "dict"))
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict" \
+                    and {"label", "command"} <= {one.arg for one in node.keywords}:
+                found.append((node.lineno, "dict"))
+            elif isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                if any(isinstance(one, ast.Attribute) and one.attr == "exits"
+                       for target in targets for one in (target.elts if isinstance(target, ast.Tuple) else [target])):
+                    found.append((node.lineno, "attach"))
+        return found
+
+    def scan(self):
+        return {relative: hits for relative, text in _python_sources(self.ROOT)
+                if relative not in self.ALLOWED and (hits := self.sites(text))}
+
+    def test_only_the_facility_builds_or_attaches_exits(self):
+        found = self.scan()
+        unrouted = {relative: hits for relative, hits in found.items() if relative not in self.REMAINING}
+        self.assertEqual(unrouted, {}, "build every exit with baton_v12.exits.exit and give it to its holder with "
+                                       "exits.attach (or exits.refusal)")
+        changed = {relative: (allowed, len(found.get(relative, ()))) for relative, allowed in self.REMAINING.items()
+                   if len(found.get(relative, ())) != allowed}
+        self.assertEqual(changed, {}, "REMAINING is exact (allowed, found): a module above its count builds or "
+                                      "attaches exits by hand; one below must lower its count (or leave REMAINING)")
+
+    def test_the_scan_finds_every_spelling(self):
+        for text in ('x = {"label": "a", "command": ["b"], "text": "c"}', 'x = dict(label="a", command=None, text="c")',
+                     'refusal.exits = []', 'self.why, self.exits = why, list(exits)', 'said.exits += more',
+                     'def _exit(label, command, text):\n    pass', 'def exit_of(label, text, argv=None):\n    pass'):
+            self.assertEqual(len(self.sites(text)), 1, text)
+        for text in ('x = {"label": "a", "text": "c"}', 'attach(refusal, [])', 'exits = []', 'x = one["exits"]'):
+            self.assertEqual(self.sites(text), [], text)
+
+    def test_every_instance_name_template_reaches_the_shared_readers(self):
+        """instance_name's refusals carry plain argv exits (their Blanks as `fill`), which the manager's reader keeps
+        whole and `command_errors.exit_lines` prints as templates; their own lines keep each Blank's position."""
+        import re
+        import shlex
+        from baton_v12.job_manager import manager
+        from tools import command_errors, instance_name
+        with tempfile.TemporaryDirectory() as made:
+            root = os.path.join(made, "team instances")
+            os.mkdir(root)
+            environ = {instance_name.INSTANCES_ENV: root}
+            refusals = [instance_name.promote(environ, "/j f/justfile")]
+            for chosen, environ_of in (("Bad", environ), ("absent", environ), ("p", {instance_name.INSTANCES_ENV: "relative"})):
+                for verb in instance_name.VERBS:
+                    with self.assertRaises(instance_name.Refusal) as refused:
+                        instance_name.select(chosen, verb, environ_of)
+                    refusals.append(refused.exception)
+        seen, blank = 0, re.compile(r"<[^<>\s][^<>]*>")
+        for refusal in refusals:
+            self.assertTrue(refusal.exits)
+            self.assertEqual(manager._shaped(refusal.exits), refusal.exits)
+            printed = command_errors.exit_lines(refusal)
+            for one, (text, line) in zip(refusal.exits, refusal.printed()):
+                seen += 1
+                self.assertEqual(text, one["text"])
+                self.assertTrue(all(type(word) is str for word in one["command"] + one.get("fill", [])), one)
+                self.assertTrue(any(shlex.join(one["command"]) in said for said in printed), (one, printed))
+                # filled in the same way, the printed line splits back into exactly the carried argv
+                self.assertEqual(shlex.split(blank.sub("X", line)), [blank.sub("X", word) for word in one["command"]], line)
+        self.assertGreater(seen, 20)
+        self.assertEqual(refusals[0].exits[-1]["command"][-1], root + "/" + instance_name.PROJECT)
+
+    def test_the_facility_copies_in_the_one_shape(self):
+        from baton_v12 import exits
+        from baton_v12.contracts import ContractRefusal
+        one = exits.exit("fix", ["baton-v12-stack", 7], "fix it", ["<why>"])
+        self.assertEqual(one, {"label": "fix", "command": ["baton-v12-stack", "7"], "text": "fix it", "fill": ["<why>"]})
+        self.assertEqual(exits.exit("none", None, "nothing"), {"label": "none", "command": None, "text": "nothing"})
+        held = [one]
+        refusal = exits.refusal("refused", "precondition", "said", held)
+        self.assertIsInstance(refusal, ContractRefusal)
+        self.assertEqual(exits.exits_of(refusal), held)
+        self.assertIsNot(refusal.exits[0], one)
+        self.assertIsNot(exits.exits_of(refusal)[0], refusal.exits[0])
+        self.assertEqual(exits.exits_of(ValueError("no exits")), [])
+        self.assertEqual(ContractRefusal("refused", "precondition", "said", exits=held).exits, held)
+
+
 class NoHandBuiltCommandText(unittest.TestCase):
     """07Z (owner, release 14.2): a command an operator is told to run is an argv rendered by THE ONE renderer --
     `baton_v12.command_line` (`text`, `own`), through `tools.command_errors` (`command_text`, `named`, `shown`,
@@ -1988,7 +2259,6 @@ class NoHandBuiltCommandText(unittest.TestCase):
     RAW = {
         ("tools/job_status.py", "installed_for"): "the `installed` renderer handed to src owners (pre-quoted words)",
         ("tools/owner_settlement.py", "_installed"): "the `installed` renderer handed to src owners (pre-quoted words)",
-        ("tools/instance_name.py", "form"): "the fixed-form table, whose Blanks print bare by design (061)",
     }
     # PINNED: `PINNED_COMMAND_TEXT` below this class -- (kind, file, enclosing function, sha256[:16] of the string),
     # the pre-existing hand-built forms, Job 082's list.
@@ -2077,15 +2347,8 @@ class NoHandBuiltCommandText(unittest.TestCase):
 
     def scan(self):
         found, recipes = [], self.recipes()
-        for top in ("src", "tools"):
-            for directory, _subdirectories, names in os.walk(os.path.join(self.ROOT, top)):
-                for name in sorted(names):
-                    if name.endswith(".py"):
-                        place = os.path.join(directory, name)
-                        relative = os.path.relpath(place, self.ROOT)
-                        with open(place, encoding="utf-8") as handle:
-                            found += [(kind, relative, where, line, held)
-                                      for kind, where, line, held in self.sites(handle.read(), recipes)]
+        for relative, text in _python_sources(self.ROOT):
+            found += [(kind, relative, where, line, held) for kind, where, line, held in self.sites(text, recipes)]
         return found
 
     def test_every_printed_command_is_rendered_from_an_argv(self):
@@ -2146,12 +2409,8 @@ class NoHandBuiltCommandText(unittest.TestCase):
 # Job 082 (see the class). Every string is as the release before 07Z has it; two whole expressions are 07Z's own rewrites of the
 # message around one (cost_tier.no_choice_fix "--tier ", pool_apply._add_worker "--worker ": prose naming a flag).
 PINNED_COMMAND_TEXT = [
-    ('FLAG', 'src/baton_v12/authority/run_selection.py', 'complete_withdrawal.act', '6513f4ee2f109ff7'),
-    ('FLAG', 'src/baton_v12/authority/run_selection.py', 'complete_withdrawal.act', '6513f4ee2f109ff7'),
     ('FLAG', 'src/baton_v12/integration/git_profile.py', 'merge_tree_vector', '8dc71bcbc998cafd'),
-    ('FLAG', 'src/baton_v12/job_manager/correction_hold.py', 'commands', '13274405936091ec'),
-    ('FLAG', 'src/baton_v12/job_manager/correction_hold.py', 'commands', '7001c618346c7f81'),
-    ('FLAG', 'src/baton_v12/job_manager/correction_hold.py', 'commands', 'd772e40f13c141a8'),
+    # 08W: correction_hold.commands renders its argv exits (`exits`) through command_line; its pins are gone.
     ('FLAG', 'src/baton_v12/job_manager/cost_tier.py', 'check_fit', '2a5e32dae60c944b'),
     ('FLAG', 'src/baton_v12/job_manager/cost_tier.py', 'check_fit', 'de5bf2e02a0e1caa'),
     ('FLAG', 'src/baton_v12/job_manager/cost_tier.py', 'empty_cause', 'a75fa1bee580a081'),
@@ -2162,37 +2421,10 @@ PINNED_COMMAND_TEXT = [
     ('FLAG', 'src/baton_v12/job_manager/creation.py', '_fitting_templates', 'b22fdad08c999687'),
     ('FLAG', 'src/baton_v12/job_manager/creation.py', '_own_work_changed', '32344e91d5078cbc'),
     ('FLAG', 'src/baton_v12/job_manager/creation.py', '_own_work_changed', '32344e91d5078cbc'),
-    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', '_require_open', '13446e766bd3c9d8'),
-    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', '_require_open', '499440e32085c29f'),
-    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', '_require_open', '499440e32085c29f'),
-    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', '_target', '0786ac0f0425408f'),
-    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', '_target', '0786ac0f0425408f'),
-    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', '_target', '1f40807912ae849d'),
-    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', '_target', '4e39000430ce93a3'),
-    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'add_phase.perform', 'd6fb007596f690d6'),
-    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'add_phase.perform', 'd6fb007596f690d6'),
-    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'close_run', '21967f492c011aac'),
-    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'close_run', 'b9bd379aa2e732fb'),
-    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'close_run.perform', '0cc601782dd5fc11'),
-    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'close_run.perform', '0cc601782dd5fc11'),
-    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'finish.conflict', '7100e43b956d5aa7'),
-    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'require_no_open_phase', '950824a4916d7829'),
-    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'require_no_open_phase', '950824a4916d7829'),
-    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'start_phase', '499440e32085c29f'),
-    ('FLAG', 'src/baton_v12/job_manager/host_phases.py', 'start_phase', '499440e32085c29f'),
     ('FLAG', 'src/baton_v12/job_manager/manual.py', 'add_phase', 'ec20609997a52f40'),
-    ('FLAG', 'src/baton_v12/job_manager/owner_closure.py', 'close', '19f4032722108fb0'),
     ('FLAG', 'src/baton_v12/job_manager/owner_settlement.py', '_refuse_recovery_required', '70388cd13e94af3c'),
     ('FLAG', 'src/baton_v12/job_manager/publication_execution.py', 'deliver_review_item', '813ca6fc596cdc2f'),
     ('FLAG', 'src/baton_v12/job_manager/publication_execution.py', 'deliver_review_item', '813ca6fc596cdc2f'),
-    ('FLAG', 'src/baton_v12/job_manager/run_replacement.py', '_command', '29805e7933defab0'),
-    ('FLAG', 'src/baton_v12/job_manager/run_replacement.py', '_command', '29805e7933defab0'),
-    ('FLAG', 'src/baton_v12/job_manager/run_replacement.py', 'acceptance', '4ef8c9ae5f5f53ce'),
-    ('FLAG', 'src/baton_v12/job_manager/run_replacement.py', 'reported', '16772575422b9520'),
-    ('FLAG', 'src/baton_v12/job_manager/run_replacement.py', 'reported', '8808a10a23f4ba47'),
-    ('FLAG', 'src/baton_v12/job_manager/run_replacement.py', 'reported', 'a0f2af9e16fa4712'),
-    ('FLAG', 'src/baton_v12/job_manager/run_replacement.py', 'reported', 'a0f2af9e16fa4712'),
-    ('FLAG', 'src/baton_v12/job_manager/run_replacement.py', 'withdraw.act', '3f1315ba40d9bbe6'),
     ('FLAG', 'src/baton_v12/job_manager/scheduler.py', '_reassign_fix', '52367e6efd58ff5d'),
     ('FLAG', 'src/baton_v12/job_manager/scheduler.py', '_reassign_fix', '52367e6efd58ff5d'),
     ('FLAG', 'src/baton_v12/worker_manager/intake.py', 'settle_ended_attempt', 'e2e0af96835b01e4'),
@@ -2212,12 +2444,9 @@ PINNED_COMMAND_TEXT = [
     ('FLAG', 'tools/instance_name.py', '_folder', '281214bf56a52128'),
     ('FLAG', 'tools/instance_name.py', '_folder', 'dab34c08c0fb48d5'),
     ('FLAG', 'tools/integration_worker.py', 'ManagedPreparation.clean_up', 'ed6ace25ae1f0c2a'),
-    ('FLAG', 'tools/job_capture_command.py', 'read_file', '975976b5b644f030'),
-    ('FLAG', 'tools/job_capture_command.py', 'select_project', '949bba3530ed5cf1'),
-    ('FLAG', 'tools/job_command.py', '_job_closure_refusal', '413fd6e7826d1a66'),
-    ('FLAG', 'tools/job_command.py', 'cited_job', '5713d570fb760499'),
-    ('FLAG', 'tools/job_finish.py', '_candidate', '6e25cb77bfd29ff8'),
-    ('FLAG', 'tools/job_finish.py', '_candidate', 'd54f56602bbe6592'),
+    # 08W: the same two strings, moved unchanged from `_candidate` into the shared `_export` (accepted and --draft).
+    ('FLAG', 'tools/job_finish.py', '_export', '6e25cb77bfd29ff8'),
+    ('FLAG', 'tools/job_finish.py', '_export', 'd54f56602bbe6592'),
     ('FLAG', 'tools/job_finish.py', '_finish_open', 'e263ab0b5972a054'),
     ('FLAG', 'tools/job_finish.py', 'repositories', 'c6d360cad28170e9'),
     ('FLAG', 'tools/job_observation.py', 'decision_actions', '15f75e6de7d35b65'),
@@ -2257,8 +2486,6 @@ PINNED_COMMAND_TEXT = [
     ('FLAG', 'tools/release.py', '_main_checks', '2a34db12692a901b'),
     ('FLAG', 'tools/release.py', '_worker_images', '6596d21f8d4c19c6'),
     ('FLAG', 'tools/release.py', 'record_evidence', 'd43e7d213df7d203'),
-    ('FLAG', 'tools/replace_run.py', 'live_reason', 'b464b052ac699144'),
-    ('FLAG', 'tools/replace_run.py', 'live_reason', 'b464b052ac699144'),
     ('FLAG', 'tools/repository_update.py', 'update', '0dd56d70e568c723'),
     ('FLAG', 'tools/stage_execution.py', 'StageComposition.correction_exit_for', 'a02a51305de86143'),
     ('FLAG', 'tools/stage_execution.py', 'StageComposition.correction_exit_for', 'a02a51305de86143'),
@@ -2279,34 +2506,10 @@ PINNED_COMMAND_TEXT = [
     ('FLAG', 'tools/work_command.py', 'main', 'ebea8cfff1ef0d75'),
     ('FLAG', 'tools/worker_image_install.py', 'install', '5795d8f5ca93a202'),
     ('FLAG', 'tools/worker_image_install.py', 'install', '5795d8f5ca93a202'),
-    ('LITERAL', 'src/baton_v12/authority/job_archive.py', '', '2c4c0746bde24706'),
-    ('LITERAL', 'src/baton_v12/authority/job_archive.py', '', '5b8c6f67b15f58a8'),
-    ('LITERAL', 'src/baton_v12/authority/job_archive.py', '', 'b544205e92b37a42'),
-    ('LITERAL', 'src/baton_v12/authority/job_archive.py', '', 'ce300a72c90adf9c'),
-    ('LITERAL', 'src/baton_v12/authority/job_archive.py', '', 'd758d789e3508f82'),
-    ('LITERAL', 'src/baton_v12/authority/objective_revision.py', '', '5b8c6f67b15f58a8'),
-    ('LITERAL', 'src/baton_v12/authority/objective_revision.py', '', '796d3060cc4dfe57'),
-    ('LITERAL', 'src/baton_v12/authority/objective_revision.py', '', 'c6efbbe368aed93a'),
     ('LITERAL', 'src/baton_v12/job_manager/creation.py', '_own_work_changed', '76c98168df36e618'),
     ('LITERAL', 'src/baton_v12/job_manager/creation.py', '_own_work_changed', 'de47f9d972ba6900'),
     ('LITERAL', 'src/baton_v12/job_manager/creation.py', '_relabel_sentence', 'fb6bc02ae62c997c'),
     ('LITERAL', 'src/baton_v12/job_manager/creation.py', '_unrelated_after_reservation', 'e6d4755470b2b276'),
-    ('LITERAL', 'src/baton_v12/job_manager/host_phases.py', '_target', '4e39000430ce93a3'),
-    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', '0248d840a825c77f'),
-    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', '2c4c0746bde24706'),
-    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', '41ca1f809c468fff'),
-    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', '5b8c6f67b15f58a8'),
-    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', '62d5122030610843'),
-    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', '6641d207453d7c1b'),
-    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', '97637ab107a04dab'),
-    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', '9b4bee60f2c4dc7d'),
-    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', 'ac19c98e5dd4a186'),
-    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', 'b544205e92b37a42'),
-    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', 'b73414e6e184ba23'),
-    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', 'd11d1cec30511ddf'),
-    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', 'd758d789e3508f82'),
-    ('LITERAL', 'src/baton_v12/job_manager/job_archive.py', '', 'ee9d66da4bdd02db'),
-    ('LITERAL', 'src/baton_v12/job_manager/run_replacement.py', 'require_unfenced', 'ef0f63e914d302b7'),
     ('LITERAL', 'src/baton_v12/job_manager/store.py', 'JobStore._validate', '5e5a3f86ca61263e'),
     ('LITERAL', 'src/baton_v12/worker_manager/attempts.py', '_settled', '49034072eb2c8fb3'),
     ('LITERAL', 'src/baton_v12/worker_manager/integration_retirement.py', '_resolve_step', 'ddd79162edc84b57'),
@@ -2325,10 +2528,6 @@ PINNED_COMMAND_TEXT = [
     ('LITERAL', 'tools/item_selector.py', 'run', '6562234640a6afd5'),
     ('LITERAL', 'tools/job_archive_command.py', 'main', '007f6b6c69c804e8'),
     ('LITERAL', 'tools/job_archive_command.py', 'retired', 'fd4955fd2132a3bb'),
-    ('LITERAL', 'tools/job_capture_command.py', '', '3121ba309bb7c1b5'),
-    ('LITERAL', 'tools/job_capture_command.py', '', '87597f6446c19f61'),
-    ('LITERAL', 'tools/job_capture_command.py', '', 'c7e4b812a9a9bde2'),
-    ('LITERAL', 'tools/job_capture_command.py', '', 'e8df5a578add2ad5'),
     ('LITERAL', 'tools/job_manager.py', 'main', 'f762cd2cf256f5e8'),
     ('LITERAL', 'tools/job_observation.py', 'candidate_command', '055ebc1f0c6a9a82'),
     ('LITERAL', 'tools/job_observation.py', 'decision_actions', '66a2735533266063'),
@@ -2340,3 +2539,143 @@ PINNED_COMMAND_TEXT = [
     ('LITERAL', 'tools/stage_execution.py', 'StageComposition.correction_exit_for', 'a02a51305de86143'),
     ('LITERAL', 'tools/stage_execution.py', '_pool_generation', 'd923e3d4f843036f'),
 ]
+
+
+class RefusalHelpersLiveOnce(unittest.TestCase):
+    """07O D13 (Job 08Q, F13): the refusal and answer ASSEMBLY lives once.
+
+    `contracts.errors.refuse`/`refuse_schema` raise the manager refusal (a
+    module imports one as its `_refuse`); `command_errors.refused`/`say` print
+    the CLI refusal line and the JSON answer. In `src/` and `tools/` outside
+    the owners, the scan counts every helper named `_refuse`/`refuse` that
+    raises `ContractRefusal` itself, `_refused` that hands a `refused: ` text to
+    `diagnostic`, or `_say` that dumps JSON -- by the AST, so neither quoting nor
+    an f-string hides one. REMAINING is exact, with the F13 slice that folds
+    each entry; it only shrinks, and the last slice empties it."""
+
+    ROOT = HostGitIsTheOnlyGitSpawner.ROOT
+    ALLOWED = {"src/baton_v12/contracts/errors.py", "tools/command_errors.py"}
+    REMAINING = {
+        # module: (exact helper names, the slice that folds them)
+        "src/baton_v12/job_manager/cost_tier.py": (('_refuse',), "F13b"),
+        "src/baton_v12/job_manager/creation.py": (('_refuse',), "F13b"),
+        "src/baton_v12/job_manager/design_approval.py": (('refuse',), "F13b"),
+        "src/baton_v12/job_manager/documents.py": (('_refuse',), "F13b"),
+        "src/baton_v12/job_manager/main_thread.py": (('_refuse',), "F13b"),
+        "src/baton_v12/job_manager/owner_phase_start.py": (('refuse',), "F13b"),
+        "src/baton_v12/job_manager/role_capability.py": (('_refuse',), "F13c"),
+        "src/baton_v12/job_manager/role_contract.py": (('_refuse',), "F13c"),
+        "src/baton_v12/job_manager/scheduler.py": (('_refuse', 'refuse'), "F13c"),
+        "src/baton_v12/job_manager/templates.py": (('_refuse',), "F13c"),
+        "src/baton_v12/worker_manager/owner_phase_start.py": (('refuse',), "F13d"),
+        "tools/integration_bundle.py": (('_refuse',), "F13d"),
+        "tools/job_finish.py": (('_say',), "F13d, keeps its own (human form, stream, request-id note)"),
+        "tools/owner_request.py": (('_refuse',), "F13e"),
+        "tools/publication_decision.py": (('_refused', '_say'), "F13e"),
+        "tools/publication_worker.py": (('_refuse',), "F13e"),
+        "tools/recovery_decision.py": (('_refused', '_say'), "F13e"),
+        "tools/recovery_execution.py": (('_refuse',), "F13e"),
+        "tools/replace_run.py": (('_refuse',), "F13e"),
+        "tools/replacement_withdrawal.py": (('_refuse',), "F13e"),
+        "tools/single_worker.py": (('_refuse',), "F13e"),
+        "tools/stage_execution.py": (('_refuse',), "F13e"),
+        "tools/stopped_settlement.py": (('_refuse',), "F13e"),
+        "tools/work_command.py": (('_refused', '_say'), "F13e"),
+    }
+
+    @staticmethod
+    def helpers(text):
+        """The sorted names of the refusal and answer helpers `text` writes itself."""
+        import ast
+
+        def called(node, *names):
+            function = node.func if isinstance(node, ast.Call) else None
+            return (isinstance(function, ast.Name) and function.id in names
+                    or isinstance(function, ast.Attribute) and function.attr in names)
+
+        def refused_text(node):
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+                return refused_text(node.left)
+            if isinstance(node, ast.JoinedStr):
+                return bool(node.values) and refused_text(node.values[0])
+            return isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith("refused: ")
+
+        found = []
+        for node in ast.walk(ast.parse(text)):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            inner = list(ast.walk(node))
+            if node.name in ("_refuse", "refuse") and any(
+                    isinstance(one, ast.Raise) and called(one.exc, "ContractRefusal") for one in inner):
+                found.append(node.name)
+            elif node.name == "_refused" and any(
+                    called(one, "diagnostic") and one.args and refused_text(one.args[0]) for one in inner):
+                found.append(node.name)
+            elif node.name == "_say" and any(
+                    called(one, "dump", "dumps") and isinstance(one.func, ast.Attribute)
+                    and isinstance(one.func.value, ast.Name) and one.func.value.id == "json" for one in inner):
+                found.append(node.name)
+        return sorted(found)
+
+    def test_no_module_but_the_owners_writes_a_helper_beyond_remaining(self):
+        found = {}
+        for relative, text in _python_sources(self.ROOT):
+            relative = relative.replace(os.sep, "/")
+            helpers = () if relative in self.ALLOWED else tuple(self.helpers(text))
+            if helpers:
+                found[relative] = helpers
+        self.assertEqual(found, {path: names for path, (names, _) in self.REMAINING.items()})
+
+    def test_the_scan_sees_each_shape_in_any_spelling(self):
+        for copy in ('def _refuse(message):\n    raise ContractRefusal("refused", "precondition", message)\n',
+                     'def refuse(message):\n    raise errors.ContractRefusal("integrity", "schema", message)\n',
+                     'def _refused(message):\n    command_errors.diagnostic("refused: " + message, file=sys.stderr)\n    return 2\n',
+                     "def _refused(message):\n    command_errors.diagnostic('refused: ' + message, file=sys.stderr)\n    return 1\n",
+                     'def _refused(message):\n    diagnostic(f"refused: {message}", file=sys.stderr)\n    return 2\n',
+                     'def _refused(message):\n    diagnostic("refused: " + message + ".", file=sys.stderr)\n    return 2\n',
+                     'def _say(value):\n    print(json.dumps(value, indent=2, sort_keys=True))\n',
+                     'def _say(value, stream):\n    json.dump(value, stream, sort_keys=True)\n    return 0\n'):
+            with self.subTest(copy=copy):
+                self.assertEqual(len(self.helpers(copy)), 1)
+        routed = ("from ..contracts.errors import refuse_schema as _refuse\n"
+                  "def _denied(message):\n    raise ContractRefusal('policy', 'denied', message)\n"
+                  "def _refused(message):\n    return command_errors.refused(message, code=2)\n"
+                  "def _say(value):\n    return command_errors.say(value)\n")
+        self.assertEqual(self.helpers(routed), [])
+
+    def test_refuse_raises_the_pair_each_module_defaulted_to(self):
+        from baton_v12.contracts.errors import refuse, refuse_schema
+        for helper, operands, pair, durable in (
+                (refuse, {}, ("refused", "precondition"), False),
+                (refuse_schema, {}, ("integrity", "schema"), False),
+                (refuse_schema, {"category": "refused", "code": "operation-collision"},
+                 ("refused", "operation-collision"), False),
+                (refuse, {"category": "integrity", "code": "schema"}, ("integrity", "schema"), False),
+                (refuse_schema, {"durable": True}, ("integrity", "schema"), True)):
+            with self.subTest(helper=helper.__name__, operands=operands):
+                with self.assertRaises(ContractRefusal) as raised:
+                    helper("the queue entry is gone", **operands)
+                self.assertEqual((raised.exception.category, raised.exception.code), pair)
+                self.assertEqual(str(raised.exception), "the queue entry is gone")
+                self.assertIs(raised.exception.durable, durable)
+
+    def test_refused_keeps_the_callers_exit_code_and_say_the_answer_bytes(self):
+        import contextlib
+        import io
+        import json
+        from tools import command_errors
+        for code in (1, 2):
+            err = io.StringIO()
+            with self.subTest(code=code), contextlib.redirect_stderr(err):
+                self.assertEqual(command_errors.refused("no such Job", code=code), code)
+            self.assertEqual(err.getvalue(), "refused: no such Job\n")
+        with self.assertRaises(TypeError):
+            command_errors.refused("no such Job")
+        answer = {"b": "\u00e9", "a": [1]}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(command_errors.say(answer), 0)
+        self.assertEqual(out.getvalue(), json.dumps(answer, indent=2, sort_keys=True) + "\n")
+        stream = io.StringIO()
+        self.assertEqual(command_errors.say(answer, stream=stream, ensure_ascii=False), 0)
+        self.assertEqual(stream.getvalue(), json.dumps(answer, indent=2, sort_keys=True, ensure_ascii=False) + "\n")

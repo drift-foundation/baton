@@ -14,13 +14,10 @@ import re
 import subprocess
 
 from ..contracts import ContractRefusal, digest
+from ..contracts.errors import refuse as _refuse
 from ..worker_manager import review_cycles
 
 _OBJECT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
-
-
-def _refuse(message):
-    raise ContractRefusal("refused", "precondition", message)
 
 
 def _git(repository, *argv):

@@ -35,6 +35,7 @@ import stat
 from ..authority.errors import Refusal as AuthorityRefusal
 from ..contracts import (ContractRefusal, canonical_text, digest,
                         digest_of_bytes)
+from ..contracts.errors import refuse as _refuse
 from ..contracts.errors import name_value, sample_of
 from ..worker_manager import boundaries
 from . import admission, managed_execution, schema
@@ -161,10 +162,6 @@ _FIXED = ("canonical_target_id", "authority_uuid", "work_id", "job_id",
           "integration_attempt_id", "integration_assignment", "workspace",
           "profile_name", "profile_version", "target_revision",
           "target_source", "target_reference")
-
-
-def _refuse(message, *, category="refused", code="precondition"):
-    raise ContractRefusal(category, code, message)
 
 
 def _object(value, what):

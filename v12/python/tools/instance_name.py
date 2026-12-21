@@ -19,16 +19,24 @@ THE INSTANCE IS `<instances root>/<project>/instance`, and `<project>` there is
 one of two things:
 
     a real directory    where a fresh `bootstrap` installs;
-    the legacy link     a link whose target is exactly the name of a timestamp
+    a name link         a link whose target is exactly the name of a real
                         directory directly under the instances root that holds
-                        an installation
-                        (`ln -s -- 20261206T232154Z <instances root>/<project>`).
-                        An installation made under the retired timestamp
+                        an installation: a project directory or a timestamp
+                        directory. Two uses (08D, finding D51):
+                        the TEAM NAME (`bootstrap --team <name>`), the one stable
+                        name of a team's live instance, which `job load` on a
+                        later release's fresh instance moves to it in one step
+                        (`name_instance`); and the LEGACY LINK
+                        (`ln -s -- 20261206T232154Z <instances root>/<project>`):
+                        an installation made under the retired timestamp
                         convention keeps that real path, because its records
-                        hold absolute paths, and this link is its name.
+                        hold absolute paths, and this link is its name. A link
+                        an operator made by hand to such a directory is read
+                        the same way.
 
 A link with any other target is refused, and so is a `<project>/instance` that
-is itself a link. No other link is ever followed. The retired `current` link
+is itself a link. No other link is ever followed, and what a command records is
+the real path the name resolved to. The retired `current` link
 and a link named like a timestamp are reported by the listing with the command
 that removes them, and are never read through.
 
@@ -72,7 +80,7 @@ recipe the words an operator fills in, which `form` prints as `just --justfile
 it prints as the installed command line. Each is complete: filled in, it runs
 from the repository root or anywhere else and does what it names. NOTHING AN OPERATOR TYPED IS PUT BACK INTO A PRINTED COMMAND: no
 retry is rebuilt from the request, so there is none to get wrong. The commands
-are a structured list (`Refusal.exits`), each printed on its own line. A word
+are a structured list (`Refusal.exits`, exits of `baton_v12.exits`), each printed on its own line. A word
 to fill in is a `Blank` and is printed bare; every other word (the justfile,
 a directory found on disk) is one quoted shell word (review r3, rule N2).
 
@@ -103,7 +111,9 @@ HOPS = 40
 
 class Blank(str):
     """A word of a printed command that the operator fills in. It is printed as it is; every other word is an
-    operand and is printed as one quoted shell word. Only this module's own text is ever a Blank."""
+    operand and is printed as one quoted shell word. Only this module's own text is ever a Blank. A Blank may
+    begin with a `literal` found on disk (`slot`): that part is printed as one quoted shell word."""
+    literal = ""
 
 
 PROJECT = Blank("<project>")
@@ -125,13 +135,48 @@ FORMS = {"bootstrap": (Blank("<inputs.json>"), PROJECT), "deploy": (PROJECT, Bla
 Selection = collections.namedtuple("Selection", "place project word")
 
 
-class Refusal(Exception):
-    """An operator-facing refusal. `why` is prose; `exits` is [(label, command)], each command runnable verbatim
-    once its <blanks> are replaced."""
+def _shared(name):
+    """A standard-library-only shared module `baton_v12.<name>`. The lifecycle recipes run this module under the
+    ambient `python3` from a checkout, where `src` is not on the path; there it is loaded from its file beside this
+    one."""
+    import importlib
+    try:
+        return importlib.import_module("baton_v12." + name)
+    except ImportError:
+        import importlib.util
+        place = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "baton_v12", name + ".py")
+        spec = importlib.util.spec_from_file_location("baton_v12_" + name, place)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
 
-    def __init__(self, why, exits=()):
-        self.why, self.exits = why, list(exits)
-        super().__init__(why + "".join("\n  " + label + ":\n    " + line for label, line in self.exits))
+
+def _exits():
+    """THE ONE exit facility, `baton_v12.exits` (08I)."""
+    return _shared("exits")
+
+
+# One printed command of a refusal, before it is carried: its exit label, its words (a Blank where the operator
+# fills one in, so its position is kept for the printed line) and the prose it is printed under.
+Form = collections.namedtuple("Form", "label words text")
+
+
+class Refusal(Exception):
+    """An operator-facing refusal. `why` is prose; `exits` are exits (`baton_v12.exits`: plain argv, the Blanks as
+    `fill`), each command runnable verbatim once its <blanks> are replaced; `lines` are their printed lines
+    (`joined`), rendered from the Forms while each Blank is still known by its position."""
+
+    def __init__(self, why, forms=()):
+        forms = list(forms)
+        self.why = why
+        self.lines = [joined(one.words) for one in forms]
+        _exits().attach(self, [_exits().exit(one.label, one.words, one.text, [word for word in one.words if isinstance(word, Blank)])
+                               for one in forms])
+        super().__init__(why + "".join("\n  " + text + ":\n    " + line for text, line in self.printed()))
+
+    def printed(self):
+        """(what it does, its printed line) of each command this refusal carries."""
+        return [(one["text"], line) for one, line in zip(self.exits, self.lines)]
 
 
 class _Met(Exception):
@@ -148,7 +193,8 @@ class _Loop(Exception):
 
 
 class _NoLegacyLink(Exception):
-    """`<instances root>/<project>` is a link, and not one to a timestamp directory directly under the root."""
+    """`<instances root>/<project>` is a link, and not a name link: one to a real directory directly under the root
+    that holds an installation."""
 
 
 def retired(name):
@@ -186,8 +232,15 @@ def source_justfile():
 
 
 def shown(word):
-    """One shell word: a Blank as it is, for the operator to replace; anything else quoted."""
-    return str(word) if isinstance(word, Blank) else shlex.quote(str(word))
+    """One shell word: a Blank as it is, for the operator to replace (its `literal` quoted); anything else quoted."""
+    if isinstance(word, Blank):
+        return (shlex.quote(word.literal) if word.literal else "") + str(word)[len(word.literal):]
+    return shlex.quote(str(word))
+
+
+def joined(words):
+    """THE printed line of these words: each `shown`."""
+    return " ".join(shown(word) for word in words)
 
 
 def recipe_argv(words, justfile=None):
@@ -199,12 +252,14 @@ def recipe_argv(words, justfile=None):
 
 def command(words, justfile=None):
     """The printed line of `recipe_argv`: each word quoted, a Blank as it is."""
-    return " ".join(shown(word) for word in recipe_argv(list(words), justfile))
+    return joined(recipe_argv(list(words), justfile))
 
 
 def slot(root):
     """`<instances root>/<project>` as one word of a printed command: the root quoted, the name left to fill in."""
-    return Blank(shlex.quote(root + "/") + PROJECT)
+    word = Blank(root + "/" + PROJECT)
+    word.literal = root + "/"
+    return word
 
 
 def _typed(path):
@@ -270,16 +325,22 @@ def invalid(name):
             + PATTERN + ", not 'current')")
 
 
-def form(recipe, justfile=None):
-    """(what to do, the command) for `recipe`: ITS FIXED FORM, the words of FORMS left to fill in. This is the one
-    thing a refusal prints as the way on; nothing an operator typed is put back into a command."""
+def form_of(recipe, justfile=None, text=None):
+    """The Form of `recipe`: ITS FIXED FORM, the words of FORMS left to fill in, under `text` when given. This is
+    the one thing a refusal prints as the way on; nothing an operator typed is put back into a command."""
     words = list(FORMS[recipe])
     blanks = [word for word in words if isinstance(word, Blank)]
     label = "the command" + (", replacing " + ", ".join(blanks[:-1]) + " and " + blanks[-1] if len(blanks) > 1 else ", replacing " + blanks[0] if blanks else "")
     if recipe == INSTALLER_COMMAND:
         from tools import command_errors
-        return label, command_errors.installed_line(recipe.split() + words)
-    return (label if recipe != "releases" else "list the instances and their project names", command([recipe] + words, justfile))
+        return Form(recipe, command_errors.installed_argv(recipe.split()) + words, text or label)
+    return Form(recipe, recipe_argv([recipe] + words, justfile), text or (label if recipe != "releases" else "list the instances and their project names"))
+
+
+def form(recipe, justfile=None):
+    """(what to do, the command line) of `form_of`."""
+    one = form_of(recipe, justfile)
+    return one.text, joined(one.words)
 
 
 def instances_root(environ=None):
@@ -290,8 +351,8 @@ def instances_root(environ=None):
     default = os.path.join(environ.get("HOME") or os.path.expanduser("~"), "baton-instances")
     named = environ.get(INSTANCES_ENV) or ""
     said = INSTANCES_ENV + "=" + repr(named) if named else "the default instances root " + default
-    fix = [("set it to the full path of a directory that no retired name leads to, replacing " + DIRECTORY + ", then run "
-            "the command again", "export " + INSTANCES_ENV + "=" + DIRECTORY)]
+    fix = [Form("export", ["export", Blank(INSTANCES_ENV + "=" + DIRECTORY)], "set it to the full path of a directory "
+                   "that no retired name leads to, replacing " + DIRECTORY + ", then run the command again")]
     if named and not os.path.isabs(named):
         raise Refusal(said + " is not an absolute path. A recipe does not run in the directory it was typed in, and only "
                       "your shell expands a `~`, and only an unquoted one, so the value would name another directory than "
@@ -334,25 +395,36 @@ def _installed(home):
     return place if _is_dir(os.path.join(home, HOME)) and _is_file(place) else None
 
 
+def directory_name(word):
+    """Whether `word` is the name of an installation's directory under the root: a project name or a timestamp."""
+    return type(word) is str and (TIMESTAMP.match(word) is not None or project_name(word))
+
+
+def _named(root, target):
+    """Whether link text `target` names an installation directly under `root` (a name link, 08D): exactly the name
+    of a real directory there, a project directory or a timestamp directory, that holds an installation."""
+    return directory_name(target) and _is_dir(os.path.join(root, target)) and _installed(os.path.join(root, target)) is not None
+
+
 def _home(root, name):
     """The real directory project `name` names under validated `root` (rule B): `<root>/<name>` when that is a
-    real directory, the timestamp directory beside it when it is the legacy link to one, None when it is
-    neither a directory nor a link. THE LEGACY LINK NAMES AN INSTALLATION THAT IS THERE (round 7): a link to
-    anything else, an empty timestamp directory included, raises _NoLegacyLink. Nothing is followed."""
+    real directory, the directory beside it when it is a name link to one (a team name or the legacy link), None
+    when it is neither a directory nor a link. A NAME LINK NAMES AN INSTALLATION THAT IS THERE (round 7): a link
+    to anything else, an empty timestamp directory included, raises _NoLegacyLink. Nothing else is followed."""
     at = os.path.join(root, name)
     if _is_dir(at):
         return at
     if not _is_link(at):
         return None
     target = os.readlink(at)
-    if TIMESTAMP.match(target) is None or not _is_dir(os.path.join(root, target)) or _installed(os.path.join(root, target)) is None:
+    if not _named(root, target):
         raise _NoLegacyLink(at)
     return os.path.join(root, target)
 
 
 def _no_legacy_link(at):
-    return ("the link " + at + " is not a project's legacy link, and a recipe follows no other " + RULE + ": a project is a "
-            "real directory, or a link whose text is exactly the name of a timestamp directory beside it that holds an "
+    return ("the link " + at + " is not a project's name link, and a recipe follows no other " + RULE + ": a project is a "
+            "real directory, or a link whose text is exactly the name of a directory beside it that holds an "
             "installation")
 
 
@@ -417,7 +489,7 @@ def unnamed(directory, root):
     or moves an installation (owner 2026-12-17)."""
     if TIMESTAMP.match(directory):
         return ("no project names it; it keeps its path, and this link names it, replacing " + PROJECT,
-                "ln -s -- " + shlex.quote(directory) + " " + slot(root))
+                joined(["ln", "-s", "--", directory, slot(root)]))
     return (invalid(directory) + "; no recipe selects it", None)
 
 
@@ -425,7 +497,7 @@ def select(chosen, verb, environ=None, justfile=None):
     """The Selection project `chosen` names, or a Refusal that says what is wrong and prints the fixed form of
     recipe `verb` and the listing."""
     root = instances_root(environ)
-    exits = [form(verb, justfile), form("releases", justfile)]
+    exits = [form_of(verb, justfile), form_of("releases", justfile)]
     if not chosen:
         raise Refusal("no project was named. Nothing was changed.", exits)
     if not project_name(chosen):
@@ -436,7 +508,7 @@ def select(chosen, verb, environ=None, justfile=None):
         raise Refusal(_no_legacy_link(str(link)) + ". Nothing was followed or changed.", exits) from None
     place = _installed(home) if home is not None else None
     if place is None and home is not None and _is_link(os.path.join(home, HOME)):
-        raise Refusal(os.path.join(home, HOME) + " is a link, and a recipe follows no link but a project's legacy "
+        raise Refusal(os.path.join(home, HOME) + " is a link, and a recipe follows no link but a project's name "
                       "link " + RULE + ". Nothing was followed or changed.", exits)
     if place is None:
         raise Refusal("there is no instance named " + repr(chosen) + " under " + root + " (no "
@@ -449,10 +521,112 @@ def resolve(chosen, verb, environ=None, justfile=None):
     return os.path.dirname(select(chosen, verb, environ, justfile).place)
 
 
+# -- the team name (08D, finding D51) ---------------------------------------------------------------------------
+#
+# ONE STABLE NAME PER TEAM, IN THE FOLDER ITS INSTANCES ARE PLACED IN, never machine-wide: `<folder>/<team>` is a name
+# link to the directory of the team's live instance, so `<folder>/<team>/instance/instance.json` is the instance a
+# team's scripts, `status` and `tui` name across releases. A later release is installed fresh under a new project
+# name and records the same team name (`bootstrap --team`); `job load` on it moves the name in one step (a rename of a
+# new link over the old one), refusing while the instance the name leaves still serves. An instance whose recorded
+# team name names another directory is RETIRED, and says so when opened (`instance.team_notice`).
+
+
+def beside(destination):
+    """(the folder, the directory name) of instance directory `destination`, `<folder>/<directory>/instance`, by its
+    real path: a legacy installation's directory is its timestamp directory."""
+    home = os.path.dirname(os.path.realpath(destination))
+    return os.path.dirname(home), os.path.basename(home)
+
+
+def team_name(folder, team, directory):
+    """What team name `team` in `folder` names, for the installation in `<folder>/<directory>`: None when there is no
+    such name yet, else the directory it names now (`directory` itself, or the team's live instance before this
+    one). A Refusal when `team` is no project name, is that directory's own name, or `<folder>/<team>` is not a
+    name link (a real directory, a file, or a link to anything but an installation beside it)."""
+    if not project_name(team):
+        raise Refusal("invalid team name " + repr(team) + ": a team name follows the project-name rule; "
+                      + invalid(team).split(": ", 1)[1])
+    if team == directory:
+        raise Refusal("the team name " + repr(team) + " is the name of the instance's own directory; a team name is "
+                      "a link beside the project directories, so it is none of them")
+    at = os.path.join(folder, team)
+    if not os.path.lexists(at):
+        return None
+    target = os.readlink(at) if _is_link(at) else None
+    if target is None:
+        raise Refusal(at + " is a real directory or file, so it is no team name; a team name is a link beside the "
+                      "project directories naming the live one. Choose another team name")
+    if target != directory and not _named(folder, target):
+        raise Refusal("the link " + at + " names " + repr(target) + ", which is no installation directory beside it, so "
+                      "it is no team name. Remove that link or choose another team name")
+    return target
+
+
+def predecessor(destination, team):
+    """08D review r2: THE TEAM'S INSTANCE BEFORE THIS ONE, recorded in instance.json at installation (`bootstrap
+    --team`) as `team_predecessor`: the directory the team name names while instance directory `destination` is
+    installed, or None when it names none yet (or this one). A load moves the name only from it, so an instance
+    another later one superseded never takes the name back; and whether this instance awaits its load or is retired
+    is read from it, with nothing written after the move. A Refusal as `team_name` says."""
+    folder, directory = beside(destination)
+    held = team_name(folder, team, directory)
+    return None if held in (None, directory) else held
+
+
+def name_instance(destination, team):
+    """THE ONE MOVE OF A TEAM NAME: make `<folder>/<team>` name instance directory `destination`'s own directory in
+    one step, created when absent and otherwise replaced by renaming a new link over it (a directory is never
+    replaced), with `folder` synced. A name that already names it is synced again, so rerunning after a failed sync
+    makes the move durable. Returns the directory it named before, or None. A Refusal as `team_name` says."""
+    folder, directory = beside(destination)
+    before = team_name(folder, team, directory)
+    at = os.path.join(folder, team)
+    if before in (None, directory):
+        if before is None:
+            os.symlink(directory, at)
+        _shared("durable").sync_directory(folder)
+    else:
+        moving = os.path.join(folder, "." + team + ".moving-" + str(os.getpid()))
+        os.symlink(directory, moving)
+        try:
+            _shared("durable").move(moving, at)     # the one file replacer: rename over the name, then sync the folder
+        except BaseException:
+            if os.path.lexists(moving):              # the rename did not happen
+                os.unlink(moving)
+            raise
+    return before
+
+
+def names_instance(destination, team):
+    """After `name_instance` failed: does the team name already name instance directory `destination`'s own
+    directory (the link was made or renamed, and only the folder's sync failed)? False when it cannot be read."""
+    folder, directory = beside(destination)
+    try:
+        return team_name(folder, team, directory) == directory
+    except (Refusal, OSError):
+        return False
+
+
+def team_target(destination, team):
+    """(the team name's path, the real directory it names, or None) for instance directory `destination` and its
+    recorded team name: resolved by `_home`, the one validated resolver, so a dangling link or one to anything but
+    an installation names nothing. Nothing is followed or changed."""
+    if not project_name(team or ""):
+        return None, None
+    folder, _ = beside(destination)
+    at = os.path.join(folder, team)
+    if not _is_link(at):
+        return at, None
+    try:
+        return at, _home(folder, team)
+    except _NoLegacyLink:
+        return at, None
+
+
 # The installer's own options (`tools.bootstrap`), as `just bootstrap` reads its EXTRA operand: None for a flag, () for
 # an option that takes any value, or the values it takes. tests/tools/test_deploy.py pins this to the real parser.
 INSTALLER = {"--inputs": (), "--example-inputs": None, "--project": (), "--destination": (), "--distro": (),
-             "--repository-source": (), "--channel": ("dev", "release"), "--no-repositories": None}
+             "--repository-source": (), "--channel": ("dev", "release"), "--no-repositories": None, "--team": ()}
 OPERANDS = ("--inputs", "--project", "--distro")           # the recipe's own positional operands
 NOTHING = ". Nothing was followed, built or changed."
 
@@ -479,11 +653,15 @@ def _placed(root, project):
     except _NoLegacyLink as link:
         raise Refusal(_no_legacy_link(str(link))) from None
     if home is None and os.path.lexists(at):
-        raise Refusal(at + " is neither a directory nor a project's legacy link, so nothing is installed there")
+        raise Refusal(at + " is neither a directory nor a project's name link, so nothing is installed there")
+    if _is_link(at) and TIMESTAMP.match(os.readlink(at)) is None:
+        raise Refusal(at + " is a team name, the link to " + os.readlink(at) + ", and an installation goes into its "
+                      "project's own directory: install under a new project name, naming " + project + " as its team "
+                      "name, and `job load` on the new instance moves the team name to it")
     home = at if home is None else home
     if _is_link(os.path.join(home, HOME)):
         raise Refusal(os.path.join(home, HOME) + " is a link, and nothing is installed through a link but a project's "
-                      "legacy link " + RULE)
+                      "name link " + RULE)
     return os.path.join(home, HOME)
 
 
@@ -582,7 +760,7 @@ def bootstrap_request(project="", distro="", extra="", where=None, environ=None,
             raise
         wrong.append(refusal.why)
     if wrong:
-        raise Refusal("; ".join(wrong) + NOTHING, [form("bootstrap", justfile)])
+        raise Refusal("; ".join(wrong) + NOTHING, [form_of("bootstrap", justfile)])
     rest = [word for name in INSTALLER if name in given for word in ([name] if given[name] is True else [name, given[name]])]
     return (["--destination", root, "--project", project] if project else []) + rest
 
@@ -592,11 +770,11 @@ def promote(environ=None, justfile=None):
     root = instances_root(environ)
     return Refusal("`just promote` and " + os.path.join(root, RETIRED_LINK) + " are retired " + RULING + ": an "
                    "instance is named by its project and upgraded in place. Nothing was selected or changed.",
-                   [("upgrade a project in place, replacing " + " and ".join(FORMS["deploy"]), form("deploy", justfile)[1]),
-                    ("install a new project into its own directory, replacing " + " and ".join(FORMS["bootstrap"]),
-                     form("bootstrap", justfile)[1]),
-                    ("an installation kept under a timestamp directory keeps its path and is named by a link beside it, "
-                     "replacing " + STAMP + " and " + PROJECT, "ln -s -- " + STAMP + " " + slot(root))])
+                   [form_of("deploy", justfile, "upgrade a project in place, replacing " + " and ".join(FORMS["deploy"])),
+                    form_of("bootstrap", justfile, "install a new project into its own directory, replacing "
+                              + " and ".join(FORMS["bootstrap"])),
+                    Form("link", ["ln", "-s", "--", STAMP, slot(root)], "an installation kept under a timestamp directory "
+                            "keeps its path and is named by a link beside it, replacing " + STAMP + " and " + PROJECT)])
 
 
 def main(argv=None, stream=sys.stdout, environ=None):

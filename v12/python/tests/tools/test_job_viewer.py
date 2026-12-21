@@ -64,13 +64,13 @@ def mine(listed):
 
     The fixture carries three stages and the other two are quiet, so an
     unscoped `assertIn("activity unknown", ...)` would pass on their lines
-    whatever the stage under test rendered.
+    whatever the stage under test rendered. The stage's row ends with its
+    stage id (the fixed columns); the Run's own reason lines (07F UNKNOWN,
+    08W D55 FAILED) may name the stage but are not its row.
     """
     held = []
     for one in listed:
-        if one.endswith("; admission evidence missing"):
-            continue  # 07F: the Run's own UNKNOWN reason line, not a stage row
-        if one.startswith("  ") and "implementation" in one and not held:
+        if one.startswith("  ") and one.endswith("/implementation") and not held:
             held.append(one)
         elif held and one.startswith("      "):
             held.append(one)
@@ -718,6 +718,49 @@ class TheKnownIdentitiesAreShown(ViewerCase):
         self.assertIn(stage["attempt_id"], detail)
         self.assertIn(stage["offer_id"], detail)
         self.assertGreater(max(len(one) for one in detail.splitlines()), 100)
+
+
+class EachPhaseNamesItsWorker(ViewerCase):
+    """083 (owner 2026-12-20): the Job detail names, per phase, the worker
+    that served it -- provider, model@level -- from a REAL reservation."""
+
+    def reserved(self):
+        """A REAL reservation of impl-a, a claude worker at claude-opus-5-5@medium."""
+        from tests.job_manager.test_scheduling import pool, principals
+
+        from baton_v12.job_manager import episodes, model_catalog, scheduler
+        from baton_v12.job_manager.submission import stage_rows
+
+        document = pool()
+        document["workers"][0]["provider"] = "claude"
+        document["workers"][0]["identity"] = model_catalog.identity("claude", "claude-opus-5-5", "max-1", "impl-a", level="medium")
+        scheduler.activate_pool(self.store, document, principals(document))
+        [row] = [one for one in stage_rows(self.store) if one["stage_id"] == "job-a/implementation"]
+        allocation = scheduler.reserve(self.store, episodes.attempting(dict(row), episodes.live_of(self.store, row["stage_id"])))
+        self.assertEqual(allocation["worker_id"], "impl-a")
+
+    def test_a_phase_with_no_current_allocation_still_names_the_worker_that_served_it(self):
+        """Review r1 (3): once the phase's attempt has no current allocation
+        (e.g. a review while an implementation correction runs), it still
+        names its latest allocation's worker -- never the current identity."""
+        from unittest import mock
+
+        from baton_v12.job_manager import scheduler
+        self.reserved()
+        with mock.patch.object(scheduler, "allocation_of", return_value=None):
+            document = self.document()
+        stage = document["jobs"][0]["stages"][0]
+        self.assertNotIn("worker_identity", stage)
+        self.assertEqual((stage["served_by"]["provider"], stage["served_by"]["model"]), ("claude", "claude-opus-5-5@medium"))
+        self.assertIn("  Workers: implementation (role) claude claude-opus-5-5@medium",
+                      render_detail(self.snapshot(document), "job-a", now=self.now))
+
+    def test_the_detail_names_the_reserved_workers_provider_and_model_at_level(self):
+        self.reserved()
+        detail = render_detail(self.snapshot(), "job-a", now=self.now)
+        self.assertIn("  Workers: implementation (role) claude claude-opus-5-5@medium", detail)
+        listed = self.listed()
+        self.assertIn("  Workers: implementation (role) claude claude-opus-5-5@medium", listed.splitlines())
 
 
 class TheViewerPerformsNoAct(ViewerCase):

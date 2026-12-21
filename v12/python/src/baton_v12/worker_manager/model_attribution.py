@@ -93,11 +93,45 @@ def assessment_of(control, attempt):
     return _accepted(control, _read(control, "provider.attribution", attempt))
 
 
-def reported_identity(account):
+# 08A (PushCoin D50, review r1): THE ONE WORDING for an attempt whose model use
+# is not assessed yet, owned here and carried as text through the status
+# document (`model_identity.text`, the `model_attribution` line); no reader
+# spells it again. The host reads the provider's report only from the result
+# the Run hands in, so before an assessment it says what the attempt's own
+# record shows -- never "missing" or "no evidence" -- and never claims a turn
+# did or did not report.
+AWAITING = {"not-started": ("pending", "pending: the provider has not started"),
+            "running": ("pending", "pending: read when the Run hands in its result"),
+            "handed-in": ("pending", "pending: result handed in, awaiting assessment"),
+            "ended": ("unconfirmed", "unconfirmed: the Run ended without handing in a result")}
+
+
+def awaiting(row):
+    """08A: `(confirmation, text)` for an attempt with no frozen assessment, from its attempt row (None: no
+    attempt yet). A handed-in result is awaiting assessment; a runtime not yet started has not run the provider;
+    a running one is read when it hands its result in; an ended one with no result will never be assessed."""
+    row = row or {}
+    if row.get("output") in ("freeze-requested", "frozen", "sealed"):
+        return AWAITING["handed-in"]
+    runtime = row.get("execution_runtime", "not-started")
+    if runtime in ("not-started", "start-requested"):
+        return AWAITING["not-started"]
+    return AWAITING["running" if runtime == "running" else "ended"]
+
+
+def reported_identity(account, row=None, *, selected=True):
     """05C (SCH-3b): `{"confirmation": "reported", "reported": [...]}` when the
-    provider reported the models that ran and they matched the selection,
-    else `{"confirmation": "unconfirmed"}`. A read of the frozen assessment."""
-    value = (account or {}).get("attribution") if type(account) is dict else None
+    provider reported the models that ran and they matched the selection; with
+    no frozen assessment yet, 08A's `{"confirmation": ..., "text": ...}` from
+    `awaiting(row)` (an attempt that started with no provider selection recorded
+    never gets one: unconfirmed); else `{"confirmation": "unconfirmed"}`. A read
+    of the frozen assessment and the attempt row."""
+    if account is None:
+        if not selected and awaiting(row) != AWAITING["not-started"]:
+            return {"confirmation": "unconfirmed"}
+        confirmation, text = awaiting(row)
+        return {"confirmation": confirmation, "text": text}
+    value = account.get("attribution") if type(account) is dict else None
     reported = value.get("contributors") if type(value) is dict else None
     if account is not None and account.get("outcome") == "matched" and type(reported) is list and reported:
         return {"confirmation": "reported", "reported": sorted(str(one) for one in reported)}
@@ -200,9 +234,14 @@ def _declared_timeout(control, attempt):
             return failure_cause.decode(value) if isinstance(value, dict) else (False, None)
         except ContractRefusal:
             return (False, None)
-    ending, reason, bound = (member(name) for name in ("declared_ending", "failure_reason", "seconds_bound"))
-    if ending != (True, "provider-failed") or reason != (True, "timeout"):
+    ending, reason, bound, status = (member(name) for name in ("declared_ending", "failure_reason", "seconds_bound", "provider_status"))
+    if ending != (True, "provider-failed"):
         return None
+    if reason != (True, "timeout"):
+        # Job 086 (D44): A PROVIDER A SIGNAL ENDED is a provider failure too, named
+        # by its exit (`provider exited 143 (SIGTERM)`), never an attribution question.
+        exited = failure_cause.provider_exit_text(status[1]) if status[0] else None
+        return None if exited is None else {"kind": exited, "detail": exited}
     at = str(bound[1]) + "s" if bound[0] and type(bound[1]) is int else "its bound"
     return {"kind": "timeout", "detail": "provider timed out at " + at}
 
@@ -631,13 +670,14 @@ def diagnostic_of(control, attempt):
         return attribution.diagnostic(None)
     account = assessment_of(control, attempt)
     value = account.get("attribution") if account else None
+    waiting = awaiting(attempts._attempt_row(control, attempt))[1] if account is None else None
     from . import provider_home
     state = provider_home.status_of(selected.get("home_root"), selected["delivery"]["home_identity"])
     try:
         label = provider_policy.context_record(selected["delivery"]["contract"]["adapter"], selected["phase"])
         context = ("; Native worker role: " + label["role"] + "; context label: " + label["context_label_digest"]
                    + "; worker instructions: " + label["worker_instructions_digest"]
-                   + "; label reported: " + ("no evidence" if account is None else
+                   + "; label reported: " + (waiting if account is None else
                                              "yes" if account.get("context_label") == label else "no"))
     except (ValueError, KeyError, TypeError, IndexError):
         context = "; Native worker role: unlabelled"
@@ -652,7 +692,7 @@ def diagnostic_of(control, attempt):
         if account is not None and account["outcome"] == ACCEPTED_OUTCOME:
             diagnostic = _accepted_text(account)
         elif account is None and cause not in ("launched-image-refused", "launched-image-invalid"):
-            diagnostic = "Model attribution pending. " + selection_text
+            diagnostic = "Model attribution " + waiting + ". " + selection_text
         elif hold:
             diagnostic = f"Model attribution held: {hold}. " + selection_text + "; host acceptance: held"
         else:
@@ -662,6 +702,10 @@ def diagnostic_of(control, attempt):
             image_text += "; launched-image binding: " + (cause or "matched")
         if isinstance(receipt, dict):
             image_text += "; image receipt: " + image_receipts.reference(attempt, receipt)["operation_id"]
+    elif account is None:
+        # 08A (D50): no assessment yet is not an attribution found missing; say what the attempt's record shows.
+        diagnostic = ("Model attribution " + waiting + ". Requested: "
+                      + str(selected["delivery"]["contract"]["selection"]["requested_model"]))
     else:
         if value is None:
             value = attribution.record(selected["delivery"], phase=selected["phase"], evidenced_build=None, raw=None)

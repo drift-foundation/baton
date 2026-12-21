@@ -42,7 +42,8 @@ import os
 import json
 
 from baton_v12.contracts import ContractRefusal
-from baton_v12.contracts.errors import name_value
+from baton_v12.contracts.errors import name_value, refuse_schema as _refuse
+from baton_v12.exits import attach, exit as _exit, refusal as _refusal
 from baton_v12.integration import oci_delivery, runtime
 from baton_v12.worker_manager import boundaries, launch as launch_module
 from baton_v12.worker_manager import source_boundary
@@ -96,10 +97,6 @@ IDENTITY_MEMBERS = ("image_digest", "profile_digest", "policy_digest",
                     "adapter_digest")
 
 
-def _refuse(message, *, category="integrity", code="schema"):
-    raise ContractRefusal(category, code, message)
-
-
 def _denied(message):
     raise ContractRefusal("policy", "denied", message)
 
@@ -116,14 +113,13 @@ def _directory(place, what):
 
 
 def _ending_refuse(message, attempt_id, *, step=None, exits=None, category="integrity", code="schema"):
-    from baton_v12.worker_manager.integration_retirement import _refusal, _remediation_exits, remediation
+    from baton_v12.worker_manager.integration_retirement import _remediation_exits, remediation
     raise _refusal(category, code, message + (remediation(attempt_id) if step is None else step),
                    _remediation_exits(attempt_id) if step is None else exits or [])
 
 
 def _refuse_with(message, exits):
     """05L-D round 3: a reconciler refusal. Its commands are DATA (`exits`); its prose names none."""
-    from baton_v12.worker_manager.integration_retirement import _refusal
     raise _refusal("refused", "precondition", message, exits)
 
 
@@ -782,7 +778,7 @@ class IntegrationRuntimePort:
                 f"attempt {attempt_id}'s final temp-space measurement could not be taken or recorded, so "
                 f"{what} is held and its temporary space is kept as it is. If the Job store's disk is full, free "
                 f"space on it first. {repeat}")
-            refusal.exits = exits
+            attach(refusal, exits)
             raise refusal
         return owner.verdict(attempt_id)
 
@@ -897,7 +893,7 @@ class IntegrationRuntimePort:
                 # it: the differing log is kept under another name (never
                 # deleted, never overwritten). The second repeats this ending; a
                 # caller on another path names its own repeat (`_keep_log`).
-                from baton_v12.worker_manager.integration_retirement import BATON, _exit, _refusal
+                from baton_v12.worker_manager.integration_retirement import BATON
                 raise _refusal("integrity", "schema",
                                "retained integration runtime log identity differs: a log already kept for this runtime names "
                                "another attempt, runtime or retention policy than this ending's, so it is not overwritten and "
@@ -1035,7 +1031,7 @@ class IntegrationRuntimePort:
                     f"the failed integration's target could not be held ({unheld}), so its grant is not ended. "
                     + (f"Repeat the same ending once that is corrected, as the installed owner run exactly: "
                        f"{temp_space_ledger.line_of(exits[0])}" if exits[0]["command"] else temp_space_ledger.NO_INTEGRATION_EXIT))
-                refusal.exits = exits
+                attach(refusal, exits)
                 raise refusal
         entry = next(one for one in entries_of(self.coordinator, self._target_id) if one["entry_id"] == assignment["entry_id"])
         unaccounted = {} if unadopted is None else {"delivery": "unaccounted", "cause": unadopted}
@@ -1362,7 +1358,6 @@ class IntegrationRuntimePort:
         """
         import subprocess
         from baton_v12.worker_manager import attempts, oci
-        from baton_v12.worker_manager.integration_retirement import _exit
         name = oci._runtime_name(attempts._start_operation_id(row))
         inspect = [_exit("inspect", [self.engine, "inspect", reference], "ask the engine about this integration start's container"), *after[1]]
         try:
@@ -1410,7 +1405,6 @@ class IntegrationRuntimePort:
         """
         import subprocess
         from baton_v12.worker_manager import oci
-        from baton_v12.worker_manager.integration_retirement import _exit
         argv = [self.engine, "rm", *(["--force"] if force else []), "--volumes", container]
         try:
             answer = self.engine_run(argv, seconds=60)
@@ -1489,7 +1483,6 @@ class IntegrationRuntimePort:
         """
         from baton_v12.worker_manager import attempts, intake, oci
         from baton_v12.worker_manager import integration_retirement as retirement
-        from baton_v12.worker_manager.integration_retirement import _exit
         held = boundaries.identity(attempt_id, "an integrator attempt id")
         row = attempts._require_attempt(self.manager, held)
         if row["assignment_generation"] is None:
@@ -1639,7 +1632,6 @@ class IntegrationRuntimePort:
     def _legacy_start(self, held, row, start):
         """The owner-settled start journalled before names were: its `runtime.start` must read back as this attempt's."""
         from baton_v12.worker_manager import attempts, oci
-        from baton_v12.worker_manager.integration_retirement import _exit
         from baton_v12.worker_manager.store import manager_signature
         operands = {"attempt_id": held, "labels": attempts._runtime_labels(row), "operation_id": start}
         try:
@@ -1673,7 +1665,7 @@ class IntegrationRuntimePort:
             # replaced by the reconciler's (`after`), complete for this instance.
             held = getattr(refused, "exits", None)
             if type(held) is list:
-                refused.exits = [one for one in held if (one.get("command") or [None])[0] != BATON] + [dict(one) for one in after[1]]
+                attach(refused, [one for one in held if (one.get("command") or [None])[0] != BATON] + list(after[1]))
             raise
         except (OSError, subprocess.TimeoutExpired) as unasked:
             _refuse_with(f"this cancelled integration's container log could not be kept ({type(unasked).__name__}), so its "

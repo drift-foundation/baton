@@ -50,6 +50,7 @@ import json
 import re
 
 from ..contracts import ContractRefusal, check_no_durable_secret, own
+from ..contracts.errors import refuse_schema as _refuse
 from ..contracts.errors import is_closed_pair, name_value
 
 __all__ = ["text", "identity", "instant", "deadline", "injected", "document",
@@ -77,10 +78,6 @@ GRAMMAR = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}"
                      r"T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z\Z")
 
 _FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
-
-
-def _refuse(message):
-    raise ContractRefusal("integrity", "schema", message)
 
 
 def text(value, what):

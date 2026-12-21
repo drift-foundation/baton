@@ -16,6 +16,7 @@ from ..records import read_rows
 import json
 
 from ..contracts import ContractRefusal, canonical_text, digest
+from ..contracts.errors import refuse as _refuse
 from ..contracts.errors import name_value
 from ..worker_manager import boundaries
 from . import creation
@@ -30,10 +31,6 @@ REQUEST_SCHEMA = "baton.v12.template-job.creation-request/1"
 # Where the serving manager finds the instance the operator named. They are
 # the command's own operands, held to the instance again by the manager.
 PLACE_MEMBERS = ("instance", "authority", "route")
-
-
-def _refuse(message):
-    raise ContractRefusal("refused", "precondition", message)
 
 
 def request_id(job_id, request_digest):

@@ -8,6 +8,7 @@ identities and times survive restart in the existing manager journal.
 from types import SimpleNamespace
 
 from ..contracts import ContractRefusal, check_no_durable_secret, digest
+from ..contracts.errors import refuse as _refuse
 from . import attempts, boundaries, documents, intake
 from .store import manager_signature
 
@@ -27,10 +28,6 @@ DISCHARGE = ("attempt_id", "assignment", "runtime_id", "cleanup_operation",
 
 class _NotReached(Exception):
     """Roll back the observation transaction without journalling an early read."""
-
-
-def _refuse(message, code="precondition"):
-    raise ContractRefusal("refused", code, message)
 
 
 def _identity(store, attempt_id):
@@ -108,7 +105,7 @@ def _selection(store, row, policy):
     held = _policy(policy, row)
     pin = _pin_of(store, row, assignment)
     if pin is not None and pin["policy"] != held:
-        _refuse("runtime deadline selection changed on retry", "operation-collision")
+        _refuse("runtime deadline selection changed on retry", code="operation-collision")
     if pin is None and store.operation_record(attempts._start_operation_id(row)) is not None:
         if held is not None:
             _refuse("a committed legacy start cannot acquire a runtime deadline")
@@ -147,9 +144,9 @@ def _start_allowed(store, row, policy):
 
 def _eligible(row):
     if row["cleanup"] not in ("pending", "blocked-on-intake") or row["execution_runtime"] == "destroyed":
-        _refuse("a terminal attempt cannot acquire a new deadline observation", "already-terminal")
+        _refuse("a terminal attempt cannot acquire a new deadline observation", code="already-terminal")
     if row["worker_disposition"] != "none":
-        _refuse("an answered attempt cannot acquire a new deadline observation", "already-terminal")
+        _refuse("an answered attempt cannot acquire a new deadline observation", code="already-terminal")
 
 
 def _reached(store, pin):
@@ -380,7 +377,7 @@ def advance_deadline(store, port, agent, adapter, *, attempt_id, retention_polic
             discharge = intake.discharge_quiescence_gate(store, port, attempt_id=attempt_id,
                                                          retention_policy_digest=retention_policy_digest)
             return documents.deadline_advanced(observation=reached, action="cancel", cleanup=cleanup, discharge=discharge)
-        _refuse("a terminal cleanup cannot acquire a new deadline ending", "already-terminal")
+        _refuse("a terminal cleanup cannot acquire a new deadline ending", code="already-terminal")
     if intent is None and row["worker_disposition"] != "none":
         _refuse("worker answered before deadline cancellation; use its ordinary ending")
     fence = _cancel_for_deadline(store, port, agent, adapter, row, pin, reached_id, reason)

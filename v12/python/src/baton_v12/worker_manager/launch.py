@@ -55,7 +55,7 @@ import os
 import stat
 
 from ..contracts import ContractRefusal, check_no_durable_secret
-from ..contracts.errors import name_value
+from ..contracts.errors import name_value, refuse_schema as _refuse
 from . import workspaces
 from . import attempt_logs
 from . import boundaries
@@ -308,10 +308,6 @@ MAX_LAUNCH_BYTES = 65536                       # 64 KiB
 # statement the worker proves for itself.
 READ_ONLY_FILE = 0o444
 READ_ONLY_DIR = 0o555
-
-
-def _refuse(message, code="schema"):
-    raise ContractRefusal("integrity", code, message)
 
 
 def _denied(message):

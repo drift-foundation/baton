@@ -5,6 +5,7 @@ The context is scoped to one invocation and restored even on an exception.
 """
 import argparse
 from contextvars import ContextVar
+import json
 import sys
 import traceback
 
@@ -35,6 +36,34 @@ def diagnostic(message, *, file=None):
         print(_line(message), file=sys.stderr)
     else:
         print(message, file=file)
+
+
+def refused(message, *, code):
+    """ONE `refused: ` line on stderr, and the caller's exit code (07O D13).
+
+    `code` is required: the commands that answer a refusal with 2 and those
+    that answer it with 1 each keep their own. The answer document, when there
+    is one, stays on stdout, so a scripted reader never parses a refusal out of
+    the document it expected.
+    """
+    diagnostic("refused: " + message, file=sys.stderr)
+    return code
+
+
+def say(value, *, stream=None, ensure_ascii=True):
+    """One answer, key-sorted and indented, on `stream` (stdout by default) (07O D13).
+
+    The same input renders the same bytes twice, which makes the output
+    comparable rather than merely readable. `ensure_ascii=False` keeps the
+    non-ASCII text of the commands that already wrote it unescaped.
+    """
+    print(json.dumps(value, indent=2, sort_keys=True, ensure_ascii=ensure_ascii), file=stream)
+    return 0
+
+
+def flags_given(words, flags):
+    """The `flags` these words give, as `--flag VALUE` or `--flag=VALUE` (a set; words only, nothing parsed)."""
+    return {flag for flag in flags if any(word == flag or word.startswith(flag + "=") for word in words)}
 
 
 class ArgumentParser(argparse.ArgumentParser):
@@ -89,16 +118,17 @@ def command_text(words):
 
 def named(argv, fill=()):
     """07Z: a command named INSIDE prose: its line in backticks, after the shared template label when it has words
-    to fill (`fill`, as `pool.template` reports them) -- never said to run as shown when it does not."""
-    import shlex
-    from tools import job_observation
-    return (job_observation.template_label(fill) if fill else "") + "`" + shlex.join(argv) + "`"
+    to fill (`fill`, as `pool.template` reports them) -- never said to run as shown when it does not. 082: THE ONE
+    rendering is `baton_v12.command_line.named`."""
+    from baton_v12 import command_line
+    return command_line.named(argv, list(fill))
 
 
 def shown(words):
-    """`named` for an installed command of these exact words; its `<placeholder>` words are the fill."""
+    """`named` for an installed command of these exact words; its `<placeholder>` words are the fill (082: once each,
+    `command_line.fill_of`)."""
     from baton_v12 import command_line
-    return named(installed_argv(words), [word for word in words if command_line.placeholder(str(word))])
+    return command_line.named(installed_argv(words))
 
 
 def selecting(words, selector):

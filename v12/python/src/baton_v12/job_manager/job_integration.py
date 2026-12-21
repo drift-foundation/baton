@@ -8,6 +8,7 @@ signatures and receipts remain replayable without changing their bytes.
 import json
 
 from ..contracts import ContractRefusal, digest
+from ..contracts.errors import refuse as _refuse
 # Compatibility export; object syntax and Git commands live in the adapter.
 from ..integration.ordinary_proof import target_commit
 from ..worker_manager import boundaries
@@ -27,10 +28,6 @@ def operation_of(job_id):
     Shared by `record` and `decline` (W386746): one Job, one disposition."""
     boundaries.identity(job_id, "a Job identity")
     return KIND + ":" + digest({"job_id": job_id}).split(":", 1)[1]
-
-
-def _refuse(message):
-    raise ContractRefusal("refused", "precondition", message)
 
 
 def accepted_candidate(store, job_id, operations, control):

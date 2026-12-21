@@ -16,7 +16,7 @@ from uuid import UUID, uuid4
 from baton_v12.authority import Authority, Refusal, objective_revision
 from unittest import mock
 
-from baton_v12.contracts import ContractRefusal
+from baton_v12.contracts import ContractRefusal, digest_of_bytes
 from baton_v12.job_manager import creation, creation_requests, reading, submission, work_views
 from tools.creation_ports import ProjectAdmission
 from tools import command_errors, disposition_command, job_capture_command, work_command
@@ -652,8 +652,12 @@ class ParkedCreateAndRevise(test_connected_creation.ConnectedCreationCase):
         self.assertEqual((renamed['revision'], renamed['display_name'], renamed['objective']), (3, 'B renamed', 'Sharper objective'))
         current, history, row = self.capture(work)
         self.assertEqual(current, dict(original, display_name='B renamed', objective='Sharper objective', objective_revision=3))
-        self.assertEqual([(entry['revision'], entry['display_name'], entry['objective']) for entry in history],
-                         [(1, 'B', original['objective']), (2, 'B', 'Sharper objective'), (3, 'B renamed', 'Sharper objective')])
+        # 08B: the current revision carries its full text, each earlier one its digest and size.
+        self.assertEqual([(entry['revision'], entry['display_name'], entry.get('objective'), entry.get('objective_chars'))
+                          for entry in history],
+                         [(1, 'B', None, len(original['objective'])), (2, 'B', None, len('Sharper objective')),
+                          (3, 'B renamed', 'Sharper objective', None)])
+        self.assertEqual(history[0]['objective_sha256'], digest_of_bytes(original['objective'].encode('utf-8')))
         self.assertEqual(row['phase'], 'parked')
         with self.assertRaisesRegex(Refusal, 'nothing to revise'):
             self.revise(work, '--title', 'B renamed', '--request-id', request_id())
@@ -689,6 +693,101 @@ class ParkedCreateAndRevise(test_connected_creation.ConnectedCreationCase):
         rows = [(seen, job_tui._row_name(seen, record)) for _, seen, record in view.jobs if (record.get('work_id') or seen.get('work_id')) == work]
         self.assertEqual([(seen['job_name'], row) for seen, row in rows], [('B renamed', 'B renamed')])
 
+    def test_a_32_kib_brief_is_created_revised_scheduled_and_published_as_its_summary(self):
+        """08B (owner 2026-12-20): an objective of up to 32768 characters is a Job's whole brief -- created,
+        revised and scheduled with its full text (the worker's task carries it) -- one character more
+        refuses at create and at revise with the bound and the fix, and the published status document
+        carries its first lines and length, not the text."""
+        from baton_v12.job_manager import job_archive, templates
+        brief = ('Team brief line one.\nSecond line: the scope.\n' + 'y' * 90 + '\n') * 300
+        brief = brief[:templates.MAX_STATEMENT - 1] + 'Z'
+        over = 'w' * (templates.MAX_STATEMENT + 1)
+        with self.assertRaisesRegex(Refusal, 'a Job objective is at most 32768 characters and this is 32769; shorten it'):
+            self.create('--title', 'Too long', '--objective', over, '--request-id', request_id())
+        receipt = json.loads(self.create('--title', 'Full brief', '--objective', brief, '--request-id', request_id(), '--json')[0])
+        work = receipt['work_id']
+        self.assertEqual(self.capture(work)[0]['objective'], brief)
+        with self.assertRaisesRegex(Refusal, 'a Job objective is at most 32768 characters and this is 32769'):
+            self.revise(work, '--objective', over, '--request-id', request_id())
+        revised = brief[:-1] + 'Q'
+        self.assertEqual(self.revise(work, '--objective', revised, '--request-id', request_id())['revision'], 2)
+        self.start(work=work)
+        store, _ = self.rows()
+        self.assertEqual(creation.resolution_of(store, self.job)['task']['statement'], revised)
+        # The worker's task is composed with the whole statement.
+        from tools import job_task
+        resolution = creation.resolution_of(store, self.job)
+        composed = job_task.instructions_for(dict(job_id=self.job, work_id=work, statement=revised, acceptance=resolution['acceptance'],
+                                                      scope=dict(resolution['scope']), template_version=resolution['template']['version']))
+        self.assertTrue(composed.startswith(revised + '\n'))
+        # Every bounded member at its bound, 4 UTF-8 bytes a character, composes; past the composer's own
+        # bound it refuses as integrity/limit (before 08B that refusal raised AssertionError: no such pair).
+        widest = dict(job_id=self.job, work_id=work, statement='\U0001F600' * templates.MAX_STATEMENT,
+                      acceptance=['\U0001F600' * (templates.ACCEPTANCE_LIMIT - 3) + str(n).zfill(3) for n in range(templates.MAX_ACCEPTANCE)],
+                      scope=dict(work=['v12'], tests=[]), template_version=resolution['template']['version'])
+        self.assertLessEqual(len(job_task.instructions_for(widest).encode('utf-8')), job_task.MAX_INSTRUCTIONS)
+        with mock.patch.object(job_task, 'MAX_INSTRUCTIONS', 1024), self.assertRaises(ContractRefusal) as caught:
+            job_task.instructions_for(widest)
+        self.assertEqual((caught.exception.category, caught.exception.code), ('integrity', 'limit'))
+        document = reading.read_status(self.owned['job_store'], authority_uuid=self.owned['authority_uuid'],
+                                       incarnation='observer', clock=lambda: '2026-12-15T00:00:00.000Z',
+                                       authority_store=self.owned['authority_store'])
+        place = Path(self.root, 'status.json')
+        live, _ = job_archive.publish(place, document)
+        # Each published copy is the summary, holding the brief's second line once; the brief holds it 300 times.
+        self.assertLess(place.read_bytes().count(b'Second line: the scope.'), 50, 'no full brief is published')
+        found = next(one for one in live['works'] if one['work_id'] == work)
+        summary = 'Team brief line one.\nSecond line: the scope.\n' + 'y' * 90 + '\n(first lines of 32768 characters; full text: job status J)'
+        self.assertEqual((found['objective'], found['objective_length']), (summary, templates.MAX_STATEMENT))
+        self.assertEqual(found['capture']['objective_length'], templates.MAX_STATEMENT)
+        self.assertIn('Objective: ' + summary, work_views.view(live, found)['details'])
+        # The live `status --json` read prints the same summary (review r1 item 7).
+        from tools import stack
+        printed = io.StringIO()
+        stack.status(self.root, stream=printed, reader=lambda: document, as_json=True)
+        self.assertEqual(next(one for one in json.loads(printed.getvalue())['works'] if one['work_id'] == work)['objective'], summary)
+        # The TUI Details read the full text of the selected Job from the Authority.
+        from tools import instance, job_status
+        self.assertEqual(job_status.read_objective(instance.settings(instance.read(self.selector)), work),
+                         dict(work_id=work, title='Full brief', objective=revised, objective_revision=2))
+        # A short objective publishes byte-identically.
+        sibling = next(one for one in live['works'] if one['work_id'] == self.captures[0]['work_id'])
+        self.assertEqual(sibling['objective'], self.captures[0]['objective'])
+        self.assertNotIn('objective_length', sibling)
+        # `job status J` keeps the full current text.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(work_command.main(['show', '--instance', self.selector, '--work', receipt['display_id']]), 0)
+        shown = json.loads(out.getvalue())
+        self.assertEqual((shown['capture']['objective'], shown['objective_history'][-1]['objective'], shown['text']['objective']),
+                         (revised, revised, revised))
+        self.assertEqual((shown['objective_history'][0]['objective_chars'], 'objective' in shown['objective_history'][0]),
+                         (templates.MAX_STATEMENT, False))
+
+    def test_a_job_created_with_its_first_run_shows_its_full_objective_and_publishes_its_summary(self):
+        """08B review r1 items 8-9: a Job created with `job create --schedule` has no capture; its objective
+        is its Run's statement, read by the one `work_views.job_text` for `job status J` and the TUI
+        Details, and by the status read for the Jobs list (summarized when published)."""
+        from baton_v12.job_manager import job_archive, templates
+        from tools import instance, job_manager, job_status
+        brief = 'Scheduled brief.\n' + 's' * (templates.MAX_STATEMENT - 17)
+        said = io.StringIO()
+        self.assertEqual(job_manager.main(self.argv(task='scheduled-brief', statement=brief), stream=said), 0, said.getvalue())
+        work = json.loads(said.getvalue())['work_id']
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            self.assertIsNone(authority.work_capture(work))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(work_command.main(['show', '--instance', self.selector, '--work', work]), 0)
+        self.assertEqual(json.loads(out.getvalue())['text'], dict(title='scheduled-brief', objective=brief, objective_revision=None))
+        settings = instance.settings(instance.read(self.selector))
+        self.assertEqual(job_status.read_objective(settings, work)['objective'], brief)
+        found = next(one for one in job_status.read(settings)['works'] if one['work_id'] == work)
+        self.assertEqual(found['objective'], brief)
+        published = next(one for one in job_archive.published(dict(works=[found]))['works'])
+        self.assertEqual((published['objective'], published['objective_length']),
+                         ('Scheduled brief.\n' + 's' * 223 + '\n(first lines of 32768 characters; full text: job status J)', templates.MAX_STATEMENT))
+
     def test_nomination_binds_the_current_revision_and_revise_then_refuses(self):
         work = self.captures[1]['work_id']
         self.revise(work, '--objective', 'Revised before scheduling', '--request-id', request_id())
@@ -698,7 +797,7 @@ class ParkedCreateAndRevise(test_connected_creation.ConnectedCreationCase):
             selection = authority.work_selection(work)['selection']
         self.assertEqual((selection['objective_revision'], selection['objective']), (2, 'Revised before scheduling'))
         with self.assertRaisesRegex(Refusal, 'nominated Run executing objective revision 2, and a Job is revised only while parked'
-                                    '.*run thread ruling ' + self.job + ' --instance INSTANCE.*job create.*job close'):
+                                    '.*run thread ruling ' + self.job + " --instance '<instance.json>'.*job create.*job close"):
             self.revise(work, '--objective', 'Too late', '--request-id', request_id())
         self.assertEqual(self.capture(work)[0]['objective'], 'Revised before scheduling')
         self.assertEqual(self.start(), receipt, 'exact schedule replay keeps the original Run')
@@ -719,7 +818,7 @@ class ParkedCreateAndRevise(test_connected_creation.ConnectedCreationCase):
         said = str(refused.exception)
         for needed in ('Job ' + display + ' was revised after this schedule request was composed',
                        'binds objective revision 1, the Job is at revision 2',
-                       '`baton-v12-stack job status ' + display + ' --instance INSTANCE`',
+                       "`baton-v12-stack job status " + display + " --instance '<instance.json>'`",
                        objective_revision.step('schedule', job=display),
                        'a NEW request id (--run-id and --request-file)'):
             self.assertIn(needed, said)
@@ -765,7 +864,7 @@ class ParkedCreateAndRevise(test_connected_creation.ConnectedCreationCase):
                 '--authority-uuid', self.owned['authority_uuid'], '--participant', OWNER, '--work', work,
                 '--request-id', 'closed-015', '--rationale', 'Delivered elsewhere',
                 '--evidence-kind', 'work', '--evidence-reference', self.captures[1]['work_id']]), 0)
-        with self.assertRaisesRegex(Refusal, 'is closed; a terminal Job keeps its text.*job create --title'):
+        with self.assertRaisesRegex(Refusal, 'is closed; a terminal Job keeps its text.*job create --instance .* --title'):
             self.revise(work, '--objective', 'After closing', '--request-id', request_id())
         self.assertEqual(self.capture(work)[1][-1]['revision'], 1)
 
@@ -821,10 +920,12 @@ class TheInstalledCommand(test_connected_creation.ConnectedCreationCase):
         self.assertTrue(out.startswith('revised Job ' + shown + ' (' + work + ') to revision 2: Quick idea'), out)
         captured, history, _ = self.capture(work)
         self.assertEqual((captured['objective'], captured['objective_revision']), ('Sharper text', 2))
-        self.assertEqual([(one['revision'], one['objective']) for one in history], [(1, 'First text'), (2, 'Sharper text')])
-        # `job status J` shows the whole history.
+        self.assertEqual([(one['revision'], one.get('objective')) for one in history], [(1, None), (2, 'Sharper text')])
+        # `job status J` shows the whole history: 08B, the current text in full, earlier ones as digest and size.
         out, _ = self.stack('job', 'status', shown, '--instance', self.selector)
-        self.assertEqual([one['objective'] for one in json.loads(out)['objective_history']], ['First text', 'Sharper text'])
+        self.assertEqual([(one.get('objective'), one.get('objective_sha256'), one.get('objective_chars'))
+                          for one in json.loads(out)['objective_history']],
+                         [(None, digest_of_bytes(b'First text'), len('First text')), ('Sharper text', None, None)])
         # A Run identity is never a Job: J only.
         self.stack('job', 'revise', '--instance', self.selector, '--objective', 'x', '--request-id', request_id(), expected=2)
 
@@ -913,6 +1014,28 @@ class TheInstalledCommand(test_connected_creation.ConnectedCreationCase):
         out, _ = self.stack(*words[1:])
         self.assertEqual(json.loads(out)['job_id'], self.job)
 
+    def test_an_objective_past_the_bound_refuses_to_schedule_naming_job_revise(self):
+        """08B review r2 (C-c): a Job whose objective is past `MAX_STATEMENT` (loaded from before 08B; here
+        the bound is lowered instead) refuses `job schedule` before anything is retained, naming `job revise J`;
+        once revised, the same schedule succeeds."""
+        from baton_v12.job_manager import templates
+        receipt = self.installed_create('Long loaded', 'x' * 80)
+        argv = ['job', 'schedule', receipt['display_id'], '--instance', self.selector, '--task', 'Long loaded',
+                '--run-id', self.job, '--request-file', self.request_file, '--source-commit', self.nomination_commit,
+                '--job-scope', 'v12', '--acceptance', 'Independently reviewed', '--template', 'implementation-review/1']
+        with mock.patch.object(templates, 'MAX_STATEMENT', 64):
+            _, err = self.stack(*argv, expected=1)
+            # A143 join: `revise` is a command-table entry rendered by 082's one renderer, so its `<text>` blank is labelled.
+            self.assertIn("Job " + receipt['display_id'] + "'s objective is 80 characters and a scheduled Job's is at most 64; "
+                          "shorten it with Template, not runnable as shown; first replace <text>: `baton-v12-stack job revise "
+                          + receipt['display_id'] + " --objective '<text>' --request-id ", err)
+            self.assertIn(" --instance " + self.selector + "`, then schedule it", err)
+            self.assertFalse(os.path.exists(self.request_file))
+            self.stack('job', 'revise', receipt['display_id'], '--instance', self.selector, '--objective', 'x' * 64,
+                       '--request-id', request_id())
+            out, _ = self.stack(*argv)
+        self.assertEqual(json.loads(out)['job_id'], self.job)
+
     def test_a_parked_create_needs_no_worker_and_scheduling_checks_the_role(self):
         from tools.creation_ports import BindingRefusal
         receipt = self.installed_create('No pool yet', 'Captured before any worker')
@@ -938,18 +1061,18 @@ class EveryNamedCommandParses(unittest.TestCase):
     """Review 2026-12-15 (round 3): every command a refusal or hint of this Job
     names parses with its operands. The docs test does not read Python strings."""
 
-    SAMPLE = dict(job='0AB', run='20000000-0000-4000-8000-000000000009', instance='INSTANCE')
+    SAMPLE = dict(job='0AB', run='20000000-0000-4000-8000-000000000009', instance='INSTANCE', tier='3', fit='compiler')
 
     def parses(self, command):
         from tests.tools import test_terminal_job_archive
         test_terminal_job_archive.RefusalCommandsParse('test_every_named_command_parses_through_the_release_router').parses(command)
 
     def test_every_installed_step_parses_under_the_installed_router(self):
-        named = [(objective_revision, key) for key in objective_revision.STEPS] + [(objective_revision, 'close')]
-        named += [(job_capture_command, key) for key in job_capture_command.STEPS]
+        named = [(objective_revision, key) for key in objective_revision.STEPS] + [(objective_revision, 'close'), (objective_revision, 'status'),
+                                                                                  (objective_revision, 'create')]
+        named += [(job_capture_command, key) for key in job_capture_command.STEPS] + [(job_capture_command, 'status')]
         for module, key in named:
-            command = (objective_revision.step(key, **self.SAMPLE).strip('`') if module is objective_revision
-                       else module.STEPS[key].format(**self.SAMPLE))
+            command = module.step(key, **self.SAMPLE).split('`')[1]
             with self.subTest(step=key, command=command):
                 self.parses(command)
         # 080: the one `job schedule J` argv every hint renders (`templates.schedule_words`), with and without a Run id.
@@ -958,6 +1081,30 @@ class EveryNamedCommandParses(unittest.TestCase):
         for words in (templates.schedule_words('0AB', 'INSTANCE'), templates.schedule_words('0AB', run_id='<new-uuid>')):
             with self.subTest(step='schedule', command=words):
                 self.parses(shlex.join(['baton-v12-stack', *words]))
+
+    def test_082_a_named_retry_carries_the_owners_own_tier_and_kind(self):
+        """082 review r1: `--from FILE --tier 3 --fit compiler` names the revise with tier 3 and kind compiler, never a
+        fixed tier 2; only what the owner did not give is a labelled blank."""
+        from tools import command_errors
+        with self.assertRaises(command_errors.CommandRefusal) as refused:
+            job_capture_command.create_main(['--instance', '/i.json', '--from', '/jobs.md', '--tier', '3', '--fit', 'compiler'])
+        said = str(refused.exception)
+        self.assertIn("--instance /i.json --tier 3 --fit compiler --request-id ", said)
+        self.assertIn("Template, not runnable as shown; first replace <job>: ", said)
+        with self.assertRaises(command_errors.CommandRefusal) as refused:
+            job_capture_command.create_main(['--instance', '/i.json', '--from', '/jobs.md', '--tier', '1'])
+        self.assertIn("--tier 1 --fit '<kind>'", str(refused.exception))
+
+    def test_082_a_stale_nomination_names_one_instance_in_every_command(self):
+        """082 review r2: status and schedule in one refusal complete the same instance (`command_line.instance`)."""
+        from baton_v12 import command_line
+        token = command_line.SELECTED.set('/srv/i.json')
+        try:
+            said = objective_revision.stale_nomination(dict(display_id='0AB', objective_revision=1), dict(objective_revision=2))
+        finally:
+            command_line.SELECTED.reset(token)
+        self.assertNotIn('<instance', said)
+        self.assertEqual(said.count('--instance /srv/i.json'), 2, said)
 
     def test_no_refusal_text_names_a_command_outside_steps(self):
         import ast, re

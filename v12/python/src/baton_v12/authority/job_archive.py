@@ -15,21 +15,13 @@ from . import run_selection
 
 SCHEMA = 'baton.v12.job-archive/1'
 KIND = 'job-archive'
-# Release 31 review: every command a refusal names is an installed spelling
-# with its exact operands; tests/tools/test_terminal_job_archive.py parses
-# each entry through the router. (059: the archive is `job archive J`.)
-STEPS = dict(
-    archive='baton-v12-stack job archive {job} --instance INSTANCE',
-    view='baton-v12-stack job status {job} --instance INSTANCE',
-    status='baton-v12-stack status --instance INSTANCE',
-    close='baton-v12-stack job close {job} --instance INSTANCE --participant OWNER --request-id NEW_UUID --outcome OUTCOME --rationale TEXT',
-    withdraw_replacement='baton-v12-stack job withdraw-replacement {job} --instance INSTANCE --expect-run {run} --reason REASON',
-)
 
 
 def step(name, **operands):
-    """One named command, quoted for a refusal."""
-    return '`' + STEPS[name].format(**operands) + '`'
+    """One named command, in backticks for a refusal: 082, an entry of the one archive command table
+    (`job_manager.job_archive.STEPS`, parsed through the router by tests/tools/test_terminal_job_archive.py)."""
+    from ..job_manager.job_archive import step as archive_step
+    return archive_step(name, **dict(dict(outcome='<outcome>'), **operands))
 
 
 def history(core, work_id):

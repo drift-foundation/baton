@@ -304,6 +304,12 @@ def alive(record):
     return ownership(record) == LIVE
 
 
+def serving(root):
+    """THE ONE "IS THIS STACK STOPPED" READ: [(process, its ownership)] of every supervisor under state `root` that
+    is live or unverifiable (`UNKNOWN` is no proof of absence). Empty means stopped."""
+    return [(name, held) for name in PROCESSES for held in (ownership(read_record(root, name)),) if held in (LIVE, UNKNOWN)]
+
+
 def publisher_may_run(root):
     """04B: is a publisher possibly running for this root? Only a record
     positively ABSENT or GONE says no; an unverifiable one (`UNKNOWN`) is
@@ -1291,14 +1297,14 @@ def _print_job_outcomes(published, stream):
         row = job_viewer.run_row(published["document"], job, observed)
         print("Job " + (row["display"] + " " if row["display"] else "") + observed["job_name"] + " | " + observed["project_name"]
               + " | " + observed["team_name"] + ": " + row["words"], file=stream)
-        if observed["headline_reason"]:
-            print("  " + observed["headline_reason"], file=stream)
-        if row["job_line"]:
-            print("  " + row["job_line"], file=stream)
+        for line in row["detail"]:
+            print("  " + line, file=stream)
         if earlier.get(job.get("job_id")):
             print("  " + job_archive.earlier_line(earlier[job["job_id"]]), file=stream)
         print("  Job age " + job_observation.job_age(job, published["document"].get("observed_at")), file=stream)
         print("  " + observed["summary"], file=stream)
+        if observed.get("workers"):
+            print("  " + observed["workers"], file=stream)
         for one in observed["phases"]:
             # Workflow phase naming (verify-001): the phase is read under its
             # template's own name; the stage id stays beside it as the exact
@@ -1323,10 +1329,12 @@ def _print_job_outcomes(published, stream):
             print("  Cancellation: " + _status_text(cancellation.get("trigger")) + "; shutdown " + _status_text(cancellation.get("shutdown")), file=stream)
 
 
-def status(root, *, stream=sys.stdout, environ=None, now=None, reader=None, as_json=False, project=None, archive="visible"):
+def status(root, *, stream=sys.stdout, environ=None, now=None, reader=None, as_json=False, project=None, archive="visible", retired=None):
     answer, snapshot_read = _status_observation(root, now=now, environ=environ)
     if reader is not None:
-        document = reader()
+        # 08B: a live read prints what the publisher would publish: each Job objective as its summary.
+        from baton_v12.job_manager import job_archive
+        document = job_archive.published(reader())
         snapshot_read = {"state": "fresh", "canonical": bool(document.get("canonical")), "document": document,
                          "observed_age_seconds": 0.0, "published_age_seconds": 0.0}
         answer["jobs"] = _jobs(snapshot_read)
@@ -1347,6 +1355,8 @@ def status(root, *, stream=sys.stdout, environ=None, now=None, reader=None, as_j
             raise StackRefusal("no status document is available for export")
         print(json.dumps(snapshot_read["document"], sort_keys=True), file=stream)
         return 0
+    if retired:
+        print(retired, file=stream)             # 08D: a retired or awaiting instance says so first
     _print_job_outcomes(snapshot_read, stream)
     print("Services:", file=stream)
     for name in PROCESSES:
@@ -2138,7 +2148,7 @@ def monitor(root, *, interval, ticks, stream=sys.stdout, todo=False, environ=Non
                             "--ticks", str(ticks)] + (["--todo"] if todo else []) + project_views.argv(project) + job_archive.argv(archive), stream=stream)
 
 
-def tui(root, *, interval, environ=None, project=None, archive="visible", max_snapshot_bytes=None):
+def tui(root, *, interval, environ=None, project=None, archive="visible", max_snapshot_bytes=None, retired=None):
     """W386308: the read-only terminal interface, over the same published snapshot.
 
     Like `monitor` it reads and nothing else; leaving it does not stop
@@ -2150,9 +2160,9 @@ def tui(root, *, interval, environ=None, project=None, archive="visible", max_sn
     from baton_v12.job_manager import project_views, job_archive
 
     if environ is None or not any(environ.get(name) for name in REQUIRED):
-        return job_tui.main(["--status", str(snapshot_path(root)), "--interval", str(interval)] + project_views.argv(project) + job_archive.argv(archive) + limit_args)
+        return job_tui.main(["--status", str(snapshot_path(root)), "--interval", str(interval)] + project_views.argv(project) + job_archive.argv(archive) + limit_args, **({"retired": retired} if retired else {}))
     from tools import job_status
-    return job_tui.main(["--interval", str(interval)] + project_views.argv(project) + job_archive.argv(archive) + limit_args, source=job_status.source(configured(environ), published=snapshot_path(root), publisher=lambda: publisher_may_run(root), **({} if max_snapshot_bytes is None else {"max_snapshot_bytes": max_snapshot_bytes})))
+    return job_tui.main(["--interval", str(interval)] + project_views.argv(project) + job_archive.argv(archive) + limit_args, **({"retired": retired} if retired else {}), source=job_status.source(configured(environ), published=snapshot_path(root), publisher=lambda: publisher_may_run(root), **({} if max_snapshot_bytes is None else {"max_snapshot_bytes": max_snapshot_bytes})))
 
 
 def repository(document, *, stream=sys.stdout):
@@ -2500,7 +2510,8 @@ def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack"):
             if not taken.snapshot and any(environ.get(name) for name in REQUIRED):
                 settings = configured(environ)
                 reader = lambda: job_status.read(settings)
-            return status(root, stream=stream, environ=environ, reader=reader, as_json=taken.json, project=taken.project, archive=taken.archive)
+            return status(root, stream=stream, environ=environ, reader=reader, as_json=taken.json, project=taken.project, archive=taken.archive,
+                          retired=instances.team_notice(document) if taken.instance else None)
         if taken.command == "repository":
             if not taken.instance:
                 command_errors.diagnostic("refused: `repository` reads an instance's own "
@@ -2523,7 +2534,7 @@ def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack"):
                            # an explicit `--snapshot` replay the publisher file exactly as before.
                            environ=environ if taken.instance and not taken.snapshot else None)
         if taken.command == "tui":
-            return tui(root, interval=taken.interval, environ=environ, **({"max_snapshot_bytes": taken.max_snapshot_bytes} if taken.max_snapshot_bytes != job_viewer.MAX_SNAPSHOT_BYTES else {}), **dict({"project": taken.project} if taken.project else {}, **({"archive": taken.archive} if taken.archive != "visible" else {})))
+            return tui(root, interval=taken.interval, environ=environ, retired=instances.team_notice(document) if taken.instance else None, **({"max_snapshot_bytes": taken.max_snapshot_bytes} if taken.max_snapshot_bytes != job_viewer.MAX_SNAPSHOT_BYTES else {}), **dict({"project": taken.project} if taken.project else {}, **({"archive": taken.archive} if taken.archive != "visible" else {})))
         return publish(root, environ=environ)
     except StackRefusal as refusal:
         command_errors.diagnostic("refused: " + str(refusal), file=stream)

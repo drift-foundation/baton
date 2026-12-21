@@ -103,6 +103,7 @@ from ..records import read_rows
 import json
 
 from ..contracts import ContractRefusal, digest, digest_of_bytes
+from ..contracts.errors import refuse as _refuse
 from ..contracts.errors import name_value, sample_of
 from ..worker_manager import boundaries, frozen_output_of
 from . import (cancellation, creation, documents, episodes, failure_analysis,
@@ -151,10 +152,6 @@ __all__ = ["RECOVERY_SELECTION", "RECOVERY_DECISION", "RECOVERY_TEMPLATE",
            "review_stage_id", "publication_stage_id",
            "GATE_UNAVAILABLE", "GATE_REASONS", "execution_gate",
            "admission_readiness"]
-
-
-def _refuse(message, *, category="refused", code="precondition"):
-    raise ContractRefusal(category, code, message)
 
 
 def _denied(message):

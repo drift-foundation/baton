@@ -325,11 +325,13 @@ def complete_withdrawal(core, *, actor, reservation, reason):
         if (current['selected_job_id'] != reservation['job_id'] or current['acting_job_id'] == reservation['job_id']
                 or current['history'][-1]['disposition'] != 'replacement-pending'
                 or current['history'][-1]['receipt'].get('reservation_operation') != reservation['operation_id']):
+            from .job_archive import step as archive_step
             raise Refusal('replacement Run ' + reservation['job_id'] + ' is no longer a pending election (selected Run '
                           + str(current['selected_job_id']) + ', acting Run ' + str(current['acting_job_id'])
                           + '), so there is nothing to withdraw; the selected Run is ' + str(current['selected_job_id'])
-                          + ': follow it with `job status ' + work_id + '`, stop it with `job cancel ' + work_id + ' --run ' + str(current['selected_job_id'])
-                          + '`, or once it has ended replace it with `job replace-run ' + work_id + ' --expect-run ' + str(current['selected_job_id']) + '`')
+                          + ': follow it with ' + archive_step('view', job=work_id) + ', stop it with '
+                          + archive_step('cancel', job=work_id, run=str(current['selected_job_id']))
+                          + ', or once it has ended replace it with ' + archive_step('replace', job=work_id, run=str(current['selected_job_id'])))
         revision = current['revision']
         receipt = dict(schema='baton.v12.run-replacement-withdrawal/1', authority_uuid=core.authority_uuid, work_id=work_id,
                        job_id=reservation['predecessor'], withdrawn_job_id=reservation['job_id'], revision=revision,

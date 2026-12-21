@@ -447,7 +447,7 @@ class TheImplementationTier(TierCase):
         self.assertEqual(summary["untiered_attempts"][0], first)
         self.assertEqual(summary["workers"], ["impl-unknown", "review-unknown"])
         self.assertIn("`baton-v12-stack pool check --instance " + self.INSTANCE + "`", summary["fix"])
-        self.assertEqual(job_observation.tier_cell({"cost_tier": summary}), "2 +untiered")
+        self.assertEqual(job_observation.tier_cell({"cost_tier": summary}), "2")
         said = job_observation.tier_summary({"cost_tier": summary})
         self.assertIn("; untiered: tier selection not applied (no eligible worker of this phase runs a model the catalog "
                       "knows: impl-unknown, review-unknown) to attempt(s) " + first, said)
@@ -774,7 +774,7 @@ class TiersOfAnotherCatalogVersion(TierCase):
         summary = cost_tier.summary(self.jobs, "job-a")
         self.assertEqual((summary["catalog_version"], summary["scale"]), (1, 1))
         from tools import job_observation
-        self.assertEqual(job_observation.tier_cell({"cost_tier": summary}), "1 (v1)")
+        self.assertEqual(job_observation.tier_cell({"cost_tier": summary}), "1")
         self.assertIn("cost tier 1 (catalog v1)", job_observation.tier_summary({"cost_tier": summary}))
         self.assertIn("cost tier 1 (catalog v1)", job_observation.attempt_tier_text(record))
         # 05Q review r2. The instance is refreshed onto catalog v2. The
@@ -1127,7 +1127,7 @@ class TiersOfAnotherCatalogVersion(TierCase):
             "the provider)")
         self.assertEqual(job_observation.attempt_tier_text({"tier": 4, "reason": "start"}),
                          "cost tier 4 (catalog v1) (the Run's starting tier)")
-        self.assertEqual(job_observation.tier_cell({"cost_tier": {"start": 1, "current": 0, "catalog_version": 2}}), "1→0")
+        self.assertEqual(job_observation.tier_cell({"cost_tier": {"start": 1, "current": 0, "catalog_version": 2}}), "0")
 
 
 class TheDesignProposedTier(unittest.TestCase):

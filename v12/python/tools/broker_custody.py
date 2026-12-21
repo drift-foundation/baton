@@ -267,7 +267,7 @@ def custody_faults(root, *, instances=None, extra_instances=()):
         homes_root = None
         faults.append(Fault(os.environ.get(INSTANCES_ROOT_ENV) or DEFAULT_INSTANCES_ROOT, "not followed",
                             refusal.why + " Its instances were NOT scanned",
-                            "; ".join(label + ": " + line for label, line in refusal.exits)))
+                            "; ".join(text + ": " + line for text, line in refusal.printed())))
     for instance_dir in _instance_dirs(homes_root, extra_instances, unfollowed):
         registries, candidates, homes = _locations(instance_dir, unfollowed)
         for registry in registries:

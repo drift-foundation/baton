@@ -56,7 +56,7 @@ contract agree until they don't.
 import re
 
 from ..contracts import ContractRefusal
-from ..contracts.errors import name_value, type_name_of
+from ..contracts.errors import name_value, refuse_schema as _refuse, type_name_of
 from ..contracts.secrets import check_no_durable_secret
 from . import boundaries
 
@@ -162,10 +162,6 @@ _FINISH = ("status", "stderr")
 # BYTES, because a frame header is bytes off a stream and a str
 # pattern applied to one is a TypeError rather than a refusal.
 _DIGITS = re.compile(rb"\A[0-9]+\Z")
-
-
-def _refuse(message, code="schema"):
-    raise ContractRefusal("integrity", code, message)
 
 
 class ChannelPort:

@@ -5,7 +5,7 @@ import os
 import re
 from typing import NamedTuple
 
-from ..contracts import ContractRefusal
+from ..contracts.errors import refuse
 from .store import manager_signature
 
 KIND = "implementation.recover-answered"
@@ -20,10 +20,6 @@ class WriterProof(NamedTuple):
     outputs: dict
     manifest: str
     head: str
-
-
-def refuse(reason):
-    raise ContractRefusal("refused", "precondition", reason)
 
 
 def selection(control, attempt):
@@ -147,6 +143,16 @@ def mount_regions(path):
     except OSError as failure:
         refuse(f"cannot resolve the filesystem backing a writable mount ({_cause(failure)})")
     return _regions(path, _mount_table())
+
+
+def lexical_regions(path):
+    """Filesystem coordinates of a path Docker itself names and manages, taken as written.
+
+    Owner ruling 2026-12-20 (we trust Docker; finding D45): the engine's own
+    volume data directory is not walked, so an engine root this operator
+    cannot traverse is no uncertainty.
+    """
+    return _regions(os.path.normpath(path), _mount_table())
 
 
 def prospective_regions(path):

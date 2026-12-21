@@ -51,6 +51,7 @@ import stat
 from types import MappingProxyType
 
 from ..contracts import ContractRefusal
+from ..contracts.errors import refuse_schema as _refuse
 from ..contracts.errors import name_value
 from ..worker_manager import boundaries, source_boundary, workspaces
 from . import runtime
@@ -85,10 +86,6 @@ SOURCE_MEMBERS = ("container_target", "host_source", "device", "inode",
 # `oci.py` owns the runtime journal; a second document carrying a runtime id or
 # a lifecycle word would be a second account of one lifecycle, and the two would
 # disagree the first time either moved.
-
-
-def _refuse(message, *, category="integrity", code="schema"):
-    raise ContractRefusal(category, code, message)
 
 
 def _denied(message):

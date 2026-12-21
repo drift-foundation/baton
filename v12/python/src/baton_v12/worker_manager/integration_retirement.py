@@ -5,6 +5,7 @@ or an explicit operator act. This owner journals and proves physical retirement;
 it neither changes coordinator state nor invents an intake/Authority receipt.
 """
 from ..contracts import ContractRefusal, digest
+from ..exits import exit as _exit, exits_of as _exits_of, refusal as _refusal  # noqa: F401  (re-export while callers migrate)
 from . import attempts, boundaries, intake
 from .store import manager_signature
 
@@ -174,41 +175,12 @@ def _release_nothing_started(store, connection, attempt_id, why):
     lanes._release_lane(connection, attempt_id=attempt_id, reference=lanes.lane_reference(row), why=why)
 
 
-# 05L-D round 3 (owner ruling: COMMANDS AS DATA). An owner command is never
-# extracted from prose. A refusal that names commands carries them as `exits`:
-# `[{"label", "command", "text"}]`, where `command` is one ARGV (a list of exact
-# words, or None when no command can be given) and `text` is prose with no
-# command in it. Readers print each command verbatim on its own line and never
-# cut it; nothing reads a command back out of a message. A Baton command built
-# below the CLI starts with `BATON` and names no instance: the command that
-# knows the selected instance completes it, as data, before it is printed.
-#
-# Round 4: A TEMPLATE SAYS IT IS ONE. A command the owner must complete first (a
-# reason only they have) carries `fill`: the placeholder words of its argv.
-# Readers print it under a template label that names those words, never under
-# the label that says a line runs exactly as shown.
+# 05L-D round 3 (owner ruling: COMMANDS AS DATA): the exit shape and its one
+# constructor live in `baton_v12.exits` (08I); these names re-export it only while
+# callers migrate. A Baton command built below the CLI starts with `BATON` and
+# names no instance: the command that knows the selected instance completes it,
+# as data, before it is printed.
 BATON = "baton-v12-stack"
-
-
-def _exit(label, command, text, fill=None):
-    """One exit: its label, its command as an argv (or None), what it does in prose, and `fill` for a template."""
-    one = {"label": label, "command": None if command is None else [str(word) for word in command], "text": text}
-    if fill:
-        one["fill"] = [str(word) for word in fill]
-    return one
-
-
-def _refusal(category, code, message, exits):
-    """A refusal carrying its commands as data (`exits`); the prose is whatever the caller wrote."""
-    refusal = ContractRefusal(category, code, message)
-    refusal.exits = [_exit(one["label"], one["command"], one["text"], one.get("fill")) for one in exits]
-    return refusal
-
-
-def _exits_of(error):
-    """The exits an error carries as data, each a fresh copy; [] when it carries none."""
-    held = getattr(error, "exits", None)
-    return [_exit(one["label"], one["command"], one["text"], one.get("fill")) for one in held] if type(held) is list else []
 
 
 def remediation(attempt_id):

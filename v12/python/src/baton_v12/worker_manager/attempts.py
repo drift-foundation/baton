@@ -36,6 +36,7 @@ from types import MappingProxyType
 from . import answered_recovery
 from ..contracts import (ContractRefusal, check_no_durable_secret,
                          digest)
+from ..exits import attach
 from ..contracts.errors import (MESSAGE_LIMIT, name_value,
                                 type_name_of)
 from . import (boundaries, documents, lanes, oci, schema, sessions,
@@ -363,7 +364,8 @@ def attempt_runtime_of(store, attempt_id):
             **({"provider_failure": failure["kind"]} if selected is not None and account is not None and account["outcome"] == "held"
                and (failure := model_attribution.provider_failure(store, attempt_id)) is not None else {}),
             # 05C (SCH-3b): whether the provider reported the model it ran.
-            **({"model_identity": model_attribution.reported_identity(account)} if selected is not None else {}),
+            # 08A (D50): with no frozen assessment, the pending text for this attempt's own record.
+            **({"model_identity": model_attribution.reported_identity(account, found)} if selected is not None else {}),
             "runtime_id": found["runtime_id"],
             "execution_runtime": found["execution_runtime"],
             "cleanup": found["cleanup"],
@@ -2346,7 +2348,7 @@ def refuse_runtime_preparation(store, *, attempt_id, refusal, adapter=None):
     # refusal's own.
     exits = _standing_exits(store, attempt_id) or _carried_exits(refusal)
     if exits:
-        ended.exits = exits
+        attach(ended, exits)
     raise ended
 
 
@@ -2934,7 +2936,7 @@ def _start_failed(store, adapter, attempt_id, refusal, *, submitted=True,
     # this settlement, so what reaches the manager's report is the same
     # remedy the boundary raised, never only the sentence.
     if getattr(refusal, "exits", None):
-        said.exits = [dict(one) for one in refusal.exits]
+        attach(said, refusal.exits)
     return said
 
 

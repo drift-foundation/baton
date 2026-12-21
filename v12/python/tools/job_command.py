@@ -189,8 +189,7 @@ def _label_selection(said, rest):
     """05O: `--instance` alone, `--authority-store` with `--authority-uuid`,
     or neither (the command's own instance); anything else names what is
     wrong and a runnable help line, before any default or open."""
-    given = {flag for flag in ("--instance", "--authority-store", "--authority-uuid")
-             if any(word == flag or word.startswith(flag + "=") for word in rest)}
+    given = command_errors.flags_given(rest, ("--instance", "--authority-store", "--authority-uuid"))
     helped = command_errors.command_text([*said.split()[1:], "--help"])
     if "--instance" in given and given - {"--instance"}:
         _refuse(" ".join(said.split()[1:]) + " names the Authority twice, by --instance and by " + " and ".join(sorted(given - {"--instance"}))
@@ -274,8 +273,7 @@ def cited_job(authority, pin, words, flag, *, selector):
     # Every carried selector is printed attached (`--flag=VALUE`), so a dash-leading path replays.
     selectors = ("--instance", "--authority-store", "--authority-uuid")
     place = _last(words, "--instance")[1]
-    chosen = (["--instance=" + place] if place else
-              [one + "=" + str(_last(words, one)[1]) for one in selectors[1:]])
+    chosen = [one + "=" + str(_last(words, one)[1]) for one in (selectors[:1] if place else selectors[1:])]
     listing = _exit("list", command_errors.installed_argv(["job", "list", *chosen]), "list the Jobs of this Authority with their IDs")
     typed, index = _replaced(words, flag, "<Job ID>"), 0
     attached = []
@@ -456,10 +454,10 @@ def _host_run_refusal(pin, hosts, verb, selector, *, others=(), authority=None):
     if work.get("status") == "closed":
         # 057: the Job is already closed; archiving it ends the host Run. Never
         # point at a close that would refuse "already closed".
-        from baton_v12.job_manager.job_archive import STEPS
+        from baton_v12.job_manager.job_archive import step
         refusal = command_errors.CommandRefusal(
-            said + "Job " + job + " is already closed (" + str(work.get("outcome")) + "); archive it with `"
-            + STEPS["archive"].format(job=job).replace("INSTANCE", selector["path"]) + "`, which ends its open host Run")
+            said + "Job " + job + " is already closed (" + str(work.get("outcome")) + "); archive it with "
+            + step("archive", job=job, instance=selector["path"]) + ", which ends its open host Run")
         refusal.exits = [_exit("Archive", command_errors.installed_argv(["job", "archive", job, *instance]),
                                "archive the closed Job, which ends its open host Run")]
         raise refusal
@@ -815,7 +813,8 @@ def _job_closure_refusal(pin, args, authority, runs=None):
         try:
             compose(args.rationale if args.rationale.strip() else "-", args.evidence_kind, args.evidence, pin.work_id)
         except Refusal as refusal:
-            return str(refusal) + " (--evidence-kind " + args.evidence_kind + ")"
+            from baton_v12 import command_line
+            return str(refusal) + " (" + command_line.operand("--evidence-kind", args.evidence_kind) + ")"
     elif args.outcome == "satisfied-elsewhere":
         return ("a satisfied-elsewhere ending needs typed delivering evidence: add --evidence <commit> (and --evidence-kind), or use `"
                 + cli_renames.spelled(["job", "satisfied-elsewhere", job, "--help"]) + "`")

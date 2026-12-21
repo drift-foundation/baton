@@ -30,6 +30,18 @@ CAPTURE_OPERATIONS = {'A': 'fe1b1434-3b10-4980-950c-aef9618a9261',
                       'B': '62b8a158-e9f0-4cf8-a6e9-d6a12a8161e5'}
 
 
+def head(repository):
+    """The commit `repository`'s HEAD names."""
+    return subprocess.run(['git', '-C', repository, 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def commit(repository, message):
+    """THE fixture commit: one empty commit in `repository` by the fixture author; returns it."""
+    subprocess.run(['git', '-C', repository, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                    'commit', '--allow-empty', '-m', message], check=True, capture_output=True)
+    return head(repository)
+
+
 class NominationCase(test_connected_creation.ConnectedCreationCase):
     def setUp(self):
         super().setUp()
@@ -42,12 +54,11 @@ class NominationCase(test_connected_creation.ConnectedCreationCase):
         self.source = next(w['deployment']['nominated_source'] for w in self.configuration()['workers'] if w['role'] == 'implementation')
         # Private registered source: nomination now authenticates a real object.
         if not Path(self.source, '.git').exists():
-            for args in (['init'], ['config', 'user.name', 'Fixture'],
-                         ['config', 'user.email', 'fixture@example.invalid'],
-                         ['commit', '--allow-empty', '-m', 'nomination base']):
+            for args in (['init'], ['config', 'user.name', 'Fixture'], ['config', 'user.email', 'fixture@example.invalid']):
                 subprocess.run(['git', '-C', self.source, *args], check=True, capture_output=True)
-        self.nomination_commit = subprocess.run(['git', '-C', self.source, 'rev-parse', 'HEAD'],
-            check=True, capture_output=True, text=True).stdout.strip()
+            self.nomination_commit = commit(self.source, 'nomination base')
+        else:
+            self.nomination_commit = head(self.source)
         with Authority.open(self.owned['authority_store']) as authority:
             self.captures = [authority.capture_work(self.owner, project_uuid=self.creation_project,
                 source=self.source, display_name=name, objective='Implement objective ' + name,
@@ -98,23 +109,16 @@ class NominationCase(test_connected_creation.ConnectedCreationCase):
     def test_commit_in_another_source_cannot_satisfy_nomination(self):
         foreign = Path(self.root, 'foreign')
         subprocess.run(['git', 'init', str(foreign)], check=True, capture_output=True)
-        subprocess.run(['git', '-C', str(foreign), '-c', 'user.name=Fixture',
-            '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'foreign'],
-            check=True, capture_output=True)
-        commit = subprocess.run(['git', '-C', str(foreign), 'rev-parse', 'HEAD'],
-            check=True, capture_output=True, text=True).stdout.strip()
+        made = commit(str(foreign), 'foreign')
         with self.assertRaisesRegex(ContractRefusal, 'unavailable'):
-            self.start(source_commit=commit)
+            self.start(source_commit=made)
         store, _ = self.rows()
         self.assertIsNone(creation.resolution_of(store, self.job))
         self.parked(1)
 
     def test_changed_commit_refuses_but_exact_retry_keeps_original(self):
         receipt = self.start()
-        subprocess.run(['git', '-C', self.source, 'commit', '--allow-empty', '-m', 'later'],
-            check=True, capture_output=True)
-        other = subprocess.run(['git', '-C', self.source, 'rev-parse', 'HEAD'],
-            check=True, capture_output=True, text=True).stdout.strip()
+        other = commit(self.source, 'later')
         self.assertNotEqual(other, self.nomination_commit)
         with self.assertRaises(ContractRefusal):
             self.start(source_commit=other)
@@ -209,7 +213,8 @@ class NominationCase(test_connected_creation.ConnectedCreationCase):
         self.assertEqual(*answers)
         with self.assertRaises(ContractRefusal):
             self.start(task='Conflicting')
-        with self.assertRaisesRegex(ContractRefusal, 'already selected'):
+        # 085 (D46): a new Run id for a Job that has a Run is refused before the owning parser, naming the paths.
+        with self.assertRaisesRegex(ContractRefusal, 'already has Run ' + answers[0]['job_id']):
             self.start(job_id=str(uuid4()), request_file=str(Path(self.root, 'conflict.json')))
         store, _ = self.rows()
         self.assertEqual(len(submission.job_rows(store)), 1)
@@ -306,6 +311,137 @@ class NominationCase(test_connected_creation.ConnectedCreationCase):
         self.assertEqual((code, out), (2, ''))
         # Job 078: the dispatcher resolves the selector before the rename lookup; the new line names its real path.
         self.assertIn('use `baton-v12-stack job schedule ' + work + ' --instance=' + os.path.realpath(self.selector), err)
+
+    def assert_successor_exits(self, err, display, run):
+        """085 (D46): the refusal's exits are argv lines on THIS instance: finish, create the superseding Job, and
+        (with a Run) the same-text rerun of the Job's CURRENT Run."""
+        self.assertTrue(err.startswith('refused: '), err)
+        self.assertIn('supersedes <old id>', err)
+        real = os.path.realpath(self.selector)
+        lines = [line for line in err.splitlines() if 'baton-v12-stack job ' in line]
+        finish = [line for line in lines if ' job finish ' + display + ' ' in line]
+        create = [line for line in lines if ' job create ' in line and '(supersedes ' + display + ')' in line]
+        self.assertEqual((len(finish), len(create)), (1, 1), err)
+        for line in finish + create:
+            self.assertTrue('--instance ' + real in line or '--instance ' + self.selector in line, line)
+        if run is not None:
+            rerun = [line for line in lines if ' job replace-run ' + display + ' ' in line]
+            self.assertEqual(len(rerun), 1, err)
+            self.assertIn('--expect-run ' + run, rerun[0])
+
+    def test_scheduling_a_job_that_has_a_run_names_the_successor_path(self):
+        """085 (owner 2026-12-20, D46): `job schedule` starts only a Job with no Run. A new request for a Job whose
+        Run exists is refused before the owning parser, with structured exits on this instance; an exact retry
+        (its request file kept) still replays the original receipt."""
+        work = self.captures[1]['work_id']
+        receipt = self.start()
+        display = self.display(work)
+        store, _ = self.rows()
+        before = submission.job_rows(store)
+        self.request_file = str(Path(self.root, 'second-schedule.json'))
+        code, out, err = self.router(self.schedule_argv(display, job_id=str(uuid4())))
+        self.assertEqual((code, out), (1, ''), err)
+        self.assertIn('Job ' + display + ' already has Run ' + receipt['job_id'], err)
+        self.assert_successor_exits(err, display, receipt['job_id'])
+        self.assertFalse(Path(self.request_file).exists())
+        self.assertEqual(submission.job_rows(store), before)
+        self.request_file = str(Path(self.root, 'nomination.json'))
+        code, out, err = self.router(self.schedule_argv(display))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), receipt)
+
+    def test_the_schedule_refusal_names_the_current_run_not_the_first(self):
+        """085 review r1 (10): after a replacement the rerun exit expects the CURRENT selection."""
+        from tools import start_work
+        first, current = str(uuid4()), str(uuid4())
+        runs = dict(history=[dict(job_id=first), dict(job_id=current)], selected_job_id=current)
+        check = lambda runs, rest, captured=True: start_work._refuse_a_job_with_runs(
+            runs, '0AB', '/i/instance.json', rest, work='W', captured=captured)
+        with self.assertRaises(ContractRefusal) as caught:
+            check(runs, [])
+        rerun = next(one for one in caught.exception.exits if one['label'] == 'rerun')
+        self.assertEqual(rerun['command'][rerun['command'].index('--expect-run') + 1], current)
+        self.assertEqual(rerun['command'][rerun['command'].index('--instance') + 1], '/i/instance.json')
+        self.assertIn('<new-uuid>', rerun['fill'])
+        # A retry by a Run id the Job already has passes on to the owning parser -- the EFFECTIVE (last) one, as
+        # argparse keeps it (review r2, K).
+        self.assertIsNone(check(runs, ['--job-id', first]))
+        self.assertIsNone(check(runs, ['--job-id', str(uuid4()), '--job-id', first]))
+        with self.assertRaises(ContractRefusal):
+            check(runs, ['--job-id', first, '--job-id', str(uuid4())])
+        # A Job `job create --schedule` made (no capture) is never a schedule replay (review r2, 5).
+        with self.assertRaises(ContractRefusal):
+            check(runs, ['--job-id', first], captured=False)
+        self.assertIsNone(check(dict(history=[], selected_job_id=None), []))
+
+    def test_scheduling_a_job_create_schedule_job_names_the_successor_path(self):
+        """085 review r2 (5, C-b): a Job `job create --schedule` made has a Run and no capture. Scheduling it -- even
+        reusing its creation's request file or Run id -- is the D46 refusal, never the generic parked-Job error."""
+        request_file = str(Path(self.root, 'direct-create.json'))
+        created = self.answered(request_file=request_file)
+        work = created['work_id']
+        display = self.display(work)
+        for changes in (dict(job_id=str(uuid4()), request_file=str(Path(self.root, 'fresh.json'))),
+                        dict(job_id=created['job_id'], request_file=str(Path(self.root, 'other.json'))),
+                        dict(job_id=None, request_file=request_file)):
+            with self.subTest(changes=changes):
+                argv = self.schedule_argv(display, **changes)
+                code, out, err = self.router(argv)
+                self.assertEqual((code, out), (1, ''), err)
+                self.assertIn('Job ' + display + ' already has Run ' + created['job_id'], err)
+                self.assert_successor_exits(err, display, created['job_id'])
+
+    def test_a_changed_request_on_a_kept_file_names_the_successor_path(self):
+        """085 review r3 (5): the Job's own kept request file with a fresh Run id or another source commit is a
+        changed request -- `retain_request`'s exact-replay decision says so -- and is refused with the D46 exits; the
+        exact retry still replays."""
+        work = self.captures[1]['work_id']
+        receipt = self.start()
+        display = self.display(work)
+        store, _ = self.rows()
+        before = submission.job_rows(store)
+        other = commit(self.source, 'newer base')
+        for changes in (dict(job_id=str(uuid4())), dict(source_commit=other)):
+            with self.subTest(changes=changes):
+                code, out, err = self.router(self.schedule_argv(display, **changes))
+                self.assertEqual((code, out), (1, ''), err)
+                self.assertIn('Job ' + display + ' already has Run ' + receipt['job_id'], err)
+                self.assert_successor_exits(err, display, receipt['job_id'])
+        self.assertEqual(submission.job_rows(store), before)
+        code, out, err = self.router(self.schedule_argv(display))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), receipt)
+
+    def test_a_request_file_of_another_job_is_no_replay(self):
+        """085 review r2 (5): a kept request file exempts only a replay of THIS Job's own schedule."""
+        receipt = self.start()
+        other = self.captures[0]['work_id']
+        display = self.display(other)
+        self.request_file = str(Path(self.root, 'first-of-a.json'))
+        first = self.start(work=other, job_id=str(uuid4()))
+        self.request_file = str(Path(self.root, 'nomination.json'))   # B's own kept request, B's Run
+        code, out, err = self.router(self.schedule_argv(display, job_id=None))
+        self.assertEqual((code, out), (1, ''), err)
+        self.assertIn('Job ' + display + ' already has Run ' + first['job_id'], err)
+        self.assertNotEqual(receipt['job_id'], first['job_id'])
+
+    def test_replace_run_with_new_text_names_the_successor_path(self):
+        """085 review r1 (7): text, acceptance and source operands are refused naming D46, not by a parser error."""
+        work = self.captures[1]['work_id']
+        receipt = self.start()
+        display = self.display(work)
+        for flag, value in (('--objective', 'New text'), ('--acceptance', 'New criterion'),
+                            ('--source-commit', 'b' * 40)):
+            with self.subTest(flag=flag):
+                code, out, err = self.router(['job', 'replace-run', display, '--instance', self.selector,
+                                              '--expect-run', receipt['job_id'], '--request-id', str(uuid4()),
+                                              '--reason', 'retry', flag, value])
+                self.assertEqual((code, out), (1, ''), err)
+                self.assertIn('takes no ' + flag, err)
+                # `job replace-run J` reaches its owner with J pinned to the full Job identity, which every exit names;
+                # no rerun exit, whose --expect-run could be stale (review r2).
+                self.assert_successor_exits(err, work, None)
+                self.assertNotIn(' job replace-run ', err.split('\n', 1)[1])
 
     def test_run_verbs_on_a_job_pin_its_selected_run_and_refuse_a_stale_pin(self):
         from tools import item_selector, job_cancellation

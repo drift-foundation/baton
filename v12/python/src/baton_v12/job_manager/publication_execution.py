@@ -114,6 +114,7 @@ import os
 import stat
 
 from ..contracts import ContractRefusal, digest
+from ..contracts.errors import refuse as _refuse
 from ..contracts.errors import name_value
 from ..worker_manager import boundaries, frozen_output_of
 from ..worker_manager.workspaces import copied_manifest, directory_manifest
@@ -153,10 +154,6 @@ __all__ = ["PUBLICATION_SEAM", "HOST_OUTPUT", "HOST_EXCLUSION",
            "REVIEW_ITEM_KIND", "REVIEW_ITEM_MEMBERS", "REVIEW_OUTCOMES",
            "review_item_of", "review_stage_of", "deliver_review_item",
            "ACTS", "ACT_OUTCOMES"]
-
-
-def _refuse(message, *, category="refused", code="precondition"):
-    raise ContractRefusal(category, code, message)
 
 
 def _denied(message):

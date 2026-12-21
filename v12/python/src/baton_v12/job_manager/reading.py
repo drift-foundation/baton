@@ -1,5 +1,6 @@
 """Durable Job status reads, independent of a serving manager or publisher."""
 from baton_v12.contracts import ContractRefusal
+from baton_v12.contracts.errors import refuse_schema as refuse
 from baton_v12.worker_manager import ControlStore
 from .store import JobStore
 from .delegation import ManagerOperations, Unobserved
@@ -457,8 +458,6 @@ def legacy_run_lineage(connection):
     operations = [dict(row) for row in connection.execute("SELECT rowid,* FROM operations WHERE state='committed' ORDER BY rowid")]
     identities = {row[0] for row in connection.execute('SELECT job_id FROM jobs')} | {row[0] for row in connection.execute('SELECT job_id FROM manual_jobs')}
     rows = {job: dict(job_id=job, work_id=None, predecessor=None, receipt_operation=None, receipt=None) for job in sorted(identities)}
-    def refuse(message):
-        raise ContractRefusal('integrity', 'schema', message)
     for op in operations:
         if op['kind'] != creation.PROJECT_BIND_KIND:
             continue
@@ -550,8 +549,6 @@ def replacement_run_lineage(connection, legacy):
     from .store import job_signature
     rows = {row['job_id']: row for row in legacy}
     reservations = {}
-    def refuse(message):
-        raise ContractRefusal('integrity', 'schema', message)
     for op in connection.execute("SELECT * FROM operations WHERE kind=? AND state='committed' ORDER BY rowid", (run_replacement.RESERVE,)):
         value = json.loads(op['result'])
         job = value['job_id']

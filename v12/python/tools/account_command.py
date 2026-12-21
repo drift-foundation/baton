@@ -47,6 +47,7 @@ import sys
 import time
 from types import SimpleNamespace
 
+from baton_v12 import durable
 from tools import command_errors, instance
 
 PROG = "baton-v12-stack account"
@@ -284,25 +285,9 @@ def _registry_lock(place):
 
 
 def _publish_private(place, document):
-    """Atomic 0600 replacement, fsynced, beside its final name."""
+    """Atomic 0600 replacement, written whole, fsynced, beside its final name."""
     body = (json.dumps(document, indent=1, sort_keys=True) + "\n").encode("utf-8")
-    temporary = str(place) + ".partial-" + str(os.getpid())
-    handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    try:
-        os.write(handle, body)
-        os.fsync(handle)
-    finally:
-        os.close(handle)
-    try:
-        os.replace(temporary, place)
-    except OSError:
-        os.unlink(temporary)
-        raise
-    directory = os.open(str(place.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+    durable.replace(place, body, mode=0o600)
 
 
 def _entry(root, name):
@@ -376,17 +361,8 @@ class Receipts:
 
 
 def _publish_new(place, document):
-    temporary = str(place) + ".partial-" + str(os.getpid())
-    handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    try:
-        os.write(handle, (json.dumps(document, indent=1, sort_keys=True) + "\n").encode("utf-8"))
-        os.fsync(handle)
-    finally:
-        os.close(handle)
-    try:
-        os.link(temporary, place)
-    finally:
-        os.unlink(temporary)
+    """Published once, written whole and synced; an existing receipt is kept (FileExistsError)."""
+    durable.create(place, (json.dumps(document, indent=1, sort_keys=True) + "\n").encode("utf-8"), mode=0o600)
 
 
 class _Tee(io.TextIOBase):

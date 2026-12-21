@@ -66,7 +66,7 @@ def load(core, owner, *, project_uuid, source, jobs, operation_id):
                               'load was being checked; nothing was loaded. Rerun the same command: Jobs already present '
                               'with the same content are left unchanged')
             operands = capture.checked(core, owner, project_uuid=project_uuid, source=source, display_name=job['title'],
-                                       objective=job['objective'], labels=job['labels'])
+                                       objective=job['objective'], labels=job['labels'], carried=True)
             capture.record(core, owner, work_id=work_id, operation_id=derived(operation_id, work_id, 'capture'), at=at,
                            display_id=job.get('display_id'), load_request_id=operation_id, **operands)
             for tag in job['tags']:

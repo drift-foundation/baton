@@ -87,6 +87,7 @@ import json
 import os
 
 from ..contracts import ContractRefusal, digest, digest_of_bytes, own
+from ..contracts.errors import refuse as _refuse
 from ..contracts.errors import name_value, sample_of
 from ..worker_manager import boundaries, frozen_output_of, load_manifest
 from . import (cancellation, documents, failure_analysis, fresh_attempt,
@@ -119,10 +120,6 @@ __all__ = ["SUCCESSOR_PROFILE", "SUCCESSOR_DEFINITION",
            "review_stage_id", "successor_readiness", "candidate_now",
            "GATE_UNAVAILABLE", "GATE_VALIDATED", "GATE_REASONS",
            "decide", "admit_successor", "execution_gate"]
-
-
-def _refuse(message, *, category="refused", code="precondition"):
-    raise ContractRefusal(category, code, message)
 
 
 def _denied(message):

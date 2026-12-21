@@ -27,6 +27,7 @@ from baton_v12.contracts import (ContractRefusal, forget_secret, held_secret,
                                  live_secret, remember_secret)
 from baton_v12.worker_manager import (ControlStore, configure_workspace_group,
                                       configured_workspace_group)
+from baton_v12 import durable
 from baton_v12.worker_manager import exchange, launch, workspaces
 
 
@@ -399,8 +400,9 @@ class PublicationConvergesFromStaleAndCompetingState(Home):
     """
 
     def staging(self, delivery, document):
+        # 08E: staged by `baton_v12.durable` (any dot-name is a staging leftover here).
         return [one for one in os.listdir(delivery.command_root)
-                if one.startswith(".") and one.endswith(".publishing")]
+                if one.startswith(".")]
 
     def test_a_crash_created_staging_file_does_not_wedge_publication(self):
         delivery = self.delivered().exchange
@@ -465,9 +467,10 @@ class PublicationConvergesFromStaleAndCompetingState(Home):
         delivery = self.delivered().exchange
         document = exchange.command_document(session=self.SESSION,
                                              attempt_id=self.ATTEMPT)
-        for step, hook in (("write", "_write_whole"),):
+        # 08E: the write seam is the facility's `durable.write_whole`.
+        for step, hook in (("write", "write_whole"),):
             with self.subTest(step=step):
-                held = getattr(exchange, hook)
+                held = getattr(durable, hook)
 
                 def failing(handle, payload):
                     # A PARTIAL WRITE FIRST, so the staging file exists and is
@@ -475,12 +478,12 @@ class PublicationConvergesFromStaleAndCompetingState(Home):
                     os.write(handle, payload[:8])
                     raise OSError("injected " + step + " failure")
 
-                setattr(exchange, hook, failing)
+                setattr(durable, hook, failing)
                 try:
                     with self.assertRaises(OSError):
                         exchange.publish_command(delivery, document)
                 finally:
-                    setattr(exchange, hook, held)
+                    setattr(durable, hook, held)
                 self.assertEqual(self.staging(delivery, document), [])
 
     def test_a_sync_failure_leaves_no_staging_behind(self):
@@ -513,7 +516,7 @@ class PublicationConvergesFromStaleAndCompetingState(Home):
         document = exchange.command_document(session=self.SESSION,
                                              attempt_id=self.ATTEMPT)
         raced = []
-        held = exchange._write_whole
+        held = durable.write_whole
 
         def racing(handle, payload):
             written = held(handle, payload)
@@ -525,11 +528,11 @@ class PublicationConvergesFromStaleAndCompetingState(Home):
                 raced[0] = exchange.publish_command(delivery, document)
             return written
 
-        exchange._write_whole = racing
+        durable.write_whole = racing
         try:
             mine = exchange.publish_command(delivery, document)
         finally:
-            exchange._write_whole = held
+            durable.write_whole = held
         # ONE OF THE TWO TOOK THE NAME AND THE OTHER ADOPTED IT. Which one is
         # the kernel's business; that exactly one command exists is this
         # contract's.
@@ -551,20 +554,20 @@ class PublicationConvergesFromStaleAndCompetingState(Home):
                                              attempt_id=self.ATTEMPT)
         other = dict(document)
         other["session"] = "somebody-elses-session"
-        held = exchange._write_whole
+        held = durable.write_whole
 
         def racing(handle, payload):
             written = held(handle, payload)
-            exchange._write_whole = held
+            durable.write_whole = held
             exchange.publish_command(delivery, other)
             return written
 
-        exchange._write_whole = racing
+        durable.write_whole = racing
         try:
             with self.assertRaises(ContractRefusal) as caught:
                 exchange.publish_command(delivery, document)
         finally:
-            exchange._write_whole = held
+            durable.write_whole = held
         self.assertEqual(caught.exception.code, "denied")
         # THE FIRST DOCUMENT IS STILL THERE, unreplaced.
         raw = exchange._read_exact(delivery.command_root,
@@ -3521,6 +3524,24 @@ class InvocationTiming(Home):
         fact["ended_at"]="2026-09-04T00:00:12.000Z"
         self.wrote(delivery, exchange.INVOCATION_DOCUMENT, fact)
         self.assertEqual(exchange.observation(delivery)["invocation"], fact)
+
+    def test_an_ended_providers_exit_status_names_its_signal(self):
+        """Job 086 (D44): `provider exited 143 (SIGTERM)`, read before anything froze."""
+        delivery, fact = self.timing()
+        ended = dict(fact, ended_at="2026-09-04T00:00:12.000Z")
+        for status, exited in ((143, "provider exited 143 (SIGTERM)"), (-9, "provider exited -9 (SIGKILL)"), (0, None), (1, None)):
+            with self.subTest(status=status):
+                self.wrote(delivery, exchange.INVOCATION_DOCUMENT, dict(ended, exit_status=status))
+                view = exchange.observation(delivery)
+                self.assertEqual(view["invocation"]["exit_status"], status)
+                self.assertEqual(view.get("provider_exit"), exited)
+        for bad in (dict(fact, exit_status=143), dict(ended, exit_status="143"), dict(ended, exit_status=True), dict(ended, exit_status=70000)):
+            with self.subTest(bad=bad["exit_status"], ended=bad["ended_at"]):
+                self.wrote(delivery, exchange.INVOCATION_DOCUMENT, bad)
+                view = exchange.observation(delivery)
+                self.assertEqual(view["state"], "working")
+                self.assertIsNone(view["invocation"])
+                self.assertNotIn("provider_exit", view)
 
     def test_foreign_and_malformed_timing_never_change_exchange_state(self):
         delivery, fact = self.timing()

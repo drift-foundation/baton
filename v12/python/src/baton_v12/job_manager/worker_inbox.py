@@ -7,6 +7,7 @@ No worker holds either of the stores used by this library.
 import json
 
 from ..contracts import ContractRefusal, digest
+from ..contracts.errors import refuse as _refuse
 from . import main_thread
 from .store import job_signature
 
@@ -18,10 +19,6 @@ DELIVERY = "worker-inbox.delivery"
 FETCHED = "worker-inbox.fetched"
 REFUSED = "worker-inbox.refused"
 MAX_REASON = 512
-
-
-def _refuse(message):
-    raise ContractRefusal("refused", "precondition", message)
 
 
 def sequence(value):

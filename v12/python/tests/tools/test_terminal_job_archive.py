@@ -150,7 +150,7 @@ class ArchiveWork(JobArchiveCase):
         self.close_work(1, outcome="non-satisfying")
         said = self.refused("archive-work", self.display(1), "archive-unfinished")
         self.assertIn("Run " + self.job + " is live", said)
-        self.assertIn("baton-v12-stack job cancel " + self.display(1) + " --run " + self.job + " --instance INSTANCE", said)
+        self.assertIn("baton-v12-stack job cancel " + self.display(1) + " --run " + self.job + " --instance '<instance.json>'", said)
         self.assertIn("baton-v12-stack job cancel-status " + self.display(1) + " --run " + self.job, said)
         store, _ = self.rows()
         self.assertIsNone(store.operation_record("archive-unfinished"))
@@ -313,7 +313,7 @@ class AuthorityArchive(JobArchiveCase):
 
     def test_open_and_unfinished_jobs_refuse_with_resolving_commands(self):
         from baton_v12.authority import Refusal
-        with self.assertRaisesRegex(Refusal, 'baton-v12-stack job close .* before `baton-v12-stack job archive '):
+        with self.assertRaisesRegex(Refusal, 'baton-v12-stack job close .* before .*`baton-v12-stack job archive '):
             self.change(0)
         self.start()
         self.close_work(1, 'non-satisfying')
@@ -330,7 +330,7 @@ class AuthorityArchive(JobArchiveCase):
             with self.assertRaisesRegex(ContractRefusal, 'withdraw-start'):
                 self.change(1)
         with mock.patch.object(admission_drain, 'pending_effects', return_value=[dict(job_id=self.job, operation_id='launch')]):
-            with self.assertRaisesRegex(ContractRefusal, 'launch.*serving scheduler must finish it .*status --instance INSTANCE'):
+            with self.assertRaisesRegex(ContractRefusal, "launch.*serving scheduler must finish it .*status --instance '<instance.json>'"):
                 self.change(1)
         with mock.patch.object(ending, 'pending_endings', return_value=[dict(job_id=self.job, attempt_id='ending', stage_id='old-stage', episode=1)]):
             with self.assertRaisesRegex(ContractRefusal, 'unfinished ending.*serving scheduler must finish it'):
@@ -343,7 +343,7 @@ class AuthorityArchive(JobArchiveCase):
         with mock.patch.object(attempts, 'runtime_recovery_inventory', return_value=[record]), \
                 mock.patch.object(scheduler, 'allocation_of', return_value=dict(stage_id=stage)):
             with self.assertRaisesRegex(ContractRefusal, 'live or uncertain runtime.*run settlement-preview '
-                                        + self.job + ' --instance INSTANCE --attempt runtime'):
+                                        + self.job + " --instance '<instance.json>' --attempt runtime"):
                 self.change(1)
         with mock.patch.object(attempts, 'runtime_recovery_inventory', return_value=[record]):
             with self.assertRaisesRegex(ContractRefusal, 'live or uncertain runtime.*serving scheduler must finish it'):
@@ -371,7 +371,9 @@ class RefusalCommandsParse(unittest.TestCase):
     installed spelling that the release router parses with those operands."""
 
     MODULES = ('baton_v12.job_manager.job_archive', 'baton_v12.authority.job_archive')
-    SAMPLE = dict(job='0AB', run='20000000-0000-4000-8000-000000000009', attempt='30000000-0000-4000-8000-000000000001', outcome='cancelled')
+    NAMED = MODULES + ('baton_v12.job_manager.host_phases',)
+    SAMPLE = dict(job='0AB', run='20000000-0000-4000-8000-000000000009', attempt='30000000-0000-4000-8000-000000000001', outcome='cancelled',
+                  phase='review', instance='/missing/i.json')
 
     def parses(self, command):
         import contextlib, shlex
@@ -401,19 +403,51 @@ class RefusalCommandsParse(unittest.TestCase):
 
     def test_every_named_command_parses_through_the_release_router(self):
         import importlib
-        for name in self.MODULES:
+        for name in self.NAMED:
             module = importlib.import_module(name)
-            for key, template in module.STEPS.items():
+            # 082: authority.job_archive names the job manager's table (`step` delegates); host phases hold their own.
+            for key in getattr(module, 'STEPS', {}):
                 with self.subTest(module=name, step=key):
-                    self.parses(template.format(**self.SAMPLE))
+                    self.parses(module.step(key, **self.SAMPLE).split('`')[1])
+
+    def test_every_named_command_is_rendered_by_the_one_renderer(self):
+        """082: a named command is its exact words, quoted by the one rule, with a fresh request id each time."""
+        import shlex
+        from baton_v12 import command_line
+        from baton_v12.authority import job_archive as authority_archive
+        from baton_v12.job_manager import job_archive
+        close = job_archive.step('close', job='0AB', outcome='<outcome>', instance='/a b/i.json')
+        self.assertTrue(close.startswith(command_line.template_label(['<owner-participant>', '<outcome>', '<rationale>'])), close)
+        words = shlex.split(close.split('`')[1])
+        self.assertEqual(words[:5], [command_line.COMMAND, 'job', 'close', '0AB', '--instance'])
+        self.assertEqual(words[5], '/a b/i.json', 'a selector with a space is quoted, so it pastes as one word')
+        request = words[words.index('--request-id') + 1]
+        self.assertFalse(command_line.placeholder(request), 'a printed retry carries a real request id')
+        again = shlex.split(job_archive.step('close', job='0AB', outcome='x').split('`')[1])
+        self.assertNotEqual(request, again[again.index('--request-id') + 1], 'two printed retries never share a receipt')
+        self.assertIn("--instance '<instance.json>'", job_archive.step('status'), 'no selector: the quoted <instance> blank')
+        self.assertEqual(authority_archive.step('view', job='0AB'), job_archive.step('view', job='0AB'), 'one table')
+        # Every operand known: no label, the line runs as shown.
+        self.assertEqual(job_archive.step('view', job='0AB', instance='/i.json'), "`baton-v12-stack job status 0AB --instance /i.json`")
+        # The invocation's selector (`command_line.SELECTED`, set by the dispatcher) completes an owner's command.
+        token = command_line.SELECTED.set('/srv/i.json')
+        try:
+            self.assertEqual(job_archive.step('status'), "`baton-v12-stack status --instance /srv/i.json`")
+        finally:
+            command_line.SELECTED.reset(token)
+        # A dash-leading value stays that option's value (review r1 edge): attached, never a separate word.
+        from baton_v12.job_manager import host_phases
+        words = shlex.split(host_phases.step('start', run='R', phase='-review', instance='/i.json').split('`')[1])
+        self.assertIn('--phase=-review', words)
+        self.assertIn('--reason=-urgent', shlex.split(job_archive.step('cancel', job='J', run='R', reason='-urgent').split('`')[1]))
 
     def test_refusals_name_commands_only_through_steps(self):
         import ast, importlib, re
         for name in self.MODULES:
             source = Path(importlib.import_module(name).__file__).read_text()
             tree = ast.parse(source)
-            steps = next(node for node in tree.body if isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', None) == 'STEPS')
-            inside = {id(node) for node in ast.walk(steps)}
+            steps = [node for node in tree.body if isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', None) == 'STEPS']
+            inside = {id(node) for one in steps for node in ast.walk(one)}
             for node in ast.walk(tree):
                 if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in inside:
                     with self.subTest(module=name, text=node.value[:60]):
@@ -558,6 +592,80 @@ class HostJobArchive(JobArchiveCase):
         self.assertEqual(host["open_phases"], ["implementation"])
         store, _ = self.rows()
         self.assertIsNone(store.operation_record("archive-live"))
+
+    def test_082_the_printed_archive_retry_runs_as_shown_through_the_installed_command(self):
+        """082 review r1 (C-b): the refusal an archive OWNER raises, printed by the INSTALLED command, names the
+        operator's own instance; its archive retry, pasted unchanged, runs -- refused again for the same open Job,
+        never for a missing instance -- and only the blanks the owner chooses are labelled."""
+        import shlex
+        from baton_v12 import command_line
+        job = self.display(0)
+        code, out, err = self.stack("job", "archive", job, "--instance", self.selector)
+        self.assertNotEqual(code, 0, out)
+        self.assertNotIn("<instance.json>", err)
+        printed = [shlex.split(one) for one in err.split("`")[1::2]]
+        retry = next((words for words in printed if words[1:3] == ["job", "archive"]), None)
+        self.assertIsNotNone(retry, err)
+        self.assertEqual(retry, [command_line.COMMAND, "job", "archive", job, "--instance", self.selector])
+        close = next(words for words in printed if words[1:3] == ["job", "close"])
+        self.assertEqual(close[3:6], [job, "--instance", self.selector])
+        self.assertIn(command_line.template_label(["<owner-participant>", "<outcome>", "<rationale>"]) + "`" + shlex.join(close), err)
+        again = self.stack(*retry[1:])
+        self.assertNotEqual(again[0], 0)
+        self.assertEqual(again[2].split("`")[0], err.split("`")[0], "the same refusal, not a missing instance")
+
+    def test_082_with_instance_omitted_the_printed_retry_names_the_commands_own_instance(self):
+        """082 review r2: `job archive J` with no --instance runs on the command's own instance (059), and every
+        command its refusal prints names that instance -- pasted unchanged, the retry runs (the same refusal)."""
+        import shlex
+        from unittest import mock
+        from baton_v12 import command_line
+        from tools import instance
+        job = self.display(0)
+        with mock.patch.object(instance, "own_selector", return_value=self.selector):
+            code, out, err = self.stack("job", "archive", job)
+            self.assertNotEqual(code, 0, out)
+            self.assertNotIn("<instance.json>", err)
+            printed = [shlex.split(one) for one in err.split("`")[1::2]]
+            retry = next((words for words in printed if words[1:3] == ["job", "archive"]), None)
+            self.assertEqual(retry, [command_line.COMMAND, "job", "archive", job, "--instance", self.selector], err)
+            again = self.stack(*retry[1:])
+        self.assertNotEqual(again[0], 0)
+        self.assertEqual(again[2].split("`")[0], err.split("`")[0], "the same refusal, not a missing instance")
+
+    def test_082_the_omitted_selector_is_read_once_before_any_store_opens(self):
+        """J143 review r1 (C-a, C-b): the command's own instance is read by the dispatcher, before any Authority
+        store opens (DB-1: a printed command inside a transaction never reads the filesystem), and that one read
+        is what every printed command names -- a later failing lookup never turns it back into the blank."""
+        from unittest import mock
+        from baton_v12.authority import Authority
+        from tools import instance
+        order, opened, read_only = [], Authority.open, Authority.open_readonly
+
+        def own():
+            order.append("own")
+            return self.selector
+
+        def store(original):
+            return lambda *args, **kwargs: (order.append("open"), original(*args, **kwargs))[1]
+        self.close_work(0)
+        job = self.display(0)
+        with mock.patch.object(instance, "own_selector", side_effect=own), \
+                mock.patch.object(Authority, "open", side_effect=store(opened)), \
+                mock.patch.object(Authority, "open_readonly", side_effect=store(read_only)):
+            code, out, err = self.stack("job", "revise", job, "--title", "Renamed", "--request-id", str(uuid4()))
+        self.assertIn("own", order, order)
+        self.assertIn("open", order, order)
+        self.assertNotIn("own", order[order.index("open"):], "no selector lookup once a store is open: " + repr(order))
+        self.assertNotIn("<instance.json>", out + err)
+
+    def test_082_one_template_rendering_names_each_blank_once(self):
+        """082 review r2 (K): `command_errors.shown` and an owner's `command_line.inline` are one rendering."""
+        from baton_v12 import command_line
+        from tools import command_errors
+        words = ["job", "close", "<job>", "--outcome", "<job>", "--instance", "<instance.json>"]
+        self.assertEqual(command_errors.shown(words), command_line.inline(words))
+        self.assertTrue(command_line.inline(words).startswith(command_line.template_label(["<job>", "<instance.json>"]) + "`"))
 
     def test_an_open_host_job_is_refused_naming_its_close_not_cancel(self):
         run = self.host_run()
@@ -900,6 +1008,15 @@ class JobFinish(JobArchiveCase):
         decided = json.loads(self.cmd("decisions")[1])
         self.assertEqual(decided["owner_action"], "integration-due")
         self.assertEqual(decided["run"]["accepted_candidate"], head)
+        # 08A (PushCoin D52): the hint names the proven order -- candidate diff, one commit, record-integration with
+        # this candidate, then finish -- each as a command rendered from its argv.
+        due = decided["due"]
+        steps = ["`baton-v12-stack job candidate " + self.display(1) + " --diff '<file>'`", "one commit for this Job",
+                 "`baton-v12-stack job record-integration " + self.display(1) + " --candidate " + head
+                 + " --commit '<commit>' --repository '<repository>'`", "`--reference refs/heads/main`",
+                 "`baton-v12-stack job finish " + self.display(1) + "` archives the Job"]
+        at = [due.index(one) for one in steps]
+        self.assertEqual(at, sorted(at), due)
         answer = self.finish()
         self.assertEqual((answer["outcome"], answer["run"], answer["candidate"], answer["commit"]), ("integrated", self.job_id(), head, landed))
         self.assert_archived()
@@ -953,6 +1070,8 @@ class JobFinish(JobArchiveCase):
         self.assertEqual(answer["sha256"], hashlib.sha256(expected).hexdigest())
         self.assertEqual((answer["base"], answer["head"], answer["paths"], answer["run"], answer["job"]),
                          (base, head, ["moved-from.txt", "moved-to.txt", "reviewed.txt"], self.job, self.display(1)))
+        # 08A (D52 addendum): the reviewed tree, so the owner can compare `git write-tree` before committing.
+        self.assertEqual(answer["tree"], self.git(line, "rev-parse", head + "^{tree}"))
         self.assertEqual((answer["author"], answer["trailers"]), ("Fixture <f@example.invalid>", []))
         self.assertNotIn("bundle", answer)
         self.assertEqual(self.git(line, "for-each-ref"), refs)
@@ -961,7 +1080,8 @@ class JobFinish(JobArchiveCase):
         again = target.parent / "again.diff"
         code, out, err = self.cmd("candidate", "--diff", str(again))
         self.assertEqual(code, 0, err)
-        for fact in ("base:     " + base, "head:     " + head, "author:   Fixture <f@example.invalid>", "  moved-to.txt",
+        for fact in ("base:     " + base, "head:     " + head, "tree:     " + answer["tree"],
+                     "author:   Fixture <f@example.invalid>", "  moved-to.txt",
                      "sha256:   " + answer["sha256"]):
             self.assertIn(fact, out.splitlines())
         self.assertEqual(again.read_bytes(), expected)
@@ -982,6 +1102,193 @@ class JobFinish(JobArchiveCase):
         err = self.candidate_refused(self.out_dir() / "none.diff", "has no accepted candidate yet", "READY FOR INTEGRATION",
                                      "baton-v12-stack job status " + self.display(1) + " --instance " + self.selector)
         self.assertNotIn("replace-run", err)
+
+    # 08W (D55): a Run at its correction HOLD, and the read-only draft export.
+    def held(self, reason="allowance-exhausted"):
+        """A correction HOLD on this Job's Run whose producer stage is `code` (no fixed stage name). The hold
+        record is SIMULATED at `correction_hold.current` (its real journal is tests.job_manager.test_correction_hold)."""
+        from unittest import mock
+        from baton_v12.job_manager import correction_hold
+        from tests.job_manager import fixtures
+        record = fixtures.hold_record(self.job, work_id=self.display(1), reason=reason)
+        patch = mock.patch.object(correction_hold, "current", side_effect=lambda store, run: record if run == self.job else None)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return record
+
+    def hold_lines(self):
+        import shlex
+        return [shlex.join(["baton-v12-stack", "run", "start-phase", self.job, "--instance", self.selector, "--phase", "code",
+                            "--request-id", "<fresh-uuid>", "--body", "<guidance>"]),
+                shlex.join(["baton-v12-stack", "run", "thread", "ruling", self.job, "--instance", self.selector, "--body",
+                            "<revised direction>", "--request-id", "<fresh-uuid>"]),
+                shlex.join(["baton-v12-stack", "job", "cancel", self.display(1), "--run", self.job, "--instance", self.selector,
+                            "--reason", "<reason>"])]
+
+    def test_08w_candidate_at_a_correction_hold_names_the_hold_and_its_three_exits_never_cancel_and_replace(self):
+        from unittest import mock
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import job_integration
+        self.start()
+        self.held()
+        # Job 00A at its hold: the review phase reads finished, so the old advice was cancel + replace-run.
+        missing = ContractRefusal("refused", "precondition", "Job " + self.job + " " + job_integration.NO_ACCEPTED)
+        with mock.patch.object(job_integration, "accepted_candidate", side_effect=missing):
+            err = self.candidate_refused(self.out_dir() / "x.diff", "is held for the owner at a correction HOLD",
+                                         "correction-round allowance is exhausted", *self.hold_lines())
+        self.assertNotIn("replace-run", err)
+        self.assertNotIn("finished without", err)
+        self.assertNotIn("--phase implementation", err)
+        self.assertIn("--draft", err)
+        at = [err.index(one) for one in self.hold_lines()]
+        self.assertEqual(at, sorted(at), err)
+
+    def test_08w_decisions_at_a_correction_hold_owe_the_hold_not_a_verification(self):
+        self.start()
+        self.held("identical-resubmission")
+        code, out, err = self.cmd("decisions")
+        self.assertEqual(code, 0, err)
+        decided = json.loads(out)
+        self.assertEqual(decided["owner_action"], "correction-hold")
+        self.assertIn("HOLDS for the owner", decided["due"])
+        self.assertNotIn("verification", decided["due"])
+        for line in self.hold_lines():
+            self.assertIn(line, decided["due"])
+        held = decided["run"]["correction_hold"]
+        self.assertEqual((held["reason"], held["used"], held["allowance"], held["origin"]), ("identical-resubmission", 5, 5, "deployment"))
+        self.assertEqual([__import__("shlex").join(one["command"]) for one in held["exits"]], self.hold_lines())
+        self.assertEqual(held["exits"][0]["fill"], ["<fresh-uuid>", "<guidance>"])
+
+    def draft_line(self, state="correction-ready", verdict=None):
+        """A Run's line whose current checkpoint is a frozen, UNACCEPTED candidate; the line and checkpoint readers
+        are SIMULATED (as `candidate` simulates the accepted verdict's), the line repository and Git are real."""
+        import shutil
+        from unittest import mock
+        from baton_v12.checkpoint_profiles import GIT_PROFILE
+        from baton_v12.contracts import digest
+        from baton_v12.worker_manager import review_cycles
+        line = Path(self.root, "line")
+        shutil.rmtree(line, ignore_errors=True)
+        self.git(self.source, "clone", "-q", str(self.source), str(line))
+        base = self.git(line, "rev-parse", "HEAD")
+        Path(line, "draft.txt").write_text("unaccepted bytes\n")
+        self.git(line, "add", "-A")
+        self.git(line, "commit", "-qm", "draft")
+        head = self.git(line, "rev-parse", "HEAD")
+        self.git(line, "update-ref", "refs/checkpoints/draft", head)
+        evidence = {"base": base, "head": head, "tree": self.git(line, "rev-parse", "HEAD^{tree}"), "paths": ["draft.txt"],
+                    "path_set_digest": digest(["draft.txt"]), "profile": GIT_PROFILE, "reference": "refs/checkpoints/draft"}
+        lines = []
+        def line_of(store, line_id):
+            lines.append(line_id)
+            return {"line_id": line_id, "line_path": str(line), "state": state, "current_checkpoint_id": "checkpoint-d"}
+        for patch in (mock.patch.object(review_cycles, "line_of", side_effect=line_of),
+                      mock.patch.object(review_cycles, "checkpoint_of", side_effect=lambda store, checkpoint: dict(
+                          checkpoint_id=checkpoint, state="frozen", evidence=evidence)),
+                      mock.patch.object(review_cycles, "current_verdict", side_effect=lambda store, checkpoint: verdict)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return head, base, lines
+
+    def test_08w_draft_writes_the_latest_unaccepted_candidate_labelled_and_record_integration_still_refuses_it(self):
+        import hashlib
+        import stat
+        import subprocess
+        self.start()
+        self.held()
+        head, base, lines = self.draft_line()
+        target = self.out_dir() / "draft.diff"
+        code, out, err = self.cmd("candidate", "--diff", str(target), "--draft", "--json")
+        self.assertEqual(code, 0, err)
+        answer = json.loads(out)
+        expected = subprocess.run(["git", "-C", str(Path(self.root, "line")), "diff", "--binary", base, head], check=True,
+                                  capture_output=True, env=dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")).stdout
+        self.assertEqual(target.read_bytes(), expected)
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+        self.assertEqual((answer["accepted"], answer["importable"], answer["head"], answer["base"], answer["checkpoint"], answer["paths"]),
+                         (False, False, head, base, "checkpoint-d", ["draft.txt"]))
+        self.assertIn("NOT ACCEPTED, NOT IMPORTABLE", answer["label"])
+        self.assertEqual(answer["sha256"], hashlib.sha256(expected).hexdigest())
+        # The line is the Run's own (`owner_phase_start.selected_line`), never a directory search.
+        self.assertEqual(set(lines), {answer["line"]})
+        # The labelled lines say it first.
+        again = target.parent / "again.diff"
+        code, out, err = self.cmd("candidate", "--diff", str(again), "--draft")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.splitlines()[0].startswith("DRAFT -- NOT ACCEPTED, NOT IMPORTABLE"), out)
+        self.assertIn("latest unaccepted candidate on checkpoint-d", out)
+        # Nothing was recorded, and record-integration still refuses the draft head: no accepted verdict holds it.
+        code, out, err = self.stack("job", "record-integration", self.display(1), "--instance", self.selector, "--candidate", head,
+                                    "--commit", self.git(self.source, "rev-parse", "HEAD"), "--repository", str(self.source),
+                                    "--reference", "refs/heads/" + self.git(self.source, "symbolic-ref", "--short", "HEAD"))
+        self.assertNotEqual(code, 0, err)
+        self.assertEqual(out, "")
+        self.assertIn("has phases that have not finished", err)
+
+    def test_08w_draft_of_an_approved_checkpoint_on_a_correction_ready_line_is_not_called_unaccepted(self):
+        # An approved design stays the line's current checkpoint while the line moves on: its verdict decides.
+        self.start()
+        self.draft_line(verdict={"verdict_id": "verdict-design", "disposition": "accepted"})
+        target = self.out_dir() / "d.diff"
+        code, out, err = self.cmd("candidate", "--diff", str(target), "--draft")
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("is accepted by verdict verdict-design, not a draft; the Run has not frozen a newer candidate yet", err)
+        # Never the ordinary export: it needs the code and delivery review phases this Run has not finished.
+        self.assertNotIn("Accepted:", err)
+        self.assertIn("baton-v12-stack job status " + self.display(1), err)
+        self.assertFalse(os.path.lexists(target))
+
+    def test_08w_a_cancellation_request_retires_the_hold_in_decisions_and_candidate(self):
+        from baton_v12.job_manager import JobStore, cancellation
+        self.start()
+        self.held()
+        with JobStore.open(self.owned["job_store"], authority_uuid=self.owned["authority_uuid"], incarnation="test",
+                           clock=lambda: NOW) as jobs:
+            cancellation.request(jobs, job_id=self.job, reason="owner")
+        decided = json.loads(self.cmd("decisions")[1])
+        self.assertNotEqual(decided["owner_action"], "correction-hold")
+        self.assertNotIn("correction_hold", decided.get("run", {}))
+        err = self.candidate_refused(self.out_dir() / "x.diff")
+        self.assertNotIn("correction HOLD", err)
+
+    def test_08w_draft_retry_of_an_existing_file_keeps_draft(self):
+        self.start()
+        self.draft_line()
+        existing = self.out_dir() / "kept.diff"
+        existing.write_bytes(b"the owner's own bytes")
+        code, out, err = self.cmd("candidate", "--diff", str(existing), "--draft")
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("--diff FILE --draft", err)
+        self.assertEqual(existing.read_bytes(), b"the owner's own bytes")
+
+    def test_08w_record_integration_refuses_a_completed_but_unaccepted_draft(self):
+        """Every phase finished, the review did not accept: the draft head is still refused. The accepted-candidate
+        reader is SIMULATED at its NO_ACCEPTED refusal (as in the 07A tests); the record path is real."""
+        from unittest import mock
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import job_integration
+        self.start()
+        head, _, _ = self.draft_line()
+        target = self.out_dir() / "draft.diff"
+        self.assertEqual(self.cmd("candidate", "--diff", str(target), "--draft")[0], 0)
+        missing = ContractRefusal("refused", "precondition", "Job " + self.job + " " + job_integration.NO_ACCEPTED)
+        with mock.patch.object(job_integration, "accepted_candidate", side_effect=missing):
+            code, out, err = self.stack("job", "record-integration", self.display(1), "--instance", self.selector, "--candidate", head,
+                                        "--commit", self.git(self.source, "rev-parse", "HEAD"), "--repository", str(self.source),
+                                        "--reference", "refs/heads/" + self.git(self.source, "symbolic-ref", "--short", "HEAD"))
+        self.assertNotEqual(code, 0, err)
+        self.assertEqual(out, "")
+        self.assertIn(job_integration.NO_ACCEPTED, err)
+
+    def test_08w_draft_of_an_accepted_line_names_the_accepted_export_and_writes_nothing(self):
+        self.start()
+        self.draft_line(state="accepted")
+        target = self.out_dir() / "d.diff"
+        code, out, err = self.cmd("candidate", "--diff", str(target), "--draft")
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("is accepted, not a draft; write it as the accepted candidate; nothing was written", err)
+        self.assertIn("baton-v12-stack job candidate " + self.display(1) + " --instance " + self.selector + " --diff FILE\n", err + "\n")
+        self.assertFalse(os.path.lexists(target))
 
     def test_a_finished_run_whose_line_record_is_gone_refuses_with_the_replace_fix_not_a_wait(self):
         from unittest import mock
@@ -1290,6 +1597,20 @@ class JobFinish(JobArchiveCase):
         self.assertEqual((self.closure()["status"], self.closure()["outcome"]), ("closed", "satisfied-elsewhere"))
         self.assert_archived()
         self.assertEqual(self.finish()["result"], "already finished and archived")
+
+    def test_08A_finish_after_the_run_was_finished_says_it_archived_and_a_rerun_says_already_both(self):
+        """08A (PushCoin D52, owner 2026-12-21): `job record-integration` (here `job mark-done`, the same terminal Run
+        outcome) finishes the Run; `job finish J` then archives the Job and says so, in JSON and the human line; a
+        rerun answers "already finished and archived"."""
+        self.start()
+        self.mark(self.job)
+        code, out, err = self.cmd("finish")
+        self.assertEqual((code, out), (0, self.display(1) + ": already finished; archived\n"), err)
+        self.assert_archived()
+        answer = self.finish()
+        self.assertEqual((answer["result"], answer["archived"]), ("already finished and archived", True))
+        code, out, err = self.cmd("finish")
+        self.assertEqual((code, out), (0, self.display(1) + ": already finished and archived\n"), err)
 
     def test_decisions_takes_only_j_and_agrees_with_status(self):
         self.start()

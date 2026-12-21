@@ -15,6 +15,7 @@ import re
 import uuid
 
 from ..contracts import ContractRefusal, canonical_text, check_no_durable_secret, digest, digest_of_bytes
+from ..contracts.errors import refuse
 from ..job_manager import ending, episodes, submission
 from ..job_manager.store import job_signature
 from .. import worker_response
@@ -45,7 +46,7 @@ _ACTION_KEYS = {
 
 def _refuse(reason, *, durable=False):
     # Reasons are controlled literals. Private paths/provider data are not diagnostics.
-    raise ContractRefusal("refused", "precondition", "provider context: " + reason, durable=durable)
+    refuse("provider context: " + reason, durable=durable)
 
 
 def _document(value, required):

@@ -576,6 +576,42 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self.assertEqual(episodes.episodes_of(self.job, 'job-a/implementation'), before)
         self.assertEqual(self.settle_exact(attempt, phase='implementation'), result)
 
+    def test_D45_a_foreign_plain_volume_under_a_closed_engine_root_does_not_block_settlement(self):
+        """D45 (Drift Job 003 cancel), owner ruling 2026-12-20 "we
+        trust Docker". SIMULATED engine inventory (fake engine): a foreign
+        container keeps a plain local volume under an engine root this operator
+        cannot traverse (root:710 /srv/docker-data). `run settle-attempt`
+        refuses a mismatched mountpoint and an option volume there, then
+        settles over the plain volume. Real settlement owners otherwise."""
+        from baton_v12.job_manager import scheduler
+        from tests.tools.test_stage_execution import InventoryEngine
+        attempt = self.stopped_field('implementation')
+        engine_root = Path(self.root, 'engine-root')
+        data = engine_root / 'volumes' / 'drift-cache' / '_data'
+        data.mkdir(parents=True)
+        self.addCleanup(engine_root.chmod, 0o700)
+        current = type(self.engine).__call__
+        def settle(**inspected):
+            foreign = {'f' * 64: [dict(Type='volume', Name='drift-cache', Source=str(data), RW=True, _volume=dict(dict(Driver='local', Options=None), **inspected))]}
+            fake = InventoryEngine(lambda argv, **kwargs: current(self.engine, argv, **kwargs), foreign, engine_root=str(engine_root))
+            with mock.patch.object(type(self.engine), '__call__', lambda engine, argv, **kwargs: fake(argv, **kwargs)):
+                return self.settle_exact(attempt, phase='implementation', operation='settle-d45')
+        engine_root.chmod(0o000)
+        with self.assertRaises(PermissionError):
+            os.path.realpath(data, strict=True)
+        for label, inspected, words in [
+                ('a mismatched mountpoint', dict(Mountpoint=str(Path(self.root, 'elsewhere', '_data'))), 'is not ' + repr(str(data)) + ' under the engine root'),
+                ('an option volume', dict(Options={'type': 'none', 'o': 'bind', 'device': str(data)}), 'PermissionError')]:
+            with self.subTest(label):
+                with self.assertRaises(ContractRefusal) as refused:
+                    settle(**inspected)
+                self.assertIn('container ' + 'f' * 64 + ' volume mount', str(refused.exception))
+                self.assertIn(words, str(refused.exception))
+                self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'reserved')
+        receipt = settle()
+        self.assertEqual(receipt['attempt_id'], attempt)
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'released')
+
     def stopped_settled_cancelled(self, *, observe=None):
         """Work 03U, the live shape of Run 97bc311e: a STARTED implementation
         stops (fixture engine exit), the owner settles it (`settle-attempt`,
@@ -1498,8 +1534,13 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self.assertIn('Correction HOLD: correction-round allowance exhausted; rounds used 0 of 0',
                       viewed['headline_reason'])
         pending = [fact for fact in viewed['phases'][0]['facts'] if fact.startswith('Pending action:')]
-        self.assertTrue(any('run start-phase job-a --instance <instance> --phase implementation' in fact
-                            and 'run thread ruling job-a' in fact and 'job cancel ' in fact for fact in pending), pending)
+        # 08W: the hold's own published commands (`correction_hold.commands`), its producer stage from the record,
+        # each its own pending action whose command is its own fact.
+        commands = [fact for fact in viewed['phases'][0]['facts'] if fact.startswith(job_observation.COMMAND_FACT)]
+        self.assertEqual(sum('exit ' in fact and ' of 3: ' in fact for fact in pending), 3, pending)
+        for needle in ("run start-phase job-a --instance '<instance>' --phase implementation", 'run thread ruling job-a',
+                       '--run job-a --instance'):
+            self.assertTrue(any(needle in fact for fact in commands), (needle, commands))
         self.ops.close()
         # THE OWNER CONTINUES: one implementation round, which resubmits the
         # rejected commit unchanged -- and holds before any review.
@@ -4522,7 +4563,8 @@ class RefusalExits(unittest.TestCase):
         with mock.patch.object(replace_run.projection, 'status', return_value=document), \
                 mock.patch.object(scheduler, 'replacement_barrier', return_value=dict(holds=[hold])):
             reason = replace_run.live_reason(mock.Mock(_now=lambda: 'now'), None, None, work_id='w', run='run-1')
-        self.assertIn('`job status w`', reason)
+        # 082: the one renderer prints the whole installed argv, a template for the unknown instance.
+        self.assertIn("`baton-v12-stack job status w --instance '<instance.json>'`", reason)
         self.assertIn('`attempt diagnostics`', reason)
         self.assertIn('same --request-id', reason)
         offer = dict(kind='offer requires settlement', identity='offer-x')

@@ -209,6 +209,23 @@ class SelectedBase(existing.ComposedOneJobCase):
 
 
 class SelectedCase(SelectedBase):
+    def test_08A_before_any_assessment_the_attribution_is_pending_not_missing(self):
+        """08A (PushCoin D50, review r1): a Claude attempt with no frozen assessment reads the producer's pending
+        text for its record (a running Run: read when it hands in its result), and none of `attribution: missing`,
+        `no evidence`, a reported-contributor verdict or a claim that no turn reported. The real started attempt;
+        the status document carries the same text in the attribution line and the worker identity."""
+        from baton_v12.job_manager import status
+        job, control, composed, attempt = self.started()
+        self.assertIsNone(model_attribution.assessment_of(control, attempt))
+        text = model_attribution.diagnostic_of(control, attempt)
+        waiting = model_attribution.AWAITING["running"][1]
+        self.assertTrue(text.startswith("Model attribution " + waiting + ". Requested: "), text)
+        for misleading in ("attribution: missing", "no evidence", "Reported contributors", "no turn"):
+            self.assertNotIn(misleading, text)
+        self.assertIn("label reported: " + waiting, text)
+        snapshot = json.dumps(status(job, composed, observed_at=fixtures.NOW))
+        self.assertIn(json.dumps({"confirmation": "pending", "text": waiting})[1:-1], snapshot)
+
     def test_both_claude_turns_need_selected_model_participation(self):
         from baton_v12.provider_policy import attribution
         selected, binding = fake.identities()
@@ -1826,7 +1843,8 @@ class CodexToClaude(SelectedBase):
         job, control, composed, attempt = self.started()
         selection = model_attribution.selection_of(control, attempt)
         self.assertEqual(image_receipts.evidence(control, attempt, selection), (None, "launched-image-missing"))
-        self.assertTrue(self.shared_attribution_text(job, composed, attempt).startswith("Model attribution pending."))
+        self.assertTrue(self.shared_attribution_text(job, composed, attempt).startswith(
+            "Model attribution " + model_attribution.AWAITING["running"][1] + ". "))
         model_attribution._write(control, image_receipts.KIND, attempt, {"observation": None})
         self.assertIsNone(model_attribution.assessment_of(control, attempt))
         text = self.shared_attribution_text(job, composed, attempt)
@@ -1838,7 +1856,7 @@ class CodexToClaude(SelectedBase):
         job, control, composed, attempt = self.started()
         self.assertIsNone(model_attribution.assessment_of(control, attempt))
         pending = self.shared_attribution_text(job, composed, attempt)
-        self.assertTrue(pending.startswith("Model attribution pending."), pending)
+        self.assertTrue(pending.startswith("Model attribution " + model_attribution.AWAITING["running"][1] + ". "), pending)
         self.assertNotIn("accepted", pending)
         self.assertNotIn("host-validated", pending)
         self.assertEqual(self.turn(control, "implementation", attempt,
@@ -1853,11 +1871,22 @@ class CodexToClaude(SelectedBase):
             receipt_path.unlink()
         elif receipt_state == "tampered":
             receipt_path.write_text(json.dumps(dict(receipt, attempt_id="foreign")))
+        # 08A (review r1 items 4, 9): after a successful provider response, before the result is handed in, status
+        # says the report is read at hand-in -- never that no turn reported.
+        self.assertIsNone(model_attribution.assessment_of(control, attempt))
+        responded = self.shared_attribution_text(job, composed, attempt)
+        self.assertTrue(responded.startswith("Model attribution " + model_attribution.AWAITING["running"][1] + ". "), responded)
+        self.assertNotIn("has not started", responded)
         for _ in range(4):
             sweep(job, composed, now=fixtures.NOW)
+        # The result is handed in (output frozen): read without the assessment the sweep froze, status says it
+        # awaits assessment, in the producer's words.
+        with mock.patch.object(model_attribution, "assessment_of", return_value=None):
+            handed = self.shared_attribution_text(job, composed, attempt)
+        self.assertTrue(handed.startswith("Model attribution " + model_attribution.AWAITING["handed-in"][1] + ". "), handed)
         account = model_attribution.assess(control, attempt)
         evaluated = self.shared_attribution_text(job, composed, attempt)
-        self.assertNotIn("Model attribution pending.", evaluated)
+        self.assertNotIn("Model attribution pending", evaluated)
         frozen = frozen_output_of(control, attempt)
         manifest = load_manifest(control, frozen["manifest_digest"], "resultManifest")
         claim, = [meta["baton.model-attribution/2"] for output in manifest["outputs"]

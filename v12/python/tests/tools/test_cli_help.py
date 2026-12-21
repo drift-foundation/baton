@@ -1155,8 +1155,19 @@ if interrupt("after:" + worker):
     WORKERS = ("claude-team-impl", "claude-team-middle", "claude-team-review")
     OLD, NEW = "sha256:" + "a" * 64, "sha256:" + "b" * 64
 
+    def pool(self, top, workers):
+        """The instance's deployment.json: `workers` of provider claude, plus a codex worker and a worker with no
+        provider contract, which a claude switch never names."""
+        import json
+        claude = {"provider_contract": {"selection": {"provider": "claude"}}}
+        rows = [{"worker_id": w, "deployment": dict(claude, image_digest=self.OLD)} for w in workers]
+        rows += [{"worker_id": "codex-team-review", "deployment": {"image_digest": self.OLD,
+                                                                   "provider_contract": {"selection": {"provider": "codex"}}}},
+                 {"worker_id": "team-integration", "deployment": {"image_digest": self.OLD}}]
+        (top / "instance" / "deployment.json").write_text(json.dumps({"workers": rows}))
+
     def paste(self, top, *, build=0, building=True, workers=WORKERS, image=NEW):
-        """INSTALL.md's blocks (the loop naming WORKERS), PASTED into bash: docker is a recording stand-in, the
+        """INSTALL.md's blocks (the pool holding WORKERS), PASTED into bash: docker is a recording stand-in, the
         installed command is STAND_IN, python3 is real. Returns (exit, calls since the last paste).
 
         07R (D6): the guide builds, then the team runs its own check (a placeholder command, not pasted here), then
@@ -1167,8 +1178,10 @@ if interrupt("after:" + worker):
         self.assertEqual(len(blocks), 4)
         self.assertIn("docker build", blocks[1])
         self.assertIn('--user "$runtime_uid:$group" --group-add "$group"', blocks[2])
-        self.assertIn("for worker in claude-team-impl; do", blocks[3])
-        switch = blocks[3].replace("for worker in claude-team-impl;", "for worker in " + " ".join(workers) + ";")
+        self.assertIn("for worker in $workers; do", blocks[3])
+        switch = blocks[3]
+        # 08A (D47): the block reads the pool, so the pool is what holds `workers` (a later one joins it there).
+        self.pool(top, workers)
         if building:
             switch = blocks[1] + "[ $? -eq 0 ] || exit 1\n" + switch
         (top / "bin").mkdir(exist_ok=True)
@@ -1195,8 +1208,6 @@ if interrupt("after:" + worker):
             {"providers": {"claude": {"reference": "baton-v12-worker:claude-0", "cli_build": "2.1.0"}}}))
         (top / "instance").mkdir()
         (top / "state.json").write_text(json.dumps({"current": {w: self.OLD for w in self.WORKERS}, "pending": None}))
-        (top / "instance" / "deployment.json").write_text(json.dumps(
-            {"workers": [{"worker_id": w, "deployment": {"image_digest": self.OLD}} for w in self.WORKERS]}))
         # 07T: the plan is recorded under the instance, where `pool check` reads it.
         return top / "instance" / "config" / "image-switches" / "claude-1.plan"
 
@@ -1294,7 +1305,7 @@ if interrupt("after:" + worker):
                 self.assertEqual(sorted((top / "switched").read_text().split()), sorted(self.WORKERS))
 
     def test_07T_a_worker_added_later_joins_the_existing_plan(self):
-        """07T (Drift 20): a later worker needs no new team tag. Pasting the same block with it added to the loop
+        """07T (Drift 20): a later worker needs no new team tag. Pasting the same block once it is in the pool
         appends its line (its current image read then, the plan's image, build and source kept), leaves the recorded
         lines and the finished workers alone, and switches only it. The worker inspection is not repeated."""
         import json
@@ -1334,6 +1345,130 @@ if interrupt("after:" + worker):
             code, calls, said = self.paste(top, building=False)
             self.assertEqual(code, 2, said)
             self.assertIn("another image upgrade is pending", said)
+
+    def test_08A_the_switch_takes_every_worker_of_its_provider_from_the_pool(self):
+        """08A (PushCoin D47): the block names no worker; pasted as is, it plans and switches every worker of
+        `$provider` in the instance's deployment.json, and no worker of another provider or with no provider."""
+        import tempfile
+        text = (V12 / "INSTALL.md").read_text().split("## A team's own worker image (toolchain)\n", 1)[1]
+        switch = re.findall(r"```sh\n(.*?)```", text.split("\n## ", 1)[0], re.S)[3]
+        for name in self.WORKERS + ("codex-team-review",):
+            self.assertNotIn(name, switch)
+        # Review r1 EDGE: a worker re-added under a removed worker's name would be skipped by the old marker.
+        self.assertIn("A worker removed and added again under the same name is a new worker that the plan's marker "
+                      "would skip: switch it with a new `team_tag`.", " ".join(text.split()))
+        with tempfile.TemporaryDirectory() as held:
+            top = Path(held)
+            plan = self.instance(top)
+            code, calls, said = self.paste(top)
+            self.assertEqual(code, 0, said)
+            self.assertEqual([one.split()[0] for one in plan.read_text().splitlines()], list(self.WORKERS))
+            self.assertEqual(calls[-1 - len(self.WORKERS):], ["pool upgrade-image"] * len(self.WORKERS) + ["pool check"])
+            self.assertEqual(sorted((top / "switched").read_text().split()), sorted(self.WORKERS))
+
+    def test_08A_a_pool_without_the_provider_stops_before_any_switch(self):
+        """08A: a provider with no worker in the pool stops the block, naming the provider, before a plan is
+        written or `pool check` runs (an empty plan would switch nothing and still report the pool checked)."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as held:
+            top = Path(held)
+            plan = self.instance(top)
+            code, calls, said = self.paste(top, workers=())
+            self.assertNotEqual(code, 0)
+            self.assertIn("the pool has no claude worker", said)
+            self.assertFalse(plan.exists())
+            self.assertEqual([one for one in calls if not one.startswith("docker")], [])
+
+
+class TheInstallGuideSaysWhyTheProjectNameChanges(unittest.TestCase):
+    """08A (PushCoin D48): "Move to a later release" says why a fresh install takes a new project name, and the
+    reason is the installer's own: the old instance keeps its directory, and `instance bootstrap` refuses a
+    destination that already holds a runtime, in the words the guide quotes."""
+
+    QUOTED = "there is already a runtime at ...; nothing here upgrades a deployment in place"
+
+    def test_the_guide_quotes_the_refusal_the_installer_prints_for_a_taken_name(self):
+        import tempfile
+        from tools import bootstrap, instance
+        section = (V12 / "INSTALL.md").read_text().split("## Move to a later release\n", 1)[1].split("\n## ", 1)[0]
+        flat = " ".join(section.split())
+        self.assertIn("The old name is still taken", flat)
+        self.assertIn('("' + self.QUOTED + '")', flat)
+        self.assertIn("Baton has no command that retires an instance", flat)
+        with tempfile.TemporaryDirectory() as held:
+            destination = os.path.join(os.path.realpath(held), "pushcoin", "instance")
+            places = instance.layout(destination)
+            os.makedirs(places["distro"])
+            with self.assertRaises(bootstrap.BootstrapRefusal) as refused:
+                bootstrap.custody(places, destination)
+        before, after = self.QUOTED.split(" ...")
+        said = str(refused.exception)
+        self.assertTrue(said.startswith(before + " " + places["distro"] + after), said)
+
+
+class TheInstallGuideNamesTheCreationReplyIds(unittest.TestCase):
+    """08A (PushCoin D49, D50): "Register the project and create the first Run" names which member of the creation
+    reply is the Job ID and which the first Run's (the reply is unchanged: `work_id` is the Job, `job_id` the Run;
+    tests/tools/test_release_onboarding.py drives `job status` with each), and says what status shows before the
+    provider's first turn reports, in the producer's one wording."""
+
+    def section(self):
+        text = (V12 / "INSTALL.md").read_text().split("## Register the project and create the first Run\n", 1)[1]
+        return " ".join(text.split("\n## ", 1)[0].split())
+
+    def test_the_guide_says_work_id_is_the_job_and_job_id_the_first_run(self):
+        flat = self.section()
+        self.assertIn("its `work_id` is the Job ID (`<8 hex>-W<n>`, the `J` that `job` commands take", flat)
+        self.assertIn("its `job_id` is the UUID of the Job's first Run", flat)
+        self.assertNotIn("names no separate Run ID", flat)
+        created = (V12 / "python" / "src" / "baton_v12" / "job_manager" / "creation.py").read_text()
+        self.assertIn('answer = documents.template_job_created(\n        job_id=operands["job_id"], work_id=operands["work_id"],', created)
+
+    def test_the_guide_says_attribution_is_pending_until_assessed_in_the_producers_words(self):
+        """08A (D50, review r1): each pending reason the guide lists is the producer's own text."""
+        from baton_v12.worker_manager import model_attribution
+        flat = self.section()
+        self.assertIn("status shows its model attribution and reported identity as `pending: ...`", flat)
+        reasons = "; ".join(model_attribution.AWAITING[state][1][len("pending: "):] for state in ("not-started", "running", "handed-in"))
+        self.assertIn("(" + reasons + "). That is expected, not a fault.", flat)
+        self.assertNotIn("no turn reported", flat)
+
+    def test_a_pending_creation_reply_names_only_the_run(self):
+        """Review r1 EDGE: a serving manager's pending reply carries `job_id` alone (tools/job_manager.py)."""
+        flat = self.section()
+        self.assertIn("replies `\"state\": \"pending\"` with `job_id` alone", flat)
+        source = (V12 / "python" / "tools" / "job_manager.py").read_text()
+        self.assertIn('json.dump({"schema": PENDING_SCHEMA, "state": "pending",\n               "request_id": held["request_id"], "job_id": held["job_id"],', source)
+
+
+class TheFinishPageWorksOneIntegrationSequence(unittest.TestCase):
+    """08A (PushCoin D52): finish-and-archive.md works one sequence -- candidate diff, one commit per Job,
+    record-integration, finish -- for two Jobs from one base, the second with --reference refs/heads/main, owner
+    edits as a separate commit, then `instance repository update`; `job integrated` and `job mark-done` are marked
+    low-level there and in their help."""
+
+    def test_the_page_orders_the_sequence_for_two_jobs_from_one_base(self):
+        flat = " ".join((V12 / "docs" / "effective_baton" / "finish-and-archive.md").read_text().split())
+        steps = ["job candidate 0AB --instance I --diff /tmp/0AB.diff", "git -C /srv/project write-tree",
+                 "git -C /srv/project commit -m 'First change (0AB)'", "job record-integration 0AB --instance I --candidate <0AB head>",
+                 "job finish 0AB --instance I", "job candidate 0AC --instance I --diff /tmp/0AC.diff",
+                 "git -C /srv/project commit -m 'Second change (0AC)'",
+                 "--repository /srv/project --reference refs/heads/main", "job finish 0AC --instance I",
+                 "An edit of your own (a fix-up, a rename, a merge resolution) is a separate commit after it",
+                 "instance repository update --instance I", "`job integrated` and `job mark-done` are low-level"]
+        at = [flat.index(one) for one in steps]
+        self.assertEqual(at, sorted(at))
+        self.assertNotIn("0AB --instance I --candidate <0AB head> --commit <the new main commit> --repository /srv/project "
+                         "--reference", flat)       # the first Job, still on its base, needs no --reference
+
+    def test_help_marks_integrated_and_mark_done_low_level(self):
+        from tools import cli_renames
+        purposes = {row.new: row.purpose for row in cli_renames.RENAMES if row.purpose}
+        for verb in (("job", "integrated"), ("job", "mark-done")):
+            self.assertTrue(purposes[verb].startswith("Low-level: "), purposes[verb])
+            self.assertIn("`job record-integration`, then `job finish`", purposes[verb])
+        self.assertIn("base, head, tree, author", purposes[("job", "candidate")])
+
 
 class TheHowToPagesNameTheirFlags(unittest.TestCase):
     """07T (Drift 6): each effective_baton how-to page spells the commands it describes in full, with their flags,

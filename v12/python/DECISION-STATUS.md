@@ -72,6 +72,14 @@ distinguishes this from terminal failure using the bound block record. Earlier
 start/preparation/refused-act or settled managed-failure evidence suppresses that
 read field, so a real failure keeps FAILED. Scheduling states remain unchanged.
 
+08W (D55): FAILED is only for a recorded failure, and its reason is always
+shown (failing any other, each failed phase's own recorded reason). A current
+attempt whose stage reads exceptional while its agent's exit is observed, its
+exchange neither faulted nor lost, and no failure evidence is recorded (the
+implementation -> review handoff window) reads UNKNOWN: "no failure is
+recorded: this attempt's ending is not recorded yet". A correction HOLD is
+DECISION with its three exits, the commands the hold record publishes.
+
 Optional read fields follow the existing additive /9-/10 status convention
 (`documents.py`, adjacent review-verdict/removal fields). The integration
 observation accepts an optional display-only `target_hold`; runtime/state owners

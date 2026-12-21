@@ -4190,7 +4190,7 @@ def initialize_job_store(places, *, authority_uuid, incarnation, clock):
 
 
 def install(destination, distro, document, *, stream=sys.stdout, now=None,
-            admitted=None, wait=120.0, channel="dev"):
+            admitted=None, wait=120.0, channel="dev", team=None, team_predecessor=None):
     """Prepare an external destination and emit the one selector for it.
 
     W183883, OWNER-INSTANCE-DESTINATION-20260916.md. The deployment this
@@ -4274,7 +4274,8 @@ def install(destination, distro, document, *, stream=sys.stdout, now=None,
                     + "; nothing here installs a runtime it did not verify.")
             selector = instance.emit(
                 destination, authority_uuid=document["authority_uuid"],
-                identity=identity, runtime=runtime, now=now, channel=channel)
+                identity=identity, runtime=runtime, now=now, channel=channel, team=team,
+                team_predecessor=team_predecessor)
             # NOT `publish`. A selector that appeared since `custody` looked
             # would be REPLACED by an atomic rewrite; `create` refuses the name
             # it cannot have, and leaves whatever is there exactly as it is.
@@ -4571,6 +4572,10 @@ def arguments():
     parser.add_argument("--destination", default=None, action=_Once,
                         help="the FOLDER the project's directory is placed in: BATON_INSTANCES_ROOT, else "
                              "~/baton-instances, unless named here. It is never the instance directory itself")
+    parser.add_argument("--team", default=None, action=_Once,
+                        help="08D: the team's stable name, a link <destination>/<team> naming its live instance "
+                             "(project-name rule). Made here when absent; when it names the team's earlier instance, "
+                             "`job load` on this one moves it here once that one is stopped")
     parser.add_argument("--distro", default=None, action=_Once,
                         help="the built one-folder runtime to install; omitted "
                              "from an installed bundle, that bundle")
@@ -4590,6 +4595,45 @@ def arguments():
     return parser
 
 
+def team_before(destination, team):
+    """`instance_name.predecessor`, said in this command's voice."""
+    from tools import instance_name
+    try:
+        return instance_name.predecessor(destination, team)
+    except instance_name.Refusal as refusal:
+        raise BootstrapRefusal(refusal.why + instance_name.NOTHING)
+
+
+def team_step(destination, team, stream):
+    """08D (finding D51): after the installation, the team name. Absent, it is made here and names this instance; when
+    it names the team's earlier instance it is left there, because that one still holds the team's Jobs, and `job
+    load` on this instance moves it (`instance_name.name_instance`, the one move)."""
+    import shlex
+    from tools import instance_name
+    folder, directory = instance_name.beside(destination)
+    at = os.path.join(folder, team)
+    try:
+        held = instance_name.team_name(folder, team, directory)
+        if held is None:
+            instance_name.name_instance(destination, team)
+            held = directory
+    except (instance_name.Refusal, OSError) as failure:
+        why = str(getattr(failure, "why", failure))
+        if instance_name.names_instance(destination, team):
+            # A143 r2: the link was made and only the folder's sync failed; making it again would fail on it.
+            raise BootstrapRefusal("the instance at " + destination + " is installed, and its team name " + at + " names it, "
+                                   "but that change may not be durable: " + why + ". Once that is fixed, make it durable "
+                                   "with: " + shlex.join(["sync", "-f", "--", folder]))
+        raise BootstrapRefusal("the instance at " + destination + " is installed, and its team name " + at + " was not "
+                               "made: " + why + ". Once that is fixed, make it with: "
+                               + shlex.join(["ln", "-s", "--", directory, at]))
+    if held == directory:
+        print("team name     " + at + " -> " + directory + " (the team's live instance)", file=stream)
+    else:
+        print("team name     " + at + " still names " + held + "; `job load` on this instance moves it here, once "
+              + held + " is stopped", file=stream)
+
+
 def placed(taken):
     """The instance directory this command installs into, or None to compose in place.
 
@@ -4601,12 +4645,20 @@ def placed(taken):
     from tools import instance_name
 
     if taken.project is None and taken.destination is None:
+        if taken.team is not None:
+            raise BootstrapRefusal("--team names the team's live instance, and is recorded when an instance is "
+                                   "installed, so it goes with --project. Fixed form: `" + fixed_form()[1] + " --team <team>`.")
         return None
     try:
-        return instance_name.placement(taken.project or "", taken.destination)
+        destination = instance_name.placement(taken.project or "", taken.destination)
+        if taken.team is not None:
+            # 08D: the team name is checked before the first effect, as the placement is.
+            folder, directory = instance_name.beside(destination)
+            instance_name.team_name(folder, taken.team, directory)
+        return destination
     except instance_name.Refusal as refusal:
         # An installed refusal is ONE line (`command_errors.diagnostic`), so each command stands between backticks.
-        exits = refusal.exits + [fixed_form()]
+        exits = refusal.printed() + [fixed_form()]
         raise BootstrapRefusal(refusal.why + "".join(" " + label[:1].upper() + label[1:] + ": `" + line + "`." for label, line in exits)) from None
 
 
@@ -4644,6 +4696,9 @@ def main(argv=None, *, stream=None, runner=None, holds_admission=False):
         credential_preflight(document)
         # 061 round 6: where this installs is settled once, here, and every later step is handed that directory.
         destination = placed(taken)
+        # 08D review r2: the team's instance before this one, recorded with the team name, from which alone the load
+        # moves it.
+        team_predecessor = team_before(destination, taken.team) if destination and taken.team else None
         if destination:
             # THE DESTINATION'S OWN LAYOUT IS WHAT THE DEPLOYMENT IS COMPOSED
             # INTO, so the configuration this writes already names the stores
@@ -4741,7 +4796,10 @@ def main(argv=None, *, stream=None, runner=None, holds_admission=False):
             # has to select the Authority that was actually composed.
             install(destination, taken.distro,
                     dict(document, authority_uuid=prepared["authority_uuid"]),
-                    stream=stream, admitted=admitted, channel=taken.channel)
+                    stream=stream, admitted=admitted, channel=taken.channel, team=taken.team,
+                    team_predecessor=team_predecessor)
+            if taken.team is not None:
+                team_step(destination, taken.team, stream)
         else:
             # W321608: THE REPEAT KEEPS THE DOCUMENT IT CONSUMED, as the
             # destination install does. `creation_ports` binds a Job from

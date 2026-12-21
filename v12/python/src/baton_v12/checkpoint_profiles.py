@@ -32,7 +32,7 @@ import stat
 import tarfile
 import tempfile
 
-from . import host_git
+from . import durable, host_git
 from .contracts import digest
 from .source_profiles.checkout import (GIT_PROFILE, ProfileRefusal,
                                        check_declared_base, clone_vector,
@@ -632,12 +632,7 @@ class GitCheckpointProfile:
         marker = os.path.join(os.path.dirname(repository), REFILLING)
         # Written whole or not at all (a sibling then a rename), so a reader
         # never meets a marker whose kind it cannot tell.
-        partial = marker + ".partial"
-        with open(partial, "w", encoding="utf-8") as note:
-            note.write(head + "\n" + (RESTORING + "\n" if restore else ""))
-            note.flush()
-            os.fsync(note.fileno())
-        os.replace(partial, marker)
+        durable.replace(marker, (head + "\n" + (RESTORING + "\n" if restore else "")).encode("utf-8"), mode=0o666)
         # The worker protocol's own outputs (completion envelope, result roots,
         # declared outputs) are not candidate files and stay where the sealed
         # account and recovery read them, as they did in a persistent line.
@@ -647,7 +642,10 @@ class GitCheckpointProfile:
                                 repository, head), "fresh workspace commit", runner=runner)
         self._run(closed_vector(workspace, "checkout", "--quiet", "--detach", head),
                   "fresh workspace checkout", runner=runner)
+        # The removal is made durable too: a marker resurrected by a power loss
+        # would make the next capture refill over a completed turn (08E).
         os.unlink(marker)
+        durable.sync_directory(os.path.dirname(marker))
         return head
 
     def capture(self, workspace, *, message=None, turn=None):
@@ -725,16 +723,15 @@ class GitCheckpointProfile:
                 while os.path.lexists(os.path.join(evidence, name)):
                     count += 1
                     name = f"{before}-{digest(attribution or {})[7:23]}-{count}.tar"
-            handle, scratch = tempfile.mkstemp(dir=evidence, suffix=".partial")
-            os.close(handle)
-            try:
-                with tarfile.open(scratch, "w") as archive:
+            def archived(stream):
+                with tarfile.open(fileobj=stream, mode="w") as archive:
                     archive.add(worker_git, arcname=".git", recursive=True)
-                os.replace(scratch, os.path.join(evidence, name))
+            try:
+                durable.replace(os.path.join(evidence, name), archived, mode=0o600)
             except OSError as failure:
                 # Evidence is kept when it can be read; an unreadable worker
-                # `.git` never blocks the turn's files. The gap is recorded.
-                os.unlink(scratch)
+                # `.git` never blocks the turn's files. The gap is recorded
+                # (the facility already removed its staging file).
                 with open(os.path.join(evidence, name + ".incomplete"), "w") as note:
                     note.write(f"the worker's .git could not be archived: {type(failure).__name__}\n")
         _empty(repository, keep=(".git",))

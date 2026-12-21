@@ -8,7 +8,7 @@ ruling 2026-12-16; 07A).
     job decisions J  what owner act is due on the Job, agreeing with status
     job candidate J --diff FILE
                      write the accepted candidate's `git diff --binary base head`
-                     to FILE; print base, head, author, trailers, paths, sha256
+                     to FILE; print base, head, tree, author, trailers, paths, sha256
     job end-host-run J
                      end the Job's open MANUAL host Runs and keep the Job open
                      (07D); reopen later with `job open-host-run J`
@@ -59,6 +59,7 @@ import sys
 import uuid
 
 from tools import cli_renames, command_errors
+from baton_v12.exits import attach, exit as _exit
 
 VERBS = ("finish", "archive", "restore", "decisions", "candidate", "end-host-run", "complete-run")
 _TRAILER = re.compile(r"\(([^()]*)\)\s*$")
@@ -114,6 +115,9 @@ def parser_for(verb):
                             help="a NEW file outside the instance directory to receive `git diff --binary base head` of "
                                  "the accepted candidate (mode 0600; an existing file is refused)")
         parser.add_argument("--json", action="store_true", help="print one JSON document instead of labelled lines")
+        parser.add_argument("--draft", action="store_true",
+                            help="write the Run's latest UNACCEPTED candidate instead, read-only, for owner review: "
+                                 "labelled not accepted and not importable (record-integration refuses it)")
     return parser
 
 
@@ -122,7 +126,7 @@ _DESCRIPTIONS = {
     "archive": "Hide a Job with a terminal outcome, and all its Runs; ends its MANUAL host Runs. Restore brings them back.",
     "restore": "Bring an archived Job and all its Runs back to the default view; reopens nothing.",
     "decisions": "What owner act is due on one Job, agreeing with its status.",
-    "candidate": "Write the accepted candidate's exact diff to a file (read-only); print its base, head, author, trailers, paths and sha256.",
+    "candidate": "Write the accepted candidate's exact diff to a file (read-only); print its base, head, tree, author, trailers, paths and sha256.",
     "complete-run": "Mark a Run that is not live COMPLETED with the owner's free-text message (a commit or anything else); "
                     "no commit proof or retained candidate is needed. A live Run refuses, naming job cancel.",
     "end-host-run": "End the Job's open MANUAL host Runs (an open host phase finishes superseded) and keep the Job open, "
@@ -247,12 +251,11 @@ def end_host_run(pin, rest, *, authority, selector, clock=None):
     instance = ["--instance", selector["path"]]
     work = authority.project_work(pin.work_id)
     if work.get("status") == "closed":
-        from baton_v12.worker_manager.integration_retirement import _exit
         refusal = command_errors.CommandRefusal(
             "Job " + job + " is already closed (" + str(work.get("outcome")) + "); archiving it ends its open host Runs: `"
             + cli_renames.spelled(["job", "archive", job, *instance]) + "`; nothing was done")
-        refusal.exits = [_exit("Archive", command_errors.installed_argv(["job", "archive", job, *instance]),
-                               "archive the closed Job, which ends its open host Runs")]
+        attach(refusal, [_exit("Archive", command_errors.installed_argv(["job", "archive", job, *instance]),
+                               "archive the closed Job, which ends its open host Runs")])
         raise refusal
     runs = job_command.runs_of(pin, selector, clock=clock)
     if not runs["open_host"]:
@@ -320,13 +323,12 @@ def complete_run(pin, rest, *, authority, selector, clock=None):
                              result="already completed" if held.get("completed") else "already terminal (closed by the owner)"),
                         as_json=args.json)
         # A completion is final: its message is never replaced. The Job's next step is named.
-        from baton_v12.worker_manager.integration_retirement import _exit
         finish = ["job", "finish", job, "--instance", place]
         refusal = command_errors.CommandRefusal(
             "Run " + run + " of Job " + job + " was already completed by " + str(held["recorded_by"].get("participant")) + " at "
             + str(held["recorded_at"]) + " with the message " + json.dumps(held["comment"]) + "; a completion is final and its "
             "message is kept, so nothing was done. Finish the Job with `" + shlex.join(command_errors.installed_argv(finish)) + "`")
-        refusal.exits = [_exit("Finish", command_errors.installed_argv(finish), "close (if still open) and archive the Job")]
+        attach(refusal, [_exit("Finish", command_errors.installed_argv(finish), "close (if still open) and archive the Job")])
         raise refusal
     # 07H: `run_states` alone decides. A failed Run is terminal, yet the owner may still record its completion
     # (work done elsewhere, the 1dc field case); any other final disposition has nothing to complete.
@@ -342,7 +344,7 @@ def complete_run(pin, rest, *, authority, selector, clock=None):
                                                 + shlex.join(cancel[0]["command"]) + "`, then rerun this command once `"
                                                 + cli_renames.spelled(["job", "cancel-status", job, "--run", run]) + "` reports "
                                                 "shutdown complete; nothing was done")
-        refusal.exits = cancel
+        attach(refusal, cancel)
         return refusal
     # I141: a cancelled Run whose cleanup is outstanding refuses with that reason (the one guard), not "live".
     job_command.require_cleaned(place, [run], clock=clock)
@@ -558,6 +560,24 @@ def run_state(selector, run_id, clock):
     return verdict, None
 
 
+def correction_hold_of(selector, run_id, clock):
+    """08W: the Run's correction HOLD in force (`correction_hold.current`), or None. Read-only. A Run whose
+    cancellation was requested (`cancellation.fence_of`) no longer waits for the owner: None, as status says."""
+    from baton_v12.job_manager import JobStore, cancellation, correction_hold
+    with JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
+                                incarnation="job-finish-reader", clock=clock) as jobs:
+        return None if cancellation.fence_of(jobs, run_id) else correction_hold.current(jobs, run_id)
+
+
+def _hold_exits(held, selector):
+    """08W: a hold's three exits (`correction_hold.exits`) as refusal/answer exits: argv data and `fill`, built by
+    the one command-template builder (`pool.template`)."""
+    from baton_v12.job_manager import correction_hold
+    from tools import pool
+    return [_exit(label, argv, "the correction HOLD's exit: " + label, fill)
+            for label, (argv, fill) in ((label, pool.template(words)) for label, words in correction_hold.exits(held, instance=selector["path"]))]
+
+
 def _record_integration(selector, run_id, verdict, repository, reference, commit, clock):
     from baton_v12.integration.ordinary_proof import GitProofAdapter
     from baton_v12.job_manager import JobStore, job_integration
@@ -577,7 +597,6 @@ def _record_integration(selector, run_id, verdict, repository, reference, commit
 def _missing_commit(job, why, searched, place, unsettled=None, message=False):
     """Refuse a finish that found no delivering commit, naming its exits as argv templates; `unsettled`
     `(pin, [(run, live)])` adds each such Run's own exit (07H: cancel a live one, complete any other)."""
-    from baton_v12.worker_manager.integration_retirement import _exit
     from tools import job_command
     looked = ("searched " + ", ".join(searched)) if searched else "no repository could be resolved from the Job's records"
     if getattr(searched, "skipped", None):
@@ -595,7 +614,7 @@ def _missing_commit(job, why, searched, place, unsettled=None, message=False):
     fixes = "; or ".join(one["text"] + ": `" + shlex.join(one["command"]) + "`" for one in exits)
     refusal = command_errors.CommandRefusal("Job " + job + " cannot be finished: " + why + " (" + looked + "). "
                                             + fixes[0].upper() + fixes[1:] + "; nothing was done")
-    refusal.exits = exits
+    attach(refusal, exits)
     raise refusal
 
 
@@ -632,7 +651,9 @@ def finish(pin, rest, *, authority, selector, clock=None):
         if outcome is not None:
             if hidden:
                 return _say(dict(answer, request_id_generated=False, result="already finished and archived", archived=True), as_json=args.json)
-            answer.update(outcome=outcome, result="already finished")
+            # 08A (PushCoin D52): `job record-integration` (or `job mark-done`) finished it; this finish archives it,
+            # and says so. A rerun on the archived Job answers "already finished and archived".
+            answer.update(outcome=outcome, result="already finished; archived")
         else:
             answer.update(_finish_open(pin, job, runs, unfinished, resumed, args, authority, selector, request, clock, answer))
     answer["archive"] = None if hidden else _visibility(selector, pin, _derived(request, "archive"), True, clock)
@@ -706,7 +727,6 @@ def _finish_candidate(pin, job, runs, args, authority, selector, searched, given
         # completes the Run with a message, then finish closes the Job.
         repository, commit = given or landed
         again = ["job", "finish", job, "--commit", commit, "--repository", repository, "--instance", selector["path"]]
-        from baton_v12.worker_manager.integration_retirement import _exit
         if unfinished[0][1]:
             ended = job_command.unfinished_exits(pin, selector["path"], unfinished)
         else:
@@ -716,7 +736,7 @@ def _finish_candidate(pin, job, runs, args, authority, selector, searched, given
             "Job " + job + " cannot be finished as integrated: " + why + ". If " + commit + " delivered the Job, make Run " + run
             + " terminal (`" + shlex.join(ended[0]["command"]) + "`), then finish it (`"
             + shlex.join(command_errors.installed_argv(again)) + "`); nothing was done")
-        refusal.exits = ended + [_exit("Finish", command_errors.installed_argv(again), "then close the Job satisfied-elsewhere and archive it")]
+        attach(refusal, ended + [_exit("Finish", command_errors.installed_argv(again), "then close the Job satisfied-elsewhere and archive it")])
         raise refusal
     _missing_commit(job, why, searched, selector["path"], (pin, unfinished))
 
@@ -745,7 +765,6 @@ def _finish_settled(pin, job, runs, args, authority, selector, searched, given, 
     the newest commit on main naming the Job); none -> the owner's --message (else the newest
     `job complete-run` message) citing the Job's Run; neither -> refuse naming both forms."""
     from baton_v12.job_manager import JobStore, owner_closure
-    from baton_v12.worker_manager.integration_retirement import _exit
     place = selector["path"]
     if given is not None and not on_branch(given[0], given[1], branch_of(given[0])):
         _missing_commit(job, "commit " + given[1] + " (from --commit) is not on " + branch_of(given[0]) + " of " + given[0], searched, place)
@@ -769,7 +788,7 @@ def _finish_settled(pin, job, runs, args, authority, selector, searched, given, 
             "Job " + job + " has every Run terminal but no commit on main delivered it and no owner message was given; name "
             "the commit (`" + shlex.join(exits[0]["command"]) + "`) or state the outcome (`" + shlex.join(exits[1]["command"])
             + "`); nothing was done")
-        refusal.exits = exits
+        attach(refusal, exits)
         raise refusal
     return _close_elsewhere(pin, job, args, authority, selector, request, clock, None, run, message=message)
 
@@ -870,7 +889,15 @@ def decisions(pin, rest, *, authority, selector, clock=None):
         verdict, why = (None, "Run " + run + " is terminal (" + str(how) + ")") if terminal else run_state(selector, run, clock)
         answer["run"] = dict(run=run, accepted_candidate=None if verdict is None else verdict["head_object"],
                              live=live, terminal=terminal, disposition=how, reason=why)
-        if answer["owner_action"] != disposition_command.CLOSED:
+        held = None if terminal else correction_hold_of(selector, run, clock)
+        if held is not None and answer["owner_action"] != disposition_command.CLOSED:
+            # 08W: a Run held at its correction HOLD owes the owner one of its three exits, never a verification.
+            from baton_v12.job_manager import correction_hold
+            answer["owner_action"] = disposition_command.CORRECTION_HOLD
+            answer["due"] = correction_hold.message(held, instance=selector["path"])
+            answer["run"]["correction_hold"] = dict(reason=held["reason"], used=held["used"], allowance=held["allowance"],
+                                                    origin=held["origin"], exits=_hold_exits(held, selector))
+        elif answer["owner_action"] != disposition_command.CLOSED:
             if terminal:
                 answer["owner_action"] = disposition_command.CLOSURE_DUE
                 answer["due"] = ("Run " + run + "'s final disposition (" + str(how) + ") is recorded; `"
@@ -879,8 +906,11 @@ def decisions(pin, rest, *, authority, selector, clock=None):
                 answer["owner_action"] = disposition_command.INTEGRATION_DUE
                 answer["due"] = ("Run " + run + " has accepted candidate " + verdict["head_object"] + " (status: READY FOR "
                                  "INTEGRATION); write its diff with `" + cli_renames.spelled(["job", "candidate", job, "--diff", "<file>"])
-                                 + "`, commit it on main, then `" + cli_renames.spelled(["job", "finish", job])
-                                 + "` records the integration and archives the Job")
+                                 + "`, commit it on main (one commit for this Job; your own edits go in a separate commit), record it with `"
+                                 + cli_renames.spelled(["job", "record-integration", job, "--candidate", verdict["head_object"],
+                                                        "--commit", "<commit>", "--repository", "<repository>"])
+                                 + "` (add `--reference refs/heads/main` when main moved past the candidate's base), then `"
+                                 + cli_renames.spelled(["job", "finish", job]) + "` archives the Job")
     print(json.dumps(answer, indent=2, sort_keys=True))
     return 0
 
@@ -890,9 +920,8 @@ def decisions(pin, rest, *, authority, selector, clock=None):
 def _candidate_refusal(message, exits):
     """A usage refusal (exit 2) carrying its fix commands as data (`{label, command, text, fill?}`;
     a `None` command is a none-exit), printed whole under it. Nothing has been written."""
-    from baton_v12.worker_manager.integration_retirement import _exit
     refusal = command_errors.CommandRefusal(message + "; nothing was written")
-    refusal.exits = [_exit(*one) for one in exits]
+    attach(refusal, [_exit(*one) for one in exits])
     return refusal
 
 
@@ -1003,7 +1032,7 @@ def candidate(pin, rest, *, authority, selector, clock=None):
 def _open_output(args, pin, selector):
     """The output directory's fd and its real path for `job candidate --diff` (`open_new_output`)."""
     job = pin.display_id or pin.work_id
-    again = [cli_renames.COMMAND, "job", "candidate", job, "--instance", selector["path"], "--diff", "FILE"]
+    again = [cli_renames.COMMAND, "job", "candidate", job, "--instance", selector["path"], "--diff", "FILE"] + (["--draft"] if args.draft else [])
     return open_new_output(args.diff, "--diff", selector["destination"], again, "the diff")
 
 
@@ -1044,8 +1073,6 @@ def open_new_output(path, flag, destination, again, what):
 
 
 def _candidate(pin, selector, args, directory, held_directory, clock):
-    import hashlib
-    import os
     from baton_v12.contracts import ContractRefusal
     from baton_v12.job_manager import job_integration
     from baton_v12.worker_manager import ControlStore, review_cycles
@@ -1054,8 +1081,6 @@ def _candidate(pin, selector, args, directory, held_directory, clock):
     job = pin.display_id or pin.work_id
     instance = ["--instance", selector["path"]]
     again = [cli_renames.COMMAND, "job", "candidate", job, *instance, "--diff", "FILE"]
-    name = os.path.basename(args.diff)
-    target = os.path.join(held_directory, name)
     status = ("Wait", [cli_renames.COMMAND, "job", "status", job, *instance],
               "shows READY FOR INTEGRATION once the review accepts a candidate; rerun this command then")
     runs = job_command.runs_of(pin, selector, clock=clock)
@@ -1064,7 +1089,18 @@ def _candidate(pin, selector, args, directory, held_directory, clock):
         raise _candidate_refusal("Job " + job + " has no selected scheduled Run (" + str(len(runs["stage"])) + " scheduled Runs), so it has "
                                  "no Baton candidate", [("None", None, "no command produces a candidate for a Job without a selected "
                                                          "scheduled Run; a host fix is finished with `job finish`")])
+    if args.draft:
+        return _draft(pin, selector, args, directory, held_directory, clock, run, again + ["--draft"])
     verdict, why = run_state(selector, run, clock)
+    held = correction_hold_of(selector, run, clock) if verdict is None else None
+    if held is not None:
+        # 08W: a Run at its correction HOLD has not finished: it waits for the owner, and its exits are the hold's
+        # three, never cancel + replace (which would throw its reviewed rounds away).
+        from baton_v12.job_manager import correction_hold
+        raise _candidate_refusal("Job " + job + "'s Run " + run + " has no accepted candidate: it is held for the owner at a "
+                                 "correction HOLD (" + correction_hold.message(held, instance=selector["path"]) + ")",
+                                 [(one["label"], one["command"], one["text"], one.get("fill")) for one in _hold_exits(held, selector)]
+                                 + [("Draft", again + ["--draft"], "writes the latest unaccepted candidate read-only for review", ["FILE"])])
     if verdict is None and job_integration.NO_ACCEPTED in why:
         # Every phase finished, yet no accepted, importable verdict holds (a missing line record reads the
         # same): nothing will make one appear, so waiting is no fix.
@@ -1086,23 +1122,86 @@ def _candidate(pin, selector, args, directory, held_directory, clock):
     if eligible is None or eligible.get("checkpoint_id") != verdict["checkpoint_id"] or evidence.get("head") != head or evidence.get("base") != base:
         raise _candidate_refusal("Job " + job + "'s accepted candidate " + head + " has no line record " + verdict["line_id"] + " holding it ("
                                  + why + "), so its bytes cannot be read", _replace_exits(job, run, instance))
+    return _export(dict(job=job, run=run, checkpoint=verdict["checkpoint_id"], line=verdict["line_id"], base=base, head=head),
+                   "accepted candidate", line, evidence["reference"], verdict["tree_object"], sorted(evidence.get("paths") or []),
+                   _replace_exits(job, run, instance), args, directory, held_directory, selector, again)
+
+
+DRAFT_LABEL = ("DRAFT -- NOT ACCEPTED, NOT IMPORTABLE: the Run's latest unaccepted candidate, for owner review only; "
+               "record-integration refuses it")
+
+
+def _draft(pin, selector, args, directory, held_directory, clock, run, again):
+    """08W: `job candidate J --draft --diff FILE`: the Run's latest UNACCEPTED candidate -- its line's current frozen
+    checkpoint -- written read-only for owner review and labelled not accepted and not importable. Nothing is
+    recorded: record-integration reads only the accepted verdict (`run_state`), so it still refuses these bytes."""
+    from baton_v12.contracts import ContractRefusal
+    from baton_v12.job_manager import JobStore, owner_phase_start, submission
+    from baton_v12.worker_manager import ControlStore, review_cycles
+    job = pin.display_id or pin.work_id
+    instance = ["--instance", selector["path"]]
+    wait = [("Wait", [cli_renames.COMMAND, "job", "status", job, *instance],
+             "shows the Run's phases; rerun this command once its producer has frozen a candidate")]
+    with JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
+                                incarnation="job-candidate-reader", clock=clock) as jobs:
+        work = next((row["work_id"] for row in submission.stages_of(jobs, run)), pin.work_id)
+        line_id = owner_phase_start.selected_line(jobs, run, work)
+    with ControlStore.open_readonly(selector["control_store"], incarnation="job-candidate-reader", clock=clock) as control:
+        try:
+            line = review_cycles.line_of(control, line_id)
+            current = line.get("current_checkpoint_id")
+            checkpoint = review_cycles.checkpoint_of(control, current) if current else None
+            # 08W (r1): accepted is the checkpoint's current verdict, not the line state (an approved design
+            # stays current while its line moves to correction-ready).
+            verdict = review_cycles.current_verdict(control, current) if current else None
+        except ContractRefusal as refusal:
+            raise _candidate_refusal("Job " + job + "'s Run " + run + " has no readable draft candidate (" + refusal.message + ")", wait) from None
+    evidence = (checkpoint or {}).get("evidence")
+    if checkpoint is None or checkpoint["state"] != "frozen" or evidence is None:
+        raise _candidate_refusal("Job " + job + "'s Run " + run + " has no frozen candidate on its line " + line_id + " yet", wait)
+    if line["state"] == "accepted":
+        raise _candidate_refusal("Job " + job + "'s Run " + run + "'s latest candidate " + evidence["head"] + " is accepted, not a draft; "
+                                 "write it as the accepted candidate", [("Accepted", [word for word in again if word != "--draft"],
+                                                                        "writes the accepted candidate's exact diff", ["FILE"])])
+    if (verdict or {}).get("disposition") == "accepted":
+        # 08W r2: an approved checkpoint the Run has moved on from (a design whose code phase follows): not a draft,
+        # and not importable either until the Run's delivery review accepts its own candidate.
+        raise _candidate_refusal("Job " + job + "'s Run " + run + "'s latest checkpoint " + evidence["head"] + " is accepted by verdict "
+                                 + str(verdict.get("verdict_id")) + ", not a draft; the Run has not frozen a newer candidate yet",
+                                 wait)
+    return _export(dict(job=job, run=run, checkpoint=checkpoint["checkpoint_id"], line=line_id, base=evidence["base"], head=evidence["head"]),
+                   "latest unaccepted candidate", line, evidence["reference"], evidence["tree"], sorted(evidence["paths"]), wait,
+                   args, directory, held_directory, selector, again, label=DRAFT_LABEL)
+
+
+def _export(facts, what, line, reference, tree_object, recorded_paths, recoverable_exits, args, directory, held_directory, selector, again,
+            label=None):
+    """Write `git diff --binary base head` of one checkpoint (`facts`: job, run, checkpoint, line, base, head) from
+    Baton's own line repository to the new `--diff` file, after proving the reference, tree and path set it recorded;
+    print what was written. `what` names the candidate in every refusal; `label` (08W --draft) is printed first and
+    carried in the JSON."""
+    import hashlib
+    import os
+    job, run, head, base = facts["job"], facts["run"], facts["head"], facts["base"]
+    name = os.path.basename(args.diff)
+    target = os.path.join(held_directory, name)
     repository, git_dir, why, recoverable = _line_repository(line["line_path"])
     if repository is None:
-        raise _candidate_refusal("Job " + job + "'s accepted candidate " + head + " cannot be read from its line repository (" + why + ")",
-                                 _replace_exits(job, run, instance) if recoverable else _no_recovery(why))
-    held = _line_git(repository, "rev-parse", "--verify", "--quiet", evidence["reference"])
+        raise _candidate_refusal("Job " + job + "'s " + what + " " + head + " cannot be read from its line repository (" + why + ")",
+                                 recoverable_exits if recoverable else _no_recovery(why))
+    held = _line_git(repository, "rev-parse", "--verify", "--quiet", reference)
     tree = _line_git(repository, "rev-parse", "--verify", "--quiet", head + "^{tree}") if held else None
-    if held is None or held.decode().strip() != head or tree is None or tree.decode().strip() != verdict["tree_object"]:
-        why = "reference " + evidence["reference"] + " or the reviewed tree is not held as recorded in " + repository
-        raise _candidate_refusal("Job " + job + "'s accepted candidate " + head + " cannot be read from its line repository (" + why + ")",
+    if held is None or held.decode().strip() != head or tree is None or tree.decode().strip() != tree_object:
+        why = "reference " + reference + " or the reviewed tree is not held as recorded in " + repository
+        raise _candidate_refusal("Job " + job + "'s " + what + " " + head + " cannot be read from its line repository (" + why + ")",
                                  _no_recovery(why))
     names = _line_git(repository, "diff", "--name-only", "-z", "--no-renames", base, head)
     diff = _line_git(repository, "diff", "--binary", base, head)
     shown = _line_git(repository, "show", "-s", "--format=%an <%ae>%x00%(trailers:only,unfold)", head)
     paths = sorted(one.decode("utf-8", "surrogateescape") for one in (names or b"").split(b"\0") if one)
-    if diff is None or shown is None or paths != sorted(evidence.get("paths") or []):
+    if diff is None or shown is None or paths != recorded_paths:
         why = "the path set or commit in " + repository + " does not match the retained record"
-        raise _candidate_refusal("Job " + job + "'s accepted candidate " + head + " cannot be read as recorded (" + why + ")", _no_recovery(why))
+        raise _candidate_refusal("Job " + job + "'s " + what + " " + head + " cannot be read as recorded (" + why + ")", _no_recovery(why))
     # The directory was opened before Git ran; its path must still name that same directory, outside the instance.
     home = os.path.realpath(selector["destination"])
     try:
@@ -1122,14 +1221,17 @@ def _candidate(pin, selector, args, directory, held_directory, clock):
         raise _candidate_refusal("the directory " + held_directory + " for --diff is not writable; choose a writable one",
                                  [("Elsewhere", again, "writes the diff to a new file in a writable directory", ["FILE"])]) from None
     author, _, trailers = shown.decode("utf-8", "replace").partition("\0")
-    answer = dict(job=job, run=run, checkpoint=verdict["checkpoint_id"], line=verdict["line_id"], base=base, head=head,
-                  author=author.strip(), trailers=[one for one in trailers.splitlines() if one.strip()], paths=paths,
+    # 08A (PushCoin D52 addendum): the reviewed tree, checked above against the line repository, so an owner can
+    # compare `git write-tree` of the staged commit with it before committing.
+    answer = dict(facts, tree=tree_object, author=author.strip(), trailers=[one for one in trailers.splitlines() if one.strip()], paths=paths,
                   diff=target, sha256=hashlib.sha256(diff).hexdigest(), bytes=len(diff))
+    if label is not None:
+        answer.update(label=label, accepted=False, importable=False)
     if args.json:
         print(json.dumps(answer, sort_keys=True))
         return 0
-    lines = ["Job " + job + " Run " + run + ": accepted candidate on " + answer["checkpoint"],
-             "base:     " + base, "head:     " + head, "author:   " + answer["author"]]
+    lines = ([label] if label is not None else []) + ["Job " + job + " Run " + run + ": " + what + " on " + answer["checkpoint"],
+             "base:     " + base, "head:     " + head, "tree:     " + answer["tree"], "author:   " + answer["author"]]
     lines += ["trailer:  " + one for one in answer["trailers"]]
     lines += ["paths:    " + str(len(paths))] + ["  " + one for one in paths]
     lines += ["diff:     " + target + " (" + str(answer["bytes"]) + " bytes, mode 0600)", "sha256:   " + answer["sha256"]]

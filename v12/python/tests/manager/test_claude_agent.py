@@ -5219,6 +5219,18 @@ class ProviderInvocationTiming(unittest.TestCase):
         self.assertLessEqual(fact["started_at"], fact["ended_at"])
         self.assertEqual(fact["scope"], "provider-process")
 
+    def test_an_ended_process_publishes_its_exit_status_only_once_ended(self):
+        """Job 086 (D44): the first cause a manager can read before any freeze."""
+        import sys
+        self.agent._run_provider([sys.executable, "-c", "raise SystemExit(143)"], timeout=12)
+        self.assertEqual(self.agent.observed_invocation()["exit_status"], 143)
+        self.agent._run_provider([sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"], timeout=12)
+        self.assertEqual(self.agent.observed_invocation()["exit_status"], -15)
+        with mock.patch.object(subprocess, 'Popen', return_value=self.process(True)), mock.patch.object(os, 'killpg'):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.agent._run_provider(['fixture-provider'], timeout=12)
+        self.assertEqual(self.agent.observed_invocation()["exit_status"], -9)
+
 
 class ProviderProcessBoundary(unittest.TestCase):
     """Simulated local programs, no installed provider or credential."""

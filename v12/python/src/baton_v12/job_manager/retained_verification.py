@@ -94,6 +94,7 @@ import json
 import os
 
 from ..contracts import ContractRefusal, digest, digest_of_bytes, own
+from ..contracts.errors import refuse as _refuse
 from ..contracts.errors import name_value
 from ..contracts.manifest import check_uri
 from ..source_profiles import checkout
@@ -137,10 +138,6 @@ __all__ = ["CONTEXT_SCHEMA", "CONTEXT_MEMBERS", "TOOL_MEMBERS",
            "EXECUTION_STATES", "execution_readiness", "successor_execution",
            "materialize", "execute", "hand_off", "renew", "hold",
            "deliver_renewed_endpoint", "advance_verification"]
-
-
-def _refuse(message, *, category="refused", code="precondition"):
-    raise ContractRefusal(category, code, message)
 
 
 def _denied(message):

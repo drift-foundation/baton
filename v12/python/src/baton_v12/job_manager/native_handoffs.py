@@ -57,6 +57,7 @@ import stat
 from urllib.parse import unquote, urlsplit
 
 from ..contracts import ContractRefusal, digest, digest_of_bytes
+from ..contracts.errors import refuse as _refuse
 from ..contracts.errors import name_value
 from ..native_handoff import (ANSWER_DISPOSITION, CLARIFICATION_KIND,
                               ESCALATE_DISPOSITION, FINAL_KIND, FINDING_KIND,
@@ -177,10 +178,6 @@ HOLD_MEMBERS = ("job_id", "stage_id", "episode", "message_id", "request_id",
 
 ANSWER_MEMBERS = ("job_id", "stage_id", "episode", "attempt_id", "message_id",
                   "request_id", "disposition", "checkpoint_id")
-
-
-def _refuse(message, *, category="refused", code="precondition"):
-    raise ContractRefusal(category, code, message)
 
 
 def _authority_effect():

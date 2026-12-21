@@ -60,6 +60,8 @@ import stat
 import time
 
 from ..contracts import ContractRefusal
+from .. import durable
+from ..exits import attach, exit
 from . import source_boundary, workspaces
 
 __all__ = ["SETTING", "CONFIG", "CONFIG_SCHEMA", "DELIVERY_SCHEMA",
@@ -112,27 +114,17 @@ assert MIN_BYTES > source_boundary.SCRATCH_AGGREGATE_BYTES
 # as `exits`.
 #
 # Round 6 (RULINGS 2026-12-17): ONE SHAPE AND ONE CONSTRUCTOR, the instance's
-# own (`integration_retirement._exit`, 05L-D): `[{"label", "command", "text"}]`
+# own (`baton_v12.exits.exit`, 05L-D, 08I): `[{"label", "command", "text"}]`
 # (and `fill` for a template), where `command` IS THE ARGV -- the complete
 # command as a list of its exact words, which a reader runs as they are and
 # prints as `shlex.join(command)`; nothing is taken out of prose -- and `text`
 # is prose only. A remedy that is NOT a command is the same structure with
 # `command` None: `none` (no supported command exists) or `automatic` (none is
 # needed: the manager does it itself). 05R keeps no shape of its own: this
-# door and the Job store's (`temp_space_ledger.exit_of`) only hand their
-# words to that constructor, and every reader of an exit -- the retirement's
-# `_exits_of`, the manager's `_exits`, the command's `exit_lines`, status --
-# reads the one shape whoever raised it.
-def _exit(label, text, argv=None):
-    # Imported here: that module imports the runtime owners, which import this one.
-    from .integration_retirement import _exit as constructed
-    return constructed(label, argv, text)
-
-
-def _with_exits(refusal, exits):
-    """The same refusal, carrying its exits as its own member."""
-    refusal.exits = [dict(one) for one in exits]
-    return refusal
+# door and the Job store's build every exit with that constructor and attach
+# them with `exits.attach`, and every reader of an exit -- `exits.exits_of`,
+# the manager's `_exits`, the command's `exit_lines`, status -- reads the one
+# shape whoever raised it.
 
 
 # 05R round 4 (G3c): what a delivery that cannot be made says of its remedy.
@@ -158,7 +150,7 @@ def _setting_exits(fix, text):
     shell would), never only a sentence. Where no command exists (`fix` None) the exit is `none`
     and `text` says why."""
     import shlex
-    return [_exit("none", text) if fix is None else _exit("fix", text, shlex.split(fix))]
+    return [exit("none", None, text) if fix is None else exit("fix", shlex.split(fix), text)]
 
 
 def _refuse(message, code="limit", category="integrity", fix=None, remedy=None):
@@ -266,7 +258,7 @@ def _for_integration(refused):
     plain = getattr(refused, "temp_space_plain", None) or refused.temp_space_cause
     said = ContractRefusal(refused.category, refused.code, plain.rstrip(". ") + ". " + NO_DELIVERY_COMMAND)
     said.temp_space_fix, said.temp_space_new_run = None, False
-    return _with_exits(said, [_exit("none", NO_DELIVERY_COMMAND)])
+    return attach(said, [exit("none", None, NO_DELIVERY_COMMAND)])
 
 
 def _size(value, what, command=None):
@@ -344,20 +336,7 @@ def _read_document(place, schema, members, what):
 
 def _written(place, body, mode):
     """Replace `place` atomically; a link at `place` is replaced, not followed."""
-    partial = place + ".partial"
-    try:
-        os.unlink(partial)
-    except FileNotFoundError:
-        pass
-    descriptor = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                         | os.O_NOFOLLOW, mode)
-    try:
-        os.write(descriptor, body)
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-    os.chmod(partial, mode)
-    os.replace(partial, place)
+    durable.replace(place, body, mode=mode, exact_mode=mode)
 
 
 def configured(root, command=None):
@@ -804,9 +783,7 @@ class _Shortage(str):
     remedy is never read back out of the words."""
 
     def __new__(cls, text, exits):
-        said = super().__new__(cls, text)
-        said.exits = [dict(one) for one in exits]
-        return said
+        return attach(super().__new__(cls, text), exits)
 
 
 def _undelivered(refused):
@@ -830,7 +807,7 @@ def _undelivered(refused):
     stated = any(one in refused.message for one in ("No command changes this", "No supported command"))
     said = ContractRefusal(refused.category, refused.code, refused.message if stated else refused.message.rstrip(". ") + ". " + NO_DELIVERY_COMMAND, durable=refused.durable)
     said.temp_space_fix = None
-    return _with_exits(said, [_exit("none", NO_DELIVERY_COMMAND)])
+    return attach(said, [exit("none", None, NO_DELIVERY_COMMAND)])
 
 
 def deliver(storage, scratch_delivered, attempt_id, limit, command):

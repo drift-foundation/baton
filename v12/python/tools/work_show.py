@@ -105,8 +105,7 @@ def _headlines(document, job_ids):
 
 def main(argv):
     """Installed read-only capture/selection recovery view; no backlog polling."""
-    from baton_v12.authority import Authority
-    from baton_v12.job_manager import JobStore, creation, creation_requests
+    from baton_v12.job_manager import creation, creation_requests, work_views
     from tools import instance
     parser = command_errors.ArgumentParser(prog="work show")
     parser.add_argument("--instance", required=True)
@@ -114,8 +113,10 @@ def main(argv):
     args = parser.parse_args(argv)
     selected = instance.read(args.instance)
     instance.verify(selected)
-    places = instance.layout(selected["destination"])
-    with Authority.open_readonly(places["authority_store"], expected_authority_uuid=selected["authority_uuid"]) as authority:
+    instant = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    clock = lambda: instant                                  # noqa: E731 -- one instant for the whole read
+    # 08B review r2: ONE read-only open of the instance's stores (`instance.read_stores`) for the whole view.
+    with instance.read_stores(selected, incarnation="work-show", clock=clock) as (authority, jobs):
         # `--work` takes the compact operator-facing Work ID or the full
         # canonical identity; everything below reads the one resolved Work.
         work = authority.resolve_work(args.work)
@@ -128,18 +129,17 @@ def main(argv):
                       objective_history=authority.work_objective_history(work),
                       # 05N: every progress status, oldest first; the last is current.
                       progress=authority.work_progress(work)["progress"])
+        # 08B: the Job's title and FULL current objective, for a Job created with its first Run too (no
+        # capture): the one reading `work_views.job_text`, which the export and the TUI Details use.
+        result["text"] = work_views.job_text(authority, jobs, work)
         # 05U round 4 (U3): the Runs that are current NOW, read from the Authority's own Run selection whether
         # or not a nomination exists. A selection that cannot be read is UNKNOWN below, never the nomination.
         try:
             current, unread = _current_runs(authority.job_runs(work)), None
         except Exception as failure:                         # noqa: BLE001
             current, unread = [], str(getattr(failure, "message", None) or failure) or type(failure).__name__
-    nomination = result["nomination"]
-    if nomination is not None or current:
-        instant = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-        clock = lambda: instant                              # noqa: E731 -- one instant for the whole read
-        with JobStore.open_readonly(selected["job_store"], authority_uuid=selected["authority_uuid"],
-                                   incarnation="work-show", clock=clock) as jobs:
+        nomination = result["nomination"]
+        if nomination is not None or current:
             if nomination is not None:
                 job_id = nomination["selection"]["job_id"]
                 result["retained_request"] = creation_requests.retained_request(jobs, job_id)
@@ -152,11 +152,11 @@ def main(argv):
             # Round 3: read for the Job's CURRENT Runs, so a replacement Run's wait is shown. A current Run this
             # store has not created yet has no phase that could wait.
             admitted = [run for run in current if creation.created_job_of(jobs, run) is not None]
-        document = _read(selected, admitted, clock) if admitted else None
-        result["waiting"] = _waiting(document, admitted) if admitted else []
-        result["cost_tier"] = _tiers(document, admitted) if admitted else []
-        result["runs"] = _headlines(document, admitted) if admitted else []
-        result["verification"] = _verification(document, admitted) if admitted else None
+            document = _read(selected, admitted, clock) if admitted else None
+            result["waiting"] = _waiting(document, admitted) if admitted else []
+            result["cost_tier"] = _tiers(document, admitted) if admitted else []
+            result["runs"] = _headlines(document, admitted) if admitted else []
+            result["verification"] = _verification(document, admitted) if admitted else None
     if unread is not None:
         result["waiting"] = _selection_unknown(args.instance, unread)
         # 081 (review r1): which Run is current is unknown, so its verification is too -- never null.

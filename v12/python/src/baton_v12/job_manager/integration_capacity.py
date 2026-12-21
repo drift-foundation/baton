@@ -33,7 +33,8 @@ from ..records import read_documents
 
 import json
 
-from ..contracts import ContractRefusal, job_input_identity
+from ..contracts import job_input_identity
+from ..contracts.errors import refuse as _refuse
 from ..contracts.errors import name_value
 from ..worker_manager import boundaries
 from ..worker_manager.attempts import (assignment_of, attempt_runtime_of,
@@ -174,10 +175,6 @@ INTENT_PARENT_MEMBERS = ("stage_id", "episode", "job_id", "work_id",
                          "attempt_id", "offer_id", "participant",
                          "canonical_principal", "worker_id",
                          "pool_generation")
-
-
-def _refuse(message, *, category="refused", code="precondition"):
-    raise ContractRefusal(category, code, message)
 
 
 def _row(connection, statement, operands):

@@ -499,7 +499,7 @@ class JobOutcomesFirst(Fixture):
                       runtime={"execution_runtime": "running"})
         jobs[4]["stages"][1]["gates"] = [{"stage_id":"another-job/input","state":"waiting","open":False}]
         text = self.shown(jobs)
-        for job_id, outcome in [("active", "IN PROGRESS"), ("queued", "QUEUED"), ("done", "ALL PHASES COMPLETE"), ("correction", "CHANGES REQUESTED"), ("held", "BLOCKED"), ("unknown", "UNKNOWN")]:
+        for job_id, outcome in [("active", "IN PROGRESS"), ("queued", "QUEUED"), ("done", "ALL PHASES COMPLETE"), ("correction", "WAITING"), ("held", "BLOCKED"), ("unknown", "UNKNOWN")]:
             self.assertIn("Job Unnamed (" + job_id + ") | Binding unavailable | Unknown: " + outcome, text)
         self.assertNotIn("accepted", text)
 
@@ -613,7 +613,10 @@ class Publication(Fixture):
         with mock.patch.object(os, "replace", watched):
             self.assertTrue(stack.publish_once(self.root, self.environ,
                                                runner=lambda *a, **k: done))
-        self.assertEqual(seen, [("status.json.tmp", "status.json")])
+        # 07O: `durable.replace` publishes: one rename of its own staging sibling over the document.
+        from baton_v12 import durable
+        self.assertEqual([target for _, target in seen], ["status.json"])
+        self.assertTrue(durable.is_staging(seen[0][0]), seen)
         self.assertEqual(json.loads(stack.snapshot_path(self.root).read_bytes()), {"jobs": []})
 
     def test_a_failed_status_leaves_the_previous_snapshot_in_place(self):

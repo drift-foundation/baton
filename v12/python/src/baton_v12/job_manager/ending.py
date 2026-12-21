@@ -52,7 +52,7 @@ reason: a correction round opens a fresh episode, and an obligation keyed by
 the stage alone would let the new round replay the old round's record.
 """
 
-from ..contracts import ContractRefusal
+from ..contracts.errors import refuse_schema as _refuse
 from ..contracts.errors import name_value
 from ..worker_manager import boundaries
 from . import documents, episodes, schema, submission
@@ -99,10 +99,6 @@ SETTLEMENT_MEMBERS = SELECTORS + ("assignment", "intent", "evidence")
 EVIDENCE_MEMBERS = ("result_id", "manifest_digest", "receipt_digest")
 EVIDENCE_OPTIONAL = ("checkpoint_id", "gate_discharge", "outcome", "routed",
                      "verdict_id")
-
-
-def _refuse(message, *, category="integrity", code="schema"):
-    raise ContractRefusal(category, code, message)
 
 
 def _operation_id(kind, stage_id, episode):
@@ -652,9 +648,10 @@ def superseded_holds(store):
     from . import owner_phase_start
     from ..records import read_rows
     try:
-        held = {(row["stage_id"], row["episode"], row["attempt_id"]) for row in read_rows(
-            store._connection, "deferrals", columns=("stage_id", "episode", "attempt_id"),
-            equal=(("act", "conclude"), ("category", "held")))}
+        rows = list(read_rows(store._connection, "deferrals", columns=("stage_id", "episode", "attempt_id", "code"),
+                         equal=(("act", "conclude"), ("category", "held"))))
+        held = {(row["stage_id"], row["episode"], row["attempt_id"]) for row in rows}
+        unfrozen = {(row["stage_id"], row["episode"], row["attempt_id"]) for row in rows if row["code"] == CANCELLED_UNFROZEN}
     except Exception:                                        # noqa: BLE001
         # The deferral axis is evidence and must not take the ending register
         # down (W197661); unreadable, nothing is treated as superseded.
@@ -669,11 +666,15 @@ def superseded_holds(store):
             if type(prior) is dict and (stage_id, prior.get("episode"), prior.get("attempt_id")) in held \
                     and (result.get("opened") or {}).get(stage_id) is not None:
                 superseded[(stage_id, prior["episode"])] = row["operation_id"]
-    superseded.update(_cancelled_holds(store, held))
+    superseded.update(_cancelled_holds(store, held, unfrozen))
     return superseded
 
 
-def _cancelled_holds(store, held):
+# Job 086 (D44): the hold `review_driver.cancelled_before_freeze` answers.
+CANCELLED_UNFROZEN = "cancelled/nothing-frozen"
+
+
+def _cancelled_holds(store, held, unfrozen=frozenset()):
     """02S: HELD endings a committed Job cancellation retired.
 
     The cancellation ordered the attempt's cessation (its own order record),
@@ -690,8 +691,13 @@ def _cancelled_holds(store, held):
         fence = fences.get(jobs.get(stage_id))
         if fence is None or (stage_id, episode) in found:
             continue
+        # Job 086 (D44): or its ending was held as cancelled before it froze
+        # anything, which the operator's cancel SELECTED with its runtime already
+        # ceased -- nothing to order; the released allocation below is still
+        # what says its cleanup settled.
         ordered = any(one["attempt_id"] == attempt_id and one["effect"] == cancellation.ORDER_CESSATION
-                      for one in targets.get(jobs[stage_id], ()))
+                      for one in targets.get(jobs[stage_id], ())) \
+            or ((stage_id, episode, attempt_id) in unfrozen and cancellation.selected_attempt(fence, stage_id, episode, attempt_id))
         allocation = scheduler.allocation_of(store, attempt_id) if ordered else None
         if allocation is not None and allocation["allocation_state"] == "released" \
                 and allocation["stage_id"] == stage_id and allocation["episode"] == episode:

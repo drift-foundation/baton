@@ -253,7 +253,7 @@ class TheRecipesTakeAProject(DeployFixture):
     ODD, DOTTED, LONG = "Odd_Name", "0.b_c-d", "a" * 63
     EVIL = "x$(touch $PWNED)y;z `touch $PWNED` 'q\""
     HOLLOW = "20261207T000000Z"
-    BAD_LINKS = ("viats", "sneaky", "slashed", "absolute", "alias", "outside", "dangling", "loop-a", "hollow")
+    BAD_LINKS = ("viats", "sneaky", "slashed", "absolute", "outside", "dangling", "loop-a", "hollow")
     FORMS = {"deploy": "deploy <project> <version|staged-id>", "channel": "channel <project> <dev|release>", "start": "start <project>",
              "stop": "stop <project>", "status": "status <project>", "monitor": "monitor <project>", "instance": "instance <project>",
              "bootstrap": "bootstrap <inputs.json> <project>", "releases": "releases"}
@@ -297,7 +297,7 @@ class TheRecipesTakeAProject(DeployFixture):
         os.symlink(self.LEGACY + "/../other", homes / "sneaky")         # a target that only starts as a timestamp (r4 C-f)
         os.symlink(self.LEGACY + "/", homes / "slashed")                # a target that is more than the name
         os.symlink(str(homes / self.LEGACY), homes / "absolute")        # an absolute target
-        os.symlink("other", homes / "alias")                            # a link to a project's directory
+        os.symlink("other", homes / "alias")                            # 08D: a team name, a link to a project's directory
         os.symlink(str(self.top / "elsewhere" / "dev"), homes / "outside")      # a link out of the instances root
         os.symlink("20261231T000000Z", homes / "dangling")              # a timestamp name with no directory
         (homes / self.HOLLOW).mkdir()
@@ -313,7 +313,9 @@ class TheRecipesTakeAProject(DeployFixture):
     def table(self):
         """[(the word typed, the label of the installation it selects, or None for a word that is refused)]."""
         homes, top = self.homes, self.top
-        rows = [("acme", "legacy"), ("other", "other"), (self.DOTTED, "dotted"), (self.LONG, "long")]
+        # 08D (finding D51): a team name, the link to a project's directory beside it, selects that project's
+        # instance by its real path, as the legacy link does.
+        rows = [("acme", "legacy"), ("other", "other"), (self.DOTTED, "dotted"), (self.LONG, "long"), ("alias", "other")]
         # NOT A NAME: `current`, a line break, a character outside the set, a leading dot or dash, too long. And
         # a word naming nothing, or a directory that holds no instance of its own.
         rows += [(word, None) for word in (
@@ -330,8 +332,7 @@ class TheRecipesTakeAProject(DeployFixture):
         # with or without a project link included: an invalid name like any other. Nothing says which project was
         # meant, and nothing renames it. Shell syntax in such a name is only ever a quoted word of the sentence.
         rows += [(word, None) for word in (self.LEGACY, self.UNNAMED, self.ODD, self.EVIL, self.HOLLOW)]
-        # A LINK THAT IS NOT THE LEGACY LINK is never followed, a link to a project's own directory and a link to
-        # an empty timestamp directory included.
+        # A LINK THAT IS NO NAME LINK is never followed, a link to an empty timestamp directory included.
         rows += [(name, None) for name in self.BAD_LINKS]
         return rows
 
@@ -367,12 +368,14 @@ class TheRecipesTakeAProject(DeployFixture):
                       else "it has a character other than lowercase letters, digits, `.`, `_` and `-`")
             return "invalid project name " + repr(word) + ": " + reason + self.NAMED
         if word in self.BAD_LINKS:
-            return "the link " + str(self.homes / word) + " is not a project's legacy link, and a recipe follows no other (061, owner 2026-12-17)"
+            return "the link " + str(self.homes / word) + " is not a project's name link, and a recipe follows no other (061, owner 2026-12-17)"
+        if word == "alias" and installing:              # 08D: reads go through a team name; nothing installs there
+            return str(self.homes / word) + " is a team name, the link to other, and an installation goes into its project's own directory"
         if word == "broken":
-            return str(self.homes / word / "instance") + (" is a link, and nothing is installed through a link but a project's legacy link" if installing
-                                                          else " is a link, and a recipe follows no link but a project's legacy link")
+            return str(self.homes / word / "instance") + (" is a link, and nothing is installed through a link but a project's name link" if installing
+                                                          else " is a link, and a recipe follows no link but a project's name link")
         if installing:
-            return str(self.homes / word) + " is neither a directory nor a project's legacy link"
+            return str(self.homes / word) + " is neither a directory nor a project's name link"
         return "there is no instance named " + repr(word) + " under " + str(self.homes)
 
     def ran(self, places, label, verb, line, where="/", at=None, interval="7"):
@@ -572,7 +575,7 @@ class TheRecipesTakeAProject(DeployFixture):
         for absent in ("viacurrent", "mv -- ", "ln -s", "justfile status"):
             self.assertNotIn(absent, said)
         before = self.held(places)
-        link = "the link " + str(self.homes / "viacurrent") + " is not a project's legacy link, and a recipe follows no other"
+        link = "the link " + str(self.homes / "viacurrent") + " is not a project's name link, and a recipe follows no other"
         for verb, *operands in self.RECIPES:
             for chosen, why in (("current", self.why("current")), ("viacurrent", link)):
                 with self.subTest(verb=verb, chosen=chosen):
@@ -699,7 +702,7 @@ class TheRecipesTakeAProject(DeployFixture):
         for chosen, reached in self.table():
             with self.subTest(project=chosen):
                 done = self.bootstrap("inputs.json", chosen, "runtime", "--no-repositories")       # RELATIVE, typed in self.top
-                if reached is not None or chosen in ("empty", "nosuch"):                              # a project, or a name that is free
+                if (reached is not None and chosen != "alias") or chosen in ("empty", "nosuch"):      # a project, or a name that is free
                     self.assertIn("there is no input document at " + inputs, done.stdout + done.stderr, chosen)
                     continue
                 self.assertEqual(done.returncode, 2, done.stderr)
@@ -1155,7 +1158,7 @@ class TheInstallerPlacesAProjectInItsDestination(unittest.TestCase):
         path = ": it is a path, and a project is named, never located" + named
         retired = "names `current`, the retired instance link"
         other = ("--destination", elsewhere)
-        legacy = " is not a project's legacy link, and a recipe follows no other"
+        legacy = " is not a project's name link, and a recipe follows no other"
         rows = (
             # A destination with no project.
             (other, "--destination names the folder an installation is placed in, as <folder>/<project>/instance, and no project was named"),
@@ -1180,9 +1183,10 @@ class TheInstallerPlacesAProjectInItsDestination(unittest.TestCase):
             (("--destination", self.homes / "20261201T000000Z", "--project", "fresh"), "names the timestamp 20261201T000000Z"),
             # What stands under the project's name is no place to install: a file, an `instance` that is a link, a
             # link to a project's directory, and (round 7) a link to a timestamp directory that holds no installation.
-            (("--project", "plain"), str(self.homes / "plain") + " is neither a directory nor a project's legacy link"),
-            (("--project", "broken"), str(self.homes / "broken" / "instance") + " is a link, and nothing is installed through a link but a project's legacy link"),
-            (("--project", "alias"), "the link " + str(self.homes / "alias") + legacy),
+            (("--project", "plain"), str(self.homes / "plain") + " is neither a directory nor a project's name link"),
+            (("--project", "broken"), str(self.homes / "broken" / "instance") + " is a link, and nothing is installed through a link but a project's name link"),
+            # 08D: a team name is no project directory; a later release installs under its own new project name.
+            (("--project", "alias"), str(self.homes / "alias") + " is a team name, the link to other, and an installation goes into its project's own directory"),
             (("--project", "hollow"), "the link " + str(self.homes / "hollow") + legacy),
         )
         for words, why in rows:
@@ -1208,6 +1212,64 @@ class TheInstallerPlacesAProjectInItsDestination(unittest.TestCase):
         self.assertFalse(elsewhere.exists())
         self.assertFalse((self.homes / "fresh").exists())
         self.assertEqual(os.listdir(self.homes / "20261207T000000Z"), [])
+
+    def test_a_team_name_is_checked_before_anything_is_installed(self):
+        """08D (finding D51): `--team` is checked with the placement, before the first effect: a team name follows the
+        project-name rule, is no instance directory's own name, and is absent or a link to an installation beside it
+        (the team's earlier instance, which `job load` moves it from). Without --project it is refused."""
+        rows = ((("--project", "fresh", "--team", "plain"), str(self.homes / "plain") + " is a real directory or file, so it is no team name"),
+                (("--project", "fresh", "--team", "other"), str(self.homes / "other") + " is a real directory or file"),
+                (("--project", "fresh", "--team", "fresh"), "the team name 'fresh' is the name of the instance's own directory"),
+                (("--project", "fresh", "--team", "Team"), "invalid team name 'Team': a team name follows the project-name rule; it does not start"),
+                (("--project", "fresh", "--team", "current"), "invalid team name 'current'"),
+                (("--project", "fresh", "--team", "hollow"), "the link " + str(self.homes / "hollow") + " names '20261207T000000Z', which is no installation directory beside it"),
+                (("--team", "acme"), "--team names the team's live instance, and is recorded when an instance is installed, so it goes with --project"))
+        for words, why in rows:
+            with self.subTest(words=words):
+                code, said, admitted = self.main("--inputs", "inputs.json", *words, "--no-repositories")
+                self.assertEqual((code, admitted), (2, None), said)
+                self.assertIn("refused: ", said)
+                self.assertIn(why, said)
+        for team in ("newteam", "alias", "acme"):        # absent, or a name link to the team's earlier instance
+            with self.subTest(team=team):
+                code, said, admitted = self.main("--inputs", "inputs.json", "--project", "fresh", "--team", team, "--no-repositories")
+                self.assertEqual(admitted, str(self.homes / "fresh" / "instance"), said)
+        self.assertFalse(os.path.lexists(self.homes / "newteam"))
+
+    def test_the_team_name_is_made_moved_and_read_in_one_step(self):
+        """08D: `name_instance` is the one move of a team name: made when absent, replaced by renaming a new link over
+        it, never a directory; `predecessor` is what a later install records. `team_target` reads what the name
+        names through the one validated resolver; every recipe selects through the name
+        by its real path; the installer makes an absent name and leaves the earlier instance's to `job load`."""
+        from tools import bootstrap, instance_name
+        (self.homes / "newer" / "instance").mkdir(parents=True)
+        (self.homes / "newer" / "instance" / instance.FILENAME).write_text("{}")
+        other, newer = str(self.homes / "other" / "instance"), str(self.homes / "newer" / "instance")
+        out = io.StringIO()
+        bootstrap.team_step(other, "team1", out)
+        self.assertEqual(os.readlink(self.homes / "team1"), "other")
+        self.assertEqual(out.getvalue(), "team name     " + str(self.homes / "team1") + " -> other (the team's live instance)\n")
+        self.assertEqual(instance_name.name_instance(other, "team1"), "other")
+        self.assertEqual(instance_name.team_target(other, "team1"), (str(self.homes / "team1"), str(self.homes / "other")))
+        self.assertIsNone(instance_name.predecessor(other, "team1"))
+        out = io.StringIO()
+        bootstrap.team_step(newer, "team1", out)                     # a later release: the name stays until the load
+        self.assertEqual(os.readlink(self.homes / "team1"), "other")
+        self.assertIn(" still names other; `job load` on this instance moves it here, once other is stopped", out.getvalue())
+        self.assertEqual(instance_name.predecessor(newer, "team1"), "other", "what a later install records")
+        self.assertEqual(instance_name.name_instance(newer, "team1"), "other")
+        self.assertEqual(os.readlink(self.homes / "team1"), "newer")
+        self.assertEqual(instance_name.team_target(other, "team1"), (str(self.homes / "team1"), str(self.homes / "newer")))
+        self.assertIsNone(instance_name.predecessor(newer, "team1"))
+        self.assertEqual(instance_name.team_target(other, None)[1], None)
+        self.assertEqual(instance_name.select("team1", "status", self.environ).place, os.path.join(newer, instance.FILENAME))
+        self.assertEqual([one for one in os.listdir(self.homes) if one.startswith(".")], [])
+        for team, why in (("plain", "is a real directory or file"), ("hollow", "which is no installation directory beside it"),
+                          ("current", "invalid team name 'current'"), ("other", "is the name of the instance's own directory")):
+            with self.subTest(team=team), self.assertRaises(instance_name.Refusal) as refused:
+                instance_name.name_instance(other, team)
+            self.assertIn(why, refused.exception.why)
+        self.assertEqual((self.homes / "plain").read_text(), "")
 
     def test_the_example_document_is_printed_alone_and_never_beside_an_installation(self):
         """Round 7 (review r6): `--example-inputs` beside an installation's options answered with the example
@@ -1307,22 +1369,22 @@ class EveryGeneratedCommandQuotesItsOperands(unittest.TestCase):
                     with self.assertRaises(instance_name.Refusal) as refused:
                         instance_name.select(chosen, verb, environ)
                     refusals.append(("select " + chosen, refused.exception))
-                    self.assertEqual([line for _, line in refused.exception.exits], [instance_name.form(verb)[1], instance_name.form("releases")[1]])
+                    self.assertEqual([line for _, line in refused.exception.printed()], [instance_name.form(verb)[1], instance_name.form("releases")[1]])
                 for extra in ("--no-repositories", "--dest " + shlex.quote("kept $(touch $PWNED)") + " --repository-source " + shlex.quote("src $(touch $PWNED)")):
                     with self.assertRaises(instance_name.Refusal) as refused:
                         instance_name.bootstrap_request(chosen, os.path.join(hostile, "run $(touch $PWNED)"), extra, hostile, environ)
                     refusals.append(("bootstrap " + chosen, refused.exception))
-                    self.assertEqual([line for _, line in refused.exception.exits], [instance_name.form("bootstrap")[1]])
+                    self.assertEqual([line for _, line in refused.exception.printed()], [instance_name.form("bootstrap")[1]])
             refusals.append(("promote", instance_name.promote(environ)))
             for root in ("instances", "~/x $(touch $PWNED)", str(homes / "current")):
                 with self.assertRaises(instance_name.Refusal) as refused:
                     instance_name.instances_root({instance_name.INSTANCES_ENV: root})
                 refusals.append(("root " + root, refused.exception))
-                self.assertEqual([line for _, line in refused.exception.exits], ["export BATON_INSTANCES_ROOT=<absolute-directory>"])
+                self.assertEqual([line for _, line in refused.exception.printed()], ["export BATON_INSTANCES_ROOT=<absolute-directory>"])
             seen = 0
             for source, refusal in refusals:
                 self.assertTrue(refusal.exits, source)
-                for _, line in refusal.exits:
+                for _, line in refusal.printed():
                     seen += 1
                     for one in typed:
                         self.assertNotIn(one, line, source)
@@ -1404,7 +1466,7 @@ class APrintedRecipeIsItsFixedForm(unittest.TestCase):
     words of every `just` line the release tools print are the module's own: a literal, or a word to fill in.
     The source is read, so a call added later with a variable in it fails here."""
 
-    MAKERS = {"release.py": {"_just", "_form"}, "instance_name.py": {"form"}, "instance.py": {"form"}, "bootstrap.py": {"form"},
+    MAKERS = {"release.py": {"_just", "_form"}, "instance_name.py": {"form", "form_of"}, "instance.py": {"form"}, "bootstrap.py": {"form"},
               "manual_job.py": {"form"}, "pool_apply.py": {"form"}}
 
     def calls(self, name):
@@ -1420,7 +1482,8 @@ class APrintedRecipeIsItsFixedForm(unittest.TestCase):
         for name in self.MAKERS:
             for ast, node in self.calls(name):
                 self.assertEqual(node.keywords if name == "release.py" else [], [], ast.unparse(node))
-                for word in node.args:
+                # `form_of`'s third operand is the prose it is printed under, not a word of the command.
+                for word in node.args[:2] if name == "instance_name.py" else node.args:
                     fill = isinstance(word, ast.Call) and isinstance(word.func, ast.Name) and word.func.id == "_fill"
                     literal = word.args[0] if fill and len(word.args) == 1 else word
                     passed = (isinstance(word, ast.Name) and word.id in ("recipe", "verb", "justfile") and name in ("release.py", "instance_name.py")

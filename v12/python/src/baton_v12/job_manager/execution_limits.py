@@ -29,7 +29,7 @@ pools that were deferred, and it is refused the ability to express that here
 rather than given half of it.
 """
 
-from ..contracts import ContractRefusal
+from ..contracts.errors import refuse_schema as _refuse
 from ..contracts.errors import name_value
 from ..worker_manager import boundaries
 
@@ -125,10 +125,6 @@ SCOPE = "per-invocation"
 # which this build does not offer.
 MIN_SECONDS = 1
 MAX_SECONDS = 86400
-
-
-def _refuse(message):
-    raise ContractRefusal("integrity", "schema", message)
 
 
 def _seconds(value, member):

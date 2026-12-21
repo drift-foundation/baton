@@ -6,14 +6,11 @@ import re
 from datetime import datetime, timedelta
 
 from ..contracts import ContractRefusal, canonical_text, check_relative_path, digest
+from ..contracts.errors import refuse_schema as _refuse
 from ..worker_manager import boundaries
 from . import job_control
 from .schema import check_authority
 from .store import job_signature
-
-
-def _refuse(reason):
-    raise ContractRefusal("integrity", "schema", reason)
 
 
 def _key(value, label):

@@ -320,12 +320,10 @@ class TheCorrectionAndTheCommand(InstalledControl):
         # Job 054: the spent allowance HOLDS through the hold's own act; its
         # real-custody cases are tests.job_manager.test_correction_hold.
         from baton_v12.job_manager import correction_hold
-        recorded = {"job_id": self.RUN_UUID, "work_id": "w", "used": 0,
-                    "allowance": 0, "origin": f"control profile {PROFILE}",
-                    "reason": correction_hold.EXHAUSTED,
-                    "verdict": {"verdict_id": "verdict-1",
-                                "checkpoint_id": "checkpoint-1",
-                                "head": "h", "findings": None}}
+        from tests.job_manager import fixtures
+        # 08W: the shared hold record, its producer this Run's implementation stage (its continue exit starts it).
+        recorded = fixtures.hold_record(self.RUN_UUID, work_id="w", producer="implementation", reason=correction_hold.EXHAUSTED,
+                                        used=0, allowance=0, origin=f"control profile {PROFILE}", episode=1)
         with mock.patch.object(review_driver, "open_correction",
                                side_effect=AssertionError("opened")), \
                 mock.patch.object(correction_hold, "record",
@@ -340,6 +338,8 @@ class TheCorrectionAndTheCommand(InstalledControl):
         self.assertEqual(declined["profile"], PROFILE)
         self.assertEqual((declined["allowance"], declined["used"]), (0, 0))
         self.assertIn("HOLDS for the owner", declined["why"])
+        self.assertIn(f"run start-phase {self.RUN_UUID} --instance", declined["why"])
+        self.assertIn("--phase implementation --request-id", declined["why"])
         # A JOB UNDER NO PROFILE still follows the deployment's own policy.
         other = dict(stage, job_id="job-nobody")
         with mock.patch.object(review_driver, "open_correction",

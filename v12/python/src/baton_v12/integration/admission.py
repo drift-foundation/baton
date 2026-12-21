@@ -18,6 +18,7 @@ import json
 from ..authority.errors import Refusal as AuthorityRefusal
 from ..contracts import (ContractRefusal, check_relative_path, digest,
                         job_input_identity)
+from ..contracts.errors import refuse as _refuse
 from ..contracts.errors import name_value
 from ..job_manager import documents as job_documents
 from ..job_manager.submission import job_rows, stages_of
@@ -43,10 +44,6 @@ _RECEIPT_MEMBERS = (
     "decision")
 _RECEIPT_DISPOSITIONS = {
     "verification": "passed", "review": "accepted", "approval": "approved"}
-
-
-def _refuse(message, *, category="refused", code="precondition"):
-    raise ContractRefusal(category, code, message)
 
 
 def _same(what, *values):

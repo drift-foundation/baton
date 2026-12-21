@@ -43,6 +43,7 @@ report that dropped its tail would say a phase did less work and succeeded.
 """
 
 from ..contracts import ContractRefusal, canonical_text, digest
+from ..contracts.errors import refuse_schema as _refuse
 from ..contracts.errors import name_value
 from ..job_manager import execution_limits
 from ..worker_manager import boundaries
@@ -193,10 +194,6 @@ def request_digest(request):
     return digest(canonical_text(
         boundaries.document(request, "a preparation request",
                             required=REQUEST_MEMBERS)))
-
-
-def _refuse(message, *, category="integrity", code="schema"):
-    raise ContractRefusal(category, code, message)
 
 
 def _measured(value, what):

@@ -199,6 +199,7 @@ WORKER_DECLARATION_MEMBERS = (
     ("failure_reason", (str,)),
     ("seconds_bound", (int,)),
     ("seconds_bound_source", (str,)),
+    ("provider_status", (int,)),
     ("verification_attempted", (bool,)),
     ("verification_status", (int,)),
     ("review_report", (str,)),

@@ -68,7 +68,9 @@ import stat
 
 from ..contracts import (ContractRefusal, check_no_durable_secret,
                          forget_secret, remember_secret)
+from ..contracts.errors import refuse_schema as _refuse
 from ..contracts.errors import name_value
+from .. import durable
 from . import boundaries
 from ..provider_policy.home import MAX_SUBSCRIPTION_BYTES
 from ..contracts.secrets import remember_file_secret, forget_file_secret, is_refreshable_login
@@ -158,10 +160,6 @@ _STATE_MEMBERS = ("attempt_id", "runtime_id", "credential_root",
                   "container_root", "slots", "lifecycle_state")
 _SLOT_MEMBERS = ("slot", "provider", "target")
 _MAPPING_MEMBERS = ("provider", "reference")
-
-
-def _refuse(message, category="integrity", code="schema"):
-    raise ContractRefusal(category, code, message)
 
 
 def _list(value, what):
@@ -928,13 +926,7 @@ class CredentialHome:
         check_no_durable_secret(taken, what="a credential lifecycle record")
         place = self.state_path(attempt)
         os.makedirs(os.path.dirname(place), mode=VOLATILE_DIR, exist_ok=True)
-        staged = place + ".committing"
-        with open(staged, "wb") as writing:
-            writing.write(json.dumps(taken, sort_keys=True,
-                                     ensure_ascii=False).encode("utf-8"))
-            writing.flush()
-            os.fsync(writing.fileno())
-        os.replace(staged, place)
+        durable.replace(place, json.dumps(taken, sort_keys=True, ensure_ascii=False).encode("utf-8"), mode=0o666)
         return taken
 
     def read_state(self, attempt_id):
@@ -1147,16 +1139,12 @@ def _write_whole(handle, payload, slot):
     bytes twice is not going to accept them on the third attempt, and looping
     on it would hang inside a delivery instead of failing it.
     """
-    written = 0
-    while written < len(payload):
-        step = os.write(handle, payload[written:])
-        if type(step) is not int or step <= 0:
-            _refuse(f"writing the credential for slot {name_value(slot)} "
-                    f"made no progress after {written} of {len(payload)} "
-                    f"bytes; a partly written credential is a value nobody "
-                    f"can use and everybody would believe")
-        written += step
-    return written
+    try:
+        return durable.write_whole(handle, payload)
+    except durable.NoProgress as fault:
+        _refuse(f"writing the credential for slot {name_value(slot)} "
+                f"{fault.strerror}; a partly written credential is a value "
+                f"nobody can use and everybody would believe")
 
 
 def _gone(place, what, remove):

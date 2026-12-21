@@ -69,6 +69,7 @@ import os
 from .. import worker_response
 from ..worker_manager.sealing import _response_evidence
 from ..contracts import ContractRefusal
+from ..contracts.errors import refuse_schema as _refuse
 from ..contracts.errors import name_value
 from ..worker_manager import boundaries
 from . import git_profile, reconciliation, runtime
@@ -116,10 +117,6 @@ POST_IMPORT_VERB = "verify_imported"
 POST_IMPORT_MEMBERS = ("command", "test_identity", "input_commit",
                        "input_tree", "test_digest", "environment", "status",
                        "output", "execution")
-
-
-def _refuse(message, *, category="integrity", code="schema"):
-    raise ContractRefusal(category, code, message)
 
 
 def _denied(message):

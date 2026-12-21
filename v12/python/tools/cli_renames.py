@@ -144,7 +144,8 @@ _JOB_WORK = (
      _words("approve"), "work"),
     (("disposition", "deny"), ("job", "reject"), "Reject the exact reviewed candidate.", "tools.disposition_command:main",
      _words("deny"), "work"),
-    (("disposition", "integrated"), ("job", "integrated"), "Record the human integration of approved bytes.",
+    (("disposition", "integrated"), ("job", "integrated"), "Low-level: record the human integration of approved bytes; "
+     "use `job record-integration`, then `job finish`.",
      "tools.disposition_command:main", _words("integrated"), "work"),
     (("disposition", "satisfied-elsewhere"), ("job", "satisfied-elsewhere"),
      "Close a Job already delivered elsewhere, with owner-attested evidence.", "tools.disposition_command:main",
@@ -171,7 +172,8 @@ _JOB = tuple(Rename(old, new, purpose, handler, extra, slot, "--work" if slot el
            "tools.job_manager:job_main", _words("submit")),
     Rename(("manager", "start-work"), ("job", "schedule"), "Schedule a captured Job's first Run; exact replay keeps that Run.",
            "tools.start_work:main", (), "work", "--work"),
-    Rename(("manager", "mark-done"), ("job", "mark-done"), "Record the Job's current Run as successfully DONE.",
+    Rename(("manager", "mark-done"), ("job", "mark-done"), "Low-level: record the Job's current Run as successfully DONE "
+           "(manual recovery); an integrated candidate uses `job record-integration`, then `job finish`.",
            "tools.prerequisite_command:main", _words("mark-done"), "run", "--job"),
     Rename(("manager", "cancel-job"), ("job", "cancel"), "Cancel the Job's current Run.",
            "tools.job_cancellation:main", _words("cancel-job"), "run", "--job"),
@@ -200,7 +202,7 @@ _JOB = tuple(Rename(old, new, purpose, handler, extra, slot, "--work" if slot el
            "tools.job_finish:decisions", (), "pin", "--work", (("--authority-store", None), ("--authority-uuid", None))),
     # 07A: the accepted candidate's exact bytes, read-only. A new verb.
     Rename((), ("job", "candidate"),
-           "Write the accepted candidate's exact diff to a file (--diff FILE); print its base, head, author, trailers, paths and sha256.",
+           "Write the accepted candidate's exact diff to a file (--diff FILE); print its base, head, tree, author, trailers, paths and sha256.",
            "tools.job_finish:candidate", (), "pin"),
     # 07D (owner 2026-12-18): end a host Run without closing its Job. A new verb.
     Rename((), ("job", "end-host-run"),

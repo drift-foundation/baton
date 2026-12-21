@@ -71,8 +71,9 @@ def close(store, authority, control, job_id, *, operation_id, comment, actor, co
     from .cancellation import require_cleaned
     require_cleaned(store, job_id, control)
     if not completed and manual_takeover.receipt_of(store, job_id) is None:
-        refuse('ordinary Job closure requires explicit take-manual-control first: run `job take-manual-control <job> --run '
-               + job_id + ' --instance INSTANCE --request-id NEW-UUID`, then close the Job with `job close <job> --instance INSTANCE --participant OWNER --request-id NEW_UUID --outcome OUTCOME --rationale TEXT`')
+        from .job_archive import step
+        refuse('ordinary Job closure requires explicit take-manual-control first: run ' + step('take_manual', job=work_id, run=job_id)
+               + ', then close the Job with ' + step('close', job=work_id, outcome='<outcome>'))
     identity = job_integration._phase_identity(store, job_id)
     # 07H: whether the Run is live is decided by `admission_drain.run_states` alone, outside
     # our transaction; under the lock only a change of its allocations is refused (retry).

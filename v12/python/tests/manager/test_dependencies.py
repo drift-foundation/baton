@@ -1136,6 +1136,12 @@ class NoPublicOperationTakesInternalState(unittest.TestCase):
         'verifier',
         'wanted',
         'writer',
+        # J143: `durable` is the raising site's own statement that it already wrote what it must keep, handed to
+        # the shared refusal (`errors.refuse` / `refuse_schema`, 07O) exactly as `ContractRefusal` takes it; `row`
+        # is the attempt row an attribution reader (`model_attribution.awaiting` / `reported_identity`, 08A) is
+        # given to read. Both are facts the caller supplies, not traversal bookkeeping.
+        'durable',
+        'row',
     })
     OBSERVATION_OPERANDS = {("private_verifier.py:completed_failure", "seen"),
                             ("private_verifier.py:bind_failure", "seen")}

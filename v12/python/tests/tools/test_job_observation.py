@@ -63,6 +63,83 @@ class SharedObservation(unittest.TestCase):
         del stage["runtime"]["provider_failure"]
         self.assertIn("ending held (attribution/model-attribution-missing)", model.outstanding_refusals(stage)[0])
 
+    def test_a_provider_exit_leads_any_conclude_refusal_and_names_its_time(self):
+        """Job 086 (D44): the first cause, never the 64-preparation bound in its place."""
+        doc = document()
+        stage = doc["jobs"][0]["stages"][0]
+        # Before anything froze there is no published provider_failure: the live
+        # exchange's own exit (`exchange.observation`'s provider_exit) is the cause.
+        self.assertNotIn("provider_failure", stage["runtime"])
+        stage["exchange"]["provider_exit"] = "provider exited 143 (SIGTERM)"
+        stage["exchange"]["invocation"] = {"ended_at": "2026-12-20T19:05:58Z", "exit_status": 143}
+        stage["deferral"] = [dict(act="conclude", attempt_id="attempt-a", outstanding=True, episode=1, category="integrity", code="limit",
+                                  message="attempt 'attempt-a' already has 64 recorded preparations")]
+        lead = "provider failure: provider exited 143 (SIGTERM) at 2026-12-20T19:05:58Z"
+        self.assertTrue(model.outstanding_refusals(stage)[0].startswith(lead + "; "), model.outstanding_refusals(stage))
+        self.assertIn("conclude: " + lead, " ".join(model.job_view(doc, doc["jobs"][0])["wait_reasons"]))
+        stage["deferral"][0]["act"] = "dispatch"
+        self.assertFalse(model.outstanding_refusals(stage)[0].startswith("provider failure"))
+
+    def test_a_cancelled_unfrozen_hold_still_leads_with_the_live_exit(self):
+        doc = document()
+        stage = doc["jobs"][0]["stages"][0]
+        stage["exchange"]["provider_exit"] = "provider exited 143 (SIGTERM)"
+        stage["deferral"] = [dict(act="conclude", attempt_id="attempt-a", outstanding=True, episode=1, category="held", code="cancelled/nothing-frozen",
+                                  message="the Job was cancelled before attempt 'attempt-a''s ending froze anything; files are kept at /lines/a")]
+        # The held sentence keeps its own prefix (`held_ending` reads it) ...
+        self.assertTrue(model.held_ending(stage).startswith("ending held (cancelled/nothing-frozen): "), model.held_ending(stage))
+        # ... and the one first-cause reason leads it.
+        said = model.first_cause_reason(stage)
+        self.assertTrue(said.startswith("provider failure: provider exited 143 (SIGTERM); ending held (cancelled/nothing-frozen): "), said)
+        self.assertIn("/lines/a", said)
+        stage["runtime"]["model_attribution_hold"] = "model-attribution-missing"
+        self.assertEqual(model._owner_hold(stage), "model-attribution-missing")   # a live exit never relabels a hold
+
+    def test_job_status_reason_of_a_running_phase_is_its_first_cause(self):
+        """`job status` prints only the headline and its reason (`job_status.run_words`)."""
+        doc = document()
+        job = doc["jobs"][0]
+        stage = job["stages"][0]
+        before = model.job_view(doc, job)
+        self.assertEqual(before["headline"], "IN PROGRESS", before["headline"])
+        self.assertEqual(before["headline_reason"], "")
+        stage["exchange"]["provider_exit"] = "provider exited 143 (SIGTERM)"
+        stage["exchange"]["invocation"] = {"ended_at": "2026-12-20T19:05:58Z", "exit_status": 143}
+        stage["deferral"] = [dict(act="conclude", attempt_id="attempt-a", outstanding=True, episode=1, category="integrity", code="limit",
+                                  message="attempt 'attempt-a' already has 64 recorded preparations")]
+        seen = model.job_view(doc, job)
+        self.assertEqual(seen["headline"], "IN PROGRESS")
+        self.assertTrue(seen["headline_reason"].startswith(
+            "provider failure: provider exited 143 (SIGTERM) at 2026-12-20T19:05:58Z; conclude refused: "), seen["headline_reason"])
+        self.assertEqual(seen["headline_reason"].count("provider failure"), 1)
+
+    def test_a_failed_stage_names_where_its_partial_work_is_kept(self):
+        doc = document()
+        stage = doc["jobs"][0]["stages"][0]
+        stage["state"] = "exceptional"
+        stage["exchange"]["terminal"] = {"ending": "faulted", "fault_code": "agent"}
+        stage["runtime"]["kept_work"] = {"patch": "/instance/custody/attempt-a/proposal/change.patch", "repository": "/instance/lines/attempt-a"}
+        for rendered in views(doc):
+            self.assertIn("partial work kept: collected patch /instance/custody/attempt-a/proposal/change.patch, "
+                          "and Baton's commit at HEAD of /instance/lines/attempt-a", rendered)
+
+    def test_a_retried_attempts_failure_never_names_an_earlier_exit(self):
+        stage = document()["jobs"][0]["stages"][0]
+        stage["runtime"]["provider_failure"] = "provider exited 143 (SIGTERM)"
+        stage["attempt_diagnostics"] = {"schema": "baton.v12.attempt-failure-cause/1", "attempt_id": stage["attempt_id"], "worker_declaration": {
+            "disposition": {"known": True, "value": "unable"}, "declared_ending": {"known": True, "value": "provider-failed"},
+            "provider_status": {"known": True, "value": 137}}}
+        declared = model._declared_ending(stage) or ""
+        self.assertIn("provider exited 137", declared)
+        self.assertNotIn("SIGTERM", declared)
+
+    def test_provider_exit_text_names_the_signal_or_nothing(self):
+        from baton_v12.worker_manager import failure_cause
+        for status, text in ((143, "provider exited 143 (SIGTERM)"), (137, "provider exited 137 (SIGKILL)"), (-15, "provider exited -15 (SIGTERM)"),
+                             (0, None), (1, None), (None, None), (True, None), ("143", None)):
+            with self.subTest(status=status):
+                self.assertEqual(failure_cause.provider_exit_text(status), text)
+
     def test_attribution_holds_name_typed_cause_and_owner_action_on_all_views(self):
         for cause in ("model-attribution-missing", "model-attribution-conflicting", "model-attribution-invalid"):
             doc = document()
@@ -72,7 +149,7 @@ class SharedObservation(unittest.TestCase):
             for rendered in views(doc):
                 self.assertIn(cause + "; owner action needed", rendered)
     def test_shared_outcomes_gates_and_typed_failure(self):
-        for state, outcome in (("running", "IN PROGRESS"), ("completed", "ALL PHASES COMPLETE"), ("queued", "QUEUED"), ("changes-requested", "CHANGES REQUESTED"), ("exceptional", "FAILED"), ("blocked", "BLOCKED"), ("unrecognized", "UNKNOWN")):
+        for state, outcome in (("running", "IN PROGRESS"), ("completed", "ALL PHASES COMPLETE"), ("queued", "QUEUED"), ("changes-requested", "WAITING"), ("exceptional", "FAILED"), ("blocked", "BLOCKED"), ("unrecognized", "UNKNOWN")):
             doc = document()
             stage = doc["jobs"][0]["stages"][0]
             stage["state"] = state
@@ -141,8 +218,13 @@ class SharedObservation(unittest.TestCase):
         import ast
         source = ast.parse(Path(model.__file__).read_text())
         imports = {alias.name for node in ast.walk(source) if isinstance(node, ast.Import) for alias in node.names}
-        self.assertEqual(imports, {"datetime", "json", "math", "shlex"})
-        self.assertFalse(any(isinstance(node, ast.ImportFrom) for node in ast.walk(source)))
+        # 082: the one command renderer (`baton_v12.command_line`, pure text) owns the template label.
+        self.assertEqual(imports, {"datetime", "json", "math", "shlex", "baton_v12.command_line"})
+        # 08V: the one product import is the shared episode-ending words, a module that itself imports nothing.
+        self.assertEqual({node.module for node in ast.walk(source) if isinstance(node, ast.ImportFrom)}, {"baton_v12.episode_endings"})
+        from baton_v12 import episode_endings
+        shared = ast.parse(Path(episode_endings.__file__).read_text())
+        self.assertFalse(any(isinstance(node, (ast.Import, ast.ImportFrom)) for node in ast.walk(shared)))
         calls = {node.func.id for node in ast.walk(source) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
         self.assertTrue(calls.isdisjoint({"open", "exec", "eval", "__import__"}))
 
@@ -2560,7 +2642,10 @@ class ASettledRemovalReadsWhatTheProductRecorded(unittest.TestCase):
                 doc["jobs"][0]["stages"][0]["removal"] = removal
                 rendered = "".join(views(doc))
                 self.assertNotIn("removed by settlement", rendered)
-                self.assertIn("failed; admission admitted", rendered)
+                # 08W (D55): an exited attempt with nothing recorded about its ending is no recorded failure.
+                self.assertIn("unknown; admission admitted", rendered)
+                self.assertIn("no failure is recorded: this attempt's ending is not recorded yet (runtime destroyed)", rendered)
+                self.assertNotIn("FAILED", rendered)
 
 
 class EveryAttemptCarriesItsRecordedCause(unittest.TestCase):

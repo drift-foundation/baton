@@ -762,6 +762,20 @@ def default_request_path(named, place, environ=None):
     return base / ("instance-" + hashlib.sha256(instance.encode("utf-8")).hexdigest()[:16]) / (named + ".json")
 
 
+class ChangedRequest(ContractRefusal):
+    """085: `retain_request`'s exact-replay decision said NO -- the kept request file holds other operands, so this
+    is a changed request, not a retry. A caller that knows a better exit (`tools.start_work`, D46) catches it."""
+
+
+def retained_request(path):
+    """THE ONE reader of a retained request file: `{"request", "place"}` as `retain_request` published it (fsynced)."""
+    import os
+    with Path(path).open(encoding="utf-8") as stream:
+        held = json.load(stream)
+        os.fsync(stream.fileno())
+    return held
+
+
 def retain_request(request, *, path=None, place=None):
     """Persist client operands before dispatch; an existing file is immutable.
 
@@ -790,16 +804,14 @@ def retain_request(request, *, path=None, place=None):
             os.close(descriptor)
 
     def existing():
-        with path.open(encoding="utf-8") as stream:
-            held = json.load(stream)
-            os.fsync(stream.fileno())
+        held = retained_request(path)
         sync_directory(path.parent)
         candidate = json.loads(json.dumps(request))
         candidate["task"].setdefault("job_id", held["request"]["task"]["job_id"])
         creation.intent_of(candidate)
         if held != {"request": candidate, "place": place}:
-            raise ContractRefusal("refused", "precondition",
-                                  "retained creation operands differ; use the original operands or a new UUID and request file")
+            raise ChangedRequest("refused", "precondition",
+                                 "retained creation operands differ; use the original operands or a new UUID and request file")
         return candidate, path
 
     if path.exists():

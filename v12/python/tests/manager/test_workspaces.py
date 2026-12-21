@@ -43,6 +43,7 @@ from unittest import mock
 # acquisition half was the module VALIDATING a claimed one it was handed.
 from baton_v12.contracts import (ContractRefusal, check_content_manifest,
                                  digest)
+from baton_v12 import durable
 from baton_v12.worker_manager import workspaces
 from baton_v12.worker_manager import ControlStore
 
@@ -1176,7 +1177,7 @@ class TheInputRootIsComposedOnceAndThenFrozen(Workspace):
             with open(place, "rb") as one:
                 json.loads(one.read().decode("utf-8"))
         self.assertFalse([name for name in os.listdir(inputs)
-                          if name.endswith(".composing")])
+                          if durable.is_staging(name)])
 
     def test_an_interrupted_write_publishes_no_protocol_document(self):
         """A half-written protocol document under its final name is
@@ -1196,7 +1197,7 @@ class TheInputRootIsComposedOnceAndThenFrozen(Workspace):
             self.compose(inputs, *self.documents())
         self.assertEqual(
             [name for name in os.listdir(inputs)
-             if not name.endswith(".composing")], [],
+             if not durable.is_staging(name)], [],
             "an interrupted write left a document under its final name")
 
     def test_a_root_this_manager_did_not_allocate_is_refused(self):

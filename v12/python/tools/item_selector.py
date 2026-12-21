@@ -14,6 +14,7 @@ from collections import namedtuple
 import re
 
 from baton_v12.contracts import ContractRefusal
+from baton_v12.contracts.errors import refuse as _refuse
 
 # A Run identity minted for new Runs is a canonical UUIDv4.
 _RUN_UUID = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
@@ -22,10 +23,6 @@ _FULL_JOB = re.compile(r"\A([0-9a-f]{8})-W[1-9][0-9]*\Z")
 _DISPLAY_JOB = re.compile(r"\A(?:[A-Z0-9]{3}|W[1-9][0-9]*(?:-[1-9][0-9]*)?)\Z")
 
 Pin = namedtuple("Pin", "authority_uuid work_id display_id revision selected_run acting_run")
-
-
-def _refuse(message):
-    raise ContractRefusal("refused", "precondition", message)
 
 
 def looks_like_job(value):

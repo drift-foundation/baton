@@ -62,7 +62,7 @@ class HostPhases(unittest.TestCase):
         c = self.case
         refusal = self.refused('take-manual-control', 'start-host-phase', '--job', 'job-a', '--phase', 'implementation',
                                '--statement', 'Fix on the host')
-        self.assertIn('job take-manual-control <job> --run job-a --instance', refusal)
+        self.assertIn("job take-manual-control '<job>' --run job-a --instance", refusal)
         self.take()
         self.refused('is not declared.*--statement', 'start-host-phase', '--job', 'job-a', '--phase', 'review')
         added = self.manager('add-host-phase', '--job', 'job-a', '--phase', 'review', '--statement', 'Host review')

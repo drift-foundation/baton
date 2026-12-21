@@ -15,6 +15,7 @@ import re
 import stat
 import uuid
 
+from .. import durable
 from ..contracts import digest
 
 SCHEMA = "baton.provider-home/1"
@@ -64,15 +65,7 @@ def _directory(path, *, create=False):
     try:
         for name in path.parts[1:]:
             if create:
-                try:
-                    os.mkdir(name, 0o700, dir_fd=fd)
-                    sync = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
-                    try:
-                        os.fsync(sync)
-                    finally:
-                        os.close(sync)
-                except FileExistsError:
-                    pass
+                durable.make_directory(name, 0o700, directory=fd)
             child = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW,
                             dir_fd=fd)
             os.close(fd)
@@ -109,22 +102,8 @@ def _read(fd, name="record.json"):
 
 
 def _write(fd, record, filename="record.json"):
-    name = ".record-" + uuid.uuid4().hex
-    entry = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                    0o600, dir_fd=fd)
-    try:
-        with os.fdopen(entry, "wb") as target:
-            target.write((json.dumps(record, ensure_ascii=True, sort_keys=True,
-                                     separators=(",", ":")) + "\n").encode())
-            target.flush()
-            os.fsync(target.fileno())
-        os.rename(name, filename, src_dir_fd=fd, dst_dir_fd=fd)
-        os.fsync(fd)
-    finally:
-        try:
-            os.unlink(name, dir_fd=fd)
-        except FileNotFoundError:
-            pass
+    durable.replace(filename, (json.dumps(record, ensure_ascii=True, sort_keys=True,
+                                          separators=(",", ":")) + "\n").encode(), mode=0o600, directory=fd)
 
 
 def _time(value):
@@ -574,11 +553,7 @@ def _held_home(root, bound, holder, excluded, previous_runtime=None):
 
 def _below(fd, name, owner, *, create=False):
     if create:
-        try:
-            os.mkdir(name, 0o700, dir_fd=fd)
-            os.fsync(fd)
-        except FileExistsError:
-            pass
+        durable.make_directory(name, 0o700, directory=fd)
     below = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
     state = os.fstat(below)
     if state.st_uid != owner or state.st_mode & 0o022:
@@ -1050,9 +1025,7 @@ def _carry_transcript(root, *, place, source, target, source_holder, provider,
                 below = _below(directory, part, owner, create=True)
                 os.close(directory)
                 directory = below
-            os.rename(staging, parts[-1], src_dir_fd=place, dst_dir_fd=directory)
-            os.fsync(directory)
-            os.fsync(place)
+            durable.move(staging, parts[-1], source_directory=place, target_directory=directory)
             return True
         finally:
             try:

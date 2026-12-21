@@ -838,6 +838,7 @@ def materialized(store, stages=None, *, job_ids=None):
             live = episodes.live_of(store, stage_id)
             allocation = scheduler.allocation_of(store, live["attempt_id"]) if live is not None else None
             stage = scheduler.effective_stage(stage, pool, allocation)
+            reserved = scheduler.allocation_rows(store, stage_id)
             owned[stage_id] = {
                 "takeover_allowed": manual_takeover.allowed(store, stage["job_id"], live["attempt_id"] if live else None),
                 "manual_takeover": manual_takeover.receipt_of(store, stage["job_id"]),
@@ -940,14 +941,18 @@ def materialized(store, stages=None, *, job_ids=None):
                 "allocation_refusal": (
                     scheduler.allocation_refusal_of(store, live["attempt_id"])
                     if live is not None else None),
-                "allocations": scheduler.allocation_rows(store, stage_id),
+                "allocations": reserved,
                 "allocation": allocation,
                 # 05C (SCH-3b): the configured identity of the allocated worker.
                 "worker_identity": scheduler.worker_identity_of(store, allocation),
+                # 083: the worker that last served the phase (its latest
+                # allocation, also after that attempt ended), so a review
+                # stays attributed while an implementation correction runs.
+                "served_by": scheduler.worker_identity_of(store, allocation or (reserved[-1] if reserved else None)),
                 # 05C (SCH-3c): the allocated attempt's cost tier and why.
                 "attempt_tier": (cost_tier.attempt_view(store, allocation["assignment_id"])
                                  if allocation and allocation.get("assignment_id") else None),
-                "attempt_tiers": _attempt_tiers(store, scheduler.allocation_rows(store, stage_id), allocation),
+                "attempt_tiers": _attempt_tiers(store, reserved, allocation),
                 "successful_done": successful_done.receipt_of(store, stage["job_id"]),
                 # Job 054: THE RUN'S HOLD FOR THE OWNER, journal-derived, so
                 # it closes every stage of the Run in the same read view.
@@ -2146,9 +2151,14 @@ def _admit_acceptance(store, entry, live):
 
 def _worker_identity(configured, runtime):
     """05C (SCH-3b): the attempt's worker identity as configured, with the
-    provider-reported models when available, otherwise labelled unconfirmed."""
-    reported = (runtime or {}).get("model_identity") if type(runtime) is dict else None
-    return dict(configured, **(reported if type(reported) is dict else {"confirmation": "unconfirmed"}))
+    provider-reported models when available; 08A (D50): with no provider selection recorded yet, the producer's
+    own identity for the runtime's record -- pending (the provider has not started) while the runtime has not
+    started, never `unconfirmed` before anything could be reported; unconfirmed once it ran without one."""
+    from ..worker_manager import model_attribution
+    runtime = runtime if type(runtime) is dict else {}
+    reported = runtime.get("model_identity")
+    return dict(configured, **(reported if type(reported) is dict
+                               else model_attribution.reported_identity(None, runtime or None, selected=False)))
 
 
 def _stage_status(entry, held):
@@ -2208,6 +2218,7 @@ def _stage_status(entry, held):
                          in documents.CORRECTION_ENDINGS]),
         allocation=allocation, allocations=allocations,
         **({"worker_identity": _worker_identity(entry.get("worker_identity"), runtime)} if entry.get("worker_identity") else {}),
+        **({"served_by": entry["served_by"]} if entry.get("served_by") else {}),
         **({"attempt_tier": _attempt_tier(entry["attempt_tier"])} if entry.get("attempt_tier") else {}),
         # 05Q (review r2): and every EARLIER attempt's, by attempt id, so a
         # historical attempt is shown with the tier scale, model@level and
@@ -2235,7 +2246,7 @@ def _stage_status(entry, held):
         runtime={"runtime_id": runtime.get("runtime_id"),
                  **({"model_attribution": runtime["model_attribution"]} if "model_attribution" in runtime else {}),
                  **({"model_attribution_hold": runtime["model_attribution_hold"]} if "model_attribution_hold" in runtime else {}),
-                 **{key: runtime[key] for key in ("model_attribution_acceptance", "provider_failure", "model_identity") if key in runtime},
+                 **{key: runtime[key] for key in ("model_attribution_acceptance", "provider_failure", "model_identity", "kept_work") if key in runtime},
                  "execution_runtime": runtime.get("execution_runtime"),
                  "cleanup": runtime.get("cleanup"),
                  "assignment": runtime.get("assignment"),

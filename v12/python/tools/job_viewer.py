@@ -278,7 +278,9 @@ def run_row(document, job, observed):
     runs or owes a decision (S5), `PARKED · ` before the Run's word for an open Job whose Run was cancelled
     (03W/07F), else the Run's labelled headline. `job_line`: the Job's own state for the row's detail --
     `Job: CLOSED, outcome <outcome>` or the PARKED hint -- else None. `observed`: `observed` with the closed
-    marks (`job_observation.closed_marks`), which the row's bounded reason reads."""
+    marks (`job_observation.closed_marks`), which the row's bounded reason reads. `detail`: the lines printed
+    under the row, in the row's word order -- the Job's own line first (081), then the Run's headline reason
+    (08W D55: a FAILED headline always says why)."""
     work_id = job_observation.run_work_id(job)
     work = next((one for one in (document or {}).get("works", ()) if isinstance(one, dict) and one.get("work_id") == work_id), None) if work_id else None
     observed = dict(observed, **job_observation.closed_marks(work, job, observed))
@@ -289,7 +291,8 @@ def run_row(document, job, observed):
         word, job_line = "PARKED", "Job: PARKED; " + work_views.PARKED_HINT
     words = (job_observation.closed_index_word(observed) if observed["closed_settled"]
              else word + " · " + observed["labelled_headline"] if word else observed["labelled_headline"])
-    return {"display": (work or {}).get("display_id"), "words": words, "job_line": job_line, "observed": observed}
+    detail = [line for line in (job_line, observed["headline_reason"]) if line]
+    return {"display": (work or {}).get("display_id"), "words": words, "job_line": job_line, "detail": detail, "observed": observed}
 
 
 def render_list(snapshot, *, now, width=100, wall_now=None,
@@ -344,14 +347,13 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
                      + ("   " + observed["progress"] if observed["progress"] else "")
                      + "   " + row["words"]
                      + (" · " + job_observation.index_reason(observed) if job_observation.index_reason(observed) else ""))
-        if observed["headline_reason"]:
-            lines.append("  " + observed["headline_reason"])
-        if row["job_line"]:
-            lines.append("  " + row["job_line"])
+        lines.extend("  " + line for line in row["detail"])
         if earlier.get(job.get("job_id")):
             lines.append("  " + job_archive.earlier_line(earlier[job["job_id"]]) + " (Run detail: view --run RUN_UUID)")
         lines.append("  Run age " + job_observation.job_age(job, observed_at))
         lines.append("  " + observed["summary"])
+        if observed.get("workers"):
+            lines.append("  " + observed["workers"])
         if job.get("control_mode"):
             lines.append("  Control: " + job["control_mode"])
         for one in observed["phases"]:
@@ -473,6 +475,8 @@ def render_detail(snapshot, job_id, *, now, wall_now=None,
     observed_at = snapshot.observed_at
     lines.append("  Run age " + job_observation.job_age(job, observed_at))
     lines.append("  " + observed["summary"])
+    if observed.get("workers"):
+        lines.append("  " + observed["workers"])
     _, earlier = job_archive.current_runs(snapshot.document)
     lines.extend("  " + line for line in job_observation.earlier_run_progress(earlier.get(job_id, [])))
     for stage, one in zip(job.get("stages") or [], observed["phases"]):

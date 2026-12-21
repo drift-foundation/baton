@@ -36,6 +36,7 @@ from ..source_profiles.checkout import ProfileRefusal
 # NOT in this tuple still escapes, which is the point of writing it down.
 _CHECKPOINT_REFUSAL = (ContractRefusal, ProfileRefusal)
 from ..contracts.errors import name_value
+from ..exits import exit
 from ..worker_manager import boundaries
 from ..worker_manager import events
 from . import (cancellation, delegation, documents, ending, episodes,
@@ -1130,8 +1131,7 @@ def _shaped(held):
         fill = one.get("fill")
         if fill is not None and (type(fill) is not list or any(type(word) is not str for word in fill)):
             return []
-        exits.append(dict({"label": one["label"], "command": None if command is None else list(command), "text": one["text"]},
-                          **({"fill": list(fill)} if fill else {})))
+        exits.append(exit(one["label"], command, one["text"], fill))
     return exits
 
 

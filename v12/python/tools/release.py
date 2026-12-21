@@ -106,6 +106,9 @@ SHIPPED_DOCS = (
     ("v12/INSTALL.md", "INSTALL.md"),
     ("v12/docs/EFFECTIVE-BATON.md", "docs/EFFECTIVE-BATON.md"),
     ("v12/docs/effective_baton/README.md", "docs/effective_baton/README.md"),
+    # 085: the pages the index links (a Job's brief, and redoing work in a new Job).
+    ("v12/docs/effective_baton/write-a-job.md", "docs/effective_baton/write-a-job.md"),
+    ("v12/docs/effective_baton/redo-work.md", "docs/effective_baton/redo-work.md"),
     ("v12/docs/effective_baton/queue-work.md", "docs/effective_baton/queue-work.md"),
     ("v12/docs/effective_baton/choose-pool-capacity.md", "docs/effective_baton/choose-pool-capacity.md"),
     ("v12/docs/effective_baton/take-manual-control.md", "docs/effective_baton/take-manual-control.md"),

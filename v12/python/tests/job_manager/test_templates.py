@@ -592,17 +592,25 @@ class TheRequestIsOwned(ResolverCase):
         self.assertIn("more than once", self.refused(caught))
 
     def test_the_prose_members_are_bounded(self):
+        # 08B (owner 2026-12-20): a statement up to 32 KiB travels in the Job; the criteria bounds stay.
+        self.assertEqual((templates.MAX_STATEMENT, templates.ACCEPTANCE_LIMIT, templates.MAX_ACCEPTANCE), (32768, 1024, 32))
+        self.resolved(task={"job_id": JOB, "work_id": WORK, "statement": "x" * templates.MAX_STATEMENT})
         with self.assertRaises(ContractRefusal) as caught:
             self.resolved(task={"job_id": JOB, "work_id": WORK,
                                 "statement":
                                     "x" * (templates.MAX_STATEMENT + 1)})
         self.assertIn(str(templates.MAX_STATEMENT), self.refused(caught))
+        self.assertIn("shorten it to 32768 characters or fewer", self.refused(caught))
+        # 085 (Drift 2026-12-20): every over-limit refusal points at a repository file the objective names.
+        self.assertIn(templates.BRIEF_IN_REPOSITORY, self.refused(caught))
         with self.assertRaises(ContractRefusal) as caught:
             self.resolved(acceptance=["x" * (templates.ACCEPTANCE_LIMIT + 1)])
         self.assertIn(str(templates.ACCEPTANCE_LIMIT), self.refused(caught))
-        with self.assertRaises(ContractRefusal):
+        self.assertIn(templates.BRIEF_IN_REPOSITORY, self.refused(caught))
+        with self.assertRaises(ContractRefusal) as caught:
             self.resolved(acceptance=[CRITERION] * (
                 templates.MAX_ACCEPTANCE + 1))
+        self.assertIn(templates.BRIEF_IN_REPOSITORY, self.refused(caught))
 
     def test_a_request_carrying_a_secret_is_refused_as_one(self):
         """THE SECRET CHECK RUNS BEFORE THE STRUCTURAL ONES.

@@ -971,6 +971,22 @@ class WhatItRefusesBeforeAnyEffect(CreationCase):
         self.assertEqual(self.binding.created, [])
         self.assertEqual(self.rows(), [])
 
+    def test_an_over_long_statement_is_refused_before_its_request_file_is_retained(self):
+        """08B review r1 item 5: the 32768-character bound holds where the request is first owned
+        (`creation.intent_of`), so an over-long request leaves no retained file to be stuck on; the
+        refusal names the fix: shorten it, a new request id and request file."""
+        from pathlib import Path
+        from baton_v12.job_manager import templates
+        from tools.creation_ports import retain_request
+        path = Path(self.root) / "too-long.json"
+        with self.assertRaises(ContractRefusal) as caught:
+            retain_request(request(task={"task_id": TASK, "statement": "s" * (templates.MAX_STATEMENT + 1)}), path=path)
+        self.assertIn("at most 32768 characters and this is 32769", caught.exception.message)
+        self.assertIn("a new request id (and a new --request-file", caught.exception.message)
+        self.assertFalse(path.exists())
+        retained, _ = retain_request(request(task={"task_id": TASK, "statement": "s" * templates.MAX_STATEMENT}), path=path)
+        self.assertEqual(len(retained["task"]["statement"]), templates.MAX_STATEMENT)
+
     def test_a_request_the_resolver_owns_refuses_before_any_effect(self):
         """AND THE RESOLVER'S OWN MEMBERS REFUSE WITH NOTHING PUBLISHED.
 

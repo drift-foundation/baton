@@ -14,31 +14,43 @@ import json
 from ..records import read_documents as read_rows
 from .catalog import _name, _owner, _uuid
 from .errors import Refusal
-from .identity import check_text, check_work_id, signature_of
+from .identity import check_work_id, signature_of
 
 SCHEMA = 'baton.v12.work-objective-revision/1'
 TABLE = 'work_objective_revision'
 # Every command a refusal here names, with its operands (review 2026-12-15:
 # tests/tools/test_job_capture_command.py parses each one under the installed
-# router). `create` is the parked `job create` (tools/job_capture_command).
+# router). `create` (the parked `job create`, tools/job_capture_command) is `job_words.create`, in `step`.
 STEPS = dict(
-    create='baton-v12-stack job create --title TITLE --objective TEXT --request-id NEW_UUID --instance INSTANCE',
-    ruling='baton-v12-stack run thread ruling {run} --instance INSTANCE --body TEXT --request-id NEW_UUID',
-    status='baton-v12-stack job status {job} --instance INSTANCE',
+    ruling=('run', 'thread', 'ruling', '{run}', '--instance', '{instance}', '--body', '<text>', '--request-id', '{request_id}'),
+    # 08B: `job revise J`, the exit of a Job whose objective is past the bound a schedule holds.
+    revise=('job', 'revise', '{job}', '--objective', '<text>', '--request-id', '{request_id}', '--instance', '{instance}'),
 )
 
 
+def words(name, **operands):
+    """The exact words of one command-table entry (`STEPS`), filled by the one filler (`command_line.filled`)."""
+    from .. import command_line
+    return command_line.filled(STEPS[name], **operands)
+
+
 def step(name, **operands):
-    """One named command, quoted for a refusal; `close` is the archive owner's; `schedule` (080) is the one
-    `job schedule J` argv (`templates.schedule_words`), rendered by the one renderer."""
+    """One named command, in backticks for a refusal (082: the one renderer, `command_line.inline`); `close` is the
+    archive owner's, and so is `status` (its `view`: one Job-status argv); `schedule` (080) is the one `job schedule J` argv (`templates.schedule_words`)."""
+    from .. import command_line
     if name == 'schedule':
-        from .. import command_line
         from ..job_manager import templates
-        return '`' + command_line.text(templates.schedule_words(operands['job'], run_id='<new-uuid>')) + '`'
-    if name == 'close':
+        return command_line.inline(templates.schedule_words(operands['job'], command_line.instance(operands.get('instance')),
+                                                            run_id='<new-uuid>'))
+    if name in ('close', 'status'):
         from .job_archive import step as archive_step
-        return archive_step(name, **operands)
-    return '`' + STEPS[name].format(**operands) + '`'
+        return archive_step('view' if name == 'status' else name, **operands)
+    if name == 'create':
+        # 085: the one `job create` argv (`job_words.create`), with 082's selector and fresh request id.
+        from ..job_manager import job_words
+        return command_line.inline(job_words.create(command_line.instance(operands.get('instance')), title='<title>',
+                                                    objective='<objective>', request=command_line.fresh_request_id()))
+    return command_line.inline(words(name, **operands))
 
 
 def stale_nomination(capture, current):
@@ -83,14 +95,23 @@ def current(core, receipt):
 
 
 def history(core, receipt):
-    """Every text the Job has had: revision 1 (capture) then each revision."""
+    """Every revision the Job has had: revision 1 (capture) then each revision, oldest first.
+
+    08B (owner 2026-12-20): the CURRENT revision carries its full `objective`; each earlier one
+    carries `objective_sha256` and `objective_chars` instead, so a 32 KiB brief revised N times is
+    not shown N times. The stored rows keep every text unchanged."""
     if receipt is None:
         return []
+    from ..contracts import digest_of_bytes
     first = dict(revision=1, display_name=receipt['display_name'], objective=receipt['objective'],
                  operation_id=receipt['operation_id'], actor=receipt['actor'], at=receipt['at'])
-    return [first] + [dict(revision=row['revision'], display_name=row['display_name'], objective=row['objective'],
-                           operation_id=row['operation_id'], actor=row['actor'], at=row['at'])
-                      for row in revisions(core, receipt['work_id'])]
+    every = [first] + [dict(revision=row['revision'], display_name=row['display_name'], objective=row['objective'],
+                            operation_id=row['operation_id'], actor=row['actor'], at=row['at'])
+                       for row in revisions(core, receipt['work_id'])]
+    for one in every[:-1]:
+        text = one.pop('objective')
+        one.update(objective_sha256=digest_of_bytes(text.encode('utf-8')), objective_chars=len(text))
+    return every
 
 
 def revise(core, owner, *, work, operation_id, display_name=None, objective=None):
@@ -103,9 +124,8 @@ def revise(core, owner, *, work, operation_id, display_name=None, objective=None
     if display_name is not None:
         _name(display_name)
     if objective is not None:
-        check_text(objective, 'revised objective')
-        if not objective.strip():
-            raise Refusal('revised objective must be nonblank')
+        from .capture import check_objective
+        check_objective(objective, 'revised objective')
     work_id = resolve(core, work)
     operands = dict(work_id=work_id, display_name=display_name, objective=objective, actor=actor)
     at = core._now()

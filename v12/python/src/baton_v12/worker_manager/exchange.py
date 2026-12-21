@@ -60,7 +60,9 @@ import stat
 
 from ..contracts import (ContractRefusal, canonical_bytes,
                          check_no_durable_secret, digest, digest_of_bytes)
+from ..contracts.errors import refuse_schema as _refuse
 from ..contracts.errors import name_value
+from .. import durable
 from . import fault_detail
 from . import boundaries
 from . import workspaces
@@ -186,6 +188,9 @@ ACTIVITY_SCHEMA = "baton.worker-exchange.activity/1"
 INVOCATION_DOCUMENT = "invocation.json"
 INVOCATION_SCHEMA = "baton.worker-exchange.invocation/1"
 INVOCATION_MEMBERS = ("schema", "session", "attempt_id", "sequence_id", "command_digest", "operation", "operation_id", "scope", "started_at", "deadline_at", "ended_at")
+# Job 086 (D44): the provider's own exit status, written by a worker only once it
+# ended; optional, so an earlier worker's timing still reads.
+INVOCATION_OPTIONAL = ("exit_status",)
 
 # THE ONLY OPERATION AN ACTIVITY COUNT BELONGS TO. `describe` invokes no
 # provider, so there is no native stream for it to be a count OF, and a
@@ -302,10 +307,6 @@ ACTIVITY_NAMESPACE_ENTRIES = len(EVENT_DOCUMENTS) - 2 + 1  # inbox evidence and 
 # itself rather than trusting the mode.
 COMMAND_DIR = 0o755
 COMMAND_FILE = 0o444
-
-
-def _refuse(message, code="schema"):
-    raise ContractRefusal("integrity", code, message)
 
 
 def _denied(message):
@@ -645,67 +646,15 @@ def _publish_once(root, name, payload):
     so the ordinary paths leave nothing behind and only an actual process death
     can strand one.
     """
-    staged = os.path.join(root, f".{name}.{os.getpid()}."
-                                f"{os.urandom(8).hex()}.publishing")
-    handle = os.open(staged,
-                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                     0o000)
-    # ONE CLEANUP BOUNDARY OVER EVERYTHING AFTER THE CREATE, and review
-    # 2026-09-04T04-17-15Z [P2] is why it is one rather than two. The unwind
-    # used to begin only after the write, the mode and the file sync had all
-    # succeeded, so an ordinary transient failure in any of them closed the
-    # handle and left the staging file behind -- unique names stopped that
-    # being a permanent wedge and did not stop it being a leak, one file per
-    # failure, contradicting this function's own stated invariant.
-    #
-    # THE HANDLE IS CLOSED INSIDE IT, so the descriptor is released before the
-    # name is removed whichever way this ends, and no path can reach the exit
-    # with either still held.
     try:
-        try:
-            _write_whole(handle, payload)
-            os.fchmod(handle, COMMAND_FILE)
-            os.fsync(handle)
-        finally:
-            os.close(handle)
-        try:
-            os.link(staged, os.path.join(root, name))
-        except FileExistsError:
-            return False
-        opened = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(opened)
-        finally:
-            os.close(opened)
-        return True
-    finally:
-        # THE STAGED NAME ALWAYS GOES, and the FINAL name is untouched by it:
-        # `link` made a second name for the same inode, so removing this one
-        # removes a name and not the document.
-        try:
-            os.unlink(staged)
-        except OSError:
-            pass
-
-
-def _write_whole(handle, payload):
-    """Every byte, or a refusal. `os.write` is allowed to write fewer.
-
-    The same rule `launch._write_whole` states, for the same reason: a short
-    write is ordinary rather than exotic, it is not an error the call reports,
-    and a TRUNCATED command is one the worker refuses while this manager
-    believes it delivered a whole one.
-    """
-    written = 0
-    while written < len(payload):
-        step = os.write(handle, payload[written:])
-        if type(step) is not int or step <= 0:
-            _refuse(f"writing the exchange command made no progress after "
-                    f"{written} of {len(payload)} bytes; a partly written "
-                    f"command is one the worker refuses and this manager "
-                    f"believes it delivered")
-        written += step
-    return written
+        durable.create(os.path.join(root, name), payload, mode=0o000, exact_mode=COMMAND_FILE)
+    except durable.NoProgress as fault:
+        _refuse(f"writing the exchange command {fault.strerror}; a partly "
+                f"written command is one the worker refuses and this manager "
+                f"believes it delivered")
+    except FileExistsError:
+        return False
+    return True
 
 
 def _read_exact(place, name, *, what):
@@ -928,7 +877,7 @@ def _command_view(delivery):
             "command_digest": digest_of_bytes(raw)}
 
 
-def _event(delivery, command, name, members, schema, what, nested=(), optional=()):
+def _event(delivery, command, name, members, schema, what, nested=(), optional=(), numeric=()):
     """One worker document, held to its KIND before anything else about it.
 
     ANSWERS THE DOCUMENT AND THE DIGEST OF THE EXACT BYTES IT WAS READ FROM,
@@ -956,7 +905,7 @@ def _event(delivery, command, name, members, schema, what, nested=(), optional=(
     raw = _read_exact(delivery.event_root, name, what=what)
     if raw is None:
         return None
-    document = _decoded(raw, name, what=what, members=members, nested=nested, optional=optional)
+    document = _decoded(raw, name, what=what, members=members, nested=nested, optional=optional, numeric=numeric)
     if document["schema"] != schema:
         _untrusted(f"{what} at {name_value(name)} says it is "
                    f"{name_value(document['schema'])} and this exchange reads "
@@ -1086,7 +1035,7 @@ def observation(delivery):
     if view["unreadable"] is None:
         try:
             timing = _event(delivery, command, INVOCATION_DOCUMENT, INVOCATION_MEMBERS,
-                            INVOCATION_SCHEMA, "provider invocation timing")
+                            INVOCATION_SCHEMA, "provider invocation timing", optional=INVOCATION_OPTIONAL, numeric=INVOCATION_OPTIONAL)
             if timing is not None:
                 fact = timing[0]
                 if fact["operation"] != "work" or fact["operation_id"] != worker_operation_id(delivery.attempt_id, "work") or fact["scope"] != "provider-process":
@@ -1098,8 +1047,17 @@ def observation(delivery):
                 end = None if fact["ended_at"] is None else _instant(fact["ended_at"], "ended_at", "provider invocation timing")
                 if deadline < start or (end is not None and end < start):
                     _untrusted("provider invocation timing has reversed chronology")
+                if "exit_status" in fact:
+                    from .failure_cause import EXIT_STATUS_RANGE, provider_exit_text
+                    status = fact["exit_status"]
+                    if end is None or type(status) is not int or not EXIT_STATUS_RANGE[0] <= status <= EXIT_STATUS_RANGE[1]:
+                        _untrusted("provider invocation exit status is not the integer of an ended process")
+                    # Job 086 (D44): the first cause, readable before anything froze.
+                    exited = provider_exit_text(status)
                 check_no_durable_secret(fact, what="provider invocation timing")
                 view["invocation"] = fact
+                if "exit_status" in fact and exited is not None:
+                    view["provider_exit"] = exited
         except ContractRefusal:
             view["invocation"] = None
     # Optional diagnostics must never invalidate an otherwise readable fault.

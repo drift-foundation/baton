@@ -1786,8 +1786,8 @@ class ReplacementWithdrawal(TestCase):
         self.assertIsNotNone(self.store.operation_record(run_replacement.ADMITTED + ':' + binding['operation_id']))
         with self.assertRaises(ContractRefusal) as raised:
             run_replacement.require_unfenced(self.store._connection, self.case.prior)
-        self.assertIn('the scheduler records Run ' + self.case.prior + ' as superseded on its next pass; '
-                      '`baton-v12-stack status --instance <instance.json>` shows it', raised.exception.message)
+        self.assertIn('the scheduler records Run ' + self.case.prior + ' as superseded on its next pass; Template, not runnable as '
+                      "shown; first replace <instance.json>: `baton-v12-stack status --instance '<instance.json>'` shows it", raised.exception.message)
         self.assertNotIn('manager serve', raised.exception.message)
 
     def test_withdraw_before_admission_unfences_and_allows_another_replacement(self):
@@ -2054,7 +2054,7 @@ class SupersededPredecessor(TestCase):
     def test_unadmitted_fence_refusal_names_withdraw_replacement(self):
         binding = self.accept()
         with self.assertRaisesRegex(ContractRefusal, 'fenced by replacement reservation.*job withdraw-replacement '
-                                    + self.case.work + ' --instance INSTANCE --expect-run ' + binding['job_id']):
+                                    + self.case.work + " --instance '<instance.json>' --expect-run " + binding['job_id']):
             self.close(self.case.prior)
 
     def test_already_admitted_replacements_heal_on_the_next_tick(self):

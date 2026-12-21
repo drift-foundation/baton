@@ -20,7 +20,7 @@ from uuid import uuid4
 
 from baton_v12.authority import Authority, Refusal
 from baton_v12.contracts import ContractRefusal
-from baton_v12.job_manager import JobStore, cancellation, creation, documents, projection, run_replacement, scheduler, templates
+from baton_v12.job_manager import JobStore, cancellation, creation, documents, job_archive, projection, run_replacement, scheduler, templates
 from baton_v12.job_manager.reading import _ReadOnly
 from baton_v12.worker_manager import ControlStore, boundaries
 from tools import instance, project_catalog
@@ -39,7 +39,7 @@ def _refuse(message):
     raise ContractRefusal("refused", "precondition", message)
 
 
-def live_reason(jobs, control, authority, *, work_id, run):
+def live_reason(jobs, control, authority, *, work_id, run, instance=None):
     """Why Run `run` is still live, or None when it failed or was cancelled.
 
     Replacement is for a Run that has ended: a cancellation whose shutdown is
@@ -75,7 +75,7 @@ def live_reason(jobs, control, authority, *, work_id, run):
             # 03P: an in-flight launch whose runtime may still act; no owner
             # command settles it, the serving manager does from positive evidence.
             reason += ("; the serving manager settles it from the runtime owner's positive ending -- follow it with "
-                       "`job status " + work_id + "` and inspect the attempt with `attempt diagnostics`, then rerun this "
+                       + job_archive.step("view", job=work_id, instance=instance) + " and inspect the attempt with `attempt diagnostics`, then rerun this "
                        "replace-run with the same --request-id")
         elif hold["kind"] in ("offer requires settlement", "allocation requires settlement", "custody resource requires release",
                               "runtime custody requires positive cessation and returned resources"):
@@ -83,7 +83,8 @@ def live_reason(jobs, control, authority, *, work_id, run):
             # of its ceased started attempts, are settled by the serving
             # manager through the worker that holds their claim.
             reason += ("; the serving manager settles it through the worker that holds the attempt's claim once the Run is "
-                       "cancelled -- if it is not, run `job cancel " + work_id + " --run " + run + "`; follow it with `job cancel-status " + work_id + " --run " + run + "` "
+                       "cancelled -- if it is not, run " + job_archive.step("cancel", job=work_id, run=run, instance=instance) + "; follow it with "
+                       + job_archive.step("cancel_status", job=work_id, run=run, instance=instance) + " "
                        "and `attempt diagnostics`, then rerun this replace-run with the same --request-id")
         return reason
     return None
@@ -139,7 +140,8 @@ def _retained_input(jobs, control, *, work_id, run, base):
             (carried['producing_attempt'], jobs.authority_uuid, work_id)).fetchone()
         if line is None:
             _refuse("the retained input of Run " + run + " names a producer whose line is gone; replace Run " + run
-                    + " is not possible with its candidate -- close the Job with `job close " + work_id + " --instance INSTANCE --participant OWNER --request-id NEW_UUID --outcome OUTCOME --rationale TEXT` or submit a successor Job")
+                    + " is not possible with its candidate -- close the Job with " + job_archive.step("close", job=work_id, outcome="<outcome>")
+                    + " or submit a successor Job")
     elif line is not None and scope is not None and line["current_checkpoint_id"] is None:
         # 03X: this Run's line froze nothing of its own (an `unable` ending
         # checkpoints nothing), so its only candidate is the input it was
@@ -305,7 +307,7 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=N
             accepted = run_replacement.acceptance(jobs, authority, work_id=work_id, run=expect_run, display=display)
             if accepted["selection"] is not None:
                 _refuse(accepted["selection"])
-            reason_live = live_reason(jobs, control, authority, work_id=work_id, run=expect_run)
+            reason_live = live_reason(jobs, control, authority, work_id=work_id, run=expect_run, instance=selector_path)
             if reason_live is not None:
                 _refuse(reason_live + "; replace-run needs an ended Run")
             if accepted["refusals"]:
@@ -361,6 +363,34 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=N
                                  else _next_action(jobs, control, authority, binding, display)))
 
 
+# 085 (D46): operands that would change what a Run executes. replace-run takes none of them (JR-2).
+NEW_TEXT = ("--title", "--objective", "--statement", "--task", "--acceptance", "--source-commit", "--job-scope",
+            "--test-scope")
+
+
+def _refuse_new_text(argv):
+    """085 (owner 2026-12-20, D46): `job replace-run` reruns the same text, acceptance and source (DESIGN JR-2). A
+    command naming new text, acceptance, scope or source is refused BEFORE the parser's generic error, with the
+    supported path as exits on the selected instance: create a Job that supersedes it, then finish this one. No
+    same-text rerun is offered: the caller asked for new text, and its --expect-run may be stale (review r2)."""
+    named = sorted({word.split("=", 1)[0] for word in argv if word.split("=", 1)[0] in NEW_TEXT})
+    if not named:
+        return
+    from baton_v12.job_manager import job_words
+    pre = command_errors.ArgumentParser(prog="job replace-run", add_help=False)
+    for flag in ("--instance", "--job"):
+        pre.add_argument(flag, default=None)
+    known, _ = pre.parse_known_args(argv)
+    selected = known.instance
+    if selected is None:
+        try:
+            selected = instance.own_selector()
+        except instance.InstanceRefusal:  # a source run with no own instance: the operand to fill, never a guess
+            selected = "<instance.json>"
+    raise job_words.successor_refusal("`job replace-run` takes no " + ", ".join(named) + ": it reruns the Job's "
+                                      "current text, acceptance and source", known.job or "<job>", selected)
+
+
 def main(argv, *, clock=None, stream=None):
     from tools.job_manager import _utc_clock
     parser = command_errors.ArgumentParser(prog="manager replace-run", description=__doc__.split("\n\n")[0])
@@ -374,6 +404,7 @@ def main(argv, *, clock=None, stream=None):
                         help="05C: the successor Run's starting cost tier (1 everyday, 2 strong, 3 hard, or any tier the "
                              "instance's model catalog places, 0 included); "
                              "omitted, the Job's owner tier, else a design's, else the instance's start tier")
+    _refuse_new_text(argv)
     args = parser.parse_args(argv)
     try:
         # 059 (owner ruling 2026-12-16): omitted, the CLI's own instance.

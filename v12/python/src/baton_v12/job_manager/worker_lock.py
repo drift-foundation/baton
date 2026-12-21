@@ -30,6 +30,7 @@ import uuid
 
 from ..command_line import COMMAND  # noqa: F401 -- 07Z: the one name, read as worker_lock.COMMAND
 from ..contracts import ContractRefusal
+from ..contracts.errors import refuse as _refuse
 from ..records import read_rows
 from ..worker_manager import boundaries
 from .store import job_signature
@@ -39,10 +40,6 @@ SCHEMA = "baton.v12.worker-lock/1"
 # The namespace of every request id a printed recovery command carries.
 _REQUESTS = uuid.UUID("5d0f3c2e-02f9-4c51-9e0e-7a1d02e9b02e")
 NO_SELECTOR = "no command is printed: this Job store is not inside an installed instance, so none can name it"
-
-
-def _refuse(message):
-    raise ContractRefusal("refused", "precondition", message)
 
 
 # -- printed commands -------------------------------------------------------
@@ -89,10 +86,10 @@ def leave(selector, *, job, run, reason, request, tier=None):
     None when no instance selector names this store."""
     if selector is None or job is None:
         return None
+    from . import job_words
     command = lambda words: shlex.join([executable(), *[str(word) for word in words]])
     return dict(cancel=command(["job", "cancel", job, "--run", run, "--instance", selector, "--reason", reason]),
-                replace=command(["job", "replace-run", job, "--instance", selector, "--expect-run", run, "--request-id",
-                                 request, "--reason", reason, *(["--tier", tier] if tier is not None else [])]))
+                replace=command(job_words.replace_run(job, run, selector, request=request, reason=reason, tier=tier)))
 
 
 def _target_words(record):

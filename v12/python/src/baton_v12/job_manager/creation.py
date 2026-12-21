@@ -622,7 +622,7 @@ def _asked(request):
     boundaries.text(task["task_id"], "a Job display name")
     if not task["task_id"].strip():
         _refuse("a Job display name must be nonblank")
-    boundaries.text(task["statement"], "a task statement")
+    templates.check_statement(boundaries.text(task["statement"], "a task statement"))
     # THE SOURCE SELECTION IS A CHOICE, NOT A DIGEST. A creation names WHICH
     # of this deployment's installed sources it runs against; the digests that
     # selection resolves to are the deployment's to state. An enum of one is

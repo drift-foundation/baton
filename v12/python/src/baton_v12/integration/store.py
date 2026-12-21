@@ -50,6 +50,7 @@ import sqlite3
 
 from ..contracts import (ContractRefusal, canonical_text,
                          check_no_durable_secret, own)
+from ..contracts.errors import refuse_schema as _refuse
 from ..contracts.errors import name_value
 from ..worker_manager import boundaries
 from ..worker_manager.store import seal_refusal
@@ -176,10 +177,6 @@ def integration_signature(kind, operands):
     check_no_durable_secret({"kind": kind, "operands": operands},
                             what="an integration operation signature")
     return canonical_text({"kind": kind, "operands": operands})
-
-
-def _refuse(message, *, category="integrity", code="schema"):
-    raise ContractRefusal(category, code, message)
 
 
 def _connect_readonly(path):

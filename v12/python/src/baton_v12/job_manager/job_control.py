@@ -42,6 +42,7 @@ import json
 from datetime import datetime, timezone
 
 from ..contracts import ContractRefusal
+from ..contracts.errors import refuse as _refuse
 from ..contracts.errors import name_value
 from ..worker_manager import boundaries
 from .store import job_signature
@@ -451,10 +452,6 @@ def _resume_extension(connection, job_id, policy, stage_rows):
         if count:
             moved[stage_id] = count * each
     return moved
-
-
-def _refuse(message, *, category="refused", code="precondition"):
-    raise ContractRefusal(category, code, message)
 
 
 def control_operation_id(job_id):

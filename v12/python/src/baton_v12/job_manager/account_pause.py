@@ -68,6 +68,7 @@ import json
 import re
 
 from ..contracts import ContractRefusal, digest
+from ..contracts.errors import refuse as _refuse
 from ..contracts.errors import MESSAGE_LIMIT, name_value
 from ..records import read_rows
 from ..worker_manager import boundaries
@@ -82,10 +83,6 @@ WAIT_KIND = "account.pause-wait"
 CAPACITY = "Waiting for worker capacity"
 # Every kind a read of the pause needs whole, whatever Job the read is scoped to.
 KINDS = (KIND, IDENTITIES_KIND)
-
-
-def _refuse(message):
-    raise ContractRefusal("refused", "precondition", message)
 
 
 # -- the journal --------------------------------------------------------------

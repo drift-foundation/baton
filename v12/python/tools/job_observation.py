@@ -4,6 +4,11 @@ import json
 import math
 import shlex
 
+# 082: the one renderer's template label; pure text, no I/O.
+import baton_v12.command_line as command_line
+
+from baton_v12.episode_endings import CORRECTION_ENDINGS  # 08V: one definition, no manager-package import
+
 UNKNOWN = "unknown"
 TERMINAL_STATES = ("changes-requested", "completed", "exceptional", "cancelled")
 OPERATOR_ACTION_STATES = ("changes-requested",)
@@ -43,12 +48,9 @@ COMMAND_FACT = "Run exactly as shown: "
 FIX_FACT_PREFIX = "Fix (alternative "
 # 05L-D round 4: a command the owner must complete first is a TEMPLATE, and its
 # label says so and names the words to replace. It is still one verbatim line.
-TEMPLATE_FACT = "Template, not runnable as shown; first replace "
-
-
-def template_label(fill):
-    """The label of a template command line: it names each placeholder word the owner replaces."""
-    return TEMPLATE_FACT + " and ".join(str(word) for word in fill) + ": "
+# 082: defined once, in the one renderer (`baton_v12.command_line`).
+TEMPLATE_FACT = command_line.TEMPLATE_FACT
+template_label = command_line.template_label
 
 
 def is_command_fact(fact):
@@ -97,7 +99,8 @@ def control_indicator(job):
 
 def worker_identity_text(identity):
     """05C (SCH-3b): `Worker identity: vendor/family/model · account A · worker W
-    · reported M` (or `· unconfirmed`), or None without an allocated worker."""
+    · reported M` (or `· unconfirmed`; 08A: the producer's own `text`, e.g. `· pending: the provider has not
+    started`, while no assessment exists), or None without an allocated worker."""
     identity = _mapping(identity)
     if not identity:
         return None
@@ -106,7 +109,7 @@ def worker_identity_text(identity):
     return ("Worker identity: " + named + " · account " + str(identity.get("account") or "unknown") + " · worker "
             + str(identity.get("worker") or "unknown") + " · "
             + ("reported " + ", ".join(str(one) for one in reported) if identity.get("confirmation") == "reported" and reported
-               else "unconfirmed"))
+               else str(identity["text"]) if identity.get("text") else "unconfirmed"))
 
 
 _TIER_REASONS = {"start": "the Run's starting tier", "owner": "the owner's --tier", "design": "the approved design's tier",
@@ -216,32 +219,46 @@ def provider_session_text(record):
 
 
 def tier_cell(job):
-    """05C: the index's TIER cell: the Run's current tier; blank for an untiered Run (before 05C, or not started),
-    so an index with no tiered Run has no TIER column. 05Q: led by the start
-    tier, then the latest implementation attempt's model@level; `(v1)` marks
-    tiers recorded on an older catalog's scale."""
+    """05C: the index's TIER cell; blank for an untiered Run (before 05C, or
+    not started), so an index with no tiered Run has no TIER column. 083
+    (owner 2026-12-20): only the Job's tier number -- tiers are per Job (066)
+    and its phases may run different workers, so no worker's model is named
+    here; the Job detail lists each phase's worker (`phase_workers`)."""
     tier = _mapping(job.get("cost_tier"))
     # 05Q (review r3): tier selection was not applied (no worker of the
-    # phase runs a catalogued model) -- said, never a blank cell. Review r4:
-    # also beside the tier of a Run whose other attempts recorded one.
-    skipped = isinstance(tier.get("untiered"), str)
+    # phase runs a catalogued model) -- said, never a blank cell.
     if type(tier.get("current")) is not int:
-        return "untiered" if skipped else ""
-    moved = type(tier.get("start")) is int and tier["start"] != tier["current"]
-    version = tier.get("catalog_version") if type(tier.get("catalog_version")) is int else 1
-    return ((str(tier["start"]) + "→" if moved else "") + str(tier["current"])
-            + (" (v" + str(version) + ")" if version != CATALOG_VERSION else "")
-            + (" " + tier["model"] if isinstance(tier.get("model"), str) else "")
-            + (" +untiered" if skipped else ""))
+        return "untiered" if isinstance(tier.get("untiered"), str) else ""
+    return str(tier["current"])
 
 
-TIER_LEGEND = ("TIER: the Run's start cost tier (1 everyday, 2 strong, 3 hard; an instance's catalog may add higher "
-               "tiers, or the reserved tier 0, used only when asked), →its current tier when that changed, then the "
-               "model@level of its latest implementation attempt; (v1): tiers recorded on an older catalog's scale "
-               "(rc.9: 1 cheap and fast .. 4 premium); untiered: tier selection not applied, no worker of the phase runs a model "
-               "the catalog knows (the Job detail gives the overlay commands), +untiered when other attempts of the Run "
-               "recorded a tier; blank: not started, or reserved before "
+TIER_LEGEND = ("TIER: the Job's cost tier (1 everyday, 2 strong, 3 hard; an instance's catalog may add higher "
+               "tiers, or the reserved tier 0, used only when asked; the Job detail names each phase's worker); "
+               "untiered: tier selection not applied, no worker of the phase runs a model "
+               "the catalog knows (the Job detail gives the overlay commands); blank: not started, or reserved before "
                "cost tiers")
+
+
+def phase_worker_text(stage):
+    """083 (owner 2026-12-20): the worker that last served one phase,
+    `provider model@level` (the configured identity; the provider never
+    confirms a level), from the status's `served_by` (kept after that
+    attempt ended), or None before any worker was allocated."""
+    stage = _mapping(stage)
+    identity = _mapping(stage.get("served_by") or stage.get("worker_identity"))
+    provider = identity.get("provider") or identity.get("vendor")
+    if not provider and not identity.get("model"):
+        return None
+    return _status_text(provider or "unknown provider") + " " + _status_text(identity.get("model") or "unknown model")
+
+
+def phase_workers(phases):
+    """083: the Job detail's line naming, per phase (by its shared
+    `phase_label`), the worker that served it; None when no phase has had
+    one. The one composer the TUI detail, the viewer and `status` print."""
+    served = [str(phase.get("phase_label") or phase.get("stage_id")) + " " + phase["served_by"]
+              for phase in phases if isinstance(phase.get("served_by"), str)]
+    return ("Workers: " + "; ".join(served)) if served else None
 
 
 def _rows_text(value):
@@ -260,10 +277,9 @@ def tier_summary(job):
                  + "; fix: " + str(tier.get("fix")))
     if type(tier.get("current")) is int:
         version = tier.get("catalog_version")
+        # 083: the Job's tier, never beside one phase's worker (`phase_workers` names each).
         said += ("; cost tier " + _scale(tier["current"], version) + " (started at " + _scale(tier.get("start"), version)
-                 + ", " + str(tier.get("start_reason")) + ")"
-                 + (" on " + tier["model"] + " (" + _BASIS.get(tier.get("level_basis"), "level") + ", not confirmed)"
-                    if isinstance(tier.get("model"), str) else ""))
+                 + ", " + str(tier.get("start_reason")) + ")")
         if tier.get("no_progress_rounds"):
             # Owner ruling 2026-12-17: shown, never acted on; the owner nominates a higher tier
             # (its commands are verbatim facts of the detail: `nomination_facts`).
@@ -393,7 +409,7 @@ def decision_actions(job, phases):
             add(phase, "Owner publication decision required" + reason, "run publication-inspect " + job_id + stores + selector
                 + "; run publication-decide " + job_id + stores + selector + choice + operands)
     held = _mapping(job.get("correction_hold"))
-    if held:
+    if held and type(job.get("cancellation")) is not dict:
         # Job 054: A RUN HELD ON ITS CORRECTION-ROUND ALLOWANCE, or on an
         # unchanged resubmission. The record names the rounds, the repeated
         # finding by its last verdict and the owner's three exits.
@@ -406,13 +422,19 @@ def decision_actions(job, phases):
         phase = _status_text(_mapping(_mapping(held.get("bound")).get("implementation")).get("stage_id", "implementation"))
         def count(value):
             return str(value) if type(value) is int and type(value) is not bool else "unknown"
-        add(phase, "Correction HOLD: " + why + "; rounds used " + count(held.get("used")) + " of "
-            + count(held.get("allowance")) + " (" + _status_text(held.get("origin")) + "); last verdict "
-            + _status_text(verdict.get("verdict_id")) + " changes-requested on checkpoint "
-            + _status_text(verdict.get("checkpoint_id")) + "; findings " + _status_text(findings.get("locator"))
-            + "; continue one round, revise the direction, or cancel",
-            "run start-phase" + common + " --phase implementation --request-id <fresh-uuid> --body <guidance>"
-            + "; run thread ruling" + common + " --body <revised-direction> --request-id <fresh-uuid>; " + cancel)
+        summary = ("Correction HOLD: " + why + "; rounds used " + count(held.get("used")) + " of "
+                   + count(held.get("allowance")) + " (" + _status_text(held.get("origin")) + "); last verdict "
+                   + _status_text(verdict.get("verdict_id")) + " changes-requested on checkpoint "
+                   + _status_text(verdict.get("checkpoint_id")) + "; findings " + _status_text(findings.get("locator"))
+                   + "; continue one round, revise the direction, or cancel")
+        # 08W (r1): each exit is its own verbatim action -- the record's own published command
+        # (`correction_hold.commands`), its held producer stage from the record -- never one chained line.
+        exits = correction_hold_exits(job)
+        for index, (label, command) in enumerate(exits, 1):
+            add(phase, (summary if index == 1 else "Correction HOLD") + " (exit " + str(index) + " of " + str(len(exits)) + ": " + label + ")",
+                command, verbatim=True)
+        if not exits:
+            add(phase, summary, "no command is printed; the hold publishes none")
     approval = _mapping(job.get("design_approval"))
     if approval and approval.get("launched") is None:
         receipt = _mapping(approval.get("receipt"))
@@ -511,6 +533,15 @@ def decision_actions(job, phases):
         if phase["state"] in (*HELD_STATES, "awaiting-answer", "answered") and not _mapping(job.get("budget")).get("expired") and (manual or unselected or stage.get("owner_start_required") is True) and not stage.get("owner_start_pending") and all(gate.get("state") == "manual-control" for gate in closed):
             add(identity, "Owner Start required", "run start-phase" + common + " --phase " + kind + " --request-id <stable-operation-id>")
     return review_replacement()
+
+
+def correction_hold_exits(job):
+    """08W: the held Run's published hold exits (`correction_hold.commands`) as (label, command), in order;
+    [] for a Run with no correction hold, or whose cancellation was requested (the hold no longer waits for the owner)."""
+    if type(_mapping(job).get("cancellation")) is dict:
+        return []
+    return [(_status_text(one.get("action")), one["command"])
+            for one in _rows(_mapping(_mapping(job).get("correction_hold")).get("commands")) if type(one.get("command")) is str]
 
 
 # 05S round 6: what a FAILED Run says when the analysis of its failure was given up.
@@ -641,9 +672,13 @@ def _job_headline(job, phases, display=None, owed=None, recovery=()):
                         if record.get("kind") == "recovery" and _mapping(record.get("item")).get("outcome") in ("analysis-failed", "analysis-cancelled")), "")
         # And a Run whose derived result's judgment was given up says that: the cause is the stage's own.
         unknown = unknown or next((_status_text(stage["judgment_failed"]) for stage in stages if type(stage.get("judgment_failed")) is str), "")
-        return "FAILED", unknown or next(("WAITING: " + wait_reason(stage) for stage in stages if attempt_wait(stage) and wait_reason(stage)), "")
+        # 08W (D55): a FAILED headline always carries its reason: failing that, each failed phase's own recorded one.
+        recorded = "; ".join(phase["stage_id"] + ": " + phase["reason"] for stage, phase in zip(stages, phases) if failed(stage, phase) and phase["reason"])
+        return "FAILED", (unknown or next(("WAITING: " + wait_reason(stage) for stage in stages if attempt_wait(stage) and wait_reason(stage)), "")
+                          or recorded or "failure recorded; no cause is published")
     if "correcting" in states:
-        return "CORRECTING", "Recorded correction ending; awaiting successor attempt."
+        # 08V: a recorded correction ending is Baton's own transition to the next round, not a hold.
+        return "WAITING", correction_pending(job)
     dependencies = job.get("work_dependencies")
     if dependencies and not dependencies["open"] and not job.get("cancellation"):
         observation = dependencies.get("observation") or {}
@@ -684,7 +719,9 @@ def _job_headline(job, phases, display=None, owed=None, recovery=()):
     if held_waits and not any(phase["execution_position"] == "in progress" and not attempt_wait(stage) for stage, phase in zip(stages, phases)):
         return "WAITING", wait_reason(held_waits[0])
     if moving:
-        return ("IN PROGRESS", "") if any(phase["execution_position"] == "in progress" for phase in phases) else ("ADMITTED", "")
+        # Job 086 (D44): a running phase whose ending is refused says why, first cause first.
+        caused = next((reason for reason in map(first_cause_reason, stages) if reason), "")
+        return ("IN PROGRESS", caused) if any(phase["execution_position"] == "in progress" for phase in phases) else ("ADMITTED", caused)
     if host.get("managed") and not job.get("owner_closure") and job.get("lifecycle") != "closed":
         # SCH-2h: host-managed removes ONLY "Owner Start required". HOST is the
         # headline only once no failure, other owner decision or cancellation
@@ -731,8 +768,8 @@ def _job_headline(job, phases, display=None, owed=None, recovery=()):
         # 05U: a named cause (a paused account) is said; busy capacity keeps its wording.
         return "WAITING", next((reason for reason in map(wait_reason, waits) if reason), "Waiting for worker capacity")
     if manual_open and not host.get("run") and all(state in ("completed", "blocked", "queued") for state in states):
-        if _externally_blocked(stages):
-            return "BLOCKED", ""
+        if blocked := _externally_blocked(stages):
+            return "BLOCKED", blocked
         if not any(stage.get("selected_at") and state != "completed" for stage, state in zip(stages, states)):
             reason = ""
             if states and all(state == "completed" for state in states):
@@ -745,12 +782,17 @@ def _job_headline(job, phases, display=None, owed=None, recovery=()):
     if reserved:
         return "ADMITTED", "; ".join(one + ": capacity reserved; offer not yet recorded" for one in reserved)
     if any(state == "queued" and (not manual_open or stage.get("selected_at")) for stage, state in zip(stages, states)):
-        return "QUEUED", ""
+        # 08V: a queued successor of a correction ending says the correction is pending admission.
+        corrected = any(one["ended_state"] in CORRECTION_ENDINGS for stage, state in zip(stages, states) if state == "queued"
+                        for one in _ended_episodes(stage)[-1:])
+        return "QUEUED", correction_pending(job) if corrected else ""
     # 07F: UNKNOWN comes last and always says why, by phase.
     unconfirmed = []
     for phase in phases:
         if (phase["admission"] == "admitted"
                 and phase["execution_position"].startswith("not confirmed running")):
+            sentence = phase["stage_id"] + ": " + phase["reason"]
+        elif phase["state"] == UNKNOWN and phase["reason"]:
             sentence = phase["stage_id"] + ": " + phase["reason"]
         elif (str(phase["execution_position"]).startswith("unknown (reported state:")
               and _POSITIONS.get(phase["state"]) in ("admitted", "in progress")):
@@ -786,13 +828,14 @@ def _job_headline(job, phases, display=None, owed=None, recovery=()):
                     "Review verdict recorded for this Run's review attempt on its candidate " + _status_text(verdict["checkpoint_id"]) + "; Run closure has not been recorded.")
         return ALL_PHASES_COMPLETE, "No review verdict is recorded for this Run's review attempt and candidate checkpoint; Run closure has not been recorded."
     if "changes-requested" in states:
-        return "CHANGES REQUESTED", ""
+        # 08V: an automatic correction is Baton's own transition (WAITING); an owner-paced Run's next phase is the owner's start.
+        return ("CHANGES REQUESTED", "awaiting the owner's next phase start") if manual_open else ("WAITING", correction_pending(job))
     if "awaiting-answer" in states:
         return "WAITING FOR AN ANSWER", ""
     if "answered" in states:
         return "ANSWERED — HELD", ""
-    if _externally_blocked(stages):
-        return "BLOCKED", ""
+    if blocked := _externally_blocked(stages):
+        return "BLOCKED", blocked
     return "UNKNOWN", "no rule places its phase states (" + (", ".join(sorted({_status_text(state) for state in states})) or "none recorded") + ")"
 
 
@@ -879,18 +922,20 @@ def review_verdict(job):
 
 
 def _externally_blocked(stages):
-    """Follow closed gates backwards from external blockers to their dependents."""
+    """Follow closed gates backwards from external blockers to their dependents.
+    08V: the BLOCKED reason, "waiting on <gate> (<state>)" for each external gate, or "" when not blocked."""
     owned = {stage["stage_id"] for stage in stages if isinstance(stage.get("stage_id"), str) and stage["stage_id"]}
     if len(owned) != len(stages):
-        return False
+        return ""
     dependents = {}
     pending = []
     unfinished = set()
+    external = []
     for stage in stages:
         if stage.get("state") == "completed":
             continue
         if stage.get("state") != "blocked":
-            return False
+            return ""
         identity = stage["stage_id"]
         unfinished.add(identity)
         for gate in _rows(stage.get("gates")):
@@ -900,13 +945,15 @@ def _externally_blocked(stages):
                     dependents.setdefault(dependency, []).append(identity)
                 else:
                     pending.append(identity)
+                    if _gate_text(gate) not in external:
+                        external.append(_gate_text(gate))
     reached = set()
     while pending:
         identity = pending.pop()
         if identity not in reached:
             reached.add(identity)
             pending.extend(dependents.get(identity, ()))
-    return bool(unfinished) and reached == unfinished
+    return "waiting on " + ", ".join(external) if unfinished and reached == unfinished else ""
 
 
 def _job_outcome(job):
@@ -1187,12 +1234,27 @@ def _display_stage(stage):
     recorded result reason, removal, preparation refusal, exchange fault,
     worker-declared ending or role-adapter failure) or a refused act or failed
     ending. Only without such evidence: the latest, well-formed ending
-    superseded-by-correction reads CORRECTING, and a partial or unknown
+    superseded-by-correction reads as a correction pending admission (WAITING, 08V), and a partial or unknown
     ending reads UNKNOWN. An older correction never hides a successor's
     failure. The published scheduling document is kept intact.
+
+    08W (D55): the same rule holds for a CURRENT attempt. Its stage reads
+    exceptional while the manager's observations disagree -- at an
+    implementation -> review handoff the agent's exit is already observed and
+    the exchange's answer not yet read -- and nothing records a failure: with
+    the exit observed (or the runtime uncertain), no faulted or lost exchange, no temp-space failure and no other failure evidence it
+    reads UNKNOWN, saying its ending is not recorded yet, never FAILED.
     """
     stage = _mapping(stage)
-    if stage.get("state") != "exceptional" or stage.get("attempt_id") is not None or stage.get("episode") is not None:
+    live = type(stage.get("attempt_id")) is str and bool(stage["attempt_id"])
+    if stage.get("state") != "exceptional" or (not live and (stage.get("attempt_id") is not None or stage.get("episode") is not None)):
+        return stage
+    if live and (_mapping(stage.get("integration_hold")).get("state") == "blocked"
+                 or not (observed_agent_exit(stage) or _mapping(stage.get("runtime")).get("execution_runtime") == "uncertain")
+                 or _mapping(stage.get("exchange")).get("state") in ("faulted", "lost", "unreadable")):
+        # Only an unrecorded ending is not a failure: the agent's exit observed (the handoff window) or its runtime
+        # uncertain, its exchange neither faulted nor lost; every recorded cause (`_recorded_cause`) is failure
+        # evidence below. An integration target hold is a fence with its own owner decision.
         return stage
     history = stage.get("episodes")
     latest = history[-1] if type(history) is list and history else None
@@ -1203,9 +1265,9 @@ def _display_stage(stage):
             or any(one.get("state") == "refused" for one in _rows(stage.get("receipts")))
             or ending in ("claim-refused", "declined", "expired", "settlement-expired")):
         return stage
-    if ending == "superseded-by-correction":
+    if ending in CORRECTION_ENDINGS:
         return dict(stage, state="correcting")
-    return dict(stage, state=UNKNOWN)
+    return dict(stage, state=UNKNOWN, ending_unrecorded=live)
 
 
 _NO_FAILURE_CAUSE = "failed: stage ended exceptionally; cause unknown"
@@ -1361,6 +1423,9 @@ def _stage_line(stage, observed_at, job=None, *, fault_sentence=None, canonical=
             held["phase"] = {"name": held["kind"], "origin": "role"}
             held["phase_label"] = held["kind"] + " (role)"
     position = _position(stage, held)
+    served = phase_worker_text(stage)
+    if served:
+        held["served_by"] = served  # 083: `phase_workers` names it under this phase's label
     held["position"] = position + "; admission " + held["admission"]
     held["row_position"] = _row_position(position, stage, held, job)
     held["facts"] = _facts(stage, held, observed_at)
@@ -1595,6 +1660,14 @@ def _declared_ending(stage, attempt=None):
     reason = _declared_word(held, "failure_reason", _DECLARED_FAILURE_REASONS)
     if reason is not None:
         said = said + " (" + _DECLARED_FAILURE_REASONS[reason] + ")"
+    # Job 086 (D44): HOW THE PROVIDER EXITED, before its bound, so a turn a signal
+    # ended reads as that; the signal's name is the manager's published failure.
+    exited = _declared_number(held, "provider_status", -256, 65535)
+    if exited:
+        failure = _mapping(stage.get("runtime")).get("provider_failure")
+        # Only the SAME exit's text: a retried attempt's failure never names an earlier one's status.
+        said = said + "; " + (_status_text(failure) if type(failure) is str and failure.startswith("provider exited " + str(exited) + " (")
+                              else "provider exited " + str(exited))
     bound = _declared_number(held, "seconds_bound", 1, MAX_DECLARED_SECONDS)
     if bound is not None:
         source = _declared_word(held, "seconds_bound_source",
@@ -1649,11 +1722,47 @@ def _owner_hold(stage):
                 "model-attribution-faulted", "model-attribution-incomplete", "model-attribution-rerouted",
                 "model-attribution-unqualified-build", "context-label-missing", "context-label-mismatch",
                 "launched-image-refused", "launched-image-missing", "launched-image-invalid", "launched-image-mismatch"):
-        failure = _mapping(stage.get("runtime")).get("provider_failure")
         # Work 02P: a provider that failed its own invocation is shown as that
         # failure, never as an attribution question.
-        return ("provider failure: " + _status_text(failure)) if failure else hold
+        return _provider_failure_text(stage, live=False) or hold
     return None
+
+
+def first_cause_reason(stage):
+    """Job 086 (D44): a stage whose provider failed and whose ending is refused
+    or held, as ONE reason led by that first cause -- what `job status` prints
+    beside its headline -- or "". The one composition; every view reuses it."""
+    lead = _provider_failure_text(stage)
+    refused = outstanding_refusals(stage) if lead else []
+    if not refused:
+        return ""
+    rest = [one[len(lead) + 2:] if one.startswith(lead + "; ") else one for one in refused]
+    return lead + "; " + "; ".join(rest) + _kept_work_text(stage)
+
+
+def _kept_work_text(stage):
+    """Job 086 (D44): where an unable turn's partial work is kept, as "; ..." or ""."""
+    kept = _mapping(_mapping(stage.get("runtime")).get("kept_work"))
+    places = [label + _status_text(kept[key]) for key, label in (("patch", "collected patch "), ("repository", "Baton's commit at HEAD of "))
+              if type(kept.get(key)) is str and kept[key]]
+    return "; partial work kept: " + ", and ".join(places) if places else ""
+
+
+def _provider_failure_text(stage, *, live=True):
+    """Job 086 (D44): this attempt's provider failure as every view shows it, with
+    the instant its provider process ended when the exchange recorded one, or "".
+
+    The attribution owner's published failure first; with `live`, else the
+    exchange's own exit, which a worker publishes the moment its provider ended
+    -- the one first cause there is while nothing has frozen. A RELABEL of an
+    attribution hold passes `live=False`: only the owner's failure replaces it."""
+    exchange = _mapping(stage.get("exchange"))
+    failure = _mapping(stage.get("runtime")).get("provider_failure") or (exchange.get("provider_exit") if live else None)
+    if not failure:
+        return ""
+    ended = _mapping(exchange.get("invocation")).get("ended_at")
+    return ("provider failure: " + _status_text(failure)
+            + (" at " + _status_text(ended) if type(ended) is str and ended else ""))
 
 
 def _acceptable_hold(stage, job=None):
@@ -2209,8 +2318,24 @@ def _provider_deferral(stage, row):
     if (runtime.get("provider_failure") and cause and row.get("act") == "conclude"
             and stage.get("attempt_id") and row.get("attempt_id") == stage.get("attempt_id")
             and row.get("code") in (cause, "attribution/" + cause)):
-        return "provider failure: " + _status_text(runtime["provider_failure"])
+        return _provider_failure_text(stage, live=False)
     return None
+
+
+def _deferral_text(stage, row):
+    """A deferral row's reason as the deferral lines and wait reasons show it.
+
+    Job 086 (D44): THE FIRST CAUSE LEADS. A refused conclude of the attempt whose
+    provider failed says so first, so a later refusal of the same ending (the
+    preparation bound, in the field) never stands in its place."""
+    provider = _provider_deferral(stage, row)
+    if provider:
+        return provider
+    message = _status_text(row.get("message"))
+    if row.get("act") != "conclude" or not stage.get("attempt_id") or row.get("attempt_id") != stage.get("attempt_id"):
+        return message
+    lead = _provider_failure_text(stage)
+    return lead + "; " + message if lead else message
 
 
 def outstanding_refusals(stage):
@@ -2242,10 +2367,15 @@ def outstanding_refusals(stage):
         if row.get("category") == "held" and act == "conclude":
             # 02K: A HELD ENDING IS THE STAGE'S BLOCKER, named as one: the
             # attempt finished and its ending refused to settle, for this
-            # recorded category/code and detail.
+            # recorded category/code and detail. Its sentence keeps this
+            # prefix (`held_ending`); `first_cause_reason` leads it.
             sentences.append("ending held (" + _status_text(row.get("code")) + "): " + text)
             continue
-        sentences.append(_status_text(act) + " refused: " + text)
+        # Job 086 (D44): THE FIRST CAUSE LEADS. A refused conclude of an attempt
+        # whose provider failed says so first, so a later refusal of the same
+        # ending (the preparation bound, in the field) never stands in its place.
+        lead = _provider_failure_text(stage) if act == "conclude" else ""
+        sentences.append((lead + "; " if lead else "") + _status_text(act) + " refused: " + text)
     return sentences
 
 
@@ -2502,7 +2632,7 @@ def deferral_lines(stage):
             if row.get("code") == "unreadable":
                 lines.append("Deferrals unavailable: " + _status_text(row.get("message")))
             continue
-        lines.append("Deferral: " + _status_text(row.get("act")) + ": " + (_provider_deferral(stage, row) or _status_text(row.get("message")))
+        lines.append("Deferral: " + _status_text(row.get("act")) + ": " + _deferral_text(stage, row)
                      + " [attempt " + _status_text(row.get("attempt_id")) + "; episode " + str(row.get("episode")) + "]")
     return lines
 
@@ -2691,6 +2821,18 @@ def preparation_refusal(stage):
             + (": " + _status_text(message) if type(message) is str and message else ""))
 
 
+def _recorded_cause(stage):
+    """08W r2: the current attempt's recorded failure the other reason rules do not word -- its runtime start
+    recorded failed, or the manager's temp-space failure -- as one sentence, or ""."""
+    causes = []
+    if _declared_fact(_diagnostic(stage, stage.get("attempt_id")), "start_failure_recorded") is True:
+        causes.append("runtime start failed")
+    failed = _mapping(stage.get("temp_space_failure"))
+    if failed:
+        causes.append("temp space FAILED (capacity, " + _status_text(failed.get("source")) + "): " + _status_text(failed.get("detail")))
+    return "; ".join(causes)
+
+
 def _reason(stage, state):
     # W386766 R2: an interrupted removal keeps the ordinary account of the attempt and says where it stopped.
     reason, pending = _ordinary_reason(stage, state), _unconfirmed_removal(stage)
@@ -2700,6 +2842,10 @@ def _reason(stage, state):
 def _ordinary_reason(stage, state):
     if state == "correcting":
         return "Recorded correction ending; awaiting successor attempt."
+    if state == UNKNOWN and stage.get("ending_unrecorded") is True:
+        # 08W: a current attempt read exceptional with no failure recorded (`_display_stage`).
+        return ("no failure is recorded: this attempt's ending is not recorded yet (runtime "
+                + _recorded_runtime_word(stage) + ")")
     result = _mapping(stage.get("result"))
     if state == "exceptional" and result.get("reason"):
         return "phase failed: " + _status_text(result["reason"])
@@ -2708,7 +2854,8 @@ def _ordinary_reason(stage, state):
               if stage.get("kind") == "review" and state == "answering" else "")
     hold = _owner_hold(stage)
     if hold:
-        return "held: " + hold + "; " + _hold_action(stage) + ("; " + report if report else "")
+        # Kept work before the action, so a width-truncated row keeps the patch path longest.
+        return "held: " + hold + _kept_work_text(stage) + "; " + _hold_action(stage) + ("; " + report if report else "")
     if report:
         return report
     if stage.get("kind") == "review" and state == "answering" and _declared_fact(
@@ -2731,6 +2878,10 @@ def _ordinary_reason(stage, state):
         return removal_sentence(stage)
     if state == "exceptional" and preparation_refusal(stage) is not None:
         return "failed: " + preparation_refusal(stage) + "; the line is unchanged"
+    if state == "exceptional" and _recorded_cause(stage):
+        # 08W r2: a recorded start or temp-space failure is the reason, and (through `_failure_evidence`) the
+        # same fact that classifies the attempt FAILED.
+        return _recorded_cause(stage)
     if state == "exceptional":
         exchange = stage.get("exchange")
         terminal = exchange.get("terminal") if type(exchange) is dict else None
@@ -2745,7 +2896,7 @@ def _ordinary_reason(stage, state):
         adapter = terminal.get("adapter_failure") if type(terminal) is dict else None
         if fault == "agent" and type(adapter) is dict and adapter.get("component") == "role-adapter" and adapter.get("code") in _STATUS_ADAPTER_CODES:
             detail = "agent fault; " + adapter["code"] + ("" if declared is None else "; " + declared)
-        return "failed: stage ended exceptionally; " + detail
+        return "failed: stage ended exceptionally; " + detail + _kept_work_text(stage)
     if state in OPERATOR_ACTION_STATES:
         return "operator action: changes requested"
     gates = stage.get("gates")
@@ -3081,7 +3232,7 @@ def _facts(stage, held, observed_at):
 
 
 # Job 055: the episode endings that supersede an attempt rather than fail it.
-SUPERSEDED_ENDINGS = ("superseded-by-correction", "owner-started")
+SUPERSEDED_ENDINGS = CORRECTION_ENDINGS + ("owner-started",)
 
 
 def superseded_line(job, attempt):
@@ -3455,15 +3606,24 @@ def run_progress(job):
     # has not ended; running first, then one waiting (on an answer, or held
     # with its attempt). A phase queued or blocked between rounds has no live
     # attempt and is not active: the last finished phase shows instead.
+    # 08V: a current attempt whose episode row records an ending has ended, and is not active either.
     live = [stage for stage in started if stage.get("episode") is not None and stage.get("attempt_id") is not None
-            and stage.get("state") not in TERMINAL_STATES]
-    active = [stage for stage in live if stage.get("state") not in HELD_STATES + ("awaiting-answer", "answered")] or live
+            and stage.get("state") not in TERMINAL_STATES and not any(one.get("ended_state") for one in _rows(stage.get("episodes"))
+                                                                     if one.get("episode") == stage["episode"] and one.get("attempt_id") == stage["attempt_id"])]
+    # 08V: a queued or blocked attempt of a phase that already ended one is between rounds (STACK.md), not active.
+    active = ([stage for stage in live if stage.get("state") not in HELD_STATES + ("awaiting-answer", "answered")]
+              or [stage for stage in live if stage.get("state") not in HELD_STATES or not _ended_episodes(stage)])
     if host.get("managed") and len(active) != 1:
         return _host_progress(host)
     if len(active) > 1:
         return progress_cell("?", "?", _rounds(job))
     if not active:
         active = [stage for stage in started if stage.get("state") in TERMINAL_STATES][-1:]
+    between = not active and sorted((stage for stage in started if _ended_episodes(stage)), key=_last_ended)[-1:]
+    if between:
+        # 08V: between rounds the last finished phase is the last whose attempt ended, numbered by that attempt.
+        ended = _ended_episodes(between[0])[-1].get("episode")
+        return progress_cell(_progress_phase(between[0]), ended if type(ended) is int and ended > 0 else "?", _rounds(job))
     if not active:
         return ""
     stage = active[0]
@@ -3480,6 +3640,31 @@ def run_progress(job):
 
 
 PROGRESS_PHASE_WIDTH = 12
+
+
+def _ended_episodes(stage):
+    """08V: the stage's episode rows that record an ending, in order."""
+    return [one for one in _rows(_mapping(stage).get("episodes")) if one.get("ended_state")]
+
+
+def _last_ended(stage):
+    """08V: when the stage's last recorded ending happened (an unreadable instant sorts first)."""
+    age = observation_age(_ended_episodes(stage)[-1].get("ended_at"), 0.0)
+    return -age if age is not None else -math.inf
+
+
+def open_admitted(phase):
+    """08V: a phase's admitted attempts a correction (or an owner start) has not superseded."""
+    return sum(one["admission"] == "admitted" and one["ending"] not in SUPERSEDED_ENDINGS for one in phase["attempts"])
+
+
+def correction_pending(job):
+    """08V: the reason a Run between a changes-requested verdict and its correction's admission gives."""
+    rounds = _rounds(job)
+    if rounds == 0:
+        # A clarification continuation ends its pair the same way without consuming a review round.
+        return "continuation pending admission"
+    return "correction " + ("round " + str(rounds) + " " if rounds != "?" else "") + "pending admission"
 
 
 def _progress_phase(stage):
@@ -3544,7 +3729,7 @@ def job_view(document, job, *, labels=None, fault_sentence=None, row=None):
     phases = [stage_view(stage, _mapping(document).get("observed_at"), job, fault_sentence=fault_sentence,
                          canonical=_mapping(document).get("canonical") is True)
               for stage in _rows(_mapping(job).get("stages"))]
-    count = sum(phase["attempt_count"] for phase in phases if phase["state"] in _STATUS_STAGE_STATES and phase["state"] not in TERMINAL_STATES)
+    count = sum(open_admitted(phase) for phase in phases if phase["state"] in _STATUS_STAGE_STATES and phase["state"] not in TERMINAL_STATES)
     if _mapping(job.get("cancellation")).get("shutdown") == "complete":
         count = 0
     headline, reason = run_word(document, job, phases, row=row)
@@ -3577,9 +3762,10 @@ def job_view(document, job, *, labels=None, fault_sentence=None, row=None):
     for stage in _rows(job.get("stages")):
         for row in _rows(stage.get("deferral")):
             if row.get("outstanding") is True:
-                wait_reasons.append(_status_text(row.get("act")) + ": " + (_provider_deferral(stage, row) or _status_text(row.get("message"))))
+                wait_reasons.append(_status_text(row.get("act")) + ": " + _deferral_text(stage, row))
     if headline == "WAITING" and not wait_reasons:
-        wait_reasons.append("Waiting for worker capacity")
+        # 08V: the headline's own reason first (a correction pending admission); capacity only when none.
+        wait_reasons.append(reason or "Waiting for worker capacity")
     label = ""
     progress = run_progress(job)
     summary = (progress + (" (? = unknown)" if "?" in progress else "") + "; " if progress else "") + str(count) + " admitted attempt(s) in nonterminal phases" + tier_summary(job)
@@ -3605,7 +3791,7 @@ def job_view(document, job, *, labels=None, fault_sentence=None, row=None):
             "review_verdict": review_verdict(job), "integration": integration_receipt(job),
             "integration_declined": integration_declined(job),
             "recorded_runtimes": sum(stage.get("runtime") is not None for stage in _rows(_mapping(job).get("stages"))),
-            "progress": progress, "tier": tier_cell(job), "summary": summary}
+            "progress": progress, "tier": tier_cell(job), "summary": summary, "workers": phase_workers(phases)}
 
 
 def host_label(host):
@@ -3982,7 +4168,7 @@ def run_word(document, job, phases, *, row=None):
 
     Precedence, strict and per Run, first match wins (`_job_headline` is the ordered chain):
       1. terminal or decision: the Run's final disposition (COMPLETED, DONE, SUPERSEDED, CLOSED, declined,
-         replacement refused), FAILED, CORRECTING, a closed prerequisite (BLOCKED), DECISION, ANSWER
+         replacement refused), FAILED, a correction pending admission (WAITING), a closed prerequisite (BLOCKED), DECISION, ANSWER
          RECORDED, CANCELLED and CANCELLATION REQUESTED. FAILED comes first (DESIGN failure-first rule); a
          pending or held `kind=recovery` decision, and one only the Job row records (`row_decisions`), is
          otherwise DECISION whatever this Run's other phases do; a phase's own owner

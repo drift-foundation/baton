@@ -83,13 +83,11 @@ def _names(destination, old, new):
 
 def _stopped(root):
     """Both supervisors absent or provably gone; anything else refuses."""
-    for name in stack.PROCESSES:
-        held = stack.ownership(stack.read_record(root, name))
-        if held in (stack.LIVE, stack.UNKNOWN):
-            raise UpgradeRefusal(
-                "the " + name + " of this instance is " + held + "; a runtime "
-                "is replaced only under a stopped stack. Stop it first; "
-                "nothing was changed.")
+    for name, held in stack.serving(root)[:1]:
+        raise UpgradeRefusal(
+            "the " + name + " of this instance is " + held + "; a runtime "
+            "is replaced only under a stopped stack. Stop it first; "
+            "nothing was changed.")
 
 
 def unresolved(status, *, worker_id=None, inert=None):

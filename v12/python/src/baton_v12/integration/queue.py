@@ -51,6 +51,7 @@ from ..records import read_rows
 import json
 
 from ..contracts import ContractRefusal, digest
+from ..contracts.errors import refuse_schema as _refuse
 from ..contracts.errors import name_value
 from ..worker_manager import boundaries
 from ..worker_manager.store import revive_refusal
@@ -200,10 +201,6 @@ ELIGIBILITY_MEMBERS = (
     "checkpoint_id", "verdict_id", "checkpoint_digest", "proposal_id",
     "candidate_digest", "result_id", "result_digest", "profile_kind",
     "expected_target_revision", "path_set_digest", "scope_digest")
-
-
-def _refuse(message, *, category="integrity", code="schema", durable=False):
-    raise ContractRefusal(category, code, message, durable=durable)
 
 
 def _denied(message):

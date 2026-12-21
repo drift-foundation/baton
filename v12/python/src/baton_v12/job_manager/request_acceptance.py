@@ -9,15 +9,12 @@ from ..records import read_rows
 import json
 
 from ..contracts import ContractRefusal, digest
+from ..contracts.errors import refuse as _refuse
 from .store import job_signature
 
 ACCEPT = "admission.request-accepted"
 STATUS = "admission.request-status"
 BIND = "admission.document-bound"
-
-
-def _refuse(message):
-    raise ContractRefusal("refused", "precondition", message)
 
 
 def _result(store, operation):

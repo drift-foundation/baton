@@ -136,9 +136,10 @@ def _event(core, project_uuid, operation_id, receipt):
 
 
 def work_project(core, work_id):
-    if core._store.get("SELECT name FROM sqlite_master WHERE type='table' AND name='work_project'") is None:
+    # 08B: through `read_rows`, so the detached status snapshot (`read_snapshot`) answers it too.
+    if read_rows(core._store._db, 'sqlite_master', columns=('name',), equal=(('type', 'table'), ('name', 'work_project'),)).fetchone() is None:
         return None
-    row = core._store.get("SELECT receipt FROM work_project WHERE work_id=?", work_id)
+    row = read_rows(core._store._db, 'work_project', columns=('receipt',), equal=(('work_id', work_id),)).fetchone()
     if row is not None:
         return json.loads(row["receipt"])
     from .capture import work_capture

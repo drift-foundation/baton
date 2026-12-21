@@ -57,9 +57,11 @@ unchanged comparison it always made.
 
 import json
 
-from baton_v12.contracts import ContractRefusal, digest, digest_of_bytes
-from baton_v12.contracts.errors import name_value
+from baton_v12.contracts import digest, digest_of_bytes
+from baton_v12.contracts.errors import name_value, refuse_schema as _refuse
 from baton_v12.contracts.manifest import check_manifest_structure
+from baton_v12.job_manager.documents import MAX_JOBS
+from baton_v12.job_manager.templates import ACCEPTANCE_LIMIT, MAX_ACCEPTANCE, MAX_STATEMENT
 
 __all__ = ["CONTRACT_MEDIA_TYPE", "MAX_INSTRUCTIONS", "SELECTION_MEMBERS",
            "SELECTION_OPTIONAL", "OPTIONAL_SUBSTITUTED",
@@ -85,12 +87,12 @@ CONTRACT_MEDIA_TYPE = "application/json"
 # bounds the WHOLE document at its own ceiling and refuses past it; this is the
 # narrower bound on the one member composed here, so an over-long statement is
 # refused where it is written rather than as a document width somebody has to
-# work backwards from.
-MAX_INSTRUCTIONS = 16384
-
-
-def _refuse(message, *, category="integrity", code="schema"):
-    raise ContractRefusal(category, code, message)
+# work backwards from. 08B: sized so every request `templates` admits composes:
+# the statement and every criterion at their bounds in any UTF-8 (4 bytes a
+# character), both scopes at `documents.MAX_JOBS` paths of PATH_MAX bytes, and
+# 16 KiB of headings; 784 KiB, under `single_worker.MAX_TASK_BYTES` (1 MiB).
+PATH_MAX = 4096
+MAX_INSTRUCTIONS = 4 * (MAX_STATEMENT + MAX_ACCEPTANCE * ACCEPTANCE_LIMIT) + 2 * MAX_JOBS * PATH_MAX + 16384
 
 
 # What a selection must name for this composition. CLOSED. It is deliberately
@@ -208,7 +210,7 @@ def instructions_for(selection):
                 f"criteria are bounded individually and their rendering is "
                 f"bounded here, so a document nobody could deliver is "
                 f"refused where it is composed",
-                category="refused", code="limit")
+                code="limit")
     return rendered
 
 

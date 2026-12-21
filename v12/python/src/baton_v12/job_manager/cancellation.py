@@ -28,8 +28,8 @@ from ..records import read_rows
 import json
 from datetime import datetime, timezone
 
-from ..contracts import ContractRefusal, digest
-from ..contracts.errors import name_value
+from ..contracts import digest
+from ..contracts.errors import name_value, refuse as _refuse
 from ..worker_manager import boundaries
 from . import documents, episodes, submission
 from .store import job_signature
@@ -93,10 +93,6 @@ SHUTDOWN_STATES = ("complete", "within-bound", "unresolved", "unknown-time")
 _FAILED_OUTCOMES = frozenset(("stop-failed", "engine-unavailable",
                               "fenced-not-ordered"))
 _CEASED_CLEANUP = frozenset(("complete", "retained"))
-
-
-def _refuse(message, *, category="refused", code="precondition"):
-    raise ContractRefusal(category, code, message)
 
 
 def request_operation_id(job_id):
@@ -480,6 +476,14 @@ def held_unable_selected(jobs, control, stage, role, disposition):
         if account and account["outcome"] == "held":
             return account
     return None
+
+
+def selected_stage_attempt(jobs, stage):
+    """Job 086 (D44): whether the Job's OPERATOR cancellation selected this
+    stage's exact live attempt (`selected_attempt` over its own fence)."""
+    if not stage.get("job_id"):
+        return False
+    return selected_attempt(fence_of(jobs, stage["job_id"]), stage["stage_id"], stage["episode"], stage["attempt_id"])
 
 
 def selected_attempt(fence, stage_id, episode, attempt_id):

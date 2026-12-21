@@ -199,6 +199,30 @@ def installed(destination):
         return None
 
 
+def team_notice(document):
+    """08D (finding D51; review r1 #3, #10): THE ONE SENTENCE an instance whose team name names another installation
+    is opened with, or None. While the name names this instance's recorded predecessor (`team_predecessor`) it
+    awaits its `job load`, which moves the name here; naming any other installation, it is RETIRED, and the live
+    instance is named, the team name first, with its own status command (07R `lifecycle`)."""
+    from tools import instance_name
+    team = document.get("team")
+    if not team:
+        return None
+    at, named = instance_name.team_target(document["destination"], team)
+    if named is None or os.path.basename(named) == instance_name.beside(document["destination"])[1]:
+        return None
+    if os.path.basename(named) == document.get("team_predecessor"):
+        return ("awaiting load: the team name " + team + " still names " + named + "; `job load` on this instance "
+                "moves it here once that instance is stopped")
+    places = layout(os.path.join(at, instance_name.HOME))
+    live = installed(places["destination"])
+    said = ("retired: the team name " + team + " names the live instance " + at + " (" + named + "); this instance "
+            "is kept as it was")
+    if live is None:
+        return said
+    return said + ". Its status: " + lifecycle(places, "status", channel(live), live.get("identity"))
+
+
 def has_justfile(channel_name):
     """07R (review r1): THE ONE CHANNEL DECISION of what an installed instance is operated with. A release instance
     has no justfile and is run by its installed command alone (its operator needs no `just`); a dev instance
@@ -241,10 +265,14 @@ def lifecycle(places, verb, channel_name, identity=None, selector=None):
 
 
 def emit(destination, *, authority_uuid, identity, runtime, now=None,
-         channel=DEFAULT_CHANNEL):
-    """The document every lifecycle command will be given."""
+         channel=DEFAULT_CHANNEL, team=None, team_predecessor=None):
+    """The document every lifecycle command will be given. 08D: `team`, the team name (`bootstrap --team`), and
+    `team_predecessor`, the team's instance before this one (`instance_name.predecessor`), are recorded only when
+    given."""
     places = layout(destination)
     return {
+        **({"team": team} if team else {}),
+        **({"team_predecessor": team_predecessor} if team and team_predecessor else {}),
         "channel": channel,
         "schema": SCHEMA,
         "destination": places["destination"],
@@ -299,6 +327,15 @@ def malformed(document, place):
         return (str(place) + " names channel " + repr(document["channel"])
                 + "; a channel is one of " + ", ".join(CHANNELS) + ". No command reads this file until it names one, the "
                 "command that records a channel included: edit " + str(place) + " and set \"channel\" to one of them")
+    if "team" in document:
+        from tools import instance_name
+        if not instance_name.project_name(document["team"]):
+            return (str(place) + " names team " + repr(document["team"]) + "; a team name follows the project-name "
+                    "rule. No command reads this file until it names one or none: edit " + str(place))
+        if "team_predecessor" in document and not instance_name.directory_name(document["team_predecessor"]):
+            return (str(place) + " names team_predecessor " + repr(document["team_predecessor"]) + "; it is the "
+                    "name of an instance directory beside this one. No command reads this file until it names one "
+                    "or none: edit " + str(place))
     runtime = document["runtime"]
     if type(runtime) is not dict or type(runtime.get("digest")) is not str \
             or type(runtime.get("files")) is not int or runtime["files"] < 1:

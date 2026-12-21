@@ -1021,13 +1021,9 @@ def _moment():
 
 def _publish(path, document):
     """Atomically, because an interrupted write must not become the outcome."""
+    from baton_v12 import durable
     body = json.dumps(document, indent=2, sort_keys=True) + "\n"
-    temporary = path + ".partial"
-    with open(temporary, "w", encoding="utf-8") as handle:
-        handle.write(body)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, path)
+    durable.replace(path, body.encode("utf-8"), mode=0o666)
     return document
 
 

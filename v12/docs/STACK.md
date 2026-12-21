@@ -35,8 +35,9 @@ as the first operand: `run add-phase|start-phase|finish-phase|settle-attempt|wit
 `run publication-inspect|decide|status`, `run settlement-preview|settlement-remove R` and
 `run settle-stopped|settlement-status [R]`, plus `run recovery-item|recovery-decide`,
 `run credential-recovery-withdraw` and `run review-uncertainty-items` with their
-existing selectors; replacement is `job replace-run J --expect-run R`, and a
-fresh attempt keeps all its operands as `run fresh-attempt R`. The 045 host verbs
+existing selectors; replacement is `job replace-run J --expect-run R` (same
+text, acceptance and source; new text or a newer base is a new Job, see "Redo
+work in a new Job"), and a fresh attempt keeps all its operands as `run fresh-attempt R`. The 045 host verbs
 are `job open-host-run J` and `run add-host-phase|start-host-phase|note-host-phase|finish-host-phase R`;
 an unadmitted replacement is withdrawn with `job withdraw-replacement J --expect-run R`.
 Instance lifecycle is `instance start|stop|publish|repository|upgrade-runtime|bootstrap`
@@ -242,7 +243,7 @@ A Job READY FOR INTEGRATION has an accepted candidate; status, the TUI and
 Job's records (the accepted review verdict and the line repository its
 checkpoint record names, opened only as Baton's own line repository), creates
 `<file>` new with mode 0600 holding exactly `git diff --binary <base> <head>`
-(Git's defaults), and prints the base, head, author, trailers, the changed
+(Git's defaults), and prints the base, head, tree, author, trailers, the changed
 paths (checked against the retained path set) and the file's sha256; `--json`
 prints one document instead. Git runs with its working directory and work tree
 pinned to the line repository, so nothing in the caller's directory changes the
@@ -2087,8 +2088,9 @@ next tier (`job cancel J --run R`, then `job replace-run J … --tier N`); a rev
 is always of at least the reviewed attempt's tier, and an instance with no
 such reviewer shows the Run as DECISION naming `pool add-worker`. `--fit KIND`
 records a Job's task kind (shown, not yet used). The index's TIER column shows
-a Run's start tier, `→` its current tier when that changed, and the
-`model@level` its latest implementation attempt ran.
+only the Job's tier number (tiers are per Job; owner 2026-12-20, Job 083); the
+Job detail lists, per phase (implementation, review, ...), the worker that
+served it: provider and `model@level`.
 
 Every provider worker names its model and its reasoning level (`pool add-worker
 … --model MODEL --reasoning-level LEVEL`; owner ruling 2026-12-18, Job 06D).
@@ -2111,8 +2113,8 @@ the overlay entry that places it, and a pool whose implementation workers are
 catalogued but none tiered, or none at the start tier, is not ready
 to schedule (a Run there holds DECISION with the same fix). A phase in which
 no eligible worker runs a catalogued model still runs, and says so: status,
-the Job detail and the TIER column show "untiered: tier selection not
-applied" with the `pool check`, overlay and `pool refresh` steps that end it;
+the Job detail shows "untiered: tier selection not
+applied" (the TIER column: `untiered`) with the `pool check`, overlay and `pool refresh` steps that end it;
 later phases decide again and never fall to an untiered worker or tier 0.
 `run reassign-worker` and the reassignment a recovery names take only a
 worker the Run's tier can keep; while a re-tiering (a design tier, a new
@@ -2120,8 +2122,7 @@ catalog version) is pending, that is a worker of the tier the next attempt moves
 overlay places a formerly unknown model, the phase's next attempt is a fresh
 tier choice: the worker bound while nothing could be tiered does not keep the
 role by stickiness. Earlier untiered attempts stay visible beside the Run's
-tier (`+untiered` in the TIER column, the attempts and phases in the Job
-detail).
+tier (the attempts and phases in the Job detail).
 
 A `--tier` on `job create`, `job revise` or `job replace-run` is recorded
 against the instance's current catalog. After an overlay edit run `pool
@@ -2145,7 +2146,7 @@ the command as first given, or use a fresh `--request-id`.
 
 Every tier a Run records names the catalog version it was recorded under; a
 record without one is from an earlier release's four-tier catalog (version 1, 1 cheap ..
-4 premium). Status and the TIER column mark such tiers `(catalog v1)` / `(v1)`,
+4 premium). Status and the Job detail mark such tiers `(catalog v1)`,
 and a Run continuing on the new catalog restarts at the start tier. Tiers of
 two catalog versions are never compared: a `--tier` or design tier named under
 the old catalog is ignored (name it again with `job revise J --tier N`); `--tier`
@@ -2281,17 +2282,44 @@ A Run **HOLDS for the owner** instead of re-dispatching the implementer when:
   It holds immediately, before any review is dispatched on it.
 
 The hold is a durable record in the Run store. Status and the TUI show the Job
-as DECISION with the reason, the rounds used and the allowance, the last
-verdict and its retained findings locator, and these exits:
+as DECISION with the message `Correction HOLD: <why>; rounds used U of A
+(<origin>); last verdict …; findings …; continue one round, revise the
+direction, or cancel`, and these three exits, each printed as its own exact
+command (never chained):
 
 ```sh
-# continue: exactly one more owner-directed implementation round (and its review)
-baton-v12-stack run start-phase <run-uuid> --instance <instance> --phase implementation --request-id <fresh-uuid> --body <guidance>
-# revise the direction first (a ruling schedules nothing; continue as above)
+# continue one round: exactly one more owner-directed round of the held producer stage (and its review)
+baton-v12-stack run start-phase <run-uuid> --instance <instance> --phase <held-producer-stage> --request-id <fresh-uuid> --body <guidance>
+# revise the direction first (a ruling schedules nothing; then continue as above)
 baton-v12-stack run thread ruling <run-uuid> --instance <instance> --body <revised-direction> --request-id <fresh-uuid>
-# or end the Run
-baton-v12-stack job cancel <job> --instance <instance> --reason <reason>
+# or cancel: end the Run
+baton-v12-stack job cancel <job> --run <run-uuid> --instance <instance> --reason <reason>
 ```
+
+`<held-producer-stage>` is the stage the hold record binds (the template's
+producer, `implementation` in `implementation-review`); the printed command
+names it from the record, never a fixed stage name. The allowance `A` is the
+Run's control profile's `correction_rounds`, else the deployment's
+`correction_rounds` install input (default 5), as described above; `<origin>`
+says which.
+
+Every reader names the same hold and exits (08W):
+
+- `status`, the TUI and `job status J` (`runs[].reason`, which also carries
+  each exit as `<label>: <command>`);
+- `job decisions J`: `owner_action` is `correction-hold`, `due` is the hold's
+  message with its commands, and `run.correction_hold` carries the rounds, the
+  allowance, its origin and the exits as argv data;
+- `job candidate J --diff F` refuses while the hold waits for the owner,
+  naming the hold and its three exits. It never advises cancelling and
+  replacing the Run, which would discard the reviewed rounds.
+
+To read what the held Run produced before choosing, `job candidate J --draft
+--diff F` writes the Run's latest **unaccepted** candidate (its line's current
+frozen checkpoint) to the new file `F`, read-only: nothing is recorded, the
+output is labelled `DRAFT -- NOT ACCEPTED, NOT IMPORTABLE`, and
+`job record-integration` still refuses it. Only an accepted candidate
+(READY FOR INTEGRATION, `job candidate J --diff F`) is importable.
 
 An owner Start spends no automatic round, so if its candidate is rejected
 again the Run holds again: each continue admits exactly one round. A verdict
@@ -2314,6 +2342,32 @@ Job, with the same objective and acceptance, is requested with
 --request-id <fresh UUID> --reason …`;
 the Job keeps its display ID, name and history, and the earlier Run stays
 listed in the Job's detail. Closing the Job is a separate owner disposition.
+
+### Redo work in a new Job
+
+`job replace-run` is only for the same text, acceptance and source (DESIGN
+JR-2), and `job schedule` starts only a Job that has never had a Run: a
+cancelled Job is listed PARKED, but it had a Run, so `job schedule` refuses
+it. To redo work with a new objective, new acceptance or a newer base after a
+cancelled or failed Run, create a new Job whose objective says `supersedes <old
+id>` and finish the old Job naming it (owner ruling 2026-12-20, finding D46).
+That is the supported path, not a workaround:
+
+```sh
+baton-v12-stack job create --instance <instance.json> --title <title> --objective '<objective> (supersedes <J>)' --request-id <new-uuid>
+baton-v12-stack job finish <J> --instance <instance.json> --message 'Superseded by <new Job>'
+```
+
+then schedule the new Job. `job finish` needs every Run of the old Job
+terminal (see the closure rule above). With a message and no delivering
+commit it closes the old Job satisfied-elsewhere, shown SATISFIED with the
+message as its reason although that Job delivered nothing, so the message names
+the new Job. A `job schedule` of a Job that already has a Run, and a `job
+replace-run` naming new text, acceptance, scope or source (`--objective`,
+`--acceptance`, `--source-commit`, ...), are refused with these commands as
+exits on the same instance; the `job schedule` refusal also names `job
+replace-run` of the Job's current Run for a same-text rerun. A brief of up to 32 KiB is the objective itself; a longer one belongs in a committed repository file
+the objective names ([write a Job](effective_baton/write-a-job.md)).
 
 To abandon the Run, the existing owner cancellation is sufficient:
 

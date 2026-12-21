@@ -49,7 +49,7 @@ import os
 import stat
 from pathlib import Path
 from urllib.parse import quote
-from .. import worker_response
+from .. import durable, worker_response
 
 from ..contracts import (ContractRefusal, check_manifest_structure,
                          check_no_durable_secret, digest, own)
@@ -359,7 +359,7 @@ def _cleared(into):
 # agree -- including its instant, which a re-derivation would move.
 _COMMITTED = "sealed.json"
 
-# THE NAME THE BYTES ARE WRITTEN UNDER BEFORE THEY ARE THE ANSWER.
+# THE BYTES ARE WRITTEN UNDER A STAGING NAME BEFORE THEY ARE THE ANSWER.
 #
 # Third review [P1]: publishing LAST is not publishing ATOMICALLY. `open` on
 # the final name creates or truncates it before a single byte of the answer is
@@ -367,12 +367,9 @@ _COMMITTED = "sealed.json"
 # empty -- and replay, which reads existence as settlement, handed those zero
 # bytes to a JSON decoder and raised a fault that is not a refusal.
 #
-# A FIXED private name rather than a unique one, deliberately. `os.replace` is
-# atomic within one directory, so the final name only ever holds bytes that
-# were complete before the rename; and a leftover from a stopped writer is
-# truncated by the next `open`, so this cannot accumulate the litter a
-# per-attempt unique name would.
-_COMMITTING = ".sealed.json.committing"
+# 08E: the staging name is `baton_v12.durable`'s UNIQUE one (a fixed name let
+# two overlapping writers publish one another's partial bytes); only a process
+# death strands one, and `durable.is_staging` names it.
 
 # Every member of the sealed body that BINDS it to one freeze request, and the
 # side each is compared against. Written as a table because the rule is "all of
@@ -460,16 +457,11 @@ def _commit(custody, body):
     already whole.
     """
     os.makedirs(custody, exist_ok=True)
-    staged = os.path.join(custody, _COMMITTING)
-    with open(staged, "wb") as writing:
-        writing.write(json.dumps(body, sort_keys=True,
-                                 ensure_ascii=False).encode("utf-8"))
-        writing.flush()
-        # THE RENAME IS ATOMIC AGAINST OTHER READERS; this is what makes it
-        # atomic against a HOST that stops. Without it the directory entry can
-        # reach the device before the content it names.
-        os.fsync(writing.fileno())
-    os.replace(staged, os.path.join(custody, _COMMITTED))
+    # THE RENAME IS ATOMIC AGAINST OTHER READERS; the file and directory syncs
+    # in `durable.replace` are what make it atomic against a HOST that stops.
+    durable.replace(os.path.join(custody, _COMMITTED),
+                    json.dumps(body, sort_keys=True, ensure_ascii=False).encode("utf-8"),
+                    mode=0o666)
     return body
 
 
@@ -732,25 +724,14 @@ def _response_evidence(room, custody, attempt, metadata, *, require_integration=
     # lets an interrupted freeze reuse the same immutable file on retry.
     root = Path(custody) / ".worker-response"
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    import tempfile
     for index, (name, content_hash) in enumerate(measured.items()):
         place = root / content_hash[7:]
-        with tempfile.NamedTemporaryFile(dir=root, delete=False) as staged:
-            try:
-                staged.write(files[name])
-                staged.flush()
-                os.fsync(staged.fileno())
-                os.fchmod(staged.fileno(), 0o400)
-                os.replace(staged.name, place)
-            finally:
-                Path(staged.name).unlink(missing_ok=True)
+        durable.replace(place, files[name], mode=0o600, exact_mode=0o400)
         evidence.append({"purpose": "manifest" if name == worker_response.NAME else "bundle",
                          "artifact": {"artifact_id": f"{attempt}:response-{index}",
                                       "media_type": "application/json" if name == worker_response.NAME else "application/octet-stream",
                                       "bytes": len(files[name]), "content_digest": content_hash,
                                       "locator": "file://" + quote(str(place))}})
-    with worker_response.opened(root, os.O_RDONLY | os.O_DIRECTORY) as directory:
-        os.fsync(directory)
     return evidence
 
 

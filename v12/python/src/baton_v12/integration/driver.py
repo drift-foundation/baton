@@ -15,6 +15,7 @@ import re
 
 from ..authority.errors import Refusal as AuthorityRefusal
 from ..contracts import ContractRefusal, check_no_durable_secret, digest
+from ..contracts.errors import refuse_schema as _refuse
 from ..contracts.errors import name_value
 from ..worker_manager import boundaries
 from ..worker_manager.attempts import assignment_of
@@ -100,10 +101,6 @@ MAX_TRANSPORT = 128
 # would couple two packages that have no other business together.
 _OBJECT_NAMESPACES = {40: "sha1", 64: "sha256"}
 _OBJECT_NAME = re.compile(r"\A[0-9a-f]+\Z")
-
-
-def _refuse(message, *, category="integrity", code="schema"):
-    raise ContractRefusal(category, code, message)
 
 
 def _authority(action, what, operands=None):

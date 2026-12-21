@@ -83,8 +83,12 @@ class Replacement(unittest.TestCase):
         operands = self.operands()
         changed = copy.deepcopy(operands)
         changed['resolution']['acceptance'] = ['Different success criteria']
-        with self.assertRaisesRegex(ContractRefusal, 'acceptance'):
+        with self.assertRaisesRegex(ContractRefusal, 'acceptance') as caught:
             self.accept(changed)
+        # 085 (D46): the refusal names the supported path, a new Job that supersedes this one.
+        said = str(caught.exception)
+        from baton_v12.job_manager import job_words
+        self.assertIn(job_words.SUCCESSOR, said)
         self.assertEqual(run_replacement.reservations(self.store._connection), [])
         receipt = self.accept(operands)
         for key, value in [('reason', 'Changed'), ('expect_revision', 2), ('retained', None)]:

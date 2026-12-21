@@ -415,9 +415,19 @@ PROFILE_MEMBERS = ("profile_name", "profile_digest")
 # and the criteria are the only free text here, and free text with no bound is
 # an unbounded durable write from one call -- the rule `documents.MAX_JOBS`
 # states, applied to the members that are words rather than identities.
-MAX_STATEMENT = 4096
+# 08B (owner 2026-12-20): 32 KiB, so a team's full brief travels in the Job
+# itself; the same bound holds at capture, revise, load and every request.
+MAX_STATEMENT = 32768
 MAX_ACCEPTANCE = 32
 ACCEPTANCE_LIMIT = 1024
+# 085 (Drift request 2026-12-20): the one advice every over-limit refusal of a Job's text gives. A bound is reached
+# by a brief, not a requirement, so the exit is a pointer rather than more or longer criteria. 08B (owner
+# 2026-12-20): the objective holds the whole brief up to MAX_STATEMENT; only a longer one goes to a file.
+BRIEF_IN_REPOSITORY = (f"keep each acceptance criterion to one line and put the detail in the objective, which holds "
+                       f"a whole brief of up to {MAX_STATEMENT} characters (32 KiB); a longer brief goes into a file in "
+                       f"the project repository that the objective names: commit it and run `instance repository "
+                       f"update` before creating the Job, since the worker sees only the Job's source commit "
+                       f"(docs/effective_baton/write-a-job.md)")
 
 CONFIGURATION_MEMBERS = ("schema", "profiles")
 # A deployment that names no default means this build's; naming one is how a
@@ -1037,6 +1047,21 @@ def _profile(kind, entry):
                                               "a requested profile digest")}
 
 
+def statement_over(length, what="a task statement"):
+    """08B: the one refusal text for a statement or Job objective over `MAX_STATEMENT`. A request id
+    (and a retained request file) is bound to its operands, so the shortened text is a NEW request."""
+    return (f"{what} is at most {MAX_STATEMENT} characters and this is {length}; "
+            f"shorten it to {MAX_STATEMENT} characters or fewer and run the command again with a new "
+            f"request id (and a new --request-file where the command takes one); {BRIEF_IN_REPOSITORY}")
+
+
+def check_statement(statement):
+    """08B: a task statement within `MAX_STATEMENT`, refused before anything retains it."""
+    if len(statement) > MAX_STATEMENT:
+        _refuse(statement_over(len(statement)))
+    return statement
+
+
 def _task(entry):
     taken = boundaries.document(entry, "a job template request's task",
                                 required=TASK_MEMBERS,
@@ -1048,12 +1073,7 @@ def _task(entry):
     # assignment of that same Work, so a Job whose stages named two Works
     # would parse and never attach.
     work_id = boundaries.text(taken["work_id"], "the Work a Job runs under")
-    statement = boundaries.text(taken["statement"], "a task statement")
-    if len(statement) > MAX_STATEMENT:
-        _refuse(f"a task statement is at most {MAX_STATEMENT} characters and "
-                f"this is {len(statement)}; the authoritative statement is "
-                f"the Work's own dossier and this is the request's record of "
-                f"what was asked, not a second place to keep it")
+    statement = check_statement(boundaries.text(taken["statement"], "a task statement"))
     return {"job_id": job_id, "work_id": work_id,
             "submission_id": (boundaries.identity(taken["submission_id"],
                                                   "a submission id")
@@ -1153,13 +1173,15 @@ def _acceptance(value):
                 f"which is the stage this template's second role is")
     if len(value) > MAX_ACCEPTANCE:
         _refuse(f"a job template request states {len(value)} acceptance "
-                f"criteria and this build admits {MAX_ACCEPTANCE}")
+                f"criteria and this build admits {MAX_ACCEPTANCE}; "
+                f"{BRIEF_IN_REPOSITORY}")
     held = []
     for one in value:
         criterion = boundaries.text(one, "an acceptance criterion")
         if len(criterion) > ACCEPTANCE_LIMIT:
             _refuse(f"an acceptance criterion is at most {ACCEPTANCE_LIMIT} "
-                    f"characters and this is {len(criterion)}")
+                    f"characters and this is {len(criterion)}; "
+                    f"{BRIEF_IN_REPOSITORY}")
         held.append(criterion)
     if len(set(held)) != len(held):
         _refuse("a job template request states one acceptance criterion more "

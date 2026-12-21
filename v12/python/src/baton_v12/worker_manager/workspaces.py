@@ -53,6 +53,7 @@ from ..records import read_rows
 import contextlib
 import errno
 import fcntl
+import functools
 import json
 import os
 import re
@@ -67,7 +68,8 @@ from types import MappingProxyType
 # neither one a manager that receives an already staged directory performs.
 from ..contracts import (ContractRefusal, canonical_bytes, check_input_pair,
                         digest, digest_of_bytes)
-from ..contracts.errors import label_of, name_value, path_value
+from ..contracts.errors import label_of, name_value, path_value, refuse_schema
+from .. import durable
 from . import boundaries
 
 # S_IFMT and S_IFREG, written out. The `stat` module is not on this package's
@@ -1429,15 +1431,9 @@ def _claim_workspace_authority(store, place):
     body = canonical_bytes({"schema": WORKSPACE_AUTHORITY_SCHEMA,
                             "control_store": mine})
     # WRITTEN THEN RENAMED, so a reader never sees half a claim.
-    pending = _authority_marker(place) + ".pending"
     try:
-        with open(pending, "wb") as writing:
-            writing.write(body)
-        os.chmod(pending, 0o600)
-        os.replace(pending, _authority_marker(place))
+        durable.replace(_authority_marker(place), body, mode=0o600, exact_mode=0o600)
     except OSError as fault:
-        with contextlib.suppress(OSError):
-            os.unlink(pending)
         _refuse(f"the workspace authority marker could not be written in "
                 f"{name_value(place)}: {fault.strerror or fault!r}")
     return mine
@@ -3969,6 +3965,20 @@ def admit_preparation(control, assignment_id, what, execution=None,
                                       mine=execution)
         if refusal is not None:
             raise refusal
+        # Job 086 (D44): AN ACT THAT STILL HOLDS ITS OWN WINDOW OVER A COMPLETED
+        # PREPARATION REUSES IT. The completion closes every window of this attempt
+        # (`standing_preparation`), so the branch above never sees the holder's own,
+        # and a fresh ordinal here was the same closed window under a new number.
+        # Field (Drift Job 003): a refused conclude re-entered every tick, spent one
+        # ordinal per tick and reached `_MOST_PREPARATIONS`, whose refusal then hid
+        # the real cause. Every exclusion above has still been asked; only the
+        # holder's own capability -- this store's mint, for this attempt -- continues.
+        if type(holding) is PreparationOwnership \
+                and _minted_here(control, holding) \
+                and holding.attempt == assignment_id \
+                and preparation_completed(control, assignment_id) is not None:
+            connection.execute("COMMIT")
+            return holding
         ordinal = 1
         while control.operation_record(
                 _preparing_id(assignment_id, ordinal)) is not None:
@@ -5268,8 +5278,7 @@ def _assignment_identity(assignment_id):
     return assignment_id
 
 
-def _refuse(message, code="path"):
-    raise ContractRefusal("integrity", code, message)
+_refuse = functools.partial(refuse_schema, code="path")
 
 
 def _denied(message):
@@ -6753,7 +6762,6 @@ def _write_read_only(place, payload, name):
     bind mounted read-only protects the container's view; it does not protect
     the host copy from this manager's own later mistake.
     """
-    staged = place + ".composing"
     # CREATED UNREADABLE AND NO-FOLLOW, then made evidence on the DESCRIPTOR.
     #
     # W33935, and it is the second time this exact defect has been corrected in
@@ -6770,23 +6778,11 @@ def _write_read_only(place, payload, name):
     # second `chmod` by name -- the name could be something else by then and
     # the descriptor cannot be.  It runs after the last byte, so the document
     # becomes readable exactly when it becomes complete.
-    handle = os.open(staged,
-                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                     0o000)
     try:
-        written = 0
-        while written < len(payload):
-            moved = os.write(handle, payload[written:])
-            if moved <= 0:
-                _refuse(f"the manager's {name_value(name)} could not be "
-                        f"written whole", code="limit")
-            written += moved
-        os.fsync(handle)
-        os.fchmod(handle, READ_ONLY_FILE)
-    finally:
-        os.close(handle)
-    os.replace(staged, place)
-    return place
+        return durable.replace(place, payload, mode=0o000, exact_mode=READ_ONLY_FILE)
+    except durable.NoProgress:
+        _refuse(f"the manager's {name_value(name)} could not be "
+                f"written whole", code="limit")
 
 
 def discard_workspace(storage, assignment_id, *, control):

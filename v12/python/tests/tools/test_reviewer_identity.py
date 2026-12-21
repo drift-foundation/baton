@@ -193,7 +193,8 @@ class ReviewerChoice(scheduling.PoolCase):
     def test_the_allocated_workers_configured_identity_is_recorded_with_its_generation(self):
         review = self.prepare(self.REVIEWERS)
         allocation = scheduler.reserve(self.jobs, review)
-        self.assertEqual(scheduler.worker_identity_of(self.jobs, allocation), self.REVIEWERS["review-codex"][1])
+        # 083: with the worker's provider, so a phase's detail names it.
+        self.assertEqual(scheduler.worker_identity_of(self.jobs, allocation), dict(self.REVIEWERS["review-codex"][1], provider="codex"))
         self.assertIsNone(scheduler.worker_identity_of(self.jobs, None))
 
 
@@ -472,9 +473,44 @@ class AttemptIdentity(unittest.TestCase):
         from baton_v12.worker_manager import model_attribution
         matched = {"outcome": "matched", "attribution": {"contributors": ["gpt-6-astra"]}}
         self.assertEqual(model_attribution.reported_identity(matched), {"confirmation": "reported", "reported": ["gpt-6-astra"]})
-        for account in (None, {"outcome": "held", "attribution": {"contributors": ["gpt-6-astra"]}},
+        for account in ({"outcome": "held", "attribution": {"contributors": ["gpt-6-astra"]}},
                         {"outcome": "matched", "attribution": {"contributors": []}}):
             self.assertEqual(model_attribution.reported_identity(account), {"confirmation": "unconfirmed"})
+        # 08A (PushCoin D50, review r1): no frozen assessment yet is the producer's pending text for the attempt's
+        # record, not unconfirmed; an attempt that started with no provider selection is unconfirmed.
+        cases = [(None, "not-started"), ({"execution_runtime": "start-requested", "output": "open"}, "not-started"),
+                 ({"execution_runtime": "running", "output": "open"}, "running"),
+                 ({"execution_runtime": "running", "output": "frozen"}, "handed-in"),
+                 ({"execution_runtime": "destroyed", "output": "sealed"}, "handed-in"),
+                 ({"execution_runtime": "destroyed", "output": "open"}, "ended"),
+                 ({"execution_runtime": "uncertain", "output": "discarded"}, "ended")]
+        for row, state in cases:
+            confirmation, text = model_attribution.AWAITING[state]
+            self.assertEqual(model_attribution.reported_identity(None, row), {"confirmation": confirmation, "text": text}, row)
+        self.assertEqual(model_attribution.AWAITING["ended"][0], "unconfirmed")
+        self.assertEqual(model_attribution.reported_identity(None, {"execution_runtime": "running", "output": "open"},
+                                                             selected=False), {"confirmation": "unconfirmed"})
+        self.assertEqual(model_attribution.reported_identity(None, None, selected=False)["confirmation"], "pending")
+
+    def test_08A_the_identity_line_prints_the_producers_pending_text_carried_in_the_document(self):
+        """08A (D50, review r1 items 5, 7): an allocated worker with no attempt runtime yet is pending (the provider
+        has not started), not unconfirmed; the reader prints the `text` the document carries and spells none."""
+        from baton_v12.job_manager import projection
+        from baton_v12.worker_manager import model_attribution
+        from tools import job_observation
+        configured = ident("openai", "astra", "gpt-6-astra", "codex-a", "review-codex")
+        for runtime in ({}, None):
+            line = job_observation.worker_identity_text(projection._worker_identity(configured, runtime))
+            self.assertTrue(line.endswith("· " + model_attribution.AWAITING["not-started"][1]), line)
+        started = projection._worker_identity(configured, {"execution_runtime": "running"})   # ran with no selection
+        self.assertTrue(job_observation.worker_identity_text(started).endswith("· unconfirmed"))
+        waiting = projection._worker_identity(configured, {"execution_runtime": "start-requested"})
+        self.assertTrue(job_observation.worker_identity_text(waiting).endswith("· " + model_attribution.AWAITING["not-started"][1]))
+        carried = projection._worker_identity(configured, {"model_identity": {"confirmation": "pending", "text": "pending: X"}})
+        self.assertTrue(job_observation.worker_identity_text(carried).endswith("· pending: X"))
+        from pathlib import Path
+        source = Path(job_observation.__file__).read_text()
+        self.assertEqual([text for _, text in model_attribution.AWAITING.values() if text in source], [])
 
     def test_the_status_member_and_its_detail_line(self):
         from baton_v12.job_manager import projection
@@ -483,7 +519,7 @@ class AttemptIdentity(unittest.TestCase):
         held = projection._worker_identity(configured, {"model_identity": {"confirmation": "reported", "reported": ["gpt-6-astra"]}})
         self.assertEqual(job_observation.worker_identity_text(held),
                          "Worker identity: openai/astra/gpt-6-astra · account codex-a · worker review-codex · reported gpt-6-astra")
-        self.assertTrue(job_observation.worker_identity_text(projection._worker_identity(configured, {})).endswith("· unconfirmed"))
+        self.assertTrue(job_observation.worker_identity_text(dict(configured, confirmation="unconfirmed")).endswith("· unconfirmed"))
         self.assertTrue(job_observation.worker_identity_text(ident("anthropic", None, None, None, "w")).startswith(
             "Worker identity: anthropic/unknown/unknown · account unknown"))
         self.assertIsNone(job_observation.worker_identity_text(None))
@@ -496,15 +532,36 @@ class AttemptIdentity(unittest.TestCase):
             "Worker identity: openai/astra/gpt-6.3-astra@max · account codex-a"))
         job = {"cost_tier": {"start": 1, "start_reason": "start", "current": 3, "catalog_version": 2,
                              "model": "gpt-6.3-astra@max", "level_basis": "configured", "history": []}}
-        self.assertIn("cost tier 3 hard (started at 1 everyday, start) on gpt-6.3-astra@max (configured level, not "
-                      "confirmed)", job_observation.tier_summary(job))
-        self.assertEqual(job_observation.tier_cell(job), "1→3 gpt-6.3-astra@max")
+        # 083 (owner 2026-12-20): the Job's tier, never beside one phase's model.
+        self.assertIn("; cost tier 3 hard (started at 1 everyday, start)", job_observation.tier_summary(job))
+        self.assertNotIn("gpt-6.3-astra", job_observation.tier_summary(job))
+        self.assertEqual(job_observation.tier_cell(job), "3")
         steady = {"cost_tier": {"start": 1, "start_reason": "start", "current": 1, "catalog_version": 2,
                                 "model": "gpt-6.3-astra@medium", "level_basis": "provider-default", "history": []}}
-        self.assertEqual(job_observation.tier_cell(steady), "1 gpt-6.3-astra@medium")
-        self.assertIn("(provider default level, not confirmed)", job_observation.tier_summary(steady))
+        self.assertEqual(job_observation.tier_cell(steady), "1")
         self.assertIn("1 everyday, 2 strong, 3 hard", job_observation.TIER_LEGEND)
+        self.assertNotIn("model@level of its latest implementation", job_observation.TIER_LEGEND)
 
+    def test_the_detail_names_each_phases_worker_provider_and_model_at_level(self):
+        """083 (owner 2026-12-20): per phase, under its shared label, the worker that last served it."""
+        from tools import job_observation
+        opus = dict(model_catalog.identity("claude", "claude-opus-5-5", "max-1", "impl-a", level="medium"), provider="claude")
+        astra = dict(model_catalog.identity("codex", "gpt-6.3-astra", "codex-a", "review-a", level="medium"), provider="codex")
+        self.assertEqual(job_observation.phase_worker_text({"served_by": opus}), "claude claude-opus-5-5@medium")
+        # The worker that last served the phase is kept after its attempt ended (no current worker_identity).
+        self.assertEqual(job_observation.phase_worker_text({"served_by": astra, "worker_identity": None}),
+                         "codex gpt-6.3-astra@medium")
+        # A worker whose generation names no provider is named by its vendor.
+        self.assertEqual(job_observation.phase_worker_text({"served_by": {"vendor": "openai", "model": None}}),
+                         "openai unknown model")
+        self.assertIsNone(job_observation.phase_worker_text({}))
+        # Review r1 K: two named MANUAL phases of one role stay apart: the label is the phase view's own.
+        phases = [{"phase_label": "Draft · research", "served_by": "claude claude-opus-5-5@medium"},
+                  {"phase_label": "Survey · research", "served_by": "codex gpt-6.3-astra@medium"},
+                  {"phase_label": "review (role)"}]
+        self.assertEqual(job_observation.phase_workers(phases),
+                         "Workers: Draft · research claude claude-opus-5-5@medium; Survey · research codex gpt-6.3-astra@medium")
+        self.assertIsNone(job_observation.phase_workers([{"phase_label": "review (role)"}]))
 
 if __name__ == "__main__":
     unittest.main()

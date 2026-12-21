@@ -1336,7 +1336,7 @@ def _returned(store, domain, generation):
 # published.
 WORKER_DECLARATION_MEMBERS = ("disposition", "result_id", "frozen_at",
                               "declared_ending", "failure_reason",
-                              "seconds_bound", "seconds_bound_source",
+                              "seconds_bound", "seconds_bound_source", "provider_status",
                               "verification_attempted", "verification_status", "review_report", "failure_cause", "raw_logs")
 
 # THE WORKER'S OWN TYPED ENDINGS. Mirrored by value rather than imported: the
@@ -1379,6 +1379,24 @@ RETAINED_RESULT_BYTES = 1 << 16
 # it.
 SECONDS_BOUND_CEILING = 7 * 24 * 60 * 60
 EXIT_STATUS_RANGE = (-256, 65535)
+
+# The POSIX signal numbers Linux gives the same meaning on every architecture
+# Baton's workers run on; any other number is named by its number.
+_SIGNAL_NAMES = {1: "SIGHUP", 2: "SIGINT", 3: "SIGQUIT", 6: "SIGABRT", 9: "SIGKILL",
+                 11: "SIGSEGV", 13: "SIGPIPE", 14: "SIGALRM", 15: "SIGTERM"}
+
+
+def provider_exit_text(value):
+    """Job 086 (D44): `provider exited 143 (SIGTERM)` for a provider process a
+    signal ended (a shell's 128+N, or a child's -N), else None. The one place
+    an exit status is read as a signal; pure, so every view shares it."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    number = value - 128 if 128 < value <= 128 + 64 else -value if -64 <= value < 0 else None
+    if number is None:
+        return None
+    return f"provider exited {value} ({_SIGNAL_NAMES.get(number, f'signal {number}')})"
+
 
 _NO_FROZEN_RESULT = ("this attempt froze no result, so this manager sealed no "
                      "worker declaration about how its turn ended")
@@ -1478,15 +1496,30 @@ def _bound_bytes(place, size, expected):
     return raw
 
 
-def _retained_binding(store, attempt_id, frozen, *, review=False):
+def retained_patch(store, attempt_id):
+    """Job 086 (D44): the LOCAL custody path of the collected `change.patch` of
+    this attempt's frozen candidate, or None -- bound exactly as its
+    `result.json` is (`_retained_binding`), so a team keeps the measured file."""
+    frozen = output.frozen_output_of(store, attempt_id)
+    if frozen is None:
+        return None
+    binding, _why = _retained_binding(store, attempt_id, frozen, entry=RETAINED_PATCH_PATH)
+    return None if binding is None else binding[0]
+
+
+RETAINED_PATCH_PATH = "change.patch"
+
+
+def _retained_binding(store, attempt_id, frozen, *, review=False, entry=None):
     """047b: WHICH custody file binds this attempt's retained declaration.
 
     `((place, measured bytes, measured digest), None)`, or `(None, why)`.
     Store rows and the retained manifest only: nothing here opens the file,
     so the measurement `_retained_declaration` makes stays on every read.
+    `entry` names another measured file of the same candidate (Job 086).
     """
     # Review logs use the same custody and remeasurement proof as results.
-    path = "review.json" if review else RETAINED_RESULT_PATH
+    path = entry or ("review.json" if review else RETAINED_RESULT_PATH)
     output_type = "directory-result" if review else schema.OUTPUT_TYPES[0]
     try:
         manifest = manifests.load_manifest(store, frozen["manifest_digest"],
@@ -1676,6 +1709,12 @@ def _declared_members(document):
             "retained result.provider.seconds_bound_source",
             "the retained result says nobody this build owns chose the "
             "provider bound"),
+        # Job 086 (D44): HOW THE PROVIDER PROCESS EXITED, so a turn a signal ended
+        # (143 = SIGTERM) is named as that rather than shown beside its bound.
+        "provider_status": _bounded_integer(
+            provider.get("status"), EXIT_STATUS_RANGE[0], EXIT_STATUS_RANGE[1],
+            "retained result.provider.status",
+            "the retained result names no provider exit status this manager can own"),
     }
     if verification is _ABSENT:
         missing = ("the retained result carries no verification member, so "

@@ -11,6 +11,7 @@ any other: quoted, so a shell never reads it as a redirection.
 `tools.pool.template` build on `argv`; prose naming a command inline uses
 `text`.
 """
+import contextvars
 import re
 import shlex
 import sys
@@ -39,6 +40,69 @@ def argv(words, bundled=None):
 def text(words, bundled=None):
     """The one printed line of the installed command with these exact words."""
     return shlex.join(argv(words, bundled))
+
+
+# 05L-D round 4: a command the owner must complete first is a TEMPLATE; its label names the words to replace and never
+# says the line runs as shown (`tools.job_observation` reads it from here: one definition).
+TEMPLATE_FACT = "Template, not runnable as shown; first replace "
+
+
+def template_label(fill):
+    """The label of a template command line: it names each placeholder word the owner replaces."""
+    return TEMPLATE_FACT + " and ".join(str(word) for word in fill) + ": "
+
+
+def fill_of(words):
+    """Each `<placeholder>` word a template leaves for the owner, once, in order."""
+    return list(dict.fromkeys(str(word) for word in words if placeholder(str(word))))
+
+
+def named(argv, fill=None):
+    """THE ONE rendering of a command named INSIDE prose: its line in backticks, after the template label when it has
+    words to fill (`fill`, default: its own `<placeholder>` words) -- never said to run as shown when it does not."""
+    fill = fill_of(argv) if fill is None else list(fill)
+    return (template_label(fill) if fill else "") + "`" + shlex.join([str(word) for word in argv]) + "`"
+
+
+def inline(words, bundled=None):
+    """082: `named` for the installed command with these exact words."""
+    return named(argv(words, bundled))
+
+
+def operand(flag, value):
+    """082: prose naming one option with its value (`--from 'a b.json'`), quoted by the one rule."""
+    return shlex.join([str(flag), str(value)])
+
+
+# 082: the selector word when no instance is known -- a template blank (`placeholder`), quoted like any word.
+INSTANCE = "<instance.json>"
+# 082 (review r1): the instance selector of THIS installed invocation, as the operator typed it. Set by the one reader
+# of `--instance` (`tools.stack_command.main`) for the invocation's duration, so an owner below the CLI that names a
+# command completes it with the operator's own instance; None outside an invocation (a serving thread), where the
+# command stays a labelled template.
+SELECTED = contextvars.ContextVar("baton_v12_selected_instance", default=None)
+
+
+def instance(given=None):
+    """THE ONE effective selector of a printed command: the caller's, else this invocation's (`SELECTED`), else the
+    `<instance.json>` blank."""
+    return given or SELECTED.get() or INSTANCE
+
+
+def filled(words, **operands):
+    """082: the exact words of one command-table entry (a tuple of words, each a `str.format` template). `{instance}`
+    is the caller's selector, else this invocation's (`SELECTED`), else the `<instance.json>` blank; `{request_id}` is
+    always a fresh request id, so the printed retry runs as shown and two printed retries never share a receipt. An
+    option's value that starts with `-` is attached (`--phase=-review`), so the parser reads it as that value."""
+    operands = dict(operands, request_id=fresh_request_id(), instance=instance(operands.get("instance")))
+    done = []
+    for word in words:
+        value = word.format(**operands)
+        if value.startswith("-") and word != value and done and done[-1].startswith("--") and "=" not in done[-1]:
+            done[-1] += "=" + value
+        else:
+            done.append(value)
+    return done
 
 
 def own(words, command):

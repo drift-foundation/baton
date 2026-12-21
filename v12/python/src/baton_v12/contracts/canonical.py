@@ -29,7 +29,10 @@ import hashlib
 import json
 import re
 
-from .errors import ContractRefusal, name_value, type_name_of
+from .errors import name_value, type_name_of
+# Every canonicalization refusal is the same closed pair: a document that
+# cannot be canonicalized is not a document this contract can carry.
+from .errors import refuse_schema as _refuse
 
 __all__ = ["canonical_bytes", "canonical_text", "digest", "digest_of_bytes",
            "MAX_SAFE_INTEGER", "MAX_DEPTH", "MAX_MEMBERS"]
@@ -54,12 +57,6 @@ MAX_SAFE_INTEGER = 2 ** 53 - 1
 # Operation documents count the root at zero and each field/element at +1.
 MAX_DEPTH = 16
 MAX_MEMBERS = 512
-
-
-def _refuse(message):
-    # Every canonicalization refusal is the same closed pair: a document that
-    # cannot be canonicalized is not a document this contract can carry.
-    raise ContractRefusal("integrity", "schema", message)
 
 
 def _utf16_order(name):

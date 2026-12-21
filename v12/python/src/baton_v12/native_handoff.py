@@ -43,6 +43,7 @@ where mixed and foreign are decided.
 import json
 
 from .contracts import ContractRefusal, canonical_bytes, digest, own
+from .contracts.errors import refuse_schema as _refuse
 from .contracts.errors import name_value
 
 __all__ = ["HANDOFF_SCHEMA", "HANDOFF_KINDS", "REQUEST_KINDS", "FINAL_KIND",
@@ -141,10 +142,6 @@ _MEMBERS = {FINAL_KIND: FINAL_MEMBERS,
 
 _DIGEST_PREFIX = "sha256:"
 _DIGEST_LENGTH = len(_DIGEST_PREFIX) + 64
-
-
-def _refuse(message):
-    raise ContractRefusal("integrity", "schema", message)
 
 
 def _denied(message):

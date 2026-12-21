@@ -66,7 +66,7 @@ from baton_v12.integration import git_profile
 from baton_v12.integration import admission, driver
 from baton_v12.integration.driver import admit_authorized_result
 from baton_v12.integration.git_profile import GitIntegrationProfile
-from baton_v12.job_manager import (admission_drain, ending, execution_limits,
+from baton_v12.job_manager import (admission_drain, cancellation, ending, execution_limits,
                                    failure_analysis,
                                    native_handoffs, review_driver,
                                    role_capability, role_contract, scheduler)
@@ -2497,6 +2497,12 @@ class StageComposition:
                 _refuse("cancelled unable implementation still owes its quiescence gate discharge")
             ending.settle_ending(deployment.jobs, stage, assignment=assignment, evidence=self._evidence(retired, None, discharge))
             return retired
+        # Job 086 (D44): an ending the owner's cancel retired before it froze
+        # anything is answered held, and is then no longer owed.
+        if self.role in ("implementation", "design") and cancellation.selected_stage_attempt(deployment.jobs, stage):
+            retired = review_driver.cancelled_before_freeze(deployment.control, attempt_id=attempt_id, writer_id=prepared["writer_id"])
+            if retired is not None:
+                return retired
         if self.role in ("implementation", "design"):
           # 06O: the turn's Baton commit is attributed from Baton's records.
           with checkpoint_profiles.attributed(turn_attribution(worker.given, assignment, stage)):

@@ -354,14 +354,14 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
     def test_a_scheduled_job_interrupted_before_its_receipt_exports_its_retained_task(self):
         """Review C-a: the committed creation receipt first, then the Run's retained request."""
         from unittest import mock
-        from baton_v12.job_manager import creation, creation_requests
+        from baton_v12.job_manager import creation, creation_requests, work_views
         authority = mock.Mock(work_project=lambda work: dict(job_id='run-1'))
         retained = dict(request=dict(task=dict(task_id='Scheduled name', statement='Scheduled objective')))
         with mock.patch.object(creation, 'created_receipt', return_value=None), \
                 mock.patch.object(creation_requests, 'retained_request', return_value=retained):
-            self.assertEqual(job_export._scheduled_text(authority, object(), 'W'), ('Scheduled name', 'Scheduled objective'))
+            self.assertEqual(work_views.scheduled_text(authority, object(), 'W'), ('Scheduled name', 'Scheduled objective'))
         with mock.patch.object(creation, 'created_receipt', return_value=dict(display_name='Created', task=dict(statement='Text'))):
-            self.assertEqual(job_export._scheduled_text(authority, object(), 'W'), ('Created', 'Text'))
+            self.assertEqual(work_views.scheduled_text(authority, object(), 'W'), ('Created', 'Text'))
 
     def test_an_inaccessible_job_store_refuses_the_export_instead_of_dropping_tiers(self):
         """Review concern 2: a dangling Job store link is not an absent store."""
@@ -417,3 +417,79 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
         self.assertRegex(err, 'this `job export` cannot read the instance at .*instance.json: .*99.* It reads an instance whose stores are '
                          + re.escape('in the formats this release reads (' + job_export.source_formats() + ')') + '.*Nothing was written')
         self.assertFalse(os.path.exists(output))
+
+    def test_the_load_moves_the_team_name_in_one_step_and_not_while_the_old_instance_serves(self):
+        """08D (finding D51): the team name `<folder>/<team>` names the team's live instance. A later release's fresh
+        instance records the same team name; its `job load` refuses, loading nothing and naming the old instance's
+        stop command, while the old instance serves, and otherwise moves the name to itself after the load. The old
+        instance is then retired and says so; every command takes `--instance` through the name, by its real path."""
+        from unittest import mock
+        from tools import instance_name, stack
+        path, exported = self.export(self.selector, 'jobs.json')
+        folder, old = instance_name.beside(instance.read(self.selector)['destination'])
+        name = os.path.join(folder, 'acme')
+        instance.publish(self.selector, dict(instance.read(self.selector), team='acme'))
+        self.assertIsNone(instance_name.name_instance(instance.read(self.selector)['destination'], 'acme'))   # the first install
+        self.assertEqual(os.readlink(name), old)
+        self.assertIsNone(instance.team_notice(instance.read(self.selector)))
+        fresh = self.fresh_instance()
+        # What `bootstrap --team acme` records on a later release: the team name and its instance before this one.
+        self.assertEqual(instance_name.predecessor(instance.read(fresh)['destination'], 'acme'), old)
+        instance.publish(fresh, dict(instance.read(fresh), team='acme', team_predecessor=old))
+        # Review r1 #3: before its load the fresh instance AWAITS the name; it is not retired.
+        self.assertEqual(instance.team_notice(instance.read(fresh)), 'awaiting load: the team name acme still names '
+                         + os.path.join(folder, old) + '; `job load` on this instance moves it here once that instance is stopped')
+        with mock.patch.object(stack, 'serving', lambda root: [('manager', stack.LIVE)]):
+            _, err = self.load(fresh, path, None, expected=2)
+        self.assertIn('the team name ' + name + ' names ' + os.path.join(folder, old) + ', whose manager is live', err)
+        self.assertIn('nothing was loaded', err)
+        self.assertIn('stop: stop the team\'s earlier instance', err)
+        self.assertIn(' stop', err.split('stop: stop the team\'s earlier instance', 1)[1])
+        self.assertEqual(self.works(fresh), {}, 'nothing was loaded')
+        self.assertEqual(os.readlink(name), old, 'the name was not moved')
+        request = str(uuid4())
+        out, _ = self.load(fresh, path, request)
+        _, new = instance_name.beside(instance.read(fresh)['destination'])
+        self.assertEqual(os.readlink(name), new, 'the name moved to the fresh instance')
+        self.assertIn('team name ' + name + ' now names this instance (' + new + '); ' + os.path.join(folder, old)
+                      + ' is retired and kept as it was', out)
+        self.assertEqual(set(self.works(fresh)), {job['job_id'] for job in exported['jobs']})
+        self.assertEqual([one for one in os.listdir(folder) if '.moving-' in one], [], 'no link was left behind')
+        # The old instance is retired and says so, naming the live one's own status command; the live one is not.
+        said = instance.team_notice(instance.read(self.selector))
+        self.assertTrue(said.startswith('retired: the team name acme names the live instance ' + name + ' ('
+                                        + os.path.join(folder, new) + '); this instance is kept as it was'), said)
+        self.assertIn(' status', said)
+        self.assertIsNone(instance.team_notice(instance.read(fresh)))
+        for selector, first in ((self.selector, said), (fresh, 'Jobs (')):
+            shown = io.StringIO()
+            self.assertEqual(stack.main(['--instance', selector, 'status'], stream=shown), 0)
+            self.assertTrue(shown.getvalue().startswith(first), shown.getvalue())
+        # The same load again moves nothing and says nothing of the name.
+        again, _ = self.load(fresh, path, request)
+        self.assertNotIn('team name', again)
+        # Every command takes --instance through the name and records the real path.
+        through = os.path.join(name, 'instance', instance.FILENAME)
+        self.assertEqual(stack_command.selected(['status', '--instance', through]),
+                         ['status', '--instance=' + os.path.realpath(fresh)])
+        # Review r1 #1: A -> B -> C. A replay of B's completed load, with C stopped, leaves the name on C: B is retired.
+        os.makedirs(os.path.join(folder, 'third', 'instance'))
+        Path(folder, 'third', 'instance', instance.FILENAME).write_text('{}')
+        self.assertEqual(instance_name.name_instance(os.path.join(folder, 'third', 'instance'), 'acme'), new)
+        replay, _ = self.load(fresh, path, request)
+        self.assertEqual(os.readlink(name), 'third', 'a retired instance\'s replayed load moves nothing')
+        self.assertIn('retired: the team name acme names the live instance ' + name + ' (' + os.path.join(folder, 'third')
+                      + '); this instance is kept as it was; the team name was not moved', replay)
+        # Review r2 #1: interrupted BEFORE the rename. An instance still pending on its predecessor (`old`) while a
+        # later one (`third`) took the name never takes it back: its load leaves the name and says so.
+        os.makedirs(os.path.join(folder, 'pending', 'instance'))
+        pending = dict(instance.read(fresh), destination=os.path.join(folder, 'pending', 'instance'), team_predecessor=old)
+        said = io.StringIO()
+        self.assertIsNone(job_export._team_name_free(pending, said))
+        self.assertEqual(said.getvalue(), 'retired: the team name acme names the live instance ' + name + ' ('
+                         + os.path.join(folder, 'third') + '); this instance is kept as it was; the team name was not moved\n')
+        self.assertEqual(os.readlink(name), 'third')
+        # Review r1 D: a dangling name names no live instance, through the one validated resolver.
+        os.rename(os.path.join(folder, 'third'), os.path.join(folder, 'gone'))
+        self.assertEqual(instance_name.team_target(instance.read(fresh)['destination'], 'acme'), (name, None))
+        self.assertIsNone(instance.team_notice(instance.read(fresh)))

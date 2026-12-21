@@ -69,6 +69,7 @@ import os
 import stat
 
 from ..contracts import ContractRefusal, digest, digest_of_bytes
+from ..contracts.errors import refuse_schema as _refuse
 from ..contracts.errors import name_value
 from ..worker_manager import attempts, boundaries, workspaces
 from .queue import granted_context
@@ -176,10 +177,6 @@ _EXECUTION = attempts.TRANSITIONS["execution_runtime"]
 QUIESCENT_STATES = ("quiescent", "destroyed")
 MUTATING_STATES = tuple(state for state in _EXECUTION
                         if state not in QUIESCENT_STATES)
-
-
-def _refuse(message, *, category="integrity", code="schema"):
-    raise ContractRefusal(category, code, message)
 
 
 def _denied(message):

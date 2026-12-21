@@ -53,20 +53,6 @@ def _refuse(message):
 
 # -- one Job, as exported -----------------------------------------------------
 
-def _scheduled_text(authority, store, work_id):
-    """(title, objective) of a Job created with its first Run (`job create --schedule`): that Run's committed
-    creation receipt, else (a creation interrupted before it committed) the Run's retained request."""
-    from baton_v12.job_manager import creation, creation_requests
-    run = (authority.work_project(work_id) or {}).get('job_id')
-    if store is None or not run:
-        return None, None
-    created = creation.created_receipt(store, run)
-    if created is not None:
-        return created.get('display_name'), (created.get('task') or {}).get('statement')
-    task = ((creation_requests.retained_request(store, run) or {}).get('request') or {}).get('task') or {}
-    return task.get('task_id'), task.get('statement')
-
-
 def _closure(work):
     """(outcome, the owner's prose, carried evidence or None) of a closed Job (review C-c). Receipt and Run
     identities of the source instance are not carried: an acceptance line is dropped, and a satisfied-elsewhere
@@ -86,11 +72,9 @@ def job_document(authority, store, work_id):
     Job store's tier, kind and creation readers (`store` None: an instance with no Job store)."""
     from baton_v12.job_manager import cost_tier
     work = authority.project_work(work_id)
-    captured = authority.work_capture(work_id)
-    if captured is not None:
-        title, objective = captured['display_name'], captured['objective']
-    else:
-        title, objective = _scheduled_text(authority, store, work_id)
+    from baton_v12.job_manager import work_views
+    text = work_views.job_text(authority, store, work_id)
+    title, objective = text['title'], text['objective']
     said = authority.work_discussion(work_id)
     closed = work['status'] != 'open'
     outcome, rationale, evidence = _closure(work) if closed else (None, None, None)
@@ -311,9 +295,21 @@ def _differences(held, wanted):
             and not (name == 'display_id' and wanted[name] is None)]
 
 
+def _load_words(selector_path, path, request_id, project):
+    """The words of this exact `job load` (a rerun replays it)."""
+    return ['job', 'load', '--instance', selector_path, '--input', path, '--request-id', request_id] + (['--project', project] if project else [])
+
+
 def _load_command(selector_path, path, request_id, project):
-    return _installed(['job', 'load', '--instance', selector_path, '--input', path, '--request-id', request_id]
-                               + (['--project', project] if project else []))
+    return _installed(_load_words(selector_path, path, request_id, project))
+
+
+def _rerun_refusal(said, words):
+    """A refusal of a load that committed its Jobs: `said`, then the same command (`words`) that finishes it, in the
+    prose and as a structured exit (A143 r1 C-d), so a cut diagnostic still carries it."""
+    from baton_v12.exits import attach, exit
+    return attach(command_errors.CommandRefusal(said + _installed(words)),
+                  [exit('rerun', command_errors.installed_argv(words), 'rerun this same load; it replays and finishes')])
 
 
 def _interrupted(authority, owner, store, job, loaded_by, arguments):
@@ -393,6 +389,69 @@ def _record_tiers(jobs, store, request_id, proved):
                                                tier=job['tier'], fit=job['fit']))
 
 
+# -- job load: the team name (08D, finding D51) ---------------------------------------------------------------
+
+def _team_name_free(selector, stream):
+    """BEFORE anything is loaded: the team name this instance recorded (`bootstrap --team`) can move here. It is
+    refused, nothing loaded, when it is no team name or names an earlier instance that still serves; the refusal
+    carries that instance's own stop command. Returns the team name to move, or None: none was recorded, or the name
+    names neither this instance nor its recorded predecessor (`team_predecessor`, reviews r1 #1 and r2 #1: an
+    instance a later one superseded, its load completed or interrupted, never takes the name back; the load says so
+    on `stream`)."""
+    import os
+    from pathlib import Path
+    from tools import instance, instance_name, stack
+    team = selector.get('team')
+    if not team:
+        return None
+    folder, directory = instance_name.beside(selector['destination'])
+    try:
+        held = instance_name.team_name(folder, team, directory)
+    except instance_name.Refusal as refusal:
+        _refuse('the team name of this instance cannot move here: ' + refusal.why)
+    if held in (None, directory):
+        return team
+    if held != selector.get('team_predecessor'):
+        print(instance.team_notice(selector) + '; the team name was not moved', file=stream)
+        return None
+    places = instance.layout(os.path.join(folder, held, instance_name.HOME))
+    live = stack.serving(Path(places['state']))
+    if not live:
+        return team
+    refusal = LoadRefusal('the team name ' + os.path.join(folder, team) + ' names ' + os.path.join(folder, held)
+                          + ', whose ' + ' and '.join(name + ' is ' + state for name, state in live) + '; the name '
+                          'moves to this instance only once that one is stopped, so its Jobs no longer change. Stop it, '
+                          'then rerun this command; nothing was loaded')
+    old = instance.installed(places['destination'])
+    if old is not None:
+        from baton_v12.exits import attach, exit
+        attach(refusal, [exit('stop', instance.lifecycle_argv(places, 'stop', instance.channel(old), old.get('identity')),
+                              'stop the team\'s earlier instance')])
+    raise refusal
+
+
+def _move_team_name(selector, team, rerun, stream):
+    """AFTER the load: the one move (`instance_name.name_instance`). A failure says the Jobs are loaded, whether the
+    name already names this instance (the rename happened, its sync did not), and that rerunning the same load (a
+    replay; `rerun` its words) moves the name or makes the move durable."""
+    import os
+    from tools import instance_name
+    folder, directory = instance_name.beside(selector['destination'])
+    try:
+        before = instance_name.name_instance(selector['destination'], team)
+    except (instance_name.Refusal, OSError) as failure:
+        moved = instance_name.names_instance(selector['destination'], team)
+        state = ('now names this instance, but that change may not be durable' if moved
+                 else 'was not moved to this instance')
+        raise _rerun_refusal('the Jobs are loaded, and the team name ' + team + ' ' + state + ': '
+                             + str(getattr(failure, 'why', failure)) + '; rerun this same command to '
+                             + ('make it durable' if moved else 'move it') + ': ', rerun) from None
+    if before != directory:
+        print('team name ' + os.path.join(folder, team) + ' now names this instance (' + directory + ')'
+              + ('' if before is None else '; ' + os.path.join(folder, before) + ' is retired and kept as it was'),
+              file=stream)
+
+
 def _load_parser(prog):
     parser = command_errors.ArgumentParser(prog=prog, description='Load the Jobs of a `job export` file of the current '
                                            'export version: closed Jobs closed, open Jobs parked (no Runs are carried).')
@@ -417,6 +476,7 @@ def load_main(argv, *, prog=None, stream=None):
     request = dict(request_id=args.request_id, verb='job load', flags=LOAD_FLAGS,
                    arguments=dict(input=jobs_sha256(jobs), project=args.project))
     with opened as authority, job_capture_command._Jobs(selector_path) as held_jobs:
+        team = _team_name_free(held_jobs.selector, sys.stderr if args.json else stream)
         try:
             held = owner_request.matched(authority, owner, **request)
             receipt = authority.operation_result(args.request_id) if held is not None else None
@@ -438,10 +498,12 @@ def load_main(argv, *, prog=None, stream=None):
                           held.get('attached') or {})
         except ContractRefusal as refusal:
             # The Authority transaction committed: say so, and how to finish (review concern 1).
-            raise command_errors.CommandRefusal(
-                str(len(mine)) + ' Jobs were loaded, but recording their tiers and kinds failed: ' + refusal.message
-                + '; rerun this same command to complete them: '
-                + _load_command(selector_path, args.input, args.request_id, args.project)) from refusal
+            raise _rerun_refusal(str(len(mine)) + ' Jobs were loaded, but recording their tiers and kinds failed: '
+                                 + refusal.message + '; rerun this same command to complete them: ',
+                                 _load_words(selector_path, args.input, args.request_id, args.project)) from refusal
+    if team is not None:
+        _move_team_name(held_jobs.selector, team, _load_words(selector_path, args.input, args.request_id, args.project),
+                        sys.stderr if args.json else stream)
     loaded = {one['job_id']: one['state'] for one in receipt['loaded']}
     if args.json:
         print(json.dumps(receipt, sort_keys=True), file=stream)

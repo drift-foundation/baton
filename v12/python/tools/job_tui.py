@@ -62,6 +62,10 @@ ABSENT = " — not in the current snapshot"
 LIST, DETAIL, THREAD, WORKERS = "list", "detail", "thread", "workers"
 # 067: the page `:help` opens. (`HELP` below is the `?` key's legend.)
 HELP_PAGE = "help"
+# 083 (owner 2026-12-20): THE ONE LIST OF VIEWS, (tab name, screen), in tab
+# order. Every view's title starts with a tab per entry (`tab_bar`); a later
+# view (e.g. Teams) gets its tab by being added here.
+VIEWS = (("Jobs", LIST), ("Workers", WORKERS), ("Help", HELP_PAGE))
 
 LIST_KEYS = " ? help   : cmd   / search   L labels    ↑↓ select   Enter open   p project   a archive filter   r read now   q quit"
 WORKERS_KEYS = " ↑↓ PgUp/PgDn Home/End | :jobs list | Esc back | r read | q quit"
@@ -137,6 +141,7 @@ class State:
     message: str = ""           # one command-line answer (unknown command, Tab's candidates); any key clears it
     quit: bool = False
     version: str = ""           # 07J: `stack_command.version_line()`, read once at start; it ends every page title
+    retired: str = ""           # 08D: `instance.team_notice`, read once at start; painted under every page title (`spare` counts it)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -172,6 +177,7 @@ class Frame:
     state: State                # the state with its scroll offset as painted
     highlights: tuple = ()      # (row, start, end), rendered search occurrences
     blinking: tuple = ()        # indices into `lines` of index rows whose Job's headline, labels or archive state just changed
+    tab: tuple = ()             # 083: (start, end) cells of the current view's tab in the title row (row 0), or ()
 
 
 def view_of(snapshot, project=None, archive="visible"):
@@ -536,13 +542,43 @@ def _titled(state, title, columns):
     return title if cells(title) <= columns else fit_cells(title, max(0, columns - 1)) + "…"
 
 
+def tab_bar(screen):
+    """083: `[Jobs][Workers][Help]` from `VIEWS`, and the (start, end) cells
+    of `screen`'s tab in it (() when `screen` is not a view)."""
+    bar, span = "", ()
+    for name, view in VIEWS:
+        span = (len(bar), len(bar) + len(name) + 2) if view == screen else span
+        bar += "[" + name + "]"
+    return bar, span
+
+
+def _view_title(state, screen, title, columns):
+    """083: a view's title: the tab bar, then the view's own words (its
+    counts), then the version line (`_titled`); no fixed product prefix --
+    the version line names the instance, release and commit. `title` may be
+    a tuple of forms, longest first: the first that fits is used."""
+    bar = tab_bar(screen)[0]
+    forms = [bar + ("  " + one if one else "") for one in (title if isinstance(title, tuple) else (title,))]
+    return _titled(state, next((one for one in forms if cells(one) <= columns), forms[-1]), columns)
+
+
+def _with_tab(painted):
+    """083: the frame, marking its current view's tab when its title row
+    starts with the whole tab bar (a detail, a thread or a too-small screen
+    carries none)."""
+    bar, span = tab_bar(painted.state.screen if painted.state is not None else None)
+    if span and painted.lines and painted.lines[0].startswith(bar):
+        return dataclasses.replace(painted, tab=span)
+    return painted
+
+
 def _help_frame(state, saying, rows, columns):
     """067: the help page. It needs no snapshot, no Job and no usable filter,
     so it is painted in every state and at every size."""
-    title = "Baton v12 Help | " + (":" + state.help_topic if state.help_topic else "commands and keys")
-    head = [_titled(state, title, columns)] + saying + [""] if rows >= MIN_ROWS else []
+    title = ":" + state.help_topic if state.help_topic else "commands and keys"
+    head = [_view_title(state, HELP_PAGE, title, columns)] + saying + [""] if rows >= MIN_ROWS else []
     details = _help_lines(state, columns)
-    height = _help_height(rows, 0 if saying else 1)
+    height = _help_height(rows, 1 - len(saying))     # 08D review r2: each notice under the title takes a row
     top = max(0, min(state.help_line, len(details) - height))
     state = dataclasses.replace(state, help_line=top)
     return _composed(head + details[top:top + height], HELP_KEYS, state, rows, columns)
@@ -659,7 +695,8 @@ def step(state, key, view, *, page=10, rows=None, columns=None, spare=0):
     `rows` is the screen height; with it, a selected phase taller than the
     screen is moved through line by line before the selection leaves it.
     `spare` is 1 while the snapshot is fresh (05I): no freshness line is
-    painted, so every body has one more row.
+    painted, so every body has one more row. 08D: one less while the
+    instance's team notice (`State.retired`) takes a row under the title.
     """
     state = settle(state, view)
     if state.screen == LIST and key == "search":
@@ -1217,17 +1254,29 @@ def _information(view, held, columns):
     the paint both read this one list."""
     seen, job = held[1], held[2]
     document = view.document or {}
-    identity = [part for line in job_observation.job_identity_lines(document, job)
-                for part in textwrap.wrap("  " + line, width=max(1, columns), subsequent_indent="    ",
-                                          break_on_hyphens=False, replace_whitespace=False, drop_whitespace=False) or [""]]
+    # 08B: wrapped by DISPLAY CELLS (`_filled`), like the status lines, so painting cuts no wide character.
+    identity = [part for line in job_observation.job_identity_lines(document, job) for part in _authored(line, columns, "  ")]
     work = next((one for one in document.get("works") or ()
                  if isinstance(one, dict) and one.get("work_id") == job_observation.run_work_id(job)), {})
     phase = seen["wait_reasons"][0] if seen["headline"] == job_observation.HOST and seen["wait_reasons"] else None
-    return identity + _status_lines(work, _row_labels(seen, job), view.observed_at, columns, phase=phase, indent="  ")
+    # 083: each phase's worker (provider, model@level), wrapped whole and
+    # scrolled with the rest of this block, never pinned above it.
+    workers = textwrap.wrap(seen["workers"], width=max(1, columns - 2), break_on_hyphens=False) if seen.get("workers") else []
+    return (identity + _status_lines(work, _row_labels(seen, job), view.observed_at, columns, phase=phase, indent="  ")
+            + ["  " + part for part in workers])
 
 
 def _detail_lines(details, columns):
-    return [part for line in details for part in textwrap.wrap(line, width=max(1, columns), replace_whitespace=False, drop_whitespace=False)]
+    """08B: each line of each detail (an objective has many), wrapped by DISPLAY CELLS (`_filled`), so
+    painting cuts no wide character and every character of a 32 KiB objective is shown."""
+    return [part for detail in details for line in detail.split("\n") for part in _authored(line, columns)]
+
+
+def _authored(line, columns, indent=""):
+    """08B: one authored line wrapped by DISPLAY CELLS (`_filled`), its leading spaces kept as part of its
+    indent (so an indented line stays indented) and a blank line kept as one empty line."""
+    body = line.lstrip(" ")
+    return _filled(body.split(" "), columns, indent + " " * (len(line) - len(body))) or [""]
 
 
 def _body_lines(value):
@@ -1419,6 +1468,11 @@ def _worker_lines(document, columns):
 
 
 def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()):
+    """The whole screen (`_frame`), its current view's tab marked (083)."""
+    return _with_tab(_frame(state, snapshot, now, wall_now, rows, columns, view=view, blink=blink))
+
+
+def _frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()):
     """The whole screen as text. Pure: the same inputs paint the same lines.
 
     `blink` holds the Jobs (`job_identity`) whose headline, labels or archive
@@ -1429,6 +1483,8 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
     said = banner(snapshot, now, wall_now)
     # 05I: a fresh snapshot paints no freshness line at all, not a blank one.
     saying = [_cut(said, columns)] if said else []
+    # 08D (finding D51): a retired or awaiting instance says so on every page, under the title.
+    saying = ([_cut(state.retired, columns)] if state.retired else []) + saying
     # 067: the help page, the command line and its answers are painted in EVERY
     # state -- too small a terminal, the first snapshot still loading, a
     # selected project gone -- so `:help` is never hidden.
@@ -1440,12 +1496,13 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
             return _composed([small], "", state, rows, columns)
         return Frame(tuple([small] + [""] * (rows - 1)), None, state)
     if snapshot.document is None and snapshot.failure in (None, "not read yet"):
-        return _composed([_titled(state, "Baton v12 Jobs", columns), "Loading first snapshot…"], LIST_KEYS, state, rows, columns)
+        return _composed([_view_title(state, LIST, "", columns)] + ([_cut(state.retired, columns)] if state.retired else [])
+                         + ["Loading first snapshot…"], LIST_KEYS, state, rows, columns)
     if view is None:
         view = label_view(view_of(snapshot, state.project, state.archive), state.labels)
     state = settle(state, view)
     if view.failure:
-        return _composed([_titled(state, "Project filter unavailable", columns)] + saying + [_cut(view.failure, columns)], LIST_KEYS, state, rows, columns)
+        return _composed([_view_title(state, LIST, "Project filter unavailable", columns)] + saying + [_cut(view.failure, columns)], LIST_KEYS, state, rows, columns)
     if state.screen == THREAD:
         held = view.job(state.job_id)
         head = [_titled(state, "Main inbox | " + str(state.job_id), columns)] + saying + [
@@ -1460,7 +1517,7 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
         # 03T: read-only, from the same published snapshot the list reads.
         worker_line = job_observation.worker_header(snapshot.document or {})
         role_line = job_observation.worker_role_line(snapshot.document or {})
-        head = [_titled(state, "Baton v12 Workers" + ((" | " + worker_line) if worker_line else ""), columns)] \
+        head = [_view_title(state, WORKERS, worker_line, columns)] \
             + ([_cut(role_line, columns)] if role_line else []) + saying + [""]
         # 05S round 3 (S3): every temp-space notice WHOLE, wrapped and never
         # cut, above the workers whose space it is; the page scrolls.
@@ -1475,11 +1532,15 @@ def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=())
         # S5: every row is one Job; backlog rows have no Run in this snapshot.
         count = len(view.jobs)
         work_count = sum(isinstance(one[0], tuple) for one in view.jobs)
-        title = ("Baton v12 Jobs   %d Job%s · %d need%s a decision"
+        title = ("%d Job%s · %d need%s a decision"
                  % (count, "" if count == 1 else "s", waiting, "s" if waiting == 1 else ""))
+        # 083: the same counts in fewer cells, for a terminal too narrow for the
+        # tab bar and the whole words (the counts are never cut for the tabs).
+        short = "%d Job%s · %d to decide" % (count, "" if count == 1 else "s", waiting)
         if work_count or 'work_read' in (snapshot.document or {}):
             title += ' · %d without a Run' % work_count
-        head = [_titled(state, title, columns),
+            short += ' · %d no Run' % work_count
+        head = [_view_title(state, LIST, (title, short), columns),
                 *saying, _cut(project_views.filter_label(snapshot.document or {}, state.project) + "; Jobs: " + state.archive, columns)]
         head[-1] = _cut(head[-1] + '; ' + work_views.availability(snapshot.document or {}), columns)
         from baton_v12.job_manager.admission_drain import summary
@@ -1619,6 +1680,7 @@ class _Display:
     thread_job: object = None
     thread: object = None
     thread_failure: object = None
+    objective_work: object = None   # 08B: the Job whose full objective this display's document carries
 
     def view(self, project, archive):
         if self.snapshot.document is None:
@@ -1635,9 +1697,29 @@ class _Display:
         return View()
 
 
-def _refresh(viewer, previous, results, thread_source=None, thread_job=None):
+def _full_objective(document, objective_source, work_id):
+    """08B: put the selected Job's FULL objective (`read_objective`) into this reading's own copy of the
+    published document, in place of its summary, so the Details render it. False when it is not read;
+    the summary then keeps its note naming `job status J`."""
+    try:
+        found = objective_source(work_id)
+        if found.get("work_id") != work_id or not isinstance(found.get("objective"), str):
+            return False
+    except Exception:                                        # noqa: BLE001 -- the summary and its note stay
+        return False
+    for work in (document or {}).get("works") or ():
+        if isinstance(work, dict) and work.get("work_id") == work_id:
+            work.pop("objective_length", None)
+            # The title is read with it, so the Details never pair a revised objective with an older title.
+            work.update(objective=found["objective"], objective_revision=found["objective_revision"],
+                        **({"display_name": found["title"]} if isinstance(found.get("title"), str) else {}))
+    return True
+
+
+def _refresh(viewer, previous, results, thread_source=None, thread_job=None, objective_source=None, objective_work=None):
     """Worker-owned reading and complete display preparation; no UI state."""
     snapshot = viewer.refresh()
+    full = None
     try:
         if not snapshot.connected:
             views = previous.views
@@ -1645,11 +1727,14 @@ def _refresh(viewer, previous, results, thread_source=None, thread_job=None):
             # Parsed-mapping sources may reuse their dictionaries on later reads.
             # Own the published bytes so those reads cannot mutate the UI view.
             snapshot = copy.deepcopy(snapshot)
+            if objective_work is not None and objective_source is not None \
+                    and _full_objective(snapshot.document, objective_source, objective_work):
+                full = objective_work
             viewer.snapshot = snapshot
             projects = [None, "unassigned"] + project_views.project_ids(snapshot.document or {})
             views = {(project, archive): view_of(snapshot, project, archive)
                      for project in projects for archive in job_archive.MODES}
-        display = _Display(snapshot, views)
+        display = _Display(snapshot, views, objective_work=full)
     except Exception as exc:
         # A model-building failure must not publish a partially usable reading.
         old = previous.snapshot
@@ -1674,13 +1759,14 @@ def _refresh(viewer, previous, results, thread_source=None, thread_job=None):
 class Session:
     """UI-owned navigation and completed displays, with one background read."""
 
-    def __init__(self, source, *, clock=time.monotonic, wall=time.time, interval=INTERVAL_SECONDS, project=None, archive="visible", max_snapshot_bytes=job_viewer.MAX_SNAPSHOT_BYTES, version=""):
+    def __init__(self, source, *, clock=time.monotonic, wall=time.time, interval=INTERVAL_SECONDS, project=None, archive="visible", max_snapshot_bytes=job_viewer.MAX_SNAPSHOT_BYTES, version="", retired=""):
         self.thread_source = getattr(source, "read_thread", None)
+        self.objective_source = getattr(source, "read_objective", None)
         self.interval = job_viewer.checked_interval(interval)
         self.viewer = job_viewer.JobViewer(source, clock=clock, wall=wall, interval=self.interval,
                                            sleeper=lambda seconds: None, max_snapshot_bytes=max_snapshot_bytes)
         self.clock, self.wall = clock, wall
-        self.state = State(project=project, archive=archive, version=version)
+        self.state = State(project=project, archive=archive, version=version, retired=retired or "")
         self.read_at = None
         self._display = _Display(self.viewer.snapshot, {})
         self._results = queue.SimpleQueue()
@@ -1729,7 +1815,8 @@ class Session:
         # A blocked read must not keep the terminal process alive on quit.
         # The daemon owns only its reader and result queue, never curses/state.
         self._reader = threading.Thread(target=_refresh, args=(self.viewer, self._display, self._results, self.thread_source,
-                                              self.state.job_id if self.state.screen == THREAD else None),
+                                              self.state.job_id if self.state.screen == THREAD else None,
+                                              self.objective_source, self._objective_wanted()),
                                         name="job-tui-refresh", daemon=True)
         self._reader.start()
         return True
@@ -1745,7 +1832,21 @@ class Session:
         self.state = settle(self.state, self.view)
         if self.state.screen == THREAD and self._display.thread_job != self.state.job_id:
             self.read_at = None  # selected while the previous single-flight read was in progress
+        wanted = self._objective_wanted()
+        if wanted is not None and self._display.objective_work != wanted:
+            self.read_at = None  # 08B: Details opened on a summarized Job; read its full objective now
         return True
+
+    def _objective_wanted(self):
+        """08B: the Work whose full objective the Details need: the selected Job's, when the screen is
+        DETAIL, the source can read it, and the published objective is a summary. None otherwise."""
+        if self.state.screen != DETAIL or self.objective_source is None:
+            return None
+        document, held = self.snapshot.document or {}, self.view.job(self.state.job_id)
+        work_id = job_identity(held) if held is not None else None
+        work = next((one for one in document.get("works") or () if isinstance(one, dict) and one.get("work_id") == work_id), None)
+        # Once a reading carries the full text the marker is gone from it; every later reading reads it again.
+        return work_id if work is not None and ("objective_length" in work or self._display.objective_work == work_id) else None
 
     def _observe_headlines(self):
         """W00P: compare the canonical Job headline across complete snapshots
@@ -1840,8 +1941,10 @@ class Session:
             self.state = dataclasses.replace(self.state, message=HELP)
         elif name is not None:
             self.state = step(self.state, name, self.view, page=page, rows=self.rows, columns=getattr(self, "columns", None),
-                              spare=0 if banner(self.snapshot, self.clock(), self.wall()) else 1)
+                              spare=(0 if banner(self.snapshot, self.clock(), self.wall()) else 1) - (1 if self.state.retired else 0))
         if self.state.screen == THREAD and previous_screen != THREAD:
+            self.read()
+        elif self.state.screen == DETAIL and previous_screen != DETAIL and self._objective_wanted() is not None:
             self.read()
         return self.state
 
@@ -1937,6 +2040,19 @@ def paint(screen, painted, columns, terminal):
             screen.addstr(row, start, painted.lines[row][start:end], terminal.A_BOLD | terminal.A_UNDERLINE | row_attribute(terminal, row, painted))
         except terminal.error:
             pass
+    if painted.tab and painted.lines and painted.tab[1] <= cells(fit_cells(painted.lines[0], columns)):
+        # 083: the current view's tab in reverse video; a terminal without
+        # that attribute gets it marked plainly, in capitals, same width.
+        start, end = painted.tab
+        name = painted.lines[0][start:end]
+        try:
+            reverse = bool(terminal.termattrs() & terminal.A_REVERSE)
+        except (AttributeError, terminal.error):
+            reverse = True  # what the terminal supports is unknown: the ordinary reverse video
+        try:
+            screen.addstr(0, start, name if reverse else name.upper(), (terminal.A_REVERSE if reverse else terminal.A_NORMAL) | row_attribute(terminal, 0, painted))
+        except terminal.error:
+            pass
     screen.refresh()
 
 
@@ -1946,14 +2062,14 @@ class _Signalled(Exception):
         self.number = number
 
 
-def run(place, *, interval=INTERVAL_SECONDS, source=None, project=None, archive="visible", max_snapshot_bytes=job_viewer.MAX_SNAPSHOT_BYTES):
+def run(place, *, interval=INTERVAL_SECONDS, source=None, project=None, archive="visible", max_snapshot_bytes=job_viewer.MAX_SNAPSHOT_BYTES, retired=""):
     """The curses loop: read keys, call the pure parts, paint. Returns the exit code."""
     import curses
 
     from tools import stack_command
 
     # 07J: every page title ends with exactly what `--version` prints, read once here.
-    session = Session(source_from(place, max_snapshot_bytes=max_snapshot_bytes) if source is None else source, interval=interval, project=project, archive=archive, max_snapshot_bytes=max_snapshot_bytes, version=stack_command.version_line(observe=False))
+    session = Session(source_from(place, max_snapshot_bytes=max_snapshot_bytes) if source is None else source, interval=interval, project=project, archive=archive, max_snapshot_bytes=max_snapshot_bytes, version=stack_command.version_line(observe=False), retired=retired)
 
     def signalled(number, _frame):
         raise _Signalled(number)
@@ -1979,9 +2095,9 @@ def run(place, *, interval=INTERVAL_SECONDS, source=None, project=None, archive=
             rows, columns = screen.getmaxyx()
             # THE REAL DIMENSIONS decide the layout; a 60-column terminal is 60 columns.
             painted = session.frame(rows, columns)
-            if (painted.lines, painted.selected, painted.highlights, painted.blinking) != shown:
+            if (painted.lines, painted.selected, painted.highlights, painted.blinking, painted.tab) != shown:
                 paint(screen, painted, columns, curses)
-                shown = (painted.lines, painted.selected, painted.highlights, painted.blinking)
+                shown = (painted.lines, painted.selected, painted.highlights, painted.blinking, painted.tab)
             try:
                 code = screen.get_wch()
             except curses.error:
@@ -2017,7 +2133,7 @@ def run(place, *, interval=INTERVAL_SECONDS, source=None, project=None, archive=
             signal.signal(number, handler)
 
 
-def main(argv=None, *, stream=None, source=None):
+def main(argv=None, *, stream=None, source=None, retired=""):
     parser = argparse.ArgumentParser(
         prog="job_tui",
         description="Read-only terminal interface over a v12 status snapshot. "
@@ -2051,6 +2167,8 @@ def main(argv=None, *, stream=None, source=None):
         filters["project"] = taken.project
     if taken.archive != "visible":
         filters["archive"] = taken.archive
+    if retired:
+        filters["retired"] = retired
     try:
         if source is None:
             return run(taken.status, interval=interval, **filters)

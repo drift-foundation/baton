@@ -762,6 +762,22 @@ def admitted_manual(store, job_id, document):
             project_uuid=PROJECT, source_commit='f' * 40, project_admission=port, ownership=ownership)
 
 
+def hold_record(job_id, *, work_id="00A", producer="code", reason="allowance-exhausted", used=5, allowance=5,
+                origin="deployment", episode=6):
+    """08W: a correction HOLD record as `correction_hold.record` journals it (SIMULATED; its real journal is
+    tests.job_manager.test_correction_hold). Its producer stage is `producer` (no fixed stage name); `bound` names
+    the producer and review episodes it stops, each stage by `documents.stage_id`."""
+    from baton_v12.job_manager import documents
+    return {"job_id": job_id, "work_id": work_id, "reason": reason, "used": used, "allowance": allowance, "origin": origin,
+            "verdict": {"verdict_id": "verdict-5", "checkpoint_id": "checkpoint-5", "head": "c" * 40,
+                        "findings": {"locator": "custody/review-5/findings", "content_digest": "sha256:f"}},
+            "candidate": {"head": "c" * 40, "tree": "d" * 40, "same_commit": True},
+            "bound": {"implementation": {"stage_id": documents.stage_id(job_id, producer), "episode": episode,
+                                         "attempt_id": producer + "-" + str(episode)},
+                      "review": {"stage_id": documents.stage_id(job_id, "review"), "episode": episode,
+                                 "attempt_id": "review-" + str(episode)}}}
+
+
 def installed_selector(root, authority_uuid):
     """Retain a real selector for a source-run, simulated installed fixture."""
     from pathlib import Path

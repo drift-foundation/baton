@@ -2309,12 +2309,16 @@ def _producer_identities(store, stage):
 
 def worker_identity_of(store, allocation):
     """05C: the configured identity of the worker an allocation reserved, as
-    its own pool generation froze it; None without an allocation."""
+    its own pool generation froze it; None without an allocation. 083: with
+    the worker's provider when its generation names one, so a phase's detail
+    says which provider served it."""
     if not allocation or allocation.get("generation") is None or allocation.get("worker_id") is None:
         return None
     workers = _generation_workers(store, allocation["generation"], allocation.get("generation_digest"))
     worker = workers.get(allocation["worker_id"]) if workers is not None else None
-    return identity_of(worker) if worker is not None else None
+    if worker is None:
+        return None
+    return dict(identity_of(worker), **({"provider": worker["provider"]} if worker.get("provider") else {}))
 
 
 _GENERATION_WORKERS = {}

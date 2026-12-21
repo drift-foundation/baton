@@ -217,8 +217,10 @@ class Snapshot(fixtures.JobManagerCase):
             return document
         actor = dict(authority_uuid=fixtures.UUID, principal='owner', participant='owner')
         import re
-        rerun = ('check it with `baton-v12-stack status --instance INSTANCE`, then rerun `baton-v12-stack job '
-                 + ('archive' if archived else 'restore') + ' 0W1 --instance INSTANCE` with a new operation')
+        # 082: each command is a labelled template here (no instance is known below the CLI).
+        label = 'Template, not runnable as shown; first replace <instance.json>: '
+        rerun = ("check it with " + label + "`baton-v12-stack status --instance '<instance.json>'`, then rerun " + label + "`baton-v12-stack job "
+                 + ('archive' if archived else 'restore') + " 0W1 --instance '<instance.json>'` with a new operation")
         with mock.patch.object(projection, 'status', side_effect=raced), self.assertRaisesRegex(ContractRefusal, 'changed while it was being archived.*' + re.escape(rerun)):
             job_archive.change(self.jobs, work, display='0W1', archived=archived, operation_id='race', actor=actor, operations=self.reads)
         self.assertIsNone(self.jobs.operation_record('race'))
@@ -477,6 +479,7 @@ class SharedJobProjection(TestCase):
         self.assertEqual(work_views.job_projection(document, None, None)['job_rows'][0]['job_word'], 'DONE')
 
     def test_03W_an_open_work_whose_current_run_was_cancelled_is_parked(self):
+        import re
         from baton_v12.job_manager import job_archive, work_views
         from baton_v12.contracts import ContractRefusal
         work = dict(self.row(self.read()), status='open', outcome=None)
@@ -492,10 +495,12 @@ class SharedJobProjection(TestCase):
             job_archive.check(work, '03Q', [cancelled], work['run_history'])
         self.assertIn('PARKED', str(refused.exception))
         self.assertIn('(Job open; its Run ' + acting + ' was cancelled)', str(refused.exception))
-        self.assertIn('`baton-v12-stack job replace-run 03Q --instance INSTANCE --expect-run ' + acting
-                      + ' --request-id NEW_UUID --reason TEXT`', str(refused.exception))
-        self.assertIn('`baton-v12-stack job close 03Q --instance INSTANCE --participant OWNER --request-id NEW_UUID '
-                      '--outcome cancelled --rationale TEXT`, then rerun `baton-v12-stack job archive 03Q --instance INSTANCE`', str(refused.exception))
+        # 082: every named command is rendered by the one renderer -- quoted blanks, a fresh request id.
+        self.assertRegex(str(refused.exception), re.escape("`baton-v12-stack job replace-run 03Q --instance '<instance.json>' --expect-run " + acting
+                                                           + ' --request-id ') + '[0-9a-f-]{36}' + re.escape(" --reason '<reason>'`"))
+        self.assertRegex(str(refused.exception), re.escape("`baton-v12-stack job close 03Q --instance '<instance.json>' --participant '<owner-participant>' --request-id ")
+                         + '[0-9a-f-]{36}' + re.escape(" --outcome cancelled --rationale '<rationale>'`, then rerun Template, not runnable as shown; first replace "
+                                                         "<instance.json>: `baton-v12-stack job archive 03Q --instance '<instance.json>'`"))
 
 
 class RecoveryEvidenceReads(TestCase):

@@ -675,14 +675,22 @@
          }
         ],
         "runtime": null,
+        "served_by": {
+         "account": null,
+         "family": null,
+         "model": null,
+         "vendor": null,
+         "worker": "review"
+        },
         "stage_id": "one/review",
         "state": "offered",
         "work_id": "work:one",
         "worker_identity": {
          "account": null,
-         "confirmation": "unconfirmed",
+         "confirmation": "pending",
          "family": null,
          "model": null,
+         "text": "pending: the provider has not started",
          "vendor": null,
          "worker": "review"
         }
@@ -911,6 +919,13 @@
          "cleanup": null,
          "execution_runtime": "running",
          "runtime_id": "runtime-one/review"
+        },
+        "served_by": {
+         "account": null,
+         "family": null,
+         "model": null,
+         "vendor": null,
+         "worker": "review"
         },
         "stage_id": "one/review",
         "state": "starting",

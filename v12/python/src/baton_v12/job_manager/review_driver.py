@@ -50,6 +50,7 @@ runtime will mount and it ends what a runtime produced.
 """
 
 from ..contracts import ContractRefusal, digest
+from ..contracts.errors import refuse as _refuse
 from ..contracts.errors import name_value, sample_of
 from ..worker_manager import (attempts, authorize_cleanup, boundaries,
                               cleanup_of,
@@ -280,10 +281,6 @@ def held_account(answered):
         category, code = "held", str(answered.get("reason") or "ending-held")
     return {"category": str(category), "code": str(code), "detail": str(detail),
             "attempt_id": answered.get("attempt_id")}
-
-
-def _refuse(message, *, category="refused", code="precondition"):
-    raise ContractRefusal(category, code, message)
 
 
 def _seam(value, *, needs=None, what="the integration publication seam"):
@@ -1460,6 +1457,35 @@ def _published(control, publication, *, attempt_id, frozen, assignment,
             _refuse(f"{what}'s recorded Authority answer disagrees about "
                     f"{member}", code="operation-collision")
     return answered
+
+
+def cancelled_before_freeze(control, *, attempt_id, writer_id):
+    """Job 086 (D44): AN ENDING THE OWNER'S CANCEL RETIRED BEFORE IT FROZE ANYTHING.
+
+    Field (Drift Job 003): the provider was killed (143, SIGTERM), the worker
+    answered `unable`, the ending never froze, and the owner's `job cancel`
+    then ceased the runtime and settled its cleanup. The resumed ending reads
+    its answer from a frozen result, so every tick refused "has no retained
+    frozen result", for hours. Nothing is left for this ending to perform: no
+    freeze can happen without a quiescent runtime, and the cancel retired
+    everything else. It is answered HELD, which `ending._cancelled_holds`
+    stops owing once the cancel released its allocation. The caller decides
+    the cancellation selected this attempt; this proves the rest, or answers
+    None and the ordinary path runs."""
+    from ..worker_manager import frozen_output_of
+    found = attempts.attempt_runtime_of(control, attempt_id)
+    if (frozen_output_of(control, attempt_id) is not None or type(found) is not dict
+            or found.get("execution_runtime") != "destroyed" or found.get("cleanup") not in ("retained", "complete")):
+        return None
+    writer = review_cycles.writer_of(control, writer_id)
+    if writer["runtime_attempt_id"] != attempt_id or writer["state"] == "active":
+        return None
+    line = review_cycles.line_of(control, writer["line_id"])
+    detail = (f"the Job was cancelled before attempt {name_value(attempt_id)}'s ending froze "
+              f"anything, so nothing of this ending is owed; its runtime is destroyed, its "
+              f"cleanup {found['cleanup']}, and the turn's files are kept at {line['line_path']}")
+    return {"attempt_id": attempt_id, "outcome": "held", "held_reason": detail,
+            "held_refusal": {"category": "cancelled", "code": "nothing-frozen", "detail": detail}}
 
 
 def _fenced_writer(control, *, writer_id, attempt_id, generation, what):

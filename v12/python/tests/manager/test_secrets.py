@@ -2508,12 +2508,16 @@ class EveryDurableWriterIsGuarded(unittest.TestCase):
     def test_the_verifier_layout_retirement_journal_walks_before_it_writes(self):
         """Work 03E: a FILE writer, outside the SQL universe above, so it is
         named here by pattern: the retirement record is walked for a secret
-        before its line is appended."""
+        before its line is appended. J143: the line is written through the
+        shared durable writer (`durable.write_whole`); the walk precedes EVERY
+        write form the body uses, and the body must use one."""
         source = (PACKAGE / "source_boundary.py").read_text(encoding="utf-8")
         self.assertIn("def _retire_delivered(", source)
         body = source.split("def _retire_delivered(")[1].split("\ndef ")[0]
         self.assertIn("check_no_durable_secret", body)
-        self.assertLess(body.index("check_no_durable_secret"), body.index("os.write("))
+        writes = [body.index(form) for form in ("os.write(", "durable.write_whole(", "durable.create(") if form in body]
+        self.assertTrue(writes, body)
+        self.assertLess(body.index("check_no_durable_secret"), min(writes))
 
     def test_the_sweep_can_actually_fail(self):
         """Nothing is uncovered today, so relaxing the check changes no

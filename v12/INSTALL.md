@@ -105,6 +105,44 @@ later release" below). An installation made earlier under a
 timestamp directory name keeps that path too. Give it its project name with a link
 beside it: `ln -s -- <timestamp directory name> ~/baton-instances/<project>`.
 
+### The team name: one stable name for the live instance
+
+Because each release is a new project directory, give your team one stable
+name with `instance bootstrap --team <team>` (same rule as a project name, and
+not the name of any instance directory). It is a link in the instances folder,
+`~/baton-instances/<team>`, naming the directory of the team's live instance, so
+`~/baton-instances/<team>/instance/instance.json` is always the instance your
+scripts, `status` and `tui` mean. It is per team; there is no machine-wide
+pointer (`current` is retired). The first install with `--team` makes the link.
+A later release, installed under a new project name with the same `--team`,
+leaves the link on the old instance until `job load` on the new instance moves
+it, in one step; the load refuses, loading nothing, while the old instance
+still runs, and prints that instance's stop command. Rerunning the same load
+moves a name a failed move left behind.
+
+Every command takes `--instance` through the team name, reads and changes
+alike: the command resolves it once to the real path, and that real path is
+what it records. A link you made by hand in the instances folder to an
+instance's directory (`ln -s -- <instance directory name> ~/baton-instances/<name>`) is read the
+same way, so it is fine for reads and for every other command; only
+`--team` links are moved by `job load`. Name the executable through the team name too, never a
+release's or an old instance's own path: each instance runs only its own
+installed command, so a script that keeps an old instance's command and the
+team's selector is refused after a move. One pair serves every release:
+
+```sh
+team_dir_live="$instances_dir/<team>/instance"
+"$team_dir_live/distro/baton-v12-stack" status --instance "$team_dir_live/instance.json"
+```
+
+An old instance whose team name now
+names another instance is retired: its `status` and `tui` open with
+`retired: the team name <team> names the live instance ...`, with the live
+instance's status command. A new instance whose load has not yet moved the
+name opens with `awaiting load: the team name <team> still names ...`
+instead. A retired instance's load never moves the name back. An instance installed without `--team`, or by a release that had no team
+names, cannot say so itself; open the team name instead.
+
 Keeping instances under `~/baton-instances` lets every instance's account checks
 find a stray second copy of an account's login. Provider logins never go
 anywhere else, including the CLIs' own `~/.claude` and `~/.codex`.
@@ -233,7 +271,7 @@ defaults from the image record above.
 
 ```sh
 "$baton" instance bootstrap \
-  --inputs "$inputs_file" --destination "$instances_dir" --project "$project" \
+  --inputs "$inputs_file" --destination "$instances_dir" --project "$project" --team "<team>" \
   --distro "$release_dir/distro" --repository-source "$project_repo" --channel release
 baton="$instance_dir/distro/baton-v12-stack"
 selector="$instance_dir/instance.json"
@@ -532,6 +570,9 @@ new image:
 plan="$instance_dir/config/image-switches/$provider-$team_tag.plan"   # the switch's operands, one line per worker
 (
   set -e
+  workers=$(python3 -c 'import json,sys; print(" ".join(w["worker_id"] for w in json.load(open(sys.argv[1]))["workers"] if w["deployment"].get("provider_contract", {}).get("selection", {}).get("provider") == sys.argv[2]))' \
+    "$instance_dir/deployment.json" "$provider")   # every worker of this provider in the pool
+  [ -n "$workers" ] || { echo "the pool has no $provider worker; set provider= to one it has" >&2; exit 1; }
   mkdir -p "$(dirname "$plan")"
   if [ -s "$plan" ]; then                        # a joining worker takes the plan's recorded operands
     read -r _ _ next_image plan_build plan_source < "$plan"
@@ -541,7 +582,7 @@ plan="$instance_dir/config/image-switches/$provider-$team_tag.plan"   # the swit
     plan_build=$cli_build plan_source="$release_dir/worker-context"
     : > "$plan.new"
   fi
-  for worker in claude-team-impl; do          # this provider's workers
+  for worker in $workers; do
     cut -d' ' -f1 "$plan.new" | grep -qxF "$worker" && continue    # already in the plan: read once
     current_image=$(python3 -c 'import json,sys; print(next(w["deployment"]["image_digest"] for w in json.load(open(sys.argv[1]))["workers"] if w["worker_id"] == sys.argv[2]))' \
       "$instance_dir/deployment.json" "$worker")
@@ -558,8 +599,12 @@ plan="$instance_dir/config/image-switches/$provider-$team_tag.plan"   # the swit
 )
 ```
 
-List your own worker names for this provider in the loop (`pool check` prints
-them). The plan, under the instance's `config/image-switches/`, holds one line
+The block takes the workers from the pool itself: every worker in the
+instance's `deployment.json` whose provider is `$provider`, so it is pasted
+unchanged whatever the workers are called. A pool with workers of two providers
+builds a team image per provider: run this section once with `provider=claude`
+and once with `provider=codex`; each provider's switch has its own plan.
+The plan, under the instance's `config/image-switches/`, holds one line
 per worker: its image before the switch, the new image's ID, the CLI build and
 the release's `worker-context`, each read once, when the worker joins the plan.
 `pool check` reads every plan there: while a worker still runs a plan's
@@ -577,9 +622,11 @@ operands, which resumes its pending selection (or reports `unchanged` if it had
 finished before its marker was written); the workers after it follow. Rereading
 a worker's current image, or switching a finished worker while another's
 switch is pending, would be refused, so never delete or edit the plan or its
-markers to retry. **A worker added later** with `pool add-worker` starts on
-the release's image: add its name to the loop and paste the same block again
-with the same `team_tag`. It joins the existing plan (its current image read
+markers to retry. A worker removed and added again under the same name is a
+new worker that the plan's marker would skip: switch it with a new `team_tag`.
+**A worker added later** with `pool add-worker` starts on
+the release's image: paste the same block again with the same `team_tag` (the
+block finds the new worker in the pool). It joins the existing plan (its current image read
 then; the plan's image, CLI build and `worker-context` kept), the workers
 already switched are skipped, and it is switched to the same image. Only a rebuilt team image takes
 a new `team_tag` (so a new plan) and the same build, check and switch. A later
@@ -693,7 +740,18 @@ template it resolved.
   --verification=--check` (a word starting with a dash is written with `=`).
   Leave it out to verify with the instance's default, the command `pool
   set-verification` last set (the first worker's `--verification` until then). Retain the creation
-reply's Job and Run IDs; `job status J --instance "$selector"` reads that Job.
+reply's Job and Run IDs: its `work_id` is the Job ID (`<8 hex>-W<n>`, the `J`
+that `job` commands take; status also shows it as a short display ID such as
+`0AB`), and its `job_id` is the UUID of the Job's first Run (`job_id` is the
+store's older name for a Run). `job status J --instance "$selector"` reads that
+Job and names its Runs.
+A creation the instance's serving manager has not answered yet replies
+`"state": "pending"` with `job_id` alone; run the same command again for the
+completed reply, which names both. Until a Run's result is handed in and
+assessed, status shows its model attribution and reported identity as
+`pending: ...`, saying why (the provider has not started; read when the Run
+hands in its result; result handed in, awaiting assessment). That is expected,
+not a fault.
 A successful submission is not completion or acceptance; the TUI shows execution,
 review and any required owner action. Repeat the original request file/operands
 if the creation reply is lost. From here, [Effective Baton](docs/EFFECTIVE-BATON.md)
@@ -743,8 +801,16 @@ old_instance_dir="$instances_dir/<old project>/instance"
 ```
 
 Install the new release as a new project name with this guide (unpack, worker
-images, bootstrap, accounts, workers, project). Then, with `baton` and
-`selector` naming the NEW instance:
+images, bootstrap with the same `--team`, accounts, workers, project). The old name is still taken:
+the old instance stays at `<old project>/instance` (its records hold absolute
+paths, so it is never moved, and the export left it as it was), and
+`instance bootstrap` installs only into `<destination>/<project>/instance`,
+refusing one that already holds a runtime or an instance selector ("there is
+already a runtime at ...; nothing here upgrades a deployment in place"). Baton
+has no command that retires an instance, so keep the old one; it still holds
+the Runs and evidence the export does not carry. Then, with `baton` and
+`selector` naming the NEW instance (the load also moves the team name to it,
+see "The team name" above; it refuses while the old instance runs):
 
 ```sh
 "$baton" job load --instance "$selector" --input "$HOME/jobs-export.json" --request-id "$(uuidgen)"

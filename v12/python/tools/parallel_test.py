@@ -194,6 +194,9 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     "tests.manager.test_contracts_inventory",
                     "tests.manager.test_dependencies",
                     "tests.manager.test_diagnostic_rendering",
+                    # 08E: `baton_v12.durable`, the one durable file replacement.
+                    # PARALLEL: files under this case's own temporary directory.
+                    "tests.manager.test_durable",
                     # W34998's failed-start destroy provider. PARALLEL: a
                     # recording fake engine and this suite's own temporary
                     # roots; no daemon, image or container anywhere in it.

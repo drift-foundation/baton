@@ -488,3 +488,184 @@ def scenario(self, *, safety=False, shallow=False, owner_settled=False, interrup
         for p in Path(a["custody_locator"][7:]).rglob("*") if p.is_file()} for a in receipt["artifacts"]}, artifact_bytes)
     from baton_v12.integration import driver
     self.assertIsNone(driver.publication_for_attempt(control, attempt_id=attempt))
+
+
+def _admitted(control, attempt):
+    """How many preparation windows this attempt has ever been admitted (ordinals)."""
+    from baton_v12.worker_manager import workspaces
+    count = 0
+    while control.operation_record(workspaces._preparing_id(attempt, count + 1)) is not None:
+        count += 1
+    return count
+
+
+def _signal_ended_claude(test):
+    """Job 086 (D44): a fresh implementation whose fake Claude provider exits 143
+    (SIGTERM) after a partial edit, on the owner-start fixture. Real owners; the
+    provider and engine are this suite's simulations, never a live run."""
+    from tests.tools import test_owner_phase_start as owner_tests
+    base = providers.SelectedBase
+
+    class Fixture(owner_tests.OwnerPhaseStart, base):
+        turn = base.turn
+        worker = base.worker
+
+        def provider(self, **operands):
+            run = base.provider(self, **operands)
+
+            def invoke(argv, **opts):
+                answer = run(argv, **opts)
+                if argv[0] == "claude" and argv != ["claude", "--version"]:
+                    return subprocess.CompletedProcess(argv, 143)
+                return answer
+            return invoke
+
+        def bootstrap_document(self):
+            for stage in self.submission['jobs'][0]['stages']:
+                stage['profile_digest'] = self.config['profile_digest']
+            return super().bootstrap_document()
+
+    case = Fixture('test_standalone_implementation_settlement')
+    test.addCleanup(case.doCleanups)
+    case.setUp()
+    case.reported = None
+    real_engine = type(case.engine).__call__
+
+    def filtered(engine, argv, **kwargs):
+        if argv[1] == 'ps' and any(str(word).startswith('name=') for word in argv):
+            return engine.answer(stdout='')
+        return real_engine(engine, argv, **kwargs)
+    case.enterContext(mock.patch.object(type(case.engine), '__call__', filtered))
+    case.reconnect()
+    case.drive(case.job, case.ops, 'implementation', 'waiting')
+    attempt = case.only_attempt(case.ops, 'implementation')
+    case.turn(case.control, 'implementation', attempt, case.mounted(case.ops, 'implementation', attempt),
+              edits={'harness.py': "print('partial work')\n"})
+    return case, attempt
+
+
+class ProviderSignalConclusion(unittest.TestCase):
+    """Job 086 (D44, Drift Job 003): a provider killed mid-turn (exit 143,
+    SIGTERM), its `unable` ending, and the conclude that followed it."""
+
+    def conclude_reason(self, report):
+        return [one["detail"]["message"] for one in report["spoken"] if one["act"] == "conclude"]
+
+    def test_a_refused_conclude_spends_no_preparation_per_tick(self):
+        """(2) The ending's window over a COMPLETED preparation was minted anew on
+        every re-entry, so a conclude refused after its roots were mounted spent one
+        ordinal per tick until the 64-preparation bound. SIMULATED refusal at the
+        credential step, right after the mount: the ending's first re-entry opens
+        one window and every later tick reuses it; a restarted manager opens at
+        most one more, so the bound is never reached on this path."""
+        from baton_v12.contracts import ContractRefusal
+        from tools import single_worker
+        case, attempt = _signal_ended_claude(self)
+        launched = _admitted(case.control, attempt)
+        self.assertEqual(launched, 1)
+
+        def refused(*_args, **_named):
+            raise ContractRefusal("refused", "precondition", "simulated refusal after the ending mounted its roots")
+        counts = []
+        with mock.patch.object(single_worker._SingleWorker, "_credential", refused):
+            for tick in range(8):
+                if tick == 4:
+                    case.ops.close()
+                    case.reconnect()
+                report = sweep(case.job, case.ops, now=fixtures.NOW)
+                self.assertEqual(self.conclude_reason(report), ["simulated refusal after the ending mounted its roots"])
+                counts.append(_admitted(case.control, attempt))
+        self.assertEqual(counts[:4], [launched + 1] * 4)
+        self.assertEqual(len(set(counts[4:])), 1)
+        self.assertLessEqual(counts[4], counts[3] + 1)
+        # The ending then proceeds exactly as before, without another window.
+        sweep(case.job, case.ops, now=fixtures.NOW)
+        self.assertEqual(_admitted(case.control, attempt), counts[-1])
+        self.assertEqual(model_attribution.assessment_of(case.control, attempt)["cause"], "model-attribution-missing")
+
+    def test_only_the_holders_own_completed_window_is_reused(self):
+        """Negative: reuse is not a bypass. Every exclusion is still asked of the
+        holder, and a caller presenting no capability (a capability cannot be
+        composed) is minted a new window, as before."""
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.worker_manager import workspaces
+        case, attempt = _signal_ended_claude(self)
+        what = "preparing attempt " + attempt + "'s roots"
+        held = workspaces.admit_preparation(case.control, attempt, what, attempt)
+        self.assertEqual(_admitted(case.control, attempt), 2)
+        self.assertIs(workspaces.admit_preparation(case.control, attempt, what, attempt, holding=held), held)
+        self.assertEqual(_admitted(case.control, attempt), 2)
+        refusal = ContractRefusal("refused", "precondition", "simulated offered material")
+        with mock.patch.object(workspaces, "_offered_material_refusal", return_value=refusal):
+            with self.assertRaisesRegex(ContractRefusal, "simulated offered material"):
+                workspaces.admit_preparation(case.control, attempt, what, attempt, holding=held)
+        fresh = workspaces.admit_preparation(case.control, attempt, what, attempt)
+        self.assertIsNot(fresh, held)
+        self.assertEqual(_admitted(case.control, attempt), 3)
+
+    def test_a_signal_ended_provider_is_named_by_its_exit_and_its_work_is_located(self):
+        """(3) and (4): status names `provider exited 143 (SIGTERM)` as the cause,
+        never the bound beside it, offers the retry, and says where the unable
+        turn's work is kept."""
+        from baton_v12.job_manager import status
+        from tools import job_observation
+        case, attempt = _signal_ended_claude(self)
+        for _ in range(3):
+            sweep(case.job, case.ops, now=fixtures.NOW)
+        self.assertEqual(model_attribution.provider_failure(case.control, attempt),
+                         {"kind": "provider exited 143 (SIGTERM)", "detail": "provider exited 143 (SIGTERM)"})
+        self.assertEqual(model_attribution.hold_refusal(case.control, attempt),
+                         "provider failure: provider exited 143 (SIGTERM) is not acceptable work; retry the phase")
+        document = status(case.job, case.ops, observed_at=fixtures.NOW)
+        job = document["jobs"][0]
+        stage = job["stages"][0]
+        self.assertEqual(stage["runtime"]["provider_failure"], "provider exited 143 (SIGTERM)")
+        kept = stage["runtime"]["kept_work"]
+        self.assertTrue(os.path.isdir(kept["repository"]), kept)
+        # (4) the COLLECTED patch, by its own path in the attempt's custody.
+        self.assertTrue(kept["patch"].endswith("/proposal/change.patch"), kept)
+        self.assertIn("harness.py", Path(kept["patch"]).read_text())
+        self.assertIn("partial work kept: collected patch " + kept["patch"], job_observation._ordinary_reason(stage, stage["state"]))
+        view = job_observation.job_view(document, job)
+        self.assertIn("conclude: provider failure: provider exited 143 (SIGTERM)", view["wait_reasons"])
+        self.assertNotIn("bound", " ".join(view["wait_reasons"]))
+        declared = job_observation._declared_ending(stage)
+        self.assertIn("provider exited 143 (SIGTERM)", declared)
+        self.assertLess(declared.index("provider exited 143"), declared.index("provider bound"))
+        actions = job_observation.decision_actions(job, view["phases"])
+        self.assertEqual([one["command"].split()[:2] for one in actions], [["run", "start-phase"]], actions)
+        self.assertIn("provider exited 143 (SIGTERM)", actions[0]["reason"])
+
+    def test_a_cancel_ends_an_unable_ending_that_froze_nothing(self):
+        """(1) The field shape (Drift Job 003): the worker answered unable, its
+        runtime was gone before the ending froze anything (simulated at the
+        engine), and the owner's `job cancel` then retired it -- after which every
+        tick refused "has no retained frozen result" for hours. Before the cancel
+        the refusal names its exits and spends no preparation per tick; after it
+        the ending is answered held once and is no longer owed."""
+        from baton_v12.job_manager import cancellation, ending
+        from baton_v12.worker_manager import attempts, frozen_output_of
+        case, attempt = _signal_ended_claude(self)
+        case.engine.__dict__.setdefault("gone", set()).add(attempts.attempt_runtime_of(case.control, attempt)["runtime_id"])
+        counts = []
+        for _ in range(3):
+            said = self.conclude_reason(sweep(case.job, case.ops, now=fixtures.NOW))
+            self.assertEqual(len(said), 1, said)
+            for exit_ in ("still holds writer", "run settle-attempt", "job cancel", "job replace-run"):
+                self.assertIn(exit_, said[0])
+            counts.append(_admitted(case.control, attempt))
+        self.assertLessEqual(counts[0], 2)
+        self.assertEqual(set(counts), {counts[0]})
+        cancellation.request(case.job, job_id=case.submission["jobs"][0]["job_id"], reason="D44")
+        spoken = []
+        for _ in range(6):
+            spoken.append(self.conclude_reason(sweep(case.job, case.ops, now=fixtures.NOW)))
+        held = [one for one in spoken if one and "froze anything" in one[0]]
+        self.assertEqual(len(held), 1, spoken)
+        self.assertEqual(spoken[-2:], [[], []], spoken)
+        self.assertNotIn("no retained frozen result", str(spoken))
+        self.assertEqual(ending.pending_endings(case.job), [])
+        self.assertEqual(_admitted(case.control, attempt), counts[0])
+        self.assertIsNone(frozen_output_of(case.control, attempt))
+        place = held[0][0].split("files are kept at ", 1)[1]
+        self.assertEqual(Path(place, "harness.py").read_text(), "print('partial work')\n")

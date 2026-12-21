@@ -11,10 +11,11 @@ Historical Run receipts remain read-only detail. They never imply a Job-level
 act, even when all its Runs were hidden by the retired command (OBS-J2).
 """
 
+from .. import durable
 from ..records import read_rows
 import json
 
-from ..contracts import ContractRefusal
+from ..contracts.errors import refuse as _refuse
 from ..worker_manager import boundaries
 from .store import job_signature
 
@@ -31,31 +32,33 @@ WAITING_BEHIND_FAILURE = ("blocked", "planned")
 # spelling with its exact operands (J is the Job, R a Run, A an attempt). This
 # package cannot import `tools.cli_renames`, so STEPS is the one list, and
 # tests/tools/test_terminal_job_archive.py parses each entry through the router.
+# 082: each entry is the command's exact words, rendered by the one renderer (`command_line.filled`): a fresh
+# request id, the `<instance>` blank unless the caller holds the selector, every operand quoted.
 STEPS = dict(
-    archive="baton-v12-stack job archive {job} --instance INSTANCE",
-    restore="baton-v12-stack job restore {job} --instance INSTANCE",
-    status="baton-v12-stack status --instance INSTANCE",
-    view="baton-v12-stack job status {job} --instance INSTANCE",
-    mark_done="baton-v12-stack job mark-done {job} --run {run} --instance INSTANCE --request-id NEW_UUID --reason REASON",
-    replace="baton-v12-stack job replace-run {job} --instance INSTANCE --expect-run {run} --request-id NEW_UUID --reason TEXT",
-    close="baton-v12-stack job close {job} --instance INSTANCE --participant OWNER --request-id NEW_UUID --outcome {outcome} --rationale TEXT",
-    elsewhere="baton-v12-stack job satisfied-elsewhere --help",
-    withdraw_replacement="baton-v12-stack job withdraw-replacement {job} --instance INSTANCE --expect-run {run} --reason REASON",
-    withdraw_start="baton-v12-stack run withdraw-start {run} --instance INSTANCE --start-operation START --request-id NEW_UUID --reason REASON",
-    cancel="baton-v12-stack job cancel {job} --run {run} --instance INSTANCE --reason REASON",
-    complete="baton-v12-stack job complete-run {job} --run {run} --instance INSTANCE --message TEXT",
-    cancel_status="baton-v12-stack job cancel-status {job} --run {run} --instance INSTANCE",
-    removal="baton-v12-stack run settlement-preview {run} --instance INSTANCE --attempt {attempt}",
+    archive=("job", "archive", "{job}", "--instance", "{instance}"),
+    restore=("job", "restore", "{job}", "--instance", "{instance}"),
+    status=("status", "--instance", "{instance}"),
+    view=("job", "status", "{job}", "--instance", "{instance}"),
+    mark_done=("job", "mark-done", "{job}", "--run", "{run}", "--instance", "{instance}", "--request-id", "{request_id}", "--reason", "{reason}"),
+    replace=("job", "replace-run", "{job}", "--instance", "{instance}", "--expect-run", "{run}", "--request-id", "{request_id}", "--reason", "{reason}"),
+    close=("job", "close", "{job}", "--instance", "{instance}", "--participant", "<owner-participant>", "--request-id", "{request_id}",
+           "--outcome", "{outcome}", "--rationale", "<rationale>"),
+    elsewhere=("job", "satisfied-elsewhere", "--help"),
+    withdraw_replacement=("job", "withdraw-replacement", "{job}", "--instance", "{instance}", "--expect-run", "{run}", "--reason", "{reason}"),
+    withdraw_start=("run", "withdraw-start", "{run}", "--instance", "{instance}", "--start-operation", "<start-operation>",
+                    "--request-id", "{request_id}", "--reason", "{reason}"),
+    take_manual=("job", "take-manual-control", "{job}", "--run", "{run}", "--instance", "{instance}", "--request-id", "{request_id}"),
+    cancel=("job", "cancel", "{job}", "--run", "{run}", "--instance", "{instance}", "--reason", "{reason}"),
+    complete=("job", "complete-run", "{job}", "--run", "{run}", "--instance", "{instance}", "--message", "<message>"),
+    cancel_status=("job", "cancel-status", "{job}", "--run", "{run}", "--instance", "{instance}"),
+    removal=("run", "settlement-preview", "{run}", "--instance", "{instance}", "--attempt", "{attempt}"),
 )
 
 
 def step(name, **operands):
-    """One named command, quoted for a refusal."""
-    return "`" + STEPS[name].format(**operands) + "`"
-
-
-def _refuse(message):
-    raise ContractRefusal("refused", "precondition", message)
+    """One named command, in backticks for a refusal (082: `command_line.inline` of its filled words)."""
+    from .. import command_line
+    return command_line.inline(command_line.filled(STEPS[name], **dict(dict(reason="<reason>"), **operands)))
 
 
 def _latest(store, kind, key):
@@ -171,7 +174,7 @@ def check(work, display, runs, selection, unknown=(), states=None):
                     + step("replace", job=job, run=current) + ", or close it with "
                     + step("close", job=job, outcome="cancelled") + ", then rerun " + step("archive", job=job))
         _refuse("Job " + job + " cannot be archived: it has no terminal outcome (status " + str(work.get("status")) + ", phase "
-                + str(work.get("phase")) + "); " + how + "close it with " + step("close", job=job, outcome="OUTCOME")
+                + str(work.get("phase")) + "); " + how + "close it with " + step("close", job=job, outcome="<outcome>")
                 + " or record delivery elsewhere (" + step("elsewhere") + "), then rerun " + step("archive", job=job))
     for run in unknown:
         _refuse("Job " + job + " cannot be archived: Run " + run + " is reserved but was never admitted; withdraw it with "
@@ -181,7 +184,7 @@ def check(work, display, runs, selection, unknown=(), states=None):
             # 057: a MANUAL host Run has no worker to stop; `job cancel` is never its exit.
             _refuse("Job " + job + " cannot be archived: its MANUAL host Run " + one["job_id"] + " is still open, and archive ends it "
                     "only as the authenticated owner; rerun " + step("archive", job=job) + " as the instance owner, or end it with "
-                    + step("close", job=job, outcome="OUTCOME") + " if the Job is still open")
+                    + step("close", job=job, outcome="<outcome>") + " if the Job is still open")
         # 07H: every other Run must be terminal (`admission_drain.run_states`): cancel a live one, complete any other.
         live, terminal, _how = states.get(one["job_id"], (True, False, None))
         if is_host_run(one) or terminal:
@@ -422,7 +425,7 @@ def change_authorized(store, authority, owner, *, work, archived, operation_id, 
     versions = (admission_drain.revision(store), admission_drain.revision(control))
     before = _identity(store, work_id)
     if archived and expected['work']['status'] != 'closed':
-        raise Refusal('Job is open; close it with ' + step('close', job=work_id, outcome='OUTCOME') + ' before ' + step('archive', job=work_id))
+        raise Refusal('Job is open; close it with ' + step('close', job=work_id, outcome='<outcome>') + ' before ' + step('archive', job=work_id))
     document = job_document(store, operations, work_id, [row['job_id'] for row in expected['selection']['history']])
     runs = [one for one in document['jobs'] if run_work(one) == work_id]
     known = {one['job_id'] for one in runs}
@@ -640,6 +643,12 @@ MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
 _archive_cache = {}
 
 
+def published(document):
+    """08B: what a status document publishes -- every Job objective as its summary (`work_views.summarized`)."""
+    from .work_views import summarized
+    return summarized(document)
+
+
 def compact(document):
     """The published serialization: no indentation, no padding (046)."""
     return json.dumps(document, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -688,30 +697,25 @@ def read_archive(place, marker, *, limit=MAX_ARCHIVE_BYTES):
 
 
 def write_live(place, live):
-    """Write only the live status document, compact and atomically (sibling
-    temporary, then rename). 047c: the publisher's re-render of an unchanged
-    store rewrites this alone; the archive beside it is left byte-for-byte."""
-    import os
-    from pathlib import Path
-    place = Path(place)
-    temporary = place.with_suffix(".json.tmp")
-    temporary.write_bytes(compact(live) + b"\n")
-    os.replace(temporary, place)
+    """Write only the live status document, compact, atomically and durably
+    (`baton_v12.durable.replace`). 047c: the publisher's re-render of an
+    unchanged store rewrites this alone; the archive beside it is left
+    byte-for-byte."""
+    durable.replace(place, compact(live) + b"\n", mode=0o666)
 
 
 def publish(place, document):
     """Write `document` as the live status document at `place` and its archive beside it.
 
-    Both are written compact and atomically (sibling temporary, then rename).
+    Both are written compact, atomically and durably (`baton_v12.durable.replace`).
     The archive goes first, and only when its bytes changed, so a live
     document never names an archive that is not yet there; with nothing
     archived the archive file is removed after the live document no longer
     names it.
     """
-    import os
     from pathlib import Path
     place = Path(place)
-    live, archived = split(document) if isinstance(document, dict) else (document, None)
+    live, archived = split(published(document)) if isinstance(document, dict) else (document, None)
     beside = archive_path(place)
     if archived is not None:
         data = compact(archived)
@@ -721,9 +725,7 @@ def publish(place, document):
         except FileNotFoundError:
             current = None
         if current != data:
-            temporary = beside.with_suffix(".json.tmp")
-            temporary.write_bytes(data)
-            os.replace(temporary, beside)
+            durable.replace(beside, data, mode=0o666)
     write_live(place, live)
     if archived is None:
         try:

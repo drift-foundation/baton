@@ -10,16 +10,13 @@ from functools import wraps
 from uuid import NAMESPACE_URL, uuid5
 
 from ..contracts import ContractRefusal, digest, digest_of_bytes
+from ..contracts.errors import refuse
 from ..records import read_rows
 from . import attempts, intake, review_cycles, answered_recovery, model_attribution
 from .store import manager_signature
 
 KIND = 'review-line.implementation-input/1'
 REVIEW_KIND = 'review-line.manual-review-input/1'
-
-
-def refuse(message):
-    raise ContractRefusal('refused', 'precondition', message)
 
 
 # 01L S6a: the installed spellings. `job cancel` and `job cancel-status` take

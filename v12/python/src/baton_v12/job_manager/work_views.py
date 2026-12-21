@@ -4,6 +4,66 @@ from . import project_views
 SCHEMA = 'baton.v12.work-read/1'
 
 
+# 08B (owner 2026-12-20): a Job objective is up to 32 KiB, and the status document repeats it in every
+# receipt that carries it (capture, nomination, Run selection, project binding: ~7 copies a Job), so 45
+# full briefs made a 10 MB status.json. The published document keeps the first lines and a last line
+# naming the full length and where the full text is read; `objective_length` beside it is that length. `job status J`, the TUI Details (`read_objective`) and
+# the worker's task read the full text from the Authority.
+SUMMARY_LINES = 3
+SUMMARY_CHARS = 240
+FULL_TEXT = 'job status J'
+
+
+def summary(text):
+    """The first lines of an objective, at most SUMMARY_LINES lines and SUMMARY_CHARS characters."""
+    return '\n'.join(text.splitlines()[:SUMMARY_LINES])[:SUMMARY_CHARS].rstrip()
+
+
+def summarized(document):
+    """The published form of a status document: every `objective` longer than its summary is replaced
+    by the summary and its note, with `objective_length` beside it. A short objective is left byte-identical; the
+    document passed in is not changed."""
+    def walk(value):
+        if isinstance(value, list):
+            return [walk(one) for one in value]
+        if not isinstance(value, dict):
+            return value
+        held = {key: walk(one) for key, one in value.items()}
+        text = value.get('objective')
+        if isinstance(text, str) and summary(text) != text:
+            # The note is part of the published text, so every renderer shows it as it shows any objective.
+            held.update(objective=summary(text) + '\n(first lines of ' + str(len(text)) + ' characters; full text: '
+                        + FULL_TEXT + ')', objective_length=len(text))
+        return held
+    return walk(document)
+
+
+def scheduled_text(authority, store, work_id):
+    """(title, objective) of a Job created with its first Run (`job create --schedule`), which has no
+    capture: that Run's committed creation receipt, else (a creation interrupted before it committed)
+    the Run's retained request. (None, None) with no Job store or no Run."""
+    from . import creation, creation_requests
+    run = (authority.work_project(work_id) or {}).get('job_id')
+    if store is None or not run:
+        return None, None
+    created = creation.created_receipt(store, run)
+    if created is not None:
+        return created.get('display_name'), (created.get('task') or {}).get('statement')
+    task = ((creation_requests.retained_request(store, run) or {}).get('request') or {}).get('task') or {}
+    return task.get('task_id'), task.get('statement')
+
+
+def job_text(authority, store, work_id):
+    """08B: THE reading of a Job's title and FULL current objective, for every Job: its capture at the
+    current revision, else its scheduled Run's text (`scheduled_text`, revision None)."""
+    captured = authority.work_capture(work_id)
+    if captured is not None:
+        return dict(title=captured['display_name'], objective=captured['objective'],
+                    objective_revision=captured['objective_revision'])
+    title, objective = scheduled_text(authority, store, work_id)
+    return dict(title=title, objective=objective, objective_revision=None)
+
+
 def identity(work):
     return (work['authority_uuid'], work['work_id'])
 
@@ -34,7 +94,7 @@ def join(document, snapshot, projects, teams):
         elif raw['work_id'] in admitted:
             binding = dict(admitted[raw['work_id']])
         works.append(dict(raw, authority_uuid=snapshot['authority_uuid'], display_name=capture.get('display_name'),
-                          objective=capture.get('objective'), objective_revision=capture.get('objective_revision'),
+                          objective=capture.get('objective') or raw.get('objective'), objective_revision=capture.get('objective_revision'),
                           project_binding=binding, job_id=link,
                           admission='linked' if link in jobs else 'admission incomplete / join pending' if link else 'not nominated',
                           archived=bool((archives.get(raw['work_id']) or {}).get('archived')),

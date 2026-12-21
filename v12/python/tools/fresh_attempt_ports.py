@@ -29,6 +29,7 @@ from pathlib import Path
 from baton_v12.authority import Authority, Refusal
 from baton_v12.contracts import ContractRefusal
 from baton_v12.contracts.errors import name_value
+from baton_v12.exits import attach, exit as _exit
 from baton_v12.worker_manager import attempts
 
 
@@ -842,7 +843,6 @@ _PENDING = {"runtime": ("runtime-upgrade.json", "finish the pending runtime upgr
 
 def pending_refusal(root, kind):
     """The guard's refusal for one pending upgrade, carrying its retry as an argv exit."""
-    from baton_v12.worker_manager.integration_retirement import _exit
     from tools import instance, pool
     name, said = _PENDING[kind]
     try:
@@ -864,6 +864,6 @@ def pending_refusal(root, kind):
             ["--worker-images", "<worker-images.json>"] if type(intent) is dict and intent.get("workers") else [])
     command, fill = pool.template(words)
     refusal = BindingRefusal(said)
-    refusal.exits = [_exit("retry", command, "finish the pending " + {"runtime": "runtime upgrade", "policy":
-                     "policy transition", "image": "image upgrade"}[kind] + " with its recorded operands", fill)]
+    attach(refusal, [_exit("retry", command, "finish the pending " + {"runtime": "runtime upgrade", "policy":
+                     "policy transition", "image": "image upgrade"}[kind] + " with its recorded operands", fill)])
     return refusal

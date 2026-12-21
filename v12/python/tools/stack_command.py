@@ -363,6 +363,34 @@ def main(argv=None):
     # after this line (rename lookups included) is given the same words with
     # the selector replaced by its real path, never the words as typed.
     argv = selected(argv)
+    # 082 (review r1): every command an owner below names completes with THIS selector, as the operator typed it.
+    end = argv.index("--") if "--" in argv else len(argv)
+    chosen = next((typed(word.split("=", 1)[1]) for word in argv[:end] if word.startswith(INSTANCE + "=")), None)
+    if chosen is None and not command_errors.flags_given(argv[:end], AUTHORITY_PAIR):
+        # Review r2: with --instance omitted a verb runs on this command's own instance (`instance.own_selector`, 059),
+        # so that is the selector its printed commands name; none (a source run) leaves the labelled blank.
+        # J143 (review r1 C-a): read ONCE, here, before any store is opened (DB-1), and never for a command that
+        # names its Authority by store and UUID: that pair is checked before any default (05O).
+        from tools import instance
+        try:
+            chosen = instance.own_selector()
+        except (instance.InstanceRefusal, OSError, ValueError):
+            chosen = None
+    from baton_v12 import command_line
+    token = command_line.SELECTED.set(chosen)
+    try:
+        return _selected_main(argv)
+    finally:
+        command_line.SELECTED.reset(token)
+
+
+# 05O: the Authority named by its store and UUID instead of --instance.
+AUTHORITY_PAIR = ("--authority-store", "--authority-uuid")
+
+
+def _selected_main(argv):
+    """`main` after the one selector is read: renames refused, then the subcommand dispatched."""
+    from tools import cli_renames
     # 01L S6a: AN OLD SPELLING IS REFUSED WITH THE EXACT NEW ONE, never
     # served under its old name and never a dead end.
     said = cli_renames.refusal(argv)

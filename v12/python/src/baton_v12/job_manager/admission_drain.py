@@ -13,6 +13,7 @@ from contextlib import contextmanager
 
 from ..authority.catalog import _Owner
 from ..contracts import ContractRefusal
+from ..contracts.errors import refuse as _refuse
 from ..worker_manager import boundaries
 from .store import job_signature
 
@@ -21,10 +22,6 @@ DRAIN_KIND = "instance.admission-control"
 WORKER_KIND = "worker.assignment-control"
 EFFECT_KIND = "instance.dispatch-intent"
 END_KIND = "instance.dispatch-returned"
-
-
-def _refuse(message):
-    raise ContractRefusal("refused", "precondition", message)
 
 
 def _owner(store, owner):

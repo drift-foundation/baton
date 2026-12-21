@@ -60,8 +60,12 @@ def catalog(document, path, authority_uuid, jobs=None, control=None, authority=N
                 for work in work_snapshot["works"]:
                     if work.get("capture"):
                         work["dependency_view"] = work_dependencies.evaluate(jobs, authority, work["work_id"])
+            from . import work_views
             for work in work_snapshot["works"]:
                 work["run_history"] = authority.job_runs(work["work_id"])
+                if not work.get("capture") and jobs is not None:
+                    # 08B: a Job created with its first Run has no capture; its objective is that Run's.
+                    work["objective"] = work_views.scheduled_text(authority, jobs, work["work_id"])[1]
             projects = authority.catalog_projects()
             teams = {row["team_uuid"]: row["display_name"] for row in authority.catalog_teams()}
         from . import work_views

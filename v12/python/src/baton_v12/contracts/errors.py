@@ -31,6 +31,7 @@ review round:
 """
 
 from types import MappingProxyType
+from ..exits import attach
 
 __all__ = ["ContractRefusal", "ERROR_CODES", "is_closed_pair", "name_value",
            "path_value", "label_of", "sample_of", "counted_sample_of",
@@ -342,7 +343,7 @@ class ContractRefusal(Exception):
             # 05R round 8: the commands this refusal carries, as its own
             # member, and its sentence bounded over them (`_sentence`).
             message = _sentence(message, exits, live)
-            self.exits = [dict(one) for one in exits]
+            attach(self, exits)
             self.args = (message,)
         try:
             message.encode("utf-8")
@@ -444,6 +445,22 @@ class ContractRefusal(Exception):
 
     def __str__(self):
         return self.message
+
+
+def refuse(message, *, category="refused", code="precondition", durable=False):
+    """Raise the ordinary manager refusal: the ONE place a module's `_refuse` assembles it.
+
+    07O D13: every module re-wrote this raise with its own default pair. A
+    module binds its default by importing `refuse` (refused/precondition) or
+    `refuse_schema` (integrity/schema) as its `_refuse`; a site that needs
+    another pair names it.
+    """
+    raise ContractRefusal(category, code, message, durable=durable)
+
+
+def refuse_schema(message, *, category="integrity", code="schema", durable=False):
+    """`refuse` defaulting to the integrity/schema pair a malformed document carries."""
+    refuse(message, category=category, code=code, durable=durable)
 
 
 def _shown(text, limit=_NAME_LIMIT):

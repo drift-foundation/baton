@@ -4,6 +4,7 @@ from ..records import read_rows
 import json
 
 from ..contracts import ContractRefusal, digest
+from ..exits import attach, exit as _exit, refusal as _refusal
 from . import episodes, scheduler, submission
 from .owner_phase_start import refuse, phase_matches
 from .store import job_signature
@@ -188,7 +189,6 @@ def _managed_recovery(stage, control, installed=None):
     reason is the owner's own, so that exit is a TEMPLATE: `fill` names it.
     """
     from ..worker_manager import attempts
-    from ..worker_manager.integration_retirement import _exit
     runtime = attempts.attempt_runtime_of(control, stage["attempt_id"])
     if runtime is not None and runtime["runtime_id"] is not None:
         # Round 5 (C-d): whoever names the instance puts it ahead of `--json`, where status reads it (`command_errors.selecting`).
@@ -200,7 +200,6 @@ def _managed_recovery(stage, control, installed=None):
 
 def _refuse_recovery_required(operands, stage=None, managed_integration=False, installed=None, control=None):
     """Refuse a settlement over a recovery-required allocation, naming the recovery that works for THIS attempt."""
-    from ..worker_manager.integration_retirement import _exit, _refusal
     if stage is not None and stage['kind'] == 'integration' and not managed_integration:
         # 05L-D: a DIRECT integration is never sent to the removal preview. Docker's
         # answer by the journalled name settles it, with no owner confirmation.
@@ -255,10 +254,10 @@ def ordinary_exits(store, operands):
     text = "settle this attempt with its ordinary settlement"
     selector = worker_lock.selector_of(store)
     if selector is None:
-        return [temp_space_ledger.exit_of('settle', text + '; ' + worker_lock.NO_SELECTOR)]
+        return [_exit('settle', None, text + '; ' + worker_lock.NO_SELECTOR)]
     words = ['run', 'settle-attempt', operands['job_id'], '--phase', operands['phase'], '--attempt', operands['attempt_id']]
-    return [temp_space_ledger.exit_of('settle', text, [worker_lock.executable(), *words, '--instance', selector,
-                                                       '--request-id', worker_lock.request_id(*words, 'ordinary-settlement')])]
+    return [_exit('settle', [worker_lock.executable(), *words, '--instance', selector,
+                            '--request-id', worker_lock.request_id(*words, 'ordinary-settlement')], text)]
 
 
 def ordinary_said(store, operands):
@@ -286,7 +285,6 @@ def settle(store, control, operations, operands, actor, binding, *, installed=No
         # 05L-D: the integration start reconciler, run now at the owner's request. It is
         # the same reconciler the serving manager's tick runs, and nothing more.
         if getattr(operations, 'integrator', None) is None:
-            from ..worker_manager.integration_retirement import _exit, _refusal
             raise _refusal('refused', 'precondition', 'this deployment composes no integrator, so it has no integration start to '
                            'settle, and no supported command settles one here',
                            [_exit("status", _argv(installed, ["status"]), "list this instance's Runs")])
@@ -335,9 +333,8 @@ def settle(store, control, operations, operands, actor, binding, *, installed=No
             # Round 3 (G3): the other command is printed whole, naming this
             # store's instance, or the refusal says that none can be printed.
             # Round 4 (G3a): and it travels as the refusal's `exits`, as argv.
-            from . import temp_space_ledger
-            raise temp_space_ledger.with_exits(ContractRefusal('refused', 'precondition', 'this attempt has no direct integration grant; for its ordinary settlement ' + ordinary_said(store, operands)),
-                                        ordinary_exits(store, operands))
+            raise attach(ContractRefusal('refused', 'precondition', 'this attempt has no direct integration grant; for its ordinary settlement ' + ordinary_said(store, operands)),
+                         ordinary_exits(store, operands))
     # I141: A RETRY OF AN INTERRUPTED SETTLEMENT (its capacity hold recorded, its assignment ending not
     # yet confirmed) finishes that settlement below, the path it was on; it is never answered as finished here.
     finished = None if scheduler.settlement_pending(store, stage['attempt_id']) else _finish_cleanup_hold(store, control, operations, stage)
@@ -405,7 +402,6 @@ def _cancelled_cleanup(store, control, operations, stage, given, operation, sign
     from current facts (`cancellation.leftovers`). Anything still held refuses
     with the supported command for each leftover, as data."""
     from . import cancellation, projection
-    from ..worker_manager.integration_retirement import _exit, _refusal
     record = cancellation.fence_of(store, stage['job_id'])
     reason = cancellation.order_reason(store, stage['job_id'], record)
     job = submission.job_of(store, stage['job_id'])
@@ -483,7 +479,6 @@ def _released_for_ending(store, control, attempt_id, runtime, operands, installe
     if (current is not None and current['allocation_state'] == 'released'
             and current['release_reason'] == 'launch-failed-before-runtime'):
         if runtime['runtime_id'] is not None:
-            from ..worker_manager.integration_retirement import _exit, _refusal
             raise _refusal('refused', 'precondition', 'the allocation was released as launch-failed-before-runtime and the attempt '
                            'records runtime ' + str(runtime['runtime_id']) + '; the release and the runtime disagree, so nothing '
                            'is reused. No supported command resolves this; inspect the Run in status',

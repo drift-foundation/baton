@@ -38,7 +38,7 @@ import os
 import tempfile
 
 from baton_v12.contracts import ContractRefusal
-from baton_v12.contracts.errors import name_value
+from baton_v12.contracts.errors import name_value, refuse as _refuse
 from baton_v12.integration.queue import (_settlement, entries_of,
                                          live_grant, settle_integrated)
 from baton_v12.integration.reconciliation import (
@@ -125,10 +125,6 @@ OUTCOMES = ("published", "replayed", "resumed")
 # the manager saying it does not know. Neither says the thing this act needs to
 # be true -- that nothing can still be writing what is about to be published.
 STOPPED = "destroyed"
-
-
-def _refuse(message, *, category="refused", code="precondition"):
-    raise ContractRefusal(category, code, message)
 
 
 def _denied(message):

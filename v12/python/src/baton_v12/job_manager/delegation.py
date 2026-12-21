@@ -54,6 +54,7 @@ claim belongs to somebody else refuses instead of being read.
 import json
 
 from ..contracts import ContractRefusal
+from ..contracts.errors import refuse
 from ..contracts.errors import name_value
 from ..eventing import EventQueue, pump
 from ..worker_manager.failure_cause import attempt_cessation_outcome_of
@@ -276,6 +277,30 @@ def unobserved():
             "preparation_failure": None, "exchange": None,
             "integration": None, "diagnostics": None, "diagnostic_degradation": None,
             "cessation": None}
+
+
+def _kept_work(control, attempt_id, output):
+    """Job 086 (D44): where an `unable` turn's partial work is kept, or None.
+
+    TWO PLACES, both kept: the collected patch in the attempt's accepted custody
+    (`failure_cause.retained_patch`, the measured file a team applies), and
+    Baton's commit of the stopped turn's files at the HEAD of its line
+    repository (DESIGN FILE-6). No git runs here."""
+    if not isinstance(output, dict) or output.get("disposition") != "unable":
+        return None
+    from ..worker_manager.failure_cause import retained_patch
+    from .failure_analysis import baton_line_repository
+    kept = {}
+    try:
+        patch = retained_patch(control, attempt_id)
+        if patch is not None:
+            kept["patch"] = patch
+        _line, repository = baton_line_repository(control, attempt_id)
+        if repository is not None:
+            kept["repository"] = repository
+    except (ContractRefusal, OSError, ValueError, KeyError, TypeError):
+        pass
+    return kept or None
 
 
 def canonical_operation(act, offer_id):
@@ -1263,10 +1288,13 @@ class ManagerOperations:
         answering a question it does not own.
         """
         attempt_id = stage["attempt_id"]
+        output = frozen_output_of(self.control, attempt_id)
+        runtime = attempt_runtime_of(self.control, attempt_id)
+        kept = _kept_work(self.control, attempt_id, output) if runtime is not None else None
         return {"claimed_by": _one_claim(self.control, attempt_id),
-                "runtime": attempt_runtime_of(self.control, attempt_id),
+                "runtime": runtime if kept is None else dict(runtime, kept_work=kept),
                 "activity": attempt_activity_of(self.control, attempt_id),
-                "output": frozen_output_of(self.control, attempt_id),
+                "output": output,
                 # W383215: THE CANCELLATION COMPONENT'S RECORDED OUTCOME, the
                 # tip of its supersession chain, read from the owner. The
                 # runtime axis says `cancel-requested` BEFORE the stop is
@@ -1459,9 +1487,8 @@ class Unobserved:
 
     @staticmethod
     def _refuse(what):
-        raise ContractRefusal(
-            "refused", "capability",
+        refuse(
             f"this Job manager was given no Worker Manager control store, so "
             f"it cannot {what}; a read-only status surface reports what was "
             f"submitted and what this control plane recorded, and it does not "
-            f"guess at the rest")
+            f"guess at the rest", code="capability")

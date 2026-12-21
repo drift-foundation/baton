@@ -13,10 +13,12 @@ are in [INSTALL.md](../INSTALL.md) and the [operator README](../README.md).
 Step-by-step pages for common operator tasks live beside this guide in
 [effective_baton](effective_baton/README.md):
 
+- [Write a Job: the brief in the objective, or in the repository](effective_baton/write-a-job.md)
 - [Queue work while the pool is busy](effective_baton/queue-work.md)
 - [Let the pool choose among qualified workers](effective_baton/choose-pool-capacity.md)
 - [Take over after an agent stops](effective_baton/take-manual-control.md)
 - [Finish and archive a change](effective_baton/finish-and-archive.md)
+- [Redo work in a new Job](effective_baton/redo-work.md)
 
 ## The words
 

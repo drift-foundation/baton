@@ -29,6 +29,7 @@ already has one is refused, as is a candidate that is not the Job's accepted,
 retained and importable candidate, or a commit whose tree is not that candidate's.
 """
 from tools import command_errors
+from baton_v12.exits import attach, exit as _exit
 import argparse
 import json
 import shlex
@@ -47,14 +48,13 @@ def _missing_candidate(refusal, args):
     """07H: the kept candidate is gone, so its integration cannot be proved; the owner marks the Run
     completed with a message (a commit or anything else) instead."""
     from tools import cli_renames
-    from baton_v12.worker_manager.integration_retirement import _exit
     job = cli_renames._job_of_run(["--instance", args.instance], args.job) or "<job>"
     complete = ["job", "complete-run", job, "--run", args.job, "--instance", args.instance, "--message",
                 "Integrated as " + str(args.commit)]
     said = command_errors.CommandRefusal(refusal.message + "; the candidate's bytes are no longer kept, so its integration cannot "
                                          "be proved. Mark the Run completed with your message instead: `"
                                          + shlex.join(command_errors.installed_argv(complete)) + "`; nothing was recorded")
-    said.exits = [_exit("Complete", command_errors.installed_argv(complete), "mark Run " + args.job + " COMPLETED with your message")]
+    attach(said, [_exit("Complete", command_errors.installed_argv(complete), "mark Run " + args.job + " COMPLETED with your message")])
     return said
 
 

@@ -31,16 +31,26 @@ from tools import command_errors
 
 REQUEST_ID_HELP = command_errors.REQUEST_ID_HELP
 # Every command this module names, with its operands; the tests parse each one
-# under the installed router (review 2026-12-15).
+# under the installed router (review 2026-12-15). 082: each is its exact words, rendered by `step` through the one
+# renderer (a fresh request id, every operand quoted, `<placeholder>` blanks only for what the owner chooses).
 STEPS = dict(
-    status='baton-v12-stack job status {job} --instance {instance}',
-    register=('baton-v12-stack catalog register-project --instance INSTANCE --project NEW_UUID --name NAME'
-              ' --team TEAM_UUID --source SOURCE --request-id NEW_UUID'),
+    register=('catalog', 'register-project', '--instance', '{instance}', '--project', '{project}', '--name', '<name>',
+              '--team', '<team-uuid>', '--source', '<source>', '--request-id', '{request_id}'),
     # 05C (SCH-3c): a parked Job's tier and kind; a scheduled Job's retry at a tier.
-    revise_tier='baton-v12-stack job revise {job} --instance {instance} --tier 2 --fit KIND --request-id NEW_UUID',
-    replace_tier=('baton-v12-stack job replace-run {job} --instance {instance} --expect-run {run} --reason REASON'
-                  ' --tier 2 --request-id NEW_UUID'),
+    revise_tier=('job', 'revise', '{job}', '--instance', '{instance}', '--tier', '{tier}', '--fit', '{fit}', '--request-id', '{request_id}'),
+    replace_tier=('job', 'replace-run', '{job}', '--instance', '{instance}', '--expect-run', '{run}', '--reason', '<reason>',
+                  '--tier', '{tier}', '--request-id', '{request_id}'),
 )
+
+
+def step(name, **operands):
+    """One named command in backticks (082: `command_line.inline` of its filled words); a new project's UUID is fresh;
+    `status` is the archive table's Job-status argv (`job_archive.STEPS['view']`, the one definition)."""
+    from baton_v12 import command_line
+    if name == 'status':
+        from baton_v12.job_manager import job_archive
+        return job_archive.step('view', **operands)
+    return command_line.inline(command_line.filled(STEPS[name], **dict(dict(project=command_line.fresh_request_id()), **operands)))
 
 
 class FileRefusal(command_errors.CommandRefusal):
@@ -150,7 +160,8 @@ def read_file(path):
         with open(path, encoding='utf-8') as handle:
             text = handle.read()
     except (OSError, UnicodeError) as exc:
-        raise FileRefusal('cannot read --from ' + path + ': ' + str(exc)) from None
+        from baton_v12 import command_line
+        raise FileRefusal('cannot read ' + command_line.operand('--from', path) + ': ' + str(exc)) from None
     if text.lstrip().startswith(('[', '{')):
         try:
             document = json.loads(text)
@@ -182,13 +193,13 @@ def select_project(authority, owner, wanted):
         if len(chosen) == 1:
             return chosen[0]['project_uuid'], chosen[0]['source']
         reason = 'names ' + str(len(chosen)) + ' projects' if chosen else 'is not a registered project of this instance'
-        raise Refusal('--project ' + wanted + ' ' + reason + '; use one project UUID of: '
+        from baton_v12 import command_line
+        raise Refusal(command_line.operand('--project', wanted) + ' ' + reason + '; use one project UUID of: '
                       + (', '.join(row['project_uuid'] + ' (' + row['display_name'] + ')' for row in usable) or 'none'))
     if len(usable) == 1:
         return usable[0]['project_uuid'], usable[0]['source']
     if not usable:
-        raise Refusal('this instance has no registered project for its installed source; register one with '
-                      '`' + STEPS['register'] + '`')
+        raise Refusal('this instance has no registered project for its installed source; register one with ' + step('register'))
     raise Refusal('this instance has ' + str(len(usable)) + ' projects; name one with --project: '
                   + ', '.join(row['project_uuid'] + ' (' + row['display_name'] + ')' for row in usable))
 
@@ -311,8 +322,8 @@ def create_main(argv, *, prog='baton-v12-stack job create', stream=None):
                                                 'project; drop --title/--objective/--request-id/--label/--project')
         if args.tier is not None or args.fit is not None:
             raise command_errors.CommandRefusal('--tier and --fit name one Job; record the file\'s Jobs, then set each '
-                                                'with `' + STEPS['revise_tier'].format(job='J', instance=args.instance)
-                                                + '`')
+                                                'with ' + step('revise_tier', job='<job>', instance=args.instance, tier=_or(args.tier, '<tier>'),
+                                                                    fit=_or(args.fit, '<kind>')))
         entries = read_file(args.source_file)
     else:
         missing = [flag for flag, value in (('--title', args.title), ('--objective', args.objective),
@@ -413,12 +424,12 @@ def revise_main(argv, *, prog='baton-v12-stack job revise', stream=None):
                 act = lambda: authority.revise_work(owner, work=work_id, operation_id=args.request_id,
                                                     display_name=args.title, objective=args.objective)
             else:
-                act = lambda: _parked(authority, work_id, selector_path)
+                act = lambda: _parked(authority, work_id, selector_path, args.tier)
             held = owner_request.matched(authority, owner, **request)
             receipt = (authority.operation_result(args.request_id) if textual else shown) if held is not None else None
             if receipt is None:
                 if not textual:
-                    _parked(authority, work_id, selector_path)
+                    _parked(authority, work_id, selector_path, args.tier)
                 held, created, receipt = owner_request.bound(authority, owner, **request, attached=_checked(jobs, args, held),
                                                              act=act)
                 receipt = receipt if created else (authority.operation_result(args.request_id) or act() if textual else shown)
@@ -429,14 +440,14 @@ def revise_main(argv, *, prog='baton-v12-stack job revise', stream=None):
         print(json.dumps(receipt, sort_keys=True), file=stream)
     elif args.title is None and args.objective is None:
         print('revised Job ' + str(receipt.get('display_id')) + ' (' + receipt['work_id'] + ')'
-              + _tier_fit_text(receipt) + '; `'
-              + STEPS['status'].format(job=receipt.get('display_id') or receipt['work_id'], instance=selector_path)
-              + '` shows it', file=stream)
+              + _tier_fit_text(receipt) + '; '
+              + step('status', job=receipt.get('display_id') or receipt['work_id'], instance=selector_path)
+              + ' shows it', file=stream)
     else:
         print('revised Job ' + str(receipt.get('display_id')) + ' (' + receipt['work_id'] + ') to revision '
-              + str(receipt['revision']) + ': ' + receipt['display_name'] + '; `'
-              + STEPS['status'].format(job=receipt.get('display_id') or receipt['work_id'], instance=selector_path)
-              + '` shows every revision' + _tier_fit_text(receipt), file=stream)
+              + str(receipt['revision']) + ': ' + receipt['display_name'] + '; '
+              + step('status', job=receipt.get('display_id') or receipt['work_id'], instance=selector_path)
+              + ' shows every revision' + _tier_fit_text(receipt), file=stream)
     return 0
 
 
@@ -528,7 +539,12 @@ def _recorded(jobs, held):
     return recorded
 
 
-def _parked(authority, work, selector_path):
+def _or(value, blank):
+    """The operand the owner gave, else the template blank naming it."""
+    return blank if value is None else value
+
+
+def _parked(authority, work, selector_path, tier=None):
     """A tier/fit-only revision: the Job must be captured, open and parked."""
     from baton_v12.authority import Refusal
     work_id = authority.resolve_work(work)
@@ -538,8 +554,8 @@ def _parked(authority, work, selector_path):
     if captured is None or selected is not None:
         run = authority.job_runs(work_id)['selected_job_id'] if selected is not None else None
         raise Refusal('Job ' + shown + ' is not a parked Job, and its tier and kind are revised only while parked; '
-                      'retry a scheduled Job at another tier with `'
-                      + STEPS['replace_tier'].format(job=shown, instance=selector_path, run=run or 'RUN') + '`')
+                      'retry a scheduled Job at another tier with '
+                      + step('replace_tier', job=shown, instance=selector_path, run=run or '<run>', tier=_or(tier, '<tier>')))
     return dict(work_id=work_id, display_id=authority.work_display_id(work_id))
 
 

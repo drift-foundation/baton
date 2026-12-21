@@ -8116,13 +8116,13 @@ class OrdinaryTerminalLifecycle(ComposedOneJobCase):
         no Docker here)."""
         import shlex
         from baton_v12.job_manager import manager, temp_space_ledger
+        from baton_v12.exits import exit as one_exit
         from baton_v12.worker_manager import integration_retirement as retirement
-        from baton_v12.worker_manager import temp_space
         from tools import command_errors, job_observation
         held = self.owner_held_integration(over=True)
         attempt, selector = held.integration_attempt, self.installed_places['instance']
         built = {'05R': temp_space_ledger.integration_exits(held.job, attempt) + temp_space_ledger.automatic_exits('no command is needed')
-                        + [temp_space._exit('fix', 'set a valid pool temp-space setting', ['baton-v12-stack', 'pool', 'set-temp-space', '--instance', selector, '--bytes', '4096'])],
+                        + [one_exit('fix', ['baton-v12-stack', 'pool', 'set-temp-space', '--instance', selector, '--bytes', '4096'], 'set a valid pool temp-space setting')],
                  '05L-D': retirement._remediation_exits(attempt) + retirement._step_exits(attempt, 'runtime-x', 'docker')}
         stage, printed = held.status_stage, {}
         for owner, exits in built.items():
@@ -22851,9 +22851,12 @@ class AnsweredImplementationRecovery(unittest.TestCase):
                                              "_volume": plain}]}, root, str(inside))
         self.assertIn("overlapping the implementation line", message)
 
-    def test_unreadable_volume_data_holds_and_names_the_volume(self):
-        """M386591: the field's two engine-managed volume directories cannot be
-        traversed by this operator, so nothing excludes a link in their path."""
+    def test_unreadable_engine_root_clears_plain_local_volumes(self):
+        """D45 (Drift Job 003 cancel), owner ruling 2026-12-20 "we
+        trust Docker": the engine root is closed to this operator (root:710
+        /srv/docker-data), yet a plain local volume at its engine-managed
+        mountpoint is located lexically and clears; a mismatched mountpoint and
+        an option volume under the same closed root still refuse."""
         import tempfile
         from pathlib import Path
         with tempfile.TemporaryDirectory() as folder:
@@ -22862,22 +22865,38 @@ class AnsweredImplementationRecovery(unittest.TestCase):
             # The permission is restored below, before the directory is removed.
             containers, _ = field_inventory(SimpleNamespace(root=folder, addCleanup=lambda *unused: None), root / "line-1", held=False, unreadable=True)
             volumes = Path(folder, "engine-root", "volumes")
+            container = "c" * 64
+            def one(name, **inspected):
+                return {container: [{"Type": "volume", "Name": name, "Source": str(volumes / name / "_data"), "RW": True,
+                                     "_engine_root": str(volumes.parent), "_volume": inspected}]}
             try:
                 with self.assertRaises(PermissionError):
                     os.path.realpath(volumes / "field-a" / "_data", strict=True)
-                message = self.verdict(containers, root)
+                cleared = self.verdict(containers, root)
+                mismatched = self.verdict(one("field-a", Driver="local", Options=None, Mountpoint=str(Path(folder, "elsewhere", "_data"))), root)
+                optioned = self.verdict(one("field-a", Driver="local", Options={"type": "none", "o": "bind", "device": str(volumes / "field-a" / "_data")}), root)
             finally:
                 volumes.chmod(0o700)
-            self.assertIn("container " + "a" * 64 + " volume mount '" + str(volumes / "field-a" / "_data") + "'", message)
-            self.assertIn("writer exclusion is uncertain", message)
-            self.assertIn(repr(str(volumes / "field-a")), message)
-            self.assertIn("PermissionError: Permission denied", message)
-            # Once traversable, the same inventory is established and clear.
-            self.assertIsNone(self.verdict(containers, root))
+            self.assertIsNone(cleared)
+            self.assertIn("container " + container + " volume mount", mismatched)
+            self.assertIn("is not " + repr(str(volumes / "field-a" / "_data")) + " under the engine root", mismatched)
+            self.assertIn("container " + container + " volume mount", optioned)
+            self.assertIn("writer exclusion is uncertain", optioned)
+            self.assertIn("PermissionError: Permission denied", optioned)
+            # A closed engine root inside the protected tree still overlaps it, lexically.
+            inside = root / "engine"
+            (inside / "volumes" / "cache-a" / "_data").mkdir(parents=True)
+            (inside / "volumes").chmod(0o000)
+            try:
+                message = self.verdict({container: [{"Type": "volume", "Name": "cache-a", "Source": str(inside / "volumes" / "cache-a" / "_data"), "RW": True,
+                                                     "_volume": {"Driver": "local", "Options": None}}]}, root, str(inside))
+            finally:
+                (inside / "volumes").chmod(0o700)
+            self.assertIn("overlapping the implementation line", message)
 
     def test_volume_aliases_of_the_line_are_judged_physically(self):
-        """M386591: a bind-option device whose `..` follows a link, and a plain
-        volume whose data directory is a link, are where the kernel writes."""
+        """M386591: a bind-option device whose `..` follows a link is where the
+        kernel writes; a plain volume is where Docker says (ruling 2026-12-20)."""
         import tempfile
         from pathlib import Path
         with tempfile.TemporaryDirectory() as folder:
@@ -22909,18 +22928,14 @@ class AnsweredImplementationRecovery(unittest.TestCase):
             self.assertIsNone(check(dict(bound, device=str(line / "child") + "/../../safe")))
             # A missing component followed by `..` depends on what a restart creates.
             self.assertIn("climbs out of the missing component", check(dict(bound, device=str(parent / "gone") + "/../lines")))
-            # A plain volume whose data directory is a link to the line.
+            # A plain volume is where Docker says it is (owner ruling
+            # 2026-12-20, D45): its engine-managed data directory is judged
+            # lexically, so a link planted there is not followed.
             self.assertIsNone(check(None))
             data.rmdir()
             data.symlink_to(line, target_is_directory=True)
             self.assertTrue(os.path.samefile(data, line))
-            self.assertIn("overlapping the implementation line", check(None))
-            # And one whose volume directory, an ancestor of _data, is the link.
-            data.unlink()
-            data.parent.rmdir()
-            (line / "cache-elsewhere" / "_data").mkdir(parents=True)
-            data.parent.symlink_to(line / "cache-elsewhere", target_is_directory=True)
-            self.assertIn("overlapping the implementation line", check(None))
+            self.assertIsNone(check(None))
 
     def test_volume_options_exclude_tmpfs_only_when_unambiguous(self):
         """M386600: C's contradictory inspection (tmpfs type, bind flag, device
@@ -22977,8 +22992,8 @@ def field_inventory(case, line, *, held, unreadable=False):
     one exited container whose removed source lies in the line tree.
 
     The volumes are traversable here, a verified safe inventory. With
-    `unreadable`, their engine root is closed to this operator, as in the field;
-    M386591 makes that uncertainty hold recovery.
+    `unreadable`, their engine root is closed to this operator, as in the field
+    (D45); the owner ruling 2026-12-20 trusts Docker's mountpoint, so it clears.
     """
     from pathlib import Path
     gone = Path(case.root, "removed-runs")
@@ -23043,7 +23058,7 @@ class InventoryEngine:
                         held = dict(mount["_volume"])
                         if held.get("_status"):
                             return answer(status=held["_status"], stderr=held.get("_stderr", ""))
-                        return answer(json.dumps(dict(Name=name, Mountpoint=os.path.join(self._root(), "volumes", name, "_data"), **held)))
+                        return answer(json.dumps(dict({"Name": name, "Mountpoint": os.path.join(self._root(), "volumes", name, "_data")}, **held)))
             return answer(status=1, stderr="Error: No such volume: " + name)
         if argv[1:2] == ["info"]:
             return answer(json.dumps(self._root()))

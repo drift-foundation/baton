@@ -112,6 +112,8 @@ DENIED = "denied"
 INTEGRATION_DUE = "integration-due"
 CLOSURE_DUE = "closure-due"
 CLOSED = "closed"
+# 08W: the Run waits at a correction HOLD; `job decisions` sets it from the Run's hold record (never the receipts).
+CORRECTION_HOLD = "correction-hold"
 
 # What each answer MEANS, in the one sentence an operator needs. Kept beside the
 # constants so an answer and its explanation cannot drift apart.
@@ -139,6 +141,8 @@ MEANING = {
     CLOSURE_DUE: "the candidate is approved and its human integration is "
                  "recorded; the owner's closure on the selected acceptance is "
                  "due",
+    CORRECTION_HOLD: "the Run is held at a correction HOLD and waits for the owner: continue one round, revise the "
+                     "direction, or cancel; `due` names the hold and each exit's exact command",
     CLOSED: "this Job is terminal and its outcome is recorded; no further "
             "disposition is due",
 }
@@ -215,15 +219,6 @@ def _rationale_parts(stored):
     if type(held) is not dict or held.get("schema") != ACCEPTANCE_SCHEMA:
         return stored, None
     return stored[:place], held
-
-
-def _say(value):
-    print(json.dumps(value, indent=2, sort_keys=True))
-
-
-def _refused(message):
-    command_errors.diagnostic("refused: " + message, file=sys.stderr)
-    return 2
 
 
 def _authority(taken, *, writable):
@@ -547,7 +542,7 @@ def _bind(authority, taken, request):
             held = authority.operation_result(taken.operation_id)
         except Refusal:
             pass
-        _say({"work_id": taken.work, "verb": request["verb"],
+        command_errors.say({"work_id": taken.work, "verb": request["verb"],
               "operation_id": taken.operation_id, "replayed": False,
               "already_carries": held, "this_request": request,
               "performed": "nothing"})
@@ -692,7 +687,7 @@ def _closure_request(taken, expect):
 # -- the verbs ---------------------------------------------------------------
 
 def _pending(taken):
-    _say(pending_answer(taken))
+    command_errors.say(pending_answer(taken))
     return 0
 
 
@@ -792,25 +787,25 @@ def _decide(taken, disposition):
         proposal, fault = _candidate(authority, taken.work, taken.proposal,
                                      taken.expect_candidate_digest)
         if fault is not None:
-            return _refused(fault)
+            return command_errors.refused(fault, code=2)
         receipts = _receipts_of(authority, taken.proposal)
         if _disposition(receipts, "verification") != "passed":
-            return _refused(
+            return command_errors.refused(
                 f"proposal {taken.proposal!r} has no passed verification, so "
-                f"there is nothing an owner can decide about it yet")
+                f"there is nothing an owner can decide about it yet", code=2)
         review = receipts.get("review")
         if review is None or review["disposition"] != "accepted":
-            return _refused(
+            return command_errors.refused(
                 f"proposal {taken.proposal!r} has no accepted independent "
                 f"review ({_disposition(receipts, 'review')!r}), and an owner "
                 f"disposition follows independent review rather than "
-                f"substituting for it")
+                f"substituting for it", code=2)
         if review["receipt_id"] != taken.expect_review:
-            return _refused(
+            return command_errors.refused(
                 f"the accepted review of proposal {taken.proposal!r} is "
                 f"{review['receipt_id']!r} and this disposition expects "
                 f"{taken.expect_review!r}; the owner decides on the review "
-                f"they actually read")
+                f"they actually read", code=2)
         # THE GENERATION IN FORCE, not merely a positive integer. The authority
         # binds whatever generation it is given into the operation signature,
         # which makes a retry under a different one collide -- it does not make
@@ -818,18 +813,18 @@ def _decide(taken, disposition):
         # acceptance asks for that.
         generation = authority.policy_generation()
         if taken.policy_generation != generation:
-            return _refused(
+            return command_errors.refused(
                 f"this authority's policy generation is {generation} and this "
                 f"disposition names {taken.policy_generation}; an approval "
                 f"binds the configuration it was granted under, so a stale "
-                f"generation refuses rather than being recorded as current")
+                f"generation refuses rather than being recorded as current", code=2)
         session = authority.session(taken.participant)
         said = session.approve({"proposal_id": taken.proposal,
                                 "approval_id": taken.approval_id,
                                 "disposition": disposition,
                                 "operation_id": taken.operation_id,
                                 "policy_generation": taken.policy_generation})
-        _say({"authority_uuid": authority.authority_uuid,
+        command_errors.say({"authority_uuid": authority.authority_uuid,
               "work_id": taken.work, "approval": said,
               "bound": {"candidate_digest": proposal["candidate_digest"],
                         "review_receipt": review["receipt_id"],
@@ -889,7 +884,7 @@ def _integrated(taken):
         proposal, fault = _candidate(authority, taken.work, taken.proposal,
                                      taken.expect_candidate_digest)
         if fault is not None:
-            return _refused(fault)
+            return command_errors.refused(fault, code=2)
         # WHAT MAY JUSTIFY SKIPPING VALIDATION, and it is exactly one thing:
         # THIS COMPLETE REQUEST HAVING BEEN VALIDATED AND BOUND BEFORE.
         #
@@ -911,32 +906,32 @@ def _integrated(taken):
             receipts = _receipts_of(authority, taken.proposal)
             approval = receipts.get("approval")
             if approval is None or approval["disposition"] != "approved":
-                return _refused(
+                return command_errors.refused(
                     f"proposal {taken.proposal!r} is not approved "
                     f"({_disposition(receipts, 'approval')!r}), so there is no "
                     f"approved candidate for a human to have integrated; a "
-                    f"passed verification or a finished Job is not an approval")
+                    f"passed verification or a finished Job is not an approval", code=2)
             evidence_digest, document, why = _read_record(taken.root,
                                                           taken.reference)
             if why is not None:
-                return _refused(why)
+                return command_errors.refused(why, code=2)
             why = _record_fault(document,
                                 authority_uuid=authority.authority_uuid,
                                 work_id=taken.work, proposal=proposal,
                                 commit=taken.commit)
             if why is not None:
-                return _refused(why + ". Nothing was recorded")
+                return command_errors.refused(why + ". Nothing was recorded", code=2)
             scope = authority.project_work(taken.work)["scope"]
             if not authority.holds_capability(taken.participant, "integrate",
                                               scope=scope):
-                return _refused(
+                return command_errors.refused(
                     f"{taken.participant!r} does not hold the integrate "
                     f"capability in {scope!r}, so it cannot record this "
-                    f"integration; nothing was cited and nothing was changed")
+                    f"integration; nothing was cited and nothing was changed", code=2)
         else:
             evidence_digest, why = _bound_evidence_digest(prior)
             if why is not None:
-                return _refused(why + ". Nothing was changed")
+                return command_errors.refused(why + ". Nothing was changed", code=2)
         cited = authority.operation_result(citation_act)
         said = authority.operation_result(receipt_act)
         # EVERY IDENTITY THIS ACT WOULD USE MUST BE ITS OWN, checked BEFORE the
@@ -948,17 +943,17 @@ def _integrated(taken):
                     _integration_fault(said, taken)
                     if said is not None else None):
             if why is not None:
-                _say({"work_id": taken.work, "reference": taken.reference,
+                command_errors.say({"work_id": taken.work, "reference": taken.reference,
                       "validated_digest": evidence_digest,
                       "citation_operation": citation_act,
                       "already_recorded": cited, "integration": said,
                       "performed": "nothing"})
-                return _refused(
+                return command_errors.refused(
                     why + ". An integration records its own evidence under its "
                     "own identities; nothing was cited, nothing was changed, "
                     "and a fresh --request-id with a fresh "
                     "--evidence-operation-id is how a different act is "
-                    "performed")
+                    "performed", code=2)
         replayed = cited is not None and said is not None
         # THE ARBITER: an exact retry replays this binding, and a request
         # differing in any member collides here -- so nothing below runs for a
@@ -986,25 +981,25 @@ def _integrated(taken):
                 # before refusing -- so a retry under the same identity replays
                 # the REFUSAL rather than reattempting. Saying "just retry"
                 # there would send an operator round a loop that cannot end.
-                _say({"authority_uuid": authority.authority_uuid,
+                command_errors.say({"authority_uuid": authority.authority_uuid,
                       "work_id": taken.work, "request": bound,
                       "cited": cited, "integration": None,
                       "durable": refusal.durable, "detail": str(refusal)})
                 if refusal.durable:
-                    return _refused(
+                    return command_errors.refused(
                         f"the integration record is cited and the integration "
                         f"receipt was durably refused: {refusal}. That refusal "
                         f"is the committed outcome of integration identity "
                         f"{taken.integration_id!r} and operation "
                         f"{receipt_act!r}, so resolve the cause and record the "
                         f"integration under NEW identities; the citation "
-                        f"stands and is replayed as it is")
-                return _refused(
+                        f"stands and is replayed as it is", code=2)
+                return command_errors.refused(
                     f"the integration record is cited and the integration "
                     f"receipt was refused: {refusal}. Nothing durable was "
                     f"written for it, so retrying under the same command "
-                    f"identity replays the citation and reattempts the receipt")
-        _say({"authority_uuid": authority.authority_uuid,
+                    f"identity replays the citation and reattempts the receipt", code=2)
+        command_errors.say({"authority_uuid": authority.authority_uuid,
               "work_id": taken.work, "request": bound, "cited": cited,
               "integration": said, "replayed": replayed,
               "bound": {"candidate_digest": proposal["candidate_digest"],
@@ -1061,28 +1056,28 @@ def _close(taken):
     from baton_v12.authority.core import INTAKE_OUTCOMES
 
     if taken.outcome == "satisfied-elsewhere" and taken.verb != "satisfied-elsewhere":
-        return _refused("use `job satisfied-elsewhere J` with typed delivering evidence")
+        return command_errors.refused("use `job satisfied-elsewhere J` with typed delivering evidence", code=2)
     if taken.outcome not in INTAKE_OUTCOMES:
-        return _refused(
+        return command_errors.refused(
             f"{taken.outcome!r} is not a terminal outcome; this authority "
-            f"records " + ", ".join(sorted(INTAKE_OUTCOMES)))
+            f"records " + ", ".join(sorted(INTAKE_OUTCOMES)), code=2)
     if ACCEPTANCE_MARKER in taken.rationale:
         # THE MARKER IS THIS COMMAND'S, so an operator cannot hand-write a
         # clause and have a later readback report it as the acceptance this
         # closure actually checked.
-        return _refused(
+        return command_errors.refused(
             f"a rationale may not contain {ACCEPTANCE_MARKER!r}: that line is "
             f"the selected acceptance, and this command composes it from the "
-            f"receipts and evidence it verified")
+            f"receipts and evidence it verified", code=2)
     expect = None
     if taken.expect_assignment is not None:
         try:
             with open(taken.expect_assignment, "r", encoding="utf-8") as one:
                 expect = json.load(one)
         except (OSError, ValueError) as failure:
-            return _refused(f"{taken.expect_assignment!r} did not read as an "
+            return command_errors.refused(f"{taken.expect_assignment!r} did not read as an "
                             f"assignment identity: "
-                            f"{type(failure).__name__}: {failure}")
+                            f"{type(failure).__name__}: {failure}", code=2)
     # THE OPERAND SHAPE FIRST, before any state is read, because it is a rule
     # about the REQUEST rather than about the record -- and because the replay
     # path below must not be reachable by a call that omitted the operands its
@@ -1093,22 +1088,22 @@ def _close(taken):
               ("--root", taken.root)) if value is not None]
     if taken.outcome == SATISFYING:
         if len(named) != 3:
-            return _refused(
+            return command_errors.refused(
                 "a satisfying closure names the candidate it accepts: "
                 "--proposal, --expect-candidate-digest and --root are "
                 "required, because the claim being recorded is that THOSE "
-                "bytes were approved and integrated")
+                "bytes were approved and integrated", code=2)
     elif named:
         # AN OPERAND SUPPLIED AND IGNORED IS ONE THE CALLER BELIEVES IT CHOSE.
         # These three bind the acceptance a SATISFYING closure records; on any
         # other outcome nothing reads them, and silently dropping them would
         # let an operator believe this ending was checked against that
         # candidate.
-        return _refused(
+        return command_errors.refused(
             f"a {taken.outcome!r} closure does not take " + ", ".join(named)
             + "; those bind the acceptance a satisfying closure records, and "
               "an ending that is not one checks no candidate. Nothing was "
-              "changed")
+              "changed", code=2)
     close_act = _derived(taken.operation_id, "close")
     with _authority(taken, writable=True) as authority:
         work = authority.project_work(taken.work)
@@ -1122,9 +1117,9 @@ def _close(taken):
         if committed is not None:
             why = _closure_fault(committed, taken)
             if why is not None:
-                return _refused(
+                return command_errors.refused(
                     why + ". A closure is performed under its own identity; "
-                    "nothing was changed")
+                    "nothing was changed", code=2)
         if not validated:
             # Not a recovery of this request, whatever the journal holds at the
             # derived identity: validate from the beginning.
@@ -1143,25 +1138,25 @@ def _close(taken):
             proposal, fault = _candidate(authority, taken.work, taken.proposal,
                                          taken.expect_candidate_digest)
             if fault is not None:
-                return _refused(fault)
+                return command_errors.refused(fault, code=2)
             receipts = _receipts_of(authority, taken.proposal)
             action = _owner_action(receipts)
             if action != CLOSURE_DUE:
-                return _refused(
+                return command_errors.refused(
                     f"a satisfying closure of {taken.work!r} is refused: the "
                     f"owner action due on proposal {taken.proposal!r} is "
                     f"{action!r} -- {MEANING[action]}. A capability to close "
-                    f"is not an acceptance, and nothing was changed")
+                    f"is not an acceptance, and nothing was changed", code=2)
             found, looked = _cited_integration(authority, taken, proposal)
             if found is None:
-                _say({"work_id": taken.work, "proposal": taken.proposal,
+                command_errors.say({"work_id": taken.work, "proposal": taken.proposal,
                       "citations_examined": looked})
-                return _refused(
+                return command_errors.refused(
                     f"a satisfying closure of {taken.work!r} is refused: the "
                     f"dossier cites no intact human integration record for "
                     f"candidate {proposal['candidate_digest']!r} under "
                     f"{taken.root!r}; the states above say what was examined "
-                    f"and why each was rejected. Nothing was changed")
+                    f"and why each was rejected. Nothing was changed", code=2)
             acceptance = {
                 "schema": ACCEPTANCE_SCHEMA,
                 "outcome": taken.outcome, "required": True,
@@ -1196,17 +1191,17 @@ def _close(taken):
             # and rerun. These two refusals come first, so they can.
             if not authority.holds_capability(taken.participant, "close",
                                               scope=work["scope"]):
-                return _refused(
+                return command_errors.refused(
                     f"{taken.participant!r} does not hold the close "
                     f"capability in {work['scope']!r}; a closure is performed "
-                    f"by the configured actor, and nothing was changed")
+                    f"by the configured actor, and nothing was changed", code=2)
             if work["assignment"] is not None \
                     and taken.expect_assignment is None:
-                return _refused(
+                return command_errors.refused(
                     f"{taken.work!r} has a live assignment, so a close that "
                     f"ends it must supply --expect-assignment naming that "
                     f"exact identity; `pending` reports it under "
-                    f"work.assignment. Nothing was changed")
+                    f"work.assignment. Nothing was changed", code=2)
         # THE ARBITER, after validation and before the close: an exact retry
         # replays this binding, and a request differing in any member --
         # including the PRESENCE of an assignment precondition -- collides here.
@@ -1241,7 +1236,7 @@ def _close(taken):
         if taken.outcome == "satisfied-elsewhere":
             from baton_v12.authority.satisfied_elsewhere import parse
             answer["rationale"], answer["delivery_evidence"] = parse(taken.rationale, taken.work)
-        _say(answer)
+        command_errors.say(answer)
     return 0
 
 
@@ -1358,9 +1353,9 @@ def main(argv=None):
     except Refusal as refusal:
         # THE AUTHORITY'S OWN SENTENCE, not a traceback. Every refusal this
         # command can reach is a contract answer an operator is meant to read.
-        return _refused(str(refusal))
+        return command_errors.refused(str(refusal), code=2)
     except OSError as failure:
-        return _refused(f"{type(failure).__name__}: {failure}")
+        return command_errors.refused(f"{type(failure).__name__}: {failure}", code=2)
 
 
 if __name__ == "__main__":                                  # pragma: no cover

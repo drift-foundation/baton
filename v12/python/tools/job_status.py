@@ -1,4 +1,5 @@
 """Instance configuration adapter for the shared durable status API."""
+import contextlib
 import datetime
 import json
 import os
@@ -57,7 +58,9 @@ def run_words(document, runs):
     for job in document.get("jobs", ()):
         if job.get("job_id") in runs:
             seen = job_observation.job_view(document, job)
-            found[job["job_id"]] = (seen["headline"], seen["headline_reason"])
+            # 08W: a correction HOLD's reason carries its three exits with their exact commands, as status prints them.
+            exits = "".join("; " + label + ": " + command for label, command in job_observation.correction_hold_exits(job))
+            found[job["job_id"]] = (seen["headline"], seen["headline_reason"] + exits)
     return found
 
 
@@ -113,13 +116,38 @@ def source(settings, *, published=None, publisher=None, max_snapshot_bytes=None)
             return from_file()
         # 046: the view's bound applies to the live document; archived Jobs and
         # their Runs travel beside it and are merged back by the reader.
-        live, archived = job_archive.split(read(settings))
+        live, archived = job_archive.split(job_archive.published(read(settings)))
         taken = Read(job_archive.compact(live))
         taken.archive = lambda marker: archived
         taken.origin = "in-process read (slow): no publisher is running"
         return taken
     snapshot.read_thread = lambda job_id: read_thread(settings, job_id)
+    snapshot.read_objective = lambda work_id: read_objective(settings, work_id)
     return snapshot
+
+
+@contextlib.contextmanager
+def _selected_stores(settings, incarnation):
+    """`(Job store, Authority)` of a deployment's `settings`, both freshly opened read-only in the calling
+    reader thread: THE opener of the selected-Job reads (`read_thread`, `read_objective`)."""
+    from baton_v12.authority import Authority
+    from baton_v12.job_manager import JobStore
+    document = json.loads(Path(settings['BATON_V12_STAGE_EXECUTION_CONFIG']).read_text())
+    with JobStore.open_readonly(settings['BATON_V12_JOB_STORE'], authority_uuid=settings['BATON_V12_AUTHORITY_UUID'],
+                                incarnation=incarnation, clock=_utc_now) as jobs:
+        with Authority.open_readonly(document['authority_store'], expected_authority_uuid=settings['BATON_V12_AUTHORITY_UUID']) as authority:
+            yield jobs, authority
+
+
+def read_objective(settings, work_id):
+    """08B: one Job's title and FULL current objective and its revision, for the TUI Details of the selected
+    Job (the published status document carries its first lines, `work_views.summarized`)."""
+    from baton_v12.job_manager import work_views
+    with _selected_stores(settings, 'v12-objective-reader') as (jobs, authority):
+        text = work_views.job_text(authority, jobs, work_id)
+    if not isinstance(text['objective'], str):
+        raise ValueError('Job ' + str(work_id) + ' has no recorded objective')
+    return dict(work_id=work_id, title=text['title'], objective=text['objective'], objective_revision=text['objective_revision'])
 
 
 def read_thread(settings, job_id):
@@ -128,10 +156,6 @@ def read_thread(settings, job_id):
     Open fresh validated read-only connections in the calling reader thread.
     The canonical API performs no delivery acknowledgement or continuation.
     """
-    from baton_v12.authority import Authority
-    from baton_v12.job_manager import JobStore, main_thread
-    document = json.loads(Path(settings['BATON_V12_STAGE_EXECUTION_CONFIG']).read_text())
-    with JobStore.open_readonly(settings['BATON_V12_JOB_STORE'], authority_uuid=settings['BATON_V12_AUTHORITY_UUID'],
-                                incarnation='v12-thread-reader', clock=lambda: datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')) as jobs:
-        with Authority.open_readonly(document['authority_store'], expected_authority_uuid=settings['BATON_V12_AUTHORITY_UUID']) as authority:
-            return main_thread.read(jobs, authority, job_id)
+    from baton_v12.job_manager import main_thread
+    with _selected_stores(settings, 'v12-thread-reader') as (jobs, authority):
+        return main_thread.read(jobs, authority, job_id)
