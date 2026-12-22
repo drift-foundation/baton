@@ -108,6 +108,39 @@ rule stays readable as what applied earlier. A note in the thread informs;
 it does not change scope. A change to the Job's objective or acceptance is a
 change to the Job itself, and the owner should make it deliberately.
 
+## A rulings log for decisions that span Jobs
+
+A thread ruling binds one Run. Many owner decisions reach further: "workers
+can serve any role", "integrated Jobs must close", "this belongs in the next
+release". Those need one place that outlives any Run, chat or copilot session.
+
+Keep one append-only rulings log per team, a plain `RULINGS.md` in the
+team's records folder, and add an entry at the moment the owner decides, before
+any work acts on it:
+
+```markdown
+- 2026-12-22 owner (Job 096): approved option A -- the own-Work check moves to where
+  the instance's records are known; three manifest-rule test expectations change.
+- 2026-12-22 owner (supersedes 2026-12-21 (1) in part): no allow-list; any model@level
+  a team maps passes through as stated.
+```
+
+- **Date, who decided, and the Job.** Quote the owner's own words when they
+  are short. The copilot who heard the decision writes the entry.
+- **Append, never edit.** A changed mind is a new dated entry that names what
+  it supersedes, so the earlier rule stays readable as what applied before.
+- **Briefs cite the log.** A fix or review brief points to the entries it
+  depends on, rather than restating them, and a reviewer checks the work
+  against the same entries.
+- **Read it first after a restart.** A new session or copilot recovers
+  decisions from the log, not from memory or a chat transcript.
+- **Promote what lasts.** A ruling that changes the product's specification
+  goes into the design document with the Job that implements it. The log
+  entry remains as the record of when and why.
+
+Use the thread for one Run's rules and the log for everything wider. When a
+thread ruling turns out to apply more widely, add a log entry that cites it.
+
 ## Review rounds and convergence
 
 Reviewers own convergence as well as correctness. Count the rounds per Job,
@@ -324,7 +357,8 @@ workers follow only the instructions delivered with their Run.
 Project rules:
 - Git owner: only [name or role] commits, branches, tags and pushes the
   protected repository. Agents prepare diffs and scripts.
-- Rulings: owner decisions live in [the Job thread / this file / ...].
+- Rulings: a decision for one Run is a thread ruling; owner decisions that
+  span Jobs are appended, dated, to [path to RULINGS.md].
 - Tests: run [focused test command] while iterating, and
   [broad check command] before handoff. Report collected and executed counts.
 - Records: Job records, if used, live under [path].
