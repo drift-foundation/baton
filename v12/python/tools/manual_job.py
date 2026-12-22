@@ -1,6 +1,7 @@
 """Instance-addressed operator decisions for owner-paced Jobs."""
 from tools import command_errors
 import argparse
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -75,6 +76,22 @@ def _missing_owner_path(selector, places, name):
     return ("owner commands require an owner-controlled installation path: " + name + " at " + places[name]
             + " does not exist; this destination is not a complete installation. Install a new one with `"
             + instance_name.form(instance_name.INSTALLER_COMMAND)[1] + "`")
+
+
+@contextlib.contextmanager
+def owner_close_repair(authority, actor, selector_path):
+    """08X: an owner closure (`owner_closure.close`/`complete`) refused because the installed owner lacks `close`
+    is answered by `bootstrap.owner_refusal`, which carries the owner repair as argv; anything else passes."""
+    try:
+        yield
+    except ContractRefusal as refusal:
+        from baton_v12.job_manager import owner_closure
+        if refusal.message != owner_closure.NO_CLOSE:
+            raise
+        from tools import bootstrap
+        raise bootstrap.owner_refusal(authority, actor["participant"], "close", None, selector_path,
+                                      "the installed owner " + actor["participant"] + " needs close authority in this "
+                                      "Work scope", tail="nothing was closed") from None
 
 
 def _owner_actor(selector, selector_path):
@@ -242,6 +259,7 @@ def main(argv, *, clock=None, stream=None):
                 actor = _owner_actor(selector, args.instance)
                 with Authority.open_readonly(instance.layout(selector["destination"])["authority_store"], expected_authority_uuid=selector["authority_uuid"]) as authority, \
                         ControlStore.open_readonly(selector["control_store"], incarnation="owner-closure", clock=clock or _utc_clock()) as control:
-                    answer = owner_closure.close(store, authority, control, args.job, operation_id=args.operation, comment=args.comment, actor=actor)
+                    with owner_close_repair(authority, actor, args.instance):
+                        answer = owner_closure.close(store, authority, control, args.job, operation_id=args.operation, comment=args.comment, actor=actor)
     print(json.dumps(answer, sort_keys=True), file=stream or sys.stdout)
     return 0

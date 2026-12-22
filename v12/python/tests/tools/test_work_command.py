@@ -1321,7 +1321,7 @@ class JobLabelWithNoBoundJob(JobLabelOnAnInstalledInstance):
         self.assertEqual(runtime_upgrade.upgrade(self.places["instance"], str(built), stream=stream, reader=quiet,
                                                  identity_of=lambda *_: {"frozen": True, "command": "baton-v12-stack"},
                                                  now=lambda: NOW), 0, stream.getvalue())
-        self.assertIn("baton.slaw granted manage-work-labels in scope:deployment", stream.getvalue())
+        self.assertRegex(stream.getvalue(), r"baton\.slaw granted \S*manage-work-labels in scope:deployment")
         self.assertEqual(instance.read(self.places["instance"])["runtime"]["digest"], instance.manifest(str(built))["digest"])
         after = self.capture(1)
         for work in (before, after):

@@ -3375,8 +3375,8 @@ class NoReleaseIsHandedAJustLine(unittest.TestCase):
 
     def test_the_summary_counts_Jobs_not_Runs(self):
         """07Z (review r1, item 9): one parked Job (no Run) is one Job; one Job with a replaced Run is one Job."""
-        # (review r2: as the production projection writes them, every Job row says archived=False; the snapshot's
-        # `works` -- or its `work_archives` receipts -- say which Job is archived)
+        # (review r2: the snapshot's `works` -- or its `work_archives` receipts -- say which Job is archived; the Job
+        # rows' own flag (08Y r1: the joined Job's) is not what the summary reads, so these rows say False)
         rows = [{"work_id": "w-parked", "runs": [], "archived": False},
                 {"work_id": "w-replaced", "runs": [{}, {}], "archived": False},
                 {"work_id": "w-old", "archived": False}, {"work_id": "w-older", "archived": False}]

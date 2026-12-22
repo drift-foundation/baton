@@ -294,6 +294,25 @@ class OwnerCommentedClosure(unittest.TestCase):
         self.assertEqual(json.loads(again)['runs'][0]['run_closure'], closed['run_closure'])
         self.assertEqual(list(self.c.job._connection.execute('SELECT * FROM operations ORDER BY rowid')), operations)
 
+    def test_a_misattributed_owner_statement_refuses_before_any_host_run_is_ended(self):
+        """08X (review r3): every refusal the closure can raise -- the owner-statement attribution among them -- is
+        validated before this close ends an open host Run, so a refused close leaves the Run and its phase open."""
+        from baton_v12.job_manager import host_phases
+        work, run = self.host_only_job()
+        code, _out, err = self.host_close(work, 'satisfied-elsewhere', '--evidence', 'baton.other', '--evidence-kind', 'owner-statement')
+        self.assertNotEqual(code, 0)
+        self.assertIn("is the closing participant's own", err)
+        self.assertFalse(host_phases._all(self.c.job, host_phases.CLOSE).get(run))
+        [phase] = host_phases.report(self.c.job, run)['phases']
+        self.assertIsNone(phase.get('finish'))
+        with Authority.open_readonly(self.c.authority_path, expected_authority_uuid=self.c.config['authority_uuid']) as authority:
+            self.assertEqual(authority.project_work(work)['status'], 'open')
+        # Attributed to the closing owner, the same statement closes the Job and ends its Run.
+        code, _out, err = self.host_close(work, 'satisfied-elsewhere', '--evidence', 'baton.slaw', '--evidence-kind', 'owner-statement',
+                                          operation='close-attributed')
+        self.assertEqual(code, 0, err)
+        self.assertTrue(host_phases._all(self.c.job, host_phases.CLOSE).get(run))
+
     def display_of(self, work):
         with Authority.open_readonly(self.c.authority_path, expected_authority_uuid=self.c.config['authority_uuid']) as authority:
             return authority.work_display_id(work) or work
@@ -594,8 +613,12 @@ class OwnerCommentedClosure(unittest.TestCase):
         c = self.c
         with Authority.open(c.authority_path, expected_authority_uuid=c.config['authority_uuid']) as authority:
             authority.revoke_capability(self.actor['participant'], 'close', scope=authority.project_work(c.work)['scope'])
-        with self.assertRaisesRegex(ContractRefusal, 'close authority'):
+        # 08X: the installed owner lacking close is answered with the owner repair as an argv exit.
+        from tools import bootstrap, command_errors
+        with self.assertRaisesRegex(command_errors.CommandRefusal, 'close authority') as raised:
             self.close()
+        self.assertEqual([(one['label'], one['command']) for one in raised.exception.exits],
+                         [('Repair', bootstrap.owner_repair_argv(c.places['instance']))])
         self.assertIsNone(owner_closure.receipt_in(c.job._connection, JOB))
 
     def test_start_wins_transaction_race(self):

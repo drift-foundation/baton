@@ -2803,8 +2803,9 @@ class Core:
         _text(outcome, "an outcome")
         _text(rationale, "a rationale")
         if outcome == "satisfied-elsewhere":
-            from .satisfied_elsewhere import parse
-            parse(rationale, work_id)
+            from .satisfied_elsewhere import attributed, parse
+            cited = parse(rationale, work_id)[1]
+            attributed(cited["kind"], cited["reference"], actor)
         if expect is not ABSENT:
             expect = normalize_assignment(expect)
             # The cut-2 lesson: an identity is compared against the Work it

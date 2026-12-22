@@ -276,7 +276,9 @@ def job_projection(document, store, authority, control=None, recovery=None):
                          runs=[dict(selection=entry, observation=run_summary(runs.get(entry['job_id']))) for entry in history['history']],
                          acting_run=run_summary(current),
                          recovery_endings={key: value for key, value in recovery_endings.items() if key in own},
-                         recovery_outputs={key: value for key, value in recovery_outputs.items() if key in own}, replacement_barrier=barrier, archived=False, archive_receipt=None,
+                         recovery_outputs={key: value for key, value in recovery_outputs.items() if key in own}, replacement_barrier=barrier,
+                         # 08Y r1: the Job's own visibility decision, as joined (`join`); never a Run's.
+                         archived=bool(work.get('archived')), archive_receipt=work.get('archive_receipt'),
                          credential_recovery={stage['attempt_id']: (recovery or {}).get(stage['attempt_id'], dict(availability='unavailable'))
                                               for stage in (current or {}).get('stages', []) if stage.get('attempt_id')},
                          review_uncertainty=[item for item in uncertainties if item['job_id'] in identities],

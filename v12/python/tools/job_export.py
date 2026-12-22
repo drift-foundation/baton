@@ -16,6 +16,10 @@ Every old-format rule lives here and in the load, nowhere else.
 then records every new Job in one Authority transaction (`Authority.load_works`).
 A Job already present with the same content is left unchanged; one present
 with other content, or whose display ID another Job holds, refuses the load.
+08Y (owner ruling 2026-12-21, superseding 06C's "archive visibility not
+carried"): an archived closed Job carries `archived_at`, read from the Job
+store's archive journal (`job_archive.states`, the read the status projection
+uses); the load records it through the archive owner and mirrors it.
 The schema is v12/docs/job-export.schema.json, described in v12/docs/JOB-EXPORT.md (both ship in a release).
 """
 import hashlib
@@ -30,9 +34,12 @@ STATES = ('open', 'closed')
 # Every member of one exported Job, in the schema's order; nothing else is written or accepted.
 JOB_MEMBERS = ('job_id', 'display_id', 'title', 'objective', 'tier', 'fit', 'labels', 'tags', 'prerequisites',
                'state', 'outcome', 'rationale', 'evidence', 'threads', 'messages')
+# 08Y: optional members, written only when they hold something; a file without them means what it meant before.
+OPTIONAL_JOB_MEMBERS = ('archived_at',)
 FILE_MEMBERS = ('schema', 'export_version', 'app_version', 'source_authority_uuid', 'exported_at', 'jobs')
-# Delivering evidence that names the same thing in every instance: a main commit, or a Job (IDs are kept).
-CARRIED_EVIDENCE = ('main-commit', 'work')
+# Delivering evidence that names the same thing in every instance: a main commit, a Job (IDs are kept), or (08X) the
+# owner's own statement, attributed to the stating owner participant.
+CARRIED_EVIDENCE = ('main-commit', 'work', 'owner-statement')
 LOAD_FLAGS = dict(input='--input', project='--project')
 # Owner ruling 2026-12-20 (option A): `job export` reads an instance any release installed whose stores are in the formats
 # this release reads. Named by format, never by release number (07J: the version lives in VERSION alone).
@@ -67,9 +74,16 @@ def _closure(work):
     return work['outcome'], disposition_command._rationale_parts(work['rationale'])[0], None
 
 
-def job_document(authority, store, work_id):
+def archives(store):
+    """`{work_id: latest visibility receipt}` of the Job store (`store` None: no Job store, nothing archived)."""
+    from baton_v12.job_manager import job_archive
+    return job_archive.states(store) if store is not None else {}
+
+
+def job_document(authority, store, work_id, archived):
     """One Job's carried fields, read through the Authority's read API and the
-    Job store's tier, kind and creation readers (`store` None: an instance with no Job store)."""
+    Job store's tier, kind and creation readers (`store` None: an instance with no Job store).
+    `archived`: `archives(store)`, read once per command."""
     from baton_v12.job_manager import cost_tier
     work = authority.project_work(work_id)
     from baton_v12.job_manager import work_views
@@ -78,6 +92,7 @@ def job_document(authority, store, work_id):
     said = authority.work_discussion(work_id)
     closed = work['status'] != 'open'
     outcome, rationale, evidence = _closure(work) if closed else (None, None, None)
+    receipt = archived.get(work_id) if closed else None
     return dict(job_id=work_id, display_id=work['display_id'], title=title, objective=objective,
                 tier=(cost_tier.owner_tier(store, work_id) or {}).get('tier') if store is not None else None,
                 fit=cost_tier.fit_of(store, work_id) if store is not None else None,
@@ -89,7 +104,8 @@ def job_document(authority, store, work_id):
                          for thread in said['threads']],
                 # Publication order across every thread (review C-b).
                 messages=[dict(thread=post['thread'], author=post['author'], at=post['recorded_at'], body=post['body'])
-                          for post in said['posts']])
+                          for post in said['posts']],
+                **({'archived_at': receipt['recorded_at']} if receipt and receipt['archived'] else {}))
 
 
 # The placeholder the export's next step names for the fresh instance's directory.
@@ -125,7 +141,8 @@ def _read_jobs(selector, path):
     from tools import instance
     try:
         with instance.read_stores(selector, incarnation='job-export') as (authority, store):
-            return [job_document(authority, store, work_id) for work_id in authority.works_with_labels()]
+            archived = archives(store)
+            return [job_document(authority, store, work_id, archived) for work_id in authority.works_with_labels()]
     except (Refusal, ContractRefusal, instance.InstanceRefusal) as exc:
         raise command_errors.CommandRefusal(
             'this `job export` cannot read the instance at ' + path + ': ' + str(getattr(exc, 'message', None) or exc)
@@ -159,7 +176,8 @@ def export_main(argv, *, prog=None, stream=None):
     finally:
         os.close(directory)
     target = os.path.join(held, name)
-    print('exported ' + str(len(jobs)) + ' Jobs (' + str(sum(job['state'] == 'closed' for job in jobs)) + ' closed) to '
+    print('exported ' + str(len(jobs)) + ' Jobs (' + str(sum(job['state'] == 'closed' for job in jobs)) + ' closed, '
+          + str(sum('archived_at' in job for job in jobs)) + ' archived) to '
           + target + ' (sha256 ' + hashlib.sha256(data).hexdigest() + ', export version ' + str(EXPORT_VERSION) + ')',
           file=stream)
     # Review r3 K: the load runs on the FRESH instance, so it names that instance's own installed command.
@@ -185,19 +203,20 @@ def _list(value, where):
     return value
 
 
-def _members(value, members, where):
+def _members(value, members, where, optional=()):
     if type(value) is not dict:
         _refuse(where + ' must be an object')
-    if set(value) != set(members):
-        missing, extra = sorted(set(members) - set(value)), sorted(set(value) - set(members))
+    if not set(members) <= set(value) <= set(members) | set(optional):
+        missing, extra = sorted(set(members) - set(value)), sorted(set(value) - set(members) - set(optional))
         _refuse(where + (' lacks ' + ', '.join(missing) if missing else '') + (' and' if missing and extra else '')
                 + (' has unknown member(s) ' + ', '.join(extra) if extra else '') + ' (export version '
-                + str(EXPORT_VERSION) + ' members: ' + ', '.join(members) + ')')
+                + str(EXPORT_VERSION) + ' members: ' + ', '.join(members)
+                + ('; optional: ' + ', '.join(optional) if optional else '') + ')')
     return value
 
 
 def _job(raw, where):
-    job = _members(raw, JOB_MEMBERS, where)
+    job = _members(raw, JOB_MEMBERS, where, OPTIONAL_JOB_MEMBERS)
     _text(job['job_id'], where + ' job_id')
     where = where + ' (' + job['job_id'] + ')'
     _text(job['display_id'], where + ' display_id', nullable=True)
@@ -231,6 +250,15 @@ def _job(raw, where):
         if evidence['kind'] not in CARRIED_EVIDENCE:
             _refuse(where + ' evidence kind is ' + repr(evidence['kind']) + '; it is one of ' + ', '.join(CARRIED_EVIDENCE))
         _text(evidence['reference'], where + ' evidence reference')
+    if job.get('archived_at') is not None:
+        from baton_v12.authority import Refusal
+        from baton_v12.authority.identity import check_timestamp
+        try:
+            check_timestamp(job['archived_at'], what='archived_at')
+        except Refusal as exc:
+            _refuse(where + ' ' + str(getattr(exc, 'message', None) or exc))
+        if not closed:
+            _refuse(where + ' is open, and an open Job is never archived; remove its archived_at')
     names = set()
     for thread in _list(job['threads'], where + ' threads'):
         _members(thread, ('name', 'opened_by', 'opened_at'), where + ' thread')
@@ -290,9 +318,10 @@ def _present(authority, work_id):
 
 
 def _differences(held, wanted):
-    """The carried members that differ. A file's null display ID asks for none, so it matches any (review C-e)."""
-    return [name for name in JOB_MEMBERS if held[name] != wanted[name]
-            and not (name == 'display_id' and wanted[name] is None)]
+    """The carried members that differ. A file's null display ID asks for none, so it matches any (review C-e); so
+    does an absent or null optional member (08Y r1: a file written before `archived_at` matches an archived Job)."""
+    return [name for name in JOB_MEMBERS + OPTIONAL_JOB_MEMBERS if held.get(name) != wanted.get(name)
+            and not (name in ('display_id',) + OPTIONAL_JOB_MEMBERS and wanted.get(name) is None)]
 
 
 def _load_words(selector_path, path, request_id, project):
@@ -312,30 +341,33 @@ def _rerun_refusal(said, words):
                   [exit('rerun', command_errors.installed_argv(words), 'rerun this same load; it replays and finishes')])
 
 
-def _interrupted(authority, owner, store, job, loaded_by, arguments):
-    """Review r2 C-f: is `job` (present, differing from the file in tier or kind only) a Job the load `loaded_by`
-    recorded and did not finish? Only when that load was bound to THIS file and project (its rerun replays) and a
-    tier or kind it asked for has no record under its request id."""
+def _interrupted(authority, owner, store, job, loaded_by, arguments, archived):
+    """Review r2 C-f: is `job` (present, differing from the file in tier, kind or archive only) a Job the load
+    `loaded_by` recorded and did not finish? Only when that load was bound to THIS file and project (its rerun
+    replays) and a tier or kind it asked for has no record under its request id, or (08Y) the archive it recorded
+    was not mirrored into the Job store (`archived`: `archives(store)`)."""
     from baton_v12.job_manager import cost_tier
     if authority.owner_request(owner, request_id=loaded_by, verb='job load', arguments=arguments)['state'] != 'bound':
         return False
     return ((job['tier'] is not None and cost_tier.owner_receipt(store, job['job_id'], loaded_by) is None)
-            or (job['fit'] is not None and cost_tier.fit_receipt(store, job['job_id'], loaded_by) is None))
+            or (job['fit'] is not None and cost_tier.fit_receipt(store, job['job_id'], loaded_by) is None)
+            or (job.get('archived_at') is not None and job['job_id'] not in archived))
 
 
 def _sorted_by_need(jobs, authority, owner, store, path, selector_path, project, arguments):
     """New Jobs, or a refusal naming the Job that clashes and the fix."""
     from baton_v12.authority import Refusal
     new = []
+    archived = archives(store)
     fresh = ' Load into a fresh instance (`instance bootstrap` of the new release), or remove that Job from ' + path + ' and rerun'
     for job in jobs:
         shown = (job['display_id'] or '-') + ' (' + job['job_id'] + ')'
         if _present(authority, job['job_id']):
-            differs = _differences(job_document(authority, store, job['job_id']), job)
+            differs = _differences(job_document(authority, store, job['job_id'], archived), job)
             loaded_by = (authority.work_capture(job['job_id']) or {}).get('load_request_id')
-            if differs and loaded_by and set(differs) <= {'tier', 'fit'} and _interrupted(
-                    authority, owner, store, job, loaded_by, arguments):
-                # Review C-f: only the load that recorded this Job completes its tier and kind.
+            if differs and loaded_by and set(differs) <= {'tier', 'fit', 'archived_at'} and _interrupted(
+                    authority, owner, store, job, loaded_by, arguments, archived):
+                # Review C-f: only the load that recorded this Job completes its tier, kind and archive.
                 _refuse('Job ' + shown + ' was recorded by the load ' + loaded_by + ', which did not finish recording its '
                         + ' and '.join(differs) + '; complete it by rerunning that load: ' + _load_command(
                             selector_path, path, loaded_by, project))
@@ -496,15 +528,20 @@ def load_main(argv, *, prog=None, stream=None):
         try:
             _record_tiers([job for job in jobs if job['job_id'] in mine], held_jobs.ensure(), args.request_id,
                           held.get('attached') or {})
+            # 08Y: the Job store mirrors each archive receipt the load recorded (what status reads); a replay mirrors again.
+            from baton_v12.job_manager import job_archive
+            for one in receipt['loaded']:
+                if one.get('archive'):
+                    job_archive.mirror(held_jobs.ensure(), one['archive'])
         except ContractRefusal as refusal:
             # The Authority transaction committed: say so, and how to finish (review concern 1).
-            raise _rerun_refusal(str(len(mine)) + ' Jobs were loaded, but recording their tiers and kinds failed: '
+            raise _rerun_refusal(str(len(mine)) + ' Jobs were loaded, but recording their tiers, kinds and archives failed: '
                                  + refusal.message + '; rerun this same command to complete them: ',
                                  _load_words(selector_path, args.input, args.request_id, args.project)) from refusal
     if team is not None:
         _move_team_name(held_jobs.selector, team, _load_words(selector_path, args.input, args.request_id, args.project),
                         sys.stderr if args.json else stream)
-    loaded = {one['job_id']: one['state'] for one in receipt['loaded']}
+    loaded = {one['job_id']: one['state'] + (', archived' if one.get('archive') else '') for one in receipt['loaded']}
     if args.json:
         print(json.dumps(receipt, sort_keys=True), file=stream)
         return 0
@@ -512,8 +549,11 @@ def load_main(argv, *, prog=None, stream=None):
         state = loaded.get(job['job_id'])
         print(('loaded ' + state if state else 'unchanged') + ' Job ' + str(job['display_id']) + ' (' + job['job_id'] + '): '
               + job['title'], file=stream)
+    # 08Y r1/r2: the default view hides archived Jobs, and the text view lists only Jobs with Runs, so a file carrying
+    # archived Jobs names the JSON view of them all.
+    shown = ['--archive', 'all', '--json'] if any(job.get('archived_at') is not None for job in jobs) else []
     print(str(len(loaded)) + ' loaded, ' + str(len(jobs) - len(loaded)) + ' unchanged; '
-          + _installed(['status', '--instance', selector_path]) + ' lists them', file=stream)
+          + _installed(['status', '--instance', selector_path] + shown) + ' lists them', file=stream)
     return 0
 
 

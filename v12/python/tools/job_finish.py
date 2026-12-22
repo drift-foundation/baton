@@ -288,7 +288,7 @@ def complete_run(pin, rest, *, authority, selector, clock=None):
     from baton_v12.job_manager import JobStore, owner_closure
     from baton_v12.worker_manager import ControlStore
     from tools import item_selector, job_command
-    from tools.manual_job import _owner_actor
+    from tools.manual_job import _owner_actor, owner_close_repair
     args = parser_for("complete-run").parse_args(rest)
     clock = clock or _clock()
     job = pin.display_id or pin.work_id
@@ -355,8 +355,10 @@ def complete_run(pin, rest, *, authority, selector, clock=None):
         with JobStore.open(selector["job_store"], authority_uuid=selector["authority_uuid"], incarnation="job-complete-run",
                            clock=clock) as jobs, \
                 ControlStore.open_readonly(selector["control_store"], incarnation="job-complete-run", clock=clock) as control:
-            receipt = owner_closure.complete(jobs, authority, control, run, operation_id=request, message=args.message,
-                                             actor=_owner_actor(selector, place))
+            actor = _owner_actor(selector, place)
+            with owner_close_repair(authority, actor, place):
+                receipt = owner_closure.complete(jobs, authority, control, run, operation_id=request, message=args.message,
+                                                 actor=actor)
     except ContractRefusal as refusal:
         if refusal.message == owner_closure.LIVE:
             raise live() from None
@@ -624,6 +626,9 @@ def finish(pin, rest, *, authority, selector, clock=None):
     args = parser_for("finish").parse_args(rest)
     clock = clock or _clock()
     job = pin.display_id or pin.work_id
+    if args.message is not None and args.rationale is not None:
+        # 08X (review r2): the message IS the recorded reason; a second one would be persisted in its place.
+        _refuse("give --message or --rationale, not both: the message is recorded as the Job's reason; nothing was done")
     request, generated = _request(args)
     answer = dict(job=job, work_id=pin.work_id, request_id=request, request_id_generated=generated)
     work = authority.project_work(pin.work_id)
@@ -795,32 +800,54 @@ def _finish_settled(pin, job, runs, args, authority, selector, searched, given, 
 
 def _close_elsewhere(pin, job, args, authority, selector, request, clock, repository, evidence, message=None):
     """Close the Job satisfied-elsewhere citing a main commit, or (07H, `message`) the Job's Run `evidence`
-    with the owner's message as the rationale, as `job close --evidence` does."""
-    from tools import job_command, manual_job
-    participant = args.participant or manual_job._owner_actor(selector, selector["path"])["participant"]
+    with the owner's message as the rationale, as `job close --evidence` does. 08X (owner ruling 2026-12-21, option
+    a): a Job that never had a Run (`evidence` None) cites the owner's own statement, attributed to the owner."""
+    from tools import job_command
+    participant, refused = _closer(args, job, selector, request)
     if message is not None:
         rationale = args.rationale or message
     else:
         rationale = args.rationale or args.message or ("Delivered on main at " + evidence + " outside the reviewed candidate (recorded by job finish)")
     out = io.StringIO()
+    from baton_v12.authority.satisfied_elsewhere import OWNER_STATEMENT
+    kind = None if message is None else "job" if evidence is not None else OWNER_STATEMENT
+    evidence = participant if kind == OWNER_STATEMENT else evidence
     close = ["--instance", selector["path"], "--participant", participant, "--request-id", _derived(request, "close"),
              "--outcome", "satisfied-elsewhere", "--evidence", evidence, "--rationale", rationale]
-    if message is not None:
-        close += ["--evidence-kind", "job"]
+    if kind is not None:
+        close += ["--evidence-kind", kind]
     with contextlib.redirect_stdout(out):
-        code = job_command.close(pin, close, authority=authority, selector=selector, clock=clock)
+        code = job_command.close(pin, close, authority=authority, selector=selector, clock=clock, refused=refused)
     if code != 0:
         _refuse("Job " + job + "'s closure was refused (see above); rerun `"
                 + cli_renames.spelled(["job", "finish", job]) + "` once the cause is fixed; nothing was archived")
     if message is not None:
-        return dict(outcome="satisfied-elsewhere", run=evidence, evidence_from="owner message", message=message,
-                    closure=json.loads(out.getvalue()))
+        cited = dict(evidence_kind=OWNER_STATEMENT, stated_by=evidence) if kind == OWNER_STATEMENT else dict(run=evidence)
+        return dict(outcome="satisfied-elsewhere", evidence_from="owner message", message=message,
+                    closure=json.loads(out.getvalue()), **cited)
     return dict(outcome="satisfied-elsewhere", commit=evidence, repository=repository, evidence_from="--commit" if args.commit else "commit subject",
                 closure=json.loads(out.getvalue()))
 
 
+def _closer(args, job, selector, request):
+    """08X: the participant a finish closes as -- `--participant`, else the installed owner -- and what `job close`'s
+    one close-capability check offers when it lacks `close` (`job_command.close(refused=...)`): this same FINISH as
+    the owner (so it still archives, and an owner statement is the owner's), with the same request id."""
+    from tools import manual_job
+    participant = args.participant or manual_job._owner_actor(selector, selector["path"])["participant"]
+    passed = [word for flag, value in (("--commit", args.commit), ("--repository", args.repository), ("--rationale", args.rationale),
+                                       ("--message", args.message)) if value is not None for word in (flag, value)]
+    return participant, dict(
+        retry=lambda owner: ["job", "finish", job, "--instance", selector["path"], "--participant", owner, "--request-id", request, *passed],
+        tail="nothing was closed or archived")
+
+
 def _finish_host(pin, job, runs, args, authority, selector, searched, given, request, clock):
-    from tools import job_command, manual_job
+    from tools import job_command
+    if not runs["host"] and not given and args.message is not None:
+        # 08X (review r2): a Job that never had a Run, finished with the owner's message, is closed on that statement;
+        # no commit found on main overrides what the owner said (`--commit` does, as given).
+        return _close_elsewhere(pin, job, args, authority, selector, request, clock, None, None, message=args.message)
     found = None
     if given:
         found = (given[0], given[1], "--commit", False)
@@ -840,9 +867,11 @@ def _finish_host(pin, job, runs, args, authority, selector, searched, given, req
             if named:
                 found = (repository, named[0], "commit subject", True)  # read from main itself
                 break
-    if found is None and args.message is not None and runs["host"]:
-        # 07H: no delivering commit, but the owner states the outcome: close citing the newest host Run.
-        return _close_elsewhere(pin, job, args, authority, selector, request, clock, None, runs["host"][-1], message=args.message)
+    if found is None and args.message is not None:
+        # 07H: no delivering commit, but the owner states the outcome: close citing the newest host Run; 08X: a Job
+        # that never had a Run (parked, created or loaded) cites the owner's own statement.
+        return _close_elsewhere(pin, job, args, authority, selector, request, clock, None, (runs["host"] or [None])[-1],
+                                message=args.message)
     if found is None:
         _missing_commit(job, "neither its host phases nor any commit on main records the commit that fixed it", searched, selector["path"],
                         message=True)
@@ -850,13 +879,13 @@ def _finish_host(pin, job, runs, args, authority, selector, searched, given, req
     reference = branch_of(repository)
     if not proved and not on_branch(repository, commit, reference):
         _missing_commit(job, "commit " + commit + " (from its " + source + ") is not on " + reference + " of " + repository, searched, selector["path"])
-    participant = args.participant or manual_job._owner_actor(selector, selector["path"])["participant"]
+    participant, refused = _closer(args, job, selector, request)
     rationale = args.rationale or ("Fixed on main at " + commit + " (recorded by job finish)")
     out = io.StringIO()
     close = ["--instance", selector["path"], "--participant", participant, "--request-id", _derived(request, "close"),
              "--outcome", "satisfying", "--evidence", commit, "--rationale", rationale]
     with contextlib.redirect_stdout(out):
-        code = job_command.close(pin, close, authority=authority, selector=selector, clock=clock)
+        code = job_command.close(pin, close, authority=authority, selector=selector, clock=clock, refused=refused)
     if code != 0:
         _refuse("Job " + job + "'s closure was refused (see above); nothing was archived")
     matched = dict(matched_subject=subject_of(repository, commit)) if source == "commit subject" else {}

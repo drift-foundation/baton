@@ -3517,7 +3517,10 @@ def closed_job_evidence(work, job):
     work = _mapping(work)
     if work.get("status") != "closed":
         return None
-    cited = _mapping(work.get("delivery_evidence")).get("reference")
+    evidence = _mapping(work.get("delivery_evidence"))
+    # 08X: an owner statement has no artifact to show; the row says whose word it is.
+    cited = ("owner statement (" + str(evidence.get("reference")) + ")" if evidence.get("kind") == "owner-statement"
+             else evidence.get("reference"))
     receipt = integration_receipt(job)
     target = _mapping(receipt.get("target")) if receipt else {}
     value = cited if type(cited) is str and cited else target.get("revision", target.get("commit"))
@@ -3537,9 +3540,14 @@ def closed_marks(work, job, observed):
     detail under its Run. A Run still executing, or still owing an owner
     decision or an uncertain ending, keeps its headline in the row (review R1;
     05A review)."""
+    closed = closed_row(work, job)
+    return dict(closed, closed_settled=bool(closed["closed_word"]) and not run_live(job, observed) and not run_owes(job, observed))
+
+
+def closed_row(work, job):
+    """08X: THE ONE construction of a closed Job's row words: its one word and, beside it, its evidence."""
     word = closed_job_word(work)
-    return {"closed_word": word, "closed_evidence": closed_job_evidence(work, job) if word else None,
-            "closed_settled": bool(word) and not run_live(job, observed) and not run_owes(job, observed)}
+    return {"closed_word": word, "closed_evidence": closed_job_evidence(work, job) if word else None}
 
 
 def closed_index_word(observed, archived=False):
@@ -3562,15 +3570,16 @@ def index_status(record, observed):
             return closed_index_word(observed, record.get("archived")), ""
         words, reason = index_status(record, dict(observed, closed_word=None))
         return observed["closed_word"] + " · " + words, reason
+    if observed.get("kind") == "work" and record.get("status") == "closed":
+        # 08X (review r2): a closed Job with no Run says its outcome and its evidence -- an owner statement among them --
+        # exactly as a closed Job's row with a settled Run does (`closed_row`, `closed_index_word`).
+        return closed_index_word(closed_row(record, {}), record.get("archived")), ""
     if observed.get("kind") == "work" and record.get("archived"):
         # 03H: an archived Job says so, like its Runs.
         words, reason = index_status(dict(record, archived=False), observed)
         return words + " ARCHIVED", reason
     if observed.get("kind") == "work" and record.get("phase") == "parked":
         return "PARKED", ""
-    if observed.get("kind") == "work" and record.get("status") == "closed":
-        # One word per closing outcome (owner, 2026-12-11), never the absent phase.
-        return closed_job_word(record), ""
     if observed.get("kind") == "work":
         return "NOMINATED" if record.get("job_id") else str(record.get("phase", "unknown")).upper(), ""
     headline = observed["headline"]

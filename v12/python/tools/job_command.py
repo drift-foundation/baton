@@ -674,6 +674,11 @@ def _help(row):
 
 # -- job close ----------------------------------------------------------------
 
+def _evidence_kinds():
+    from baton_v12.authority.satisfied_elsewhere import KINDS
+    return KINDS
+
+
 def _close_options(parser):
     parser.add_argument("--instance", required=True, help="installed instance.json selector")
     parser.add_argument("--participant", required=True, help="the owner participant closing the Job")
@@ -689,7 +694,7 @@ def _close_options(parser):
                         help="delivery evidence (default kind: a full main commit hash): closes a host-fixed Job, or a "
                              "satisfied-elsewhere one, with no Baton candidate; --outcome satisfying --evidence on a host Job "
                              "is recorded as satisfied-elsewhere (no Baton candidate)")
-    parser.add_argument("--evidence-kind", default="main-commit", choices=("main-commit", "work", "job"),
+    parser.add_argument("--evidence-kind", default="main-commit", choices=_evidence_kinds(),
                         help="the kind of --evidence (as `job satisfied-elsewhere`); work takes a Job ID, display (04J) or full")
 
 
@@ -786,7 +791,25 @@ def refuse_unfinished(pin, place, unfinished, act):
     raise refusal
 
 
-def _job_closure_refusal(pin, args, authority, runs=None):
+def _close_grant_refusal(job, args, authority, scope, place, retry=None, tail="nothing was closed"):
+    """08X: a participant without `close` in the Job's scope: `bootstrap.owner_refusal`, whose retry is this same
+    close as the instance owner (same request id: nothing was bound), or the caller's `retry` (`job finish`'s: the
+    same finish as the owner) with its `tail`."""
+    from tools import bootstrap
+
+    def own(owner):
+        words = ["job", "close", job, "--instance", place, "--participant", owner, "--request-id", args.operation_id,
+                 "--outcome", args.outcome, "--rationale", args.rationale]
+        for name in ("proposal", "expect_candidate_digest", "root", "expect_assignment", "evidence"):
+            if getattr(args, name) is not None:
+                words += ["--" + name.replace("_", "-"), getattr(args, name)]
+        return words + (["--evidence-kind", args.evidence_kind] if args.evidence is not None else [])
+    raise bootstrap.owner_refusal(authority, args.participant, "close", scope, place,
+                                  "participant " + repr(args.participant) + " does not hold the close capability in Job "
+                                  + job + "'s scope", retry=retry or own, tail=tail)
+
+
+def _job_closure_refusal(pin, args, authority, runs=None, refused=None):
     """The Job closure's own operand checks, made before any Run is closed, so
     a request the Job closure would refuse never leaves an ended Run under an
     open Job. The Job closure re-checks all of them when it runs."""
@@ -809,9 +832,11 @@ def _job_closure_refusal(pin, args, authority, runs=None):
             return ("--evidence cites delivery, so it closes with --outcome satisfying (a host-fixed Job) or satisfied-elsewhere, "
                     "not " + repr(args.outcome))
         from baton_v12.authority import Refusal
-        from baton_v12.authority.satisfied_elsewhere import compose
+        from baton_v12.authority.satisfied_elsewhere import attributed, compose
         try:
             compose(args.rationale if args.rationale.strip() else "-", args.evidence_kind, args.evidence, pin.work_id)
+            # 08X (review r3): the Authority's attribution rule, before any host Run is ended.
+            attributed(args.evidence_kind, args.evidence, args.participant)
         except Refusal as refusal:
             from baton_v12 import command_line
             return str(refusal) + " (" + command_line.operand("--evidence-kind", args.evidence_kind) + ")"
@@ -837,19 +862,19 @@ def _job_closure_refusal(pin, args, authority, runs=None):
         return ("a " + repr(args.outcome) + " closure does not take " + ", ".join("--" + one.replace("_", "-") for one in named))
     scope = authority.project_work(pin.work_id)["scope"]
     if not args.participant.strip() or not authority.holds_capability(args.participant, "close", scope=scope):
-        return ("participant " + repr(args.participant) + " does not hold the close capability in Job " + job
-                + "'s scope; name the owner participant that does with --participant")
+        _close_grant_refusal(job, args, authority, scope, place, **(refused or {}))
     return None
 
 
-def close(pin, rest, *, authority, selector, clock=None):
+def close(pin, rest, *, authority, selector, clock=None, refused=None):
     """Close a Job, composing the closure of each of its Runs that needs one.
 
     The Job closure's operands are checked first; a request it would refuse
     closes nothing. 07H: every scheduled Run must already be terminal
     (`admission_drain.run_states`); otherwise the close refuses naming `job
     cancel J --run R` for a live Run and `job complete-run J --run R` for any
-    other, and closes nothing. A host Run has no worker to stop, so this close
+    other, and closes nothing. 08X: `refused` (`retry`, `tail`) is what a caller acting through this close (`job
+    finish`) offers when the participant lacks `close`. A host Run has no worker to stop, so this close
     ends it (057, owner ruling 2026-12-16): an open host phase finishes
     `superseded` with the Job's outcome as its evidence. The outcome is
     recorded exactly as given, except that --evidence (a host-fixed Job's
@@ -867,7 +892,7 @@ def close(pin, rest, *, authority, selector, clock=None):
     args = parser.parse_args(rest)
     job = pin.display_id or pin.work_id
     runs = runs_of(pin, selector, clock=clock)
-    said = _job_closure_refusal(pin, args, authority, runs)
+    said = _job_closure_refusal(pin, args, authority, runs, refused)
     if said is not None:
         _refuse(said + "; nothing was closed")
     # 057: --evidence records the satisfied-elsewhere citation (a host fix has no Baton candidate).

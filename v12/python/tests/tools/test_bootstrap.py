@@ -1944,16 +1944,50 @@ class WhatItComposesOnTheAuthority(ValidFixture):
         finally:
             authority.dispose()
 
-    def test_with_no_bound_job_the_owner_still_labels_captured_jobs(self):
-        """05O review R1: capture creates Jobs in the deployment scope with no
-        binding, so the owner's label grant does not wait for one."""
+    def test_with_no_bound_job_the_owner_still_disposes_of_unbound_jobs(self):
+        """05O review R1, 08X: capture, `job create` and `job load` make Jobs
+        in the deployment scope with no binding, so the owner's grants there
+        -- every one of OWNER_GRANTS, no verify or review -- do not wait for
+        one, and no other participant gains a grant there."""
         document = self.document(owner_participant="baton.slaw")
         document.pop("jobs", None)
         answer = bootstrap.prepare(document, stream=io.StringIO())
         authority = self.opened(answer)
         try:
-            self.assertTrue(authority.holds_capability("baton.slaw", "manage-work-labels", scope="scope:deployment"))
-            self.assertEqual([one["capability"] for one in authority.grants_of("baton.slaw")], ["manage-work-labels"])
+            self.assertEqual(sorted((one["capability"], one["scope"]) for one in authority.grants_of("baton.slaw")),
+                             sorted((one, "scope:deployment") for one in bootstrap.OWNER_GRANTS))
+            for who in ("baton.verifier", "baton.approver", "baton.approver-review", "baton.integrator"):
+                self.assertEqual(authority.grants_of(who), [], who)
+        finally:
+            authority.dispose()
+
+    def test_a_repeated_composition_writes_only_missing_grants(self):
+        """08X review r1 P: every composition grant is written only where
+        missing (`bootstrap.grant_missing`), so repeating the bootstrap --
+        the supported in-place reconfiguration -- writes no grant that is
+        held (each write moves the policy generation), and restores exactly
+        a missing owner grant."""
+        from baton_v12.authority.api import Authority
+        self.prepared(owner_participant="baton.slaw")
+
+        def writes():
+            with mock.patch.object(Authority, "grant_capability", autospec=True,
+                                   side_effect=Authority.grant_capability) as grant:
+                answer = self.prepared(owner_participant="baton.slaw")
+            return answer, [(call.args[1], call.args[2], call.kwargs["scope"]) for call in grant.call_args_list]
+
+        answer, written = writes()
+        self.assertEqual(written, [])
+        authority = self.opened(answer)
+        try:
+            authority.revoke_capability("baton.slaw", "close", scope="scope:deployment")
+        finally:
+            authority.dispose()
+        answer, written = writes()
+        self.assertEqual(written, [("baton.slaw", "close", "scope:deployment")])
+        authority = self.opened(answer)
+        try:
+            self.assertTrue(authority.holds_capability("baton.slaw", "close", scope="scope:deployment"))
         finally:
             authority.dispose()
 

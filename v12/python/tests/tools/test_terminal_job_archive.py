@@ -30,6 +30,19 @@ def legacy_archive(store, job_id, operation_id, *, archived=True):
                           lambda connection: dict(job_id=job_id, archived=archived, operation_id=operation_id, recorded_at=NOW, recorded_by=operands["actor"]))
 
 
+
+def installed_command(*argv):
+    """(exit code, stdout, stderr) of one installed command line (shared by tests/tools/test_job_export.py)."""
+    import contextlib
+    from unittest import mock
+    from tools import stack, stack_command
+    out, err = io.StringIO(), io.StringIO()
+    lifecycle = stack.main  # the stack's own verbs bind sys.stdout when the module loads; hand them this stream
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+            mock.patch.object(stack, "main", lambda argv=None, **named: lifecycle(argv, **dict(named, stream=out))):
+        code = stack_command.cli(list(argv))
+    return code, out.getvalue(), err.getvalue()
+
 class JobArchiveCase(test_connected_creation.ConnectedCreationCase):
     # NominationCase's fixture helpers only; its own tests are not re-run here.
     def setUp(self):
@@ -283,7 +296,7 @@ class AuthorityArchive(JobArchiveCase):
     def test_crash_after_authority_commit_heals_mirror_without_reordering(self):
         from unittest import mock
         self.close_work(0)
-        with mock.patch.object(job_archive, '_mirror', side_effect=RuntimeError('crash cut')):
+        with mock.patch.object(job_archive, 'mirror', side_effect=RuntimeError('crash cut')):
             with self.assertRaisesRegex(RuntimeError, 'crash cut'):
                 self.change(0)
         with Authority.open_readonly(self.owned['authority_store']) as authority:
@@ -292,7 +305,7 @@ class AuthorityArchive(JobArchiveCase):
         self.assertEqual(receipt, self.change(0))
         self.assertTrue(self.work_row(self.read(), 0)['archived'])
         # Another unmirrored archive is replayed only AFTER restore committed.
-        with mock.patch.object(job_archive, '_mirror', side_effect=RuntimeError('crash cut')):
+        with mock.patch.object(job_archive, 'mirror', side_effect=RuntimeError('crash cut')):
             with self.assertRaises(RuntimeError):
                 self.change(0, 'archive-later')
         self.change(0, 'restore', False)
@@ -473,6 +486,22 @@ class MultiRunArchive(unittest.TestCase):
         from baton_v12.job_manager.reading import _ReadOnly
         return self.authority.change_job_archive(self.case.owner, work=self.case.work, archived=archived,
             operation_id=operation, store=self.store, operations=_ReadOnly(self.control), control=self.control)
+
+    def test_a_native_decision_follows_a_loaded_one_and_no_delayed_mirror_undoes_a_newer_revision(self):
+        """08Y r1/r2 (simulated Job-store receipts, in journal order): `states` keeps the highest Authority revision."""
+        work = 'w-simulated'
+
+        def journal(archived, revision=None):
+            operation = str(uuid4())
+            receipt = dict(work_id=work, archived=archived, operation_id=operation, **({'authority_revision': revision} if revision else {}))
+            self.store.transact(operation, job_archive.KIND, job_signature(job_archive.KIND, receipt), lambda connection: receipt)
+            return job_archive.states(self.store)[work]['archived']
+        self.assertTrue(journal(True, 1))        # a loaded archive (Authority revision 1)
+        self.assertFalse(journal(False))         # the owner's native restore follows it
+        self.assertFalse(journal(False, 2))      # an Authority restore, revision 2
+        self.assertTrue(journal(True))           # native archive
+        self.assertFalse(journal(False))         # native restore
+        self.assertFalse(journal(True, 1))       # a delayed revision-1 mirror never undoes revision 2
 
     def test_closed_pending_replacement_refuses_then_names_withdrawal(self):
         self.close()
@@ -707,16 +736,7 @@ class HostRunEnd(JobArchiveCase):
             configure_workspace_group(control, self.config["workspace_group"])
 
     def stack(self, *argv):
-        """(exit code, stdout, stderr) of one installed command line."""
-        import contextlib
-        from unittest import mock
-        from tools import stack, stack_command
-        out, err = io.StringIO(), io.StringIO()
-        lifecycle = stack.main  # the stack's own verbs bind sys.stdout when the module loads; hand them this stream
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
-                mock.patch.object(stack, "main", lambda argv=None, **named: lifecycle(argv, **dict(named, stream=out))):
-            code = stack_command.cli(list(argv))
-        return code, out.getvalue(), err.getvalue()
+        return installed_command(*argv)
 
     def ok(self, *argv):
         code, out, err = self.stack(*argv)

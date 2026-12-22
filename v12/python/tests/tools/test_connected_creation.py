@@ -677,6 +677,25 @@ class TheConnectedCreation(ConnectedCreationCase):
         self.assertEqual(held["servable"],
                          {"implementation": ["impl-a"], "review": ["review-a"]})
 
+    def test_a_scheduled_creation_grants_the_owner_close_and_approve_in_its_scope(self):
+        """08X question 1 (review r1): `job create --schedule` binds the Job, and the binding repeats the
+        composition, which grants the owner OWNER_GRANTS in the new Work's scope -- the deployment scope, where
+        parked, captured and loaded Jobs also live. Before 08X that was the only path to them: the owner grants are
+        withdrawn here first, as a 12.14.3 install that never scheduled a Job holds them."""
+        from baton_v12.authority import Authority
+        self.installed(jobs=[], line_declared_base="a" * 40, canonical_target_id="target-1")
+        with Authority.open(self.owned["authority_store"]) as authority:
+            for capability in ("approve", "integrate", "close", "start-phase"):
+                authority.revoke_capability("baton.slaw", capability, scope="scope:deployment")
+        held = self.answered()
+        with Authority.open_readonly(self.owned["authority_store"]) as authority:
+            scope = authority.project_work(held["work_id"])["scope"]
+            self.assertEqual(scope, "scope:deployment")
+            for capability in ("close", "approve"):
+                self.assertTrue(authority.holds_capability("baton.slaw", capability, scope=scope), capability)
+            for capability in ("verify", "review"):
+                self.assertFalse(authority.holds_capability("baton.slaw", capability, scope=scope), capability)
+
     def test_a_created_job_carries_the_verification_it_named(self):
         """W321608: through the real command and the real install, two
         defined Jobs on one installed task -- one naming its own verification,

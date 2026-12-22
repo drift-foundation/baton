@@ -71,14 +71,18 @@ def _latest(store, kind, key):
 
 def states(store):
     """Journal order, not wall time, decides the latest visibility of each Job."""
-    result = {}
+    result, highest = {}, {}
     for row in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', KIND), ('state', 'committed')), order=('rowid',)):
         receipt = json.loads(row[0])
-        previous = result.get(receipt['work_id'])
-        # A delayed mirror/replay must not undo a newer Authority decision.
-        if previous and previous.get('authority_revision', 0) > receipt.get('authority_revision', 0):
-            continue
-        result[receipt['work_id']] = receipt
+        work = receipt['work_id']
+        # A delayed mirror/replay must not undo a newer Authority decision: an Authority receipt below the highest
+        # Authority revision seen for the Job is skipped. A native decision (no revision) is newer by journal order,
+        # so it follows any earlier one, a loaded one included (08Y r1/r2).
+        if 'authority_revision' in receipt:
+            if highest.get(work, 0) > receipt['authority_revision']:
+                continue
+            highest[work] = receipt['authority_revision']
+        result[work] = receipt
     return result
 
 
@@ -397,7 +401,7 @@ def _archive_safety(store, control, work_id, runs, integration_account):
                 refuse('unreleased custody', active[0], removal(active[1]))
 
 
-def _mirror(store, receipt):
+def mirror(store, receipt):
     """The exact Authority receipt, with Authority order independent of mirror order."""
     from ..contracts import digest
     operation = 'authority-archive:' + digest(dict(operation=receipt['operation_id']))[7:]
@@ -418,7 +422,7 @@ def change_authorized(store, authority, owner, *, work, archived, operation_id, 
         raise Refusal('archive stores belong to different Authorities')
     receipt = archive.replay(core, operation_id, signature)
     if receipt is not None:
-        _mirror(store, receipt)
+        mirror(store, receipt)
         return receipt
     expected = core._store.read_snapshot(lambda: dict(work=authority.project_work(work_id), selection=authority.job_runs(work_id), archive=authority.job_archive(work_id)))
     from . import admission_drain
@@ -453,7 +457,7 @@ def change_authorized(store, authority, owner, *, work, archived, operation_id, 
     if _identity(store, work_id) != before or versions != (admission_drain.revision(store), admission_drain.revision(control)):
         _refuse('Run state changed; inspect ' + step('view', job=work_id) + ' and retry with a new operation id')
     receipt = archive.record(core, owner, work=work_id, archived=archived, operation_id=operation_id, expected=expected, runs=known)
-    _mirror(store, receipt)
+    mirror(store, receipt)
     return receipt
 
 
@@ -464,8 +468,9 @@ def select(document, mode="visible"):
     keep = lambda row: mode == "all" or bool(row.get("archived", False)) == (mode == "archived")
     result = dict(document, archive_filter=mode, known_job_ids=document.get("known_job_ids", [job["job_id"] for job in document.get("jobs", [])]),
                   jobs=[job for job in document.get("jobs", []) if keep(job)])
-    if "works" in document:
-        result["works"] = [work for work in document["works"] if keep(work)]
+    for member in ("works", "job_rows"):  # 08Y r2: a Job row carries its Job's archived flag
+        if member in document:
+            result[member] = [row for row in document[member] if keep(row)]
     return result
 
 

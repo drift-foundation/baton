@@ -8,11 +8,15 @@ import json
 import re
 
 from .errors import Refusal
-from .identity import check_opaque_id, check_text, check_work_id
+from .identity import check_opaque_id, check_participant, check_text, check_work_id
 
 OUTCOME = 'satisfied-elsewhere'
 SCHEMA = 'baton.v12.satisfied-elsewhere/1'
 MARKER = 'owner-satisfied-elsewhere: '
+# 08X (owner ruling 2026-12-21, option a): a Job that never had a Run has no commit, Job or Run to cite, so the
+# owner's own statement is the evidence: its reference is the stating owner participant, its prose the message.
+OWNER_STATEMENT = 'owner-statement'
+KINDS = ('main-commit', 'work', 'job', OWNER_STATEMENT)
 
 
 def compose(rationale, kind, reference, work_id):
@@ -29,10 +33,20 @@ def compose(rationale, kind, reference, work_id):
             raise Refusal('satisfied-elsewhere must cite another Job')
     elif kind == 'job':
         check_opaque_id(reference, 'a delivering Job identity')
+    elif kind == OWNER_STATEMENT:
+        check_participant(reference, what='the stating owner participant')
     else:
-        raise Refusal('delivering evidence kind must be main-commit, work or job')
+        raise Refusal('delivering evidence kind must be ' + ', '.join(KINDS[:-1]) + ' or ' + KINDS[-1])
     evidence = dict(schema=SCHEMA, kind=kind, reference=reference)
     return rationale + '\n\n' + MARKER + json.dumps(evidence, sort_keys=True, separators=(',', ':'))
+
+
+def attributed(kind, reference, actor):
+    """08X: THE ONE attribution rule -- an owner statement is the CLOSING participant's own word, never attributed to
+    anybody else. Checked by `Core.close` and, before any Run is ended, by `job close`'s operand checks."""
+    if kind == OWNER_STATEMENT and reference != actor:
+        raise Refusal("an owner statement is the closing participant's own; this one names " + repr(reference)
+                      + " and " + repr(actor) + " closes")
 
 
 def parse(stored, work_id):

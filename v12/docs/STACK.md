@@ -228,7 +228,11 @@ this rule while a Run was not terminal is not finished silently: `job finish
 main commit that delivered the Job (`--commit <C>`, or the newest commit naming
 it), else your `--message <text>` (else your completion message; for a Job whose
 only Runs are ended host Runs, the last of them); with neither it names both
-forms. A worker held only by terminal Runs can be
+forms. A Job that never had a Run (parked, created or loaded) has nothing to
+cite, so `--message` closes it satisfied-elsewhere with your message as its
+reason and your own statement (`owner-statement`) as its evidence, even when a
+commit on main names the Job (`--commit` cites one explicitly). Give
+`--message` or `--rationale`, not both. A worker held only by terminal Runs can be
 removed with `pool remove-worker`:
 
 ```sh

@@ -2,7 +2,7 @@
  "$schema": "https://json-schema.org/draft/2020-12/schema",
  "$id": "baton.v12.job-export",
  "title": "Baton Job export, export version 1",
- "description": "The file `job export` writes and `job load` reads (DESIGN DEP-3a, JOB-EXPORT.md). Every member is required; no other member is accepted.",
+ "description": "The file `job export` writes and `job load` reads (DESIGN DEP-3a, JOB-EXPORT.md). Every member is required except a Job's optional archived_at; no other member is accepted.",
  "type": "object",
  "additionalProperties": false,
  "required": [
@@ -218,12 +218,13 @@
         "kind": {
          "enum": [
           "main-commit",
-          "work"
+          "work",
+          "owner-statement"
          ]
         },
         "reference": {
          "$ref": "#/$defs/text",
-         "description": "A full main commit hash (main-commit) or a canonical Job ID (work)."
+         "description": "A full main commit hash (main-commit), a canonical Job ID (work), or the stating owner participant (owner-statement: a Job that never had a Run, finished with the owner's message)."
         }
        }
       }
@@ -257,6 +258,13 @@
        }
       }
      }
+    },
+    "archived_at": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "description": "Optional: present only for a closed Job archived in the source, the UTC instant of its archive. Load records it archived at that instant; absent or null, the Job loads visible. An open Job never carries it."
     }
    }
   }

@@ -1191,10 +1191,19 @@ def _close(taken):
             # and rerun. These two refusals come first, so they can.
             if not authority.holds_capability(taken.participant, "close",
                                               scope=work["scope"]):
-                return command_errors.refused(
-                    f"{taken.participant!r} does not hold the close "
-                    f"capability in {work['scope']!r}; a closure is performed "
-                    f"by the configured actor, and nothing was changed", code=2)
+                # 08X: the one owner refusal (`bootstrap.owner_refusal`), its repair printed as argv lines.
+                import argparse
+                from tools import bootstrap, work_command
+                found, _ = work_command._installed(argparse.Namespace(selector=None, authority_store=taken.authority_store,
+                                                                      authority_uuid=taken.authority_uuid))
+                refusal = bootstrap.owner_refusal(
+                    authority, taken.participant, "close", work["scope"], None if found is None else found["path"],
+                    f"{taken.participant!r} does not hold the close capability in {work['scope']!r}; a closure is "
+                    f"performed by the configured actor")
+                code = command_errors.refused(str(refusal), code=2)
+                for line in command_errors.exit_lines(refusal):
+                    command_errors.diagnostic(line, file=sys.stderr)
+                return code
             if work["assignment"] is not None \
                     and taken.expect_assignment is None:
                 return command_errors.refused(
@@ -1338,7 +1347,8 @@ def main(argv=None):
         description="Record delivery elsewhere without accepting a candidate of this Job. Evidence is an owner citation, not a verified review or integration receipt.")
     acting(elsewhere)
     elsewhere.add_argument("--rationale", required=True)
-    elsewhere.add_argument("--evidence-kind", required=True, choices=("main-commit", "work", "job"))
+    from baton_v12.authority.satisfied_elsewhere import KINDS
+    elsewhere.add_argument("--evidence-kind", required=True, choices=KINDS)
     elsewhere.add_argument("--evidence-reference", required=True,
                            help="full lowercase commit hash, a Job ID (display such as 04J, or full), or Run UUID")
     elsewhere.add_argument("--expect-assignment", default=None,

@@ -603,12 +603,12 @@ def recipes(text, instance_path):
 
 
 class AnExistingOwnerGainsTheLabelGrant(Fixture):
-    """05O: an instance installed before `manage-work-labels` joined
-    `bootstrap.OWNER_GRANTS` gains that one grant from `instance
-    upgrade-runtime` (which `just deploy` runs) for its configured owner: in
-    the deployment scope whether or not a Job is bound, and in every existing
-    Work's own scope. No other owner grant is ever reinstated. An unchanged
-    runtime adds it too, so the label refusal can name the command."""
+    """05O, 08X: an existing instance's configured owner gains exactly its
+    missing `bootstrap.OWNER_GRANTS` from `instance upgrade-runtime` (which
+    `just deploy` runs): in the deployment scope whether or not a Job is
+    bound, and in every existing Work's own scope. No other participant gains
+    a grant. An unchanged runtime adds them too, so a refusal can name the
+    command. (08X supersedes 05O's "a revoked owner grant stays revoked".)"""
 
     OWNER = "baton.slaw"
     DEPLOYMENT = "scope:deployment"
@@ -650,7 +650,8 @@ class AnExistingOwnerGainsTheLabelGrant(Fixture):
         self.assertEqual(code, 0, said_out)
         self.assertTrue(self.holds())
         self.assertTrue(self.holds(scope=self.PLATFORM))
-        self.assertIn("owner     baton.slaw granted manage-work-labels in scope:deployment, scope:platform", said_out)
+        self.assertIn("owner     baton.slaw granted manage-work-labels in scope:deployment", said_out)
+        self.assertIn("owner     baton.slaw granted approve/integrate/close/start-phase/manage-work-labels in scope:platform", said_out)
         # A repeat (an unchanged runtime) finds it held and says nothing about it.
         code, again = self.upgrade()
         self.assertEqual(code, 0, again)
@@ -662,17 +663,33 @@ class AnExistingOwnerGainsTheLabelGrant(Fixture):
         self.assertEqual(code, 0, said_out)
         self.assertTrue(self.holds())
 
-    def test_a_revoked_owner_grant_stays_revoked(self):
+    def test_exactly_the_missing_owner_grants_are_added_and_nobody_else_gains_one(self):
+        """08X (pilot D56): an instance whose owner lacks `close` in the
+        deployment scope, where `job create` and `job load` make Jobs, gains
+        exactly that from the unchanged-runtime repair; a rerun writes
+        nothing and moves no policy generation; no other participant gains
+        a grant."""
+        from baton_v12.authority import Authority
+        from tools import bootstrap
+        self.upgrade()
         self.revoke("close")
+        with Authority.open_readonly(self.places["authority_store"], expected_authority_uuid=self.authority_uuid) as one:
+            generation = one.policy_generation()
         code, said_out = self.upgrade()
         self.assertEqual(code, 0, said_out)
-        self.assertTrue(self.holds())
-        self.assertFalse(self.holds("close"))
-        self.assertTrue(self.holds("approve"))
-        self.revoke("start-phase")
-        self.upgrade()
-        self.assertFalse(self.holds("start-phase"))
-        self.assertFalse(self.holds("close"))
+        self.assertIn("owner     baton.slaw granted close in scope:deployment", said_out)
+        self.assertTrue(self.holds("close"))
+        with Authority.open_readonly(self.places["authority_store"], expected_authority_uuid=self.authority_uuid) as one:
+            self.assertEqual(one.policy_generation(), generation + 1)
+            self.assertEqual(sorted((g["capability"], g["scope"]) for g in one.grants_of(self.OWNER)),
+                             sorted((c, s) for c in bootstrap.OWNER_GRANTS for s in (self.DEPLOYMENT, self.PLATFORM)))
+            self.assertFalse(one.holds_capability("baton.approver-review", "close", scope=self.DEPLOYMENT))
+            generation = one.policy_generation()
+        code, again = self.upgrade()
+        self.assertEqual(code, 0, again)
+        self.assertNotIn("granted", again)
+        with Authority.open_readonly(self.places["authority_store"], expected_authority_uuid=self.authority_uuid) as one:
+            self.assertEqual(one.policy_generation(), generation)
 
     def test_an_unchanged_runtime_still_grants_it(self):
         self.upgrade()

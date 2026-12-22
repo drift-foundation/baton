@@ -387,21 +387,18 @@ def _owner_route(authority, selector, work, verb, wanted, *, participant):
     `manage-work-labels` there (and was not the one refused), the scoped
     upgrade then the retry when it does not, and the read-only diagnostic
     when no owner can be determined."""
-    import shlex
     from tools import bootstrap, instance
 
     scope = authority.project_work(work)["scope"]
     job = authority.work_display_id(work) or work
     places = instance.layout(selector["destination"])
 
-    def line(*words):
-        return shlex.join([places["command"], *words])
-
     noun = "label" if verb == "label-work" else "unlabel"
-    retry = line("job", noun, job, "--instance", selector["path"], *[word for one in wanted for word in ("--label", one)])
-    upgrade = ("grant the owner " + bootstrap.LABEL_GRANT + " with `"
-               + line("instance", "upgrade-runtime", "--instance", selector["path"], "--distro", places["distro"])
-               + "` (on an unchanged runtime it only adds the missing label grant; the stack may keep serving), then ")
+    # 08X: every command is rendered by the one prose renderer (`command_errors.named`), the repair by its one builder.
+    retry = command_errors.named([places["command"], "job", noun, job, "--instance", selector["path"],
+                                  *[word for one in wanted for word in ("--label", one)]])
+    upgrade = ("grant the owner " + bootstrap.LABEL_GRANT + " with " + command_errors.named(bootstrap.owner_repair_argv(selector["path"]))
+               + " (on an unchanged runtime it only adds the owner's missing grants; the stack may keep serving), then ")
     owner, _ = _inputs(selector)
     if owner is None:
         return _no_owner(selector, job)
@@ -409,7 +406,7 @@ def _owner_route(authority, selector, work, verb, wanted, *, participant):
     if participant is not None and participant == owner:
         held = False
     prefix = "" if participant is None or participant == owner else "this instance grants it to its owner " + owner + ": "
-    return prefix + ("" if held else upgrade) + ("retry as the owner with `" if prefix or held else "`") + retry + "`"
+    return prefix + ("" if held else upgrade) + ("retry as the owner with " if prefix or held else "") + retry
 
 
 def _labels(taken):

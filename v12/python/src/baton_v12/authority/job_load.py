@@ -4,8 +4,8 @@
 are new; this act records every new Job with its canonical ID and display ID,
 its capture (title and objective), labels, tags, threads and their messages in
 publication order with their original authors and times, its prerequisite
-edges and, for a closed Job, its outcome and rationale. An open Job loads
-parked. Every step is the existing Authority act it would be for a Job made
+edges and, for a closed Job, its outcome and rationale and (08Y) its archived
+state at the source's archive time. An open Job loads parked. Every step is the existing Authority act it would be for a Job made
 here (capture, tag, thread, post, prerequisite), each under an operation id
 derived from this one, so nothing is half loaded and an exact retry replays.
 """
@@ -13,10 +13,10 @@ import hashlib
 import json
 from uuid import UUID
 
-from . import capture, discussion, prerequisites, satisfied_elsewhere, tags
+from . import capture, discussion, job_archive, prerequisites, satisfied_elsewhere, tags
 from .catalog import _owner, _uuid
 from .errors import Refusal
-from .identity import check_text, check_work_id, signature_of
+from .identity import check_text, check_timestamp, check_work_id, signature_of
 
 SCHEMA = 'baton.v12.job-load/1'
 
@@ -55,6 +55,10 @@ def load(core, owner, *, project_uuid, source, jobs, operation_id):
         if job['state'] == 'closed':
             check_text(job['outcome'], 'a loaded outcome')
             check_text(job['rationale'], 'a loaded rationale')
+        if job.get('archived_at') is not None:
+            if job['state'] != 'closed':
+                raise Refusal('Job ' + job['job_id'] + ' is open, and an open Job never loads archived')
+            check_timestamp(job['archived_at'], what='a loaded archive time')
     digest = jobs_sha256(jobs)
     at = core._now()
 
@@ -90,9 +94,15 @@ def load(core, owner, *, project_uuid, source, jobs, operation_id):
         for job in jobs:
             if job['state'] == 'closed':
                 core._closed(job['job_id'], job['outcome'], stored_rationale(job))
+        # 08Y: archived after closure, through the archive owner; each receipt rides in this load's receipt, so the
+        # Job store mirrors exactly it (a rerun of the same load replays and mirrors again).
+        archives = {job['job_id']: job_archive.loaded(core, owner, work_id=job['job_id'], archived_at=job['archived_at'],
+                                                      operation_id=derived(operation_id, job['job_id'], 'archive'))
+                    for job in jobs if job.get('archived_at') is not None}
         return dict(schema=SCHEMA, authority_uuid=core.authority_uuid, project_uuid=project_uuid,
                     loaded=[dict(job_id=job['job_id'], display_id=job.get('display_id'),
-                                 state='closed' if job['state'] == 'closed' else 'parked') for job in jobs],
+                                 state='closed' if job['state'] == 'closed' else 'parked',
+                                 **({'archive': archives[job['job_id']]} if job['job_id'] in archives else {})) for job in jobs],
                     jobs_sha256=digest, operation_id=operation_id, actor=actor, at=at)
 
     return core._store.replay(operation_id, signature_of('job-load', dict(project_uuid=project_uuid, source=source,

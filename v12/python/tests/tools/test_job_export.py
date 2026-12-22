@@ -14,7 +14,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from baton_v12.authority import Authority
-from tools import instance, job_export, project_catalog, stack_command
+from tools import command_errors, instance, job_export, project_catalog, stack_command
 from tests.tools import test_connected_creation, test_job_capture_command
 
 SCHEMA_FILE = Path(__file__).resolve().parents[3] / 'docs' / 'job-export.schema.json'
@@ -40,8 +40,8 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
         self.assertEqual(code, expected, (out.getvalue(), err.getvalue()))
         return out.getvalue(), err.getvalue()
 
-    def create(self, title, objective, *argv):
-        out, _ = self.stack('job', 'create', '--instance', self.selector, '--project', self.creation_project, '--title', title,
+    def create(self, title, objective, *argv, selector=None):
+        out, _ = self.stack('job', 'create', '--instance', selector or self.selector, '--project', self.creation_project, '--title', title,
                             '--objective', objective, '--request-id', test_job_capture_command.request_id(), '--json', *argv)
         return json.loads(out)['work_id']
 
@@ -69,7 +69,6 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
             for thread, body in (('design', 'A1 question'), ('ops', 'B2 note'), ('design', 'A3 answer: multi\nline')):
                 authority.post_work_discussion(self.owner, work=self.first, thread=thread, body=body, operation_id=str(uuid4()))
             authority.add_prerequisite(self.owner, work_id=self.second, requires=self.first, operation_id=str(uuid4()))
-            authority.grant_capability(self.owner.participant, 'close')
             for work, outcome, rationale in (
                     (self.done, 'satisfying', disposition_command._composed_rationale('owner: accepted', acceptance)),
                     (self.dropped, 'cancelled', 'owner: cancelled'),
@@ -140,6 +139,134 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
         _, again = self.export(fresh, 'second.json')
         self.assertEqual({k: v for k, v in again.items() if k not in STAMPS},
                          {k: v for k, v in exported.items() if k not in STAMPS}, 'every carried field round-trips')
+
+    def test_the_owner_closes_a_parked_loaded_job_on_a_fresh_instance(self):
+        """08X (pilot D56): a fresh install's owner holds close in the deployment scope, where `job load` (like
+        `job create`) makes its Jobs, so it closes a parked loaded Job; a participant that is not the owner refuses,
+        naming the owner's grant repair."""
+        path, _ = self.export(self.selector, 'jobs.json')
+        fresh = self.fresh_instance()
+        self.load(fresh, path)
+        loaded = self.works(fresh)
+        self.assertEqual((loaded[self.first]['phase'], loaded[self.second]['phase']), ('parked', 'parked'))
+        self.assertEqual({row['scope'] for row in loaded.values()}, {'scope:deployment'})
+        owner = project_catalog._authenticate(instance.read(fresh), fresh).participant
+        close = ('job', 'close', self.second, '--instance', fresh, '--outcome', 'non-satisfying', '--rationale', 'owner: not now')
+        request = str(uuid4())
+        _, err = self.stack(*close, '--participant', 'baton.approver-review', '--request-id', request, expected=2)
+        self.assertIn('does not hold the close capability', err)
+        # The owner holds close, so the one exit is this close as the owner (argv data), and no repair.
+        self.assertIn('Run exactly as shown: baton-v12-stack job close ', err)
+        self.assertIn(' --instance ' + fresh + ' --participant ' + owner + ' --request-id ' + request, err)
+        self.assertNotIn('upgrade-runtime', err)
+        self.assertEqual(self.works(fresh)[self.second]['status'], 'open')
+        self.stack(*close, '--participant', owner, '--request-id', request)
+        self.assertEqual((self.works(fresh)[self.second]['status'], self.works(fresh)[self.second]['outcome']), ('closed', 'non-satisfying'))
+        # Ruling 2 (option a): `job finish --message` of a parked loaded Job that never had a Run closes it
+        # satisfied-elsewhere citing the owner's own statement, then archives it; no refusal loop. Review r2: a commit
+        # on main naming the Job does not override the owner's message, and a refused finish retries as a FINISH.
+        from tests.tools.release_fixture import git
+        display = self.works(fresh)[self.first]['display_id']
+        main = os.path.join(self.root, 'main-repository')
+        os.makedirs(main)
+        git(main, 'init', '-q', '-b', 'main')
+        git(main, 'commit', '-q', '--allow-empty', '-m', 'Unrelated fix (' + display + ')')
+        finish = ('job', 'finish', self.first, '--instance', fresh, '--repository', main, '--message', 'owner: done on the pilot')
+        _, err = self.stack(*finish, '--rationale', 'another reason', expected=2)
+        self.assertIn('give --message or --rationale, not both', err)
+        request = str(uuid4())
+        with self.assertRaises(command_errors.CommandRefusal) as raised:
+            stack_command.main([*finish, '--participant', 'baton.approver-review', '--request-id', request])
+        retry = raised.exception.exits[-1]['command']
+        self.assertEqual(retry[-13:], ['job', 'finish', display, '--instance', fresh, '--participant', owner, '--request-id', request,
+                                       '--repository', main, '--message', 'owner: done on the pilot'])
+        self.assertEqual(self.works(fresh)[self.first]['status'], 'open')
+        out, _ = self.stack(*finish, '--json')
+        answer = json.loads(out)
+        self.assertTrue(answer['archived'], out)
+        self.assertEqual((answer['outcome'], answer['evidence_kind'], answer['stated_by']), ('satisfied-elsewhere', 'owner-statement', owner))
+        finished = self.works(fresh)[self.first]
+        self.assertEqual((finished['status'], finished['outcome']), ('closed', 'satisfied-elsewhere'))
+        self.assertEqual(finished['delivery_evidence']['kind'], 'owner-statement')
+        # The status row (the installed `status --json` as the TUI lists it) of this Run-less Job says whose statement
+        # closed it.
+        from tools import job_observation, job_tui, job_viewer, stack
+        shown = io.StringIO()
+        self.assertEqual(stack.main(['--instance', fresh, 'status', '--json', '--archive', 'all'], stream=shown), 0)
+        view = job_tui.view_of(job_viewer.Snapshot(json.loads(shown.getvalue()), received_at=0, connected=True), archive='all')
+        rows = {record.get('work_id'): job_observation.index_status(record, seen)[0] for _, seen, record in view.jobs}
+        self.assertEqual(rows[self.first], 'SATISFIED ARCHIVED · owner statement (' + owner + ')', rows)
+        # A statement attributed to anybody but the closing participant is refused (review r2 EDGE).
+        _, err = self.stack('job', 'close', self.create('Stated', 'Said by someone', selector=fresh), '--instance', fresh, '--participant', owner, '--outcome',
+                            'satisfied-elsewhere', '--evidence', 'baton.approver-review', '--evidence-kind', 'owner-statement',
+                            '--rationale', 'said by someone else', '--request-id', str(uuid4()), expected=2)
+        self.assertIn("is the closing participant's own", err)
+        # Export carries it typed, with the message as its prose; a load of that file records it again.
+        _, exported = self.export(fresh, 'finished.json')
+        carried = next(job for job in exported['jobs'] if job['job_id'] == self.first)
+        self.assertEqual((carried['outcome'], carried['rationale'], carried['evidence']),
+                         ('satisfied-elsewhere', 'owner: done on the pilot', dict(kind='owner-statement', reference=owner)))
+        import jsonschema
+        jsonschema.validate(exported, json.loads(SCHEMA_FILE.read_text()))
+        again = os.path.join(self.root, 'again-deployment')
+        self.state = os.path.join(again, 'instance')
+        self.persisted_identity(self.config['authority_uuid'])
+        self.installed(jobs=[], line_declared_base='a' * 40, canonical_target_id='target-1')
+        third = instance.layout(self.state)['instance']
+        self.load(third, os.path.join(self.root, 'finished.json'))
+        self.assertEqual(self.works(third)[self.first]['delivery_evidence'], dict(kind='owner-statement', reference=owner,
+                                                                                  schema='baton.v12.satisfied-elsewhere/1'))
+
+    def test_an_owner_without_close_is_given_the_repair_then_the_close_as_argv(self):
+        """08X: when the configured owner itself lacks close (an instance installed before this fix), the refusal
+        carries the owner repair -- which adds exactly the missing grant -- and then the close, both as argv."""
+        from tools import bootstrap, command_errors
+        path, _ = self.export(self.selector, 'jobs.json')
+        fresh = self.fresh_instance()
+        self.load(fresh, path)
+        owner = project_catalog._authenticate(instance.read(fresh), fresh).participant
+        places = instance.layout(instance.read(fresh)['destination'])
+        with Authority.open(places['authority_store']) as authority:
+            authority.revoke_capability(owner, 'close', scope='scope:deployment')
+        request = str(uuid4())
+        argv = ['job', 'close', self.second, '--instance', fresh, '--outcome', 'cancelled', '--rationale', 'owner: no',
+                '--participant', owner, '--request-id', request]
+        with self.assertRaises(command_errors.CommandRefusal) as raised:
+            stack_command.main(argv)
+        exits = raised.exception.exits
+        self.assertEqual([one['label'] for one in exits], ['Repair', 'Retry'])
+        self.assertEqual(exits[0]['command'], bootstrap.owner_repair_argv(fresh))
+        display = self.works(fresh)[self.second]['display_id']
+        words = ['job', 'close', display, '--instance', fresh, '--participant', owner, '--request-id', request,
+                 '--outcome', 'cancelled', '--rationale', 'owner: no']
+        self.assertEqual(exits[1]['command'][-len(words):], words)
+        out = io.StringIO()
+        bootstrap.grant_owner(places, instance.read(fresh)['authority_uuid'], stream=out)
+        self.assertEqual(out.getvalue(), 'owner     ' + owner + ' granted close in scope:deployment\n')
+        self.stack(*argv)
+        self.assertEqual(self.works(fresh)[self.second]['outcome'], 'cancelled')
+
+    def test_a_job_created_on_a_fresh_install_is_disposed_of_by_the_owner_alone(self):
+        """08X question 1: `job create` (as INSTALL documents it, on an instance that binds no Job) makes its Work in
+        the deployment scope, and nothing but the bootstrap grants the owner close and approve there."""
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            self.assertEqual(authority.project_work(self.first)['scope'], 'scope:deployment')
+            for capability in ('close', 'approve', 'integrate', 'start-phase', 'manage-work-labels'):
+                self.assertTrue(authority.holds_capability(self.owner.participant, capability, scope='scope:deployment'), capability)
+            for who in ('baton.approver-review', 'baton.verifier', 'baton.integrator', 'baton.approver'):
+                self.assertFalse(authority.holds_capability(who, 'close', scope='scope:deployment'), who)
+
+    def test_with_no_configured_owner_the_close_refusal_offers_no_repair(self):
+        """08X review r1 EDGE: the repair adds nothing when no owner is configured, so it is not offered."""
+        fresh = self.fresh_instance()
+        work = self.create('Parked', 'Parked here', selector=fresh)
+        inputs = Path(instance.layout(instance.read(fresh)['destination'])['install_inputs'])
+        Path(inputs).write_text(json.dumps({k: v for k, v in json.loads(inputs.read_text()).items() if k != 'owner_participant'}))
+        _, err = self.stack('job', 'close', work, '--instance', fresh, '--outcome', 'cancelled', '--rationale', 'no',
+                            '--participant', 'baton.approver-review', '--request-id', str(uuid4()), expected=2)
+        self.assertIn('configures no owner_participant', err)
+        self.assertIn('no command grants close', err)
+        self.assertNotIn('upgrade-runtime', err)
 
     def test_ids_from_another_authority_are_kept(self):
         path, exported = self.export(self.selector, 'jobs.json')
@@ -214,7 +341,7 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
         self.assertEqual(oct(os.stat(path).st_mode & 0o777), oct(0o600))
         self.assertEqual(set(exported), set(job_export.FILE_MEMBERS))
         for job in exported['jobs']:
-            self.assertEqual(set(job), set(job_export.JOB_MEMBERS))
+            self.assertEqual(set(job) - set(job_export.OPTIONAL_JOB_MEMBERS), set(job_export.JOB_MEMBERS))
         text = Path(path).read_text().lower()
         for word in ('credential', 'token', 'broker', 'secret', 'run_id', 'pool', 'evidence_ref', 'receipt', 'oauth'):
             self.assertNotIn(word, text)
@@ -231,8 +358,12 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
         self.assertEqual(schema['properties']['schema']['const'], job_export.SCHEMA)
         self.assertEqual(tuple(schema['required']), job_export.FILE_MEMBERS)
         self.assertEqual(tuple(schema['$defs']['job']['required']), job_export.JOB_MEMBERS)
+        self.assertEqual(set(schema['$defs']['job']['properties']), set(job_export.JOB_MEMBERS + job_export.OPTIONAL_JOB_MEMBERS))
         from baton_v12.authority.core import INTAKE_OUTCOMES
         self.assertEqual(set(schema['$defs']['job']['properties']['outcome']['enum']) - {None}, set(INTAKE_OUTCOMES))
+        # 08X: the carried evidence kinds, owner statements among them, are the schema's.
+        self.assertEqual(tuple(schema['$defs']['job']['properties']['evidence']['oneOf'][1]['properties']['kind']['enum']),
+                         job_export.CARRIED_EVIDENCE)
 
     # -- review r1 --------------------------------------------------------------
 
@@ -261,7 +392,7 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
         refused = ContractRefusal('refused', 'precondition', 'the Job store is busy')
         with mock.patch.object(cost_tier, 'record_asked', side_effect=refused):
             _, err = self.load(fresh, path, first, expected=2)
-        self.assertIn(str(len(exported['jobs'])) + ' Jobs were loaded, but recording their tiers and kinds failed', err)
+        self.assertIn(str(len(exported['jobs'])) + ' Jobs were loaded, but recording their tiers, kinds and archives failed', err)
         self.assertIn('rerun this same command to complete them: baton-v12-stack job load --instance ' + fresh, err)
         self.assertNotIn('nothing was loaded', err)
         # Another request never completes it, and names the load that must.
@@ -493,3 +624,154 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
         os.rename(os.path.join(folder, 'third'), os.path.join(folder, 'gone'))
         self.assertEqual(instance_name.team_target(instance.read(fresh)['destination'], 'acme'), (name, None))
         self.assertIsNone(instance.team_notice(instance.read(fresh)))
+
+    # -- Job 08Y (owner ruling 2026-12-21, superseding 06C's "archive visibility not carried"): an archived closed Job
+    # exports `archived_at` and loads archived at that time, through the archive owner; nothing else changes. -------
+
+    def archive(self, work, verb='archive', selector=None):
+        self.stack('job', verb, work, '--instance', selector or self.selector, '--request-id', str(uuid4()))
+
+    def archived(self, selector):
+        """`{work_id: (archived, recorded_at)}` as the status projection reads it (the Job store's journal)."""
+        with instance.read_stores(instance.read(selector), incarnation='test') as (_, store):
+            return {work: (receipt['archived'], receipt['recorded_at']) for work, receipt in job_export.archives(store).items()}
+
+    def status_json(self, selector, *argv):
+        """The installed `status --json` document."""
+        from tests.tools.test_terminal_job_archive import installed_command
+        code, out, err = installed_command('status', '--instance', selector, '--json', *argv)
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def status_archived(self, selector):
+        """`{work_id: (archived, its archive time or None)}` of the status document's `job_rows`, archived ones included."""
+        return {row['work_id']: (row['archived'], (row['archive_receipt'] or {}).get('recorded_at'))
+                for row in self.status_json(selector, '--archive', 'all')['job_rows']}
+
+    def archive_some(self):
+        """`done` archived; `dropped` archived then restored (visible, so not carried). The source's receipts."""
+        self.archive(self.done)
+        self.archive(self.dropped)
+        self.archive(self.dropped, 'restore')
+        return self.archived(self.selector)
+
+    def test_an_archived_closed_job_exports_and_loads_archived_with_its_time(self):
+        source = self.archive_some()
+        path, exported = self.export(self.selector, 'jobs.json')
+        by_id = {job['job_id']: job for job in exported['jobs']}
+        self.assertEqual({work for work, job in by_id.items() if 'archived_at' in job}, {self.done})
+        self.assertEqual(by_id[self.done]['archived_at'], source[self.done][1])
+        self.assertEqual(source[self.dropped][0], False)
+        fresh = self.fresh_instance()
+        out, _ = self.load(fresh, path)
+        self.assertRegex(out, 'loaded closed, archived Job .*' + self.done)
+        # The printed command, run as printed, lists the archived loaded Job (r2: the text view omits Jobs with no Run).
+        import shlex
+        from tests.tools.test_terminal_job_archive import installed_command
+        printed = shlex.split(re.search(r'unchanged; (.*) lists them', out).group(1))
+        self.assertEqual(printed[1:], ['status', '--instance', fresh, '--archive', 'all', '--json'])
+        code, said, err = installed_command(*printed[1:])
+        self.assertEqual(code, 0, err)
+        self.assertIn(self.done, {row['work_id'] for row in json.loads(said)['job_rows'] if row['archived']})
+        self.assertEqual(self.archived(fresh), {self.done: (True, by_id[self.done]['archived_at'])})
+        rows = self.status_archived(fresh)
+        self.assertEqual(rows[self.done], (True, by_id[self.done]['archived_at']))
+        self.assertEqual({work for work, (archived, _) in rows.items() if archived}, {self.done})
+        hidden = self.status_json(fresh)
+        for member in ('works', 'job_rows'):
+            self.assertNotIn(self.done, {row['work_id'] for row in hidden[member]}, 'the default view hides it')
+        _, again = self.export(fresh, 'again.json')
+        self.assertEqual(again['jobs'], exported['jobs'])
+        # Review r1: the owner's later restore of a loaded archive takes effect.
+        self.archive(self.done, 'restore', fresh)
+        self.assertEqual(self.status_archived(fresh)[self.done][0], False)
+        shown = self.status_json(fresh)
+        for member in ('works', 'job_rows'):
+            self.assertIn(self.done, {row['work_id'] for row in shown[member]})
+
+    def test_reloading_changes_nothing_and_the_same_request_replays(self):
+        self.archive_some()
+        path, exported = self.export(self.selector, 'jobs.json')
+        fresh = self.fresh_instance()
+        request = str(uuid4())
+        first, _ = self.load(fresh, path, request)
+        before = (self.works(fresh), self.archived(fresh))
+        self.assertEqual(self.load(fresh, path, request)[0], first)
+        out, _ = self.load(fresh, path)
+        self.assertIn('0 loaded, ' + str(len(exported['jobs'])) + ' unchanged', out)
+        self.assertEqual((self.works(fresh), self.archived(fresh)), before)
+        # Another archive time is other content: refused, nothing changed.
+        moved = json.loads(Path(path).read_text())
+        next(job for job in moved['jobs'] if job['job_id'] == self.done)['archived_at'] = '2020-01-01T00:00:00.000Z'
+        Path(path).write_text(json.dumps(moved))
+        _, err = self.load(fresh, path, expected=2)
+        self.assertRegex(err, 'already holds Job .*' + self.done + '.* with other archived_at')
+        self.assertEqual((self.works(fresh), self.archived(fresh)), before)
+        # Review r1 EDGE: a file written before `archived_at` matches the archived Job, as before.
+        for job in moved['jobs']:
+            job.pop('archived_at', None)
+        Path(path).write_text(json.dumps(moved))
+        out, _ = self.load(fresh, path)
+        self.assertIn('0 loaded, ' + str(len(exported['jobs'])) + ' unchanged', out)
+        self.assertEqual((self.works(fresh), self.archived(fresh)), before)
+
+    def test_an_interrupted_mirror_is_finished_by_rerunning_the_same_load(self):
+        self.archive_some()
+        from unittest import mock
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import job_archive
+        path, _ = self.export(self.selector, 'jobs.json')
+        fresh = self.fresh_instance()
+        request = str(uuid4())
+        with mock.patch.object(job_archive, 'mirror', side_effect=ContractRefusal('refused', 'precondition', 'busy')):
+            _, err = self.load(fresh, path, request, expected=2)
+        self.assertIn('recording their tiers, kinds and archives failed', err)
+        self.assertEqual(self.archived(fresh), {})
+        _, err = self.load(fresh, path, expected=2)
+        self.assertRegex(err, 'was recorded by the load ' + request + ', which did not finish recording its archived_at')
+        self.load(fresh, path, request)
+        self.assertEqual(set(self.archived(fresh)), {self.done})
+
+    def test_a_file_without_archived_at_loads_as_before(self):
+        self.archive_some()
+        from baton_v12.authority.job_load import jobs_sha256
+        path, exported = self.export(self.selector, 'jobs.json')
+        for job in exported['jobs']:
+            job.pop('archived_at', None)
+        Path(path).write_text(json.dumps(exported, ensure_ascii=False))
+        fresh = self.fresh_instance()
+        out, _ = self.load(fresh, path, None, '--json')
+        self.assertEqual(json.loads(out)['jobs_sha256'], jobs_sha256(exported['jobs']))
+        self.assertNotIn('archive', json.dumps(json.loads(out)['loaded']))
+        self.assertEqual(self.archived(fresh), {})
+        self.assertFalse(any(archived for archived, _ in self.status_archived(fresh).values()))
+        self.assertEqual(self.works(fresh)[self.done]['status'], 'closed')
+
+    def test_an_open_job_is_never_archived_by_load(self):
+        self.archive_some()
+        path, exported = self.export(self.selector, 'jobs.json')
+        fresh = self.fresh_instance()
+        opened = json.loads(Path(path).read_text())
+        next(job for job in opened['jobs'] if job['job_id'] == self.first)['archived_at'] = '2026-12-21T00:00:00.000Z'
+        Path(path).write_text(json.dumps(opened))
+        _, err = self.load(fresh, path, expected=2)
+        self.assertRegex(err, self.first + r'\) is open, and an open Job is never archived; remove its archived_at; nothing was loaded')
+        self.assertEqual(self.works(fresh), {})
+        # Review r1 EDGE: an archive time is a durable instant, checked before anything is written.
+        timed = json.loads(Path(path).read_text())
+        next(job for job in timed['jobs'] if job['job_id'] == self.first)['archived_at'] = None
+        next(job for job in timed['jobs'] if job['job_id'] == self.done)['archived_at'] = 'yesterday'
+        Path(path).write_text(json.dumps(timed))
+        _, err = self.load(fresh, path, expected=2)
+        self.assertRegex(err, self.done + r'\) archived_at is .*yesterday.*0000-00-00T00:00:00.000Z; nothing was loaded')
+        self.assertEqual(self.works(fresh), {})
+        # The archive owner refuses it too, should a caller skip the file check.
+        from baton_v12.authority import Refusal
+        from tools import job_capture_command
+        job = dict(next(job for job in opened['jobs'] if job['job_id'] == self.first), prerequisites=[])
+        with Authority.open(instance.layout(instance.read(fresh)['destination'])['authority_store']) as authority:
+            owner = project_catalog._authenticate(instance.read(fresh), fresh)
+            project, source = job_capture_command.select_project(authority, owner, self.creation_project)
+            with self.assertRaisesRegex(Refusal, 'an open Job never loads archived'):
+                authority.load_works(owner, project_uuid=project, source=source, jobs=[job], operation_id=str(uuid4()))
+        self.assertEqual(self.works(fresh), {})

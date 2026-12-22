@@ -23,6 +23,8 @@ def receipt_in(connection, job_id):
 
 
 LIVE = 'active execution or pending runtime cleanup prevents closure'
+# 08X: the installed commands answer this refusal with the owner repair (`tools.manual_job.owner_close_repair`).
+NO_CLOSE = 'the installed owner needs close authority in this Work scope'
 
 
 def complete(store, authority, control, job_id, *, operation_id, message, actor):
@@ -50,7 +52,7 @@ def close(store, authority, control, job_id, *, operation_id, comment, actor, co
         refuse('closure requires one ordinary Job and Work')
     work_id = next(iter(works))
     if not authority.holds_capability(actor['participant'], 'close', scope=authority.project_work(work_id)['scope']):
-        refuse('the installed owner needs close authority in this Work scope')
+        refuse(NO_CLOSE)
     operands = dict(job_id=job_id, operation_id=operation_id, comment=comment, recorded_by=actor)
     if completed:
         operands['completed'] = True

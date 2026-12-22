@@ -25,6 +25,8 @@ instance again gives the same `jobs`.
 
 ## One Job
 
+Every member below is present except `archived_at`, which is optional.
+
 | Member | Meaning |
 | --- | --- |
 | `job_id` | the canonical ID, `<8 hex>-W<n>`; load keeps it and is idempotent by it |
@@ -40,11 +42,14 @@ instance again gives the same `jobs`.
 | `evidence` | set exactly when the outcome is `satisfied-elsewhere`: `{kind, reference}`, kind `main-commit` (a full commit hash) or `work` (a canonical Job ID). A satisfied-elsewhere closure that cited a Run of the source instance is exported as `satisfying` with its prose, because Runs are not carried |
 | `threads` | `[{name, opened_by, opened_at}]`, in opening order |
 | `messages` | `[{thread, author, at, body}]`: every message of every thread in one publication order; load keeps the order, authors and times |
+| `archived_at` | optional: present only for a closed Job archived in the source, the UTC instant of its archive (the latest visibility decision status reads). Load records the Job archived at that instant, through the archive owner; absent or null, the Job loads visible. An open Job never carries it |
 
 Not carried: Runs and their attempts, evidence, candidates, credentials,
 accounts, the worker pool, the model catalog, projects (every loaded Job
-belongs to the project `job load` selects), progress status and archive
-visibility.
+belongs to the project `job load` selects) and progress status. Archive
+visibility is carried (owner ruling 2026-12-21, superseding the earlier
+"not carried"): an archived closed Job loads archived, with its time; a
+restored Job loads visible.
 
 ## Reading an older instance
 
@@ -62,7 +67,11 @@ an importer written against this page.
 naming the version found and the version supported; Baton has no built-in
 conversion. To move a file between versions, write an importer that reads the
 old schema and writes this one, then load its output. A change to any member's
-meaning or presence is a new `export_version`.
+meaning, or a new required member, is a new `export_version`. A new optional
+member whose absence means exactly what a file without it meant keeps the
+version: every earlier file of the version still loads unchanged (`archived_at`
+was added this way). A release that predates such a member refuses a file that
+carries it, naming the unknown member.
 
 ## Loading rules
 

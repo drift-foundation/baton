@@ -512,11 +512,26 @@ so the owner MUST be able to add and remove a Job's labels after capture. The
 configured `owner_participant` holds `manage-work-labels` (W29400) in the
 deployment scope, where capture and project creation make Jobs, whether or not
 any Job is bound; bound Jobs' scopes also carry it with the other owner grants.
-An existing instance gains that one grant, and no other, from
-`instance upgrade-runtime` (which `just deploy` runs): in the deployment scope
-and in each existing Job's own scope, only where missing, so a revoked owner
-grant stays revoked. On an unchanged runtime the command only adds the missing
-grant. `job label J` and `job unlabel J` take `--instance`, defaulting to the
+Owner rulings 2026-12-21 (Job 08X, pilot D56) extend this to every owner grant.
+"We don't ever want to revoke from the owner": the installed owner ALWAYS holds
+every owner grant -- `approve`, `integrate`, `close`, `start-phase` and
+`manage-work-labels` -- in the deployment scope and in every Job's own scope;
+no supported command revokes one, and the repair restores any that is missing.
+This supersedes 05O's "a revoked owner grant stays revoked". Before 08X,
+scheduling a Job (which binds it and repeats the composition) was what granted
+the owner `close` and `approve` in the deployment scope, so a Job never
+scheduled -- captured, created parked or loaded -- on an instance that had
+scheduled nothing could not be closed or finished. A fresh install now grants
+them all there, and no other participant gains a grant. Every composition
+grant is written only where missing, so a repeated bootstrap writes no held
+grant. An existing instance gains exactly the owner grants it is missing, and
+nothing for anyone else, from `instance upgrade-runtime` (which `just deploy`
+runs), only where missing, so a rerun writes nothing; on an unchanged runtime it
+only adds them. Every refusal for a missing owner `close` -- `job close`,
+`job finish`, `job complete-run`, the owner closure and `job satisfied-elsewhere`
+-- carries, as argv exits, that repair (when the configured owner lacks the
+grant) and, where it can, the same act as the owner; with no configured owner it
+says no command grants it and configuring one is an owner decision. `job label J` and `job unlabel J` take `--instance`, defaulting to the
 command's own like `job cancel`. Acting as the instance owner, defaulted or
 named, passes the installed-owner OS check; the explicit `--authority-store`,
 `--authority-uuid` and `--participant` operands still work. One Job per call,
@@ -3943,7 +3958,17 @@ headline READY FOR INTEGRATION reads) found on the Job's source branch, also
 inside a batch commit (04D), is recorded integrated; a host-fixed Job closes
 satisfied-elsewhere with the commit its host phase recorded, or else the newest
 commit on the branch whose subject ends with a parenthesized Job list naming
-it, e.g. `(057, 058)`; an already closed Job only archives. Anything main cannot
+it, e.g. `(057, 058)`; an already closed Job only archives. A Job that never
+had a Run closes satisfied-elsewhere with `--message` as its reason and the
+typed `owner-statement` evidence naming the stating owner (owner ruling
+2026-12-21, 08X): there is no commit, Job or Run to cite. The message is the
+owner's decision, so a commit on main naming the Job does not override it
+(only an explicit `--commit` does); `--message` and `--rationale` together are
+refused, the message being the recorded reason; a statement names the closing
+participant and no one else; and a finish by a participant without `close`
+refuses with the owner repair and the same finish as the owner. Export, load,
+`job status` and the status row (`SATISFIED · owner statement (<owner>)`) carry
+and show it. Anything main cannot
 prove refuses with nothing changed, naming where it looked and the missing
 operand (`--repository <path>` or `--commit C`). Main is read, never fetched or
 changed, in `--repository <path>` (remembered for the instance once a finish
@@ -4786,8 +4811,11 @@ in-place legacy-compatibility branch without the owner's approval.
   `satisfying` with its prose (review r1 C-c). A Job created with its first Run
   takes its title and objective from that Run's creation receipt, or from its
   retained request when the creation never committed. Runs, attempts, evidence
-  records, credentials, pool and catalog configuration, projects, earlier
-  objective revisions and archive visibility are not carried. Export is
+  records, credentials, pool and catalog configuration, projects and earlier
+  objective revisions are not carried. Archive visibility is carried (owner
+  ruling 2026-12-21, Job 08Y): an archived closed Job carries its archive time
+  (`archived_at`, optional in export version 1), and load records it archived
+  at that time through the archive owner; an open Job never loads archived. Export is
   read-only: the Authority's read API and the Job store's readers, through the
   one read-only instance opener (`instance.read_stores`).
 - **Export reads an earlier release's instance (owner ruling 2026-12-20,
