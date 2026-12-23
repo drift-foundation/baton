@@ -23,6 +23,7 @@ document would be asserting against its own idea of one.
 """
 
 import json
+import os
 import unittest
 
 from baton_v12.contracts.manifest import job_input_identity
@@ -31,6 +32,7 @@ from baton_v12.job_manager import templates
 from tools import stage_execution
 from tools.creation_ports import BindingRefusal, DeploymentDerivation
 
+from tests.job_manager import fixtures
 from tests.tools.test_stage_execution import StageCase
 
 TASK_WORK_SCOPE = ("v12/python/src/baton_v12/job_manager/creation.py",)
@@ -58,7 +60,16 @@ class _Derivation(DeploymentDerivation):
                                                   checkout=self._checkout)
 
 
-class DerivationCase(StageCase):
+def run_outputs():
+    """084B2e: the outputs a `/1` Run's workers are served (`stage_roles.declared_outputs`), which every product
+    caller of the selector passes (`creation._servable`, `stage_execution`'s dispatch) and a case asking it directly
+    passes too."""
+    from baton_v12.job_manager import stage_roles
+    return stage_roles.declared_outputs((), templates.IMPLEMENTATION_REVIEW)
+
+
+class DerivationCase(fixtures.PoolComposedWorkers, StageCase):
+    """084B2e: over a pool composed as a real one is (`fixtures.PoolComposedWorkers`)."""
 
     def derivation(self, document=None, **named):
         return _Derivation(self.document() if document is None else document,
@@ -280,9 +291,92 @@ class TheDerivationsOwnRefusals(DerivationCase):
         reviewed independently, so it serves no template; beside a reviewer it serves what an implementer would."""
         from tools.creation_ports import served_templates
         stage = dict(self.of("implementation"), worker_id="stage-worker", role=None)
-        self.assertEqual(served_templates([stage]), [])
-        self.assertTrue(set(served_templates([self.of("implementation"), self.of("review")]))
-                        <= set(served_templates([stage, self.of("review")])))
+
+        def served(*workers):
+            return set(served_templates(dict(self.owned(), workers=list(workers))))
+        self.assertEqual(served(stage), set())
+        self.assertTrue(served(self.of("implementation"), self.of("review")) <= served(stage, self.of("review")))
+
+    def test_two_workers_of_one_principal_never_review_each_other(self):
+        """Review r1 2/3: the pool an up-front check reads (`pool_of`) carries each worker's principal
+        (`scheduler.worker_shape`), so two workers of one principal -- distinct ids and participants -- cannot be a
+        producer and its reviewer: no template is served, and the check refuses on independence."""
+        from baton_v12.job_manager import stage_roles
+        from tools import creation_ports
+        held = self.owned()
+        principal = self.of("implementation")["deployment"]["principal"]
+        self.assertIsNone(creation_ports.infeasible(creation_ports.pool_of(held),
+                                                    stage_roles.template_stages(templates.IMPLEMENTATION_REVIEW)))
+        alias = dict(held, workers=[self.of("implementation"), self.of("review", principal=principal)])
+        cause = creation_ports.infeasible(creation_ports.pool_of(alias),
+                                          stage_roles.template_stages(templates.IMPLEMENTATION_REVIEW))
+        self.assertIn("a review's worker must not be a producer's", cause)
+        self.assertEqual(creation_ports.served_templates(alias), [])
+
+    def test_the_derivation_keys_the_templates_stages_by_stage_key(self):
+        """Review r1 C-b: a selection naming design-code/2 judges its four stage records -- design-review is its own
+        stage, never folded into the review role -- through `scheduler.run_slots` and the one eligibility, while the
+        lanes stay per role."""
+        from unittest import mock
+        from baton_v12.job_manager import scheduler
+        from baton_v12.job_manager import role_contract
+        version = role_contract.DESIGN_TEMPLATE_2
+        with mock.patch.object(scheduler, "run_slots", wraps=scheduler.run_slots) as slots:
+            try:
+                self.port([self.of("implementation"), self.of("review")]).derived(
+                    selection={"template_version": version})
+            except Exception:  # noqa: BLE001 -- a selection without its task is refused after the stages are judged
+                pass
+        self.assertEqual([one["key"] for one in slots.call_args.args[0]],
+                         ["design", "design-review", "implementation", "review"])
+
+    def test_the_up_front_selection_is_the_derivations_own(self):
+        """Review r3 K/5 (owner round 4): ONE selection calculation (`DeploymentDerivation._lanes`) for the up-front
+        check (`_selected_slots`) and the derivation. The reviewer's repro: producer A pinned and review profiles
+        p-A,p-B both installed -- A cannot review its own production, so p-A is on no worker eligible for the review
+        stage; the up-front check (run before a refused request is requeued) refuses exactly as the derivation does,
+        naming the profile, the stage and the fix. A selection both admit gives the same workers."""
+        from baton_v12.job_manager import stage_roles
+        a = dict(self.of("implementation"), worker_id="worker-a",
+                 deployment=dict(self.of("implementation")["deployment"], profile_name="p-a"))
+        b = dict(self.of("review"), worker_id="worker-b",
+                 deployment=dict(self.of("review")["deployment"], profile_name="p-b"))
+        port = self.port([a, b])
+        records = stage_roles.template_stages(templates.IMPLEMENTATION_REVIEW)
+        request = {"implementation_worker": "worker-a", "eligible_profiles": {"review": ["p-a", "p-b"]}}
+        with self.assertRaises(BindingRefusal) as up_front:
+            port._selected_slots(port.held(), records, request)
+        with self.assertRaises(BindingRefusal) as derived:
+            port.derived(selection=dict(request))
+        self.assertEqual(str(up_front.exception), str(derived.exception))
+        self.assertIn("--review-profile p-a is on no worker eligible for the review stage (eligible there: p-b). Fix: "
+                      "change or drop --review-profile; nothing was created or scheduled", str(up_front.exception))
+        admitted = dict(request, eligible_profiles={"review": ["p-b"]})
+        self.assertEqual(port._selected_slots(port.held(), records, admitted),
+                         ({"review": {"worker-b"}, "implementation": {"worker-a"}}, {"implementation": "worker-a"}))
+        self.assertEqual(port._selected_slots(port.held(), records, {}), (None, None))
+        for chosen, refused in (({"review": []}, "nonempty unique list"),
+                                ({"integration": ["p-b"]}, "eligible_profiles must map")):
+            with self.subTest(chosen=chosen), self.assertRaisesRegex(BindingRefusal, refused):
+                port._selected_slots(port.held(), records, {"eligible_profiles": chosen})
+
+    def test_084B2c_a_profile_flag_for_a_stage_the_template_lacks_still_names_installed_profiles(self):
+        """084B2b r4 EDGE: implementation-review/1 has no design stage, yet --design-profile naming a profile no worker
+        carries is refused -- naming the profile, the stage and the fix -- never silently ignored; an installed one is
+        accepted (it selects nothing on this template)."""
+        from baton_v12.job_manager import stage_roles
+        a = dict(self.of("implementation"), worker_id="worker-a",
+                 deployment=dict(self.of("implementation")["deployment"], profile_name="p-a"))
+        b = dict(self.of("review"), worker_id="worker-b",
+                 deployment=dict(self.of("review")["deployment"], profile_name="p-b"))
+        port = self.port([a, b])
+        records = stage_roles.template_stages(templates.IMPLEMENTATION_REVIEW)
+        with self.assertRaises(BindingRefusal) as caught:
+            port._selected_slots(port.held(), records, {"eligible_profiles": {"design": ["p-missing"]}})
+        self.assertIn("--design-profile p-missing is on no configured worker (installed: p-a, p-b), and this template "
+                      "has no design stage. Fix: drop --design-profile; nothing was created or scheduled",
+                      str(caught.exception))
+        self.assertEqual(port._selected_slots(port.held(), records, {"eligible_profiles": {"design": ["p-a"]}})[1], None)
 
     def test_the_lanes_a_port_derives_are_an_operand(self):
         held = self.port([self.of("implementation")],
@@ -295,7 +389,7 @@ class TheDerivedJobIsServable(DerivationCase):
 
     def resolved(self, held):
         return templates.resolve(
-            {"schema": templates.REQUEST_SCHEMA,
+            {"schema": templates.REQUEST_SCHEMA, "template": templates.IMPLEMENTATION_REVIEW,
              "task": {"job_id": "job-w361912-servable",
                       "work_id": held["work_id"],
                       "statement": "one bounded creation"},
@@ -364,6 +458,15 @@ class TheDerivedJobIsServable(DerivationCase):
                         entry)
                 self.assertIn("the submitted input",
                               caught.exception.message)
+                # 084B2e (r2 K): ITS FIX TRAVELS AS DATA (`exits`), in order: cancel this Run, THEN create the work
+                # again -- two steps, never alternatives, each the template the prose names.
+                from baton_v12 import exits
+                held_exits = exits.carried(caught.exception)
+                self.assertEqual([one["command"][one["command"].index("job") + 1] for one in held_exits],
+                                 ["cancel", "create"])
+                self.assertTrue(all(one["fill"] for one in held_exits))
+                self.assertIn("`, then ", caught.exception.message)
+                self.assertNotIn("` or `", caught.exception.message)
 
     def test_a_wrong_derived_profile_makes_that_stage_unservable(self):
         document = self.document()
@@ -519,7 +622,7 @@ class TheRequestedTaskDoesNotReachTheWorker(DerivationCase):
             moved, what="a configured worker's input")
         self.assertNotEqual(requested, held["input_digest"])
         resolution = templates.resolve(
-            {"schema": templates.REQUEST_SCHEMA,
+            {"schema": templates.REQUEST_SCHEMA, "template": templates.IMPLEMENTATION_REVIEW,
              "task": {"job_id": "job-w361912-requested-task",
                       "work_id": held["work_id"],
                       "statement": "a task nobody installed"},
@@ -701,7 +804,7 @@ class TwoDistinctTasksOnOnePool(DerivationCase):
             held = self.derived_for(self.selection(job_id, statement),
                                     document)
             resolution = templates.resolve(
-                {"schema": templates.REQUEST_SCHEMA,
+                {"schema": templates.REQUEST_SCHEMA, "template": templates.IMPLEMENTATION_REVIEW,
                  "task": {"job_id": job_id, "work_id": held["work_id"],
                           "statement": statement},
                  "source": {"input_digest": held["input_digest"],
@@ -721,7 +824,7 @@ class TwoDistinctTasksOnOnePool(DerivationCase):
                 with self.subTest(job=job_id, kind=one["kind"]):
                     compatible = stage_execution.servable_workers(
                         given, binding, dict(one, job_id=job_id), entry,
-                        held["task_document"])
+                        held["task_document"], outputs=run_outputs())
                     self.assertTrue(compatible)
                     self.assertEqual([w["role"] for w in compatible],
                                      [one["kind"]])
@@ -740,7 +843,7 @@ class TwoDistinctTasksOnOnePool(DerivationCase):
         producer = next(one for one in given["workers"]
                         if one["role"] == "implementation")
         resolution = templates.resolve(
-            {"schema": templates.REQUEST_SCHEMA,
+            {"schema": templates.REQUEST_SCHEMA, "template": templates.IMPLEMENTATION_REVIEW,
              "task": {"job_id": "job-installed", "work_id": held["work_id"],
                       "statement": "the installed task"},
              "source": {"input_digest": held["input_digest"],
@@ -887,7 +990,7 @@ class WorkerLocalResourcePolicyIsNotAJobFact(DerivationCase):
             implementer["input_manifest"]["resource_policy_digest"],
             reviewer["input_manifest"]["resource_policy_digest"])
         resolution = templates.resolve(
-            {"schema": templates.REQUEST_SCHEMA,
+            {"schema": templates.REQUEST_SCHEMA, "template": templates.IMPLEMENTATION_REVIEW,
              "task": {"job_id": "job-02o", "work_id": held["work_id"],
                       "statement": "One mixed pool Job."},
              "source": {"input_digest": held["input_digest"],
@@ -906,7 +1009,7 @@ class WorkerLocalResourcePolicyIsNotAJobFact(DerivationCase):
             with self.subTest(kind=stage["kind"]):
                 compatible = stage_execution.servable_workers(
                     given, binding, dict(stage, job_id="job-02o"), entry,
-                    held["task_document"])
+                    held["task_document"], outputs=run_outputs())
                 self.assertEqual([one["role"] for one in compatible],
                                  [stage["kind"]])
                 own = workers[stage["kind"]]
@@ -988,12 +1091,12 @@ class WorkerLocalResourcePolicyIsNotAJobFact(DerivationCase):
                    "source_worker_id": "implementation-worker"}
         both = stage_execution.servable_workers(
             given, binding, stage, job, held["task_document"],
-            worker_request=small)
+            worker_request=small, outputs=run_outputs())
         self.assertEqual(sorted(one["worker_id"] for one in both),
                          ["review-worker-1", "review-worker-2"])
         only = stage_execution.servable_workers(
             given, binding, stage, job, held["task_document"],
-            worker_request=large)
+            worker_request=large, outputs=run_outputs())
         self.assertEqual([one["worker_id"] for one in only], ["review-worker-2"])
         for one in both:
             self.assertEqual(one["deployment"]["resource_bounds"],
@@ -1035,3 +1138,476 @@ class WorkerLocalResourcePolicyIsNotAJobFact(DerivationCase):
         moved = self.resealed({"input_manifest": manifest},
                               resource_policy_digest=self.OTHER_RESOURCE_POLICY)
         self.assertFalse(names_job_input(moved["input_manifest"], legacy))
+
+
+def stand_in_pool(tier_map=None, *, workers=(("impl-c", "implementation", "claude"), ("review-x", "review", "codex"))):
+    """A pool document in the shape `stage_execution._pool` freezes (084B2b: what `creation_ports.instance_pool`
+    answers): each worker's id, lane, provider and participant, and the catalog's start tier and tier map. A stand-in
+    for an instance's configured pool; `test_connected_creation` drives the real one."""
+    held = {"start_tier": 1, **({"tier_map": tier_map} if tier_map else {})}
+    return {"workers": [{"worker_id": one, "lane": lane, "provider": provider, "participant": "baton." + one}
+                        for one, lane, provider in workers], "catalog": held}
+
+
+def entry(model):
+    return {"model": model, "level": "high", "reported_identity": model}
+
+
+class EveryStageIsCheckedUpFront(unittest.TestCase):
+    """084B2b (proposal 2.7): the one up-front check -- `creation_ports.infeasible` / `refuse_infeasible` over 084T's
+    feasibility function -- shared by creation, `template check --instance` and `template add`."""
+
+    def stages(self, *more):
+        from baton_v12.job_manager import stage_roles
+        held = {"stages": [{"id": "implementation", "name": "Implementation", "role": "implementation",
+                            "kind": "produce", "depends_on": []},
+                           {"id": "review", "name": "Review", "role": "review", "kind": "review",
+                            "depends_on": ["implementation"], **dict(more)}]}
+        return stage_roles.file_stages(held)
+
+    def test_a_feasible_pair_passes(self):
+        from tools import creation_ports
+        pool = stand_in_pool({"claude": {"1": entry("opus")}, "codex": {"1": entry("gpt")}})
+        self.assertIsNone(creation_ports.infeasible(pool, self.stages()))
+        creation_ports.refuse_infeasible(pool, self.stages(), "team/1", "/abs/instance.json")
+
+    def test_the_infeasible_pair_is_refused_naming_stage_tier_and_provider_with_its_fix(self):
+        from tools import creation_ports
+        pool = stand_in_pool({"claude": {"1": entry("opus")}, "codex": {"1": entry("gpt")}})
+        with self.assertRaises(BindingRefusal) as caught:
+            creation_ports.refuse_infeasible(pool, self.stages(("tier", 2), ("provider", "codex")), "team/1",
+                                             "/abs/instance.json")
+        text = str(caught.exception)
+        self.assertIn("this instance's pool cannot run team/1: stage review (Review) runs at tier 2, and no tier map "
+                      "entry serves it for codex", text)
+        self.assertIn("nothing was created or scheduled", text)
+        commands = [one["command"][-9:] for one in caught.exception.exits]
+        self.assertIn(["pool", "set-tier", "codex", "2", "<model>@<level>", "--reported-identity", "<identity>",
+                       "--instance", "/abs/instance.json"], commands)
+
+    def test_a_stage_naming_a_provider_no_worker_runs_is_refused_with_add_worker(self):
+        from tools import creation_ports
+        pool = stand_in_pool({"claude": {"1": entry("opus")}, "codex": {"1": entry("gpt")}})
+        with self.assertRaises(BindingRefusal) as caught:
+            creation_ports.refuse_infeasible(pool, self.stages(("provider", "gemini")), "team/1", "/i.json")
+        self.assertIn("stage review (Review) names provider gemini, and the pool has no review worker of it",
+                      str(caught.exception))
+        self.assertTrue(any(one["label"] == "Worker gemini" and "add-worker" in one["command"]
+                            for one in caught.exception.exits), caught.exception.exits)
+
+    def test_one_provider_reviews_its_own_production_unless_diversity_is_required(self):
+        """Owner Round 13: the delivery review on another provider is preferred, required only under
+        `--provider-diversity required` (`cost_tier.binding_sets`, through the one function)."""
+        from tools import creation_ports
+        pool = stand_in_pool({"claude": {"1": entry("opus")}},
+                             workers=(("impl-c", "implementation", "claude"), ("review-c", "review", "claude")))
+        self.assertIsNone(creation_ports.infeasible(pool, self.stages()))
+        cause = creation_ports.infeasible(pool, self.stages(), diverse=True)
+        self.assertIn("the delivery review review must run on a provider other than every producer's", cause)
+
+    def test_the_jobs_default_tier_checks_stages_without_their_own(self):
+        from tools import creation_ports
+        pool = stand_in_pool({"claude": {"1": entry("opus")}, "codex": {"1": entry("gpt")}})
+        self.assertIsNone(creation_ports.infeasible(pool, self.stages()))
+        self.assertIn("runs at tier 2", creation_ports.infeasible(pool, self.stages(), tier=2))
+
+    def test_a_stages_tier_is_a_floor(self):
+        """Owner Round 13 decision 2 (DESIGN *Tier per assignment*): any worker at or above a stage's tier serves
+        it -- a map holding only tier 3 serves tier-1 and tier-2 stages, never a tier-4 one; the assignment runs the
+        nearest mapped tier at or above the floor (`model_catalog.serving_tier`, the interim answer)."""
+        from baton_v12.job_manager import model_catalog
+        from tools import creation_ports
+        pool = stand_in_pool({"claude": {"3": entry("opus")}, "codex": {"3": entry("gpt"), "5": entry("gpt-x")}})
+        self.assertIsNone(creation_ports.infeasible(pool, self.stages(("tier", 2))))
+        self.assertIn("runs at tier 6, and no tier map entry serves it for claude, codex",
+                      creation_ports.infeasible(pool, self.stages(), tier=6))
+        held = pool["catalog"]["tier_map"]
+        self.assertEqual([model_catalog.serving_tier(held, "codex", one) for one in (1, 3, 4, 6)], [3, 3, 5, None])
+        self.assertEqual(model_catalog.tier_selection(held, "codex", 4)["tier"], 5)
+        self.assertEqual(model_catalog.tier_selection(held, "codex", 4)["requested_model"], "gpt-x")
+
+    def test_the_requests_pin_and_profiles_bind_the_check(self):
+        """Review r1 5: the up-front check binds only the workers the request lets this Run bind
+        (`selected_slots`): a pinned Claude producer and a Claude-only review profile under required diversity are
+        refused although the pool holds a Codex reviewer the profiles exclude (the selection itself is computed by
+        the derivation's one calculation: `TheDerivationsOwnRefusals`)."""
+        from tools import creation_ports
+        named = (("impl-c", "implementation", "claude"), ("review-c", "review", "claude"), ("review-x", "review", "codex"))
+        pool = stand_in_pool({"claude": {"1": entry("opus")}, "codex": {"1": entry("gpt")}}, workers=named)
+        candidates, fixed = {"review": {"review-c"}}, {"implementation": "impl-c"}
+        self.assertIsNone(creation_ports.infeasible(pool, self.stages(), diverse=True))
+        self.assertIsNone(creation_ports.infeasible(pool, self.stages(), candidates=candidates, fixed=fixed))
+        with self.assertRaises(BindingRefusal) as caught:
+            creation_ports.refuse_infeasible(pool, self.stages(), "team/1", "/i.json", diverse=True,
+                                             candidates=candidates, fixed=fixed)
+        self.assertIn("must run on a provider other than every producer's", str(caught.exception))
+
+    def test_084B2c_a_pin_only_another_tier_serves_is_refused_naming_tier(self):
+        """09G item 2: `--implementation-worker` naming a worker whose provider's tier map serves the Run only at
+        another tier than its frozen start tier is refused up front naming each `--tier` that runs it."""
+        from unittest import mock
+        from tools import creation_ports
+        pool = stand_in_pool({"claude": {"0": entry("opus")}, "codex": {"0": entry("gpt"), "1": entry("gpt")}},
+                             workers=(("impl-c", "implementation", "claude"), ("review-x", "review", "codex"),
+                                      ("impl-x", "implementation", "codex")))
+        port = object.__new__(DeploymentDerivation)
+        records = self.stages()
+        with mock.patch.object(DeploymentDerivation, "_selected_slots", return_value=(None, {"implementation": "impl-c"})), \
+                self.assertRaises(BindingRefusal) as caught:
+            port._selection_runs({}, pool, records, {"implementation_worker": "impl-c"}, "team/1", "/i.json", tier=None,
+                                 diverse=False)
+        self.assertIn("Fix: change or drop --implementation-worker, or set a tier that runs this selection (0) with "
+                      "--tier on a parked `job create` (without --schedule) or on `job revise` of the parked Job, then "
+                      "schedule it,", str(caught.exception))
+        # Unpinned, the codex producer serves the start tier: nothing is refused.
+        with mock.patch.object(DeploymentDerivation, "_selected_slots", return_value=(None, None)):
+            port._selection_runs({}, pool, records, {}, "team/1", "/i.json", tier=None, diverse=False)
+        # Review r1 5: where the pinned worker is the pool's only producer the pool itself fails at the start tier;
+        # the pin's own refusal still comes first and names --tier, and with no tier to name it leaves the pool's.
+        alone = stand_in_pool({"claude": {"0": entry("opus")}, "codex": {"0": entry("gpt"), "1": entry("gpt")}},
+                              workers=(("impl-c", "implementation", "claude"), ("review-x", "review", "codex")))
+        self.assertIsNotNone(creation_ports.infeasible(alone, records))
+        with mock.patch.object(DeploymentDerivation, "_selected_slots", return_value=(None, {"implementation": "impl-c"})), \
+                self.assertRaises(BindingRefusal) as caught:
+            port._selection_runs({}, alone, records, {"implementation_worker": "impl-c"}, "team/1", "/i.json",
+                                 tier=None, diverse=False, pool_runs=False)
+        self.assertIn("selection (0) with --tier", str(caught.exception))
+        # Review r2 5: every tier the map serves is tried whole -- start tier 3, the pinned producer's provider maps
+        # tier 2 alone, the reviewer's tier 1 alone: --tier 1 runs both (a tier is a floor), tier 2 does not.
+        floors = stand_in_pool({"claude": {"2": entry("opus")}, "codex": {"1": entry("gpt")}},
+                               workers=(("impl-c", "implementation", "claude"), ("review-x", "review", "codex")))
+        floors["catalog"]["start_tier"] = 3
+        with mock.patch.object(DeploymentDerivation, "_selected_slots", return_value=(None, {"implementation": "impl-c"})), \
+                self.assertRaises(BindingRefusal) as caught:
+            port._selection_runs({}, floors, records, {"implementation_worker": "impl-c"}, "team/1", "/i.json",
+                                 tier=None, diverse=False, pool_runs=False)
+        self.assertIn("selection (1) with --tier", str(caught.exception))
+        alone["catalog"]["tier_map"]["claude"] = {}
+        with mock.patch.object(DeploymentDerivation, "_selected_slots", return_value=(None, {"implementation": "impl-c"})):
+            port._selection_runs({}, alone, records, {"implementation_worker": "impl-c"}, "team/1", "/i.json",
+                                 tier=None, diverse=False, pool_runs=False)
+
+    def test_084B2c_a_team_role_is_slotted_through_its_own_record(self):
+        """Review r1 1: an installed `writer -> review` template's lanes are slotted through the Run's own records
+        (`stage_roles.stage_of`; 084B2d: the one reader, `lane_record` retired), never a built-in key -- `writer`
+        raised KeyError before."""
+        from baton_v12.job_manager import cost_tier, stage_roles
+        from tools import creation_ports
+        records = stage_roles.file_stages({"stages": [
+            {"id": "writer", "name": "Writer", "role": "writer", "kind": "produce", "depends_on": []},
+            {"id": "review", "name": "Review", "role": "review", "kind": "review", "depends_on": ["writer"]}]})
+        candidates, slots = creation_ports.selection_slots({"writer": [{"worker_id": "w"}], "review": [{"worker_id": "r"}]},
+                                                           records)
+        self.assertEqual(slots, {"writer": cost_tier.slot(records[0]), "review": cost_tier.slot(records[1])})
+        self.assertEqual(candidates, {slots["writer"]: {"w"}, slots["review"]: {"r"}})
+
+    def test_084B2c_every_key_spelling_is_slotted_and_paired_by_its_frozen_record(self):
+        """Review r2 1 / round-3 rule: TABLE-DRIVEN over key spellings -- non-built-in keys and built-in keys used for
+        other kinds (a producer keyed `review`, a review keyed `implementation`) -- a review bound to `provider` codex
+        pairs independent codex workers at creation (`_admissible_review`), shaped as dispatch shapes them (the
+        provider the selection runs, never the catalog vendor), and the creation pin holds the producer's own slot."""
+        from unittest import mock
+        from baton_v12.job_manager import cost_tier, stage_roles
+        from tools import creation_ports
+
+        def worker(worker_id, provider):
+            return {"worker_id": worker_id, "role": None, "deployment": {
+                "participant": "baton." + worker_id, "principal": "principal:" + worker_id, "profile_name": worker_id,
+                "provider_contract": {"selection": {"provider": provider}}}}
+        port = object.__new__(DeploymentDerivation)
+        for producer, review in (("writer", "audit"), ("review", "implementation"), ("draft", "check")):
+            with self.subTest(producer=producer, review=review):
+                records = stage_roles.file_stages({"stages": [
+                    {"id": producer, "name": "P", "role": producer, "kind": "produce", "depends_on": []},
+                    {"id": review, "name": "R", "role": review, "kind": "review", "depends_on": [producer],
+                     "provider": "codex"}]})
+                lanes = {producer: [worker("p-codex", "codex")], review: [worker("r-codex", "codex"), worker("r-claude", "claude")]}
+                with mock.patch.object(DeploymentDerivation, "_provider_of", return_value="openai"):
+                    answered = port._admissible_review(records, lanes, {}, None)
+                self.assertEqual([one["worker_id"] for one in answered[review]], ["r-codex"])
+                self.assertEqual(creation_ports.pin_of("p-codex", records), {cost_tier.slot(records[0]): "p-codex"})
+                self.assertEqual(creation_ports.selection_slots(lanes, records)[1],
+                                 {producer: cost_tier.slot(records[0]), review: "review@codex"})
+
+    def per_stage(self, stages):
+        """A checked team file of STAGES `(key, kind, role, provider)` (each depending on the one before), its frozen
+        records, and a pool of one producer-configured and one reviewer-configured worker per provider."""
+        from baton_v12.job_manager import stage_roles, templates
+        from tests.tools.test_template_command import WRITES
+        before, held = [], []
+        for key, kind, role, provider in stages:
+            held.append({"id": key, "name": key.title(), "role": role, "kind": kind, "depends_on": before,
+                         "consumes": ["proposal"] if kind == "review" else [], "produces": WRITES[kind],
+                         **({"provider": provider} if provider else {})})
+            before = [key]
+        checked = templates.check_file({"schema": "baton.v12.job-template/1", "template": "team-split/1", "stages": held})
+        workers = [{"worker_id": name + "-" + provider, "role": None, "deployment": {
+            "participant": "baton." + name + "-" + provider, "principal": "principal:" + name + "-" + provider,
+            "profile_name": "profile-" + name + "-" + provider, "profile_digest": "sha256:" + name + provider,
+            "provider_contract": {"selection": {"provider": provider}}}}
+            for provider in ("claude", "codex") for name in ("maker", "checker")]
+        return checked, stage_roles.file_stages(checked), {"workers": workers}
+
+    def test_084B2c_stages_sharing_a_role_label_are_bound_and_frozen_each_on_its_own(self):
+        """Review r3 1 (owner round 4): a Claude producer and a Codex reviewer BOTH labelled `implementation` -- and a
+        three-stage Run whose two producers share that label but bind different providers -- are bound one lane per
+        stage key (`_lanes`), judged up front on each stage's own slot (`_selected_slots`), and frozen each with its
+        own profile (`templates._stages`), never collapsed into the first stage's binding."""
+        from unittest import mock
+        from baton_v12.job_manager import templates
+        port = object.__new__(DeploymentDerivation)
+        for stages in ((("make", "produce", "implementation", "claude"), ("check", "review", "implementation", "codex")),
+                       (("draft", "produce", "implementation", "claude"), ("build", "produce", "implementation", "codex"),
+                        ("check", "review", "review", None))):
+            with self.subTest(stages=[one[0] for one in stages]):
+                checked, records, held = self.per_stage(stages)
+                lanes = port._lanes(held, records, None, {}, None, "team-split/1")
+                self.assertEqual(list(lanes), [one[0] for one in stages])
+                providers = {key: {one["deployment"]["provider_contract"]["selection"]["provider"] for one in found}
+                             for key, found in lanes.items()}
+                for key, _, _, provider in stages:
+                    if provider:
+                        self.assertEqual(providers[key], {provider}, key)
+                # Preflight, pinning the first producer: each stage is judged on its own slot, holding its own
+                # provider's workers.
+                with mock.patch.object(DeploymentDerivation, "_vendor", return_value=None):
+                    candidates, fixed = port._selected_slots(held, records, {"implementation_worker": "maker-claude"})
+                self.assertEqual(fixed, {"implementation@claude": "maker-claude"})
+                for key, _, _, provider in stages:
+                    if provider:
+                        named = [name for name in candidates if name.endswith("@" + provider)]
+                        self.assertEqual(len(named), 1, candidates)
+                        self.assertTrue(candidates[named[0]] and all(one.endswith("-" + provider) for one in candidates[named[0]]))
+                # Freeze: each stage resolves its own lane's profile, keyed by its stage key.
+                profiles = {key: {"profile_name": found[0]["deployment"]["profile_name"],
+                                  "profile_digest": found[0]["deployment"]["profile_digest"]} for key, found in lanes.items()}
+                frozen = templates._stages(templates.run_template(checked["version"], checked),
+                                           {"job_id": "job-a", "work_id": "work-a"}, profiles, records, by_key=True)
+                self.assertEqual({one["kind"]: one["profile_name"] for one in frozen},
+                                 {key: profiles[key]["profile_name"] for key in lanes})
+                self.assertEqual(len({one["profile_name"] for one in frozen if one["stage"].get("provider")}),
+                                 len([one for one in stages if one[3]]))
+
+    SPELLINGS = (("writer", "audit"), ("draft", "check"), ("make", "implementation"), ("implementation", "design"))
+
+    def team_file(self, producer, review, *, roles=None):
+        """A checked team file PRODUCER -> REVIEW, the review writing its findings at 4 KiB; ROLES its role labels."""
+        from baton_v12.job_manager import templates
+        roles = roles or (producer, review)
+        return templates.check_file({"schema": "baton.v12.job-template/1", "template": "team-limit/1", "stages": [
+            {"id": producer, "name": "P", "role": roles[0], "kind": "produce", "depends_on": [], "consumes": [],
+             "produces": [{"output": "proposal"}, {"output": "handoff"}]},
+            {"id": review, "name": "R", "role": roles[1], "kind": "review", "depends_on": [producer],
+             "consumes": ["proposal"], "produces": [{"output": "findings", "max_bytes": 4096}, {"output": "logs"},
+                                                    {"output": "response"}]}]})
+
+    def test_084B2d_the_stages_frozen_output_limits_are_carried_and_govern(self):
+        """084B2d (084B2c r1 C-a), TABLE-DRIVEN over key spellings: a team file's `produces` limits are frozen in its
+        records (`stage_roles.file_stages`), carried through the resolution (`templates._stages`) and the pinned file a
+        replacement Run is resolved from (`templates._pinned_file`), and govern: the Run's declaration (what every
+        worker is served, `stage_roles.declared_outputs`) and the review's own assignment (`stage_roles.stage_outputs`)
+        say 4 KiB, never the 100 MiB a worker's manifest declares."""
+        from baton_v12.job_manager import role_contract, stage_roles, templates
+        worker = [dict(one, constraints=dict(one["constraints"], max_bytes=role_contract.MAX_PROPOSAL_BYTES))
+                  for one in role_contract.contract_for(role_contract.PROPOSAL100M_TEMPLATE)["outputs"]]
+
+        def sizes(outputs):
+            return {one["name"]: one["constraints"]["max_bytes"] for one in outputs}
+        for producer, review in self.SPELLINGS + (("review", "implementation"),):
+            with self.subTest(producer=producer, review=review):
+                checked = self.team_file(producer, review)
+                records = stage_roles.file_stages(checked)
+                self.assertEqual([dict(one["outputs"]).get("findings") for one in records], [None, 4096])
+                declared = stage_roles.declared_outputs(records)
+                self.assertEqual(sizes(declared)["findings"], 4096)
+                self.assertEqual(sizes(declared)["proposal"], role_contract.MAX_OUTPUT_BYTES)
+                self.assertEqual(stage_roles.stage_outputs(records[1], worker), [
+                    {"output": "findings", "max_bytes": 4096},
+                    {"output": "logs", "max_bytes": role_contract.MAX_OUTPUT_BYTES},
+                    {"output": "response", "max_bytes": role_contract.MAX_OUTPUT_BYTES}])
+                profiles = {key: {"profile_name": "p", "profile_digest": "sha256:p"} for key in (producer, review)}
+                resolved = templates._stages(templates.run_template(checked["version"], checked),
+                                             {"job_id": "job-a", "work_id": "work-a"}, profiles, records, by_key=True)
+                carried = stage_roles.carried(resolved, "the resolved stages")
+                self.assertEqual(stage_roles.declared_outputs(carried), declared)
+                pinned = templates._pinned_file({"template": {"version": checked["version"]}, "stages": resolved,
+                                                 "submission": {"jobs": [{}]}})
+                self.assertEqual(stage_roles.declared_outputs(stage_roles.file_stages(pinned)), declared)
+        # A built-in Run's records freeze none: it is served its pinned version's handoff contract -- 084B2e (084B2d r2
+        # 1): a baseline one (`/1`, `/2`) its own file's outputs too, never its workers' -- and a raw submission its
+        # workers' own declarations.
+        self.assertEqual(stage_roles.declared_outputs(stage_roles.template_stages(role_contract.HANDOFF_TEMPLATE),
+                                                      role_contract.HANDOFF_TEMPLATE),
+                         [dict(one) for one in role_contract.contract_for(role_contract.HANDOFF_TEMPLATE)["outputs"]])
+        for version in (templates.IMPLEMENTATION_REVIEW, role_contract.BASELINE_TEMPLATE):
+            self.assertEqual(stage_roles.declared_outputs(stage_roles.template_stages(version), version),
+                             [dict(one) for one in role_contract.contract_for(role_contract.BASELINE_TEMPLATE)["outputs"]])
+        self.assertIsNone(stage_roles.declared_outputs([stage_roles.key_stage("implementation")]))
+
+    def test_084B2d_a_role_keyed_configuration_answers_by_role_whatever_a_key_spells(self):
+        """084B2c r4 EDGE, 084B2d r1 5: A TABLE'S PROVENANCE IS STATED, never inferred from the keys it names. An
+        unmarked table for a team template answers each stage by its ROLE, even when a review's KEY spells another
+        stage's role (`make -> implementation`, roles `implementation -> review`: the review keyed `implementation`
+        takes the review profile) and even when the table also names a legitimate profile for a stage key (`make`);
+        one marked `keyed: stage` (creation's, `_configuration_of`'s) answers by key, crossed role labels included. A
+        `keyed` other than `stage` is refused with its fix. Table-driven over key spellings."""
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import stage_roles, templates
+        for producer, review in self.SPELLINGS + (("review", "implementation"),):
+            with self.subTest(producer=producer, review=review):
+                checked = self.team_file(producer, review, roles=("implementation", "review"))
+                records = stage_roles.file_stages(checked)
+                definition = templates.run_template(checked["version"], checked)
+
+                def frozen(profiles, **marked):
+                    held = templates._configuration(dict({"schema": templates.CONFIGURATION_SCHEMA, "profiles": profiles}, **marked))
+                    return [one["profile_name"] for one in templates._stages(
+                        definition, {"job_id": "job-a", "work_id": "work-a"}, held["profiles"], records,
+                        by_key=held["per_stage"])]
+                by_role = {"implementation": {"profile_name": "made", "profile_digest": "sha256:m"},
+                           "review": {"profile_name": "checked", "profile_digest": "sha256:c"}}
+                self.assertEqual(frozen(by_role), ["made", "checked"])
+                # A role-keyed table that also names a stage key (one no role label spells) still answers by role.
+                if producer not in by_role:
+                    extra = dict(by_role, **{producer: {"profile_name": "other", "profile_digest": "sha256:o"}})
+                    self.assertEqual(frozen(extra), ["made", "checked"])
+                by_stage = {producer: {"profile_name": "p-own", "profile_digest": "sha256:p"},
+                            review: {"profile_name": "r-own", "profile_digest": "sha256:r"}}
+                self.assertEqual(frozen(by_stage, keyed=templates.PER_STAGE), ["p-own", "r-own"])
+        with self.assertRaises(ContractRefusal) as refused:
+            templates._configuration({"schema": templates.CONFIGURATION_SCHEMA, "profiles": {}, "keyed": "role"})
+        self.assertIn("Fix: remove keyed", str(refused.exception))
+
+    def test_084B2c_a_successor_inherits_the_profiles_its_stages_were_resolved_with(self):
+        """084B2b r3 EDGE: `job replace-run`'s up-front check binds the profiles the successor inherits (it is resolved
+        with them, `replace_run._successor_resolution`): a Codex-only review profile limited to tier 1 refuses the
+        successor at tier 2, which the pool's Claude reviewer alone would have passed. Review r1 5: a worker is admitted
+        by its profile's name AND frozen digest (`profile_choices.matches`), so a same-named profile whose digest moved
+        is not inherited."""
+        from unittest import mock
+        from baton_v12.job_manager import creation, stage_roles
+        from tools import creation_ports
+        named = (("impl-c", "implementation", "claude"), ("review-c", "review", "claude"), ("review-x", "review", "codex"))
+        pool = stand_in_pool({"claude": {"1": entry("opus"), "2": entry("opus")}, "codex": {"1": entry("gpt")}},
+                             workers=named)
+        for one in pool["workers"]:
+            one.update(profile_name="p-" + one["worker_id"], profile_digest="d-" + one["worker_id"])
+        resolution = {"stages": [{"kind": "implementation", "profile_name": "p-impl-c", "profile_digest": "d-impl-c"},
+                                 {"kind": "review", "profile_name": "p-review-x", "profile_digest": "d-review-x",
+                                  "eligible_profiles": [{"profile_name": "p-review-x", "profile_digest": "d-review-x"}]}]}
+        with mock.patch.object(stage_roles, "origin_job", return_value="job"), \
+                mock.patch.object(creation, "resolution_of", return_value=resolution):
+            candidates = creation_ports.inherited_candidates(object(), "job", pool, self.stages())
+            self.assertEqual(candidates, {"implementation": {"impl-c"}, "review": {"review-x"}})
+            pool["workers"][2]["profile_digest"] = "d-moved"
+            self.assertEqual(creation_ports.inherited_candidates(object(), "job", pool, self.stages())["review"], set())
+        self.assertIsNone(creation_ports.infeasible(pool, self.stages(), tier=2))
+        self.assertIsNotNone(creation_ports.infeasible(pool, self.stages(), tier=2, candidates=candidates))
+
+    def test_without_a_tier_map_every_record_goes_to_the_shared_function_with_none(self):
+        """Review r3 9/K: no filter and no copy here -- every stage record and the map (None when unset) go to
+        `cost_tier.infeasible`, whose transitional policy checks no tier without a map; a provider no worker runs is
+        still refused."""
+        from unittest import mock
+        from baton_v12.job_manager import cost_tier
+        from tools import creation_ports
+        pool = stand_in_pool()
+        with mock.patch.object(cost_tier, "infeasible", wraps=cost_tier.infeasible) as asked:
+            self.assertIsNone(creation_ports.infeasible(pool, self.stages(("tier", 2))))
+        records, workers, held_map, default = asked.call_args.args
+        self.assertEqual(([one["key"] for one in records], held_map, default["tier"]),
+                         (["implementation", "review"], None, 1))
+        with self.assertRaises(BindingRefusal) as caught:
+            creation_ports.refuse_infeasible(pool, self.stages(("provider", "gemini")), "team/1", "/i.json")
+        self.assertEqual([one["label"] for one in caught.exception.exits], ["Worker gemini"])
+
+    def test_stage_keys_never_collapse_into_roles(self):
+        """Review r3 EDGE: a producer keyed `design-review` before a review keyed `review` stays two stages -- the
+        refusal names the review's missing codex tier, not a missing reviewer."""
+        from baton_v12.job_manager import stage_roles
+        from tools import creation_ports
+        held = {"stages": [{"id": "design-review", "name": "Draft", "role": "writer", "kind": "produce",
+                            "depends_on": []},
+                           {"id": "review", "name": "Review", "role": "critic", "kind": "review",
+                            "depends_on": ["design-review"], "tier": 2, "provider": "codex"}]}
+        pool = stand_in_pool({"claude": {"1": entry("opus")}, "codex": {"1": entry("gpt")}})
+        cause = creation_ports.infeasible(pool, stage_roles.file_stages(held))
+        self.assertEqual(cause, "stage review (Review) runs at tier 2, and no tier map entry serves it for codex")
+
+    def test_the_fixes_name_only_what_the_cause_lacks(self):
+        """Review r1: a lacking codex tier 2 names codex tier 2 only; when every tier is mapped and independence is
+        the cause (one worker), the fix is another worker."""
+        from tools import creation_ports
+        pool = stand_in_pool({"claude": {"1": entry("opus"), "2": entry("opus")}, "codex": {"1": entry("gpt")}})
+        exits = creation_ports.infeasible_exits(pool, self.stages(("tier", 2)), "/i.json")
+        self.assertEqual([one["label"] for one in exits], ["Tier codex 2"])
+        self.assertEqual(exits[0]["fill"], ["<model>@<level>", "<identity>"])
+        pool = stand_in_pool({"claude": {"1": entry("opus")}}, workers=(("impl-c", "implementation", "claude"),))
+        self.assertIn("a review's worker must not be a producer's", creation_ports.infeasible(pool, self.stages()))
+        exits = creation_ports.infeasible_exits(pool, self.stages(), "/i.json")
+        self.assertEqual([one["label"] for one in exits], ["Worker"])
+        self.assertIn("add-worker", exits[0]["command"])
+
+    def test_an_installed_team_template_is_read_from_its_installed_file(self):
+        import tempfile
+        from baton_v12.job_manager import templates as owned
+        from tests.manager import disk_roots
+        from tests.tools.test_template_command import drift
+        from tools import creation_ports
+        root = tempfile.mkdtemp(prefix="installed-records-", dir=disk_roots.disk_backed_root())
+        self.addCleanup(disk_roots.remove_owned_root, root)
+        place = os.path.join(root, "config", "templates")
+        os.makedirs(place)
+        with open(os.path.join(place, owned.file_name("drift-staged/1")), "w") as writing:
+            json.dump(drift(), writing)
+        records = creation_ports.template_records("drift-staged/1", root)
+        self.assertEqual([one["key"] for one in records], ["research", "design", "implementation", "review"])
+        self.assertEqual((records[0]["tier"], records[-1]["provider"]), (2, "codex"))
+        self.assertEqual(creation_ports.template_records(templates.IMPLEMENTATION_REVIEW, root)[0]["key"],
+                         "implementation")
+        from baton_v12.contracts import ContractRefusal
+        with self.assertRaises(ContractRefusal):
+            creation_ports.template_records("nobody/1", root)
+
+    def test_a_successor_run_is_checked_at_the_owners_tier(self):
+        """Review r1 7/8: `refuse_infeasible_run` reads the Job's frozen records and its default tier -- the given
+        tier, else the Work's recorded owner tier, else the start tier."""
+        from unittest import mock
+        from baton_v12.job_manager import JobStore, cost_tier
+        from tests.job_manager import fixtures
+        from tools import creation_ports
+        import tempfile
+        from tests.manager import disk_roots
+        root = tempfile.mkdtemp(prefix="successor-", dir=disk_roots.disk_backed_root())
+        self.addCleanup(disk_roots.remove_owned_root, root)
+        jobs = JobStore.open(os.path.join(root, "jobs.sqlite3"), authority_uuid="0" * 32, incarnation="t",
+                             clock=lambda: fixtures.NOW)
+        self.addCleanup(jobs.close)
+        fixtures.template_row(jobs, "job-a", templates.IMPLEMENTATION_REVIEW)
+        pool = stand_in_pool({"claude": {"1": entry("opus")}, "codex": {"1": entry("gpt")}})
+        # The profiles a successor inherits bind it too (`inherited_candidates`, its own case below); none here.
+        self.enterContext(mock.patch.object(creation_ports, "inherited_candidates", return_value=None))
+        with mock.patch.object(creation_ports, "instance_pool", return_value=pool):
+            creation_ports.refuse_infeasible_run(jobs, "job-a", fixtures.WORK_A, root, "/i.json",
+                                                 effect="nothing was replaced")
+            with self.assertRaises(BindingRefusal) as caught:
+                creation_ports.refuse_infeasible_run(jobs, "job-a", fixtures.WORK_A, root, "/i.json", tier=2,
+                                                     effect="nothing was replaced")
+            self.assertIn("runs at tier 2", str(caught.exception))
+            self.assertIn("nothing was replaced", str(caught.exception))
+            with mock.patch.object(cost_tier, "owner_tier", return_value={"tier": 2}), \
+                    self.assertRaises(BindingRefusal):
+                creation_ports.refuse_infeasible_run(jobs, "job-a", fixtures.WORK_A, root, "/i.json",
+                                                     effect="nothing was replaced")
+        # Review r1 8: and under the provider diversity the Job's Runs were created with.
+        from baton_v12.job_manager import scheduler
+        alike = stand_in_pool({"claude": {"1": entry("opus")}},
+                              workers=(("impl-c", "implementation", "claude"), ("review-c", "review", "claude")))
+        with mock.patch.object(creation_ports, "instance_pool", return_value=alike):
+            creation_ports.refuse_infeasible_run(jobs, "job-a", fixtures.WORK_A, root, "/i.json",
+                                                 effect="nothing was replaced")
+            with mock.patch.object(scheduler, "run_diversity", return_value="required"), \
+                    self.assertRaises(BindingRefusal) as caught:
+                creation_ports.refuse_infeasible_run(jobs, "job-a", fixtures.WORK_A, root, "/i.json",
+                                                     effect="nothing was replaced")
+            self.assertIn("required provider diversity", str(caught.exception))

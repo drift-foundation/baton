@@ -749,7 +749,8 @@ class ConcurrentSubmission(StatusCase):
 
         self.assertEqual(
             list(inspect.signature(projection.materialized).parameters),
-            ["store", "stages", "job_ids"])
+            # 095: `holders` names Runs of the SAME store to load, never another store.
+            ["store", "stages", "job_ids", "holders"])
 
     def test_the_read_view_is_released_even_when_the_body_raises(self):
         submit(self.jobs, submission())

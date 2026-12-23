@@ -708,6 +708,15 @@ def with_candidate_cap(outputs, cap):
         {"max_bytes": cap} if one.get("name") == CANDIDATE_OUTPUT else {}))) for one in outputs]
 
 
+def declared_outputs(pairs):
+    """084B2c: `[[name, max_bytes], ...]` (a template file's Run declaration, `templates.run_outputs`) as the output
+    descriptors a result contract declares (`_authored`): each name's type and media types as Baton's vocabulary
+    writes them (`_HANDOFF_OUTPUTS`), at its own max_bytes. For a bound built-in it is its contract's outputs."""
+    kinds = {one["name"]: one for one in _HANDOFF_OUTPUTS}
+    return _authored(dict(_HANDOFF, outputs=tuple(dict(kinds[name], max_bytes=size) for name, size in pairs),
+                          roles=()))["outputs"]
+
+
 def template_candidate_cap(version):
     """The candidate cap `version` declares by default: its contract's, or the legacy one-output declaration's
     (`MAX_OUTPUT_BYTES`) for a template bound to none."""

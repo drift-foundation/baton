@@ -91,13 +91,13 @@ import uuid
 from ..contracts import ContractRefusal, digest
 from ..contracts.errors import name_value, sample_of
 from ..worker_manager import boundaries
-from . import (documents, execution_limits, role_capability, role_contract,
+from . import (documents, execution_limits, role_contract,
                submission, templates)
 from .schema import check_authority
 from .store import job_signature
 
 __all__ = ["generated_work_id", "intent_of", "job_work_of", "project_binding_of",
-           "recorded_creation", "project_source_of", "project_pool_of", "job_candidate_cap_of",
+           "recorded_creation", "request_owner_tier", "project_source_of", "project_pool_of", "job_candidate_cap_of",
            "ACQUIRE_KIND", "CREATE_KIND", "DERIVATION_MEMBERS",
            "INSTALLED_SOURCE", "INTENT_KIND", "PROFILE_MEMBERS",
            "create_operation_id", "create_template_job", "created_job_of",
@@ -135,6 +135,9 @@ DECLARATION_MEMBERS = ("declarations", "verification_profiles")
 # A stage's `resource_bounds` is the per-member maximum across a lane and so
 # is only an upper bound; a request must also fit ONE real worker.
 WORKER_BOUNDS_MEMBER = "worker_bounds"
+# 084B2d (084B2d r1 5): the derived profile table's provenance, `templates.PER_STAGE` for one keyed per stage key,
+# carried into the configuration as its `keyed` (`templates._stages` reads it, never guessing from the keys).
+KEYED_MEMBER = "keyed"
 PROFILE_MEMBERS = ("profile_name", "profile_digest")
 
 # The one source a creation may select: the one this instance installed. An
@@ -251,6 +254,10 @@ def create_template_job(store, operations, *, request, derivation,
                 frozen_source = project_admission.nomination_source(asked["request"].get("source_commit"))
             elif hasattr(binding, "source_binding"):
                 frozen_source = binding.source_binding(asked["request"]["project_uuid"], project_admission.source)
+        if (prior_acceptance is None or prior_acceptance["state"] == "refused") and hasattr(derivation, "preflight"):
+            # 084B2b (reviews r2/r3 5): THE POOL IS ASKED BEFORE THE JOB IDENTITY IS RESERVED, or a refused attempt
+            # requeued, by the derivation's own check (`creation_ports.DeploymentDerivation.preflight`).
+            derivation.preflight(asked["request"], tier=request_owner_tier(store, asked["request"]))
         accepted = creation_requests.record(store, asked["request"], place, source=frozen_source)
     else:
         accepted = None
@@ -295,10 +302,9 @@ def create_template_job(store, operations, *, request, derivation,
         if nomination is not None and resolution["task"]["work_id"] != nomination["work_id"]:
             _refuse("nomination derivation changed the captured Work")
         project_admission.validate(asked["request"]["project_uuid"])
-        # BEFORE THE FIRST EFFECT: no reservation, no Work, no binding has
-        # been made yet, and a Job the configured lanes cannot serve under the
-        # selected result contract is refused right here (W385331 C1).
-        _declared_contract(derived, resolution["template"]["version"])
+        # 084B2d (owner: any worker serves any stage): no worker is refused for the outputs its manifest declares --
+        # the stage supplies them when it is served (`job_task.with_outputs`), so W385331 C1's declared-contract gate
+        # is retired.
         if nomination is not None:
             from .job_control import require_ordinary_profile
             require_ordinary_profile(resolution["submission"]["jobs"][0].get("control"))
@@ -786,6 +792,16 @@ def _labels(value):
     return wanted
 
 
+def request_owner_tier(store, request):
+    """084B2b (review r1 7): the owner's recorded `--tier` for the captured Work creation REQUEST schedules
+    (`cost_tier.owner_tier`), the Job's default tier its template is checked at; None for a new Job. The one reader
+    for creation and its command's preflight (`creation_ports.preflight`)."""
+    from . import cost_tier
+    capture = request.get("capture")
+    owner = cost_tier.owner_tier(store, capture["work_id"]) if capture else None
+    return owner["tier"] if owner else None
+
+
 def _resolved(asked, derivation, held=None, *, project_source=None):
     """The resolution, from the caller's request and the deployment's facts.
 
@@ -804,15 +820,12 @@ def _resolved(asked, derivation, held=None, *, project_source=None):
     # the request already owns, except the Work -- which is the deployment's
     # own answer, taken from a first derivation that composes no task.
     #
-    # THE TEMPLATE VERSION IS RESOLVED THE SAME WAY `templates.resolve`
-    # RESOLVES IT -- the request's selection or this build's default -- rather
-    # than guessed. `_configuration_for` names no `default_template`, so the
-    # resolver reads `templates.DEFAULT_TEMPLATE`, and `template_of` proves
-    # the version here so an unknown one refuses before a task is composed.
-    version = (asked["request"]["template"]
-               if "template" in asked["request"]
-               else templates.DEFAULT_TEMPLATE)
-    templates.template_of(version)
+    # THE TEMPLATE VERSION IS READ THE SAME WAY `templates.resolve` READS IT
+    # (`templates.requested_version`: the request names it, there is no
+    # default, 084B2b). The derivation selects its workers first, then
+    # `template_of` proves this build resolves it -- both before a task is
+    # composed (the pool was asked before any effect: `preflight`).
+    version = templates.requested_version(asked["request"])
     # THE WORK IS NOT IN THE SELECTION. It is the deployment's own answer, so
     # the port adds it -- which is what keeps this ONE reading of the
     # configuration rather than two.
@@ -839,6 +852,12 @@ def _resolved(asked, derivation, held=None, *, project_source=None):
         selection["source_revision"] = project_source["revision"]
     derived = (_derived(derivation, selection=selection) if held is None
                else held)
+    # 084B2c: A TEAM TEMPLATE INSTALLED ON THIS INSTANCE (`template add`) is resolved from its checked file, which the
+    # derivation port reads (`creation_ports.DeploymentDerivation.template_file`); a port reading none, and every
+    # built-in, resolve from this build's own table.
+    reader = getattr(derivation, "template_file", None)
+    installed = None if reader is None or version in templates.TEMPLATES else reader(version)
+    templates.run_template(version, installed)
     request = dict(asked["request"])
     from . import verification_profiles
     modern = asked["request"]["schema"] in (verification_profiles.REQUEST_SCHEMA, "baton.v12.project-job-request/2", "baton.v12.start-work-request/2")
@@ -869,14 +888,15 @@ def _resolved(asked, derivation, held=None, *, project_source=None):
     request["task"]["submission_id"] = asked["submission_id"]
     request["source"] = {"input_digest": derived["input_digest"],
                          "policy_digest": derived["policy_digest"]}
-    configuration = {'schema': templates.CONFIGURATION_SCHEMA, 'profiles': derived['profiles']}
+    configuration = {'schema': templates.CONFIGURATION_SCHEMA, 'profiles': derived['profiles'],
+                     **({KEYED_MEMBER: derived[KEYED_MEMBER]} if KEYED_MEMBER in derived else {})}
     if modern:
         if 'verification_profiles' not in derived:
             _refuse('Verifier setup error: profile-unavailable; install the deployment verifier registry')
         configuration['verification_profiles'] = derived['verification_profiles']
         if 'project_uuid' in asked['request'] and configuration['verification_profiles']['project'] != asked['request']['project_uuid']:
             _refuse('Verifier setup error: profile-unavailable; configure the selected project verifier registry')
-    resolution = templates.resolve(request, configuration=configuration)
+    resolution = templates.resolve(request, configuration=configuration, installed=installed)
     _fits_one_worker(derived, resolution)
     return derived, resolution
 
@@ -892,7 +912,9 @@ def _fits_one_worker(derived, resolution):
     requested = ((resolution["submission"]["jobs"][0].get(documents.JOB_LIMIT_MEMBER) or {})
                  .get("worker_resources") or {})
     for kind, request in requested.items():
-        lane = lanes.get("review" if kind == "design-review" else kind)
+        from .stage_roles import assignment_role
+        # 084B2c (review r3 1): the stage's own lane (one per stage key); a derivation keyed per role, by its role.
+        lane = lanes.get(kind) if kind in lanes else lanes.get(assignment_role(kind))
         if lane is None:
             continue
         fitting = []
@@ -921,7 +943,7 @@ def _derived(derivation, selection=None):
                                 "this deployment's derived Job facts",
                                 required=DERIVATION_MEMBERS,
                                 optional=TASK_MEMBERS + DECLARATION_MEMBERS
-                                + (WORKER_BOUNDS_MEMBER,))
+                                + (WORKER_BOUNDS_MEMBER, KEYED_MEMBER))
     if "verification_profiles" in taken:
         from . import verification_profiles
         verification_profiles.registry(taken["verification_profiles"])
@@ -935,9 +957,7 @@ def _derived(derivation, selection=None):
                 category="refused", code="precondition")
     for member in ("work_id", "input_digest", "policy_digest"):
         boundaries.text(taken[member], f"this deployment's derived {member}")
-    profiles = boundaries.document(
-        taken["profiles"], "this deployment's derived runtime profiles",
-        optional=documents.STAGE_KINDS)
+    profiles = templates.profile_table(taken["profiles"], "this deployment's derived runtime profiles")
     if not profiles:
         _refuse(f"this deployment derived no runtime profile for any stage "
                 f"kind; a creation requests the profile its installed "
@@ -954,114 +974,6 @@ def _derived(derivation, selection=None):
         boundaries.document(taken["input_manifest"],
                             "a derived per-Job input manifest")
     return taken
-
-
-def _declared_contract(derived, version):
-    """DESIGN, development role-contract admission (owner 2026-10-28):
-    "Before fresh creation effects, the Job manager MUST validate that
-    contract against ... the actual composed inputs."
-
-    W385331, review 2026-11-20T23-15-20Z C1. The first composer cut let an
-    ordinary `/3` creation succeed against workers that declared the legacy
-    single output; the adapter then refused at the first turn, after the
-    reservation, the Work and the binding were durable. The actual composed
-    inputs are the deployment's own declarations (`derived["declarations"]`,
-    `{role: {worker_id: outputs}}`), and the rule they are held to is
-    `role_capability.declared_result_contract`, the one owned exactness --
-    never a comparison written here.
-
-    THE BASELINE WORKFLOW IS UNCHANGED. A template bound to no descriptor, or
-    to the baseline one (`/1`, `/2`), asks nothing: every installed instance
-    declares the proven legacy shape for it, and `_servable` still asks the
-    selector the question it always asked. A handoff-capable template REQUIRES
-    the declarations and refuses, naming the lane, when a deployment states
-    none or states different ones.
-    """
-    contract = role_contract.contract_for(version)
-    if contract is None or not role_contract.is_handoff_capable(version):
-        return None
-    declarations = derived.get("declarations")
-    if type(declarations) is not dict:
-        _refuse(f"template {name_value(version)} binds the result contract "
-                f"{name_value(contract['schema'])} and this deployment states "
-                f"no worker declarations to hold to it; a Job is admitted "
-                f"against the actual composed inputs or not at all",
-                category="refused", code="precondition")
-    kinds = {one["role"]: one["kind"] for one in templates.template_of(version)["roles"]}
-    # 07R (P6): EVERY configured worker of EVERY role is held to it (any of them may be handed the Run), and the
-    # refusal names every one that disagrees, in every role -- not the first by id or role -- with the templates
-    # they all fit and a retry the request file accepts.
-    refused = {}
-    for declared in contract["roles"]:
-        role = declared["role"]
-        from .stage_roles import assignment_role
-        lanes = declarations.get(assignment_role(kinds[role]))
-        if type(lanes) is not dict or not lanes:
-            _refuse(f"template {name_value(version)} declares the {role} "
-                    f"role and this deployment states no {role} worker "
-                    f"declarations; a required role with no lane cannot be "
-                    f"served", category="refused", code="precondition")
-        for worker_id in sorted(lanes):
-            try:
-                role_capability.declared_result_contract(
-                    contract, lanes[worker_id],
-                    what=f"the configured {role} worker {name_value(worker_id)}")
-            except ContractRefusal as refusal:
-                refused[(role, worker_id)] = (refusal, lanes[worker_id])
-    if refused:
-        first = next(iter(refused.values()))[0]
-        raise ContractRefusal(first.category, first.code, str(first) + _fitting_templates(version, refused))
-    return contract
-
-
-def _fitting_templates(version, refused):
-    """07R (P6): the refusal's fix. `refused` maps (role, worker id) to (refusal, declared outputs). Names every
-    refused worker by role, the installed templates of `version`'s shape whose result contract all of them fit, and
-    the retry: a changed template under the retained request file is refused as changed operands
-    (`creation_ports.retain_request`), so the retry names a new request file.
-
-    07U (owner ruling 2026-12-19, the template is required): only a template whose result contract the workers'
-    declarations pass is named -- a legacy single-output worker serves no review turn of `/1` or `/2` either (the
-    adapter refuses it) -- the requested template's own family first; and always the rebuild that makes the
-    requested one served: `pool add-worker W --template T` recomposes a configured worker in place for T."""
-    shape = [one["kind"] for one in templates.template_of(version)["roles"]]
-    fitting = []
-    for other in sorted(templates.TEMPLATES):
-        if (other == version or not role_contract.is_handoff_capable(other)
-                or [one["kind"] for one in templates.template_of(other)["roles"]] != shape):
-            continue
-        try:
-            for _, outputs in refused.values():
-                role_capability.declared_result_contract(role_contract.contract_for(other), outputs)
-        except ContractRefusal:
-            continue
-        fitting.append(other)
-    fitting.sort(key=lambda other: (other.split("/")[0] != version.split("/")[0], other))
-    roles = {}
-    for role, worker_id in refused:
-        roles.setdefault(role, []).append(worker_id)
-    # The fix comes before the list and the list is capped, so the installed CLI's bounded diagnostic
-    # (command_errors.MAX_DIAGNOSTIC) never cuts the retry off.
-    named = named_workers(roles)
-    rebuild = (f"rebuild each in place for {templates.short_name(version)} (INSTALL.md, \"Rebuild workers for a "
-               f"template\"), then run the same `job create` again")
-    if not fitting:
-        return f". No other installed template of this shape fits every configured worker that disagrees; {rebuild}. They are: {named}"
-    return (f". Run `job create` again with --template {templates.short_name(fitting[0])}, with a NEW --request-file "
-            f"(the retained one holds this template, and changed operands under it are refused) and without the "
-            f"original --run-id (leave it out and one is generated, or pass a new \"$(uuidgen)\"); or {rebuild}. "
-            f"Every configured worker that disagrees fits {', '.join(fitting)}: {named}")
-
-
-_NAMED_WORKERS = 8
-
-
-def named_workers(roles):
-    """`role: 'a', 'b' and N more; role: ...` for {role: [worker id]}, capped per role so a bounded diagnostic always
-    has room for what follows (07R P6; 07U shares it with the scheduling fit refusal)."""
-    return "; ".join(f"{role}: {', '.join(name_value(one) for one in workers[:_NAMED_WORKERS])}"
-                     + (f" and {len(workers) - _NAMED_WORKERS} more" if len(workers) > _NAMED_WORKERS else "")
-                     for role, workers in roles.items())
 
 
 def _servable(binding, resolution, *, reserved, task=None, cap=None):
@@ -1105,14 +1017,13 @@ def _servable(binding, resolution, *, reserved, task=None, cap=None):
     answered = {}
     empty = []
     version = resolution["template"]["version"]
+    from . import stage_roles
+    outputs = stage_roles.declared_outputs(stage_roles.resolution_stages(resolution), version)
     for stage in entry["stages"]:
-        # THE SELECTED TEMPLATE TRAVELS WITH THE QUESTION for a handoff-capable
-        # workflow, so the selector holds each lane's declarations to the
-        # contract (W385331 C1); a baseline template asks exactly what it
-        # always asked.
-        selection = ({"template": version}
-                     if role_contract.is_handoff_capable(version) else {})
-        # 07V: and the candidate cap the Job is created with, beside its task.
+        # 07V: the candidate cap the Job is created with, beside its task. 084B2d: no template travels -- a worker's
+        # declared outputs are no operand -- and the Run's own outputs do (`stage_roles.declared_outputs`), which
+        # every worker is served under.
+        selection = {} if outputs is None else {"outputs": outputs}
         if cap is not None:
             selection["cap"] = cap
         held = binding.serving(entry["job_id"], stage=stage, job=entry,
@@ -1808,6 +1719,20 @@ def created_job_of(store, job_id):
     record = read_rows(store._connection, 'template_jobs', equal=(('job_id', job_id),)).fetchone()
     return (None if record is None else boundaries.row(
         record, "a persisted template Job", schema.TEMPLATE_JOB_COLUMNS))
+
+
+def job_handoff_capable(store, job_id):
+    """084B2c: whether Job JOB_ID's Run declares the native handoff: a built-in's by its version
+    (`role_contract.is_handoff_capable`, every admitted Job reads as it did), a team template's by its own resolution
+    (`templates.handoff_capable`). False for a Job this store has no creation record for (`created_job_of`)."""
+    created = created_job_of(store, job_id)
+    if created is None:
+        return False
+    version = created["template_version"]
+    if version in templates.TEMPLATES:
+        return role_contract.is_handoff_capable(version)
+    resolution = resolution_of(store, job_id)
+    return resolution is not None and templates.handoff_capable(resolution)
 
 
 def template_version_of(store, job_id):

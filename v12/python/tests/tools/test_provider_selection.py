@@ -1052,10 +1052,15 @@ class SelectedCase(SelectedBase):
         # any provider process. This proves that refusal; it is NOT coverage
         # of an integration delivery, which this slice does not provide.
         import claude_agent
+        # 084B3 (and the role-free rule, owner Round 12: integration stays an
+        # operation, never a worker-served role): every template-stage attempt
+        # now carries its assignment context, composed for the launch's role,
+        # so the integration turn is refused by that guard, still before any
+        # provider and before the label would be composed.
         seen_by = self.caller_prompt_turn("integration")
         self.assertNotIn("answer", seen_by)
-        self.assertEqual(str(seen_by["refusal"]), "the execution-context label cannot be delivered")
-        self.assertIsInstance(seen_by["refusal"].__cause__, __import__("provider_policy").PolicyRefusal)
+        self.assertEqual(str(seen_by["refusal"]), "the native handoff context was composed for the "
+                         "'implementation' role and this is a integration turn")
         self.assertEqual(self.invocations, [])
         self.assertEqual(self.instructions_at_start, [])
         worker = Path(claude_agent.__file__).parent

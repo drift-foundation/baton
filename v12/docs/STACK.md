@@ -31,7 +31,7 @@ below keeps its current spelling for now: the remaining `manager` verbs take
 [DESIGN section 15](DESIGN.md#15-operator-surfaces-and-durable-records). The
 third step (S6c) put every Run verb on `run VERB R`, R being the Run's full UUID
 as the first operand: `run add-phase|start-phase|finish-phase|settle-attempt|withdraw-start|reassign-worker`,
-`run design-proposal|approve-design|recover-answered`, `run thread read|note|ruling|withdraw|answer`,
+`run approval|approve|recover-answered`, `run thread read|note|ruling|withdraw|answer`,
 `run publication-inspect|decide|status`, `run settlement-preview|settlement-remove R` and
 `run settle-stopped|settlement-status [R]`, plus `run recovery-item|recovery-decide`,
 `run credential-recovery-withdraw` and `run review-uncertainty-items` with their

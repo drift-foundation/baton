@@ -276,6 +276,14 @@ class ProjectSourceScaling(test_connected_startup.ConnectedStartupCase):
             self.configuration()['workers'] if w['worker_id'] == 'impl-1'), self.source)
         self.assertTrue(creation.project_pool_of(held['jobs'], nominated['job_id']))
         before = copy.deepcopy(scheduler.allocation_rows(held['jobs']))
+        # 09H: any worker serves any stage (084L5; 084B2d serves every worker the Run's own outputs), so the first
+        # unpinned Job takes the one idle worker left, review-a; the next one waits.
+        taken = self.answered(job_id=str(uuid4()), project=self.creation_project)
+        self.adopted(held)
+        self.ticked(held, rounds=3)
+        self.assertEqual([(one['stage_id'], one['worker_id']) for one in scheduler.allocation_rows(held['jobs']) if one not in before],
+                         [(taken['job_id'] + '/implementation', 'review-a')])
+        before, starts = copy.deepcopy(scheduler.allocation_rows(held['jobs'])), len(self.engine.starts)
         queued = self.answered(job_id=str(uuid4()), project=self.creation_project)
         pinned = self.create_on('impl-a')
         self.adopted(held)
@@ -284,13 +292,13 @@ class ProjectSourceScaling(test_connected_startup.ConnectedStartupCase):
         self.assertIsNone(scheduler.role_assignment(held['jobs'], queued['job_id'], 'implementation'))
         self.assertFalse(creation.project_pool_of(held['jobs'], pinned['job_id']))
         self.assertEqual(self.start(), nominated)
-        self.assertEqual(len(self.engine.starts), 2)
+        self.assertEqual(len(self.engine.starts), starts)
         # Recovery-required capacity remains occupied after manager restart.
         scheduler.require_recovery(held['jobs'], observed[1]['attempt_id'])
         self.adopted(held)
         self.ticked(held, rounds=2)
         self.assertIsNone(scheduler.role_assignment(held['jobs'], queued['job_id'], 'implementation'))
-        self.assertEqual(len(self.engine.starts), 2)
+        self.assertEqual(len(self.engine.starts), starts)
         for item in observed:
             self.assertEqual(scheduler.role_assignment(held['jobs'], item['job_id'], 'implementation')['worker_id'], item['worker_id'])
 
@@ -337,13 +345,16 @@ class ProjectSourceScaling(test_connected_startup.ConnectedStartupCase):
         receipt = self.answered(job_id=str(uuid4()), project=self.creation_project)
         self.adopted(held)
         binding = held['composed'].deployment.binding_for(receipt['job_id'])
-        from baton_v12.job_manager import submission, native_handoffs
+        from baton_v12.job_manager import submission, stage_roles
         stage = next(s for s in submission.stages_of(held['jobs'], receipt['job_id']) if s['kind'] == 'implementation')
         legacy = dict(binding)
         legacy.pop('project_pool')
+        # 09H: 084B2d judges the stage over the Run's frozen records and outputs (`worker_assignment`'s call), not a
+        # template version.
         workers = stage_execution.servable_workers(held['composed'].deployment.given, legacy, stage,
             submission.job_of(held['jobs'], receipt['job_id']), creation.job_task_of(held['jobs'], receipt['job_id']),
-            template_version=native_handoffs.template_of(held['jobs'], receipt['job_id']))
+            record=scheduler.stage_record(held['jobs'], stage), records=stage_roles.job_stages(held['jobs'], receipt['job_id']),
+            outputs=stage_roles.job_outputs(held['jobs'], receipt['job_id']))
         self.assertEqual([w['worker_id'] for w in workers], [binding['source_worker_id']])
         # Removing or adding pool semantics in configuration cannot reinterpret
         # the retained admission, even before a first allocation exists.

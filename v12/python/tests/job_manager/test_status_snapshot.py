@@ -57,7 +57,13 @@ class Snapshot(fixtures.JobManagerCase):
     def reference(self):
         # Same owner validators and projection, reading live rows as before.
         # This explicitly disables only the new batched-loading boundaries.
-        with mock.patch.object(read_snapshot, 'load', side_effect=lambda store, job_ids=None: store), mock.patch.object(_ReadOnly, 'for_snapshot', lambda self, snapshot: self):
+        # 09I: and retains nothing. Its derivation's snapshot store IS the live
+        # store, so a retained one (02T) served the next status read from live
+        # rows and that read's count measured the reference path, not the
+        # batched one (the 105 budget below measured exactly that).
+        from baton_v12.job_manager import projection_cache
+        with mock.patch.object(read_snapshot, 'load', side_effect=lambda store, job_ids=None: store), mock.patch.object(_ReadOnly, 'for_snapshot', lambda self, snapshot: self), \
+                mock.patch.object(projection_cache, 'retain_snapshot', lambda store, mark, snapshot: None):
             return self.status()
 
     def test_output_and_cli_tui_equivalence_with_history_and_owner_records(self):
@@ -80,6 +86,10 @@ class Snapshot(fixtures.JobManagerCase):
                 self.assertEqual(rendered, baseline)
         # int-r47 merge: a constant budget. Measured: base lineage 91, +05U 94, +05J 98, all combined 101
         # (each feature adds a fixed read; growth is guarded by the next test).
+        # 09I: those counts were of the reference path the retained reference
+        # snapshot served (79 + 23 at 12.14.4, 100 + 23 with 14.5's per-Job
+        # frozen-stage reads). The batched read itself is 40 + 23 = 63 at both;
+        # the budget is unchanged.
         self.assertLess(sum(counts), 105)
 
     def test_select_counts_do_not_grow_with_jobs_or_attempts(self):

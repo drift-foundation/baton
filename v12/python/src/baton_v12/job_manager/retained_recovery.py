@@ -1930,8 +1930,9 @@ def _bound(binding, store, *, job_id, prior_job_id, work_id, document,
     from . import creation
 
     entry = document["jobs"][0]
+    # 084B2d: and its stages, whose frozen records are the Run `servable_workers` judges every stage of.
     job = {"input_digest": entry["input_digest"],
-           "policy_digest": entry["policy_digest"]}
+           "policy_digest": entry["policy_digest"], "stages": entry["stages"]}
     held = binding.binding_of(job_id)
     if held is None:
         source = creation.project_source_of(store, job_id)
@@ -1954,10 +1955,13 @@ def _bound(binding, store, *, job_id, prior_job_id, work_id, document,
     serving = {}
     for stage in entry["stages"]:
         cap = creation.job_candidate_cap_of(store, prior_job_id)   # 07V
+        from . import stage_roles
+        outputs = stage_roles.job_outputs(store, prior_job_id)   # 084B2d
         workers = binding.serving(job_id, stage=dict(stage), job=dict(job),
                                   task=creation.job_task_of(store,
                                                             prior_job_id),
-                                  **({} if cap is None else {"cap": cap}))
+                                  **({} if cap is None else {"cap": cap}),
+                                  **({} if outputs is None else {"outputs": outputs}))
         if not workers:
             raise _refusing(
                 f"no configured worker can serve Job {name_value(job_id)}'s "

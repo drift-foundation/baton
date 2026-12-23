@@ -468,6 +468,131 @@ class PrelaunchCancellation(TestCase):
         self.assertNotEqual(new['attempt_id'], failed)
 
 
+class CancelledBeforeAdmission(TestCase):
+    """09G (PushCoin 00P): a Run whose admission was refused (its frozen tier
+    carried by no worker) and then cancelled is replaceable. The refused admit
+    call left its intent in flight and no runtime will ever end it; the
+    complete cancellation is its settlement. Real owners; the refusal is a
+    simulated ContractRefusal at the admission boundary (`manager._perform`),
+    the provider and engine the fixture's deterministic simulations."""
+
+    REFUSAL = 'fixture: no implementation worker carrying the frozen profile is of tier 1 (tiers present: 2)'
+
+    def admission_refused(self):
+        from baton_v12.job_manager import manager
+        from tests.tools.test_parked_work_nomination import JoinedNomination
+        case = JoinedNomination('runTest')
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        held = case.deployment()
+        case.capture_pair()
+        first = case.start()
+        case.adopted(held)
+        actual = manager._perform
+        def refuse(operations, act, stage, job):
+            if act == 'admit' and stage['job_id'] == case.job:
+                raise ContractRefusal('refused', 'precondition', self.REFUSAL)
+            return actual(operations, act, stage, job)
+        with mock.patch.object(manager, '_perform', refuse):
+            case.ticked(held, rounds=3)
+        intent, = admission_drain.pending_effects(held['jobs'])
+        self.assertEqual((intent['action'], intent['job_id']), ('admit', case.job))
+        self.assertEqual(case.engine.starts, [])
+        return case, held, first, intent
+
+    def dispatch_holds(self, held, case, first):
+        return [hold for hold in PrelaunchReviewCancellation.barrier(self, held, first, case) if hold['kind'] == 'dispatch intent requires reconciliation']
+
+    def test_cancel_before_admission_ends_the_admit_intent_and_replace_run_launches(self):
+        from baton_v12.job_manager import cancellation
+        case, held, first, intent = self.admission_refused()
+        request_id = str(uuid4())
+        # Before the cancel the Run is live, as PushCoin's first try was.
+        with self.assertRaises(ContractRefusal) as refused:
+            ReplaceRunCommand.command(self, case, request_id=request_id)
+        self.assertEqual(refused.exception.message, 'Run ' + case.job + ' is live: phase implementation is queued; replace-run needs an ended Run')
+        cancellation.request(held['jobs'], job_id=case.job, reason='no implementation worker at cost tier 1')
+        report = admission_drain.cancellation_report(held['jobs'], case.job, admission_drain.observer(held['control']))
+        self.assertEqual(report['shutdown'], 'complete')
+        self.assertIn(('retired-before-admission', intent['attempt_id']), [(one['state'], one['attempt_id']) for one in report['targets']])
+        # The barrier no longer waits on it even before a tick ends it (a Run
+        # already in this state when the upgrade lands is replaceable at once).
+        self.assertTrue(admission_drain.failed_before_runtime(held['jobs'], intent, held['control']))
+        self.assertEqual(self.dispatch_holds(held, case, first), [])
+        # The serving tick ends it with the shared durable end record, once.
+        case.ticked(held, rounds=2)
+        self.assertEqual(admission_drain.pending_effects(held['jobs']), [])
+        ended = held['jobs'].operation_record(admission_drain.END_KIND + intent['operation_id'][len(admission_drain.EFFECT_KIND):])
+        self.assertEqual(ended['state'], 'committed')
+        self.assertEqual(admission_drain.settle_failed_launches(held['jobs'], held['control'])['ended'], [])
+        # The same request id, refused while live, now succeeds and replays.
+        answer = ReplaceRunCommand.command(self, case, request_id=request_id)
+        replayed = ReplaceRunCommand.command(self, case, request_id=request_id)
+        self.assertEqual(replayed['run_id'], answer['run_id'])
+        ReplaceRunCommand.launched(self, case, held, first, answer, intent['attempt_id'])
+        self.assertEqual(admission_drain.pending_effects(held['jobs']), [])
+
+    def test_an_interrupted_settling_tick_is_idempotent(self):
+        from baton_v12.job_manager import cancellation
+        case, held, first, intent = self.admission_refused()
+        cancellation.request(held['jobs'], job_id=case.job, reason='no implementation worker at cost tier 1')
+        # Interrupted before the intent ended: still pending, never waited on.
+        with mock.patch.object(admission_drain, 'end_effect', side_effect=RuntimeError('simulated stop before the end commits')):
+            with self.assertRaisesRegex(RuntimeError, 'simulated stop'):
+                admission_drain.settle_failed_launches(held['jobs'], held['control'])
+        self.assertEqual(admission_drain.pending_effects(held['jobs']), [intent])
+        self.assertEqual(self.dispatch_holds(held, case, first), [])
+        # Interrupted after the intent ended: the next pass ends nothing more.
+        ended = admission_drain.settle_failed_launches(held['jobs'], held['control'])
+        self.assertEqual(ended, dict(ended=[intent], refused=[]))
+        self.assertEqual(admission_drain.settle_failed_launches(held['jobs'], held['control']), dict(ended=[], refused=[]))
+        self.assertEqual(admission_drain.end_effect(held['jobs'], intent), intent)
+        before = held['jobs']._connection.execute('SELECT COUNT(*) FROM operations WHERE kind=?', (admission_drain.END_KIND,)).fetchone()[0]
+        case.ticked(held, rounds=2)
+        self.assertEqual(held['jobs']._connection.execute('SELECT COUNT(*) FROM operations WHERE kind=?', (admission_drain.END_KIND,)).fetchone()[0], before)
+        self.assertEqual(admission_drain.pending_effects(held['jobs']), [])
+        ReplaceRunCommand.command(self, case)
+
+    def test_a_started_runtime_still_holds_until_its_ending(self):
+        from baton_v12.job_manager import cancellation
+        case, held, first, _refused = self.admission_refused()
+        live = case.driven(held, case.job)
+        stage = episodes.attempting(submission.stages_of(held['jobs'], case.job)[0], episodes.live_of(held['jobs'], case.job + '/implementation'))
+        self.assertEqual(stage['attempt_id'], live['attempt_id'])
+        # An admit call of the started attempt whose reply was lost.
+        intent = admission_drain.begin_effect(held['jobs'], stage, 'admit')
+        cancellation.request(held['jobs'], job_id=case.job, reason='Owner cancels a started Run')
+        report = admission_drain.cancellation_report(held['jobs'], case.job, admission_drain.observer(held['control']))
+        self.assertNotEqual(report['shutdown'], 'complete')
+        self.assertFalse(admission_drain.failed_before_runtime(held['jobs'], intent, held['control']))
+        self.assertEqual(admission_drain.settle_failed_launches(held['jobs'], held['control'])['ended'], [])
+        self.assertIn(intent, admission_drain.pending_effects(held['jobs']))
+        self.assertIn(dict(kind='dispatch intent requires reconciliation', identity=intent['operation_id']), self.dispatch_holds(held, case, first))
+        with self.assertRaisesRegex(ContractRefusal, 'cancellation cleanup is outstanding'):
+            ReplaceRunCommand.command(self, case)
+
+    def test_a_fenced_unstarted_attempt_whose_cleanup_completed_is_over(self):
+        """Review r1 EDGE 1: a fenced never-started attempt reads `ceased` once
+        its cleanup completes; an admit intent left behind (a settlement
+        interrupted before it ended the intent) is still over by the fence
+        order and the runtime owner's `ended_before_start`."""
+        from baton_v12.job_manager import cancellation
+        from baton_v12.worker_manager import attempts
+        case, held, first, failed = ReplaceRunCommand.cancelled_run(self)
+        report = admission_drain.cancellation_report(held['jobs'], case.job, admission_drain.observer(held['control']))
+        target = next(one for one in report['targets'] if one['attempt_id'] == failed)
+        self.assertEqual((report['shutdown'], target['state']), ('complete', 'ceased'))
+        self.assertIn(cancellation.FENCE_UNSTARTED, [one['effect'] for one in target['orders']])
+        self.assertTrue(attempts.ended_before_start(held['control'], failed))
+        stage = episodes.attempting(submission.stages_of(held['jobs'], case.job)[0], episodes.live_of(held['jobs'], case.job + '/implementation'))
+        intent = admission_drain.begin_effect(held['jobs'], stage, 'admit')
+        self.assertTrue(admission_drain.failed_before_runtime(held['jobs'], intent, held['control']))
+        self.assertEqual(self.dispatch_holds(held, case, first), [])
+        case.ticked(held, rounds=2)
+        self.assertEqual(admission_drain.pending_effects(held['jobs']), [])
+        ReplaceRunCommand.command(self, case)
+
+
 class SnapshotBoundary(TestCase):
     setUp = Successor.setUp
 
@@ -834,6 +959,38 @@ class ReplaceRunCommand(TestCase):
         self.assertNotEqual(held['composed'].deployment.line_for(case.job)['line_id'], held['composed'].deployment.line_for(successor)['line_id'])
         self.assertEqual(case.turn(held, 'implementation', new['attempt_id'], successor), 0)
         return new
+
+    def test_084B2b_replace_run_refuses_a_successor_its_pool_cannot_run_before_anything_is_recorded(self):
+        """084B2b (review r1 8, r3 C-e): the installed `job replace-run` asks THE ONE up-front check
+        (`creation_ports.refuse_infeasible_run`) of the Job's frozen stage records over the instance's own configured
+        pool, read from its destination -- here with a tier map holding tier 0 only, below the start tier's floor
+        (owner Round 13: a stage's tier is a floor, any entry at or above it serves). Refused naming
+        the stage and its tier, with the fixes as data; no Run, reservation or binding is recorded."""
+        from tools import creation_ports, job_manager
+        case, held, first, _failed = self.failed_run()
+        runs = held['composed'].authority.job_runs(first['work_id'])
+        real = creation_ports.instance_pool
+        read = []
+
+        def mapped(root):
+            read.append(str(root))
+            pool = real(root)
+            providers = {one.get('provider') for one in pool['workers']} - {None} or {'claude'}
+            return dict(pool, catalog=dict(pool['catalog'], tier_map={
+                provider: {'0': {'model': 'm', 'level': 'high', 'reported_identity': 'm'}} for provider in providers}))
+        argv = ['replace-run', '--instance', case.selector, '--job', case.captures[1]['work_id'], '--expect-run',
+                case.job, '--request-id', str(uuid4()), '--reason', 'Fresh Run of the unchanged objective']
+        with mock.patch.object(creation_ports, 'instance_pool', side_effect=mapped), \
+                self.assertRaises(ContractRefusal) as caught:
+            job_manager.main(argv, stream=io.StringIO())
+        text = str(caught.exception)
+        self.assertIn("this instance's pool cannot run this Job's template: stage implementation (Implementation) "
+                      "runs at tier 1", text)
+        self.assertIn('nothing was replaced', text)
+        self.assertTrue(caught.exception.exits, text)
+        from tools import instance
+        self.assertEqual(read, [instance.read(case.selector)['destination']])
+        self.unchanged(case, held, first, runs)
 
     def test_05H_a_correction_refused_its_attachments_cancels_and_replace_run_moves_on(self):
         """Job 05H review round 2: the exit every 05H refusal names works.

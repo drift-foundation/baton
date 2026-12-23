@@ -278,8 +278,11 @@ class TheFrozenCommandCreatesAnOrdinaryJob(PackagedCreationCase):
         self.assertTrue(held["source"]["policy_digest"].startswith("sha256:"))
         self.assertEqual(held["derivation"]["work_id"], held["work_id"])
         # AND EVERY RESOLVED STAGE HAS A CONFIGURED WORKER THAT CAN SERVE IT.
-        self.assertEqual(held["servable"], {"implementation": ["impl-a"],
-                                            "review": ["review-a"]})
+        # 09I (as 09H for `test_connected_startup`): any worker serves any
+        # stage (084L5; 084B2d judges every stage over the Run's frozen
+        # records), so each lane lists every eligible worker of the pool.
+        self.assertEqual(held["servable"], {"implementation": ["impl-a", "review-a"],
+                                            "review": ["impl-a", "review-a"]})
 
     def test_the_template_resolved_is_one_THIS_BUILD_carries(self):
         """THE PACKAGED RESOURCE, and the build's own inventory of it.

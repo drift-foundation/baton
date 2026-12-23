@@ -19,7 +19,7 @@ import time
 from tools import parallel_test, source_identity
 
 # Exact ids: no whole logical group or slow end-to-end class selection.
-ids = ['tests.tools.test_packaged_conversion.FrozenConversion.test_frozen_convert_records_exact_identity_and_replays', 'tests.tools.test_packaged_conversion.FrozenConversion.test_frozen_missing_identity_refuses_before_copying']
+ids = ['tests.tools.test_packaged_conversion.FrozenConversion.test_frozen_convert_refuses_at_the_format_check_and_changes_nothing', 'tests.tools.test_packaged_conversion.FrozenConversion.test_frozen_missing_identity_refuses_before_copying']
 repo = str(Path.cwd().parents[1])
 before = source_identity.identity(repo, ["v12"], parallel_test.consumed_inputs())
 print("[convert-frozen] Python", sys.version.split()[0], "jsonschema", importlib.metadata.version("jsonschema"), flush=True)

@@ -63,7 +63,8 @@ def one_each():
     one's allocation was still held, and the whole defect is that the held
     allocation is invisible until something needs the capacity.  With exactly
     one review worker, "did the last stage give its capacity back" and "can
-    another Job run" are the same question.
+    another Job run" are the same question. 09I: since 084L5 either worker
+    serves a review (a configured lane restricts nothing), so two Jobs fill it.
     """
     return {"schema": POOL_SCHEMA, "variant": "primary",
             "separation_class": "provider-diverse",
@@ -330,18 +331,30 @@ class TheFreedCapacityServesTheNextJob(FinalAllocationCase):
     def test_the_same_job_queued_behind_a_held_allocation_is_the_defect(self):
         """The negative that proves the case above measures something.
 
-        While the finished attempt still holds the only review worker, the
-        next Job's admission cannot reserve -- which is exactly what the
+        While the finished attempt still holds its worker, the next Job's
+        admission cannot reserve that worker -- which is exactly what the
         deployed instance would have done on its second Job.
+
+        09I: any worker serves any stage and a configured lane restricts
+        nothing (DESIGN "Workers", owner rulings 2026-12-21/22, Jobs 084L4/
+        084L5), so the second Job takes the pool's other, free worker; once
+        that is held too, a third Job reserves nothing.
         """
         self.answering("one", cleanup="pending")
         self.tick()
-        self.assertEqual(self.allocation()["allocation_state"], "reserved")
+        held = self.allocation()
+        self.assertEqual(held["allocation_state"], "reserved")
         submit(self.jobs, submission("sub-two", jobs=[
             job("two", stages=[stage("review", "work:two")])]))
         self.tick(LATER)
-        self.assertEqual([row["stage_id"] for row in allocation_rows(self.jobs)],
-                         [LAST])
+        rows = {row["stage_id"]: row for row in allocation_rows(self.jobs)}
+        self.assertEqual(sorted(rows), [LAST, "two/review"])
+        self.assertNotEqual(rows["two/review"]["worker_id"], held["worker_id"])
+        submit(self.jobs, submission("sub-three", jobs=[
+            job("three", stages=[stage("review", "work:three")])]))
+        self.tick(LATER)
+        self.assertEqual(sorted(row["stage_id"] for row in allocation_rows(self.jobs)),
+                         [LAST, "two/review"])
 
 
 class AnUnprovenEndingKeepsItsCapacity(FinalAllocationCase):

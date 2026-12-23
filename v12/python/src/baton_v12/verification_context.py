@@ -96,7 +96,7 @@ import re
 __all__ = ["ABSENT", "ANCESTRY_DETAIL", "BASE_SOURCE_DETAIL", "BYTES",
            "CAUSES", "COMMANDS", "CONTEXT_SCHEMA", "ContextRefusal",
            "DIRECTORY", "EVIDENCE_MEMBERS", "EVIDENCE_SCHEMA", "FAILED",
-           "INVALID_LAYOUT", "LEGACY_PROPOSAL", "LEGACY_TASK_SCHEMA",
+           "INTERMEDIATE_CHECKPOINT", "INVALID_LAYOUT", "LEGACY_PROPOSAL", "LEGACY_TASK_SCHEMA",
            "MATERIALIZATION", "MISSING_INPUT", "MalformedOutcome", "NOT_RUN",
            "OBSERVATION_MEMBERS", "PASSED", "PRESENT",
            "PROPOSAL_CONTEXT_MEMBERS", "PROPOSAL_SCHEMA", "READY", "REFUSED",
@@ -138,6 +138,11 @@ START_FAILURE = "start-failure"
 CAUSES = (MISSING_INPUT, INVALID_LAYOUT, MATERIALIZATION, START_FAILURE)
 
 NOT_RUN = "not-run"
+# 084D1: the assignment-context checkpoint word of a producer that is not the delivering one
+# (`provider_policy.assignment.INTERMEDIATE`, spelled here because this module imports nothing from `baton_v12`;
+# `tests/manager/test_verification_context` holds the two equal). Its checkpoint takes no verification gate, so no
+# verification context is ever built for it.
+INTERMEDIATE_CHECKPOINT = "intermediate"
 PASSED = "passed"
 FAILED = "failed"
 TIMED_OUT = "timed-out"
@@ -281,7 +286,7 @@ def generation(task):
     raise ContextRefusal(INVALID_LAYOUT, "schema")
 
 
-def held(task, *, sealed, pinned, pairing):
+def held(task, *, sealed, pinned, pairing, checkpoint=None):
     """STAGE A: everything decidable from the task and the two sealed maps.
 
     Answers `ready()` or raises `ContextRefusal`. **Nothing is materialized
@@ -301,7 +306,13 @@ def held(task, *, sealed, pinned, pairing):
     disagreements the package refuses: a generic profile carrying a base, and a
     version-control profile without one. ONLY the single call is guarded, and
     the exception's own text never reaches the refusal.
+
+    084D1: `checkpoint` is the attempt's assignment-context checkpoint word (`intermediate`, `delivering`, or `None`
+    when it was delivered none). An INTERMEDIATE checkpoint takes no verification gate, so building a context for one
+    is refused -- a defensive check: the manager never asks it for an intermediate producer.
     """
+    if checkpoint == INTERMEDIATE_CHECKPOINT:
+        raise ContextRefusal(INVALID_LAYOUT, "stage.checkpoint")
     if generation(task) == LEGACY_TASK_SCHEMA:
         # A `/2` task declares no context, so there is no Stage A to run. The
         # caller asked the wrong question of the wrong generation.

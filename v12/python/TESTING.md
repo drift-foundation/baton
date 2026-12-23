@@ -1010,9 +1010,11 @@ gate using the prepared interpreter and a fresh build selected through
 It selects the two individual IDs in `tests.tools.test_packaged_conversion`,
 registered once in the parallel registry and only in `tools-packaged`. Missing
 bundle or identity fails. Set `BATON_CONVERT_FROZEN_SUMMARY` to retain equivalent
-evidence. The actual frozen command converts, replays and cuts over with no
-checkout environment; the isolated source fixture supplies verification's status
-reader while exercising real row, receipt and access validation. Neither gate
+evidence. The actual frozen command, with no checkout environment, checks the
+converter identity and (09I: this build's Job store is schema 20 with no
+converter from 19, 084L/DEP-3a) refuses convert at the format check, every
+time, naming export, fresh install and load, with nothing copied or recorded and
+the source intact. Neither gate
 uses a live engine/provider or changes existing test expectations.
 
 Packaging captures the SHA-256 of the converter source in the build stamp,
@@ -1418,8 +1420,9 @@ credential isolation and failed-verification regressions remain selected.
 
 `tests.tools.test_job_runs_workflow` drives one Job through the 00H shape on
 the installed nouns: a reviewed Run held after its worker declared `unable`,
-Authority and Run store conversion and cutover by the installed `admin`
-steps, `job replace-run` while `scheduler drain` holds admissions, one launch
+a stop and restart over the same stores (09I: the in-place conversion this
+step ran retired with schema 19, 084L/DEP-3a), `job replace-run` while
+`scheduler drain` holds admissions, one launch
 after `scheduler resume`, the inherited review history and a fresh reviewer,
 `job mark-done` naming the satisfying Run, the dependent Job's readiness, and
 archive and restore. Every owner act goes through `tools.stack_command`, the
@@ -1641,7 +1644,9 @@ unchanged candidate taking the 054 hold at every tier), and the design-proposed 
 
 Changed or added expectations:
 - `test_job_capture_command`: `job create`/`job revise --tier --fit` record and validate; revise names the new operands.
-- `test_job_runs_workflow`: `job replace-run --tier` journals the owner tier for the successor.
+- `test_job_runs_workflow`: `job replace-run --tier` journals the owner tier for the successor (09I: in its own
+  pre-dispatch case, `test_replace_run_tier_is_journalled_and_bound_to_its_request`, where the successor without a
+  frozen tier map is the 084L4 owner DECISION).
 - `test_job_tui.ColumnHeader`: the TIER column (its `↑` marker removed by 06K), its absence without a tiered Run, and PRJ/TM titles.
 - `test_pool_apply.PoolCheckSaysTheTiers`: each worker's tier; a pool with no implementation worker at the start
   tier is not ready (06K).

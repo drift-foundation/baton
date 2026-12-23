@@ -364,7 +364,8 @@ class HostPhases(unittest.TestCase):
         line = next(one for one in self.list_line(document).splitlines() if 'HOST' in one)
         self.assertTrue(line.startswith('  ' + display + ' '), line)
         self.assertIn('Complete v12 setup first', line)
-        self.assertRegex(line, r'Baton-v12 \| +Baton ')
+        # 09H: 098 (owner 2026-12-22) drops the row's `project | team` cell; the page header names them.
+        self.assertNotIn(' | ', line)
         self.assertIn('host/impl  M HOST · Repro captured', line)  # 05N: the phase name goes, the note stays
         self.assertNotIn('implementation (host)', line)
         self.assertNotIn('AWAITING ASSIGNMENT', line)

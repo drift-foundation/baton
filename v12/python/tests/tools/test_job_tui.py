@@ -2427,7 +2427,7 @@ class ConciseIndexStatus(Case):
 
     def test_lifecycle_headline_spellings_are_preserved(self):
         for headline in ('AWAITING ASSIGNMENT', 'CANCELLATION REQUESTED',
-                         'Awaiting design approval', 'Design approved',
+                         'Awaiting owner approval: Design review', 'Approved',
                          'WAITING FOR AN ANSWER', 'READY FOR INTEGRATION',
                          'ALL PHASES COMPLETE'):
             with self.subTest(headline=headline):
@@ -2861,7 +2861,7 @@ class UppercaseJobStatus(Case):
         variants = [
             (running_job('progress'), 'PROGRESS', 'PROGRESS'),
             (dict(queued_job('awaiting'), design_approval=dict(epoch=1, design=dict(head='MixedCaseRevision'))), 'DECISION', 'DECISION'),
-            (dict(queued_job('approved'), design_approval=dict(epoch=1, receipt=dict(epoch=1))), 'DESIGN APPROVED', 'DESIGN APPROVED'),
+            (dict(queued_job('approved'), design_approval=dict(epoch=1, receipt=dict(epoch=1))), 'APPROVED', 'APPROVED'),
             (dict(running_job('compound'), mode='MANUAL', lifecycle='open', archived=True), 'M PROGRESS ARCHIVED', 'MANUAL OPEN   PROGRESS · ARCHIVED'),
             (dict(queued_job('closed'), mode='MANUAL', lifecycle='closed', archived=True), 'M CLOSED ARCHIVED', 'MANUAL · CLOSED · ARCHIVED'),
         ]
@@ -2983,7 +2983,9 @@ class DecisionStatus(Case):
 
     def test_pending_action_inventory_and_terminal_precedence(self):
         variants = [
-            ('approval', dict(design_approval=dict(epoch=1)), 'approve-design'),
+            ('approval', dict(design_approval=dict(epoch=1, exits=[dict(label='write', command=['baton-v12', 'run', 'approval', 'j'], text='write'),
+                                                                   dict(label='approve', command=['baton-v12', 'run', 'approve', 'j', '--document', 'f'], text='approve')])),
+             'run approval'),
             ('recovery', dict(owner_decisions=[dict(kind='recovery', phase='j/implementation', state='held', failure_key='failure-1')]), 'recovery-decide'),
             ('publication', dict(owner_decisions=[dict(kind='publication', phase='j/implementation', state='held', episode=1, attempt_id='a')]), 'publication-decide'),
         ]

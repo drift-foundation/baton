@@ -337,11 +337,12 @@ def _owned(store, operations, *, prior, operands, document, exclusion,
     # store rather than remembered: `creation.job_task_of` is the Job owner's
     # own answer and it follows the retry lineage, so a retry of a retry is
     # the same read.
-    from . import creation
+    from . import creation, stage_roles
     bound = _bound(binding, project_source=creation.project_source_of(store, job_id), job_id=job_id, prior_job_id=prior_job_id,
                    work_id=work_id, document=document, reserved=job_id,
                    task=creation.job_task_of(store, prior_job_id),
-                   cap=creation.job_candidate_cap_of(store, prior_job_id))
+                   cap=creation.job_candidate_cap_of(store, prior_job_id),
+                   outputs=stage_roles.job_outputs(store, prior_job_id))
 
     # -- CUT C: the submission, and the completion that closes the intent.
     #    A refusal HERE is a refusal with effects already published, so it is
@@ -697,7 +698,7 @@ def _authorized(authorization, work_id, job_id, *, reserved=None):
 
 
 def _bound(binding, *, job_id, prior_job_id, work_id, document,
-           reserved=None, task=None, project_source=None, cap=None):
+           reserved=None, task=None, project_source=None, cap=None, outputs=None):
     """The deployment binds the fresh Job, and a worker can serve every stage.
 
     `task` IS THE TASK THIS FRESH JOB WILL BE DELIVERED, and W364834 is that
@@ -721,8 +722,9 @@ def _bound(binding, *, job_id, prior_job_id, work_id, document,
     and the producer affinity all have to agree.
     """
     entry = document["jobs"][0]
+    # 084B2d: and its stages, whose frozen records are the Run `servable_workers` judges every stage of.
     job = {"input_digest": entry["input_digest"],
-           "policy_digest": entry["policy_digest"]}
+           "policy_digest": entry["policy_digest"], "stages": entry["stages"]}
     held = binding.binding_of(job_id)
     if held is None:
         held = (binding.bind_recovery(job_id, like=prior_job_id, work_id=work_id, project_source=project_source)
@@ -743,9 +745,9 @@ def _bound(binding, *, job_id, prior_job_id, work_id, document,
             f"the Job and this operation will not quietly move it", reserved)
     serving = {}
     for stage in entry["stages"]:
-        # 07V: the candidate cap the Job was created with travels like its task.
-        workers = binding.serving(job_id, stage=dict(stage), job=dict(job),
-                                  task=task, **({} if cap is None else {"cap": cap}))
+        # 07V: the candidate cap the Job was created with travels like its task; 084B2d: and the Run's own outputs.
+        workers = binding.serving(job_id, stage=dict(stage), job=dict(job), task=task,
+                                  **({} if cap is None else {"cap": cap}), **({} if outputs is None else {"outputs": outputs}))
         if not workers:
             raise _refusing(
                 f"no configured worker can serve Job {name_value(job_id)}'s "

@@ -504,96 +504,33 @@ is no separate conversion: the new runtime's
 `NEW/baton-v12-stack instance upgrade-runtime --instance I --distro NEW`, which
 `just deploy` runs, moves a schema-10 Authority to 11 in one write transaction
 after its stopped-and-settled checks and its durable intent, and before the
-runtime swap; a rerun finishes an interrupted upgrade. A store converted from
-9 to 10 below takes the same step at step 7. There is no way back: a runtime
+runtime swap; a rerun finishes an interrupted upgrade. A store an earlier
+release converted from 9 to 10 took the same step. There is no way back: a runtime
 older than Job 015 refuses a schema-11 store, and `just deploy` refuses such a
 target as older than the instance's stores, naming a version that serves them.
 
-### Converting the stores forward (Authority 9 to 10, Job store 18 to 19)
+### No in-place store conversion (Job 084L, DEP-3a)
 
 A build serves exactly one Authority and one Job store format and refuses an
-older store, unchanged, with a message that names the converter. Stores move
-forward once, while the instance is stopped, by the new build's
-`admin authority-store` and `admin run-store` converters, Authority first: the Authority
-9-to-10 conversion derives Run history from the schema-18 Job store, so it
-refuses a Job store already converted. There is no rollback after cutover:
-once the new manager writes, the converted stores are authoritative. `I` below
-is the instance's `instance.json` and `NEW` the built one-folder runtime.
-Older steps (Job store 16-to-17, kept in
-`release-records/job-store-conversion-16-17.py`; 17-to-18; Authority 7-to-9)
-are historical and not runtime fallbacks.
+older store, unchanged, naming the supported move. This release's Job store is
+schema 20 and carries no converter from 19: its Jobs move by export, fresh
+install and load (INSTALL.md, "Move to a later release"). Stop the old
+instance with its own command, export with this release's command (`job
+export` reads the previous release's store read-only), install this release
+fresh under a new project name with the same `--team`, then load:
 
-1. Stop, with the installed build: `baton-v12-stack instance stop --instance I`.
-   Also stop external API writers, status loops and TUIs.
-2. Record the settled read, with the installed build:
-   `baton-v12-stack status --instance I --json --archive all > settled.json`.
-   The complete view is required: the default `--archive visible` and a
-   `--project` selection leave Jobs out, and convert refuses them.
-3. Authority: `NEW/baton-v12-stack admin authority-store --instance I convert --settled-status settled.json`,
-   then `... admin authority-store --instance I verify`, then `... admin authority-store --instance I cutover`.
-   The original is kept as `authority.sqlite3.schema-9`.
-4. Run (Job) store: `NEW/baton-v12-stack admin run-store --instance I convert --settled-status settled.json`.
-   This writes `jobs.sqlite3.to-19` and its record beside the store.
-5. Verify: `NEW/baton-v12-stack admin run-store --instance I verify`. The new engine
-   checks the converted file's shape, rows and rowids, receipts, indexed
-   dependency reads, admission lineage, and a status equal to `settled.json`.
-6. Cut over: `NEW/baton-v12-stack admin run-store --instance I cutover`. The
-   schema-18 file is kept as `jobs.sqlite3.schema-18` and the conversion is
-   recorded in `job-store-conversions.jsonl`.
-7. Install the runtime: `NEW/baton-v12-stack instance upgrade-runtime --instance I --distro NEW`.
-   When the worker images are unchanged, give no `--worker-images`: the old
-   build cannot read the converted stores, so nothing may depend on running it
-   again after cutover.
-8. Start: `baton-v12-stack instance start --instance I`. Never start between steps 3
-   and 6.
-9. Confirm: `baton-v12-stack status --instance I`,
-   `baton-v12-stack admin authority-store --instance I show` and
-   `baton-v12-stack admin run-store --instance I show`.
+1. `baton-v12-stack instance stop --instance I` (the old instance's command).
+2. `NEW/baton-v12-stack job export --instance I --output jobs.json`.
+3. Install this release fresh (INSTALL.md), giving the new instance `NEW_I`.
+4. `baton-v12-stack job load --instance NEW_I --input jobs.json --request-id NEW_UUID` (the new instance's command).
 
-A WAL LEFT BY A CLEAN STOP IS FOLDED, NOT REFUSED. A reader that closes after
-the manager, or a manager killed after the stop grace, can leave a nonempty
-`-wal` with committed frames. Each convert (Authority convert for both the
-Authority and the Job store it reads; Job-store convert for its store) folds
-it under the stack admission lock, after proving no supervisor is live, with a
-SQLite TRUNCATE checkpoint that must be complete (not busy, every frame
-checkpointed, WAL empty afterwards). The WAL size and digests before and the
-checkpoint result are kept in the conversion record and in
-`<store>.wal-checkpoints.jsonl`. If any process still has the store open,
-convert refuses, names it (`pid N (comm)`) and changes nothing; close it and
-rerun. A nonempty rollback `-journal` is still refused for investigation.
-
-WHO HOLDS THE STORE (Job 04V). Before folding, convert reads the kernel lock
-table, `/proc/locks`, and no other process's descriptors. The store is held if
-any process, of any uid and ROOT INCLUDED, holds or waits for a lock on the
-database, its `-wal` or its `-shm`, matched by inode and by the file's device
-or the superblock device `/proc/self/mountinfo` shows for the longest mount
-point holding it (on a btrfs subvolume the two differ and the lock table uses
-the latter). A SQLite WAL connection keeps a lock on `-shm` while it is open;
-the kernel prints major and minor in hex, and either spelling is matched. Convert then
-refuses naming each `pid N (comm)` (`unknown` when the name cannot be read)
-and what to stop, and changes nothing. If `/proc/locks` or the mount table
-cannot be read (a sandbox, Landlock) or has a line convert cannot parse, it
-refuses by name before any checkpoint or write and names the command to rerun
-on the host. Inside a container the host's holders are invisible: run
-conversion and `upgrade` on the host. A
-store without a nonempty WAL needs no fold and no holder check. The same
-applies when `upgrade` runs the conversion; its refusal names the `upgrade`
-command to rerun.
-
-Run steps 3 to 6 as the store's owner, the instance's service identity (or as
-root). The converted file is created with the source's permission bits, owner,
-group and POSIX access ACL, and `verify` and `cutover` refuse it otherwise.
-Other file attributes, such as an SELinux label, are assigned by the file
-system. If `settled.json` is replaced after convert, `verify` refuses it; take
-a fresh complete read as in step 2 and rerun convert with it. The copy is kept
-when the store is unchanged. Every Job-store `verify` run first withdraws any
-earlier pass, so after a refused or interrupted `verify`, `cutover` refuses
-until `verify` succeeds again.
-
-If any step stops, run the matching `show`. It prints the state that continues
-the upgrade; rerun that step. A partial or unverified file is never at the
-store's path, and cutover refuses it. If the store changed after conversion,
-verify and cutover refuse, and the conversion starts again from step 2.
+`upgrade` refuses such an instance in its preflight, before it drains, stops,
+snapshots or journals anything, and names these steps as exits; so do
+`admin authority-store convert` and `admin run-store convert`. The forward converters
+of earlier releases (Authority 7-to-9 and 9-to-10; Job store 16-to-17, kept in
+`release-records/job-store-conversion-16-17.py`, 17-to-18 and 18-to-19) are
+historical, each run with its own release's documentation, and are not
+runtime fallbacks.
 
 ## Per-Run execution and verification ceilings (W156162)
 

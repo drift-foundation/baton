@@ -295,7 +295,9 @@ class JournalledExecution(unittest.TestCase):
             operations.deployment = SimpleNamespace(jobs=object(), private_verifier=self.service)
             operations.pooled = SimpleNamespace(dispatch=mock.Mock(return_value=provider))
             operations._inbox_tick = lambda: None
-            with mock.patch('baton_v12.job_manager.verification_profiles.for_job', return_value=self.wanted['profile']), mock.patch('baton_v12.job_manager.design_approval.authorize_launch'):
+            # 084D1: the preflight is the delivering producer's; this stage is one (`scheduler.delivers`).
+            with mock.patch('baton_v12.job_manager.verification_profiles.for_job', return_value=self.wanted['profile']), mock.patch('baton_v12.job_manager.design_approval.authorize_launch'), \
+                    mock.patch('baton_v12.job_manager.scheduler.delivers', return_value=True):
                 for cause in ('venv-absent', 'venv-stale', 'scratch-noexec', 'tool-unavailable', 'python-incompatible', 'shebang-probe-failed'):
                     # Each failed setup owns a distinct operation, never a retry.
                     self.wanted['identity']['operation'] = prefix + '-' + cause
@@ -326,10 +328,79 @@ class JournalledExecution(unittest.TestCase):
             ready = original(wanted)
             self.allowed = False
             return ready
-        with mock.patch.object(self.service, 'preflight', side_effect=cancel_after), mock.patch('baton_v12.job_manager.verification_profiles.for_job', return_value=self.wanted['profile']), mock.patch('baton_v12.job_manager.design_approval.authorize_launch'):
+        with mock.patch.object(self.service, 'preflight', side_effect=cancel_after), mock.patch('baton_v12.job_manager.verification_profiles.for_job', return_value=self.wanted['profile']), mock.patch('baton_v12.job_manager.design_approval.authorize_launch'), \
+                mock.patch('baton_v12.job_manager.scheduler.delivers', return_value=True):
             with self.assertRaises(ContractRefusal):
                 operations.dispatch({'kind': 'implementation', 'job_id': 'job', 'attempt_id': 'attempt'}, {})
         operations.pooled.dispatch.assert_not_called()
+
+    def dispatching(self):
+        """084D1: a bare serving object over this service, its pooled dispatch counted."""
+        from tools.stage_execution import StageExecution
+        from unittest import mock
+        from types import SimpleNamespace
+        operations = object.__new__(StageExecution)
+        operations.deployment = SimpleNamespace(jobs=object(), private_verifier=self.service)
+        operations.pooled = SimpleNamespace(dispatch=mock.Mock(return_value='dispatched'))
+        operations._inbox_tick = lambda: None
+        return operations
+
+    def test_084D1_only_the_delivering_producer_takes_the_verifier_preflight_whatever_its_key(self):
+        # DESIGN "Execution" (proposal 2.3): an INTERMEDIATE producer's checkpoint takes no verification gate, so its
+        # dispatch runs no verifier preflight -- no profile is asked, no base is prepared -- and its ending carries no
+        # gate evidence (`private_verifier.require_candidate` answers None without a preflight). The DELIVERING
+        # producer runs today's preflight, whatever its key. Decided by `scheduler.delivers` (the Job's frozen
+        # records), never by the key `implementation`.
+        from unittest import mock
+        self._base()
+        operations = self.dispatching()
+        cases = ((dict(kind='implementation', job_id='job', attempt_id='attempt'), False),
+                 (dict(kind='explore', job_id='job', attempt_id='attempt'), False),
+                 (dict(kind='build', job_id='job', attempt_id='attempt'), True))
+        for stage, delivers in cases:
+            with self.subTest(stage=stage['kind'], delivers=delivers):
+                operations.pooled.dispatch.reset_mock()
+                with mock.patch('baton_v12.job_manager.verification_profiles.for_job', return_value=self.wanted['profile']) as asked, \
+                        mock.patch('baton_v12.job_manager.design_approval.authorize_launch') as fence, \
+                        mock.patch('baton_v12.job_manager.scheduler.delivers', return_value=delivers), \
+                        mock.patch.object(self.service, 'preflight', side_effect=AssertionError('no preflight')) as preflight:
+                    if delivers:
+                        with self.assertRaisesRegex(AssertionError, 'no preflight'):
+                            operations.dispatch(stage, {})
+                        operations.pooled.dispatch.assert_not_called()
+                        asked.assert_called_once_with(operations.deployment.jobs, 'job')
+                    else:
+                        self.assertEqual(operations.dispatch(stage, {}), 'dispatched')
+                        asked.assert_not_called()
+                        preflight.assert_not_called()
+                        operations.pooled.dispatch.assert_called_once_with(stage, {})
+                    # THE APPROVAL FENCE HOLDS EVERY STAGE'S DISPATCH, delivering or not.
+                    self.assertEqual(fence.call_count, 1)
+
+    def test_084D1_the_approval_fence_holds_every_stage_at_dispatch(self):
+        # A stage after an approval -- a review, an intermediate producer -- is refused at dispatch when the owner's
+        # approval does not cover it, before the pooled dispatch publishes its command. Integration has no approval.
+        from unittest import mock
+        operations = self.dispatching()
+        refusal = ContractRefusal('refused', 'precondition', 'the approved continuation is not open yet')
+        for kind in ('review', 'explore'):
+            with self.subTest(kind=kind), mock.patch('baton_v12.job_manager.design_approval.authorize_launch', side_effect=refusal), \
+                    mock.patch('baton_v12.job_manager.scheduler.delivers', return_value=False):
+                with self.assertRaisesRegex(ContractRefusal, 'not open yet'):
+                    operations.dispatch(dict(kind=kind, job_id='job', attempt_id='attempt'), {})
+                operations.pooled.dispatch.assert_not_called()
+        # Review r1 (C-c): the integration OPERATION is read from the frozen record, never the key -- a team's
+        # producer keyed `integration` is an ordinary producer and is fenced. 09H: the double store holds the Job
+        # (084B2d `stage_roles.holds`), so the frozen record decides.
+        from baton_v12.job_manager import stage_roles
+        producer = {'key': 'integration', 'name': 'Integration', 'role': 'integration', 'kind': stage_roles.PRODUCE, 'depends_on': ()}
+        for record, fenced in ((stage_roles.key_stage('integration'), 0), (producer, 1)):
+            with self.subTest(record=record['kind']), mock.patch('baton_v12.job_manager.design_approval.authorize_launch') as fence, \
+                    mock.patch('baton_v12.job_manager.scheduler.stage_record', return_value=record), \
+                    mock.patch('baton_v12.job_manager.stage_roles.holds', return_value=True), \
+                    mock.patch('baton_v12.job_manager.scheduler.delivers', return_value=False):
+                self.assertEqual(operations.dispatch(dict(kind='integration', job_id='job', attempt_id='attempt'), {}), 'dispatched')
+                self.assertEqual(fence.call_count, fenced)
 
 
     def test_coding_rechecks_current_authority_and_exact_readiness(self):

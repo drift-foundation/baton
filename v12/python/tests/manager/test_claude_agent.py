@@ -5904,3 +5904,52 @@ class ALaunchNamesAnyTemplateStage(unittest.TestCase):
             with self.subTest(stage_kind=stage_kind, phases=phases), \
                     self.assertRaises(baton_worker.WorkerFault):
                 self.execution(stage_kind=stage_kind, phases=phases)
+
+
+class TheOwnerApprovalReceiptFollowsTheTask(unittest.TestCase):
+    """084E1 (DESIGN SCH-2n amendment): the continued stage's worker receives the owner approval receipt after the
+    Job's task -- the approved stage, its checkpoint (a verdict only after a review), the approved assignment with its
+    tier, provider and model@level -- and runs the assignment's verification. A receipt in the former design-only
+    shape, or naming another Job, is refused."""
+
+    TASK = {"instructions": "Do the Job.", "verification": ["true"]}
+
+    def receipt(self, **assignment):
+        return {"job_id": "run-1", "stage": {"key": "design", "name": "Design", "kind": "produce"},
+                "design": {"checkpoint_id": "checkpoint-1", "head": "a" * 40},
+                "assignment": dict({"stage": "implementation", "role": "implementation", "tier": 1, "worker": "worker-a",
+                                    "provider": "claude", "model": "model-a@medium", "scope": {"work": ["src"], "tests": ["tests"]},
+                                    "verification": ["python3", "-m", "unittest"]}, **assignment),
+                "rulings": []}
+
+    def test_the_receipt_follows_the_task_and_its_verification_runs(self):
+        from baton_v12.job_manager import design_approval
+        from baton_v12.provider_policy import assignment
+        self.assertIs(design_approval.ASSIGNMENT, assignment.APPROVAL_ASSIGNMENT)
+        self.assertEqual(claude_agent.APPROVAL_ASSIGNMENT, design_approval.ASSIGNMENT)
+        self.assertIs(claude_agent._approved_task(self.TASK, None), self.TASK)
+        task = claude_agent._approved_task(self.TASK, {"job_id": "run-1", "design_approval": self.receipt()})
+        self.assertTrue(task["instructions"].startswith("Do the Job.\n\nOwner approval: the owner approved stage design (Design)."))
+        # Said as the approved continuation, never as the reading worker's own selection (a later reviewer reads it too).
+        self.assertIn("The approved continuation (the next assignment after that approval; your own stage and selection "
+                      "are the ones this assignment context names): stage implementation, role implementation, tier 1, "
+                      "worker worker-a, provider claude, model model-a@medium.", task["instructions"])
+        self.assertNotIn("This assignment", task["instructions"])
+        self.assertNotIn("and verdict", task["instructions"])
+        self.assertEqual(task["verification"], ["python3", "-m", "unittest"])
+        # Review r2 C-e: a Job submitted directly with no task of its own binds no verification or scope; its
+        # delivery's installed ones apply, unchanged.
+        direct = claude_agent._approved_task(self.TASK, {"job_id": "run-1", "design_approval": self.receipt(verification=None, scope=None)})
+        self.assertEqual(direct["verification"], self.TASK["verification"])
+        self.assertIn("Selected work and test scope: the delivery's installed scope", direct["instructions"])
+        unmapped = claude_agent._approved_task(self.TASK, {"job_id": "run-1", "design_approval": self.receipt(model=None)})
+        self.assertIn("model its worker's own composed selection", unmapped["instructions"])
+
+    def test_a_foreign_or_former_receipt_is_refused(self):
+        former = self.receipt()
+        former["assignment"] = {"statement": "Implement.", "scope": {"work": [], "tests": []}, "verification": ["true"]}
+        for context in ({"job_id": "run-2", "design_approval": self.receipt()},
+                        {"job_id": "run-1", "design_approval": former},
+                        {"job_id": "run-1", "design_approval": self.receipt(verification=[])}):
+            with self.subTest(context=context), self.assertRaises(TaskRefusal):
+                claude_agent._approved_task(self.TASK, context)

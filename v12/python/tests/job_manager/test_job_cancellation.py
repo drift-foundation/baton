@@ -583,7 +583,8 @@ class TheWriteSideFences(CancellationCase):
             stage("review", depends_on=[{"job_id": "job-a",
                                          "kind": "implementation"}])])]))
         self.cancel()
-        proved = {"verdict_id": "verdict-1", "attachment_id": "attach-1"}
+        # The proved verdict names the review that rejected it (084D1: `advance_correction` reopens that pair).
+        proved = {"verdict_id": "verdict-1", "attachment_id": "attach-1", "review_result": {"attempt_id": "review-attempt-1"}}
         with mock.patch.object(episodes, "_proved_verdict",
                                return_value=proved), \
                 mock.patch.object(episodes, "_corrected_line"), \

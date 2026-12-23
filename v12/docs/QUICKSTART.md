@@ -497,31 +497,44 @@ a new selection requires the expected current assignment. Preview and status
 open existing stores read-only, with no migration or writable fallback. Preview
 may inspect the exact runtime; status reads only durable settlement records.
 
-### Continue a reviewed design on its original Job
+### Approve a stage marked for owner approval
 
-At creation, explicitly select `--template baton.v12.job-template.design-code/1`.
-The first implementation writes the design; independent acceptance shows
-**Awaiting design approval**. Existing `implementation-review/1` through `/4`
-keep their existing behavior. MANUAL phases remain owner-selected separately.
+A template stage may carry `"approval": "owner"` (DESIGN SCH-2n): the built-in
+`design-code/1` and `design-code/2` mark their design review, a team template
+any one stage but the last. After that stage succeeds the Run shows
+**Awaiting owner approval: NAME** on its own decision line. Existing
+`implementation-review/1` through `/4` keep their existing behavior. MANUAL
+phases remain owner-selected separately.
 
-Write an implementation assignment JSON file with `statement`, `scope` (separate
-`work` and `tests` path lists), and `verification` (the command argv). Inspect the
-complete approval operands before approving:
+Write the approval document, read it, and approve exactly it:
 
 ```sh
-baton-v12-stack run design-proposal JOB_UUID --instance /absolute/instance/instance.json \
-  --document implementation.json > approval.json
-baton-v12-stack run approve-design JOB_UUID --instance /absolute/instance/instance.json \
+baton-v12-stack run approval RUN_UUID --instance /absolute/instance/instance.json > approval.json
+baton-v12-stack run approve RUN_UUID --instance /absolute/instance/instance.json \
   --document approval.json
 ```
 
-Use the installation's authenticated owner account. The receipt binds the Job,
-original Work, exact design checkpoint/head/tree and independent accepted verdict,
-implementation assignment, verification and active ruling IDs/content hashes.
-Approval only commits the receipt and pending continuation; it starts no worker.
-The serving manager (including after restart) starts the code continuation once.
-The code worker receives the retained design, approved assignment and frozen
-rulings. Code has its own independent review and correction cycle.
+Use the installation's authenticated owner account. The document, and the
+receipt, bind the Run and its Job, the approved stage, its exact checkpoint
+(id, head and tree; after a review also its accepted verdict), the next
+assignment (stage key, role, tier, the worker its slot is bound to, that
+worker's provider and `model@level`, work and test scope, verification), the
+active ruling IDs and content hashes and the epoch. A change to anything the
+document binds after `run approval` (a ruling, the checkpoint, or the next
+assignment: its worker, tier, provider or `model@level`) makes it stale: `run
+approve` refuses it, and `run approval` writes the current one. A pool change
+that leaves the bound assignment as it was does not. A producer that stopped at
+a question is answered by its review first; the approval follows its completed
+checkpoint.
+Approval commits the receipt and the pending continuation, and binds the next
+stage's slot to that worker when none was bound; it starts no worker. If the
+attempt reserved for the next stage would run anything other than the approved
+assignment, its launch is refused, the approval epoch advances, and the
+refusal names `run approval` and `run approve` to approve what now runs.
+The serving manager (including after restart) starts the next stage once. Its
+worker receives the receipt after the Job's task. The code has its own
+independent review and correction cycle. The former design-only verbs are
+refused, naming these commands.
 
 Retain `approval.json` for retries. Exact retries return the original receipt,
 even after its epoch becomes historical; they never restore eligibility. Changed

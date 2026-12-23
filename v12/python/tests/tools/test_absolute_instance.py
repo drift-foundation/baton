@@ -320,9 +320,9 @@ class AbsoluteInstance(unittest.TestCase):
             'job record cite', 'job record verify', 'attempt logs locators', 'attempt logs read', 'attempt logs follow',
             'view', 'admin writer-preflight', 'run credential-recovery-withdraw', 'run review-uncertainty-items',
             'scheduler serve', 'admin recovery-check', 'attempt diagnostics']))
-        self.assertEqual(len(checked), 131)  # 07D: + job end-host-run; 07H: + job complete-run; 07Y: + pool set-verification; 06C: + job export, job load; 07V: + pool set-candidate-cap; 084: + pool set-tier, template add, template check, template list, template show
+        self.assertEqual(len(checked), 134)  # 14.5: + pool set-resources, pool models, job rounds; 07D: + job end-host-run; 07H: + job complete-run; 07Y: + pool set-verification; 06C: + job export, job load; 07V: + pool set-candidate-cap; 084: + pool set-tier, template add, template check, template list, template show
         for must in ('account list', 'pool check', 'job status', 'status', 'instance start', 'admin run-store show', 'job end-host-run',
-                     'pool set-verification'):
+                     'pool set-verification', 'job rounds'):
             self.assertIn(must, checked)
 
     def test_a_template_and_a_dash_value_exit_parse_whole(self):

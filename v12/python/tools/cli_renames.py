@@ -251,10 +251,19 @@ _RUN = (
              "tools.start_withdrawal:main", ()),
     _run_row(("manager", "reassign-worker"), ("run", "reassign-worker"), "Reassign a Run role to an eligible configured worker.",
              "tools.worker_assignment:main", ()),
-    _run_row(("manager", "design-proposal"), ("run", "design-proposal"), "Read the Run's retained design proposal.",
-             "tools.design_approval_command:main", ("design-proposal",)),
-    _run_row(("manager", "approve-design"), ("run", "approve-design"), "Approve the exact retained design.",
-             "tools.design_approval_command:main", ("approve-design",)),
+    # 084E1 (DESIGN SCH-2n amendment, owner 2026-12-20): the owner approval of any stage a template marks
+    # `"approval": "owner"`. `run approval R` writes the approval document; `run approve R --document FILE` approves
+    # exactly it. The design-only verbs are refused naming these (the former `--document` was the proposed
+    # assignment, which the approval document now carries itself).
+    Rename(("manager", "design-proposal"), ("run", "approval"),
+           "Write the Run's owner approval document: the approved stage's checkpoint, the next assignment and the rulings.",
+           "tools.design_approval_command:main", _words("approval"), "R", "--job", (("--document", None),)),
+    _run_row(("manager", "approve-design"), ("run", "approve"),
+             "Approve exactly the approval document `run approval R` wrote (--document FILE).",
+             "tools.design_approval_command:main", ("approve",)),
+    Rename(("run", "design-proposal"), ("run", "approval"), None, "tools.design_approval_command:main",
+           _words("approval"), None, None, (("--document", None),)),
+    Rename(("run", "approve-design"), ("run", "approve"), None, "tools.design_approval_command:main", _words("approve")),
     _run_row(("manager", "recover-answered"), ("run", "recover-answered"), "Recover the exact retained answered attempt.",
              "tools.recover_answered:main", ()),
     _run_row(("manager", "thread", "read"), ("run", "thread", "read"), "Read the Run's conversation, live or stopped.",

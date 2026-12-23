@@ -109,10 +109,10 @@ class AVerdictIsShownOnlyForItsOwnAttemptAndCandidate(unittest.TestCase):
         class Reads:
             def review_verdict(self, *, attempt_id, generation):
                 return {"attempt_id": attempt_id, "generation": generation}
-        published = projection._with_review_verdict(_document(stage), Reads())
+        published = projection._with_review_verdict(_document(stage), Reads(), True)
         self.assertEqual(published["review_verdict"], {"attempt_id": "review-attempt-1", "generation": 1})
-        self.assertNotIn("review_verdict", projection._with_review_verdict(_document(implementation), Reads()))
-        self.assertNotIn("review_verdict", projection._with_review_verdict(_document(stage), Unobserved()))
+        self.assertNotIn("review_verdict", projection._with_review_verdict(_document(implementation), Reads(), False))
+        self.assertNotIn("review_verdict", projection._with_review_verdict(_document(stage), Unobserved(), True))
         self.store = ControlStore.open(self.cycles.control_path, incarnation="manager-1", clock=lambda: cycles.NOW)
         self.cycles.store = self.store
 

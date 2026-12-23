@@ -210,13 +210,18 @@ class ItMIGRATESNothing(ReadOnlyCase):
 
     def test_the_ORDINARY_opener_refuses_it_unchanged_too(self):
         """Owner policy 2026-12-03: no opener migrates. The writable opener
-        refuses the same store, unchanged, and says what the converter requires."""
+        refuses the same store, unchanged, and says what the converter requires.
+        09I: Job 084L (DESIGN SCH-1c/DEP-3a, owner 2026-12-21) left this build no
+        converter; the refusal names the move by export, fresh install and load,
+        after the installing release converts it to the format this one exports."""
+        from baton_v12.job_manager.store import EXPORT_READABLE
         self.write_schema_1()
         before = self.bytes_of()
         with self.assertRaises(ContractRefusal) as raised:
             self.store()
-        self.assertIn("Its converter requires schema 18. Use the documented forward "
-                      "conversion for your source version.", str(raised.exception))
+        self.assertIn("carries no converter from it", str(raised.exception))
+        self.assertIn("Its Jobs move by export, fresh install and load; first convert it to schema "
+                      f"{EXPORT_READABLE[0]} with the release that installed it.", str(raised.exception))
         self.assertEqual(self.bytes_of(), before)
 
     def test_a_FUTURE_schema_store_is_refused(self):

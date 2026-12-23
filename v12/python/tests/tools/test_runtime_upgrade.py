@@ -1107,10 +1107,13 @@ class AWorkerWithNoRoleIsUpgradedInPlace(unittest.TestCase):
                    self.record("qa", "critic", "review", ["draft"]))
         stages = self.frozen(records, ("research", "draft", "qa", "integration"))
         self.assertFalse(any(one["approval_gated"] for one in stages))
-        updates = self.replaced(stages, [self.worker("any-a", None), self.worker("rev-a", "review")])
+        # 084L (DESIGN SCH-1c, owner 2026-12-21, superseding "a configured role serves its own role's stages"): a
+        # worker configured `review` serves every template stage too; an operation worker (integration) serves none.
+        updates = self.replaced(stages, [self.worker("any-a", None), self.worker("rev-a", "review"),
+                                         self.worker("int-a", "integration")])
         self.assertEqual(sorted(updates), ["job-a/draft", "job-a/qa", "job-a/research"])
-        self.assertEqual(updates["job-a/research"]["worker_id"], "any-a")
-        self.assertEqual(updates["job-a/qa"]["worker_id"], "any-a", "a configured role serves its own role's stages")
+        self.assertEqual(updates["job-a/research"]["worker_ids"], ["any-a", "rev-a"])
+        self.assertEqual(updates["job-a/qa"]["worker_ids"], ["any-a", "rev-a"], "a configured role serves every stage")
 
     def test_approval_membership_comes_from_the_jobs_own_approval_review(self):
         """Review r1 item 10: a `design` producer of a template with no approval is not gated; design-code/2's
@@ -1122,11 +1125,13 @@ class AWorkerWithNoRoleIsUpgradedInPlace(unittest.TestCase):
         gated = self.frozen(stage_roles.template_stages(templates.DESIGN_CODE_2),
                             ("design", "design-review", "implementation", "review"))
         self.assertEqual([one["approval_gated"] for one in gated], [True, True, False, False])
-        updates = self.replaced(gated, [self.worker("any-a", None), self.worker("rev-a", "review")])
+        # 084L (SCH-1c): a `review` worker would serve every stage here, so the second worker is an operation's,
+        # which serves none, leaving one serving worker: only the gated pair records it as membership.
+        updates = self.replaced(gated, [self.worker("any-a", None), self.worker("int-a", "integration")])
         self.assertEqual(updates["job-a/design"]["worker_ids"], ["any-a"], "an approval-gated stage keeps membership")
-        self.assertEqual(updates["job-a/design-review"]["worker_ids"], ["any-a", "rev-a"])
+        self.assertEqual(updates["job-a/design-review"]["worker_ids"], ["any-a"])
         self.assertEqual(updates["job-a/implementation"]["worker_id"], "any-a")
-        self.assertEqual(updates["job-a/review"]["worker_ids"], ["any-a", "rev-a"])
+        self.assertEqual(updates["job-a/review"]["worker_id"], "any-a")
 
     def test_an_approval_on_a_producer_gates_it(self):
         """Review r2 item 10: Drift's `design` producer carries `approval: owner` itself, so its reservation keeps

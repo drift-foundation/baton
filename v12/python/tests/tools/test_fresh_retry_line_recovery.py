@@ -43,7 +43,7 @@ from tools import stage_execution
 from tests.tools.test_stage_execution import ServingCase
 
 
-class TheReleasedLineCase(ServingCase):
+class TheReleasedLineCase(fixtures.PoolComposedWorkers, ServingCase):
     """The parent's own fixture, asked about the line it leaves behind.
 
     THE HELPERS ARE BORROWED AND THE CASES ARE NOT: subclassing the parent's

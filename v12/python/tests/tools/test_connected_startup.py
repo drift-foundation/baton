@@ -527,9 +527,12 @@ class TheInitialRoutineStartIsMeasured(ConnectedStartupCase):
         self.assertEqual(row[0]["state"], "created")
         self.assertTrue(
             held["created"]["source"]["input_digest"].startswith("sha256:"))
+        # 09H: any worker serves any stage (084L5; 084B2d judges every stage
+        # over the Run's frozen records), so each lane lists every eligible
+        # worker of the pool.
         self.assertEqual(held["created"]["servable"],
-                         {"implementation": ["impl-a"],
-                          "review": ["review-a"]})
+                         {"implementation": ["impl-a", "review-a"],
+                          "review": ["impl-a", "review-a"]})
 
     def test_the_measured_path_required_no_authored_procedure(self):
         """OBS-0's OTHER HALF: no script, no test, no packet.

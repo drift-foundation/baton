@@ -622,6 +622,34 @@ class HostComposition(unittest.TestCase):
             self.service.custody.prepare_base(stage, {}, wanted['profile'])
         self.assertEqual(len(self.created), 1)
 
+    def test_084D1_an_intermediate_producer_is_given_no_verification_context(self):
+        # DESIGN "Execution": an intermediate checkpoint takes no verification gate. The manager never runs the base
+        # preflight for one (`StageExecution._verification_preflight` asks `scheduler.delivers`); defensively, a
+        # preflight whose producer was journalled an intermediate assignment refuses its context before any source
+        # is prepared. The delivering producer's preflight is unchanged.
+        from tests.verification_profiles import modern
+        from baton_v12 import verification_context
+        from baton_v12.job_manager import native_handoffs
+        wanted = modern(copy.deepcopy(self.admission['request']), preflight=True)
+        wanted['identity'].update(attempt='base-verifier', operation='base-operation', job='job', producer_attempt='coding-attempt')
+        admitted = copy.deepcopy(self.admission)
+        wanted['source']['context_digest'] = digest(json.loads(admitted['task_bytes'])['verification_context'])
+        admitted['request'] = wanted
+        class Admission:
+            def preflight(inner, stage, job, profile):
+                return copy.deepcopy(admitted)
+        self.service.custody.source.admission_for = Admission()
+        stage = dict(key='research', name='Research', role='research', kind='produce', instructions=None,
+                     produces=[dict(output='proposal', max_bytes=1 << 20)], tier=None, provider='claude',
+                     model='claude-test-model', level='high', reported_identity='claude-test-model', checkpoint='intermediate')
+        native_handoffs.record_delivery(self.control, attempt_id='coding-attempt',
+                                        document=dict(schema=native_handoffs.CONTEXT_SCHEMA, role='implementation', job_id='job', stage=stage))
+        with self.assertRaises(verification_context.ContextRefusal) as refused:
+            self.service.custody.prepare_base({'attempt_id': 'coding-attempt', 'job_id': 'job'}, {}, wanted['profile'])
+        self.assertEqual(refused.exception.detail, 'stage.checkpoint')
+        self.assertEqual(self.created, [])
+        self.assertEqual(self.execs, [])
+
     def test_candidate_metadata_is_measured_and_missing_or_linked_inputs_refuse(self):
         from tests.verification_profiles import modern
         from tools.private_verifier_source import GitSource

@@ -216,10 +216,7 @@ def handoff_capable(store, job_id):
     """
     from . import creation
 
-    created = creation.created_job_of(store, job_id)
-    if created is None:
-        return False
-    return role_contract.is_handoff_capable(created["template_version"])
+    return creation.job_handoff_capable(store, job_id)
 
 
 def pending_answer_destination(store, stage):
@@ -263,9 +260,21 @@ def pending_answer_destination(store, stage):
 def is_review_stage(store, job_id, key):
     """084B3: THE ONE PREDICATE routing, eligibility and answer recording ask -- whether JOB_ID's stage KEY is a
     review, by the Job's frozen stage records (`stage_roles`), never by a fixed key or role word."""
+    return review_roles(store, job_id, key)["review_stage"]
+
+
+def review_roles(store, job_id, key):
+    """084B2c (review r2 3/4): `{stage_kind, review_stage, delivery_review}` of JOB_ID's stage KEY from ONE read of the
+    Job's frozen stage records: its frozen kind (`produce`, `review`; None for an operation), whether it is a review
+    (`is_review_stage`) and whether it is the Job's delivery review (`stage_roles.delivery_review`) -- by their kinds,
+    never a key's spelling."""
     from . import stage_roles
-    record = stage_roles.stage_of(stage_roles.job_stages(store, job_id), key)
-    return record is not None and stage_roles.is_review(record)
+    records = stage_roles.job_stages(store, job_id)
+    record = stage_roles.stage_of(records, key)
+    delivery = stage_roles.delivery_review(records)
+    return {"stage_kind": None if record is None else record["kind"],
+            "review_stage": record is not None and stage_roles.is_review(record),
+            "delivery_review": record is not None and delivery is not None and delivery["key"] == key}
 
 
 def template_of(store, job_id):
@@ -632,7 +641,8 @@ def record_yield(store, *, stage_id, episode, attempt_id, kind, message_id,
                 category="integrity", code="schema")
     stage = _stage_row(store, stage_id)
     version = template_of(store, stage["job_id"])
-    if version is None or not role_contract.is_handoff_capable(version):
+    from . import creation
+    if version is None or not creation.job_handoff_capable(store, stage["job_id"]):
         _refuse(f"Job {name_value(stage['job_id'])} resolved template "
                 f"{name_value(version)}, which is not handoff-capable; a "
                 f"yield is not recorded against an admitted version that has "
@@ -1238,23 +1248,14 @@ STAGE_MEMBERS, CHECKPOINTS = assignment.STAGE_MEMBERS, assignment.CHECKPOINTS
 INTERMEDIATE, DELIVERING = assignment.INTERMEDIATE, assignment.DELIVERING
 
 
-def _produces(record, outputs):
-    """The outputs a stage writes, `[{output, max_bytes}]` in the served order: those of the Run's frozen output
-    declaration -- OUTPUTS, the output descriptors of the input manifest the attempt is served, with the candidate
-    cap the Job was created with (07V) -- that its kind writes (`role_contract.KIND_OUTPUTS`). Every assignment of the
-    Run is served that one manifest, so the Job input identity is unchanged."""
-    written = role_contract.KIND_OUTPUTS[record["kind"]]
-    return [{"output": one["name"], "max_bytes": one["constraints"]["max_bytes"]} for one in outputs
-            if one["name"] in written]
-
-
 def assignment_stage(store, *, job_id, stage_key, outputs, selection=None):
     """THE `stage` MEMBER one attempt of JOB_ID's stage STAGE_KEY is delivered, or `None` when STAGE_KEY is no
     template stage of the Job (an operation: publication, integration, research).
 
     Read from the Job's frozen stage records (`stage_roles.job_stages`) and nothing else: `key`, `name`, `role`,
-    `kind`, the frozen `instructions` (`None` when the template states none); `produces` is OUTPUTS, the served input
-    manifest's output descriptors, narrowed to what the kind writes (`_produces`). `checkpoint` is
+    `kind`, the frozen `instructions` (`None` when the template states none); `produces` is the stage's own frozen
+    output limits, else (a record freezing none) OUTPUTS, the served input manifest's output descriptors, narrowed to
+    what the kind writes (`stage_roles.stage_outputs`; 084B2d: the stage's limit governs, never the worker's). `checkpoint` is
     `delivering` for the producer the delivery review consumes, `intermediate` for every other producer, `None` for
     a review. SELECTION is the provider selection the assignment runs: 084T, the frozen tier map's entry with the
     `tier` it runs at (`cost_tier.assigned_selection`), else -- no tier map applied -- the worker's own, and `tier` is
@@ -1272,7 +1273,7 @@ def assignment_stage(store, *, job_id, stage_key, outputs, selection=None):
         checkpoint = DELIVERING if delivering is not None and delivering["key"] == record["key"] else INTERMEDIATE
     return assignment.check_stage({"key": record["key"], "name": record["name"], "role": record["role"],
                                    "kind": record["kind"],
-            "instructions": record.get("instructions"), "produces": _produces(record, outputs),
+            "instructions": record.get("instructions"), "produces": stage_roles.stage_outputs(record, outputs),
             "tier": selection.get("tier", record.get("tier")), "provider": selection.get("provider"),
             "model": selection.get("requested_model"), "level": selection.get("reasoning_level"),
             "reported_identity": selection.get("reported_identity"), "checkpoint": checkpoint})

@@ -238,8 +238,9 @@ class PublishingBinding(checkpoint1.FakeBinding):
 
     derive = None
 
-    def serving(self, job_id, *, stage, job, task=None):
+    def serving(self, job_id, *, stage, job, task=None, cap=None, outputs=None):
         self.asked.append((job_id, dict(stage)))
+        self.outputs.append(outputs)
         if not self.serves:
             return []
         # WORKER IDENTITIES, which is what the shipped
@@ -4138,6 +4139,11 @@ class OneInstalledPublisherServesRecoveriesOnTwoWorks(_InstalledFixture):
         from tools import bootstrap, instance, pool
 
         super().setUp()
+        # 084B2e: THE POOL'S WORKERS ARE COMPOSED AS A REAL POOL COMPOSES THEM FOR `/4` (`fixtures.pool_composed`), so
+        # a worker's installed identity is the one its failed Job was created and is recovered under.
+        from tests.job_manager.fixtures import pool_composed
+        self.config["input_manifest"] = pool_composed(self.config["input_manifest"],
+                                                     role_contract.PROPOSAL100M_TEMPLATE)
         if WORKER not in sys.path:
             sys.path.insert(0, WORKER)
             self.addCleanup(sys.path.remove, WORKER)
@@ -4588,10 +4594,11 @@ class OneInstalledPublisherServesRecoveriesOnTwoWorks(_InstalledFixture):
             for name, value in held:
                 setattr(baton_worker, name, value)
 
-    def both_admitted(self):
+    def both_admitted(self, held=None):
         """Decide both, admit both (reserved and stopped at the held
-        assignments), let the serving manager end them, admit both again."""
-        held = self.ports()
+        assignments), let the serving manager end them, admit both again --
+        through HELD, the ports (`ports`, a case's recorder over them)."""
+        held = self.ports() if held is None else held
         first, second = {}, {}
         for failed in self.failed.values():
             self.decided(failed, held)
@@ -4916,6 +4923,36 @@ class OneInstalledPublisherServesRecoveriesOnTwoWorks(_InstalledFixture):
                 self.assertEqual(second[name]["binding"]["serving"],
                                  {"publication": ["publisher"],
                                   "review": [reviewer]})
+
+    def test_084B2e_a_recovery_is_admitted_and_served_under_its_original_runs_outputs(self):
+        """084B2e (084B2d r1 EDGE): THE ORIGINAL RUN'S OUTPUTS TRAVEL INTO ITS RECOVERY. The admission asks the shipped
+        binding for every stage under the failed Job's frozen output declaration (`stage_roles.job_outputs`, its `/4`
+        file's: the 100 MiB candidate), which is the recovery's own (it freezes none of its own), and the dispatch reader serves the
+        recovery that same declaration (`single_worker.job_task_reader`), so admission and dispatch agree."""
+        from baton_v12.job_manager import stage_roles
+
+        held = self.ports()
+        serving = held["binding"].serving
+        asked = []
+
+        def recorded(job_id, **given):
+            asked.append((job_id, given["stage"]["kind"], given.get("outputs")))
+            return serving(job_id, **given)
+
+        held["binding"].serving = recorded
+        _, _, _, second = self.both_admitted(held)
+        reader = single_worker.job_task_reader(self.jobs)
+        for name, failed in self.failed.items():
+            with self.subTest(recovery=name):
+                self.assertEqual(second[name]["state"], "admitted", second[name])
+                recovery = publication_recovery.recovery_job_id(failed["decision"])
+                original = stage_roles.job_outputs(self.jobs, failed["job_id"])
+                self.assertEqual(role_contract.candidate_cap(original), role_contract.MAX_PROPOSAL_BYTES)
+                # (r2 3) and the recovery's own Run outputs ARE the original's, the one reader reassignment asks.
+                self.assertEqual(stage_roles.job_outputs(self.jobs, recovery), original)
+                stages = {kind: outputs for job_id, kind, outputs in asked if job_id == recovery}
+                self.assertEqual(stages, {documents.PUBLICATION_STAGE: original, "review": original})
+                self.assertEqual(reader.outputs(recovery), original)
 
     def test_a_cancelled_recovery_is_stopped_and_settled_through_the_pool(self):
         """CANCELLATION IN FLIGHT, in the pooled composition. The pool routes
@@ -6175,6 +6212,8 @@ class TheConnectedRecoveryFromARealPooledProducer(
             "--task", "connected-a",
             "--statement", "Deliver the connected slice.",
             "--acceptance", "The harness passes.",
+            # 084B2b: no default template; this Job is the one the former default created.
+            "--template", "implementation-review/1",
             "--work-scope", "harness.py", clocked=False)
         self.assertEqual(code, 0, answer)
         return answer["job_id"]
@@ -7380,10 +7419,13 @@ class TheConnectedRecoveryFromARealPooledProducer(
         self.assertTrue(answer["admitted"], answer)
         admission = answer["admission"]
         recovery = admission["job_id"]
-        # BOTH STAGES ARE SERVABLE, the review by the ORDINARY reviewer.
+        # BOTH STAGES ARE SERVABLE. 084L (DESIGN SCH-1c, owner 2026-12-21): a
+        # configured role restricts no template stage, so the producer's
+        # worker can serve the review too; separation still allocates the
+        # review to the ORDINARY reviewer (below).
         self.assertEqual(admission["binding"]["serving"],
                          {"publication": ["publisher"],
-                          "review": ["review-a"]})
+                          "review": ["impl-a", "review-a"]})
         self.assertEqual(
             submission.job_of(self.jobs, recovery)["input_digest"],
             original["input_digest"])

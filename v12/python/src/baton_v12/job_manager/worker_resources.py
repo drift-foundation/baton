@@ -1,13 +1,9 @@
 """CPU and RAM caps, independent of invocation time and RAM-plus-swap."""
 from ..contracts import ContractRefusal
 from ..worker_manager import boundaries
-
-MEMBERS = ("cpu_millis", "memory_bytes")
-DEFAULT = {"cpu_millis": 2000, "memory_bytes": 4 * 1024**3}
-LEGACY = {"cpu_millis": 2000, "memory_bytes": 2 * 1024**3}
-# Frozen fallback for admissions whose stage predates explicit profile bounds.
-# Future default changes add a generation; never edit this historical entry.
-GENERATION_3 = dict(DEFAULT)
+# 09H: the cap arithmetic lives once in the dependency-free `worker_caps` (08V: the status readers import no manager).
+from ..worker_caps import DEFAULT, GENERATION_3, LEGACY, MEMBERS, admitted, defaults, text  # noqa: F401
+from ..worker_caps import invalid, over_defaults, phase_request as _phase_request
 # 084C3: A PHASE IS ANY STAGE KEY (owner 2026-12-21, no phase is special). A request or a launch names the key of a
 # template's stage, or of an operation (publication, integration, research), each spelled as a template stage id; a
 # key outside the Job's template is refused where the template is known (`templates.resolve`). At most one entry per
@@ -21,17 +17,11 @@ def phase(value, what="a phase resource cap's stage key"):
     return templates._slug(value, what)
 
 
-def defaults(generation):
-    return dict(GENERATION_3 if generation >= 3 else LEGACY)
-
-
 def caps(value, *, partial=False):
     held = boundaries.document(value, "worker resource caps", **{"optional" if partial else "required": MEMBERS})
-    for key, number in held.items():
-        minimum = 6 * 1024**2 if key == "memory_bytes" else 1
-        maximum = 1000000 if key == "cpu_millis" else 2**53 - 1
-        if type(number) is not int or not minimum <= number <= maximum:
-            raise ContractRefusal("integrity", "schema", f"{key} must be a positive bounded integer (minimum {minimum})")
+    bad = invalid(held)
+    if bad is not None:
+        raise ContractRefusal("integrity", "schema", f"{bad[0]} must be a positive bounded integer (minimum {bad[1]})")
     return dict(held)
 
 
@@ -70,16 +60,6 @@ def parsed(cpus=None, memory=None, base=None):
     return caps(held)
 
 
-def text(value):
-    """`2 CPUs, 4 GiB`: one worker's or one attempt's caps in an owner's words, exact."""
-    whole, fraction = divmod(value["cpu_millis"], 1000)
-    cpus = str(whole) + ("." + str(fraction).rjust(3, "0").rstrip("0") if fraction else "")
-    size = value["memory_bytes"]
-    unit = next(((name, scale) for name, scale in (("TiB", 1024**4), ("GiB", 1024**3), ("MiB", 1024**2), ("KiB", 1024))
-                 if size % scale == 0), ("bytes", 1))
-    return cpus + (" CPU" if value["cpu_millis"] == 1000 else " CPUs") + ", " + str(size // unit[1]) + " " + unit[0]
-
-
 def requests(value):
     held = boundaries.document(value, "phase resource caps")
     if len(held) > MAX_PHASES:
@@ -88,19 +68,15 @@ def requests(value):
 
 
 def merged(request, generation):
-    """THE ONE MERGE of a phase's request over its generation's defaults, member by member (DESIGN HOST-4a)."""
-    return dict(defaults(generation), **caps({} if request is None else request, partial=True))
+    """THE ONE MERGE (`worker_caps.over_defaults`) of a phase's request, checked by `caps`, over its generation's
+    defaults."""
+    return over_defaults(caps({} if request is None else request, partial=True), generation)
 
 
 def of_worker(worker):
     """099: a configured worker's OWN caps (its deployment's `resource_bounds`; `DEFAULT` for a deployment recording
     none): the ceiling a Job's phase on it runs within. The one reader, for creation and the pool commands alike."""
     return caps(worker["deployment"].get("resource_bounds", DEFAULT))
-
-
-def _phase_request(limits, kind):
-    """A Job's admitted request for phase `kind` from its execution limits: (request, generation)."""
-    return limits["requested"].get("worker_resources", {}).get(kind, {}), limits["compatibility_generation"]
 
 
 def resolve(request=None, ceiling=None, *, generation=3):
@@ -111,17 +87,6 @@ def resolve(request=None, ceiling=None, *, generation=3):
         if effective[key] > bound[key]:
             raise ContractRefusal("integrity", "limit", f"worker {key} exceeds profile ceiling {bound[key]}")
     return effective
-
-
-def admitted(limits, kind):
-    """099: the caps every attempt of phase `kind` runs with, as a reader is owed them: the Job's admitted request for
-    that phase over its generation's defaults (what `for_execution` resolves at launch, without re-checking a
-    ceiling). `limits` is a Job's resolved execution limits; None when the Job carries none."""
-    if type(limits) is not dict or type(limits.get("compatibility_generation")) is not int \
-            or type(limits.get("requested")) is not dict:
-        return None
-    request, generation = _phase_request(limits, kind)
-    return merged(request, generation)
 
 
 def for_execution(limits, kind, ceiling=None):

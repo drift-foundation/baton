@@ -361,8 +361,12 @@ class TheScriptedScenarioRunsOverRealOwners(TraceCase):
     def test_the_capacity_miss_names_its_exact_public_cause(self):
         """A third implementation stage with two slots occupied is refused, and
         the refusal carries the owner's own sentence rather than silence."""
+        # 09H: any worker serves any stage (084L5), so a free review worker
+        # would take the third stage; the pool here has the two slots only.
         trace = self.driven(["job-c/implementation", "job-d/implementation",
-                             "job-a/implementation"], ticks=1)
+                             "job-a/implementation"], ticks=1,
+                            workers=[one for one in scenario_workers()
+                                     if not one["worker_id"].startswith("review-")])
         refused = [one for one in trace.records
                    if one["act"] == "reserve" and one["outcome"] == "refused"]
         self.assertEqual(len(refused), 1, trace.records)
@@ -571,9 +575,24 @@ class TheEligibilityAndAliasBoundaries(TraceCase):
         word to the actual value before checking it, so the assertion could not
         fail. Both are corrected: the review is reserved, and the refusal's cause
         is asserted against what the owner actually said.
+
+        09H: any worker serves any stage (084L5), so there is no review lane of
+        its own: a free reviewer of the same profile would take the third
+        implementation. The two reviewers therefore run a distinct profile,
+        the one `job-d/review` names, so the implementation miss comes FIRST
+        and the review after it still reserves.
         """
+        reviewing = dict(profile_name="review-profile", profile_digest="sha256:" + "e" * 64)
+        workers = [dict(one, **reviewing) if one["worker_id"].startswith("review-") else one
+                   for one in scenario_workers()]
+        jobs = scenario_jobs()
+        for one in jobs:
+            if one["job_id"] == "job-d":
+                one["stages"] = [dict(each, **reviewing) if each["kind"] == "review" else each
+                                 for each in one["stages"]]
         trace = self.driven(["job-c/implementation", "job-d/implementation",
-                             "job-a/implementation", "job-d/review"], ticks=1)
+                             "job-a/implementation", "job-d/review"], ticks=1,
+                            workers=workers, jobs=jobs)
         refused = [one for one in trace.records if one["outcome"] == "refused"]
         self.assertEqual([one["stage_id"] for one in refused],
                          ["job-a/implementation"])

@@ -220,7 +220,7 @@ def required_template(said, again, place):
         from baton_v12.contracts import ContractRefusal
         from tools.creation_ports import BindingRefusal, DeploymentDerivation, served_templates
         try:
-            served = served_templates(DeploymentDerivation(place).held()["workers"])
+            served = served_templates(DeploymentDerivation(place).held())
         except (BindingRefusal, ContractRefusal, OSError, ValueError):  # no readable pool: a template to fill
             served = []
     names = [templates.short_name(one) for one in served]
@@ -579,6 +579,10 @@ def owning_parser(row, operands=None):
         if row.handler.startswith("tools.job_finish:"):
             from tools import job_finish
             parser = job_finish.parser_for(row.new[1])
+        elif row.handler.startswith("tools.job_rounds:"):
+            # 09E: `job rounds` is served by its own parser, never `job close`'s.
+            from tools import job_rounds
+            parser = job_rounds.parser()
         else:
             parser = command_errors.ArgumentParser(prog=cli_renames.spelled(row.new), description=close.__doc__.split("\n\n")[0])
             _close_options(parser)

@@ -67,7 +67,7 @@ __all__ = ["CONTRACT_MEDIA_TYPE", "MAX_INSTRUCTIONS", "SELECTION_MEMBERS",
            "SELECTION_OPTIONAL", "OPTIONAL_SUBSTITUTED",
            "CALLER_SELECTION", "SUBSTITUTED", "compose_task",
            "delivered_bytes",
-           "instructions_for", "manifest_for", "per_job_delivery", "served_cap"]
+           "instructions_for", "manifest_for", "per_job_delivery", "served_cap", "serving_outputs", "with_outputs"]
 
 # The members a caller's request owns. CLOSED, and deliberately short. The
 # first two are every created Job's; `verification` is substituted ONLY when
@@ -305,12 +305,15 @@ def delivered_bytes(task):
     return task.encode("utf-8")
 
 
-def manifest_for(manifest, task, cap=None):
+def manifest_for(manifest, task, cap=None, outputs=None):
     """The installed manifest naming THIS Job's task, and identifying itself.
 
     07V: AND THIS JOB'S OWN CANDIDATE CAP, `cap` (`role_contract.job_candidate_cap`; None keeps the installed
     declaration): the one projection creation and both serving compositions share, so what a Job records and what
     its workers are served under are one computation.
+
+    084B2d: AND THE RUN'S OWN OUTPUTS, `outputs` (`with_outputs`), applied before the cap: the stage supplies what is
+    written, never the worker's declaration.
 
     THE ARTIFACT KEEPS EVERY MEMBER IT HAD EXCEPT THE THREE THAT DESCRIBE THE
     BYTES. `artifact_id` and `locator` are provenance the deployment wrote and
@@ -343,11 +346,41 @@ def manifest_for(manifest, task, cap=None):
     held = dict(manifest)
     held["human_contract"] = dict(contract, bytes=len(raw),
                                   content_digest=digest_of_bytes(raw))
+    if outputs is not None:
+        held["outputs"] = _outputs(outputs, manifest["outputs"])
     if cap is not None:
         from baton_v12.job_manager import role_contract
-        held["outputs"] = role_contract.with_candidate_cap(manifest["outputs"], cap)
+        held["outputs"] = role_contract.with_candidate_cap(held["outputs"], cap)
     # PROVED BY ITS OWN OWNER before anybody is handed it.
     return _identified(held, "a created Job's input manifest")
+
+
+def _outputs(outputs, declared):
+    """OUTPUTS (Baton's output vocabulary, `role_contract.OUTPUT_ORDER`) in place of every vocabulary output DECLARED
+    names; a worker's own reserved declaration outside it (the contextual worker's receipt) stays after them."""
+    from baton_v12.job_manager import role_contract
+    return json.loads(json.dumps(list(outputs) + [one for one in declared if one.get("name") not in role_contract.OUTPUT_ORDER]))
+
+
+def with_outputs(manifest, outputs):
+    """084B2d (owner: any worker serves any stage): one input manifest declaring the Run's own OUTPUTS -- its frozen
+    output declaration (`stage_roles.declared_outputs`) -- in place of the worker's, and identifying itself; unchanged
+    for None (a Run freezing none is served the installed declaration) or a manifest already declaring them. So a
+    worker whose own manifest declares other outputs serves the stage, and every worker of the Run declares one
+    Job input identity."""
+    if outputs is None or manifest["outputs"] == _outputs(outputs, manifest["outputs"]):
+        return manifest
+    return _identified(dict(manifest, outputs=_outputs(outputs, manifest["outputs"])), "a Run's served input manifest")
+
+
+def serving_outputs(document, outputs):
+    """084B2d (r1 K): a deployment DOCUMENT (its `input_manifest`) serving the Run's own OUTPUTS (`with_outputs`) -- the
+    one taskless projection the serving and dispatch compositions share; DOCUMENT itself when nothing changes -- and
+    (09H) for None outputs (a Run freezing none) it is not read at all, as `with_outputs` leaves it."""
+    if outputs is None:
+        return document
+    manifest = with_outputs(document["input_manifest"], outputs)
+    return document if manifest is document["input_manifest"] else dict(document, input_manifest=manifest)
 
 
 def _identified(held, what):
@@ -383,7 +416,8 @@ def manifest_on_work(manifest, work_id):
 
 def served_cap(role, cap):
     """07V: THE ONE RULE for the candidate cap a worker of `role` is served a Job under: the Job's own `cap`, except
-    for the publication role, which keeps its recovery's own bounded declarations (`publication_recovery`)."""
+    for the publication role, which keeps its recovery's own bounded declarations (`publication_recovery`). 084B2d:
+    the Run's own outputs (`with_outputs`) are served by the same rule."""
     from tools.bootstrap import PUBLICATION_ROLE
     return None if role == PUBLICATION_ROLE else cap
 

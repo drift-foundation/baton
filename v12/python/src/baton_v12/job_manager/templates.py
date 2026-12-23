@@ -54,11 +54,12 @@ THE THREE DOCUMENTS, AND WHO OWNS EACH MEMBER.
     composed and the real consumer would refuse is a refusal here rather than
     a document somebody submits later.
 
-THE EXACT VERSION IS IN THE ANSWER AND SO IS WHERE IT CAME FROM. "A configured
-default may save typing but MUST NOT hide that selection." So the resolution
-names the exact template version AND the origin of that selection -- `request`
-or `configured-default` -- and the two are separate members because a reader
-that cannot tell them apart cannot tell whether anybody chose anything.
+THE EXACT VERSION IS IN THE ANSWER AND SO IS WHERE IT CAME FROM. 084B2b (owner
+rulings 2026-12-19/21): every request names its template; there is no default,
+configured or built in, and a request naming none is refused naming
+`--template`. A new resolution's origin is therefore always `request`; the
+vocabulary keeps `configured-default` only so a resolution saved before 07U
+(and its replay, `creation._legacy_replay`) is still read as it was recorded.
 
 A RESOLUTION IS SPENDABLE ONLY WHILE THIS BUILD STILL PRODUCES IT, and that is
 `submission_for_admission` rather than a promise in a document. The first form
@@ -100,7 +101,7 @@ from ..provider_policy.assignment import SLUG as _SLUG, SLUG_LIMIT, is_slug
 from ..worker_manager import boundaries
 
 __all__ = ["ACCEPTANCE_LIMIT", "CANDIDATE_OUTPUT", "CONFIGURATION_MEMBERS",
-           "CONFIGURATION_SCHEMA", "DEFAULT_TEMPLATE", "IMPLEMENTATION_REVIEW",
+           "CONFIGURATION_SCHEMA", "IMPLEMENTATION_REVIEW",
            "MAX_ACCEPTANCE", "MAX_STATEMENT", "OVERRIDE_MEMBERS",
            "PROFILE_MEMBERS", "REQUEST_MEMBERS", "REQUEST_OPTIONAL",
            "REQUEST_SCHEMA", "RESOLUTION_MEMBERS", "RESOLUTION_SCHEMA",
@@ -112,10 +113,10 @@ __all__ = ["ACCEPTANCE_LIMIT", "CANDIDATE_OUTPUT", "CONFIGURATION_MEMBERS",
            "check_template", "owned_resolution", "PHASE_NAMES", "phase_names",
            "resolution_digest",
            "resolve", "submission_for_admission", "submission_id_for",
-           "template_document", "template_of",
+           "template_document", "template_of", "run_template", "handoff_capable",
            # 084A1
            "BUILTINS", "BUILTIN_FILES", "FILE_SCHEMA", "INSTALLED_DIRECTORY", "MAX_FILE_BYTES", "builtin_bytes",
-           "check_file", "file_name", "file_of_bytes", "installable", "installed_templates",
+           "check_file", "file_name", "requested_version", "file_of_bytes", "installable", "installed_templates",
            "reserved_name", "run_outputs", "versioned", "written_outputs"]
 
 # The two documents a caller hands in and the one this build answers with.
@@ -147,7 +148,8 @@ DESIGN_CODE_2 = role_contract.DESIGN_TEMPLATE_2
 # `LOGS_OUTPUT` in this package, and those are imported rather than copied.
 CANDIDATE_OUTPUT = "proposal"
 
-# Where a template selection came from, as a closed vocabulary of two.
+# Where a template selection came from, as a closed vocabulary of two. 084B2b: `resolve` answers only `request`;
+# `configured-default` is read on a resolution saved before 07U, never produced.
 SELECTION_ORIGINS = ("request", "configured-default")
 
 # What a role declaration carries. Closed, and asserted against every
@@ -170,14 +172,11 @@ PHASE_NAME_LIMIT = 40
 TEMPLATE_MEMBERS = ("version", "terminal_policy", "permitted_overrides",
                     "roles", "completion", "correction", "failure")
 
-# WHICH TEMPLATE A BARE REQUEST MEANS WHEN A DEPLOYMENT CONFIGURES NOTHING.
-# It is still RESOLVED and still SHOWN: the saving is typing, not visibility.
-DEFAULT_TEMPLATE = IMPLEMENTATION_REVIEW
-
 # -- the request -------------------------------------------------------------
 
 REQUEST_MEMBERS = ("schema", "task", "source", "scope", "acceptance")
-# `template` absent is the configured default; `overrides` absent is an empty
+# `template` is optional in the SHAPE only so its absence is refused in its own words (084B2b: no default template,
+# `resolve`); `overrides` absent is an empty
 # selection. Both are OPTIONAL rather than nullable, for the reason
 # `documents._job` gives: an absent member and a present null are different
 # intents, and only one of them is a document somebody wrote on purpose.
@@ -234,10 +233,11 @@ BRIEF_IN_REPOSITORY = (f"keep each acceptance criterion to one line and put the 
                        f"(docs/effective_baton/write-a-job.md)")
 
 CONFIGURATION_MEMBERS = ("schema", "profiles")
-# A deployment that names no default means this build's; naming one is how a
-# second template revision becomes the ordinary one without an operator
-# retyping it per Job.
-CONFIGURATION_OPTIONAL = ("default_template",)
+# 084B2b: a configuration names no default template -- every request names its own.
+# 084B2d (084B2d r1 5): `keyed`, the table's PROVENANCE -- `"stage"` for one written per stage key (creation's derived
+# table, `_configuration_of`); absent, a table read by kind for a built-in and by role for a team template (`_stages`).
+CONFIGURATION_OPTIONAL = ("keyed",)
+PER_STAGE = "stage"
 
 RESOLUTION_MEMBERS = ("schema", "template", "task", "source", "scope",
                       "acceptance", "overrides", "stages", "rules",
@@ -954,7 +954,6 @@ del _version, _names
 # every Job already resolved against it.
 assert role_contract.contract_for(IMPLEMENTATION_REVIEW) is None
 assert set(role_contract.TEMPLATE_CONTRACTS) <= set(TEMPLATES)
-assert DEFAULT_TEMPLATE == IMPLEMENTATION_REVIEW
 # W385694: `/3` and `/4` are handoff-capable. Asserted in both directions, so a
 # descriptor binding that drifted onto an older revision would fail here rather
 # than let an already admitted `/1` or `/2` Job yield a handoff its consumers
@@ -1031,6 +1030,26 @@ def template_of(version):
     return TEMPLATES[version]
 
 
+def run_template(version, installed=None):
+    """084B2c: THE DEFINITION A RUN ON `version` IS RESOLVED AND DISPATCHED FROM: a built-in's (`template_of`), else
+    INSTALLED's -- a team template's checked file (`installed_templates`, as `template add` installed it), read as a
+    built-in file is read (`_declaration`), deeply immutable. Without one an unknown version refuses in `template_of`'s
+    words."""
+    if installed is None or version in TEMPLATES:
+        return template_of(version)
+    if short_name(installed["version"]) != short_name(version):
+        _refuse(f"the installed template file holds {name_value(installed['version'])}, not {name_value(version)}; "
+                f"name the template it installs")
+    return _frozen(_declaration(installed))
+
+
+def handoff_capable(resolution):
+    """084B2c: whether a Run's own resolution declares the native handoff -- a stage producing `handoff` (a template
+    file's producers write it exactly when its reviews write `response`, `check_file`). For every built-in it is
+    `role_contract.is_handoff_capable` of its version (asserted below)."""
+    return role_contract.HANDOFF_OUTPUT in {name for one in resolution["stages"] for name in one["produces"]}
+
+
 def schedule_words(job, selector="<instance>", *, source_commit="<commit>", run_id=None):
     """THE ONE `job schedule J` command a hint names (080, review r1 K/C-e): every operand it requires, its template
     (07U: refused without one) included; `run_id`, given, names a new Run id."""
@@ -1094,8 +1113,20 @@ def submission_id_for(job_id):
     return f"sub-{boundaries.identity(job_id, 'a Job id')}"
 
 
-def resolve(request, *, configuration=None):
+def requested_version(request):
+    """084B2b (owner rulings 2026-12-19/21): THE ONE RULE that a request names its template -- there is no default,
+    configured or built in. The version it names (as text), or the refusal naming `--template`."""
+    if "template" not in request:
+        _refuse("a job template request names its template: run the command with --template NAME/N (`template list` "
+                "names them); there is no default template. Nothing was resolved")
+    return boundaries.text(request["template"], "a job template version")
+
+
+def resolve(request, *, configuration=None, installed=None):
     """One request, resolved against one frozen template and one deployment.
+
+    084B2c: INSTALLED is the checked file of the team template the request names (`run_template`); a built-in is
+    resolved from this build's own table, as before.
 
     Answers a `baton.v12.job-template-resolution/1` document whose
     `submission` member is a normalized submission this build has already run
@@ -1109,7 +1140,7 @@ def resolve(request, *, configuration=None):
     # refused AS one rather than as whatever structural fault is also present.
     from . import verification_profiles
     if isinstance(request, dict) and request.get("schema") == verification_profiles.REQUEST_SCHEMA:
-        return verification_profiles.resolve_template(request, configuration)
+        return verification_profiles.resolve_template(request, configuration, installed=installed)
     check_no_durable_secret(request, "a job template request")
     taken = boundaries.document(request, "a job template request",
                                 required=REQUEST_MEMBERS,
@@ -1118,18 +1149,12 @@ def resolve(request, *, configuration=None):
         _refuse(f"a job template request is {name_value(REQUEST_SCHEMA)}; "
                 f"this is {name_value(taken['schema'])}")
     held = _configuration(configuration)
-    # EXPLICIT BEATS CONFIGURED AND BOTH ARE SHOWN. The origin travels with
-    # the version because "a configured default may save typing but MUST NOT
-    # hide that selection", and a reader handed a version alone cannot tell
-    # whether this caller chose it or inherited it.
-    if "template" in taken:
-        version = boundaries.text(taken["template"],
-                                  "a job template version")
-        origin = SELECTION_ORIGINS[0]
-    else:
-        version = held["default_template"]
-        origin = SELECTION_ORIGINS[1]
-    definition = template_of(version)
+    version = requested_version(taken)
+    origin = SELECTION_ORIGINS[0]
+    definition = run_template(version, installed)
+    from . import stage_roles
+    builtin = version in TEMPLATES or installed is None
+    records = stage_roles.template_stages(version) if builtin else stage_roles.file_stages(installed)
 
     task = _task(taken["task"])
     source = _source(taken["source"])
@@ -1147,7 +1172,8 @@ def resolve(request, *, configuration=None):
     control = (job_control.owned_control(taken["control"])
                if "control" in taken else None)
     job_control.require_ordinary_profile(control)
-    stages = _stages(definition, task, held["profiles"])
+    stages = _stages(definition, task, held["profiles"], records,
+                     by_key=True if held["per_stage"] else None if builtin else False)
     from . import worker_resources
     limits = dict(overrides.get("execution_limits", {}))
     requested = limits.get("worker_resources", {})
@@ -1236,8 +1262,7 @@ def _rule(held):
 def _configuration(configuration):
     """The deployment's half, owned, with this build's answers for absences.
 
-    A caller that supplies NONE gets this build's own default template and no
-    profiles -- which resolves nothing, because every role needs one and the
+    A caller that supplies NONE gets no profiles -- which resolves nothing, because every role needs one and the
     refusal below names the role. That is deliberate: a resolution with an
     invented profile digest would be admitted by `documents` and matched
     against the installed pool by `scheduler.reserve`, where it would fail as
@@ -1252,25 +1277,28 @@ def _configuration(configuration):
         _refuse(f"a job template configuration is "
                 f"{name_value(CONFIGURATION_SCHEMA)}; this is "
                 f"{name_value(taken['schema'])}")
-    default = taken.get("default_template", DEFAULT_TEMPLATE)
-    # THE CONFIGURED DEFAULT IS PROVED HERE, not when a bare request happens
-    # to reach it. A deployment whose default names a template this build does
-    # not carry is misconfigured for every request, and discovering that on
-    # the first one that omits a selection makes it look like that request's
-    # fault.
-    template_of(default)
     # The profile table is keyed by STAGE KIND, closed to the kinds this build
     # knows. It is deliberately not keyed by template role: a deployment
     # configures its installed workers once and several template revisions
     # read the same table, so an entry for a kind the SELECTED template does
     # not carry is a legitimate configuration rather than an error. What is
     # not legitimate is a key that is not a stage kind at all.
-    profiles = boundaries.document(taken["profiles"],
-                                   "a job template configuration's profiles",
-                                   optional=documents.STAGE_KINDS)
-    return {"default_template": default,
-            "profiles": {kind: _profile(kind, profiles[kind])
-                         for kind in profiles}}
+    profiles = profile_table(taken["profiles"], "a job template configuration's profiles")
+    if "keyed" in taken and taken["keyed"] != PER_STAGE:
+        _refuse(f"a job template configuration's keyed is {name_value(PER_STAGE)} (a table written per stage key) or "
+                f"absent; this is {name_value(taken['keyed'])}. Fix: remove keyed, or key every profile by its stage key "
+                f"and state keyed {name_value(PER_STAGE)}")
+    return {"profiles": {kind: _profile(kind, profiles[kind])
+                         for kind in profiles}, "per_stage": "keyed" in taken}
+
+
+def profile_table(value, what):
+    """084B2c: THE ONE RULE for a profile table's keys: each a stage kind, or a team template's role (its workers'
+    profiles are read by the stage's role, `_stages`) -- any stage key a template file admits (`documents.stage_key`)."""
+    taken = boundaries.document(value, what)
+    for kind in taken:
+        documents.stage_key(kind, f"{what}' stage", recorded=True)
+    return taken
 
 
 def _profile(kind, entry):
@@ -1478,7 +1506,7 @@ def _overrides(value, definition):
     return held
 
 
-def _stages(definition, task, profiles):
+def _stages(definition, task, profiles, frozen, *, by_key):
     """The template's roles, resolved into this Job's stages.
 
     Every member here is either the template's or the deployment's. The
@@ -1488,14 +1516,19 @@ def _stages(definition, task, profiles):
     """
     from . import stage_roles
     job_id = task["job_id"]
-    frozen = stage_roles.template_stages(definition["version"])
     held = []
+    # 084B2c (review r3 1, owner round 4): EACH STAGE'S OWN PROFILE, keyed by its stage key (`creation_ports` derives
+    # one lane per stage, `_configuration_of` writes one per stage), so stages sharing a role label are frozen each with
+    # its own. 084B2d (084B2c r4 EDGE, 084B2d r1 5): BY_KEY is the table's stated provenance, never inferred from which
+    # keys it happens to name: True for a table written per stage key (`keyed: stage`), answered by key; False for any
+    # other team-template table, answered by each stage's role -- so a review keyed `implementation` after a producer
+    # `make` of role `implementation` takes the review's profile, whatever else the table names; None for a built-in's
+    # (keyed by kind), its key where named, else its role (a `design-review` stage's `review`): a built-in's keys and
+    # roles are fixed, so the fallback cannot cross stages. The worker LANE is `stage_roles.lane`, from the kind.
     for role, record in zip(definition["roles"], frozen):
         kind = role["kind"]
-        # THE DEPLOYMENT'S PROFILES ARE KEYED BY THE ROLE ITS WORKERS WERE COMPOSED FOR (`creation_ports`), so the
-        # profile is still read by the stage's role -- today's answer. 084T/084B1b replace the per-role profiles when
-        # workers lose their role; the worker LANE is `stage_roles.lane`, from the kind.
-        profile_kind = record["role"]
+        profile_kind = (record["key"] if by_key or (by_key is None and record["key"] in profiles)
+                        else record["role"])
         if profile_kind not in profiles:
             _refuse(f"template {name_value(definition['version'])} carries a "
                     f"{kind} stage and this deployment configures no {kind} "
@@ -1512,7 +1545,8 @@ def _stages(definition, task, profiles):
             # what it is, and observation reads it back from the Job's own
             # record. It reaches no submission member: the stage keeps its
             # persisted identity (`stage_id` is still the Job and the kind).
-            "phase": _phase_of(definition["version"], role),
+            # 084B2c: the record's name -- a built-in's `_phase_of`, a team template's own stage name.
+            "phase": record["name"],
             "stage_id": documents.stage_id(job_id, kind),
             # ONE WORK, EVERY STAGE. See `_task`.
             "work_id": task["work_id"],
@@ -1524,7 +1558,9 @@ def _stages(definition, task, profiles):
             "consumes": list(role["consumes"]),
             "produces": list(role["produces"]),
             # 084A2: THE FROZEN STAGE RECORD (`stage_roles`) -- key, name, role, kind, dependencies and any tier,
-            # provider, approval and instructions -- so the resolution itself states what each stage is. Optional on read (`owned_resolution`).
+            # provider, approval and instructions, and (084B2d) a template file's own output limits (`outputs`, the
+            # `produces` sizes the names above drop) -- so the resolution itself states what each stage is. Optional
+            # on read (`owned_resolution`).
             "stage": stage_roles.resolved(record),
         })
     return held
@@ -1723,7 +1759,10 @@ def owned_resolution(resolution):
             boundaries.text(stage["phase"], "a resolved stage's phase name")
         if "stage" in stage:
             stage_roles.owned_record(stage["stage"], "a resolved stage's frozen record")
-        if stage["kind"] not in documents.STAGE_KINDS:
+        # 084B2c: a stage carrying its frozen record is keyed by its template's stage key (`documents.stage_key`).
+        if "stage" in stage:
+            documents.stage_key(stage["kind"], "a resolved stage's kind", recorded=True)
+        elif stage["kind"] not in documents.STAGE_KINDS:
             _refuse(f"a resolved stage's kind is one of "
                     f"{', '.join(documents.STAGE_KINDS)}; this is "
                     f"{name_value(stage['kind'])}")
@@ -1739,7 +1778,9 @@ def owned_resolution(resolution):
             held = boundaries.document(gate, "a resolved stage's dependency",
                                        required=documents.DEPENDENCY_MEMBERS)
             boundaries.identity(held["job_id"], "a depended-on Job id")
-            if held["kind"] not in documents.STAGE_KINDS:
+            if "stage" in stage:
+                documents.stage_key(held["kind"], "a dependency's stage key", recorded=True)
+            elif held["kind"] not in documents.STAGE_KINDS:
                 _refuse(f"a dependency names a stage kind out of "
                         f"{', '.join(documents.STAGE_KINDS)}; this is "
                         f"{name_value(held['kind'])}")
@@ -1857,7 +1898,7 @@ def submission_for_admission(resolution, *, generation=None):
                 f"the store would configure differently is refused rather "
                 f"than consumed, and re-resolving the request answers for "
                 f"generation {admitting}. Nothing has been submitted")
-    again = resolve(_request_of(taken), configuration=_configuration_of(taken))
+    again = resolve(_request_of(taken), configuration=_configuration_of(taken), installed=_pinned_file(taken))
     # THE SELECTION ORIGIN IS THE ONE LEGITIMATE DIFFERENCE. The re-derivation
     # names the pinned version explicitly, because consuming a resolution must
     # not depend on what a deployment's default happens to be now -- so its
@@ -1906,6 +1947,29 @@ def _phases_as_saved(expected, saved):
                                 for one in entry["stages"]])
             for entry in expected["submission"]["jobs"]])
     return answer
+
+
+def _pinned_file(resolution):
+    """084B2c: the team template a saved resolution of one froze, as its checked file (`run_template` reads it): an
+    installed template never changes (`installable`), and its Run's resolution pins every stage it is -- record,
+    consumes, produces -- and each stage's effective resources, which resolving again reproduces. None for a built-in
+    (or a resolution saved before frozen records), which this build's own table resolves. 084B2d (084B2c r1 C-a): each
+    stage produces at its record's own frozen limits (`outputs`), so a replacement Run is served the original's; a
+    record frozen before them pins sizes 0, which freeze none again (`stage_roles.file_stages`)."""
+    version = resolution["template"]["version"]
+    if version in TEMPLATES or any("stage" not in one for one in resolution["stages"]):
+        return None
+    entry = resolution["submission"]["jobs"][0]
+    resources = (entry.get(documents.JOB_LIMIT_MEMBER) or {}).get("worker_resources") or {}
+    stages = []
+    for one in resolution["stages"]:
+        stage = {("id" if fact == "key" else fact): value for fact, value in one["stage"].items() if fact != "outputs"}
+        limits = dict(map(tuple, one["stage"].get("outputs") or ()))
+        stage.update(consumes=list(one["consumes"]), produces=[[name, limits.get(name, 0)] for name in one["produces"]])
+        if one["kind"] in resources:
+            stage["resource_limits"] = dict(resources[one["kind"]])
+        stages.append(stage)
+    return {"version": version, "stages": stages}
 
 
 def _without_origin(resolution):
@@ -1961,8 +2025,8 @@ def _configuration_of(resolution):
     caller has to still have lying around, and a resolution is checkable by
     anybody holding it.
     """
-    return {"schema": CONFIGURATION_SCHEMA,
-            "default_template": resolution["template"]["version"],
+    # 084B2c (review r3 1): keyed by each stage's own key (its `kind`), as `_stages` reads it first.
+    return {"schema": CONFIGURATION_SCHEMA, "keyed": PER_STAGE,
             "profiles": {stage["kind"]:
                          {**{key: stage[key] for key in ("eligible_profiles", "provider_diversity", "resource_bounds") if key in stage}, "profile_name": stage["profile_name"],
                           "profile_digest": stage["profile_digest"]}

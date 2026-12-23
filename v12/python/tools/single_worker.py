@@ -3450,7 +3450,8 @@ class _SingleWorker:
             # what is already there; neither starts anything, so neither needs
             # -- or should hold -- a delivery over somebody else's tree.
             source_delivery=boundary,
-            outputs=[dict(one) for one in manifest["outputs"]],
+            # 084B2d (r1 2): EACH ASSIGNMENT'S OWN LIMITS, its journalled stage member's, never the Run-wide maximum.
+            outputs=self._assigned_outputs(manifest, attempt_id),
             input_manifest_digest=manifest["manifest_digest"],
             credential_delivery=delivery,
             credential_home=self.credential_home,
@@ -3467,6 +3468,16 @@ class _SingleWorker:
             context_execution=self._context_grant(launched),
             provider_home_delivery=self._provider_mount(launched),
             network=given["network"], interactive=True)
+
+    def _assigned_outputs(self, manifest, attempt_id):
+        """084B2d (r1 2): the outputs an adapter over ATTEMPT_ID seals, at the limits its assignment was delivered
+        (`stage_roles.assigned_outputs` over `native_handoffs.delivered_stage`); the manifest's for an attempt
+        delivered none."""
+        from baton_v12.job_manager import native_handoffs, stage_roles
+        control = getattr(self, "control", None)
+        member = (native_handoffs.delivered_stage(control, attempt_id)
+                  if control is not None and attempt_id is not None else None)
+        return stage_roles.assigned_outputs(manifest["outputs"], member)
 
     def _context_grant(self, launched):
         """The launch boundary's grant, for the vocabularies that earn one.
@@ -6381,14 +6392,17 @@ def given_for_job(given, reader, stage):
         from tools import pool_policy
         given = pool_policy.for_policy(given, policy_reader(stage["job_id"]))
     held = reader(job_id=stage.get("job_id"))
-    if held is None:
-        return given
     from tools import job_task as composer
+    # 084B2d: the Run's own outputs, by the cap's rule (`stage_execution._served_deployment`), task or not.
+    declared = getattr(reader, "outputs", None)
+    outputs = composer.served_cap(given.get("launch_role"), None if declared is None else declared(stage.get("job_id")))
+    if held is None:
+        return composer.serving_outputs(given, outputs)
 
     # 07V: and this Job's own candidate cap (a supplied reader without one serves the installed declaration).
     capped = getattr(reader, "candidate_cap", None)
     manifest = composer.manifest_for(given["input_manifest"], held, composer.served_cap(
-        given.get("launch_role"), None if capped is None else capped(stage.get("job_id"))))
+        given.get("launch_role"), None if capped is None else capped(stage.get("job_id"))), outputs)
     # W386365: AND THIS JOB'S OWN WORK, when it was created under one. The
     # installed manifest names the Work the pool was installed against; an
     # ordinary Job runs under a Work generated for it, and the Job owner's
@@ -6464,6 +6478,20 @@ def job_task_reader(job_store):
         source = task_source(job_id)
         return None if source is None else job_creation.job_candidate_cap_of(job_store, source)
 
+    def outputs(job_id):
+        """084B2d: THE RUN'S OWN OUTPUTS (`stage_roles.job_outputs`, its frozen records' declaration), None for a Run
+        freezing none -- what its served manifest declares (`given_for_job`, `stage_execution._served_deployment`),
+        whatever the worker's own manifest declares. Read along the same lineage as its task (`task_source`); a Job
+        with no task of its own (directly submitted stages) by its own frozen records (084B2d r1 EDGE). 084B2e: a
+        PUBLICATION RECOVERY by its ORIGINAL Run's, along its task's lineage, as its admission serves it
+        (`publication_recovery._bound`), so dispatch and admission agree.
+        """
+        from baton_v12.job_manager import stage_roles
+
+        if job_id is None:
+            return None
+        return stage_roles.job_outputs(job_store, task_source(job_id) or job_id)
+
     def task_source(job_id):
         """The Job whose creation holds this Job's task: itself, or the lineage below; None for none."""
         from baton_v12.job_manager import creation as job_creation
@@ -6512,18 +6540,15 @@ def job_task_reader(job_store):
     reader.for_snapshot = job_task_reader
     reader.created_work = created_work
     reader.candidate_cap = candidate_cap
+    reader.outputs = outputs
     from baton_v12.job_manager import submission
     reader.policy = lambda job_id: submission.job_of(job_store, job_id)["policy_digest"]
     from baton_v12.job_manager import manual, research
     reader.research_decision = lambda job_id, frozen, cause: research.owner_disposition(job_store, job_id, frozen, cause)
     reader.research = lambda job_id: manual.phase_for_execution(job_store, job_id)
-    from baton_v12.job_manager import scheduler, stage_roles
+    from baton_v12.job_manager import scheduler
     reader.stage_record = lambda stage: scheduler.stage_record(job_store, stage)
-
-    def delivering(stage):
-        records = stage_roles.job_stages(job_store, stage["job_id"])
-        return scheduler.stage_record(job_store, stage, records) is stage_roles.delivering(records)
-    reader.delivering = delivering
+    reader.delivering = lambda stage: scheduler.delivers(job_store, stage)
     return reader
 
 

@@ -789,8 +789,12 @@ class TheNextProducerFollowsAnIntermediateCheckpoint(unittest.TestCase):
                             advancing=True)
 
     def intermediate(self):
+        # 084D1: the first producer is not the delivering one, and its grant says so.
         line = self.line()
-        first = self.writer(line["line_id"], 1)
+        first = grant_writer(self.store, line_id=line["line_id"], attempt_id=self.attempt(
+            "writer-attempt-1", 1, "baton.impl", "writer-1"), generation=1, worker_id="worker-1",
+            profile=self.profile, intermediate=True)
+        self.assertIs(first["intermediate"], True)
         checkpoint = self.freeze(first, 1)
         self.assertEqual(line_of(self.store, line["line_id"])["state"], "review-ready")
         return line, checkpoint
@@ -831,11 +835,13 @@ class TheNextProducerFollowsAnIntermediateCheckpoint(unittest.TestCase):
                          delivered["checkpoint_id"])
 
     def test_the_next_producer_follows_an_accepted_review_and_retires_its_eligibility(self):
-        # produce -> review (accepted) -> produce -> review, with no approval (review r1 item 4).
+        # produce -> review (accepted) -> produce -> review, with no approval (review r1 item 4). 084D1 (review r1,
+        # 5): the accepted intermediate checkpoint is never integration-eligible, not even before the next producer.
         line, checkpoint = self.intermediate()
         self.verdict(self.review(checkpoint["checkpoint_id"], 1), 1, "accepted")
-        self.assertEqual(integration_checkpoint(self.store, line["line_id"])["checkpoint_id"],
-                         checkpoint["checkpoint_id"])
+        self.assertEqual(line_of(self.store, line["line_id"])["state"], "accepted")
+        self.assertIsNone(integration_checkpoint(self.store, line["line_id"]))
+        self.assertTrue(review_cycles.intermediate_checkpoint(self.store, checkpoint["checkpoint_id"]))
         second = self.advancing(line["line_id"], 2, checkpoint["checkpoint_id"])
         self.assertEqual(self.store._connection.execute("SELECT count(*) FROM integration_eligibility WHERE line_id = ?",
                                                         (line["line_id"],)).fetchone()[0], 0)
@@ -872,6 +878,9 @@ class TheNextProducerFollowsAnIntermediateCheckpoint(unittest.TestCase):
         with self.assertRaisesRegex(ContractRefusal, "advancing operand is true or false"):
             grant_writer(self.store, line_id=line["line_id"], attempt_id="writer-attempt-1", generation=1,
                          worker_id="worker-1", profile=self.profile, advancing="yes")
+        with self.assertRaisesRegex(ContractRefusal, "intermediate operand is true or false"):
+            grant_writer(self.store, line_id=line["line_id"], attempt_id="writer-attempt-1", generation=1,
+                         worker_id="worker-1", profile=self.profile, intermediate=1)
 
     def test_a_checkpoint_awaiting_its_review_is_not_followed(self):
         line, checkpoint = self.intermediate()
@@ -913,10 +922,11 @@ class TheNextProducerFollowsAnIntermediateCheckpoint(unittest.TestCase):
     def test_an_ordinary_grant_keeps_its_signature(self):
         line = self.line()
         writer = self.writer(line["line_id"], 1)
-        self.assertNotIn("advancing", writer)
         record = self.store.operation_record("review-line.grant-writer:" + writer["writer_id"])
-        self.assertNotIn("advancing", json.loads(record["result"]))
-        self.assertNotIn("advancing", json.loads(record["signature"])["operands"])
+        for flag in ("advancing", "intermediate"):  # 084D1: neither flag is journalled when false.
+            self.assertNotIn(flag, writer)
+            self.assertNotIn(flag, json.loads(record["result"]))
+            self.assertNotIn(flag, json.loads(record["signature"])["operands"])
 
 
 class TypedReadersAnswerRowsTheirOwnACTSExplain(unittest.TestCase):

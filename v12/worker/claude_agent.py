@@ -2675,11 +2675,12 @@ class ClaudeAgent:
         # W112029: THE BYTES AS WELL AS THE DOCUMENT, so the ordinary-test
         # observation can name the exact task this turn consumed.
         task, task_bytes = _read_task()
-        task = _approved_design_task(task, assignment_context)
         if contextual is None:
             # 084B3: the stage this turn runs, after the Job's task. A context-served turn's prompt is the manager's
             # bound composition and is not extended here.
             task = _staged_task(task, stage)
+        # 084E1 (proposal 2.3): then any owner approval receipt.
+        task = _approved_task(task, assignment_context)
         # 084B3: AN INTERMEDIATE CHECKPOINT takes no verification gate (DESIGN SCH-1c): this adapter's own check
         # is skipped and the candidate is returned with verification `not-run`.
         intermediate = stage is not None and stage.get("checkpoint") == INTERMEDIATE_CHECKPOINT
@@ -2717,7 +2718,8 @@ class ClaudeAgent:
         if managed_verification and not line:
             raise TaskRefusal("managed verification requires the prepared Git line source driver")
         sealed, held_context = None, None
-        if declared_context:
+        # 084D1 (review r1, 4): AN INTERMEDIATE CHECKPOINT IS GIVEN NO CONTEXT TO CHECK, so Stage A does not run for it.
+        if declared_context and not intermediate:
             sealed, pinned = self._seal()
             held_context = self._static_stage(task, sealed, pinned)
             if held_context["outcome"] == _verification.REFUSED:
@@ -3263,7 +3265,7 @@ class ClaudeAgent:
                          if response_output is not None else None)
         findings = os.path.join(OUTPUT_ROOT, findings_output["path"])
         logs = os.path.join(OUTPUT_ROOT, logs_output["path"])
-        task = _staged_task(_approved_design_task(_task(), approval_context), stage)
+        task = _approved_task(_staged_task(_task(), stage), approval_context)
         # THE FIRST REVIEW WORKLOAD IS THE PREPARED LINE, EXPLICITLY. Another
         # profile is refused rather than attempted: what a review reads is a
         # frozen checkpoint on a private Git line, and there is no second
@@ -9714,18 +9716,38 @@ def _digest(value):
                    separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def _approved_design_task(task, context):
+# 084E1 (DESIGN SCH-2n amendment): the next assignment an owner approval binds -- the host's contract.
+APPROVAL_ASSIGNMENT = _assignment.APPROVAL_ASSIGNMENT
+
+
+def _approved_task(task, context):
+    """084E1: THE OWNER APPROVAL RECEIPT the continued stage's worker receives (DESIGN SCH-2n amendment), after the
+    Job's task: the approved stage and its exact checkpoint (and verdict, after a review), the assignment it approved
+    -- stage, role, tier, worker, provider, `model@level`, work and test scope -- said as the approved continuation,
+    which a later stage's worker reads as history rather than as its own selection -- and the frozen rulings. The
+    assignment's verification is the argv this turn runs; None (a Job submitted directly with no task of its own)
+    keeps the delivery's installed verification and scope."""
     if context is None or context.get('design_approval') is None:
         return task
     receipt = context['design_approval']
     if not isinstance(receipt, dict) or receipt.get('job_id') != context.get('job_id'):
-        raise TaskRefusal('design approval names a different Job')
+        raise TaskRefusal('the owner approval names a different Job')
     assignment = receipt.get('assignment')
-    if not isinstance(assignment, dict) or set(assignment) != {'statement', 'scope', 'verification'}:
-        raise TaskRefusal('design approval must carry the implementation assignment')
-    if not isinstance(assignment['verification'], list) or not assignment['verification'] or not all(isinstance(word, str) and word for word in assignment['verification']):
-        raise TaskRefusal('design approval must carry verification argv')
-    instructions = assignment['statement'] + '\nSelected work and test scope: ' + json.dumps(assignment['scope'], sort_keys=True)
-    instructions += '\nImplement the independently reviewed design retained in this workspace. Approved checkpoint and verdict: ' + json.dumps(receipt['design'], sort_keys=True)
-    instructions += '\nFrozen owner rulings: ' + json.dumps(receipt['rulings'], sort_keys=True)
-    return dict(task, instructions=instructions, verification=assignment['verification'])
+    if not isinstance(assignment, dict) or set(assignment) != set(APPROVAL_ASSIGNMENT):
+        raise TaskRefusal('the owner approval must carry the next assignment (' + ', '.join(APPROVAL_ASSIGNMENT) + ')')
+    verification = assignment['verification']
+    if verification is not None and (not isinstance(verification, list) or not verification or not all(isinstance(word, str) and word for word in verification)):
+        raise TaskRefusal('the owner approval must carry verification argv, or none (the installed verification)')
+    approved = receipt.get('stage') if isinstance(receipt.get('stage'), dict) else {}
+    model = assignment['model'] or "its worker's own composed selection"
+    instructions = (task['instructions'] + '\n\nOwner approval: the owner approved stage ' + str(approved.get('key')) + ' ('
+                    + str(approved.get('name')) + '). Approved checkpoint' + (' and verdict' if 'verdict_id' in (receipt.get('design') or {}) else '')
+                    + ', retained in this workspace: ' + json.dumps(receipt.get('design'), sort_keys=True))
+    instructions += ('\nThe approved continuation (the next assignment after that approval; your own stage and selection are '
+                     'the ones this assignment context names): stage ' + str(assignment['stage']) + ', role '
+                     + str(assignment['role']) + ', tier ' + str(assignment['tier']) + ', worker ' + str(assignment['worker'])
+                     + ', provider ' + str(assignment['provider']) + ', model ' + model
+                     + '. Selected work and test scope: ' + (json.dumps(assignment['scope'], sort_keys=True) if assignment['scope'] is not None
+                                                             else "the delivery's installed scope"))
+    instructions += '\nFrozen owner rulings: ' + json.dumps(receipt.get('rulings'), sort_keys=True)
+    return dict(task, instructions=instructions, **({} if verification is None else {'verification': verification}))

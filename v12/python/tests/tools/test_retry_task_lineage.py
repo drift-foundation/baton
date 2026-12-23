@@ -56,7 +56,7 @@ from tests.tools.test_stage_execution import (ComposedOneJobCase,
 from tests.tools.test_single_worker import Engine
 
 
-class RetryLineageCase(ServingCase):
+class RetryLineageCase(fixtures.PoolComposedWorkers, ServingCase):
     """One created Job, failed by the engine, and the retry at it."""
 
     # THE HELPERS ARE BORROWED AND THE CASES ARE NOT.
@@ -1204,7 +1204,8 @@ class TheDispatchRefusesProvenanceItCannotTrust(RetryRuntimeCase):
         self.assertIsNone(self.task_of(held, held["retry"]))
         self.refused_before_any_launch(
             held, category="refused", code="precondition",
-            naming="'implementation-worker-b': ['the submitted input']")
+            # 084D1: the refusal names each worker the Run's bindings rule out, the disagreeing one by its cause.
+            naming="implementation-worker-b: disagrees on the submitted input")
 
     def test_substituted_provenance_refuses(self):
         """SUBSTITUTED: another creation's task document in that row.
@@ -1529,10 +1530,11 @@ class TheConnectedAdmissionCarriesTheTask(connected.ConnectedCreationCase):
         self.assertEqual(answer["binding"],
                          {"job_id": self.RETRY, "disposition": "added",
                           "job_work_id": own_work,
-                          "serving": {"implementation": ["impl-a"],
-                                      "review": ["review-a"]}})
-        self.assertEqual(made["servable"], {"implementation": ["impl-a"],
-                                            "review": ["review-a"]})
+                          # Owner Round 12: a configured role restricts nothing, so both serve both stages.
+                          "serving": {"implementation": ["impl-a", "review-a"],
+                                      "review": ["impl-a", "review-a"]}})
+        self.assertEqual(made["servable"], {"implementation": ["impl-a", "review-a"],
+                                            "review": ["impl-a", "review-a"]})
         # AND IT WAS PUBLISHED, into both documents this instance owns.
         bound = self.bindings()
         self.assertIn(self.RETRY, bound)
@@ -1584,15 +1586,20 @@ class TheConnectedAdmissionCarriesTheTask(connected.ConnectedCreationCase):
         job = {"input_digest": entry["input_digest"],
                "policy_digest": entry["policy_digest"]}
         inherited = creation.job_task_of(store, self.RETRY)
-        configured = {"implementation": ["impl-a"], "review": ["review-a"]}
+        # 084B2e: AND THE RUN'S OWN OUTPUTS, as the retry's admission asks (`fresh_attempt`, the prior's frozen
+        # declaration), so only the task differs between the two questions.
+        from baton_v12.job_manager import stage_roles
+        outputs = stage_roles.job_outputs(store, self.RETRY)
+        # Owner Round 12: a configured role restricts nothing, so both serve both stages.
+        configured = {"implementation": ["impl-a", "review-a"], "review": ["impl-a", "review-a"]}
         for stage in entry["stages"]:
             self.assertEqual(
                 self.deployment.serving(self.RETRY, stage=dict(stage),
-                                        job=dict(job), task=inherited),
+                                        job=dict(job), task=inherited, outputs=outputs),
                 configured[stage["kind"]])
             self.assertEqual(
                 self.deployment.serving(self.RETRY, stage=dict(stage),
-                                        job=dict(job), task=None), [])
+                                        job=dict(job), task=None, outputs=outputs), [])
         # THE LEGACY PATH, over the same real adapter and the same install.
         _workers, legacy = self.installed_job()
         self.assertEqual(
@@ -1640,8 +1647,8 @@ class TheConnectedAdmissionCarriesTheTask(connected.ConnectedCreationCase):
                                incarnation="manager-3")
         self.assertNotEqual(second["job_id"], first)
         self.assertEqual(second["binding"]["serving"],
-                         {"implementation": ["impl-a"],
-                          "review": ["review-a"]})
+                         {"implementation": ["impl-a", "review-a"],
+                          "review": ["impl-a", "review-a"]})
         held = self.store("retry-3")
         self.assertEqual(
             fresh_attempt.fresh_attempt_of(held,
@@ -1715,8 +1722,8 @@ class TheConnectedAdmissionCarriesTheTask(connected.ConnectedCreationCase):
         answer = self.admitted(store=store, incarnation="manager-3")
         self.assertEqual(answer["job_id"], self.RETRY)
         self.assertEqual(answer["binding"]["serving"],
-                         {"implementation": ["impl-a"],
-                          "review": ["review-a"]})
+                         {"implementation": ["impl-a", "review-a"],
+                          "review": ["impl-a", "review-a"]})
         self.assertEqual(
             {one["job_id"]: one["state"]
              for one in fresh_attempt.fresh_attempt_rows(store)},

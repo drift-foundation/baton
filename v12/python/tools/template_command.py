@@ -1,7 +1,9 @@
 """084A1 (DESIGN SCH-1c): `template add|check|list|show` -- a team's templates are files.
 
 `check FILE` runs the one validator (`templates.check_file`) and installs nothing. `add FILE` checks the file the same way and installs its exact
-bytes, immutable, as `<instance>/config/templates/NAME-N.json`: no image, worker or restart is needed. `list` and
+bytes, immutable, as `<instance>/config/templates/NAME-N.json`: no image, worker or restart is needed. 084B2b: `check
+--instance` and `add` also ask, before any effect, whether the instance's pool can run every stage
+(`creation_ports.refuse_infeasible`, 084T's one feasibility function), refusing with the fixes as data. `list` and
 `show` read the six built-ins and, with `--instance`, the installed ones. Every refusal says its fix in prose and
 carries the command as data (`command_errors.exit_lines`).
 """
@@ -82,6 +84,23 @@ def _checked(place, payload, selector):
         raise
 
 
+def _runnable(held, instance, again, effect):
+    """Refuse before any effect when `instance` (`pool_apply.Instance`) cannot run every stage of the checked file
+    `held` (`creation_ports.refuse_infeasible`, over the pool its own configuration freezes); the refusal carries its
+    fixes and `again`, the same command."""
+    from baton_v12.contracts import ContractRefusal
+    from baton_v12.job_manager import stage_roles
+    from tools import creation_ports
+    try:
+        creation_ports.refuse_infeasible(creation_ports.instance_pool(instance.destination),
+                                         stage_roles.file_stages(held), held["template"], _shown(instance.selector),
+                                         effect=effect)
+    except (creation_ports.BindingRefusal, ContractRefusal) as refusal:
+        failure = command_errors.CommandRefusal(str(refusal))
+        exits.attach(failure, [*exits.exits_of(refusal), again])
+        raise failure from None
+
+
 def _stages(held):
     """One line per stage: its id, name, role, kind, any tier and provider, and any approval after it."""
     width = max(len(one["id"]) for one in held["stages"])
@@ -94,11 +113,15 @@ def _stages(held):
 
 def cmd_check(args, stream):
     from baton_v12.job_manager import templates
-    if args.instance:
-        _instance(args.instance)  # A SELECTOR THAT NAMES NO INSTANCE is refused, never echoed as valid.
+    # A SELECTOR THAT NAMES NO INSTANCE is refused, never echoed as valid.
+    instance = _instance(args.instance)[0] if args.instance else None
     place = os.path.abspath(args.file)
     tail = ["--instance", _shown(args.instance)] if args.instance else []
     held = _checked(place, _payload(place, ["template", "check", "<file>", *tail]), args.instance)
+    if instance is not None:
+        _runnable(held, instance, exits.exit("check", command_errors.installed_argv(["template", "check", place, *tail]),
+                                             "check the file again once the pool can run it"),
+                  "the file is valid and nothing was installed")
     print(os.path.abspath(args.file) + ": " + held["template"] + " is valid (" + held["digest"] + ")", file=stream)
     for line in _stages(held):
         print(line, file=stream)
@@ -127,6 +150,9 @@ def cmd_add(args, stream):
     except ContractRefusal as refusal:
         exits.attach(refusal, [again])
         raise
+    # Asked of the same bytes too, so an installed template a later pool or tier-map change stranded is reported
+    # here rather than called unchanged.
+    _runnable(held, instance, again, "nothing was installed")
     target = instance.config / "templates" / templates.file_name(held["template"])
     if same:
         print(held["template"] + " (" + held["digest"] + ") is already installed at " + str(target)

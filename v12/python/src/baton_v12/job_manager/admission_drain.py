@@ -709,8 +709,14 @@ def failed_before_runtime(store, intent, control=None):
     uncertain runtime and no outstanding host preparation. Anything else --
     a reserved or recovery-required allocation, another release reason, an
     attached runtime -- keeps the intent pending.
+
+    09G: an admit call is over the same way once a complete cancellation
+    retired or fenced its attempt unstarted (`_cancelled_before_admission`),
+    so the serving tick ends it here and the replacement barrier never waits.
     """
     from . import scheduler
+    if intent.get("action") == "admit":
+        return _cancelled_before_admission(store, intent, control)
     if intent.get("action") not in ("launch", "dispatch"):
         return False
     attempt = intent["attempt_id"]
@@ -718,20 +724,67 @@ def failed_before_runtime(store, intent, control=None):
     if (allocation is None or allocation["allocation_state"] != "released"
             or allocation["release_reason"] != FAILED_BEFORE_RUNTIME):
         return False
-    if control is not None:
-        from ..worker_manager import attempts, workspaces
-        runtime = attempts.attempt_runtime_of(control, attempt)
-        if runtime is not None and (runtime.get("runtime_id") is not None
-                                    or runtime.get("execution_runtime") not in ("not-started", "cancel-requested", "quiescent", "destroyed")
-                                    or runtime.get("cleanup") == "failed"):
-            return False
-        if any(item["attempt_id"] == attempt for item in workspaces.outstanding_preparations(control)):
-            return False
+    return control is None or _started_nothing(control, attempt)
+
+
+# 09G: the cancellation target states of an attempt whose admit call can no longer act.
+CANCELLED_UNSTARTED = frozenset(("retired-before-admission", "fenced-unstarted"))
+
+
+def _cancelled_before_admission(store, intent, control):
+    """09G: an admit call a COMPLETE cancellation proves over.
+
+    A refused admission (a frozen tier no worker carries, say) throws inside
+    `effect`, so its intent stays in flight, and no runtime will ever report
+    an ending for it. Once the Run's cancellation owner reports shutdown
+    `complete` with this attempt `retired-before-admission` or
+    `fenced-unstarted` (or `ceased` after that fence, proved ended before
+    start), and the runtime owner shows no attached or live
+    runtime, no unsettled offer and no outstanding host preparation, the call
+    can no longer produce anything (a cancelled Job owes no admission and
+    `scheduler.reserve` refuses one: `projection.held`).
+    That report is the settlement; without the control store it is unknown.
+    Read outside a transaction, like `run_states`.
+    """
+    from . import cancellation
+    attempt = intent["attempt_id"]
+    if control is None or cancellation.fence_of(store, intent["job_id"]) is None:
+        return False
+    report = cancellation_report(store, intent["job_id"], observer(control))
+    if report is None or report["shutdown"] != "complete":
+        return False
+    from ..worker_manager import attempts
+    target = next((one for one in report["targets"] if one["attempt_id"] == attempt), None)
+    if target is None:
+        return False
+    # A fenced never-started attempt reads `ceased` once its cleanup completes; the
+    # fence order and the runtime owner's positive never-start still say it never ran.
+    if target["state"] not in CANCELLED_UNSTARTED and not (
+            target["state"] == "ceased" and any(one["effect"] == cancellation.FENCE_UNSTARTED for one in target["orders"])
+            and attempts.ended_before_start(control, attempt)):
+        return False
+    runtimes = attempts.runtime_recovery_inventory(control)
+    if any(one["runtime_attempt_id"] == attempt for one in _unsettled_offers(control, runtimes)):
+        return False
+    return _started_nothing(control, attempt)
+
+
+def _started_nothing(control, attempt):
+    """The runtime owner's positive never-start of `attempt`: no attached,
+    live or uncertain runtime, no failed cleanup, no outstanding preparation."""
+    from ..worker_manager import attempts, workspaces
+    runtime = attempts.attempt_runtime_of(control, attempt)
+    if runtime is not None and (runtime.get("runtime_id") is not None
+                                or runtime.get("execution_runtime") not in ("not-started", "cancel-requested", "quiescent", "destroyed")
+                                or runtime.get("cleanup") == "failed"):
+        return False
+    if any(item["attempt_id"] == attempt for item in workspaces.outstanding_preparations(control)):
+        return False
     return True
 
 
 def settle_failed_launches(store, control):
-    """End every in-flight launch intent `failed_before_runtime` proves over.
+    """End every in-flight launch, dispatch or admit intent `failed_before_runtime` proves over.
 
     The allocation release reason alone is not proof (a start failure can be
     recorded after a runtime attached), so the runtime owner's control store

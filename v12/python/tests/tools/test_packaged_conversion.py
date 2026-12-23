@@ -1,11 +1,10 @@
 """Host-only real frozen conversion; source verification checks the copied rows.
+09I: on this build (Job store schema 20, 084L/DEP-3a) the frozen convert refuses at the format check.
 
 No engine/provider is used. The frozen subprocess has no checkout environment.
 A missing selected bundle fails; this module belongs only to tools-packaged.
 """
-import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 
@@ -29,26 +28,25 @@ class FrozenConversion(source.Fixture):
                               cwd="/", env={"HOME": str(self.root), "PATH": "/usr/bin:/bin"},
                               text=True, capture_output=True, timeout=120)
 
-    def test_frozen_convert_records_exact_identity_and_replays(self):
+    def test_frozen_convert_refuses_at_the_format_check_and_changes_nothing(self):
+        """09I: RETIRED WITH SCHEMA 19, as 09E retired `test_job_store_conversion`'s cases. Job 084L (DESIGN SCH-1c,
+        owner 2026-12-21) moved this build's Job store to schema 20 with no converter from 19; the upgrade is
+        `job export` / `job load` (DEP-3a). The frozen convert -> verify -> cutover -> show of a schema-18 store pinned
+        the in-place 18 -> 19 behaviour; the frozen command now refuses convert at the format check, every time,
+        naming the move, with nothing copied or recorded and the source intact."""
         stamp = build_stamp.read(self.distro / "_internal" / build_stamp.FILENAME)
         expected = build_stamp.converter_sha256(source._DISTRIBUTION)
         self.assertEqual(stamp["job_store_converter_sha256"], expected, "host gate requires a fresh build of this candidate")
         self.assertFalse((self.distro / "_internal" / "tools" / "job_store_conversion.py").exists())
         for _ in range(2):
             done = self.ran("convert")
-            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+            for text in ("wrong converter for this build", "by export, fresh install and load", "Nothing was changed",
+                         "job export", "job load"):
+                self.assertIn(text, done.stdout + done.stderr)
             self.assertSourceIntact()
-            record = json.loads(Path(self.names["record"]).read_text())
-            self.assertEqual(record["converter"]["sha256"], expected)
-        # The fixture supplies its isolated status reader; verification still
-        # exercises the real converter, store, rows, receipts and access checks.
-        self.assertEqual(self.run_step("verify")[0], 0)
-        for step in ("cutover", "cutover", "show"):
-            done = self.ran(step)
-            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertEqual(Path(self.names["retired"]).read_bytes(), self.source)
-        history = json.loads((Path(self.destination) / source.conversion.HISTORY).read_text())
-        self.assertEqual(history["converter"]["sha256"], expected)
+            for key in ("partial", "converted", "record"):
+                self.assertFalse(os.path.lexists(self.names[key]))
 
     def test_frozen_missing_identity_refuses_before_copying(self):
         stamp_path = self.distro / "_internal" / build_stamp.FILENAME

@@ -1,5 +1,6 @@
 """Custody preparation for an owner-selected phase under the instance guard."""
 from ..contracts import ContractRefusal
+from ..provider_policy import assignment as _assignment
 from . import attempts, review_cycles, intake, manager_signature
 
 
@@ -159,6 +160,20 @@ def _retain_unverified_prior(store, line, checkpoint, selection, profile, retent
                 verified=False, eligibility='non-verified-prior-work')
 
 
+def _kind(selection):
+    """084E1 (review r1 C-b): the Start's phase's frozen kind (`produce`, `review`) its selection carries
+    (`stage_record_kind`), never its stage key; a selection recorded before it carried one keeps the keys it named."""
+    kind = selection.get('stage_record_kind')
+    if kind is not None:
+        return kind
+    return {'review': _assignment.REVIEW, 'design-review': _assignment.REVIEW, 'implementation': _assignment.PRODUCE,
+            'design': _assignment.PRODUCE}.get(selection['stage_kind'])
+
+
+def _reviewing(selection):
+    return _kind(selection) == _assignment.REVIEW
+
+
 def prepare(store, *, selection, profile, retention_policy_digest, recovery=None):
     _upgrade_verdicts(store)
     kind = 'review-line.owner-start'
@@ -167,19 +182,21 @@ def prepare(store, *, selection, profile, retention_policy_digest, recovery=None
     found, result = store.replay(operation, signature, kind=kind)
     if found:
         return result
-    failed_review = selection['prior'][selection['stage_id']]['attempt_id'] if selection['stage_kind'] == 'design-review' else None
+    # 084E1 (review r1 C-b): an approval review's retry is the one Start whose selection pins the design input.
+    failed_review = selection['prior'][selection['stage_id']]['attempt_id'] if selection.get('design_input') else None
     line = inspect(store, line_id=selection.get('line_id'), failed_review=failed_review, authority_uuid=selection['actor']['authority_uuid'], work_id=selection['work_id'],
                    attempt_ids=[one['attempt_id'] for one in selection['prior'].values()])
     phase = selection['stage_kind']
     candidate = selection['candidate']
-    if phase in ('review', 'design-review'):
+    reviewing = _reviewing(selection)
+    if reviewing:
         reviewable(store, line)
     if line is None:
-        if phase in ('review', 'design-review') or candidate is not None:
+        if reviewing or candidate is not None:
             refuse('the selected phase has no retained candidate')
         return store.transact(operation, kind, signature, lambda _: {'line_id': None})
     if line['state'] == 'writing':
-        if phase not in ('implementation', 'design'):
+        if reviewing:
             refuse('a writing line must first resume its retained writer phase')
         if candidate is None and _unstarted_writer(store, selection) is not None:
             # Work 030 (owner, pilot gate): a writer whose runtime never
@@ -228,7 +245,7 @@ def prepare(store, *, selection, profile, retention_policy_digest, recovery=None
         writer = review_cycles.writer_of(store, checkpoint['writer_id'])
         if writer['runtime_attempt_id'] != candidate['attempt_id']:
             refuse('selected candidate has another producer')
-    if phase in ('review', 'design-review') and checkpoint is None:
+    if reviewing and checkpoint is None:
         refuse('review requires a verified published checkpoint')
     clean = _unstarted_writer(store, selection) if line['state'] == 'writing' else None
     if clean is not None and clean['line_id'] != line['line_id']:
@@ -241,11 +258,11 @@ def prepare(store, *, selection, profile, retention_policy_digest, recovery=None
             refuse('recovered input belongs to another line or successor')
         profile.validate_recovery_input(line['line_path'], recovery['evidence'], residue=recovery['protocol_residue'])
     elif checkpoint is not None:
-        if phase == 'implementation':
+        if _kind(selection) == _assignment.PRODUCE:
             prior_work = _retain_unverified_prior(store, line, checkpoint, selection, profile, retention_policy_digest)
         profile.validate(line['line_path'], checkpoint['evidence'], current=True)
     before = line['state']
-    target = ('review-ready' if phase in ('review', 'design-review') else 'correction-ready' if checkpoint else 'idle')
+    target = ('review-ready' if reviewing else 'correction-ready' if checkpoint else 'idle')
 
     def act(connection):
         current = review_cycles.line_of(store, line['line_id'])

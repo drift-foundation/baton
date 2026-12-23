@@ -553,7 +553,8 @@ def _add_worker(instance, worker_id, args, *, stream, runner=None):
                        "place with `pool set-resources` (the command below), every other selection kept.",
                        ("fix", _resize_words(instance, worker_id, args.cpus, args.memory), "change its caps"))
     if args.worker and sized:
-        raise _refusal("--cpus and --memory compose a worker, and --worker " + args.worker + " is already composed "
+        from baton_v12 import command_line
+        raise _refusal("--cpus and --memory compose a worker, and " + command_line.operand("--worker", args.worker) + " is already composed "
                        "with its own caps. Add it as composed, then change its caps in place (the commands below).",
                        ("add", pool.add_worker_words(None, instance.selector, getattr(args, "template", None)
                                                      or "<template>", worker_id=worker_id, document=args.worker),

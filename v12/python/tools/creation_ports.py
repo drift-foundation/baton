@@ -35,75 +35,265 @@ class ImplementationWorkerRequired(BindingRefusal):
     code = "implementation-worker-required"
 
 
-def _fits(worker, version):
-    """07U (080, review r3 G3): THE ONE rule whether a configured worker may be selected for a Run on `version`, its
-    declared outputs compared for EVERY template: a handoff-capable template's result contract
-    (`role_capability.declared_result_contract`, the rule admission holds it to, `creation._declared_contract`); a
-    baseline one's, no handoff output -- a worker declaring `handoff` or `response` owes a turn the native handoff
-    context drives, which a baseline Run never delivers (`stage_execution.handoff_document_for`)."""
-    from baton_v12.contracts import ContractRefusal
-    from baton_v12.job_manager import role_capability, role_contract
-    if not role_contract.is_handoff_capable(version):
-        return not {role_contract.HANDOFF_OUTPUT, role_contract.RESPONSE_OUTPUT} & {
-            one.get("name") for one in _outputs(worker)}
-    try:
-        role_capability.declared_result_contract(role_contract.contract_for(version), _outputs(worker))
-    except ContractRefusal:
-        return False
-    return True
-
-
-def _outputs(worker):
-    return ((worker.get("deployment") or {}).get("input_manifest") or {}).get("outputs") or []
-
-
-def _serves(worker, version):
-    """07U: whether a configured worker is ADVISED for `version` (`served_templates`): it fits (`_fits`), and a
-    provider-selecting REVIEW worker declares the review result -- one declaring only `proposal` is refused by every
-    provider adapter's review turn (`claude_agent._selected`, Drift 33), so it is advised for no template."""
-    from baton_v12.job_manager import review_driver
-    if worker.get("role") == "review" and (worker.get("deployment") or {}).get("provider_contract") \
-            and review_driver.FINDINGS_OUTPUT not in [one.get("name") for one in _outputs(worker)]:
-        return False
-    return _fits(worker, version)
-
-
-def served_templates(workers):
-    """07U: the job templates a pool serves -- every one each of whose roles has configured workers, EVERY one of
-    them serving it (`_serves`; 080, review r3 C-b: admission may select any of them, so one that does not would
-    refuse the advised command)."""
-    from baton_v12.job_manager import templates
-    held = [one for one in workers if type(one) is dict]
-
-    def serving(version):
-        # 084L (review r1/r2 EDGE): each stage's workers by THE ONE eligibility (`scheduler.eligible_among`), so a
-        # pool whose one worker could not also be reviewed independently serves no template.
-        from baton_v12.job_manager import scheduler, stage_roles
-        records = [stage_roles.key_stage(role["kind"]) for role in templates.template_of(version)["roles"]]
-        return [scheduler.eligible_among(held, records, each)[0] for each in records]
+def served_templates(held):
+    """07U, 084B2b (review r1 K): THE ONE ANSWER to which built-in templates the pool of HELD (a held deployment
+    configuration, `stage_execution.held_configuration`) runs: every one whose stages a binding set runs
+    (`infeasible`, at the start tier). 084B2d (owner: any worker serves any stage): a worker's declared outputs or
+    role decide nothing -- the stage supplies its outputs when it is served (`job_task.with_outputs`). The pool may
+    hold no stage worker: then it runs none."""
+    from baton_v12.job_manager import scheduler, stage_roles, templates
+    pool = pool_of(held)
+    workers = scheduler.stage_workers(held["workers"])
     return sorted(version for version in templates.TEMPLATES
-                  if all(found and all(_serves(one, version) for one in found) for found in serving(version)))
+                  if workers and infeasible(pool, stage_roles.template_stages(version)) is None)
 
 
-def unserved(lanes, version, selector):
-    """07U (owner ruling 2026-12-19; review r2 G3): a Run on `version` is refused before admission when ANY selected
-    worker, implementer or reviewer, does not fit it (`_fits`); the refusal names every one and carries each one's
-    in-place rebuild for `version` as data (`pool.rebuild_exit`), so running them once makes the retry succeed."""
-    from baton_v12.job_manager import creation, templates
-    from tools import pool
-    # 084L3: a worker selected for several stages (a configured role restricts nothing) is named, and rebuilt, once.
-    wrong = list({one["worker_id"]: one for found in lanes.values() for one in found if not _fits(one, version)}.values())
-    if not wrong:
+def installed_file(version, destination):
+    """084B2c: the checked file (`templates.installed_templates`) of the team template VERSION names, installed at
+    DESTINATION (`template add`); None for a built-in, without a destination, or for a name not installed there
+    (`templates.run_template` then refuses it in `template_of`'s words)."""
+    from baton_v12.job_manager import templates
+    if version in templates.TEMPLATES or destination is None:
+        return None
+    return templates.installed_templates(destination).get(templates.short_name(version))
+
+
+# -- 084B2b (proposal 2.6/2.7): checked up front, never mid-Run ---------------------------------------------------
+#
+# A worker serves any stage (owner Round 12). Whether a pool can run a template is ONE question, asked through 084T's one feasibility function (`cost_tier.infeasible` over
+# `cost_tier.binding_sets`) with every stage record and the pool's tier map -- None when unset, the transitional policy
+# `cost_tier` alone holds -- over the pool document the instance's configuration freezes (`stage_execution._pool`), by
+# `template check --instance`, `template add`, creation and `job replace-run`.
+
+_EXITS = 8
+
+
+def pool_of(held):
+    """The pool document a held deployment configuration (`stage_execution.held_configuration`) freezes: its workers
+    as `binding_sets` reads them (principals included) and its catalog (start tier, tier map)."""
+    from baton_v12.job_manager import scheduler
+    from tools import stage_execution
+    try:
+        pool = stage_execution._pool(held, None)
+    except ContractRefusal as refusal:
+        raise BindingRefusal(str(refusal)) from None
+    # Review r1 2/3: AND EACH WORKER'S PRINCIPAL as its deployment names it (`scheduler.worker_shape`), which
+    # independence compares: two workers of one principal never review each other. The pool document leaves it to
+    # the Authority's resolution at activation.
+    principals = {one["worker_id"]: scheduler.worker_shape(one)["canonical_principal"] for one in held["workers"]}
+    return dict(pool, workers=[dict(one, canonical_principal=principals.get(one["worker_id"]))
+                               for one in pool.get("workers") or [] if type(one) is dict])
+
+
+def instance_pool(destination):
+    """`pool_of` the instance at DESTINATION as configured now; refused (BindingRefusal) when it has no deployment
+    configuration yet."""
+    return pool_of(DeploymentDerivation(destination).held())
+
+
+def template_records(version, destination=None):
+    """THE STAGE RECORDS an up-front check reads for VERSION: a built-in's (`stage_roles.template_stages`), else -- an
+    installed team template (`template add`) of the instance at DESTINATION -- its installed file's
+    (`stage_roles.file_stages`); a name that is neither is refused in `templates.template_of`'s words."""
+    from baton_v12.job_manager import stage_roles
+    held = installed_file(version, destination)
+    return stage_roles.template_stages(version) if held is None else stage_roles.file_stages(held)
+
+
+def _default(pool, tier):
+    catalog = pool.get("catalog") or {}
+    return ({"tier": catalog.get("start_tier"), "reason": "start"} if tier is None
+            else {"tier": tier, "reason": "owner"})
+
+
+def _workers(pool):
+    return [one for one in pool.get("workers") or [] if type(one) is dict]
+
+
+def _tier_map(pool):
+    """The pool's tier map, or None when it froze none (`cost_tier`'s transitional policy reads None)."""
+    from baton_v12.job_manager import model_catalog
+    return (pool.get("catalog") or {}).get(model_catalog.TIER_MAP) or None
+
+
+def request_choices(selection):
+    """084B2b (review r2 K): THE ONE READING of a creation selection's worker choices -- `(pin, eligible_profiles,
+    diversity)`: its `implementation_worker`, its `eligible_profiles` (stage kind -> installed profile names) and its
+    `provider_diversity` -- each refused when malformed. The derivation and the up-front check both read it."""
+    choices = selection.get("eligible_profiles", {})
+    diversity = selection.get("provider_diversity")
+    if type(choices) is not dict or set(choices) - {"design", "implementation", "review"}:
+        raise BindingRefusal("eligible_profiles must map implementation/review to installed profile names")
+    if diversity not in (None, "preferred", "required"):
+        raise BindingRefusal("provider_diversity must be preferred or required")
+    return selection.get("implementation_worker"), choices, diversity
+
+
+def pin_of(producer, records):
+    """The `binding_sets` FIXED of a creation pin (--implementation-worker): the slot of the Run's first producer
+    among its frozen RECORDS (084B2c review r2 1: its provider binding included), which its producers share
+    (`scheduler.run_slots`); empty without one."""
+    from baton_v12.job_manager import cost_tier, stage_roles
+    first = next((one for one in records if stage_roles.is_producer(one)), None)
+    return {cost_tier.slot(first): producer} if producer is not None and first is not None else {}
+
+
+def chosen_workers(found, names, shared, kind):
+    """THE ONE READING of stage KIND's requested profile NAMES (review r2 K/5): the workers of FOUND (those eligible
+    for the stage) carrying them, refused unless NAMES is a nonempty unique list each on one of them -- naming the
+    profiles that are not, the stage and the fix (review r3 EDGE). SHARED names the stage keys of the binding the
+    stage shares (one producer binding: each names the same workers)."""
+    if type(names) is not list or not names or any(type(name) is not str for name in names) or len(set(names)) != len(names):
+        raise BindingRefusal("eligible profile names must be a nonempty unique list")
+    kept = [one for one in found if one["deployment"]["profile_name"] in names]
+    missing = sorted(set(names) - {one["deployment"]["profile_name"] for one in kept})
+    if missing:
+        eligible = sorted({one["deployment"]["profile_name"] for one in found})
+        raise BindingRefusal(
+            "requested profile is not installed for this role: --" + kind + "-profile " + ", ".join(missing)
+            + " is on no worker eligible for the " + kind + " stage (eligible there: " + (", ".join(eligible) or "none")
+            + ")" + (f", or the profiles named for {', '.join(shared)} differ: they share the Run's one producer "
+                     f"binding, so each names the same workers" if len(shared) > 1 else "")
+            + ". Fix: change or drop --" + kind + "-profile; nothing was created or scheduled")
+    return kept
+
+
+def selection_slots(lanes, records):
+    """`(candidates, slots)`: each stage's selected workers of LANES (`{stage key: [worker]}`) as `binding_sets`'
+    CANDIDATES by slot (stages sharing a slot hold the workers they all name), and each stage's slot, read through the
+    Run's stage RECORDS (`stage_roles.stage_of`, review r1 1; one lane per stage, never collapsed by role label)."""
+    from baton_v12.job_manager import cost_tier, stage_roles
+    candidates, slots = {}, {}
+    for kind, found in lanes.items():
+        key = slots[kind] = cost_tier.slot(stage_roles.stage_of(records, kind))
+        ids = {one["worker_id"] for one in found}
+        candidates[key] = ids if key not in candidates else candidates[key] & ids
+    return candidates, slots
+
+
+def infeasible(pool, records, *, tier=None, diverse=False, candidates=None, fixed=None):
+    """Why POOL (`instance_pool`) cannot run every template stage of RECORDS (frozen stage records), naming each stage,
+    its tier and the providers that lack it; None when a binding set exists. Every record and the map go straight to
+    084T's one feasibility function (`cost_tier.infeasible`); stages without a `tier` run at TIER (the owner's
+    `--tier`), else the instance's start tier; DIVERSE is the Run's required provider diversity; CANDIDATES and FIXED
+    its selection (`DeploymentDerivation._selected_slots`)."""
+    from baton_v12.job_manager import cost_tier
+    return cost_tier.infeasible(records, _workers(pool), _tier_map(pool), _default(pool, tier), candidates=candidates,
+                                fixed=fixed, diverse=diverse)
+
+
+def infeasible_exits(pool, records, selector, *, tier=None):
+    """The fixes for `infeasible`'s cause, as data: `pool set-tier` for each stage's tier on each provider that serves
+    it and lacks an entry; `pool add-worker` for a stage naming a provider no worker runs; and otherwise (the cause is
+    independence or the delivery review's provider) `pool add-worker` for another worker."""
+    from baton_v12.job_manager import cost_tier, model_catalog, stage_roles
+    from tools import pool as pools
+    held_map = _tier_map(pool)
+    default = _default(pool, tier)
+    workers = _workers(pool)
+    found = {}
+
+    def one_exit(label, words, text):
+        argv, fill = pools.template(words)
+        found.setdefault(tuple(argv), exits.exit(label, argv, text, fill))
+
+    for one in cost_tier._template_stages(records):
+        lane, provider = cost_tier._slot_parts(cost_tier.slot(one))
+        at = cost_tier.stage_tier(one, default)[0]
+        serving = sorted({w["provider"] for w in workers if cost_tier._serves(w, provider) and w.get("provider")})
+        if provider is not None and provider not in serving:
+            one_exit("Worker " + provider, pools.add_worker_words(lane, selector),
+                     "add a " + provider + " worker for stage " + one["key"])
+        for each in serving if held_map is not None else ():
+            if model_catalog.serving_tier(held_map, each, at) is None:
+                one_exit("Tier " + each + " " + str(at), model_catalog.set_tier_argv(each, at, selector=selector),
+                         "map tier " + str(at) + " of " + each + " to a model@level (stack stopped)")
+    if not found:
+        one_exit("Worker", pools.add_worker_words(stage_roles.KIND_LANES[stage_roles.REVIEW], selector),
+                 "add a worker independent of every producer (of another provider when diversity is required)")
+    return list(found.values())[:_EXITS]
+
+
+def refuse_infeasible(pool, records, what, selector, *, tier=None, diverse=False, candidates=None, fixed=None,
+                      effect="nothing was created or scheduled"):
+    """Refuse (BindingRefusal, its fixes as data) when POOL cannot run every stage of RECORDS (`infeasible`); WHAT
+    names the template."""
+    cause = infeasible(pool, records, tier=tier, diverse=diverse, candidates=candidates, fixed=fixed)
+    if cause is None:
         return
-    named = {}
-    for one in wrong:
-        named.setdefault(one["role"] or "stage", []).append(one["worker_id"])
     refusal = BindingRefusal(
-        "these selected workers of this pool do not serve " + templates.short_name(version) + ", their declared "
-        "outputs not the result it binds (" + creation.named_workers(named)
-        + "); with the instance stopped, rebuild each in place for it (the commands below), then run the same "
-        "command again. Nothing was created or scheduled")
-    raise exits.attach(refusal, [pool.rebuild_exit(one, selector, version) for one in wrong])
+        "this instance's pool cannot run " + what + ": " + cause + ". Map the missing tiers with `pool set-tier` or "
+        "add a worker with `pool add-worker` (the commands below), then run the same command again; " + effect)
+    raise exits.attach(refusal, infeasible_exits(pool, records, selector, tier=tier))
+
+
+def refuse_infeasible_run(jobs, job_id, work_id, root, selector, *, tier=None, effect):
+    """084B2b (review r1 8): a successor Run of Job JOB_ID's template (its frozen stage records,
+    `stage_roles.job_stages`) is checked against the pool of the instance at ROOT (its destination) before it is
+    recorded, at TIER (the owner's `--tier` for it), else the Work's recorded owner tier, else the start tier, under
+    the provider diversity the Job's Runs were created with (`scheduler.run_diversity`, review r1 8)."""
+    from baton_v12.job_manager import cost_tier, scheduler, stage_roles
+    if tier is None:
+        owner = cost_tier.owner_tier(jobs, work_id)
+        tier = owner["tier"] if owner else None
+    stages = stage_roles.job_stages(jobs, job_id)
+    pool = instance_pool(root)
+    refuse_infeasible(pool, stages, "this Job's template", selector, tier=tier,
+                      diverse=scheduler.run_diversity(jobs, job_id) == "required",
+                      candidates=inherited_candidates(jobs, job_id, pool, stages), effect=effect)
+
+
+def inherited_candidates(jobs, job_id, pool, stages):
+    """084B2c (084B2b r3 EDGE): `binding_sets`' CANDIDATES a successor of Job JOB_ID inherits -- each template stage's
+    slot restricted to the workers of POOL (`instance_pool`) whose profile, name and digest, its resolution's stage
+    admits (`profile_choices.matches`: its eligible profiles, else its one profile), which the successor is resolved
+    with (`replace_run._successor_resolution`); kinds sharing a slot hold the workers they all name. None for a Job
+    with no retained resolution."""
+    from baton_v12.job_manager import cost_tier, creation, profile_choices, stage_roles
+    origin = stage_roles.origin_job(jobs, job_id)
+    resolution = None if origin is None else creation.resolution_of(jobs, origin)
+    if resolution is None:
+        return None
+    records = {one["key"]: one for one in cost_tier._template_stages(stages)}
+    candidates = {}
+    for one in resolution["stages"]:
+        if one["kind"] not in records:
+            continue
+        ids = {w["worker_id"] for w in _workers(pool) if profile_choices.matches(one, w.get("profile_name"), w.get("profile_digest"))}
+        key = cost_tier.slot(records[one["kind"]])
+        candidates[key] = ids if key not in candidates else candidates[key] & ids
+    return candidates
+
+
+def preflight(request, place):
+    """084B2b (reviews r1-r3 5): a scheduling request no store holds as pending or created is checked against the
+    instance's pool BEFORE ITS FIRST EFFECT -- before its operands are retained and before its Job identity is reserved
+    or a refused attempt is requeued -- through the derivation's own check (`DeploymentDerivation.preflight`), at the
+    captured Work's owner tier when one is recorded. A request the Job store holds pending or created (retried after a
+    pool change) answers from its receipt instead, so it is never told nothing was created. The store is read through
+    the one read-only opener (`instance.read_stores`)."""
+    from baton_v12.job_manager import creation
+    from tools import instance
+    root = place["instance"]
+    tier = None
+    with instance.read_stores(instance.read(instance.layout(root)["instance"]), incarnation="creation-preflight") as (
+            _, jobs):
+        if jobs is not None:
+            if answered(jobs, request):
+                return
+            tier = creation.request_owner_tier(jobs, request)
+    DeploymentDerivation(root).preflight(request, tier=tier)
+
+
+def answered(jobs, request):
+    """Whether the Job store JOBS answers REQUEST from a receipt (its request pending or created, or the creation
+    recorded), so no pool check applies; a refused request is asked again before it is requeued (review r3 5)."""
+    from baton_v12.job_manager import creation, creation_requests
+    job_id = request["task"].get("job_id")
+    if job_id is None:
+        return False
+    held = creation_requests.status(jobs, job_id)
+    return (held is not None and held["state"] != "refused") or creation.recorded_creation(jobs, request)[0]
 
 
 class DeploymentDerivation:
@@ -158,6 +348,14 @@ class DeploymentDerivation:
                 f"Job's input, policy, Work or profiles from")
         return json.loads(place.read_text())
 
+    def _destination(self):
+        return self._root if self._root.is_dir() else None
+
+    def template_file(self, version):
+        """084B2c: the installed team template file VERSION names on this instance (`installed_file`), the definition
+        a Run of it is resolved from (`templates.run_template`); None for a built-in."""
+        return installed_file(version, self._destination())
+
     def held(self):
         from tools import stage_execution
 
@@ -183,79 +381,41 @@ class DeploymentDerivation:
         if isinstance(selection, dict):
             selection = dict(selection)
             verification_project = selection.pop("verification_project", None)
-            producer = selection.pop("implementation_worker", None)
-            choices = selection.pop("eligible_profiles", {})
-            diversity = selection.pop("provider_diversity", None)
-            if type(choices) is not dict or set(choices) - {"design", "implementation", "review"}:
-                raise BindingRefusal("eligible_profiles must map implementation/review to installed profile names")
-            if diversity not in (None, "preferred", "required"):
-                raise BindingRefusal("provider_diversity must be preferred or required")
-        kinds = self._kinds
-        from baton_v12.job_manager import role_contract
-        if isinstance(selection, dict) and selection.get('template_version') == role_contract.DESIGN_TEMPLATE_2:
-            kinds = ('design', 'implementation', 'review')
+            producer, choices, diversity = request_choices(selection)
+            for member in ("implementation_worker", "eligible_profiles", "provider_diversity"):
+                selection.pop(member, None)
+        from baton_v12.job_manager import cost_tier, scheduler, stage_roles
+        records = [stage_roles.key_stage(kind) for kind in self._kinds]
+        version = selection.get("template_version") if isinstance(selection, dict) else None
+        if version:
+            # 084B2b (no template is special; review r1 C-b): the selected template's own stage records, keyed by
+            # stage key (design-code/2's design-review stays its own stage), its template stages by their owner
+            # (`cost_tier._template_stages`) -- never a named template; 084B2c: a team template's installed file's.
+            records = cost_tier._template_stages(template_records(version, self._destination()))
         # 084L (owner Round 12, 2026-12-22: "workers can fulfil any role"): EACH STAGE'S WORKERS BY THE ONE
         # ELIGIBILITY (`scheduler.eligible` via `scheduler.eligible_among`), decided from the whole Run -- a worker
         # takes a stage if every stage can still be served once it does; a configured role restricts nothing
         # (`scheduler.stage_workers`). design-code/2's design and implementation share one producer binding
         # (`scheduler.run_slots`), which a creation pin (--implementation-worker) holds.
-        from baton_v12.job_manager import cost_tier, scheduler, stage_roles
-        records = [stage_roles.key_stage(kind) for kind in kinds]
-        slots = scheduler.run_slots(records)
-        bound = {cost_tier.slot(stage_roles.key_stage("implementation")): producer} if producer is not None else {}
-        lanes = {}
-        serving = scheduler.stage_workers(held["workers"])
-        if not serving:
-            # No role is required of a pool (owner 2026-12-15, 04S), so a
-            # Run owing a stage no worker serves is refused HERE, before any
-            # effect, rather than admitted as a Run that waits. Owner ruling
-            # (015 cutover): this is the SCHEDULING check -- `job schedule`
-            # and `job create --schedule` bind here; a parked `job create`
-            # records no Run and needs no worker or role.
-            from tools import command_errors, pool
-            raise BindingRefusal(
-                f"this instance configures no worker that takes template stages, and a Job "
-                f"with a {kinds[0]} stage that no worker can serve would "
-                f"never run. Add one with `" + command_errors.command_text(pool.add_worker_words(
-                    kinds[0], template=(selection.get("template_version") if isinstance(selection, dict) else None) or "<template>"))
-                + "` before scheduling a Run that owes that stage; nothing was created or scheduled (a parked "
-                "`job create` without --schedule needs no worker)")
-        for kind in kinds:
-            record = stage_roles.key_stage(kind)
-            shared = [each["key"] for each in slots.get(cost_tier.slot(record), [record])]
-            # Required diversity is judged by `_admissible_review` once profiles are chosen (it names that refusal's fixes).
-            found, reasons = scheduler.eligible_among(held["workers"], records, record, bound=bound)
-            if not found and producer is not None and "implementation" in shared:
-                raise BindingRefusal(f"no configured implementation worker named {producer!r} can take the {kind} "
-                                     f"stage: {reasons.get(producer, 'it is not a configured worker that takes template stages')}")
-            if not found and kind == "review":
-                # The review's own refusals, each with its fix (`_admissible_review`): independence, diversity.
-                self._admissible_review(records, {"review": serving, "implementation": serving}, bound, diversity)
-            if not found:
-                # None may take it (084X review r1): each worker's reason, and the fix that runs -- an independent
-                # worker (`add_reviewer_words`, as `_admissible_review`'s), which a Run held by independence, a named
-                # provider or a tier needs (084L3: no dead end).
-                from tools import command_errors
-                raise BindingRefusal(
-                    f"no configured worker can take the {kind} stage of this Run (its binding: {', '.join(shared)}): "
-                    + "; ".join(f"{name} -- {why}" for name, why in sorted(reasons.items()))
-                    + ". Fix: add an independent worker with `" + command_errors.command_text(self.add_reviewer_words())
-                    + "`; nothing was created or scheduled")
-            for each in shared:
-                if each not in choices:
-                    continue
-                names = choices[each]
-                if type(names) is not list or not names or any(type(name) is not str for name in names) or len(set(names)) != len(names):
-                    raise BindingRefusal("eligible profile names must be a nonempty unique list")
-                found = [one for one in found if one["deployment"]["profile_name"] in names]
-                if set(names) != {one["deployment"]["profile_name"] for one in found}:
-                    raise BindingRefusal("requested profile is not installed for this role" + (
-                        f", or the profiles named for {', '.join(shared)} differ: they share the Run's one producer "
-                        f"binding, so each names the same workers" if len(shared) > 1 else ""))
-            lanes[kind] = found
-        if isinstance(selection, dict) and selection.get("template_version"):
-            from tools import instance
-            unserved(lanes, selection["template_version"], instance.layout(str(self._root))["instance"])
+        bound = pin_of(producer, records)
+        lanes = self._lanes(held, records, producer, choices, diversity, version)
+        # 084B2d (owner: any worker serves any stage): THE STAGE SUPPLIES ITS OUTPUTS. A Run freezing its own output
+        # limits (`stage_roles.declared_outputs`, a team template's) serves every worker under them, whatever the
+        # worker's manifest declares (`job_task.serving_outputs`) -- so no worker is refused for its declared outputs,
+        # and every lane agrees on the one Job input identity below.
+        from tools import job_task
+        outputs = stage_roles.declared_outputs(records, version)
+        lanes = {kind: [dict(one, deployment=job_task.serving_outputs(one["deployment"], outputs)) for one in found]
+                 for kind, found in lanes.items()}
+        # Provider diversity is a review's (each review stage's own lane, by its frozen kind).
+        reviews = {one["key"] for one in records if stage_roles.is_review(one)}
+        peers = scheduler.run_slots(records)
+
+        def chosen(kind):
+            # A profile flag names its stage's binding (`chosen_workers` applies it to every stage sharing the slot),
+            # so each of those stages freezes the flag's eligible profiles.
+            return kind in choices or any(each["key"] in choices
+                                          for each in peers.get(cost_tier.slot(stage_roles.stage_of(records, kind)), []))
         # 05Q (review r2): EVERY selected worker is checked against the model
         # catalog as activation checks it -- the vendor of its model and
         # model@level entries (06D: never its level) -- whatever the Job's
@@ -267,7 +427,7 @@ class DeploymentDerivation:
             lanes = self._admissible_review(records, lanes, bound, diversity)
         if isinstance(selection, dict):
             from baton_v12.job_manager import creation
-            from tools import job_task, pool_policy
+            from tools import pool_policy
             # Bootstrap Work is provenance, not a constraint on an ordinary
             # Job's generated Work. Compare shared inputs on the actual Work;
             # retain every worker's runtime identity and configured policy grant.
@@ -279,26 +439,20 @@ class DeploymentDerivation:
                     manifest = job_task.manifest_on_work(deployment["input_manifest"], work_id)
                     projected.append(dict(one, deployment=dict(deployment, input_manifest=manifest)))
                 lanes[kind] = projected
+        from baton_v12.job_manager import templates
         answer = {"work_id": self._agreed(lanes, self._work_of, "the Work"),
+                  # 084B2d (r1 5): one lane, and so one profile, per stage KEY -- stated, never inferred.
+                  "keyed": templates.PER_STAGE,
                   "input_digest": self._agreed(lanes, self._input_of,
                                                "the submitted input"),
                   "policy_digest": self._agreed(lanes, self._policy_of,
                                                 "the submitted policy"),
-                  "profiles": {kind: self._profile_choices(kind, found, choices, diversity)
+                  "profiles": {kind: self._profile_choices(kind, found, chosen(kind), diversity if kind in reviews else None)
                                for kind, found in lanes.items()},
                   # 02O: each eligible worker's OWN bounds, so creation can
                   # refuse a request that fits only a split maximum.
                   "worker_bounds": {
                       kind: [self._own_bounds(one) for one in found]
-                      for kind, found in lanes.items()},
-                  # W385331 C1: WHAT EACH LANE ACTUALLY DECLARES, the
-                  # installed manifest's own outputs per worker, so the Job
-                  # manager can hold them to the selected template's result
-                  # contract before anything durable happens.
-                  "declarations": {
-                      kind: {one["worker_id"]: json.loads(json.dumps(
-                          one["deployment"]["input_manifest"]["outputs"]))
-                             for one in found}
                       for kind, found in lanes.items()}}
         verifier_configuration = (held.get("private_verifier") or {}).get("configuration", {})
         configured = verifier_configuration.get("profiles_by_project", {}).get(verification_project, verifier_configuration.get("profiles"))
@@ -312,7 +466,6 @@ class DeploymentDerivation:
         # Job identity, so two independent Jobs never share a claim. Without a
         # selection the answer above is still the installed fact.
         from baton_v12.job_manager import creation
-        from tools import job_task
 
         if type(selection) is not dict:
             job_task.instructions_for(selection)
@@ -325,10 +478,147 @@ class DeploymentDerivation:
             if type(selection) is dict else selection)
         work_id = nominated_work or creation.generated_work_id(
             self.configuration().get("authority_uuid"), selection["job_id"])
+        producing = next(one["key"] for one in records if stage_roles.is_producer(one) or one["kind"] is None)
         return dict(answer, work_id=work_id,
-                    **self._for_task(lanes, selection, work_id))
+                    **self._for_task(lanes, selection, work_id, lanes[producing], outputs))
 
-    def _for_task(self, lanes, selection, work_id):
+    def _lanes(self, held, records, producer, choices, diversity, version):
+        """084B2b (review r3 K/5, owner round 4): THE ONE SELECTION CALCULATION -- each stage kind's workers of HELD by
+        the one eligibility over the Run's stage RECORDS (`scheduler.eligible_among`), the binding design and
+        implementation share (`scheduler.run_slots`), the creation pin PRODUCER (`pin_of`) and the requested profile
+        CHOICES (`chosen_workers`) -- `{stage key: [worker]}`, ONE LANE PER STAGE of RECORDS in stage order (084B2c
+        review r3 1: never per role label), or the refusal naming what fails. The derivation and the up-front check
+        (`_selected_slots`) both run it."""
+        from baton_v12.job_manager import cost_tier, scheduler, stage_roles
+        kinds = tuple(one["key"] for one in records)
+        slots = scheduler.run_slots(records)
+        bound = pin_of(producer, records)
+        lanes = {}
+        serving = scheduler.stage_workers(held["workers"])
+        if not serving:
+            self._no_stage_worker(kinds[0], version)
+        for kind in kinds:
+            record = stage_roles.stage_of(records, kind)
+            shared = [each["key"] for each in slots.get(cost_tier.slot(record), [record])]
+            # Required diversity is judged by `_admissible_review` once profiles are chosen (it names that refusal's fixes).
+            found, reasons = scheduler.eligible_among(held["workers"], records, record, bound=bound)
+            if not found and producer is not None and cost_tier.slot(record) in bound:
+                raise BindingRefusal(f"no configured implementation worker named {producer!r} can take the {kind} "
+                                     f"stage: {reasons.get(producer, 'it is not a configured worker that takes template stages')}")
+            if not found and stage_roles.is_review(record):
+                # The review's own refusals, each with its fix (`_admissible_review`): independence, diversity.
+                self._admissible_review(records, {one: serving for one in kinds}, bound, diversity)
+            if not found:
+                # None may take it (084X review r1): each worker's reason, and the fix that runs -- an independent
+                # worker (`add_reviewer_words`, as `_admissible_review`'s), which a Run held by independence, a named
+                # provider or a tier needs (084L3: no dead end).
+                from tools import command_errors
+                raise BindingRefusal(
+                    f"no configured worker can take the {kind} stage of this Run (its binding: {', '.join(shared)}): "
+                    + "; ".join(f"{name} -- {why}" for name, why in sorted(reasons.items()))
+                    + ". Fix: add an independent worker with `" + command_errors.command_text(self.add_reviewer_words())
+                    + "`; nothing was created or scheduled")
+            for each in shared:
+                if each in choices:
+                    found = chosen_workers(found, choices[each], shared, each)
+            lanes[kind] = found
+        # 084B2c (084B2b r4 EDGE): a profile flag for a stage this template does not have still names installed
+        # profiles -- a missing one is refused naming it, the stage and the fix, never silently ignored.
+        keys = {one["key"] for one in records}
+        for kind in sorted(set(choices) - keys):
+            installed = {one["deployment"]["profile_name"] for one in serving}
+            missing = [name for name in choices[kind] if name not in installed] if type(choices[kind]) is list else []
+            if missing:
+                raise BindingRefusal(
+                    "requested profile is not installed: --" + kind + "-profile " + ", ".join(missing) + " is on no "
+                    "configured worker (installed: " + (", ".join(sorted(installed)) or "none") + "), and this "
+                    "template has no " + kind + " stage. Fix: drop --" + kind + "-profile; nothing was created or "
+                    "scheduled")
+        return lanes
+
+    def _selected_slots(self, held, records, request):
+        """Review r1-r3 5: a creation REQUEST's own selection as `binding_sets` reads it -- `(candidates, fixed)` --
+        computed by the derivation's own calculation (`_lanes`) over the template's stage RECORDS, so a selection the
+        derivation would refuse is refused before any effect, and a pool runs a template up front only with the
+        workers this Run may actually bind. `(None, None)` for a request naming no pin and no profile."""
+        from baton_v12.job_manager import cost_tier
+        producer, choices, diversity = request_choices(request)
+        if producer is None and not choices:
+            return None, None
+        records = cost_tier._template_stages(records)
+        lanes = self._lanes(held, records, producer, choices, diversity, request.get("template"))
+        return selection_slots(lanes, records)[0], pin_of(producer, records) or None
+
+    @staticmethod
+    def _no_stage_worker(kind, version):
+        """No role is required of a pool (owner 2026-12-15, 04S), so a Run owing a stage no worker serves is refused
+        before any effect, rather than admitted as a Run that waits. Owner ruling (015 cutover): this is the
+        SCHEDULING check -- `job schedule` and `job create --schedule` bind here; a parked `job create` records no Run
+        and needs no worker or role."""
+        from tools import command_errors, pool
+        raise BindingRefusal(
+            f"this instance configures no worker that takes template stages, and a Job "
+            f"with a {kind} stage that no worker can serve would "
+            f"never run. Add one with `" + command_errors.command_text(pool.add_worker_words(
+                kind, template=version or "<template>"))
+            + "` before scheduling a Run that owes that stage; nothing was created or scheduled (a parked "
+            "`job create` without --schedule needs no worker)")
+
+    def preflight(self, request, *, tier=None):
+        """084B2b: THE UP-FRONT CHECK of a creation REQUEST, before any effect: the pool runs every stage of the
+        template it names (`refuse_infeasible`, at TIER, under its required diversity) -- a built-in or a team template
+        installed here (084B2c: a Run of either is created and dispatched from its own records) -- with the request's
+        own selection. Refused with the fixes as data."""
+        from baton_v12.job_manager import templates
+        from tools import instance
+        version = templates.version_named(templates.requested_version(request))
+        selector = instance.layout(str(self._root))["instance"]
+        from baton_v12.job_manager import scheduler
+        held = self.held()
+        records = template_records(version, self._destination())
+        if not scheduler.stage_workers(held["workers"]):
+            self._no_stage_worker(scheduler.PRODUCER_LANE, templates.short_name(version))
+        pool = pool_of(held)
+        diverse = request.get("provider_diversity") == "required"
+        # Review r1 5: a pin only another tier serves is refused naming that tier first, even where the whole pool
+        # does not run the template at this one.
+        self._selection_runs(held, pool, records, request, templates.short_name(version), selector, tier=tier,
+                             diverse=diverse, pool_runs=infeasible(pool, records, tier=tier, diverse=diverse) is None)
+        refuse_infeasible(pool, records, templates.short_name(version), selector, tier=tier, diverse=diverse)
+        templates.run_template(version, self.template_file(version))
+
+    def _selection_runs(self, held, pool, records, request, what, selector, *, tier, diverse, pool_runs=True):
+        """Review r1/r2 5: a pool that runs WHAT is refused for this REQUEST when its own selection -- its pin and
+        eligible profiles (`_selected_slots`, refusing what the derivation refuses) -- leaves no binding set, naming
+        that cause and both fixes: change or drop the flags it names (only those it gave: review r2 EDGE), or add a
+        worker (as data). Where the pool itself does not run WHAT (POOL_RUNS false) only a pin another tier serves is
+        refused here; the pool's own refusal (`refuse_infeasible`) answers the rest."""
+        candidates, fixed = self._selected_slots(held, records, request)
+        cause = None if candidates is None and fixed is None else infeasible(
+            pool, records, tier=tier, diverse=diverse, candidates=candidates, fixed=fixed)
+        if cause is None:
+            return
+        flags = (["--implementation-worker"] if fixed else []) + ["--" + kind + "-profile" for kind in sorted(
+            request.get("eligible_profiles") or {})]
+        # 084B2c (09G item 2; review r2 5): a pinned selection that runs only at another tier than the Run's start (or
+        # --tier) is refused naming each tier that runs it WHOLE -- every tier the map serves (`model_catalog.map_tiers`,
+        # a stage's tier being a floor), judged by the one feasibility check -- never admitted to DECISION.
+        from baton_v12.job_manager import model_catalog
+        tiers = [] if not fixed else [one for one in model_catalog.map_tiers(_tier_map(pool))
+                                      if one != _default(pool, tier)["tier"] and infeasible(
+                                          pool, records, tier=one, diverse=diverse, candidates=candidates, fixed=fixed) is None]
+        if not pool_runs and not tiers:
+            return
+        refusal = BindingRefusal(
+            "this request's own selection (" + ", ".join(flags) + ") cannot run " + what + ": "
+            + cause + ". Fix: change or drop " + " or ".join(flags)
+            + (", or set a tier that runs this selection (" + ", ".join(str(one) for one in tiers) + ") with --tier on a "
+               "parked `job create` (without --schedule) or on `job revise` of the parked Job, then schedule it" if tiers else "")
+            + (", or use --provider-diversity preferred" if diverse else "") + ", or add a worker with `pool "
+            "add-worker` (the command below), then run the same command again; nothing was created or scheduled")
+        raise exits.attach(refusal, infeasible_exits(pool, records, selector, tier=tier))
+
+    def _for_task(self, lanes, selection, work_id, producing, outputs=None):
         """This Job's own task, and the input identity that names it.
 
         THE INSTALLED TASK IS THE BASE AND EVERY LANE MUST AGREE ABOUT IT,
@@ -358,7 +648,7 @@ class DeploymentDerivation:
         # producer's, which is the one `_correspondent` compares against.
         # Job input identity and task bytes already agree across the lanes.
         # Runtime/profile fields legitimately differ; each executor uses its own.
-        installed_manifest = json.loads(self._manifest_of(sorted(lanes["implementation"], key=lambda one: one["worker_id"])[0]))
+        installed_manifest = json.loads(self._manifest_of(sorted(producing, key=lambda one: one["worker_id"])[0]))
         # THE WORK IS THIS PORT'S OWN ANSWER and is added here rather than
         # asked of the caller. A creation that had to learn the Work before it
         # could compose a selection would have to call this port twice --
@@ -369,8 +659,12 @@ class DeploymentDerivation:
         # declares it from here on, and its replacement Runs inherit it with this manifest.
         from baton_v12.job_manager import role_contract
         from tools import pool_apply
-        cap = role_contract.job_candidate_cap(pool_apply.candidate_cap_of(self._root),
-                                              selection.get("template_version"))
+        setting = pool_apply.candidate_cap_of(self._root)
+        cap = role_contract.job_candidate_cap(setting, selection.get("template_version"))
+        # 084B2c: a Run freezing its own outputs (084B2d: OUTPUTS, served to every worker) keeps its own candidate
+        # cap, never the legacy one, unless the setting is larger.
+        if outputs is not None and cap is not None and cap <= role_contract.candidate_cap(outputs):
+            cap = None
         held = job_task.per_job_delivery(
             installed_task, installed_manifest,
             dict(selection, work_id=work_id), cap)
@@ -488,26 +782,26 @@ class DeploymentDerivation:
         narrowed to the workers some feasible set holds for its slot, so the
         frozen eligible profiles never let reservation pick the sole eligible
         reviewer as producer, with or without a tier map."""
-        reviewers = lanes.get("review")
-        if not reviewers:
-            return lanes
         from baton_v12.job_manager import cost_tier, scheduler, stage_roles
         from tools import command_errors
+        # 084B2c (review r2 1): which lanes review and which produce is their frozen records' kind, never a lane's
+        # spelling; and each worker is shaped as dispatch shapes it (`scheduler.worker_shape`: the provider its
+        # selection runs, which a stage's provider binding names) -- its catalog vendor only words the refusal.
+        kinds = {kind: stage_roles.stage_of(records, kind) for kind in lanes}
+        reviewers = [one for kind, found in lanes.items() if stage_roles.is_review(kinds[kind]) for one in found]
+        if not reviewers:
+            return lanes
         producer = next(iter(bound.values()), None)
-        shaped, candidates, slots = {}, {}, {}
-        for kind, found in lanes.items():
-            key = slots[kind] = cost_tier.slot(stage_roles.key_stage(kind))
-            ids = {one["worker_id"] for one in found}
-            candidates[key] = ids if key not in candidates else candidates[key] & ids
-            for one in found:
-                shaped[one["worker_id"]] = dict(scheduler.worker_shape(one), provider=self._provider_of(one))
+        candidates, slots = selection_slots(lanes, records)
+        shaped = {one["worker_id"]: scheduler.worker_shape(one) for found in lanes.values() for one in found}
+        vendors = {one["worker_id"]: self._provider_of(one) for found in lanes.values() for one in found}
 
         def feasible(diverse):
             return cost_tier.binding_sets(records, list(shaped.values()), None, {"tier": None, "reason": "creation"},
                                           candidates=candidates, fixed=bound or None, diverse=diverse)
         profiles = ", ".join(sorted({one["deployment"]["profile_name"] for one in reviewers}))
-        producers = [one for kind, found in lanes.items() if kind != "review" for one in found
-                     if producer is None or one["worker_id"] == producer]
+        producing = [one for kind, found in lanes.items() if stage_roles.is_producer(kinds[kind]) for one in found]
+        producers = [one for one in producing if producer is None or one["worker_id"] == producer]
         sets = feasible(diversity == "required")
         if sets:
             held = {key: {one[key]["worker_id"] for one in sets} for key in candidates}
@@ -522,10 +816,10 @@ class DeploymentDerivation:
         one = next((one for one in producers
                     if not any(scheduler.independent(shaped[r["worker_id"]], shaped[one["worker_id"]], "required") for r in reviewers)),
                    producers[0])
-        provider = shaped[one["worker_id"]]["provider"]
-        runs = ", ".join(sorted({str(shaped[r["worker_id"]]["provider"]) for r in reviewers
+        provider = vendors[one["worker_id"]]
+        runs = ", ".join(sorted({str(vendors[r["worker_id"]]) for r in reviewers
                                  if scheduler.independent(shaped[r["worker_id"]], shaped[one["worker_id"]])}))
-        pinned = ("" if producer is not None or len(lanes.get("implementation", [])) < 2 else
+        pinned = ("" if producer is not None or len(producing) < 2 else
                   ", pin an implementation worker whose vendor differs with --implementation-worker")
         raise BindingRefusal(
             f"--provider-diversity required cannot be met: {one['role'] or 'stage'} worker {one['worker_id']!r} runs "
@@ -535,17 +829,17 @@ class DeploymentDerivation:
             f"vendor with `" + command_errors.command_text(self.add_reviewer_words())
             + "`" + pinned + ", or use --provider-diversity preferred; nothing was created")
 
-    def _profile_choices(self, kind, found, choices, diversity):
+    def _profile_choices(self, kind, found, chosen, diversity):
         profiles = sorted({(one["deployment"]["profile_name"], one["deployment"]["profile_digest"]) for one in found})
         if len({name for name, value in profiles}) != len(profiles):
             # A name with conflicting bytes is ambiguous, not another choice.
             self._profile(kind, found)
-        if kind not in choices and len(profiles) == 1:
+        if not chosen and len(profiles) == 1:
             answer = self._profile(kind, found)
         else:
             entries = [dict(profile_name=name, profile_digest=value) for name, value in profiles]
             answer = dict(entries[0], eligible_profiles=entries)
-        if kind == "review" and diversity is not None:
+        if diversity is not None:
             answer["provider_diversity"] = diversity
         from baton_v12.job_manager import worker_resources
         # 02O: THE LANE'S CEILING IS THE MOST ANY ELIGIBLE WORKER ADMITS, not
@@ -874,7 +1168,15 @@ def retain_request(request, *, path=None, place=None):
         return candidate, path
 
     if path.exists():
-        return existing()
+        held, retained = existing()
+        if place is not None:
+            # 084B2b (review r2 5): RETAINED OPERANDS NO STORE ANSWERS are asked too, before the Job identity is
+            # reserved or a refused attempt is requeued.
+            preflight(held, place)
+        return held, retained
+    if place is not None:
+        # 084B2b (review r1 5): A FRESH REQUEST'S FIRST EFFECT IS THIS FILE, so the pool is asked first.
+        preflight(request, place)
     if "job_id" not in request["task"]:
         request["task"]["job_id"] = named or str(uuid.uuid4())
     creation.intent_of(request)

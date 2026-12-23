@@ -543,7 +543,10 @@ class ThreeCharacterLegacyIndex(StableWorkIdCase):
         self.assertIn(self.captures[1]['work_id'], detail)
         self.assertIn('Historical reason retained', detail)
         # All identifiers and the complete reason remain reachable at minimum
-        # terminal size through the normal detail scrolling keys.
+        # terminal size through the normal detail scrolling keys. 094 (owner
+        # 2026-12-22): a phase's identities and reasons are its diagnostics,
+        # shown by `d` exactly as before; without it the phase shows its rounds.
+        session.key('diagnostics')
         narrow = []
         for _ in range(100):
             narrow.extend(session.frame(8, 60).lines)

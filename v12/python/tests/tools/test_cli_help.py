@@ -156,8 +156,11 @@ class InstalledHelp(unittest.TestCase):
                 # Positional command choices share a single parser.
                 commands = next((a.choices for a in child._actions if not a.option_strings and a.choices), None)
                 variants = [selected + [verb] for verb in commands] if commands else [selected]
-                # A moved verb is checked against its new owner's parser below.
-                variants = [argv for argv in variants if cli_renames.match(argv) is None]
+                # A moved verb is checked against its new owner's parser below. 09I: so is a module mapped under
+                # its new spelling (084E1 `run approval`/`run approve`), whose wire `--job` the installed leaf shows
+                # as R (`test_renamed_leaves_show_their_owning_parser_operands`).
+                variants = [argv for argv in variants if cli_renames.match(argv) is None
+                            and not any(tuple(argv[:len(row.new)]) == row.new for row in cli_renames.RENAMES if row.new)]
                 for argv in variants:
                     with self.subTest(module=name, argv=argv):
                         help_text = self.help(argv)

@@ -32,6 +32,11 @@ class MaintenanceRefusal(Exception):
     pass
 
 
+class MoveRefusal(MaintenanceRefusal):
+    """09I (DEP-3a): a refusal whose remedy is the export, fresh install and load it carries as exits, not a retry
+    of the upgrade, so `upgrade` re-raises it unwrapped."""
+
+
 def _require(condition, reason):
     if not condition:
         raise MaintenanceRefusal(reason)
@@ -308,14 +313,48 @@ def _conversion_plan(paths):
     result = []
     for key, current, source, converter in (("authority_store", authority_schema.SCHEMA_VERSION, 9, authority_conversion),
                                            ("job_store", job_schema.SCHEMA_VERSION, job_store_conversion.SOURCE_VERSION, job_store_conversion)):
-        with closing(_readonly(paths[key])) as connection:
-            version = int(dict(connection.execute("SELECT key,value FROM meta"))["schema_version"])
+        version = _schema_version(paths[key])
         if version != current and not (key == "authority_store" and version in authority_schema.IN_PLACE_FROM):
             # Job 015: an IN_PLACE_FROM Authority needs no converter; the
             # runtime upgrade below migrates it (10 -> 11) under its intent.
             _require(version == source, f"{key} schema {version} has no converter to {current}; install an intermediate forward release with upgrade --distro INTERMEDIATE")
             result.append(converter)
     return result
+
+
+def _schema_version(path):
+    with closing(_readonly(path)) as connection:
+        return int(dict(connection.execute("SELECT key,value FROM meta"))["schema_version"])
+
+
+def _refuse_unconverted_jobs(paths, document, distro):
+    """09I (084L, DESIGN SCH-1c/DEP-3a): an instance whose Job store (PATHS) is at a format this build converts no
+    further refuses, as a `MoveRefusal`, BEFORE the upgrade's first effect (superseded journal, drain, stop, snapshot), naming the move as exits (`store.move_exits`): schema 18 by the
+    converter's own format check (`job_store_conversion._shapes`), the previous release's format (which this release
+    exports read-only, `store.EXPORT_READABLE`) by its export with the NEW release DISTRO's command (INSTALL.md,
+    "Move to a later release"), a fresh install and load."""
+    from baton_v12 import exits
+    from baton_v12.job_manager.store import EXPORT_READABLE, move_exits
+    from baton_v12.job_manager import schema as job_schema
+    from tools import job_export, job_store_conversion, stack_command
+    if job_store_conversion.TARGET_VERSION == EXPORT_READABLE[-1]:
+        return  # a build the in-place converter still carries
+    if (version := _schema_version(paths["job_store"])) == job_schema.SCHEMA_VERSION:
+        return
+    if version == job_store_conversion.SOURCE_VERSION:
+        try:
+            job_store_conversion._shapes(document)
+        except job_store_conversion.ConversionRefusal as refused:
+            raise MoveRefusal(str(refused)) from refused  # its exits travel by the cause chain (`exits.carried`)
+    if version == EXPORT_READABLE[0]:
+        raise exits.attach(MoveRefusal(
+            f"job_store schema {version} is the previous release's format and this build converts no store in place; "
+            f"move the instance's Jobs by export, fresh install and load. Nothing was changed"),
+            move_exits(instance.own_argv(dict(instance.layout(document["destination"]),
+                                              command=str(Path(distro) / stack_command.COMMAND)),
+                                         ["job", "export", "--output", "<jobs.json>"]),
+                       "export the instance's Jobs with this release's command, which reads that format read-only",
+                       job_export.load_argv("<jobs.json>"), job_export.LOAD_FILL))
 
 
 def _converted_status_reader(document, snapshot, status_file):
@@ -346,6 +385,9 @@ def upgrade(place, distro, *, stream, worker_images=None, wait_seconds=600, comm
         retry = shlex.join([str(Path(distro) / "baton-v12-stack"), "upgrade", "--instance", str(place), "--distro", str(distro)] +
                            (["--worker-images", str(worker_images)] if worker_images else []))
         try:
+            # Before any effect, the superseded-journal publish included: a Job store this build moves only by
+            # export, fresh install and load refuses here, saying nothing was changed.
+            _refuse_unconverted_jobs(paths, document, distro)
             record = json.loads(journal.read_bytes()) if journal.exists() else None
             operands = dict(instance=_binding(document), runtime=target, workers=wanted)
             if record and record["operands"] != operands:
@@ -477,5 +519,7 @@ def upgrade(place, distro, *, stream, worker_images=None, wait_seconds=600, comm
                 print("Next: " + shlex.join([installed["command"], *spoken(installed, ["manager", "resume-admissions", *common,
                                             "--epoch", str(drain["drain"]["open"]["epoch"]), "--operation-id", "OWNER-NEW-ID"])]), file=stream)
                 return 0
+        except MoveRefusal:
+            raise
         except Exception as failure:
             raise MaintenanceRefusal(str(failure) + "; fix forward, then retry: " + retry) from failure

@@ -172,6 +172,39 @@ def successor(store, stage):
     return episodes.attempting(row, episodes.live_of(store, stage["stage_id"]))
 
 
+BASELINE_VERSION = "baton.v12.job-template.implementation-review/1"
+
+
+def pool_composed(manifest, version=BASELINE_VERSION):
+    """084B2e: an installed fixture MANIFEST declaring what the pool's own composer writes for a worker of VERSION
+    (`next_run_bindings.composed_outputs` under `pool._declared_outputs`: a baseline one's single required `proposal`,
+    a handoff-capable one's contract outputs), re-identified (`job_task.with_outputs`) -- never a hand-built copy."""
+    from baton_v12.job_manager import templates
+    from tools import job_task, next_run_bindings, pool
+
+    return job_task.with_outputs(manifest, next_run_bindings.composed_outputs(
+        manifest["outputs"][0], pool._declared_outputs(version, templates.template_of(version))))
+
+
+def run_served(manifest, version=BASELINE_VERSION):
+    """084B2e: MANIFEST as a worker is served it for a VERSION Run -- the Run's frozen output declaration
+    (`stage_roles.declared_outputs`) applied by the shared composer (`job_task.with_outputs`), the step creation and
+    serving both take (`creation_ports`, `stage_execution._served_deployment`); a fake derivation takes it too."""
+    from baton_v12.job_manager import stage_roles
+    from tools import job_task
+
+    return job_task.with_outputs(manifest, stage_roles.declared_outputs((), version))
+
+
+class PoolComposedWorkers:
+    """084B2e: a mixin for a fixture pool (`SingleWorkerCase`'s `config`) whose installed manifest is what a real pool
+    composes for the `/1` Runs its cases create (`pool_composed`); creation and serving apply the Run's outputs."""
+
+    def setUp(self):
+        super().setUp()
+        self.manifest = self.config["input_manifest"] = pool_composed(self.config["input_manifest"])
+
+
 def stage(kind="implementation", work_id=WORK_A, depends_on=None,
           profile_name="reference", profile_digest=PROFILE):
     return {"kind": kind, "work_id": work_id, "profile_name": profile_name,

@@ -500,8 +500,9 @@ class JoinedNomination(test_connected_startup.ConnectedStartupCase):
         from tools import account_identities
 
         def resolved(deployment, *, worker_id, **given):
-            producers = {one['worker_id'] for one in self.configuration()['workers'] if one['role'] == 'implementation'}
-            return dict(accounts=['claude-team' if worker_id in producers else 'codex-solo'], unresolved=[])
+            # 09H: any worker serves any stage (084L5, 084B2d), so a reviewer on another account would take the
+            # implementation; every worker of this pool is on the paused account.
+            return dict(accounts=['claude-team'], unresolved=[])
 
         def status():
             code, out, err = self.router(['job', 'status', display, '--instance', self.selector])

@@ -160,9 +160,10 @@ class TheCommandIsBundledAndItsVocabularyIsItsOwn(WorkCommandCase):
         # 01L S6e moved the instance lifecycle (start, stop, publish,
         # repository, upgrade-runtime, bootstrap) under `instance`.
         # 04S S2 added the `account` noun (owner approval 2026-12-15).
+        # 084A1 added the `template` noun (DESIGN SCH-1c, owner-approved 2026-12-21: `template add/check/list/show`).
         self.assertEqual(set(stack_command.COMMANDS) - {"tui", "snapshot", "upgrade", "catalog",
                                                         "scheduler", "instance", "admin", "attempt", "job", "run",
-                                                        "account"},
+                                                        "account", "template"},
                          BEFORE - {"logs", "attempt-diagnostics", "record", "disposition",
                                    "start", "stop", "publish", "repository", "bootstrap"})
 

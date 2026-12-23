@@ -2843,6 +2843,11 @@ STATED_OWNERS = {
     ("caller", "review_cycles.py:grant_writer", "advancing"):
         "`advancing is not True and advancing is not False` refuses any other value as its first check; True only "
         "narrows admission to `_advancing_checkpoint`, so no value can skip a state or checkpoint check",
+    # 084D1: a producer that is not the delivering one, under the same rule as `advancing`; True only withholds the
+    # accepted verdict's integration eligibility (`record_verdict`), never a check.
+    ("caller", "review_cycles.py:grant_writer", "intermediate"):
+        "`value is not True and value is not False` refuses any other value as its first check (one loop with "
+        "`advancing`); True is journalled and only withholds integration eligibility, so no value can skip a check",
     ("caller", "review_cycles.py:review_boundary", "profile"):
         "an injected profile aggregate whose validate capability is typed before use",
     # W384870 S1: the two restoration entries type their profile aggregate
@@ -11837,6 +11842,9 @@ class EveryProbeProvesItArrived(BoundaryCase):
               lambda: review_cycles.released_state(store, SURROGATE, None))
         probe("review_cycles.py:released_state", "checkpoint_id", "a released line's checkpoint identity",
               lambda: review_cycles.released_state(store, "writer-1", SURROGATE))
+        # 084D1: whether a checkpoint is an intermediate one, read through `checkpoint_of`.
+        probe("review_cycles.py:intermediate_checkpoint", "checkpoint_id", "an intermediate checkpoint identity",
+              lambda: review_cycles.intermediate_checkpoint(store, SURROGATE))
         probe("review_cycles.py:restore_abandoned_correction", "retention_policy_digest", "a retention policy digest",
               lambda: review_cycles.restore_abandoned_correction(store, attempt_id="attempt-1", generation=1,
                                                                  retention_policy_digest=SURROGATE, profile=None, launcher=None, cessation=None))

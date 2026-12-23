@@ -161,8 +161,9 @@ class FromTheReleaseTarballToAScheduledJob(release_fixture.ReleaseTarballInstall
                        "--verification", "sh tests/verify.sh",
                        "--request-file", str(self.disk / "first-run-request.json"))
         created = json.loads(done.stdout)
-        self.assertEqual(created["servable"], {"implementation": ["claude-team-impl"],
-                                               "review": ["claude-team-review"]})
+        # 09I (as 09H for `test_connected_startup`): any worker serves any stage (084L5), so each lane lists both.
+        self.assertEqual(created["servable"], {"implementation": ["claude-team-impl", "claude-team-review"],
+                                               "review": ["claude-team-impl", "claude-team-review"]})
         # The Job (code: Work) the Run (code: Job) was created for: queued and ready on the implementation route.
         status = json.loads(self.ok(installed, "job", "status", created["work_id"], "--instance",
                                     self.selector).stdout)

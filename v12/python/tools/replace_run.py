@@ -193,7 +193,9 @@ def _carried(jobs, control, *, work_id, run, base):
 def _successor_resolution(original, successor):
     request = templates._request_of(original)
     request["task"] = dict(request["task"], job_id=successor, submission_id="replacement-" + successor)
-    return templates.resolve(request, configuration=templates._configuration_of(original))
+    # 084B2c: a team template's Run is resolved again from the stages its resolution froze (`templates._pinned_file`).
+    return templates.resolve(request, configuration=templates._configuration_of(original),
+                             installed=templates._pinned_file(original))
 
 
 def _next_action(jobs, control, authority, binding, display):
@@ -312,6 +314,15 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=N
                 _refuse(reason_live + "; replace-run needs an ended Run")
             if accepted["refusals"]:
                 _refuse(accepted["refusals"][0])
+            # 084B2b (review r1 8): THE SUCCESSOR'S BINDING SET, before anything is recorded -- 084T's feasibility
+            # function over the instance's pool at the successor's tier, with its fixes as data.
+            from baton_v12.exits import exits_of, refusal as refused
+            from tools import creation_ports
+            try:
+                creation_ports.refuse_infeasible_run(jobs, expect_run, work_id, selector["destination"], selector_path,
+                                                     tier=tier, effect="nothing was replaced")
+            except creation_ports.BindingRefusal as refusal:
+                raise refused("refused", "precondition", str(refusal), exits_of(refusal)) from None
             runs, source = accepted["runs"], accepted["source"]
             successor = str(uuid4())
             kept = _retained_input(jobs, control, work_id=work_id, run=expect_run, base=source["revision"])

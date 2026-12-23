@@ -565,12 +565,10 @@ class TheRegistryBindsTwoRevisionsAndPreservesTheFirst(unittest.TestCase):
              "baton.v12.job-template.implementation-review/3",
              "baton.v12.job-template.implementation-review/4"])
 
-    def test_the_configured_default_is_still_the_first_revision(self):
-        """"Do not change the configured default implicitly"."""
-        self.assertEqual(templates.DEFAULT_TEMPLATE,
-                         templates.IMPLEMENTATION_REVIEW)
-        self.assertEqual(templates.DEFAULT_TEMPLATE,
-                         "baton.v12.job-template.implementation-review/1")
+    def test_no_default_template_remains(self):
+        """084B2b (owner rulings 2026-12-19/21): there is no default to move -- every request names its template."""
+        self.assertFalse(hasattr(templates, "DEFAULT_TEMPLATE"))
+        self.assertEqual(templates.IMPLEMENTATION_REVIEW, "baton.v12.job-template.implementation-review/1")
 
     def request(self, **named):
         held = {
@@ -596,14 +594,15 @@ class TheRegistryBindsTwoRevisionsAndPreservesTheFirst(unittest.TestCase):
                      "review": {"profile_name": "reviewer",
                                 "profile_digest": "sha256:" + "b" * 64}}}
 
-    def test_a_bare_request_still_resolves_to_the_first_revision(self):
-        """THE PRESERVED LEGACY PATH, driven through the real resolver rather
-        than asserted from the constant."""
-        resolved = templates.resolve(self.request(),
+    def test_a_bare_request_is_refused_naming_the_flag(self):
+        """084B2b: the former legacy path (a bare request resolving the first revision) is refused, naming
+        --template, driven through the real resolver."""
+        with self.assertRaises(ContractRefusal) as caught:
+            templates.resolve(self.request(), configuration=self.CONFIGURATION)
+        self.assertIn("--template", str(caught.exception))
+        resolved = templates.resolve(self.request(template=templates.IMPLEMENTATION_REVIEW),
                                      configuration=self.CONFIGURATION)
-        self.assertEqual(resolved["template"]["version"],
-                         templates.IMPLEMENTATION_REVIEW)
-        self.assertEqual(resolved["template"]["origin"], "configured-default")
+        self.assertEqual(resolved["template"]["version"], templates.IMPLEMENTATION_REVIEW)
 
     def test_the_second_revision_resolves_when_a_request_names_it(self):
         """The new version is selectable with NO request-schema change,

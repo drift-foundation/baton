@@ -754,8 +754,8 @@ replacement or withdrawal on a bound ruling chain returns the headline to
 The JSON `design_approval` member retains the approval receipt, current epoch,
 recorded invalidation message IDs, opened episode identities and launch
 authorization. The receipt's design verdict remains separate from the current
-code stage's `review_verdict`. Inspect/propose with `run design-proposal R`
-and approve the displayed JSON with `run approve-design R` (see QUICKSTART).
+code stage's `review_verdict`. Write the approval document with `run approval R`
+and approve exactly it with `run approve R --document FILE` (see QUICKSTART).
 An exact historical retry returns its receipt without changing this status.
 
 To withdraw a standing ruling through the owner CLI:

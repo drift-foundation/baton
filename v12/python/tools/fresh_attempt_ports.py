@@ -794,7 +794,7 @@ class DeploymentBinding:
             self._configuration(),
             {"job_id": job_id, "job_work_id": work_id}, task)
 
-    def serving(self, job_id, *, stage, job, task=None, template=None, cap=None):
+    def serving(self, job_id, *, stage, job, task=None, cap=None, outputs=None):
         """Which configured workers can serve THIS stage of THIS Job.
 
         THE OPERANDS ARE THE SUBMITTED ONES. The first cut of this adapter
@@ -823,7 +823,7 @@ class DeploymentBinding:
         try:
             compatible = stage_execution.servable_workers(
                 configured, binding, dict(stage, job_id=job_id), job, task,
-                template_version=template, cap=cap)
+                cap=cap, outputs=outputs)
         except ContractRefusal:
             # THE SELECTOR'S OWN REFUSAL IS AN ANSWER HERE, not a failure.
             # `_job_workers` refuses when nothing can serve the stage, and

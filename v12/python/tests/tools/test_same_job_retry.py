@@ -313,6 +313,11 @@ class NamedPhaseRetry(unittest.TestCase):
         templates.check_template(definition)
         self.enterContext(mock.patch.object(templates, 'TEMPLATES',
             dict(templates.TEMPLATES, **{version: templates._frozen(definition)})))
+        # 09I: every registered built-in has its packaged file (084B2e: a built-in Run's output declaration is its
+        # pinned version's file, `stage_roles.declared_outputs`); this one's is implementation-review/3's, renamed.
+        self.enterContext(mock.patch.object(templates, 'BUILTINS', dict(templates.BUILTINS, **{
+            templates.short_name(version): dict(templates.BUILTINS['implementation-review/3'],
+                                                template=templates.short_name(version), version=version)})))
 
         revision = dict(role_contract._HANDOFF, template=version,
             schema='baton.v12.development-role-contract.retry-fixture/1',

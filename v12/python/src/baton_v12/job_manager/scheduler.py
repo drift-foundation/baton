@@ -721,6 +721,17 @@ def stage_record(store, stage, stages=None):
     return stage_roles.stage_of(held, stage["kind"]) or stage_roles.key_stage(stage["kind"])
 
 
+def delivers(store, stage):
+    """084D1: THE ONE READING of whether a stage row is its Job's DELIVERING producer (`stage_roles.delivering`), by
+    the Job's frozen records and never its key: the producer the delivery review consumes, whose candidate takes the
+    managed verification gate. Every other producer's checkpoint is intermediate. A row naming no Job delivers
+    nothing."""
+    if not dict(stage).get("job_id"):
+        return False
+    records = stage_roles.job_stages(store, stage["job_id"])
+    return stage_record(store, stage, records) is stage_roles.delivering(records)
+
+
 def binding_role(store, job_id, key):
     """084C1, 084T: the role a Job's binding of the stage keyed KEY is held under (`role_assignments.role`): that
     stage's SLOT (`cost_tier.slot`) -- its frozen lane, or for a stage naming `provider` the lane at that provider. A
@@ -755,6 +766,18 @@ def lane_keys(store, job_id, role):
     """084C1: the keys of a Job's stages whose binding is held under ROLE (a binding slot, `binding_role`)."""
     from .cost_tier import slot
     return stage_keys(store, job_id, lambda one: slot(one) == role)
+
+
+def integration_operation(store, stage):
+    """084D1 (review r1, C-c): whether a stage row is the INTEGRATION OPERATION (`stage_roles.is_operation`) -- its key
+    with no template stage behind it, read from its Job's frozen record, so a team's producer keyed `integration` is
+    an ordinary producer. The record is read only for that key; a row naming a Job STORE does not hold (or no store)
+    is read by its key alone, so the binding's own refusal names that Job."""
+    if stage.get("kind") != "integration":
+        return False
+    if store is None or (dict(stage).get("job_id") and not stage_roles.holds(store, stage["job_id"])):
+        return True
+    return stage_roles.is_operation("integration", "integration", stage_record(store, stage))
 
 
 def _is_publication(record):
@@ -2805,6 +2828,7 @@ def replacement_barrier(store, authority, control, binding, *, integration_accou
     for intent in admission_drain.pending_effects(store):
         # Work 03P: a launch that failed before its runtime started is over;
         # the serving tick ends its intent, and this read does not wait on it.
+        # 09G: so is an admit a complete cancellation retired or fenced unstarted.
         if intent['job_id'] in jobs and not admission_drain.failed_before_runtime(store, intent, control):
             hold('dispatch intent requires reconciliation', intent['operation_id'])
     for job_id in sorted(jobs):

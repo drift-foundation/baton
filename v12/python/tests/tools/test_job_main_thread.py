@@ -125,6 +125,11 @@ class MainConversation(fixture.HandoffCase):
             session.key('inbox')
             session._reader.join(5)
             self.assertTrue(session.poll())
+            # 094 (owner 2026-12-22): opening Details started that Run's rounds read, and the inbox key coalesced
+            # into it (single flight); the thread it did not read is due at once, and is read next.
+            self.assertIsNone(session.view.thread)
+            self.assertTrue(session.due())
+            tui_fixture.read(session)
             self.assertIsNone(session.view.thread_failure)
             self.assertEqual(session.view.thread, expected)
             self.assertEqual([one['author'] for one in session.view.thread['entries']],

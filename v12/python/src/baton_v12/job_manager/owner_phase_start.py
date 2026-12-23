@@ -81,7 +81,10 @@ def phase_matches(store, job_id, phase):
     rows = submission.stages_of(store, job_id)
     created = creation.created_job_of(store, job_id)
     names = {}
-    if created is not None:
+    # 084E1 (review r1 C-a): a team template's stage rows are keyed by its own stage ids, which select them directly;
+    # only a built-in's historical rows (runtime kinds) are named through the built-in registry, which holds no team
+    # version.
+    if created is not None and created['template_version'] in templates.TEMPLATES:
         definition = templates.template_of(created['template_version'])
         names = {one['kind']: one['role'] for one in definition['roles']}
     return [row for row in rows if phase in (row['stage_id'], row['kind'], names.get(row['kind']))]
@@ -124,15 +127,19 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
         if len(selected) != 1:
             refuse('Start requires one unambiguous declared phase')
         stage = selected[0]
-        if stage['kind'] not in ('implementation', 'review', 'design-review', 'design'):
-            refuse('this Start contract serves implementation, design and independent review phases')
-        if stage['kind'] == 'design':
-            # The retry ruling: design resumes its draft against the original
-            # brief. An approved design is final for this Job; a deliberate
+        from . import design_approval, stage_roles
+        stages = stage_roles.job_stages(store, job_id)
+        frozen = stage_roles.stage_of(stages, stage['kind']) or stage_roles.key_stage(stage['kind'])
+        if not (stage_roles.is_producer(frozen) or stage_roles.is_review(frozen)):
+            refuse('this Start contract serves a template\'s produce and review stages')
+        designing, approval_review = design_approval.retried_pair(store, job_id)
+        if stage['kind'] == design_approval.approved_producer(store, job_id):
+            # The retry ruling: the approved producer resumes its draft against the original
+            # brief. An approved checkpoint is final for this Job; a deliberate
             # change of base or objective uses derived Work, never a retry.
-            from . import design_approval
             if design_approval.continuation(store, job_id) is not None:
-                refuse('this Job design has already been approved; a deliberate change of objective uses derived Work')
+                refuse(f"this Job's stage {stage['kind']} has already been approved; a deliberate change of objective "
+                       f"uses derived Work")
         from . import job_integration
         if job_integration.receipt_of(store, job_id) or job_integration.declined_of(store, job_id):
             refuse('Start cannot replace a final owner integration disposition')
@@ -163,15 +170,16 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
             if (retained_recovery.successor_of(store, intent['decision_id']) is None or producer is None
                     or producer['attempt_id'] == selectors['attempt_id']):
                 refuse('a verification recovery already reserved a successor')
-        advances = [row for row in rows if row['stage_id'] == stage['stage_id'] or
-                    stage['kind'] == 'implementation' and row['kind'] == 'review' or
-                    stage['kind'] == 'design' and row['kind'] == 'design-review']
+        # A producer's Start also advances the review that judges it (`stage_roles.pair`).
+        judged = {one['key'] for one in stages if stage_roles.is_review(one)
+                  and (stage_roles.pair(stages, one) or {}).get('key') == stage['kind']}
+        advances = [row for row in rows if row['stage_id'] == stage['stage_id'] or row['kind'] in judged]
         prior = {row['stage_id']: current_episode(store, row['stage_id']) for row in advances}
         if any(value is None for value in prior.values()):
             refuse('Start requires reconciled current episodes')
-        if stage['kind'] == 'design-review':
-            from . import design_approval, scheduler
-            design = next(row for row in rows if row['kind'] == 'design')
+        if stage['kind'] == approval_review:
+            from . import scheduler
+            design = next(row for row in rows if row['kind'] == designing)
             producer = current_episode(store, design['stage_id'])
             allocation = scheduler.allocation_of(store, prior[stage['stage_id']]['attempt_id'])
             # Owner ruling 2026-12-07: a reviewer interrupted AFTER launch and
@@ -181,7 +189,7 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
                     or producer['attempt_id'] != design_input['producer'] or design_approval.continuation(store, job_id)
                     or not allocation or allocation['allocation_state'] != 'released'
                     or allocation['release_reason'] not in ('launch-failed-before-runtime', 'cleanup-retained')):
-                refuse('design-review retry requires the current design and a released pre-launch failure or settled interruption')
+                refuse(f"{approval_review} retry requires the current {designing} checkpoint and a released pre-launch failure or settled interruption")
         number = prior[stage['stage_id']]['episode'] + 1
         _, attempt_id = episodes.identities(store.authority_uuid, stage['stage_id'], number)
         record = dict(operands, operation_id=operation, signature=signature, stage_id=stage['stage_id'],
@@ -193,10 +201,16 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
         from .creation import run_scope_of
         if run_scope_of(store, job_id) is not None:
             record['line_id'] = selected_line(store, job_id, stage['work_id'])
-        if stage['kind'] == 'design-review':
+        if stage['kind'] == approval_review:
             record['design_input'] = design_input
+        # 084E1 (review r1 C-b): the phase's frozen kind (produce, review), which custody's Start reads rather than a
+        # stage key (`worker_manager.owner_phase_start`).
+        frozen, _ = recovered_producer(store, job_id, stage['kind'])
+        if frozen is not None:
+            record['stage_record_kind'] = frozen['kind']
         if candidate is not None and candidate.get('correction', False) is None:
-            if stage['kind'] != 'review' or not body or not evidence:
+            from . import stage_roles
+            if frozen is None or not stage_roles.is_review(frozen) or not body or not evidence:
                 refuse('candidate adoption requires review, an owner reason and exact verification evidence')
             _, producing = recovered_producer(store, job_id, stage['kind'])     # 084C3: the review's exact producer
             producer = next((row for row in rows if producing is not None and row['kind'] == producing['key']), None)
@@ -278,7 +292,8 @@ def admit(store, custody, authority, selection):
             pin = selection['design_input']
             retained = json.loads(prepared['result'])
             line = review_cycles.line_of(custody, retained['line_id'])
-            design = next(row for row in submission.stages_of(store, selection['job_id']) if row['kind'] == 'design')
+            designing, _ = design_approval.retried_pair(store, selection['job_id'])
+            design = next(row for row in submission.stages_of(store, selection['job_id']) if row['kind'] == designing)
             producer = current_episode(store, design['stage_id'])
             if (line['current_checkpoint_id'] != pin['checkpoint_id'] or line['state'] != 'review-ready'
                     or producer is None or producer['attempt_id'] != pin['producer'] or design_approval.continuation(store, selection['job_id'])):

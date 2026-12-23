@@ -272,5 +272,8 @@ class ShownCaps(unittest.TestCase):
         self.assertIsNone(job_observation.phase_caps({"job_id": "run-1"}, "implementation"))
         # A HOST PHASE (appended after a manual takeover) runs on no worker, so it shows no caps.
         self.assertIsNone(job_observation.phase_caps(job, "host"))
+        # 09H r1: a TEMPLATE STAGE KEYED `host` (a frozen kind) is a worker phase and shows its caps.
+        keyed = dict(job, stages=job["stages"] + [{"stage_id": "run-1/host", "kind": "host", "stage_kind": "produce"}])
+        self.assertEqual(job_observation.phase_caps(keyed, "host"), "2 CPUs, 4 GiB")
         self.assertEqual(job_observation.phase_head({"state": "running"}), "running")
         self.assertEqual(work_show._resources(ValueError("unread"), ["run-1"])[0]["state"], "UNKNOWN")

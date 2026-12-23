@@ -31,7 +31,6 @@ from baton_v12.job_manager import documents, execution_limits, scheduler
 from baton_v12.job_manager import review_driver, templates
 from baton_v12.job_manager.templates import (CANDIDATE_OUTPUT,
                                              CONFIGURATION_SCHEMA,
-                                             DEFAULT_TEMPLATE,
                                              IMPLEMENTATION_REVIEW,
                                              REQUEST_SCHEMA,
                                              RESOLUTION_MEMBERS,
@@ -84,12 +83,16 @@ def configuration(profiles=None, **named):
 
 
 def request(**named):
-    held = {"schema": REQUEST_SCHEMA,
+    """084B2b: a request names its template (no default); implementation-review/1 unless named, `template=None`
+    leaves it out."""
+    held = {"schema": REQUEST_SCHEMA, "template": IMPLEMENTATION_REVIEW,
             "task": {"job_id": JOB, "work_id": WORK, "statement": STATEMENT},
             "source": {"input_digest": INPUT, "policy_digest": POLICY},
             "scope": {"work": list(WORK_SCOPE), "tests": list(TEST_SCOPE)},
             "acceptance": [CRITERION]}
     held.update(named)
+    if held["template"] is None:
+        del held["template"]
     return held
 
 
@@ -117,39 +120,24 @@ class TheSelection(ResolverCase):
         self.assertEqual(held["template"]["version"], IMPLEMENTATION_REVIEW)
         self.assertEqual(held["template"]["origin"], "request")
 
-    def test_an_omitted_selection_resolves_the_configured_default(self):
-        """A DEFAULT SAVES TYPING AND HIDES NOTHING.
+    def test_084B2b_a_request_naming_no_template_is_refused_naming_the_flag(self):
+        """NO DEFAULT TEMPLATE REMAINS (owner rulings 2026-12-19/21): an omitted selection is refused, naming
+        --template, rather than resolved to a build or configured default."""
+        with self.assertRaises(ContractRefusal) as caught:
+            self.resolved(template=None)
+        self.assertIn("names its template: run the command with --template NAME/N", self.refused(caught))
+        self.assertIn("there is no default template", self.refused(caught))
 
-        SCH-1a: "A configured default may save typing but MUST NOT hide that
-        selection." So the exact version is in the answer either way, and the
-        ORIGIN is what distinguishes them -- a reader handed a version alone
-        cannot tell whether this caller chose it or inherited it.
-        """
-        held = self.resolved()
-        self.assertEqual(held["template"]["version"], IMPLEMENTATION_REVIEW)
-        self.assertEqual(held["template"]["origin"], "configured-default")
+    def test_084B2b_a_configuration_naming_a_default_template_is_refused(self):
+        for named in ({}, {"template": None}):
+            with self.assertRaises(ContractRefusal) as caught:
+                resolve(request(**named), configuration=configuration(default_template=IMPLEMENTATION_REVIEW))
+            self.assertIn("default_template", self.refused(caught))
 
-    def test_a_deployment_may_configure_the_default_explicitly(self):
-        held = resolve(request(), configuration=configuration(
-            default_template=IMPLEMENTATION_REVIEW))
-        self.assertEqual(held["template"]["version"], IMPLEMENTATION_REVIEW)
-        self.assertEqual(held["template"]["origin"], "configured-default")
-
-    def test_the_two_selections_of_one_version_resolve_identically(self):
-        """WHICH IS WHAT MAKES A PINNED VERSION REPRODUCIBLE.
-
-        The resolution records the exact version it selected, so the document
-        can be re-derived by explicit selection whatever the configured
-        default has become. The origin member is the one legitimate
-        difference, and it is excluded here rather than ignored.
-        """
-        explicit = self.resolved(template=IMPLEMENTATION_REVIEW)
-        defaulted = self.resolved()
-        self.assertNotEqual(explicit["template"]["origin"],
-                            defaulted["template"]["origin"])
-        del explicit["template"]["origin"], defaulted["template"]["origin"]
-        self.assertEqual(explicit, defaulted)
-        self.assertEqual(digest(explicit), digest(defaulted))
+    def test_084B2b_a_new_resolution_names_its_origin_request(self):
+        self.assertEqual(self.resolved()["template"]["origin"], "request")
+        self.assertEqual(templates.SELECTION_ORIGINS, ("request", "configured-default"))
+        self.assertFalse(hasattr(templates, "DEFAULT_TEMPLATE"))
 
     def test_an_unknown_explicit_version_refuses_and_names_what_exists(self):
         with self.assertRaises(ContractRefusal) as caught:
@@ -160,20 +148,6 @@ class TheSelection(ResolverCase):
     def test_a_version_that_is_not_text_refuses(self):
         with self.assertRaises(ContractRefusal):
             self.resolved(template=1)
-
-    def test_a_deployment_whose_default_is_unknown_refuses_every_request(self):
-        """AND IT REFUSES ONE THAT NAMED A VERSION, which is the point.
-
-        A misconfigured default is the deployment's fault for every request,
-        so proving it on a request that omitted the selection would leave the
-        explicit case looking fine. The configuration is held to this build
-        before the selection is read at all.
-        """
-        broken = configuration(default_template="baton.v12.job-template.x/1")
-        for named in ({}, {"template": IMPLEMENTATION_REVIEW}):
-            with self.assertRaises(ContractRefusal) as caught:
-                resolve(request(**named), configuration=broken)
-            self.assertIn("job-template.x/1", self.refused(caught))
 
     def test_the_request_schema_is_an_equality_test(self):
         with self.assertRaises(ContractRefusal) as caught:
@@ -257,12 +231,20 @@ class TheResolvedStages(ResolverCase):
                                    "profile_digest": IMPLEMENTATION_PROFILE}}))
         self.assertIn("review", self.refused(caught))
 
-    def test_a_profile_key_that_is_not_a_stage_kind_refuses(self):
+    def test_a_profile_key_that_is_not_a_stage_key_refuses(self):
+        """084B2c: a profile table is keyed by stage kind or a team template's role -- any stage key a template file
+        admits (`templates.profile_table`). A key no stage of this template reads resolves nothing (the stage's own
+        profile is still missing, named); a key no template could name is refused naming it."""
         with self.assertRaises(ContractRefusal) as caught:
             resolve(request(), configuration=configuration(profiles={
                 "implementor": {"profile_name": "reference",
                                 "profile_digest": IMPLEMENTATION_PROFILE}}))
-        self.assertIn("implementor", self.refused(caught))
+        self.assertIn("configures no implementation runtime profile", self.refused(caught))
+        with self.assertRaises(ContractRefusal) as caught:
+            resolve(request(), configuration=configuration(profiles={
+                "Implementor!": {"profile_name": "reference",
+                                 "profile_digest": IMPLEMENTATION_PROFILE}}))
+        self.assertIn("Implementor!", self.refused(caught))
 
     def test_a_configured_kind_this_template_does_not_carry_is_admitted(self):
         """A DEPLOYMENT CONFIGURES ITS POOL ONCE.
@@ -695,7 +677,7 @@ class TheFrozenTable(unittest.TestCase):
         for version, definition in TEMPLATES.items():
             self.assertEqual(version, definition["version"])
             check_template(definition)
-        self.assertIn(DEFAULT_TEMPLATE, TEMPLATES)
+        self.assertIn(IMPLEMENTATION_REVIEW, TEMPLATES)
 
     def test_a_probe_definition_is_accepted_so_the_faults_are_the_faults(self):
         check_template(self.definition())
@@ -1561,11 +1543,12 @@ class TheConsumptionContract(JobManagerCase):
         """THE SELECTION ORIGIN IS THE ONE PERMITTED DIFFERENCE.
 
         Consuming re-derives with the version named EXPLICITLY, so its origin
-        is `request` where this resolution's was `configured-default`. That
-        member is excluded from the comparison and nothing else is.
+        is `request` where a resolution saved before 07U says `configured-default`
+        (084B2b: no longer produced, still read). That member is excluded from
+        the comparison and nothing else is.
         """
         held = self.resolved()
-        self.assertEqual(held["template"]["origin"], "configured-default")
+        held["template"]["origin"] = "configured-default"
         self.assertEqual(templates.submission_for_admission(held),
                          held["submission"])
         held["template"]["origin"] = "request"

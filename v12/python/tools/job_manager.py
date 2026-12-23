@@ -1052,6 +1052,26 @@ def _create(taken, clock, stream):
         return _requested(taken, stream, store, request, held)
 
 
+def refusal_answer(refusal):
+    """084E1 (084B2b review r1): THE RECORDED ANSWER of a refused creation request -- its category, code and message,
+    and the fix commands the refusal carried (`exits`, as data), so the command that reads the answer back from a
+    serving manager prints them too."""
+    from baton_v12 import exits
+    answer = {"category": getattr(refusal, "category", "refused"), "code": getattr(refusal, "code", "precondition"),
+              "message": str(refusal)}
+    carried = exits.exits_of(refusal)
+    if carried:
+        answer["exits"] = carried
+    return answer
+
+
+def answered_refusal(answer, message=None):
+    """The refusal a recorded answer (`refusal_answer`) raises again (`creation_requests.answered_refusal`, the one
+    reader, which a replaced attempt's receipt is raised through too)."""
+    from baton_v12.job_manager import creation_requests
+    return creation_requests.answered_refusal(answer, message)
+
+
 def _performed(taken, store, control, held, place):
     """Perform ONE recorded request in this process, and answer it.
 
@@ -1081,7 +1101,7 @@ def _performed(taken, store, control, held, place):
                 refusal = current["answer"]
                 if refusal["code"] == ImplementationWorkerRequired.code:
                     raise ImplementationWorkerRequired(refusal["message"])
-                raise ContractRefusal(refusal["category"], refusal["code"], refusal["message"])
+                raise answered_refusal(refusal)
             answer = _created(taken, store, control, held["request"], place, identity, deployment, ownership)
         except workspaces.ManagerActive:
             raise
@@ -1090,10 +1110,7 @@ def _performed(taken, store, control, held, place):
             # the next attempt free to proceed.
             current = creation_requests.attempt_status(store, held["job_id"], held["request_id"], held["attempts"], place=place)
             if current["state"] == "pending":
-                creation_requests.settle(store, held, "refused", {
-                    "category": getattr(refusal, "category", "refused"),
-                    "code": getattr(refusal, "code", "precondition"),
-                    "message": str(refusal)})
+                creation_requests.settle(store, held, "refused", refusal_answer(refusal))
             raise
         creation_requests.settle(store, held, "created", {
             "job_id": answer["job_id"],
@@ -1178,10 +1195,8 @@ def _requested(taken, stream, store, request, held):
             answer = held["answer"]
             if answer["code"] == ImplementationWorkerRequired.code:
                 raise ImplementationWorkerRequired(answer["message"])
-            raise ContractRefusal(
-                answer["category"], answer["code"],
-                f"the serving manager refused creation request "
-                f"{held['request_id']}: {answer['message']}")
+            raise answered_refusal(answer, f"the serving manager refused creation request "
+                                           f"{held['request_id']}: {answer['message']}")
         waited = time.monotonic() - started
         if waited >= taken.wait_seconds:
             break
@@ -1896,8 +1911,6 @@ DELEGATED_HELP = {
     "finish-phase": "Record a manual phase outcome.",
     "close-job": "Close a Job with the selected owner disposition.",
     "thread": "Read or post to the Job conversation, live or stopped.",
-    "design-proposal": "Read the retained design proposal.",
-    "approve-design": "Approve the exact retained design.",
     "mark-done": "Record qualifying Job completion for prerequisites.",
     "recover-answered": "Recover the exact retained answered attempt.",
     "record-integration": "Record owner integration of reviewed bytes.",
@@ -2055,8 +2068,9 @@ def main(argv, *, clock=None, stream=None):
     from tools import (job_cancellation, publication_decision,
                        recovery_decision, stopped_settlement, review_uncertainty, credential_recovery, credential_sweep)
     if argv and argv[0] in ("design-proposal", "approve-design"):
-        from tools import design_approval_command
-        return design_approval_command.main(argv, clock=clock, stream=stream)
+        # 084E1: the design-only verbs are retired, not served internally: `run approval R` / `run approve R`
+        # (`tools.design_approval_command`) serve every owner approval.
+        raise command_errors.CommandRefusal(cli_renames.refusal(["manager", *argv]))
     if argv and argv[0] == "mark-done":
         from tools import prerequisite_command
         return prerequisite_command.main(argv, stream=stream)

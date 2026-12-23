@@ -8,6 +8,7 @@ import shlex
 import baton_v12.command_line as command_line
 
 from baton_v12.episode_endings import CORRECTION_ENDINGS  # 08V: one definition, no manager-package import
+from baton_v12.worker_caps import admitted as _admitted_caps, text as _caps_text  # 09H: 099's caps, dependency-free
 
 UNKNOWN = "unknown"
 TERMINAL_STATES = ("changes-requested", "completed", "exceptional", "cancelled")
@@ -130,6 +131,11 @@ def worker_identity_text(identity):
             + str(identity.get("worker") or "unknown") + " · "
             + ("reported " + ", ".join(str(one) for one in reported) if identity.get("confirmation") == "reported" and reported
                else str(identity["text"]) if identity.get("text") else "unconfirmed"))
+
+
+def approval_headline(approval):
+    """084E1 (DESIGN SCH-2n amendment): "Awaiting owner approval: NAME", the approved stage's frozen display name."""
+    return "Awaiting owner approval: " + _status_text(approval.get("name") or approval.get("stage") or "unknown stage")
 
 
 _TIER_REASONS = {"start": "the Run's starting tier", "owner": "the owner's --tier", "design": "the approved design's tier",
@@ -363,7 +369,7 @@ def decision_actions(job, phases):
         # 03P: a failed review keeps its review attachment, which no Start replaces.
         # With nothing else owed, the supported exit is ending and replacing the Run.
         failed_review, review_stage = next(((phase, stage) for stage, phase in zip(_rows(job.get("stages")), phases)
-                                            if stage.get("kind") == "review" and phase["state"] == "exceptional"), (None, None))
+                                            if frozen_kind_is(stage, "review") and phase["state"] == "exceptional"), (None, None))
         if failed_review is not None and not actions and not job.get("replacement"):
             work = shlex.quote(str(review_stage.get("work_id") or "<job>"))
             replace = ("job replace-run " + work + " --instance <instance> --expect-run " + job_id
@@ -467,7 +473,17 @@ def decision_actions(job, phases):
     if approval and approval.get("launched") is None:
         receipt = _mapping(approval.get("receipt"))
         if not receipt or receipt.get("epoch") != approval.get("epoch"):
-            add("design", "Awaiting design approval", "run approve-design" + common + " --document <displayed-proposal.json>")
+            # 084E1 (DESIGN SCH-2n amendment): keyed by the approved stage. The owner writes the approval document,
+            # reads it, then approves exactly it: each structured exit the record publishes
+            # (`design_approval.approval_exits`, an argv) is its own verbatim action, never one chained line.
+            # Read by the one exits reader (`shown_exits`, review r1 K).
+            published = [(one["label"], one["command"]) for one in shown_exits(approval.get("exits")) if one["command"]]
+            for index, (label, command) in enumerate(published, 1):
+                add(_status_text(approval.get("stage", "design")), approval_headline(approval) + " (step " + str(index)
+                    + " of " + str(len(published)) + ": " + label + ")", command, verbatim=True)
+            if not published:
+                add(_status_text(approval.get("stage", "design")), approval_headline(approval),
+                    "no command is printed; the approval record publishes none")
     for stage, phase in zip(_rows(job.get("stages")), phases):
         identity = phase["stage_id"]
         kind = shlex.quote(identity.removeprefix(str(job.get("job_id")) + "/") if job.get("mode") == "MANUAL" else str(stage.get("kind", identity)))
@@ -500,7 +516,7 @@ def decision_actions(job, phases):
                 add(identity, "Resume held: the manager process that was preparing this attempt is not proved ended, so it is "
                     "neither started nor ended; cancel this Run, then re-run the Job (step " + str(index) + " of "
                     + str(len(unproved)) + ": " + one["label"] + ")", one["command"], verbatim=True)
-        elif (refused is not None and phase["live_attempt"] and stage.get("kind") in ("implementation", "design")
+        elif (refused is not None and phase["live_attempt"] and frozen_kind_is(stage, "produce")
                 and not stage.get("owner_start_pending") and type(job.get("cancellation")) is not dict):
             # Work 030: nothing ran, so the owner either answers (the same line
             # retries from its last frozen checkpoint) or cancels the Job.
@@ -753,12 +769,12 @@ def _job_headline(job, phases, display=None, owed=None, recovery=()):
     if isinstance(approval, dict) and approval.get('launched') is None:
         receipt = approval.get('receipt')
         if receipt is None or receipt['epoch'] != approval['epoch']:
-            return "Awaiting design approval", "Approval epoch " + str(approval['epoch']) + "; reviewed revision " + str((receipt or approval).get('design', {}).get('head', (receipt or approval).get('design', {}).get('head_object', 'unknown')))
+            return approval_headline(approval), "Approval epoch " + str(approval['epoch']) + "; reviewed revision " + str((receipt or approval).get('design', {}).get('head', (receipt or approval).get('design', {}).get('head_object', 'unknown')))
         # 05U round 2: an approved design whose code phase waits on a named cause says so, not just "pending".
         named = [reason for stage, phase in zip(stages, phases) if waits_now(stage, phase["state"]) for reason in [wait_reason(stage)] if reason]
         if named:
             return "WAITING", named[0]
-        return "Design approved", "Pending code continuation at epoch " + str(approval['epoch'])
+        return "Approved", "Pending the approved continuation at epoch " + str(approval['epoch'])
     if manual_open and _mapping(job.get("budget")).get("expired") is True:
         return "BUDGET EXHAUSTED", "The Run wall budget has expired; further phase starts are refused."
     if any(phase["execution_position"] == "in progress" for phase in phases):
@@ -925,9 +941,11 @@ def review_verdict(job):
     names that stage's current attempt, and only with a known disposition.
     Anything else -- no review stage, two, an absent or null member, another
     attempt, a damaged shape -- is no verdict, so it can never read as
-    REVIEW ACCEPTED.
+    REVIEW ACCEPTED. 084B2c (review r1 3): that stage is the one the Job publishes as its delivery review
+    (`delivery_review`, by its frozen records), whatever its key; a document without one names `review`.
     """
-    reviews = [stage for stage in _rows(_mapping(job).get("stages")) if stage.get("kind") == "review"]
+    key = _mapping(job).get("delivery_review", "review")
+    reviews = [stage for stage in _rows(_mapping(job).get("stages")) if stage.get("kind") == key]
     if len(reviews) != 1:
         return None
     stage = reviews[0]
@@ -1828,7 +1846,7 @@ def _hold_action(stage, job=None):
         return "owner action needed"
     allocation = _mapping(stage.get("allocation"))
     settlement = _mapping(stage.get("settlement"))
-    if (stage.get("kind") in ("review", "design-review")
+    if (frozen_kind_is(stage, "review")
             and settlement.get("attempt_id") == stage.get("attempt_id")
             and settlement.get("episode") == stage.get("episode")
             and settlement.get("worker_id") == allocation.get("worker_id")
@@ -1856,6 +1874,16 @@ def review_report_sentence(observation):
     return sentence
 
 
+def frozen_kind_is(stage, kind):
+    """084B2c (review r2 rule): whether a published STAGE's frozen kind (`stage_kind`: `produce`, `review`, None for an
+    operation) is KIND -- never its key's spelling. Only a document from a build before `stage_kind` was published is
+    read by the built-in keys of that kind."""
+    stage = _mapping(stage)
+    if "stage_kind" in stage:
+        return stage["stage_kind"] == kind
+    return stage.get("kind") in {"review": ("review", "design-review"), "produce": ("implementation", "design")}[kind]
+
+
 def held_review(stage, state):
     """The sentence for a review whose current attempt froze without a usable
     report, or `""`. W386395.
@@ -1868,7 +1896,7 @@ def held_review(stage, state):
     owner classifies. Unknown, unbound or `not-read` evidence never makes a
     phase held.
     """
-    if stage.get("kind") != "review" or state != "answering":
+    if not frozen_kind_is(stage, "review") or state != "answering":
         return ""
     declared = _mapping(_diagnostic(stage, stage.get("attempt_id")).get(_DECLARATION_MEMBER))
     if not declared or _declared_fact(declared, "frozen_at") is None:
@@ -2897,14 +2925,14 @@ def _ordinary_reason(stage, state):
         return "phase failed: " + _status_text(result["reason"])
     diagnostic = _diagnostic(stage, stage.get("attempt_id"))
     report = (review_report_sentence(_mapping(diagnostic.get("worker_declaration")).get("review_report"))
-              if stage.get("kind") == "review" and state == "answering" else "")
+              if frozen_kind_is(stage, "review") and state == "answering" else "")
     hold = _owner_hold(stage)
     if hold:
         # Kept work before the action, so a width-truncated row keeps the patch path longest.
         return "held: " + hold + _kept_work_text(stage) + "; " + _hold_action(stage) + ("; " + report if report else "")
     if report:
         return report
-    if stage.get("kind") == "review" and state == "answering" and _declared_fact(
+    if frozen_kind_is(stage, "review") and state == "answering" and _declared_fact(
             _mapping(diagnostic.get("worker_declaration")), "review_report") == "not-read":
         declared = _declared_ending(stage)
         if declared:
@@ -3974,7 +4002,7 @@ def answered_recovery_pending(row, stage):
     runtime = _mapping(stage.get('runtime'))
     ending = _mapping(_mapping(row.get('recovery_endings')).get(stage.get('attempt_id')))
     intent = _mapping(ending.get('intent'))
-    return (stage.get('kind') == 'implementation' and not ending.get('settlement')
+    return (frozen_kind_is(stage, 'produce') and not ending.get('settlement')
             and intent.get('attempt_id') == stage.get('attempt_id') and intent.get('disposition') == 'completed'
             and runtime.get('execution_runtime') == 'destroyed' and runtime.get('cleanup') == 'pending'
             and _mapping(stage.get('allocation')).get('allocation_state') == 'reserved')
@@ -4081,7 +4109,7 @@ def recovery_actions(row, run, phases, *, installed=None, managed_integration=Fa
             # 03Y (fixed): a stopped sealed review with pending cleanup is
             # removed by the previewed settlement removal through its owner.
             actions.append(dict(phase=stage['stage_id'], reason=('Stopped sealed review with pending cleanup; preview, then run the admitted settlement removal'
-                                        if stage.get('kind') == 'review' and _mapping(row.get('recovery_outputs')).get(attempt) == 'sealed' and runtime.get('cleanup') == 'pending'
+                                        if frozen_kind_is(stage, 'review') and _mapping(row.get('recovery_outputs')).get(attempt) == 'sealed' and runtime.get('cleanup') == 'pending'
                                         else 'Runtime evidence uncertain; inspect exact attempt before choosing removal'),
                                 command='run settlement-preview' + exact))
         elif (runtime.get('execution_runtime') in ('quiescent', 'destroyed') and pending_decision_settlement(stage)
@@ -4413,16 +4441,15 @@ def run_rounds(document, job, recorded, *, seen=None, unavailable=None, work=Non
 
 def phase_caps(job, kind):
     """099: `2 CPUs, 4 GiB`, the caps every attempt of the Run's phase `kind` runs with (frozen at the Job's admission,
-    `worker_resources.admitted`), or None when the Run's published document carries no execution limits."""
-    from baton_v12.contracts import ContractRefusal
-    from baton_v12.job_manager import worker_resources
-    if kind == "host":
-        return None                                          # a host phase runs on no worker (review r1)
-    held = worker_resources.admitted(_mapping(job).get("execution_limits"), kind)
-    try:
-        return None if held is None else worker_resources.text(worker_resources.caps(held))
-    except ContractRefusal:                                  # a reader never fails on a malformed published row
+    `worker_caps.admitted`), or None when the Run's published document carries no execution limits."""
+    # A host phase (appended after a manual takeover) runs on no worker (review r1); 09H r1: a template stage KEYED
+    # `host` is a published stage of the Run with a frozen kind, and shows its caps.
+    if kind == "host" and not any(stage.get("kind") == kind and stage.get("stage_kind") is not None
+                                  for stage in _rows(_mapping(job).get("stages"))):
         return None
+    # 09H: read through the dependency-free `worker_caps` (08V), None for a malformed published row.
+    held = _admitted_caps(_mapping(job).get("execution_limits"), kind)
+    return None if held is None else _caps_text(held)
 
 
 def owner_facts(facts):

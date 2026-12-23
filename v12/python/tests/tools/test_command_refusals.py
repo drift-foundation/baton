@@ -35,7 +35,7 @@ MODULES = {
  'start_withdrawal': (['manager','withdraw-start'], []),
  'replace_run': (['manager','replace-run'], []),
  'replacement_withdrawal': (['manager','withdraw-replacement'], []),
- 'design_approval_command': (['manager'], []),
+ 'design_approval_command': (['run'], []),
  'recover_answered': (['manager','recover-answered'], []),
  'job_integration_command': (['manager'], []), 'credential_recovery': (['manager'], []), 'credential_sweep': (['manager'], []),
  'review_uncertainty': (['manager'], []), 'stopped_settlement': (['manager'], []),
@@ -588,6 +588,34 @@ class RefusalExitsReachTheOwner(unittest.TestCase):
                 self.assertTrue(text.startswith('refused: --tier 3 is a tier no provider'), text)
                 self.assertIn(shlex.join(cause.exits[0]['command']), text)
                 self.assertIn('<provider>', text.splitlines()[-1])
+
+    def test_a_serving_managers_recorded_refusal_keeps_its_fix_commands(self):
+        """084E1 (084B2b review r1): a creation a serving manager refused is RECORDED with the refusal's exits
+        (`job_manager.refusal_answer`), and the command that reads the answer back -- from the manager's own attempt
+        or from a waiting client -- raises it with them (`answered_refusal`), printed whole on the CLI."""
+        from types import SimpleNamespace
+        from baton_v12 import exits
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import creation_requests
+        from tools import job_manager
+        cause = self.unserved()
+        answer = job_manager.refusal_answer(cause)
+        self.assertEqual(answer['exits'], cause.exits)
+        self.assertEqual(json.loads(json.dumps(answer)), answer)
+        self.assertNotIn('exits', job_manager.refusal_answer(refusal()))
+        held = dict(job_id='run-1', request_id='creation-request-1', attempts=1, state='refused', answer=answer)
+        with mock.patch.object(creation_requests, 'attempt_status', lambda *args, **kw: held):
+            text = self.stderr_of(lambda argv: job_manager._requested(
+                SimpleNamespace(no_wait=False, wait_seconds=1), io.StringIO(), None, {}, held))
+        self.assertTrue(text.startswith('refused: the serving manager refused creation request creation-request-1: '), text)
+        self.assert_printed(text, job_manager.answered_refusal(answer))
+        # Review r1 C-c: an attempt a retry replaced raises its immutable refusal receipt with the same exits.
+        store = SimpleNamespace(_connection=None, replay=lambda *args, **kw: (True, dict(answer=answer)))
+        with mock.patch.object(creation_requests, '_row', lambda *args: None), \
+                self.assertRaises(ContractRefusal) as replaced:
+            creation_requests.attempt_status(store, 'run-1', 'creation-request-1', 1)
+        self.assertEqual(exits.exits_of(replaced.exception), cause.exits)
+        self.assertEqual(str(replaced.exception), answer['message'])
 
     def test_a_whole_line_an_older_owner_journalled_is_printed_verbatim(self):
         """A cost tier nomination's (`worker_lock.leave`) exits are whole lines, never split into characters: printed

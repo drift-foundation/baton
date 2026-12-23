@@ -484,6 +484,27 @@ def deployment_identities(*, image_reference, image_digest, cli_build,
             "policy_digest": policy_digest, "adapter_digest": adapter_digest}
 
 
+def composed_outputs(specimen, declared=None):
+    """The output declaration a composed worker manifest carries (`input_manifest`), from the vector's first output
+    SPECIMEN and the selected template's DECLARED descriptors (`pool._declared_outputs`; None for a baseline one).
+    084B2e: one function, so a fixture pool declares exactly what the composer writes."""
+    # W385331 (M385374, the composer gap; review 2026-11-20T23-15-20Z C2): A
+    # SELECTED TEMPLATE'S OWN DECLARATION, when the composer names one.
+    # `declared` is the selected role contract's `outputs` -- complete output
+    # descriptors, the contract's own types, media and limits, every one
+    # optional -- and they are written VERBATIM: the generic specimen above is
+    # the legacy single declaration's and describes nothing else. Absent, the
+    # document is byte for byte what it always was.
+    if declared is not None:
+        return [dict(one) for one in declared]
+    held = dict(specimen)
+    # ONE DECLARED RESULT, AND IT IS REQUIRED. `IMPLEMENTATION_OUTPUTS` is
+    # exactly `("proposal",)`. `findings` and `logs` are the REVIEW turn's
+    # outputs and this Job runs no review turn, so declaring them would be
+    # declaring the next Job's half of a shared workload.
+    return [dict(held, name="proposal", type="git-change-proposal", path="proposal", required=True)]
+
+
 def input_manifest(vectors, *, authority_uuid, work_id, policy_digest,
                    profile_digest, image_digest, task_bytes, artifact_id,
                    contextual, bound=None, declared=None):
@@ -529,23 +550,7 @@ def input_manifest(vectors, *, authority_uuid, work_id, policy_digest,
                                   "tree_digest": single_worker.EMPTY_TREE_DIGEST}
     source["consumption"] = source_boundary.source_consumption("git-line")
     manifest["sources"] = [source]
-    held = dict(manifest["outputs"][0])
-    # ONE DECLARED RESULT, AND IT IS REQUIRED. `IMPLEMENTATION_OUTPUTS` is
-    # exactly `("proposal",)`. `findings` and `logs` are the REVIEW turn's
-    # outputs and this Job runs no review turn, so declaring them would be
-    # declaring the next Job's half of a shared workload.
-    manifest["outputs"] = [dict(held, name="proposal",
-                                type="git-change-proposal", path="proposal",
-                                required=True)]
-    # W385331 (M385374, the composer gap; review 2026-11-20T23-15-20Z C2): A
-    # SELECTED TEMPLATE'S OWN DECLARATION, when the composer names one.
-    # `declared` is the selected role contract's `outputs` -- complete output
-    # descriptors, the contract's own types, media and limits, every one
-    # optional -- and they are written VERBATIM: the generic specimen above is
-    # the legacy single declaration's and describes nothing else. Absent, the
-    # document is byte for byte what it always was.
-    if declared is not None:
-        manifest["outputs"] = [dict(one) for one in declared]
+    manifest["outputs"] = composed_outputs(manifest["outputs"][0], declared)
     # AND THE RESERVED RECEIPT DECLARATION the contextual worker answers.
     if contextual:
         manifest["outputs"].append({

@@ -99,12 +99,18 @@ class TheSpecCarriesEveryPackagedResource(unittest.TestCase):
         package = _DISTRIBUTION / "src" / "baton_v12"
         carried_directories = [package / "contracts" / "schema"]
         self.assertIn('"contracts", "schema"', spec)
+        # 09I: 084A1 (SCH-1c) carries the built-in job templates by the spec's glob, `templates/*.json`: exactly the
+        # directory's own JSON files, so anything else under it (nested, or not JSON) is reported missing.
+        templates = package / "job_manager" / "templates"
+        self.assertIn('"job_manager", "templates", "*.json"),\n            os.path.join("baton_v12", "job_manager", "templates")', spec)
         missing = []
         for path in sorted(package.rglob("*")):
             if (not path.is_file() or path.suffix == ".py"
                     or "__pycache__" in path.parts):
                 continue
             if any(root in path.parents for root in carried_directories):
+                continue
+            if path.parent == templates and path.suffix == ".json":
                 continue
             if '"' + path.name + '"' not in spec:
                 missing.append(str(path.relative_to(package)))

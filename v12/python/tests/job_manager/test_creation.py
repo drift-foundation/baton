@@ -72,13 +72,19 @@ STAND_IN = {"root": "/does/not/exist", "job_store": "/does/not/exist/jobs",
 
 
 def request(**named):
+    """084B2b: a request names its template (there is no default); this fixture names implementation-review/1 unless
+    the case names another, and `template=None` leaves it out to exercise the refusal."""
+    from baton_v12.job_manager import templates
     from tests.job_manager.project_fixture import PROJECT
     held = {"schema": creation.PROJECT_REQUEST_SCHEMA, "project_uuid": PROJECT,
+            "template": templates.IMPLEMENTATION_REVIEW,
             "task": {"task_id": TASK, "statement": STATEMENT},
             "source_selection": creation.INSTALLED_SOURCE,
             "scope": {"work": list(WORK_SCOPE), "tests": list(TEST_SCOPE)},
             "acceptance": [CRITERION]}
     held.update(named)
+    if held["template"] is None:
+        del held["template"]
     if type(held.get("task")) is dict and "task_id" in held["task"]:
         held["task"].setdefault("job_id", fixture_uuid("job-" + held["task"]["task_id"]))
     return held
@@ -222,7 +228,7 @@ class FakeBinding:
                               "source_worker_id": PRODUCER}
         return self.bound[job_id]
 
-    def serving(self, job_id, *, stage, job, task=None, template=None):
+    def serving(self, job_id, *, stage, job, task=None, outputs=None):
         # THE FAKE RECORDS WHAT IT WAS ASKED, because the operands are the
         # point: a case asserts the DERIVED digests and each stage's OWN
         # profile reached this port rather than the implementation's twice.
@@ -234,7 +240,8 @@ class FakeBinding:
         # used: what this fake decides is still only the configured answer.
         self.asked.append((job_id, dict(stage), dict(job)))
         self.tasks.append(task)
-        self.templates = getattr(self, "templates", []) + [template]
+        # 084B2d: and the Run's own outputs every worker is served under (no template travels).
+        self.outputs = getattr(self, "outputs", []) + [outputs]
         return list(self._serving.get(stage["kind"], ()))
 
 
@@ -417,7 +424,7 @@ class TheCreation(CreationCase):
         self.assertIsNone(resolution_of(self.jobs, fixture_uuid("job-nobody-created")))
         self.assertEqual(held["template"]["version"],
                          templates.IMPLEMENTATION_REVIEW)
-        self.assertEqual(held["template"]["origin"], "configured-default")
+        self.assertEqual(held["template"]["origin"], "request")
 
     def test_an_explicit_template_selection_travels_and_is_shown(self):
         held = self.created(request=request(
@@ -548,45 +555,16 @@ class TheCreation(CreationCase):
         self.assertEqual(self.ownership.held_count, 1)
 
 
-class TheSelectedResultContractIsAdmittedBeforeAnyEffect(CreationCase):
-    """W385331, review 2026-11-20T23-15-20Z C1 (DESIGN, development
-    role-contract admission): a handoff-capable template holds every
-    configured lane's ACTUAL declarations to the selected contract BEFORE the
-    reservation, the Work and the binding; the baseline workflow asks nothing
-    new."""
+class NoWorkerIsRefusedForItsDeclaredOutputs(CreationCase):
+    """084B2d (owner: any worker serves any stage; supersedes W385331 C1 and 07R P6's creation gate): the outputs a
+    configured worker's manifest declares refuse nothing -- the stage supplies its outputs when it is served
+    (`job_task.with_outputs`) -- so a creation proceeds whatever the lanes declare, and the selector is asked with no
+    template to hold declarations to."""
 
     HANDOFF = "baton.v12.job-template.implementation-review/3"
 
-    def test_new_revision_requires_new_lane_declarations_and_replays(self):
-        from baton_v12.job_manager import role_contract
-        version = role_contract.PROPOSAL100M_TEMPLATE
-        caught = self.refused(request=request(template=version), derivation=self.stating(self.contract_declarations()))
-        self.assertIn("declares a different result contract", str(caught))
-        self.nothing_happened()
-        self.HANDOFF = version
-        selected = request(template=version)
-        derivation = self.stating(self.contract_declarations())
-        first = self.created(request=selected, derivation=derivation)
-        second = self.created(request=selected, derivation=derivation)
-        self.assertEqual(first, second)
-        self.assertEqual(first["template"]["version"], version)
-        self.assertEqual(len(self.rows()), 1)
-        self.assertEqual(set(self.binding.templates), {version})
-
-    def contract_declarations(self):
-        from baton_v12.job_manager import role_contract
-
-        outputs = role_contract.contract_for(self.HANDOFF)["outputs"]
-        return {"implementation": {PRODUCER: [dict(one) for one in outputs]},
-                "review": {REVIEWER: [dict(one) for one in outputs]}}
-
-    def legacy_declarations(self):
-        from baton_v12.job_manager import role_contract
-
-        proposal = dict(role_contract.contract_for(self.HANDOFF)["outputs"][0],
-                        required=True)
-        return {"implementation": {PRODUCER: [proposal]},
-                "review": {REVIEWER: [proposal]}}
+    def declarations(self, outputs):
+        return {"implementation": {PRODUCER: outputs}, "review": {REVIEWER: outputs}}
 
     def stating(self, declarations):
         derivation = FakeDerivation()
@@ -594,113 +572,37 @@ class TheSelectedResultContractIsAdmittedBeforeAnyEffect(CreationCase):
             derivation.answer["declarations"] = declarations
         return derivation
 
-    def nothing_happened(self):
+    def proceeds(self, version, declared):
+        held = self.created(request=request(template=version), derivation=self.stating(declared))
+        self.assertEqual(held["template"]["version"], version)
+        self.assertEqual(len(self.rows()), 1)
+        # THE SELECTOR IS ASKED WITH THE RUN'S OWN OUTPUTS (its pinned contract's), for every stage -- never with a
+        # template to hold the workers' declarations to.
+        self.assertEqual(self.binding.outputs, [self.contract(version)] * len(self.binding.asked))
+
+    def contract(self, version):
+        from baton_v12.job_manager import role_contract
+        return [dict(one) for one in role_contract.contract_for(version)["outputs"]]
+
+    def test_084B2d_lanes_declaring_the_contract_proceed(self):
+        self.proceeds(self.HANDOFF, self.declarations(self.contract(self.HANDOFF)))
+
+    def test_084B2d_lanes_declaring_the_legacy_single_output_proceed(self):
+        self.proceeds(self.HANDOFF, self.declarations([dict(self.contract(self.HANDOFF)[0], required=True)]))
+
+    def test_084B2d_lanes_declaring_another_revisions_contract_proceed(self):
+        from baton_v12.job_manager import role_contract
+        self.proceeds(role_contract.PROPOSAL100M_TEMPLATE, self.declarations(self.contract(self.HANDOFF)))
+
+    def test_084B2d_a_deployment_stating_no_declarations_proceeds(self):
+        self.proceeds(self.HANDOFF, None)
+
+    def test_084B2b_a_request_naming_no_template_is_refused_before_any_effect(self):
+        caught = self.refused(request=request(template=None))
+        self.assertIn("names its template: run the command with --template NAME/N", str(caught))
         self.assertEqual(self.rows(), [])
-        self.assertEqual(self.jobs._connection.execute(
-            "SELECT count(*) FROM template_jobs").fetchone()[0], 0)
         self.assertEqual(self.authorization.created, [])
         self.assertEqual(self.binding.created, [])
-        self.assertEqual(self.binding.asked, [])
-
-    def test_a_3_creation_is_refused_before_any_effect_when_the_lanes_declare_the_legacy_output(self):
-        caught = self.refused(
-            request=request(template=self.HANDOFF),
-            derivation=self.stating(self.legacy_declarations()))
-        self.assertIn("declares a different result contract", str(caught))
-        self.assertIn("implementation", str(caught))
-        self.nothing_happened()
-
-    def test_07R_P6_every_disagreeing_worker_is_named_with_the_templates_it_fits(self):
-        """07R (P6, Drift 22): a `/4` creation over workers composed for `/3` is refused naming EVERY configured
-        worker that disagrees, in every role (reviewers too), the installed templates they all fit and a retry the
-        retained request file accepts (a new request file)."""
-        from baton_v12.job_manager import role_contract
-        declarations = self.contract_declarations()
-        declarations["implementation"]["impl-tier-1"] = list(declarations["implementation"][PRODUCER])
-        caught = str(self.refused(request=request(template=role_contract.PROPOSAL100M_TEMPLATE),
-                                  derivation=self.stating(declarations)))
-        self.assertIn("declares a different result contract", caught)
-        retry = caught.index("Run `job create` again with --template implementation-review/3, with a NEW --request-file")
-        self.assertIn("without the original --run-id (leave it out and one is generated, or pass a new "
-                      '"$(uuidgen)")', caught)
-        self.assertNotIn("--job-id", caught)
-        # 07U: or the rebuild that serves the requested template, never a default.
-        self.assertIn("; or rebuild each in place for implementation-review/4 (INSTALL.md, \"Rebuild workers for a "
-                      "template\"), then run the same `job create` again", caught)
-        self.assertNotIn("without --template", caught)
-        listed = caught.replace('"', "'").index(
-            "Every configured worker that disagrees fits " + self.HANDOFF + ", baton.v12.job-template.design-code/1: "
-            "implementation: 'impl-tier-1', "
-            + repr(PRODUCER) + "; review: " + repr(REVIEWER))
-        self.assertLess(retry, listed)
-        self.nothing_happened()
-
-    def test_07U_legacy_workers_are_told_to_rebuild_for_3_when_3_is_requested(self):
-        from baton_v12.job_manager import role_contract
-        self.legacy_workers_are_told_to_rebuild_for(role_contract.HANDOFF_TEMPLATE, "implementation-review/3")
-
-    def test_07U_legacy_workers_are_told_to_rebuild_for_4_when_4_is_requested(self):
-        from baton_v12.job_manager import role_contract
-        self.legacy_workers_are_told_to_rebuild_for(role_contract.PROPOSAL100M_TEMPLATE, "implementation-review/4")
-
-    def legacy_workers_are_told_to_rebuild_for(self, version, short):
-        """07U (Drift 22+33, review r1 concern 2): a legacy single-output worker serves no review turn under any
-        template, so no template is offered as a fit (never `/1` or `/2`): the fix is rebuilding every disagreeing
-        worker FOR THE REQUESTED TEMPLATE, so the same command succeeds after it."""
-        caught = str(self.refused(request=request(template=version), derivation=self.stating(self.legacy_declarations())))
-        self.assertIn("declares a different result contract than template '" + version + "'", caught.replace('"', "'"))
-        self.assertIn("No other installed template of this shape fits every configured worker that disagrees; "
-                      "rebuild each in place for " + short + " (INSTALL.md, \"Rebuild workers for a template\"), "
-                      "then run the same `job create` again", caught)
-        self.assertIn("implementation: " + repr(PRODUCER) + "; review: " + repr(REVIEWER), caught.replace('"', "'"))
-        self.assertNotIn("implementation-review/1", caught)
-        self.assertNotIn("implementation-review/2", caught)
-        self.nothing_happened()
-
-    def test_07R_P6_the_retry_survives_the_installed_diagnostic_bound_however_many_workers_disagree(self):
-        """07R review r2: the installed CLI bounds a diagnostic (`command_errors.MAX_DIAGNOSTIC`); the retry comes
-        before the worker list and the list is capped, so forty long-named workers never cut the fix off."""
-        from baton_v12.job_manager import role_contract
-        declarations = self.contract_declarations()
-        for number in range(40):
-            declarations["implementation"]["implementation-worker-with-a-long-name-%02d" % number] = list(
-                declarations["implementation"][PRODUCER])
-        caught = str(self.refused(request=request(template=role_contract.PROPOSAL100M_TEMPLATE),
-                                  derivation=self.stating(declarations)))
-        bound = 2048 - 3  # tools/command_errors.MAX_DIAGNOSTIC less its "..." (this group does not import tools)
-        self.assertLess(caught.index('"$(uuidgen)")'), bound)
-        self.assertLess(caught.index("with a NEW --request-file"), bound)
-        self.assertIn(" and 33 more; review: " + repr(REVIEWER), caught.replace('"', "'"))
-        self.nothing_happened()
-
-    def test_a_3_creation_is_refused_when_the_deployment_states_no_declarations(self):
-        caught = self.refused(request=request(template=self.HANDOFF),
-                              derivation=self.stating(None))
-        self.assertIn("states no worker declarations", str(caught))
-        self.nothing_happened()
-
-    def test_a_3_creation_against_the_contracts_own_declarations_proceeds(self):
-        held = self.created(request=request(template=self.HANDOFF),
-                            derivation=self.stating(
-                                self.contract_declarations()))
-        self.assertEqual(held["template"]["version"], self.HANDOFF)
-        # AND THE SELECTOR WAS ASKED WITH THE SELECTED TEMPLATE, for every
-        # stage, so the same compatibility is held at selection and dispatch.
-        self.assertEqual(set(self.binding.templates), {self.HANDOFF})
-        self.assertEqual(len(self.rows()), 1)
-
-    def test_the_default_template_asks_nothing_new(self):
-        held = self.created(derivation=self.stating(None))
-        self.assertEqual(held["template"]["origin"], "configured-default")
-        self.assertEqual(set(self.binding.templates), {None})
-        # AND LEGACY DECLARATIONS ARE NOT HELD TO THE BASELINE DESCRIPTOR:
-        # every installed instance declares the proven single output.
-        self.created(request=request(task={"task_id": "second-task",
-                                           "statement": STATEMENT},
-                                     template="baton.v12.job-template."
-                                              "implementation-review/2"),
-                     derivation=self.stating(self.legacy_declarations()))
-
 
 class ReplayAndIdentity(CreationCase):
     """One identity, one creation, and what a second request is told."""
@@ -1303,7 +1205,7 @@ class InterruptionAndRecovery(CreationCase):
             pass
 
         class _BindThenDie(FakeBinding):
-            def serving(self, job_id, *, stage, job, task=None):
+            def serving(self, job_id, *, stage, job, task=None, outputs=None):
                 raise _Interrupted("the process died after binding")
 
         dying = _BindThenDie()
@@ -1424,7 +1326,7 @@ class OneIdentityHasOneOwnerAcrossEveryEntryPoint(CreationCase):
             pass
 
         class _BindThenDie(FakeBinding):
-            def serving(self, job_id, *, stage, job, task=None):
+            def serving(self, job_id, *, stage, job, task=None, outputs=None):
                 raise _Stop("the process died after binding")
 
         dying = _BindThenDie()
@@ -1671,23 +1573,31 @@ class TheReplayIsTheCallersIntent(CreationCase):
         no template (it resolved the configured default) is repeated, now that an operator's creation must name one,
         naming that template: it replays the recorded creation exactly -- the identity is the digest of the request
         as recorded -- and performs nothing. Any other template is the changed intent and is refused."""
+        from unittest import mock
         from baton_v12.job_manager import role_contract
-        first = self.created()
+        # 084B2b: THIS BUILD RECORDS NO SUCH CREATION, so the earlier build is stood in for: a request naming no
+        # template resolves implementation-review/1 with the origin `configured-default`, as it did before 07U.
+        earlier = lambda held: held.get("template", templates.IMPLEMENTATION_REVIEW)  # noqa: E731
+        with mock.patch.object(templates, "requested_version", side_effect=earlier), \
+                mock.patch.object(templates, "SELECTION_ORIGINS", ("configured-default", "request")):
+            first = self.created(request=request(template=None))
         self.assertEqual(first["template"]["origin"], "configured-default")
-        self.assertEqual(self.created(request=self.moved(template=templates.DEFAULT_TEMPLATE)), first)
-        self.assertEqual(self.created(request=self.moved(template=templates.DEFAULT_TEMPLATE)), first)
+        self.assertEqual(self.created(request=self.moved(template=templates.IMPLEMENTATION_REVIEW)), first)
+        self.assertEqual(self.created(request=self.moved(template=templates.IMPLEMENTATION_REVIEW)), first)
         caught = self.refused(request=self.moved(template=role_contract.BASELINE_TEMPLATE))
         self.assertIn("DIFFERENT request", caught.message)
         self.assertEqual(len(self.rows()), 1)
-        self.assertEqual(self.created(), first)
 
     def test_a_request_naming_its_template_does_not_replay_a_template_less_one(self):
         """J141: the legacy repeat is one way only -- a creation that NAMED its template is not replayed by the
         same request without it (that request's identity never was the named one's)."""
-        first = self.created(request=self.moved(template=templates.DEFAULT_TEMPLATE))
+        first = self.created(request=self.moved(template=templates.IMPLEMENTATION_REVIEW))
         self.assertEqual(first["template"]["origin"], "request")
-        caught = self.refused(request=request())
+        # (084B2b: on a Job with no creation, a request naming none is refused naming --template,
+        # `NoWorkerCompositionIsCompared`.)
+        caught = self.refused(request=request(template=None))
         self.assertIn("DIFFERENT request", caught.message)
+        self.assertEqual(len(self.rows()), 1)
 
     def test_one_intent_spelled_two_ways_is_one_creation(self):
         """THE DIGEST IS OVER THE OWNED REQUEST, not the caller's bytes.
@@ -2504,6 +2414,70 @@ class ARequestRecordedForTheServingManager(CreationCase):
             self.requests.settle(self.jobs, dict(first, attempts=3), "created", {"job_id": first["job_id"]})
         self.requests.settle(self.jobs, second, "created", {"job_id": first["job_id"]})
         self.assertEqual(self.requests.status(self.jobs, first["job_id"])["state"], "created")
+
+    def test_084B2b_the_pool_is_asked_before_the_job_identity_is_reserved(self):
+        """Review r2 5: creation asks the derivation's own check (`preflight`) before `creation_requests.record`
+        reserves the Job identity; refused, nothing is recorded."""
+        asked = []
+
+        def preflight(request_, *, tier=None):
+            asked.append((request_["template"], tier))
+            raise ContractRefusal("refused", "precondition", "this instance's pool cannot run it")
+        self.derivation.preflight = preflight
+        self.assertIn("cannot run", self.refused().message)
+        self.assertEqual(asked, [(templates.IMPLEMENTATION_REVIEW, None)])
+        self.assertIsNone(self.requests.status(self.jobs, creation.intent_of(request())["job_id"]))
+        self.assertEqual(creation.created_job_rows(self.jobs), [])
+
+    def test_084B2b_retained_operands_are_asked_unless_the_store_holds_their_request(self):
+        """Review r2 5 and its EDGE: operands retained by an earlier attempt that no store recorded are asked again
+        before the identity is reserved; a request the store holds answers from its receipt, never refused by a pool
+        changed since."""
+        import contextlib
+        import os
+        import tempfile
+        from unittest import mock
+        from tools import creation_ports, instance
+        asked = []
+        place = os.path.join(tempfile.mkdtemp(dir=self.root), "request.json")
+
+        @contextlib.contextmanager
+        def stores(document, *, incarnation, clock=None):
+            yield None, self.jobs
+        with mock.patch.object(instance, "read", return_value={}), \
+                mock.patch.object(instance, "read_stores", stores), \
+                mock.patch.object(creation_ports.DeploymentDerivation, "preflight",
+                                  lambda derivation, held, *, tier=None: asked.append(held["task"]["job_id"])):
+            creation_ports.retain_request(request(), path=place, place=self.PLACE)
+            creation_ports.retain_request(request(), path=place, place=self.PLACE)
+            self.assertEqual(asked, [creation.intent_of(request())["job_id"]] * 2)
+            held = self.requests.record(self.jobs, request(), self.PLACE)
+            creation_ports.retain_request(request(), path=place, place=self.PLACE)
+            os.unlink(place)
+            creation_ports.retain_request(request(), path=place, place=self.PLACE)
+            self.assertEqual(len(asked), 2)
+            # Review r3 5: A REFUSED REQUEST IS ASKED AGAIN before it is requeued -- a pool change since may refuse it.
+            self.requests.settle(self.jobs, held, "refused", {"category": "refused", "code": "precondition",
+                                                              "message": "no lane"})
+            creation_ports.retain_request(request(), path=place, place=self.PLACE)
+        self.assertEqual(len(asked), 3)
+
+    def test_084B2b_a_refused_request_is_asked_again_before_it_is_requeued(self):
+        """Review r3 5: `create_template_job` asks the derivation's check before `creation_requests.record` requeues a
+        refused attempt; refused again, the request stays refused at its first attempt."""
+        first = self.requests.record(self.jobs, request(), self.PLACE)
+        self.requests.settle(self.jobs, first, "refused", {"category": "refused", "code": "precondition",
+                                                           "message": "no lane"})
+        asked = []
+
+        def preflight(request_, *, tier=None):
+            asked.append(tier)
+            raise ContractRefusal("refused", "precondition", "this instance's pool cannot run it")
+        self.derivation.preflight = preflight
+        self.assertIn("cannot run", self.refused().message)
+        self.assertEqual(asked, [None])
+        held = self.requests.status(self.jobs, first["job_id"])
+        self.assertEqual((held["state"], held["attempts"]), ("refused", 1))
 
     def test_a_finished_creation_supersedes_a_concurrent_refusal_of_the_same_attempt(self):
         """Two performers of one request: the loser is refused as

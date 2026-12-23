@@ -463,8 +463,10 @@ class ConversionInUpgrade(unittest.TestCase):
         self.source.mkdir()
         (self.source / 'baton-v12-stack').write_text('new fixture build')
         self.starts = 0
+        self.commands = []
 
     def command(self, _program, operands):
+        self.commands.append(list(operands))
         # Simulate the OLD engine's retained complete status, which the NEW
         # reader correctly cannot obtain from a schema-18 store. The converter
         # and all copy/verify/cutover/runtime publication steps remain real.
@@ -482,79 +484,58 @@ class ConversionInUpgrade(unittest.TestCase):
         with mock.patch('tools.job_status.read', test_job_store_conversion.reader), mock.patch('tools.bootstrap._identity_of', test_runtime_upgrade.said):
             return maintenance.upgrade(self.places['instance'], str(self.source), stream=io.StringIO(), command=self.command)
 
-    def test_real_schema_conversion_precedes_runtime_and_preserves_every_id(self):
-        before = maintenance._ids(self.places)
-        self.assertEqual(self.release(), 0)
-        self.assertEqual(maintenance._ids(self.places), before)
-        self.assertEqual(self.starts, 1)
-        with closing(sqlite3.connect(self.places['job_store'])) as connection:
-            self.assertEqual(dict(connection.execute('SELECT key,value FROM meta'))['schema_version'], '19')
-        self.assertEqual(self.release(), 0)
-        self.assertEqual(self.starts, 1)
-
-    def strand_run_store_wal(self):
-        """Job 04V: a clean stop left committed rows only in the Run store's WAL."""
+    def refused_before_any_effect(self, exporter, *texts):
+        """09I: RETIRED WITH SCHEMA 19, as 09E retired `test_job_store_conversion`'s cases. Job 084L (DESIGN SCH-1c,
+        owner 2026-12-21) moved this build's Job store to schema 20 with no converter from 19; the upgrade is
+        `job export` / `job load` (DEP-3a). The cases that converted a schema-18 store in the upgrade, folded its WAL,
+        refused on its lock table or on an unexpected source table pinned the in-place 18 -> 19 behaviour and are
+        removed. The upgrade refuses first, before it journals (a superseded journal included), drains, stops or
+        snapshots anything, naming the move as exits (export, install, load) and no retry of the upgrade."""
+        from baton_v12 import exits
         from tests.tools import test_job_store_conversion
-        from tools import job_store_conversion
-        case = self.fixture
-        with closing(sqlite3.connect(case.store_path)) as connection:
-            columns = [row[1] for row in connection.execute("PRAGMA table_info(operations)")]
-        copied = ", ".join("'other-wal'" if name == "operation_id" else '"' + name + '"' for name in columns)
-        stamp = job_store_conversion._instant(case.settled_document['observed_at'])
-        test_job_store_conversion.strand_in_wal(case, case.store_path, "INSERT INTO operations SELECT " + copied + " FROM operations WHERE operation_id = 'other-1'", at=stamp - 30)
-        return {name: Path(case.store_path + name).read_bytes() for name in ('', '-wal')}
-
-    def carried(self):
-        with closing(sqlite3.connect(self.places['job_store'])) as connection:
-            return connection.execute("SELECT kind FROM operations WHERE operation_id = 'other-wal'").fetchall()
-
-    def test_upgrade_folds_a_run_store_wal_when_no_process_holds_it(self):
-        # The shared conversion Fixture's simulated lock table: no lock on the store.
-        self.strand_run_store_wal()
-        self.assertEqual(self.release(), 0)
-        self.assertEqual(self.starts, 1)
-        self.assertEqual(self.carried(), [('sample',)])
-
-    def test_upgrade_refuses_while_a_process_holds_a_lock_on_the_run_store(self):
-        before = self.strand_run_store_wal()
-        self.fixture.lock(self.places['job_store'] + '-wal', pid=1)
-        with self.assertRaises(maintenance.MaintenanceRefusal) as raised:
-            self.release()
-        said = str(raised.exception)
-        for text in ("is open by pid 1 (", "stop it", "Nothing was changed", "fix forward", "upgrade --instance " + self.places['instance']):
-            self.assertIn(text, said)
-        self.assertNotIn("admin run-store", said)
-        self.assertEqual({name: Path(self.places['job_store'] + name).read_bytes() for name in ('', '-wal')}, before)
-        self.assertEqual(self.starts, 0)
-        self.assertFalse(Path(self.places['job_store'] + '.schema-18').exists())
-        self.fixture.locks.write_text('')
-        self.assertEqual(self.release(), 0)
-        self.assertEqual(self.starts, 1)
-        self.assertEqual(self.carried(), [('sample',)])
-
-    def test_upgrade_refuses_when_the_lock_table_cannot_be_read(self):
-        before = self.strand_run_store_wal()
-        os.chmod(self.fixture.locks, 0)
-        self.addCleanup(os.chmod, self.fixture.locks, 0o600)
-        with self.assertRaises(maintenance.MaintenanceRefusal) as raised:
-            self.release()
-        said = str(raised.exception)
-        for text in (str(self.fixture.locks) + " cannot be read", "root's included", "Nothing was changed", "upgrade --instance " + self.places['instance']):
-            self.assertIn(text, said)
-        self.assertEqual({name: Path(self.places['job_store'] + name).read_bytes() for name in ('', '-wal')}, before)
-        self.assertEqual(self.starts, 0)
-
-    def test_actual_invalid_source_refuses_before_cutover_and_keeps_old_bytes(self):
-        with closing(sqlite3.connect(self.places['job_store'])) as connection:
-            connection.execute('CREATE TABLE unexpected(value TEXT)')
-            connection.commit()
-        from tools import job_store_conversion
-        stamp = job_store_conversion._instant(self.fixture.settled_document['observed_at'])
-        os.utime(self.places['job_store'], (stamp - 60, stamp - 60))
+        from tools import command_errors, job_observation
         before = Path(self.places['job_store']).read_bytes()
-        with self.assertRaisesRegex(maintenance.MaintenanceRefusal, 'fix forward'):
+        destination = Path(instance.read(self.places['instance'])['destination'])
+        # Review r2 EDGE: a failed conversion superseded by this build publishes no superseded journal either.
+        (destination / 'upgrade.json').write_text(json.dumps(dict(schema=maintenance.UPGRADE_SCHEMA, operands={}, phase='convert',
+                                                                    operation_id='upgrade-old', snapshot='never-read', distro='old')))
+        journal = (destination / 'upgrade.json').read_bytes()
+        with self.assertRaises(maintenance.MoveRefusal) as raised:
             self.release()
+        said = str(raised.exception)
+        for text in (*texts, "by export, fresh install and load", "Nothing was changed"):
+            self.assertIn(text, said)
+        # Review r2 3: the remedy is the carried move, never a retry of the upgrade.
+        self.assertNotIn("fix forward", said)
+        carried = exits.exits_of(raised.exception)
+        self.assertEqual([one["label"] for one in carried], ["export", "install", "load"])
+        self.assertEqual(carried[0]["command"][:3], [str(exporter), "job", "export"])
+        # Through the CLI: one refusal line, then each carried command rendered on its own line, and no retry.
+        stream = io.StringIO()
+        with mock.patch('tools.job_status.read', test_job_store_conversion.reader), mock.patch('tools.bootstrap._identity_of', test_runtime_upgrade.said):
+            self.assertEqual(stack.main(['--instance', self.places['instance'], 'upgrade', '--distro', str(self.source)], stream=stream), 2)
+        lines = stream.getvalue().splitlines()
+        self.assertEqual(lines, ["refused: " + said, *command_errors.exit_lines(raised.exception)])
+        self.assertTrue(any(line.endswith(job_observation.exit_command_text(carried[0]["command"])) for line in lines))
+        self.assertNotIn("next: retry", stream.getvalue())
         self.assertEqual(Path(self.places['job_store']).read_bytes(), before)
-        self.assertEqual(self.starts, 0)
+        self.assertEqual((self.commands, self.starts), ([], 0))
+        self.assertEqual(sorted(p.name for p in destination.glob('upgrade*.json')), ['upgrade.json'])
+        self.assertEqual((destination / 'upgrade.json').read_bytes(), journal)
         self.assertFalse(Path(self.places['job_store'] + '.schema-18').exists())
         instance.verify(instance.read(self.places['instance']))
+
+    def test_a_schema_18_instance_is_refused_at_the_format_check_naming_the_move(self):
+        # The release that installed a schema-18 store exports it (`job_store_conversion._shapes`).
+        self.refused_before_any_effect(self.places['command'], "wrong converter for this build")
+
+    def test_a_schema_19_instance_is_refused_naming_its_export(self):
+        """09I (review r1 3): the previous release's format, which this release exports read-only, is never sent to
+        an intermediate release."""
+        from baton_v12.job_manager.store import EXPORT_READABLE
+        with closing(sqlite3.connect(self.places['job_store'])) as connection:
+            connection.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(EXPORT_READABLE[0]),))
+            connection.commit()
+        # This release's export reads it (INSTALL.md, "Move to a later release").
+        self.refused_before_any_effect(self.source / 'baton-v12-stack',
+                                       "job_store schema %d is the previous release's format" % EXPORT_READABLE[0])

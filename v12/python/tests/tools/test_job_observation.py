@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import shlex
 from pathlib import Path
 import tempfile
 import unittest
@@ -220,11 +221,14 @@ class SharedObservation(unittest.TestCase):
         imports = {alias.name for node in ast.walk(source) if isinstance(node, ast.Import) for alias in node.names}
         # 082: the one command renderer (`baton_v12.command_line`, pure text) owns the template label.
         self.assertEqual(imports, {"datetime", "json", "math", "shlex", "baton_v12.command_line"})
-        # 08V: the one product import is the shared episode-ending words, a module that itself imports nothing.
-        self.assertEqual({node.module for node in ast.walk(source) if isinstance(node, ast.ImportFrom)}, {"baton_v12.episode_endings"})
-        from baton_v12 import episode_endings
-        shared = ast.parse(Path(episode_endings.__file__).read_text())
-        self.assertFalse(any(isinstance(node, (ast.Import, ast.ImportFrom)) for node in ast.walk(shared)))
+        # 08V: the product imports are the shared episode-ending words and (09H) 099's worker-cap arithmetic, modules
+        # that themselves import nothing.
+        self.assertEqual({node.module for node in ast.walk(source) if isinstance(node, ast.ImportFrom)},
+                         {"baton_v12.episode_endings", "baton_v12.worker_caps"})
+        from baton_v12 import episode_endings, worker_caps
+        for module in (episode_endings, worker_caps):
+            shared = ast.parse(Path(module.__file__).read_text())
+            self.assertFalse(any(isinstance(node, (ast.Import, ast.ImportFrom)) for node in ast.walk(shared)))
         calls = {node.func.id for node in ast.walk(source) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
         self.assertTrue(calls.isdisjoint({"open", "exec", "eval", "__import__"}))
 
@@ -3054,6 +3058,7 @@ class WorkflowPhaseNamesOnEverySurface(unittest.TestCase):
         """A design-code/2 Run as the projection publishes it: the design
         phase on its second attempt (the revision), design review accepted,
         code implementation held behind the owner approval gate."""
+        from baton_v12.job_manager import design_approval
         def phase(name):
             return {"name": name, "origin": "template"}
         job_id = "job-dc2"
@@ -3094,7 +3099,10 @@ class WorkflowPhaseNamesOnEverySurface(unittest.TestCase):
                "display_name": "job-dc2", "stages": stages,
                "design_approval": {"epoch": 0, "receipt": None,
                                    "opened": None, "launched": None,
-                                   "design": {"head": "abc123"}}}
+                                   "design": {"head": "abc123"},
+                                   "stage": "design-review",
+                                   "name": "Design review",
+                                   "exits": design_approval.approval_exits(job_id)}}
         return {"schema": stack.STATUS_SCHEMA, "observed_at": NOW,
                 "canonical": True, "incarnation": "publisher", "jobs": [job]}
 
@@ -3138,12 +3146,20 @@ class WorkflowPhaseNamesOnEverySurface(unittest.TestCase):
         doc = self.design_code_document()
         view = model.job_view(doc, doc["jobs"][0])
         actions = model.decision_actions(doc["jobs"][0], view["phases"])
-        self.assertIn(("design", "Awaiting design approval"),
-                      [(one["phase"], one["reason"]) for one in actions])
+        # 084E1: "Awaiting owner approval: NAME", keyed by the approved stage; each published command is its own
+        # verbatim action (review r1 C-d: never one chained line), and each line parses as one argv.
+        approvals = [one for one in actions if one["phase"] == "design-review"]
+        self.assertEqual([one["reason"].split(" (step")[0] for one in approvals], ["Awaiting owner approval: Design review"] * 2)
+        self.assertEqual([shlex.split(one["command"])[1:4] for one in approvals],
+                         [["run", "approval", "job-dc2"], ["run", "approve", "job-dc2"]])
+        self.assertTrue(all(one.get("verbatim") for one in approvals))
+        self.assertEqual(shlex.split(approvals[1]["command"])[-2:], ["--document", "<approval.json>"])
+        self.assertFalse(any(";" in one["command"] or "then" in one["command"].split() or "approve-design" in one["command"]
+                             for one in approvals))
         snapshot = job_viewer.read_snapshot(doc, received_at=0)
         detail = "\n".join(job_viewer.render_detail(
             snapshot, "job-dc2", now=0, wall_now=EPOCH))
-        self.assertIn("Awaiting design approval", detail)
+        self.assertIn("Awaiting owner approval: Design review", detail)
         self.assertIn("phase        Design", detail)
         self.assertIn("Code implementation", detail)
         # The raw role still appears as the stage identity and command
@@ -3167,7 +3183,7 @@ class WorkflowPhaseNamesOnEverySurface(unittest.TestCase):
         for label in ("Design", "Design review", "Code implementation",
                       "Code review"):
             self.assertIn(label, opened)
-        self.assertIn("Awaiting design approval", opened)
+        self.assertIn("Awaiting owner approval: Design review", opened)
         # The honest role-derived marker belongs to Runs WITHOUT template
         # names; a template-named Run carries none.
         self.assertNotIn("(role)", opened)

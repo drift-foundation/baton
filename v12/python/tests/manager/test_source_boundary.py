@@ -2418,7 +2418,6 @@ PINNED_COMMAND_TEXT = [
     ('FLAG', 'src/baton_v12/job_manager/cost_tier.py', 'nomination_exits', 'a963cdb28de23b50'),
     ('FLAG', 'src/baton_v12/job_manager/cost_tier.py', 'replayed_owner_tier', '88c4413d4687b043'),
     ('FLAG', 'src/baton_v12/job_manager/cost_tier.py', 'replayed_owner_tier', '88c4413d4687b043'),
-    ('FLAG', 'src/baton_v12/job_manager/creation.py', '_fitting_templates', 'b22fdad08c999687'),
     ('FLAG', 'src/baton_v12/job_manager/creation.py', '_own_work_changed', '32344e91d5078cbc'),
     ('FLAG', 'src/baton_v12/job_manager/creation.py', '_own_work_changed', '32344e91d5078cbc'),
     ('FLAG', 'src/baton_v12/job_manager/manual.py', 'add_phase', 'ec20609997a52f40'),

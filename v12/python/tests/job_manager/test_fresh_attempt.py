@@ -169,7 +169,7 @@ class FakeBinding:
                               "source_worker_id": "implementation-pilot"}
         return self.bound[job_id]
 
-    def serving(self, job_id, *, stage, job, task=None):
+    def serving(self, job_id, *, stage, job, task=None, cap=None, outputs=None):
         # THE FAKE RECORDS WHAT IT WAS ASKED, because review R3 was about the
         # operands rather than the answer: a case asserts that the SUBMITTED
         # digests and the stage's OWN profile reached this port.
@@ -512,13 +512,13 @@ class _BindOnce:
         self.held.bind(job_id, like=like, work_id=work_id)
         raise _Interrupted("the host went away after the binding was written")
 
-    def serving(self, job_id, *, stage, job, task=None):
+    def serving(self, job_id, *, stage, job, task=None, cap=None, outputs=None):
         # W364834: THE PORT'S OWN SIGNATURE, forwarded whole. This wrapper
         # took `(job_id, kind)` -- a shape the port has not had since review
         # R3 made the servability question carry the submitted operands -- so
         # it would have raised if anything had ever reached it. Nothing did,
         # because this double interrupts at `bind`, one step earlier.
-        return self.held.serving(job_id, stage=stage, job=job, task=task)
+        return self.held.serving(job_id, stage=stage, job=job, task=task, cap=cap, outputs=outputs)
 
 
 def submission_rows_of(store):
@@ -794,8 +794,11 @@ class TheDeploymentRule(StageCase):
             stage_execution.servable_workers(
                 given, self.binding(given, source="somebody-else"),
                 self.staged(given), self.job_of(given))
-        self.assertIn("no worker this deployment configures",
-                      caught.exception.message)
+        # 09H: 084L (r1 C-a) says a source pin's conflict as one binding
+        # refusal, with its cancel-and-create fix, never a list of workers
+        # whose operands all agree.
+        self.assertIn("the Run's implementation binding holds worker "
+                      "'somebody-else'", caught.exception.message)
 
     def test_the_review_lane_is_not_narrowed_to_the_producer(self):
         given = self.given()

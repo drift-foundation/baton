@@ -26,7 +26,7 @@ from types import MappingProxyType
 from . import templates
 
 STAGE_FACTS = ("key", "name", "role", "kind", "depends_on")
-OPTIONAL_FACTS = ("tier", "provider", "approval", "instructions")
+OPTIONAL_FACTS = ("tier", "provider", "approval", "instructions", "outputs")
 PRODUCE, REVIEW = templates.KINDS
 # THE PAIR'S MEMBER NAMES, as `episodes._stored_pair` and its journalled receipts have always spelled them: the
 # producer slot and the review slot, whatever roles the two stages have.
@@ -91,6 +91,84 @@ def template_stages(version):
                  for role in definition["roles"])
 
 
+def file_stages(held):
+    """084B2b: a checked template file's (`templates.check_file`'s answer) frozen stage records, in its file order -- what
+    an up-front check (`template check --instance`, `template add`) reads of a template no Job has resolved yet.
+    084B2d: each record freezes the stage's own OUTPUTS, its `produces` `[[output, max_bytes], ...]` -- the limits its
+    Run is served under (`declared_outputs`) -- except a pinned file from a record frozen before them (sizes 0)."""
+    return tuple(_record(dict(one, outputs=tuple(tuple(pair) for pair in one["produces"])))
+                 if one.get("produces") and all(size >= 1 for _, size in one["produces"]) else _record(one)
+                 for one in held["stages"])
+
+
+def declared_outputs(stages, version=None):
+    """084B2d: THE RUN'S OUTPUT DECLARATION -- what every worker of the Run is served (`job_task.with_outputs`),
+    whatever outputs the worker's own manifest declares. Read from its frozen stage RECORDS: every output a stage's
+    record freezes (`outputs`, a team template's), at the largest max_bytes a stage freezes for it
+    (`templates.run_outputs`), as a result contract's output descriptors (`role_contract.declared_outputs`); records
+    freezing none are a built-in Run's, whose frozen declaration is its pinned VERSION's packaged file
+    (`templates.BUILTINS`), read by the same rule -- 084B2e (084B2d r2 1): EVERY built-in, `/1` and `/2` included, so
+    every worker of any built-in Run declares one input identity and none declares a handoff its Run never delivers.
+    For a bound version it is its contract's outputs (`role_contract.contract_for`, asserted in `templates`). None for
+    a Run of no template (a raw submission): it is served each worker's installed declaration."""
+    from . import role_contract
+    held = [one["outputs"] for one in stages if "outputs" in one]
+    if held:
+        return role_contract.declared_outputs(templates.run_outputs({"stages": [{"produces": one} for one in held]}))
+    if version in templates.TEMPLATES:
+        return role_contract.declared_outputs(templates.run_outputs(templates.BUILTINS[templates.short_name(version)]))
+    return None
+
+
+def holds(store, job_id):
+    """084B2d: whether STORE holds a Job JOB_ID (a `jobs` row) -- asked before reading frozen records a Job not yet
+    submitted, or not this store's, does not have."""
+    from ..records import read_rows
+    return read_rows(store._connection, 'jobs', columns=('job_id',), equal=(('job_id', job_id),)).fetchone() is not None
+
+
+def job_outputs(store, job_id):
+    """084B2d: JOB_ID's Run output declaration (`declared_outputs` of its frozen records and pinned template, read as
+    `job_stages` reads them), or None."""
+    from . import creation, publication_recovery
+    origin = origin_job(store, job_id)
+    if origin is None:
+        # 084B2e (r2 3): A PUBLICATION RECOVERY RUNS UNDER ITS ORIGINAL RUN'S OUTPUTS, the declaration its served task
+        # is the original's under -- never its own review-sealed records', which would exclude every worker serving it.
+        prior = publication_recovery.prior_job_of(store, job_id)
+        if prior is not None:
+            return job_outputs(store, prior)
+        # A Job this store does not hold (a task composed ahead of its submission) freezes nothing yet.
+        return declared_outputs(job_stages(store, job_id)) if holds(store, job_id) else None
+    resolution = creation.resolution_of(store, origin)
+    return declared_outputs(resolution_stages(resolution), resolution["template"]["version"])
+
+
+def stage_outputs(record, outputs):
+    """084B2d (084B2c r1 C-a): the outputs the stage of RECORD writes, `[{output, max_bytes}]` in Baton's order: its
+    record's own frozen limits (`outputs`) -- THE STAGE'S LIMIT GOVERNS, never a larger one the Run's other stages or
+    the worker declare -- else, for a record freezing none, the served manifest's OUTPUTS (descriptors) its kind
+    writes (`role_contract.KIND_OUTPUTS`)."""
+    from . import role_contract
+    if "outputs" in record:
+        return [{"output": name, "max_bytes": size} for name, size in record["outputs"]]
+    written = role_contract.KIND_OUTPUTS[record["kind"]]
+    return [{"output": one["name"], "max_bytes": one["constraints"]["max_bytes"]} for one in outputs
+            if one["name"] in written]
+
+
+def assigned_outputs(outputs, member):
+    """084B2d (r1 2): the output descriptors OUTPUTS (a served manifest's, the Run's declaration at each output's
+    largest limit) as ONE ASSIGNMENT is held to them: each output its stage MEMBER (`native_handoffs.delivered_stage`,
+    the journalled assignment) produces at that stage's own `max_bytes` -- so a stage writing `findings` at 4 KiB is
+    sealed at 4 KiB though a later stage writes it at 1 MiB. OUTPUTS unchanged for an attempt delivered no member."""
+    if member is None:
+        return [dict(one) for one in outputs]
+    limits = {one["output"]: one["max_bytes"] for one in member["produces"]}
+    return [dict(one, constraints=dict(one["constraints"], max_bytes=min(limits[one["name"]], one["constraints"]["max_bytes"])))
+            if one["name"] in limits else dict(one) for one in outputs]
+
+
 def stage_of(stages, key):
     """The record with KEY among STAGES, or `None`."""
     return next((one for one in stages if one["key"] == key), None)
@@ -115,6 +193,13 @@ def owned_record(value, what="a stage's frozen record"):
         templates.stage_tier(record["tier"], what)
     if "provider" in record:
         templates.stage_provider(record["provider"], what)
+    if "outputs" in record:
+        # THE FILE'S OWN `produces` CHECK, so a frozen record never carries outputs a template file could not.
+        pairs = record["outputs"]
+        if type(pairs) is not list or any(type(one) is not list or len(one) != 2 for one in pairs):
+            templates._refuse(f"{what}'s outputs are a list of [output, max_bytes] pairs")
+        record = dict(record, outputs=templates._declarations(
+            [{"output": name, "max_bytes": size} for name, size in pairs], what))
     if record["kind"] not in templates.KINDS:
         templates._refuse(f"{what}'s kind is one of {', '.join(templates.KINDS)}; this is {record['kind']!r}")
     if "approval" in record and record["approval"] not in templates.APPROVALS:
@@ -124,12 +209,16 @@ def owned_record(value, what="a stage's frozen record"):
         templates._refuse(f"{what}'s depends_on is a list of at most {templates.MAX_FILE_STAGES} stage keys")
     for one in record["depends_on"]:
         boundaries.text(one, f"{what}'s dependency key")
-    return {fact: (list(record[fact]) if fact == "depends_on" else record[fact])
+    return {fact: (list(record[fact]) if fact == "depends_on" else [list(one) for one in record[fact]]
+                   if fact == "outputs" else record[fact])
             for fact in STAGE_FACTS + OPTIONAL_FACTS if fact in record}
 
 
 def _frozen_record(document):
-    return MappingProxyType(dict(document, depends_on=tuple(document["depends_on"])))
+    held = dict(document, depends_on=tuple(document["depends_on"]))
+    if "outputs" in held:
+        held["outputs"] = tuple(tuple(one) for one in held["outputs"])
+    return MappingProxyType(held)
 
 
 def carried(stages, what):
@@ -181,8 +270,15 @@ def job_stages(store, job_id):
     held = carried(submitted, f"Job {job_id}'s submitted stages")
     if held is not None:
         return held
+    # 084B2e (084B2e r1 3): A PUBLICATION RECOVERY'S REVIEW IS ITS ORIGINAL'S DELIVERY REVIEW, and is held to that
+    # review's frozen output limits (`publication_recovery.original_review`) -- never the larger limit another of the
+    # original's reviews declares, which is all its served manifest says.
+    from . import publication_recovery
+    original = publication_recovery.original_review(store, job_id)
+    limits = {} if original is None or "outputs" not in original else {"outputs": original["outputs"]}
     return tuple(MappingProxyType(dict(key_stage(one["kind"]), depends_on=tuple(
-        gate["kind"] for gate in one["depends_on"] if gate["job_id"] == job_id)))
+        gate["kind"] for gate in one["depends_on"] if gate["job_id"] == job_id),
+        **(limits if key_stage(one["kind"])["kind"] == REVIEW else {})))
         for one in submitted)
 
 
@@ -259,7 +355,10 @@ def next_stage(stages, stage):
 
 def resolved(stage):
     """One record as the plain document a resolved or submitted stage carries in its `stage` member."""
-    return owned_record(dict(stage, depends_on=list(stage["depends_on"])))
+    held = dict(stage, depends_on=list(stage["depends_on"]))
+    if "outputs" in held:
+        held["outputs"] = [list(one) for one in held["outputs"]]
+    return owned_record(held)
 
 
 def assignment_role(kind):

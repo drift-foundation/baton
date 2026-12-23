@@ -272,15 +272,16 @@ class TheReasoningLevel(unittest.TestCase):
 
     def test_the_tier_map_not_the_catalog_names_each_tiers_model_at_its_level(self):
         """084T (owner 2026-12-21): any model@level in the tier map is passed through as stated; one model at two
-        levels is two entries, chosen by the map and never by a level's rank."""
+        levels is two entries, chosen by the map and never by a level's rank. 084B2b (owner Round 13 decision 2): a
+        stage's tier is a floor -- an unmapped tier runs the nearest mapped one above it, and none above is None."""
         held = {"codex": {"1": {"model": "gpt-6.3-astra", "level": "medium", "reported_identity": "gpt-6.3-astra"},
                           "3": {"model": "gpt-6.3-astra", "level": "ultra", "reported_identity": "gpt-6.3-astra"}},
                 "gemini": {"0": {"model": "gemini-9", "level": "fast", "reported_identity": "gemini-9"}}}
         self.assertEqual(model_catalog.owned_tier_map(held), held)
         self.assertEqual(model_catalog.map_tiers(held), [0, 1, 3])
         self.assertEqual([(one or {}).get("reasoning_level") for one in
-                          (model_catalog.tier_selection(held, "codex", tier) for tier in (0, 1, 2, 3))],
-                         [None, "medium", None, "ultra"])
+                          (model_catalog.tier_selection(held, "codex", tier) for tier in (0, 1, 2, 3, 4))],
+                         ["medium", "medium", "ultra", "ultra", None])
         # A third provider needs only its adapter: nothing here lists providers, and tier 0 is a tier.
         self.assertEqual(model_catalog.tier_selection(held, "gemini", 0)["requested_model"], "gemini-9")
         for bad in ({"Codex": held["codex"]}, {"codex": {"one": held["codex"]["1"]}}, {"codex": {"1": {"model": "x"}}},

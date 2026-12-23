@@ -827,7 +827,17 @@ class PoolDeliveryCase(DeliveryCase):
             authority_uuid=self.config["authority_uuid"],
             work_id=work_id or fixtures.WORK_A)
         self.lines[job_id] = held
+        self.submitted(job_id, work_id or fixtures.WORK_A)
         return held
+
+    def submitted(self, job_id, work_id):
+        """084B2e: THE JOB ITSELF, in this case's Job store, as every stage row's Job is -- its implementation stage
+        and the review gated on it, on WORK_ID -- through the owning suite's admission (`fixtures.admitted_submit`):
+        a stage is prepared by its Job's frozen records (`scheduler.stage_record`), which a Job the store does not hold
+        has none of."""
+        fixtures.admitted_submit(self.jobs, fixtures.submission("sub-" + job_id, jobs=[fixtures.job(job_id, stages=[
+            fixtures.stage("implementation", work_id),
+            fixtures.stage("review", work_id, depends_on=[{"job_id": job_id, "kind": "implementation"}])])]))
 
     def composition(self, control, role, *, worker_id):
         """The real `StageComposition`, over this case's lines and profile."""
@@ -2065,7 +2075,7 @@ class TwoRequestedJobsThroughOnePool(PoolDeliveryCase):
                                 one["worker"].given["input_manifest"])
 
 
-class TheCreatedJobRunsThroughThePoolServingLoop(ServingCase):
+class TheCreatedJobRunsThroughThePoolServingLoop(fixtures.PoolComposedWorkers, ServingCase):
     """W363066 review at handoff E363900: THE POOL'S OWN SERVING LOOP.
 
     Everything this suite proved before stopped short of one thing the
@@ -2145,7 +2155,9 @@ class TheCreatedJobRunsThroughThePoolServingLoop(ServingCase):
                                                      FakeDerivation,
                                                      FakeOwnership)
 
-        manifest = installed["input_manifest"]
+        # 084B2e: THE RUN'S OWN OUTPUTS SERVED OVER THE POOL'S MANIFEST, as `creation_ports` composes a Job's identity
+        # (`fixtures.run_served`, the `/1` Runs this class creates).
+        manifest = fixtures.run_served(installed["input_manifest"])
         identity = self.identity_for()
 
         def task(selection):
@@ -2327,22 +2339,28 @@ class TheCreatedJobRunsThroughThePoolServingLoop(ServingCase):
         """THE PRESERVED PATH, through the same loop and the same fix.
 
         A deployment that composes no per-Job task creates Jobs with no task
-        document, the reader answers `None`, and `_with_job_task` returns the
-        installed document -- which is what every Job did before this Work.
+        document, the reader answers `None`, and the INSTALLED TASK BYTES are
+        delivered -- which is what every Job did before this Work. 084B2e: the
+        installed manifest is still served the Run's own outputs
+        (`job_task.serving_outputs`, the `/1` file's three over the pool's one
+        `proposal`), so the attempt is recorded under THAT served digest.
         """
         held = self.served(task_id="pool-installed", task=False)
         self.assertEqual(self.published(held["attempt"]),
                          held["installed"]["task_bytes"])
         served = held["worker"]._given_for(
             dict(held["stage"], job_id=held["job_id"]))
-        self.assertIs(served, held["worker"].given)
+        self.assertEqual(served["task_bytes"], held["worker"].given["task_bytes"])
+        expected = fixtures.run_served(held["installed"]["input_manifest"])
+        self.assertNotEqual(expected["manifest_digest"], held["installed"]["input_manifest"]["manifest_digest"])
+        self.assertEqual(served["input_manifest"], expected)
         self.assertEqual(
             attempts.recorded_input_of(held["control"], held["attempt"]),
-            held["installed"]["input_manifest"]["manifest_digest"])
+            expected["manifest_digest"])
         self.assertEqual(len(self.engine.starts), 1)
 
 
-class TwoCreatedJobsRunThroughOnePoolServingLoop(ServingCase):
+class TwoCreatedJobsRunThroughOnePoolServingLoop(fixtures.PoolComposedWorkers, ServingCase):
     """W363066 review at handoff E363900, scenario 1: BOTH JOBS, ONE LOOP.
 
     One pool, one Job store, one control store, one `sweep`. Two Jobs, each
@@ -2684,7 +2702,7 @@ class TwoCreatedJobsRunThroughOnePoolServingLoop(ServingCase):
                              else "implementation-worker-b")
 
 
-class TheReviewStageRunsThroughThePoolServingLoop(ServingCase):
+class TheReviewStageRunsThroughThePoolServingLoop(fixtures.PoolComposedWorkers, ServingCase):
     """W363066 review at handoff E364325: THE REVIEW RUNTIME, VIA THE LOOP.
 
     The last milestone, and it is the whole chain: a Job created by the real
@@ -2761,22 +2779,13 @@ class TheReviewStageRunsThroughThePoolServingLoop(ServingCase):
     def proposal_manifest(self):
         """The manifest a Job whose result is PUBLISHED has to declare.
 
-        `ComposedOneJobCase`'s shape, which is the pool's own: three outputs,
-        each at its own name, none required -- because each role writes its
-        half and answers the other `missing-optional` -- and the proposal
-        typed `git-change-proposal`, which is what `publish_candidate`
-        requires exactly one of. The human contract is untouched: the
-        installed task document is unchanged, and `single_worker._held`
-        proves those two against each other.
+        084B2e: WHAT A REAL POOL COMPOSES FOR `/1` (`fixtures.pool_composed`), its one `proposal`; every worker is
+        served the Run's own three outputs over it (each at its own name, none required -- each role writes its half
+        and answers the other `missing-optional` -- the proposal typed `git-change-proposal`, which is what
+        `publish_candidate` requires exactly one of). The human contract is untouched: the installed task document is
+        unchanged, and `single_worker._held` proves those two against each other.
         """
-        manifest = json.loads(json.dumps(self.manifest))
-        held = manifest["outputs"][0]
-        manifest["outputs"] = [
-            dict(held, name=name, type=kind, path=name, required=False)
-            for name, kind in self.PROPOSAL_OUTPUTS]
-        manifest.pop("manifest_digest")
-        manifest["manifest_digest"] = digest(manifest)
-        return manifest
+        return json.loads(json.dumps(fixtures.pool_composed(self.manifest)))
 
     def proposing_workers(self):
         """Every configured worker, carrying that one manifest."""
@@ -3298,6 +3307,41 @@ class TheObservationStillRefusesALaunchItCannotReproduce(
         # `status --observe` carries one.
         self.assertTrue(callable(
             self.observing(held, substitute=False).job_task))
+
+
+class EveryBuiltInRunIsServedItsFrozenOutputs(unittest.TestCase):
+    """084B2e (084B2d r2 1): A BUILT-IN RUN -- `/1` and `/2` included -- IS SERVED ITS FROZEN OUTPUT DECLARATION, never
+    each worker's installed one. A mixed pool's workers, composed by the pool's own composer for different templates
+    (`next_run_bindings.input_manifest` under `pool._declared_outputs`: the one-output `/1` shape and `/3`'s handoff
+    contract), declare different identities; served one Run's outputs (`job_task.serving_outputs`), they declare one
+    Job input identity, the Run's file's outputs exactly, and a `/1` or `/2` worker is never handed a handoff its Run
+    never delivers (which its adapter refuses without native handoff context)."""
+
+    def composed(self, version):
+        from tools import next_run_bindings, pool
+
+        return {"input_manifest": next_run_bindings.input_manifest(
+            None, authority_uuid=fixtures.UUID, work_id=fixtures.WORK_A, policy_digest=fixtures.POLICY_DIGEST,
+            profile_digest=fixtures.PROFILE, image_digest="sha256:" + "c" * 64, task_bytes=b"{}",
+            artifact_id="task-1", contextual=False,
+            declared=pool._declared_outputs(version, templates.template_of(version)))}
+
+    def test_084B2e_a_mixed_pool_serves_every_built_in_run_one_identity_of_its_own_outputs(self):
+        from baton_v12.job_manager import role_contract, stage_roles
+
+        pool = [self.composed(templates.IMPLEMENTATION_REVIEW), self.composed(role_contract.HANDOFF_TEMPLATE)]
+        self.assertNotEqual(*(job_input_identity(one["input_manifest"]) for one in pool))
+        self.assertEqual([one["name"] for one in pool[0]["input_manifest"]["outputs"]], ["proposal"])
+        for version in templates.TEMPLATES:
+            with self.subTest(version=version):
+                outputs = stage_roles.declared_outputs(stage_roles.template_stages(version), version)
+                served = [job_task.serving_outputs(one, outputs)["input_manifest"] for one in pool]
+                self.assertEqual(len({job_input_identity(one) for one in served}), 1)
+                produced = [name for name, _ in templates.run_outputs(
+                    templates.BUILTINS[templates.short_name(version)])]
+                for one in served:
+                    self.assertEqual([each["name"] for each in one["outputs"]], produced)
+                self.assertEqual(role_contract.HANDOFF_OUTPUT in produced, role_contract.is_handoff_capable(version))
 
 
 if __name__ == "__main__":

@@ -13,9 +13,8 @@ stores, the shared status reader and the TUI:
 SIMULATED, AND NOTHING ELSE: the container engine (`_ConcurrentEngine`), the
 provider inside the workload (`scripted_agent`), the checkpoint profile and the
 installed one-folder runtime, exactly as `test_connected_startup` names them.
-The older stores the conversion starts from are produced the way the
-conversion suites produce them: the current stores with the tables the old
-schemas lacked dropped and their versions set back. No live provider, engine,
+09I: the in-place conversion this flow began with retired with schema 19
+(084L, DESIGN SCH-1c/DEP-3a); the flow starts from the current stores. No live provider, engine,
 Docker or deployment is reached; no live qualification is claimed.
 """
 from tools import cli_renames  # 05A: installed flag spellings
@@ -81,15 +80,8 @@ class TheWorkedJobRunFlow(unittest.TestCase):
         from tools import job_tui, job_viewer
         return job_tui.view_of(job_viewer.Snapshot(document, received_at=0, connected=True), archive=archive).ids()
 
-    def contents(self, place):
-        """Every table's rows with their rowids, and the meta, as the conversion's own verifier reads them."""
-        from contextlib import closing
-        from tools import job_store_conversion as preservation
-        with closing(preservation._readonly(place)) as connection:
-            return preservation._contents(connection)
-
     def identities(self, owned, works):
-        """The identity sets a conversion must keep: Jobs and display ids, Runs, and each Job's Run history."""
+        """The identity sets the flow must keep: Jobs and display ids, Runs, and each Job's Run history."""
         from baton_v12.authority import Authority
         from baton_v12.job_manager import JobStore, submission
         with Authority.open_readonly(owned['authority_store']) as authority:
@@ -98,54 +90,38 @@ class TheWorkedJobRunFlow(unittest.TestCase):
             runs = sorted(row['job_id'] for row in submission.job_rows(store))
         return jobs, runs
 
-    def converted(self, case, held):
-        """Stop serving, give the stores the shapes the pre-01L build wrote, and convert them
-        with the installed `admin authority-store` then `admin run-store` steps.
-
-        SIMULATED: the older stores. Like the conversion suites, this drops the
-        tables the old schemas lacked (Authority `work_run_history` and
-        `work_run_state`, schema 9; Run store `run_lineage`, schema 18) and
-        sets the store times before the settled status that the stopped build
-        wrote. The conversion, its verification and cutover are the installed ones.
-        """
-        import os
-        import sqlite3
-        import time
-        from contextlib import closing
-        from pathlib import Path
+    def restarted(self, case, held):
+        """Stop serving and serve again over the same stores, as the build that wrote the held Run stopped and this
+        one started. 09I: the in-place conversion this step also ran retired with schema 19 (084L, DEP-3a)."""
         from baton_v12.job_manager import JobStore
         from tests.job_manager import fixtures
-        owned, sel = case.owned, case.selector
-        settled = Path(case.root, '02I-settled-status.json')
-        settled.write_text(self.router('status', '--instance', sel, '--json', '--archive', 'all'))
+        owned = case.owned
         held['composed'].close()
         held['composed'] = None
         held['jobs'].close()
-        # Job 015: schema 11's revision table is not in a schema-9 store either.
-        for place, dropped, version in ((owned['authority_store'], ('work_run_history', 'work_run_state', 'work_objective_revision', 'work_progress'), '9'),
-                                        (owned['job_store'], ('run_lineage',), '18')):
-            with closing(sqlite3.connect(place, isolation_level=None)) as connection:
-                connection.execute('PRAGMA journal_mode = DELETE')
-                for table in dropped:
-                    connection.execute('DROP TABLE ' + table)
-                connection.execute("UPDATE meta SET value=? WHERE key='schema_version'", (version,))
-            past = time.time() - 60
-            os.utime(place, (past, past))
-        os.utime(settled, None)
-        steps = {}
-        for noun in ('authority-store', 'run-store'):
-            for step in ('convert', 'verify', 'cutover'):
-                argv = ['admin', noun, '--instance', sel, step] + (['--settled-status', str(settled)] if step == 'convert' else [])
-                # `admin authority-store` answers its record as JSON; `admin run-store` reports in text.
-                steps[noun, step] = self.answer(*argv) if noun == 'authority-store' else self.router(*argv)
-        # Job 015: then upgrade-runtime's in-place Authority step (10 -> 11),
-        # as the installed upgrade takes it after cutover.
-        from baton_v12.authority import Authority
-        self.assertEqual(Authority.upgrade_store_in_place(owned['authority_store'], expected_authority_uuid=owned['authority_uuid']), (10, 12))
         held['jobs'] = JobStore.open(owned['job_store'], authority_uuid=owned['authority_uuid'], incarnation='serving-2', clock=lambda: fixtures.NOW)
         self.addCleanup(held['jobs'].close)
         case.adopted(held)
-        return steps
+
+    def replays_over_a_changed_catalog(self, sel, replace, binding, *while_changed):
+        """05Q review r4 (owner blocker 2): THE COMPLETED REQUEST REPLAYS BEFORE THE CURRENT CATALOG IS CHECKED. The
+        instance's overlay is edited after the replacement was accepted (the active pool generation now froze another
+        scale): REPLACE replays its BINDING, then each of WHILE_CHANGED runs; with the overlay removed again it still
+        replays."""
+        from pathlib import Path
+        from baton_v12.job_manager import model_catalog
+        from tools import instance
+        overlay = Path(model_catalog.overlay_path(instance.read(sel)['destination']))
+        overlay.parent.mkdir(parents=True, exist_ok=True)
+        overlay.write_text(json.dumps({'schema': model_catalog.SCHEMA, 'models': [
+            {'pattern': 'claude-opus-5-5@max', 'vendor': 'anthropic', 'family': 'opus', 'tier': 5, 'fitted_for': []}]}))
+        try:
+            self.assertEqual(self.answer(*replace), binding)
+            for check in while_changed:
+                check()
+        finally:
+            overlay.unlink()
+        self.assertEqual(self.answer(*replace), binding)
 
     def test_job_status_shows_a_replacement_runs_wait_on_a_paused_account(self):
         """05U round 3 (rule U3; review blocker 4): the installed `job status J`
@@ -245,6 +221,63 @@ class TheWorkedJobRunFlow(unittest.TestCase):
         self.assertEqual(len(case.engine.starts), starts + 1)
         self.assertEqual(self.answer('job', 'status', job, '--instance', sel)['waiting'], [])
 
+    def test_replace_run_tier_is_journalled_and_bound_to_its_request(self):
+        """05C/05Q (SCH-3c), split from the 00H flow by 09I (review r1 5): the installed `job replace-run --tier`
+        journals the owner's tier for the Job, and the tier is part of its request -- an interrupted request that
+        recorded it cannot finish without it (05Q review r5 R1), and the completed one replays its receipt and tier
+        over a changed catalog while another tier, or none, refuses (r4 blocker 2). Before dispatch: with no tier map
+        frozen the successor is the owner DECISION 084L4 names (DESIGN "Tier map"), which this fixture's providerless
+        workers cannot map, so it is never admitted here."""
+        from baton_v12.job_manager import cost_tier
+        case, held, first, failed = dispatch.ReplaceRunCommand.failed_run(self)
+        sel, work, held_run = case.selector, case.captures[1]['work_id'], case.job
+        authority = held['composed'].authority
+        job = authority.work_display_id(work)
+        request = str(uuid4())
+        replace = ('job', 'replace-run', job, '--instance', sel, '--expect-run', held_run, '--request-id', request,
+                   '--reason', 'Fresh Run of the unchanged objective', '--tier', '2')
+        # R1: a request interrupted after it recorded its tier (journalled here as a build before request bindings
+        # journalled it) cannot be finished without it.
+        cost_tier.record_owner_tier(held['jobs'], work_id=work, tier=2, request_id=request, origin='job replace-run')
+        self.assertIn('is already bound to `job replace-run` by an earlier build with other arguments: --tier (recorded 2, '
+                      'this command omits it)', self.refused(*replace[:-2]))
+        self.assertEqual(authority.job_runs(work)['selected_job_id'], held_run)
+        self.assertIsNone(authority.operation_result('owner-request:' + request))
+        binding = self.answer(*replace)
+        self.assertEqual((binding['tier'], binding['predecessor']), (2, held_run))
+        self.assertEqual(cost_tier.owner_tier(held['jobs'], work)['origin'], 'job replace-run')
+        bound = authority.operation_result('owner-request:' + request)
+        self.assertEqual((bound['verb'], bound['arguments']), ('job replace-run', dict(
+            job=work, expect_run=held_run, reason='Fresh Run of the unchanged objective', tier=2)))
+        # r4 blocker 2: over a changed catalog another tier, or none, still refuses.
+        self.replays_over_a_changed_catalog(
+            sel, replace, binding,
+            lambda: self.assertIn('with other arguments: --tier (recorded 2, this command names 3)', self.refused(*replace[:-1], '3')),
+            lambda: self.assertIn('with other arguments: --tier (recorded 2, this command omits it)', self.refused(*replace[:-2])),
+            lambda: self.assertEqual(cost_tier.owner_tier(held['jobs'], work)['tier'], 2))
+        starts = len(case.engine.starts)
+        case.ticked(held, rounds=3)
+        self.assertEqual(len(case.engine.starts), starts)
+        held_back = case.stage_of(held, binding['run_id'])
+        self.assertEqual((held_back['state'], held_back['admission_impossible']['filter']), ('queued', 'cost-tier'))
+        self.assertIn("the owner's tier 2 (named with job replace-run --tier)", held_back['admission_impossible']['cause'])
+
+    def test_a_fresh_replace_run_tier_journals_the_owners_tier(self):
+        """Review r2 EDGE: the request above was interrupted after its tier was recorded, so it cannot show the
+        replacement journalling the tier itself. A fresh `job replace-run --tier`, with no tier recorded for the Job,
+        records it under its own request id."""
+        from baton_v12.job_manager import cost_tier
+        case, held, first, failed = dispatch.ReplaceRunCommand.failed_run(self)
+        sel, work, held_run = case.selector, case.captures[1]['work_id'], case.job
+        job = held['composed'].authority.work_display_id(work)
+        self.assertIsNone(cost_tier.owner_tier(held['jobs'], work))
+        request = str(uuid4())
+        binding = self.answer('job', 'replace-run', job, '--instance', sel, '--expect-run', held_run, '--request-id', request,
+                              '--reason', 'Fresh Run of the unchanged objective', '--tier', '2')
+        self.assertEqual((binding['tier'], binding['predecessor']), (2, held_run))
+        recorded = cost_tier.owner_tier(held['jobs'], work)
+        self.assertEqual((recorded['tier'], recorded['origin'], recorded['request_id']), (2, 'job replace-run', request))
+
     def test_the_00H_flow_on_the_installed_nouns(self):
         from baton_v12.job_manager import scheduler, work_dependencies, worker_inbox
         from baton_v12.worker_manager import review_cycles
@@ -254,30 +287,15 @@ class TheWorkedJobRunFlow(unittest.TestCase):
         sel = case.selector
         work, dependent, held_run = case.captures[1]['work_id'], case.captures[0]['work_id'], case.job
 
-        # 0. CONVERSION. The held Run was written by the build before 01L; its
-        # stores are converted and cut over by the installed steps. Every
-        # identity, every receipt and the Run history the current owners wrote
-        # are what the conversion reconstructs from the old stores' receipts.
+        # 0. THE ORIGINAL SELECTION. 09I: the step that converted the held Run's pre-01L stores in place with
+        # `admin authority-store` / `admin run-store` retired with schema 19 (Job 084L, DESIGN SCH-1c, owner
+        # 2026-12-21: this build's Job store is schema 20 with no converter from 19; the upgrade is `job export` /
+        # `job load`, DEP-3a). The identity sets are taken here, and the original selection replays to its
+        # original receipt.
         works = sorted(capture['work_id'] for capture in case.captures)
         before = self.identities(case.owned, works)
-        written = {place: self.contents(case.owned[place]) for place in ('authority_store', 'job_store')}
-        lineage = held['jobs'].run_lineage()
-        steps = self.converted(case, held)
-        self.assertEqual(steps['authority-store', 'cutover']['state'], 'cut-over')
-        self.assertIn('cut over', steps['run-store', 'cutover'])
+        self.restarted(case, held)
         self.assertEqual(self.identities(case.owned, works), before)
-        # Every row of every table, rowids included, is what the current owners
-        # wrote -- the Authority's Run history too. The one addition is the Run
-        # store's `run_lineage`: retained conversion references, which every
-        # read re-derives from the original receipts and refuses if they differ.
-        for place, (rows, meta) in written.items():
-            now, now_meta = self.contents(case.owned[place])
-            added = {'job_store': {'run_lineage'}}.get(place, set())
-            self.assertEqual({table: value for table, value in now.items() if table not in added},
-                             {table: value for table, value in rows.items() if table not in added}, place)
-            self.assertEqual(now_meta['schema_version'], meta['schema_version'])
-        self.assertEqual(held['jobs'].run_lineage(), lineage)
-        # The original selection replays to its original receipt on the converted stores.
         at = case.start_argv().index('--work')
         start = case.start_argv()
         self.assertEqual(self.answer(*cli_renames.flag_user(['job', 'schedule', case.captures[1]['work_id'], *start[1:at], *start[at + 2:]])), first)
@@ -298,14 +316,12 @@ class TheWorkedJobRunFlow(unittest.TestCase):
         drain = self.answer('scheduler', 'drain', '--instance', sel, '--request-id', 'drain-00H', '--reason', 'Hold dispatch over the replacement')
         request = str(uuid4())
         replace = ('job', 'replace-run', job, '--instance', sel, '--expect-run', held_run, '--request-id', request,
-                   '--reason', 'Fresh Run of the unchanged objective', '--tier', '2')
-        # Owner ruling R1 (05Q review r5): whether --tier is present is part of the request. A request
-        # interrupted after it recorded its tier (nothing reserved yet; journalled here as a build before
-        # request bindings journalled it) cannot be finished without it.
-        from baton_v12.job_manager import cost_tier
-        cost_tier.record_owner_tier(held['jobs'], work_id=work, tier=2, request_id=request, origin='job replace-run')
-        self.assertIn('is already bound to `job replace-run` by an earlier build with other arguments: --tier (recorded 2, '
-                      'this command omits it)', self.refused(*replace[:-2]))
+                   '--reason', 'Fresh Run of the unchanged objective')
+        # 09I: THE REPLACEMENT NAMES NO --tier. Job 084L4 (DESIGN "Tier map", owner rulings 2026-12-20/21): a Run
+        # asking for a tier while the active pool generation froze no tier map is an owner DECISION, and this
+        # fixture's workers have no provider a map could name, so a `--tier 2` successor is never admitted here.
+        # The tier's journalling and request binding (05Q review r5 R1, r4 blocker 2) are
+        # `test_replace_run_tier_is_journalled_and_bound_to_its_request`'s; this flow keeps the rest.
         self.assertEqual(authority.job_runs(work)['selected_job_id'], held_run)
         self.assertIsNone(authority.operation_result('owner-request:' + request))
         # Review r7 (A3): AN IDENTICAL REPLACEMENT COMPLETES BETWEEN THIS COMMAND'S READ OF THE RESERVATION AND
@@ -325,10 +341,6 @@ class TheWorkedJobRunFlow(unittest.TestCase):
         self.assertEqual(binding, raced[0])
         self.assertEqual(authority.job_runs(work)['selected_job_id'], binding['run_id'])
         successor = binding['run_id']
-        # 05C (SCH-3c): the owner's tier for the successor is journalled for the Job.
-        from baton_v12.job_manager import cost_tier
-        self.assertEqual(binding['tier'], 2)
-        self.assertEqual(cost_tier.owner_tier(held['jobs'], work)['origin'], 'job replace-run')
         self.assertEqual(binding['predecessor'], held_run)
         evidence = prior_review['evidence']
         self.assertEqual(binding['retained'], dict(head=evidence['head'], tree=evidence['tree'], producing_attempt=self.producer))
@@ -337,7 +349,7 @@ class TheWorkedJobRunFlow(unittest.TestCase):
         # Authority and matched before any selection check.
         bound = authority.operation_result('owner-request:' + request)
         self.assertEqual((bound['verb'], bound['arguments']), ('job replace-run', dict(
-            job=work, expect_run=held_run, reason='Fresh Run of the unchanged objective', tier=2)))
+            job=work, expect_run=held_run, reason='Fresh Run of the unchanged objective', tier=None)))
         # Blocker 3: the Job's Run selection changed between the dispatcher's read of J and the act (SIMULATED:
         # the dispatcher is handed the pin of the selection before this replacement). The completed request
         # still replays its receipt; nothing refuses it for the selection.
@@ -355,23 +367,7 @@ class TheWorkedJobRunFlow(unittest.TestCase):
         self.assertIn('is already bound to `job replace-run`, and this command is `job revise`', self.refused(
             'job', 'revise', job, '--instance', sel, '--title', 'Reuses a replacement id', '--request-id', request))
         self.assertEqual(authority.operation_result('owner-request:' + request), bound)
-        # 05Q review r4 (owner blocker 2): THE COMPLETED REQUEST REPLAYS BEFORE THE CURRENT CATALOG IS
-        # CHECKED. The instance's overlay is edited after the replacement was accepted (the active pool
-        # generation now froze another scale): the replay returns the original receipt and tier, and the
-        # same id with another tier, or with none, refuses.
-        from pathlib import Path
-        from baton_v12.job_manager import model_catalog
-        from tools import instance
-        overlay = Path(model_catalog.overlay_path(instance.read(sel)['destination']))
-        overlay.parent.mkdir(parents=True, exist_ok=True)
-        overlay.write_text(json.dumps({'schema': model_catalog.SCHEMA, 'models': [
-            {'pattern': 'claude-opus-5-5@max', 'vendor': 'anthropic', 'family': 'opus', 'tier': 5, 'fitted_for': []}]}))
-        self.assertEqual(self.answer(*replace), binding)
-        self.assertIn('with other arguments: --tier (recorded 2, this command names 3)', self.refused(*replace[:-1], '3'))
-        self.assertIn('with other arguments: --tier (recorded 2, this command omits it)', self.refused(*replace[:-2]))
-        self.assertEqual(cost_tier.owner_tier(held['jobs'], work)['tier'], 2)
-        overlay.unlink()
-        self.assertEqual(self.answer(*replace), binding)
+        self.replays_over_a_changed_catalog(sel, replace, binding)
         runs = authority.job_runs(work)
         self.assertEqual((runs['selected_job_id'], runs['acting_job_id']), (successor, held_run))
         document = self.status(sel)

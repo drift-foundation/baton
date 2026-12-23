@@ -813,11 +813,16 @@ class OneRolePools(InstalledPoolCase):
         self.assertIn("--role review", said)
         self.assertNotIn("no implementation worker", said)
         # A Job that owes review is refused before any effect, naming why and the command that adds an independent
-        # worker (084L3, owner Round 12: the lone worker could take either stage, never both).
+        # worker (084L3, owner Round 12: the lone worker could take either stage, never both). 084B2b: by the one
+        # up-front check (`creation_ports.refuse_infeasible`), its fix carried as data.
         caught, _said = self.refused(expected=BindingRefusal)
-        self.assertIn("no configured worker can take the implementation stage", str(caught))
-        self.assertIn(" pool add-worker '<worker-id>' --instance '<instance.json>' --request-id <fresh> --role review",
-                      fresh_ids(str(caught)))
+        self.assertIn("this instance's pool cannot run implementation-review/1: no binding set runs every stage: a "
+                      "review's worker must not be a producer's", str(caught))
+        self.assertEqual([one["label"] for one in caught.exits], ["Worker"])
+        command = caught.exits[0]["command"]
+        self.assertEqual(command[1:4], ["pool", "add-worker", "<worker-id>"], command)
+        self.assertIn(" --instance " + self.selector + " --request-id <fresh> --role review ",
+                      fresh_ids(" ".join(command)) + " ")
 
     def test_the_manager_composes_an_implementation_only_pool_and_serves_idle(self):
         from baton_v12.job_manager import JobStore, status, sweep
@@ -902,12 +907,8 @@ class TheReleaseTemplate(InstalledPoolCase):
                              worker["worker_id"])
             self.assertEqual(pool._template_of(worker), role_contract.PROPOSAL100M_TEMPLATE, worker["worker_id"])
         derivation = creation_ports.DeploymentDerivation(self.state)
-        self.assertEqual(creation_ports.served_templates(derivation.held()["workers"]),
-                         [role_contract.PROPOSAL100M_TEMPLATE])
-        derived = derivation.derived()
-        self.assertEqual(sorted(derived["declarations"]), ["implementation", "review"])
-        self.assertEqual(creation._declared_contract(derived, role_contract.PROPOSAL100M_TEMPLATE)["template"],
-                         role_contract.PROPOSAL100M_TEMPLATE)
+        # 084B2d: a worker's declared outputs advise nothing -- the stage supplies them when it is served.
+        self.assertIn(role_contract.PROPOSAL100M_TEMPLATE, creation_ports.served_templates(derivation.held()))
         # AND THE ADAPTER SERVES EACH ROLE'S TURN over these declarations: `claude_agent._selected`, where an
         # earlier release's add-worker reviewer refused its first review turn (Drift 33), accepts them now.
         import claude_agent
@@ -948,11 +949,13 @@ class TheReleaseTemplate(InstalledPoolCase):
         with contextlib.redirect_stderr(said):
             code = stack_command.cli(argv)
         self.assertEqual(code, 2, said.getvalue())
+        # 084B2d: a worker's declared outputs advise nothing, so every template the pool's binding sets run is named.
         self.assertIn("`job create --schedule` names its job template with --template; there is no default. This "
-                      "instance's workers serve implementation-review/4; nothing was created or scheduled", said.getvalue())
+                      "instance's workers serve design-code/1, design-code/2, implementation-review/1, implementation-review/2, implementation-review/3, implementation-review/4; nothing was created or scheduled", said.getvalue())
         self.assertFalse(os.path.exists(place))
         # The carried command, run exactly as shown, creates the Job (the dispatcher hands --instance=PATH, 078).
-        [line] = [one for one in said.getvalue().splitlines() if one.startswith("Run exactly as shown: ")]
+        [line] = [one for one in said.getvalue().splitlines() if one.startswith("Run exactly as shown: ")
+                  and one.endswith("--template " + self.RELEASE)]
         words = shlex.split(line[len("Run exactly as shown: "):])
         self.assertEqual((words[0], words[1:4], words[-2:]), (stack_command.COMMAND, argv[:3], ["--template", self.RELEASE]))
         created = io.StringIO()
@@ -975,8 +978,9 @@ class TheReleaseTemplate(InstalledPoolCase):
                               env=dict(os.environ, PYTHONPATH=os.pathsep.join(["src", "."]), PYTHONDONTWRITEBYTECODE="1"))
         self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
         self.assertIn("`python3 -m tools.job_manager` names its job template with --template; there is no default. This "
-                      "instance's workers serve implementation-review/4; nothing was created or scheduled", done.stderr)
-        [line] = [one for one in done.stderr.splitlines() if one.startswith("Run exactly as shown: ")]
+                      "instance's workers serve design-code/1, design-code/2, implementation-review/1, implementation-review/2, implementation-review/3, implementation-review/4; nothing was created or scheduled", done.stderr)
+        [line] = [one for one in done.stderr.splitlines() if one.startswith("Run exactly as shown: ")
+                  and one.endswith("--template " + self.RELEASE)]
         self.assertEqual(shlex.split(line[len("Run exactly as shown: "):])[-2:], ["--template", self.RELEASE])
         self.assertFalse(os.path.exists(held[held.index("--request-file") + 1]))
 
@@ -988,32 +992,21 @@ class TheReleaseTemplate(InstalledPoolCase):
             code, said = self.run_printed(one["command"])
             self.assertEqual(code, 0, said)
 
-    def test_the_fit_refusal_names_every_selected_worker_of_another_template_and_its_advice_once_serves_the_retry(self):
-        """(c), review r2 G3: a mixed pool -- an implementer and a reviewer composed for `/4`, a reviewer for `/3`
-        -- given a `/3` Run is refused before admission naming EVERY selected worker not serving `/3`
-        (implementer and reviewer alike), each with its rebuild for `/3` as data; running each once, the same
-        command succeeds. Nothing is created by the refusal."""
-        from tools.fresh_attempt_ports import BindingRefusal
+    def test_084B2d_a_mixed_pool_serves_a_run_of_either_template_with_no_rebuild(self):
+        """084B2d (owner: any worker serves any stage; supersedes review r2 G3's fit refusal): a mixed pool -- an
+        implementer and a reviewer composed for `/4`, a reviewer for `/3` -- runs a `/3` Run as it is: every worker
+        is served the Run's own outputs (`job_task.with_outputs`), so none is refused or rebuilt for what its own
+        manifest declares, and every lane agrees on the one Job input identity."""
         self.release_pair()
         code, said = self.add("review-3", role="review", template="implementation-review/3")
         self.assertEqual(code, 0, said)
-        # 080 (review r3 C-b): a template is advised only when EVERY worker of each role serves it -- admission may
-        # select any of them -- so this mixed pool is advised none.
         from tools import creation_ports
-        self.assertEqual(creation_ports.served_templates(creation_ports.DeploymentDerivation(self.state).held()["workers"]),
-                         [])
-        caught, _said = self.refused(BindingRefusal, task="on-3", template="implementation-review/3")
-        self.assertIn("these selected workers of this pool do not serve implementation-review/3, their declared outputs "
-                      "not the result it binds (implementation: 'impl-1'; review: 'review-1')", str(caught))
-        self.assertEqual([one["command"][2:4] for one in caught.exits], [["add-worker", "impl-1"], ["add-worker", "review-1"]])
-        self.assertEqual({tuple(fresh_ids(word) for word in one["command"][4:]) for one in caught.exits},
-                         {("--instance", self.selector, "--request-id", "<fresh>", "--template", "implementation-review/3")})
-        self.assertEqual(len({one["command"][one["command"].index("--request-id") + 1] for one in caught.exits}), 2)
-        store, _creation = self.rows()
-        self.assertEqual(store._connection.execute("SELECT COUNT(*) FROM template_jobs").fetchone()[0], 0)
-        self.run_exits(caught)
+        self.assertIn("baton.v12.job-template.implementation-review/3",
+                      creation_ports.served_templates(creation_ports.DeploymentDerivation(self.state).held()))
         code, said = self.created(task="on-3", template="implementation-review/3")
         self.assertEqual(code, 0, said)
+        store, _creation = self.rows()
+        self.assertEqual(store._connection.execute("SELECT COUNT(*) FROM template_jobs").fetchone()[0], 1)
 
     def test_080_every_add_worker_command_is_built_once(self):
         """Review r3 K: the scheduler's fix form and every pool command adding a worker come from one builder
@@ -1063,48 +1056,6 @@ class TheReleaseTemplate(InstalledPoolCase):
             except SystemExit as exit:
                 code = exit.code
         return code, out.getvalue(), err.getvalue()
-
-    def test_080_a_4_only_pool_refuses_a_1_run_naming_every_worker(self):
-        """Review r3 G3: declared outputs are compared for EVERY template -- a baseline one's is `proposal` alone --
-        so a pool composed for `/4` given a `/1` Run is refused before admission, naming both workers with their
-        rebuilds, and nothing is created."""
-        from tools.fresh_attempt_ports import BindingRefusal
-        self.release_pair()
-        caught, _said = self.refused(BindingRefusal, task="on-1", template="implementation-review/1")
-        self.assertIn("these selected workers of this pool do not serve implementation-review/1, their declared outputs "
-                      "not the result it binds (implementation: 'impl-1'; review: 'review-1')", str(caught))
-        self.assertEqual([one["command"][-2:] for one in caught.exits], [["--template", "implementation-review/1"]] * 2)
-        store, _creation = self.rows()
-        self.assertEqual(store._connection.execute("SELECT COUNT(*) FROM template_jobs").fetchone()[0], 0)
-
-    def test_forty_workers_of_another_template_keep_every_rebuild_whole(self):
-        """Review r2 C-d: the diagnostic is bounded, so the refusal names a capped list and carries every rebuild
-        as its own whole command."""
-        from tools import creation_ports
-        from tools.fresh_attempt_ports import BindingRefusal
-        lanes = {"implementation": [{"worker_id": "implementation-worker-with-a-long-name-%02d" % n, "role": "implementation"}
-                                    for n in range(40)],
-                 "review": [{"worker_id": "review-worker-with-a-long-name", "role": "review"}]}
-        with self.assertRaises(BindingRefusal) as caught:
-            creation_ports.unserved(lanes, "baton.v12.job-template.implementation-review/4", "/abs/instance.json")
-        self.assertLess(len(str(caught.exception)), 1024)
-        self.assertIn("and 32 more; review: 'review-worker-with-a-long-name'", str(caught.exception))
-        self.assertEqual(len(caught.exception.exits), 41)
-
-    def test_workers_of_an_earlier_release_serve_no_template_and_are_told_their_rebuilds(self):
-        """A genuine pre-07U pool (no template on its receipts): its provider-selecting reviewer declares only
-        `proposal`, which no provider adapter's review turn writes, so it serves no template, `/1` included; a
-        `/4` Run names both rebuilds."""
-        from tools import creation_ports
-        from tools.fresh_attempt_ports import BindingRefusal
-        self.registered()
-        with self.before_07u():
-            self.assertEqual(self.first(template=None)[0], 0)
-            self.assertEqual(self.add("review-1", role="review", template=None)[0], 0)
-        workers = creation_ports.DeploymentDerivation(self.state).held()["workers"]
-        self.assertEqual(creation_ports.served_templates(workers), [])
-        caught, _said = self.refused(BindingRefusal, task="legacy-4", template=self.RELEASE)
-        self.assertEqual([one["command"][2:4] for one in caught.exits], [["add-worker", "impl-1"], ["add-worker", "review-1"]])
 
     def test_the_guides_rebuild_block_keeps_every_selection_and_the_routing(self):
         """07U item 3 and the routing concern: earlier-release workers (composed for `/1`) -- one on a non-default
@@ -1807,14 +1758,16 @@ class SetCandidateCap(InstalledPoolCase):
 
     def serving(self, job_id, template, cap):
         """Which workers the real admission selector (`fresh_attempt_ports.DeploymentBinding.serving`, asked by a
-        fresh attempt, a retained recovery and a creation) finds for each stage of the Job, asked with `cap`."""
-        from baton_v12.job_manager import submission
+        fresh attempt, a retained recovery and a creation) finds for each stage of the Job, asked with `cap` and
+        (084B2d) the Run's own outputs (`stage_roles.job_outputs`); TEMPLATE names the Job's own, which no longer
+        travels."""
+        from baton_v12.job_manager import stage_roles, submission
         from tools import fresh_attempt_ports
         store, creation = self.rows()
         binding = fresh_attempt_ports.DeploymentBinding(self.state)
         job = submission.job_of(store, job_id)
         return {stage["kind"]: binding.serving(job_id, stage=stage, job=job, task=creation.job_task_of(store, job_id),
-                                               template=template, cap=cap)
+                                               cap=cap, outputs=stage_roles.job_outputs(store, job_id))
                 for stage in submission.stages_of(store, job_id)}
 
     def assert_workers_unchanged(self, version):

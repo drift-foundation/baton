@@ -161,9 +161,17 @@ def attempt_status(store, job_id, named, attempt, *, place=None):
     signature = job_signature(ANSWER_KIND, {"request_id": named, "attempt": attempt, "state": "refused"})
     found, receipt = store.replay(f"{ANSWER_KIND}:{named}:{attempt}:refused", signature, kind=ANSWER_KIND)
     if found and receipt.get("answer"):
-        answer = receipt["answer"]
-        raise ContractRefusal(answer["category"], answer["code"], answer["message"])
+        # 084E1 (review r1 C-c): with the fix commands it recorded, as the current attempt's answer is raised.
+        raise answered_refusal(receipt["answer"])
     _refuse(f"creation request {name_value(named)} attempt {attempt} is no longer current")
+
+
+def answered_refusal(answer, message=None):
+    """The refusal a recorded answer raises again: its category, code, words (or MESSAGE) and the fix commands it
+    recorded (`exits`, as data)."""
+    from .. import exits
+    return exits.refusal(answer["category"], answer["code"], answer["message"] if message is None else message,
+                         answer.get("exits") or [])
 
 
 

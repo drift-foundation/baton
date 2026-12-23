@@ -124,74 +124,30 @@ Resume the original request through the serving manager; never replace its UUID
 or source pin. Packets without `admission` can replay an already admitted
 submission but cannot create a new unassociated Job.
 
-## Forward-only format conversion
+## Moving to a later release (no in-place conversion)
 
-The current formats are Authority 10 and Job store 19 (01L S1 Run history and
-admission lineage). Existing-format conversion is explicit and stopped;
-ordinary store opening never migrates data. Preserve the old engine's settled
-status, stores, sidecars and conversion evidence.
-
-Run this sequence as the instance service owner. Stop the old stack and all
-external API writers, then obtain the old build's complete settled status.
-Use the new build for conversion, in Authority-then-Job-store order:
+This release's formats are Authority 12 and Job store 20 (Job 084L, DESIGN
+SCH-1c). It converts no store in place: ordinary store opening never migrates
+data, and there is no converter from Job store 19 (DEP-3a). An instance moves by
+export, fresh install and load, as INSTALL.md "Move to a later release" shows:
+stop the old instance with its own command, export its Jobs with this
+release's command (`job export` reads the previous release's Job store
+read-only), install this release fresh under a new project name with the same
+`--team`, and load the export into the new instance:
 
 ```sh
 /instance/distro/baton-v12-stack instance stop --instance /instance/instance.json
-/instance/distro/baton-v12-stack status --instance /instance/instance.json --json --archive all > /evidence/settled-status.json
-/new-build/baton-v12-stack admin authority-store --instance /instance/instance.json convert --settled-status /evidence/settled-status.json
-/new-build/baton-v12-stack admin authority-store --instance /instance/instance.json verify
-/new-build/baton-v12-stack admin authority-store --instance /instance/instance.json cutover
-/new-build/baton-v12-stack admin run-store --instance /instance/instance.json convert --settled-status /evidence/settled-status.json
-/new-build/baton-v12-stack admin run-store --instance /instance/instance.json verify
-/new-build/baton-v12-stack admin run-store --instance /instance/instance.json cutover
-/new-build/baton-v12-stack instance upgrade-runtime --instance /instance/instance.json --distro /new-build
-/instance/distro/baton-v12-stack instance start --instance /instance/instance.json
+/new-release/distro/baton-v12-stack job export --instance /instance/instance.json --output /evidence/jobs-export.json
+/new-instance/distro/baton-v12-stack job load --instance /new-instance/instance.json --input /evidence/jobs-export.json --request-id NEW_UUID
 ```
 
-Proceed only when each command succeeds. Authority 9-to-10 conversion must run
-first: it derives Run history from the retained schema-18 Job store's owner
-receipts and refuses a Job store that is already schema 19. Job store 18-to-19
-then adds reconciled admission lineage. Both copy and verify every historical
-row and rowid, preserve access metadata and use verified atomic cutover; the
-sources are retained as `authority.sqlite3.schema-9` and
-`jobs.sqlite3.schema-18`. Older converters (Authority 7-to-9, Job store
-16-to-17 in `python/release-records/job-store-conversion-16-17.py`) are
-historical steps, not runtime fallbacks.
-
-When the worker images are unchanged, run `instance upgrade-runtime` WITHOUT
-`--worker-images` after conversion: the old build cannot read the converted
-stores, so nothing that needs the old runtime may run once cutover is done.
-Never start between the two conversions.
-
-A clean `stop` can still leave a nonempty `-wal` beside a store (a status or
-TUI reader that closed after the manager, or a manager killed after the stop
-grace). `admin authority-store convert` (for the Authority and the Run store it
-reads) and `admin run-store convert` fold such a WAL themselves, under the stack
-admission lock and only after proving no supervisor is live: a SQLite TRUNCATE
-checkpoint that must complete fully and leave the WAL empty. No committed
-frame is lost; the WAL size and digests before and the checkpoint result are
-kept in the conversion record and in `<store>.wal-checkpoints.jsonl`. If a
-process still has the store open, convert refuses and names it (`pid N (comm)`);
-stop it and rerun. Holders are read from the kernel lock table `/proc/locks`:
-a lock by any process, root's included, on the store, its `-wal` or its `-shm`
-(a SQLite WAL connection keeps one on `-shm` while open), matched by inode and
-by the file's device or its mount's superblock device from
-`/proc/self/mountinfo` (they differ on a btrfs subvolume), is a holder. If
-either table cannot be read, convert refuses before any write and names the
-command to rerun on the host; nothing changes. Inside a container the host's
-holders are invisible, so convert on the host. A nonempty rollback
-`-journal` is still refused for investigation.
-
-The commands hold the stack admission lock and a SQLite writer reservation,
-refuse live/unknown supervisor ownership, symlinks and Authority UUID mismatch,
-and bind the explicit selector. The old build's complete settled status must
-postdate the last store write and show no unresolved runtime or preparation;
-its exact bytes remain bound through cutover. Each step can be repeated after
-interruption, including after a convert that already folded a WAL; changed
-source, access or converted bytes refuse. Verify checks every historical row
-and rowid, current schema, integrity and the new reader. Cutover atomically
-replaces the store only after verification. The retained original is evidence,
-not a downgrade path. No execution-account privilege is added.
+`upgrade`, `admin authority-store convert` and `admin run-store convert` on an
+instance this release cannot convert refuse before any effect and name these
+three steps as their exits. The earlier forward converters (Authority 7-to-9
+and 9-to-10, Job store 16-to-17 in
+`python/release-records/job-store-conversion-16-17.py`, 17-to-18 and 18-to-19)
+are historical: each is run, with its own documentation, by the release that
+carried it.
 
 The packet composer accepts these same fields as `compose.admission` in its
 owner selections (including installed `next_run` slot selections). It copies

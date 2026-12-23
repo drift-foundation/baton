@@ -211,11 +211,12 @@ class ServingBinding(ServingContextCase):
         submit(job, self.submission)
         original = stage_execution.StageComposition.revalidate_context
         fenced = []
-        def changed(stage, worker, held):
+        def changed(composition, worker, stage):
+            # The real method's parameter names: a stage worker's composition routes the call by `stage` (084L).
             current = worker.port.assignment_of(self.work, self.config["authority_uuid"])
             worker.port.cancel(current, "context-prestart-fence", "test ownership changed", self.work, self.config["authority_uuid"])
-            fenced.append(held["attempt_id"])
-            return original(stage, worker, held)
+            fenced.append(stage["attempt_id"])
+            return original(composition, worker, stage)
         with mock.patch.object(stage_execution.StageComposition, "revalidate_context", changed):
             for unused in range(5):
                 sweep(job, composed, now=fixtures.NOW)
@@ -252,21 +253,22 @@ class ServingBinding(ServingContextCase):
         moved = []
         refusals = []
 
-        def changed(stage, worker, held):
+        def changed(composition, worker, stage):
+            # The real method's parameter names: a stage worker's composition routes the call by `stage` (084L).
             if not moved:
                 writer = review_cycles.writer_for_attempt(
-                    control, attempt_id=held["attempt_id"], generation=1)
+                    control, attempt_id=stage["attempt_id"], generation=1)
                 line = review_cycles.line_of(control, writer["line_id"])
                 place = Path(line["line_path"])
                 aside = place.with_name(place.name + "-moved")
                 place.rename(aside)
                 moved.append((aside, place))
-            fenced.append(held["attempt_id"])
+            fenced.append(stage["attempt_id"])
             # THE REFUSAL IS ATTRIBUTED, not inferred from nothing starting: the reason
             # is recorded here and asserted below, so a fence that refused for some
             # other cause would not satisfy this case.
             try:
-                return original(stage, worker, held)
+                return original(composition, worker, stage)
             except ContractRefusal as refused:
                 refusals.append(str(refused))
                 raise

@@ -600,25 +600,50 @@ class TiersOfAnotherCatalogVersion(TierCase):
 
 class TheDesignProposedTier(unittest.TestCase):
 
-    def test_the_proposal_validates_its_tier_and_reason(self):
+    def test_an_approval_binds_the_next_stages_tier_and_records_no_proposed_one(self):
+        """O12, 084E1: the approval document is computed from frozen facts -- the next stage's own tier, else the
+        Job's default tier (`start_of`), the worker its slot binds and what that worker runs at the tier: the tier
+        map's entry for its provider, else (review r1 4) its own composed selection -- and takes no owner- or
+        design-proposed tier."""
+        import inspect
         from baton_v12.job_manager import design_approval
-        assignment = {"statement": "Do it", "scope": ["v12"], "verification": "sh tests/verify.sh"}
-        with unittest.mock.patch.object(design_approval.templates, "_scope"), \
-                unittest.mock.patch.object(design_approval.creation, "_verification"), \
-                unittest.mock.patch.object(design_approval, "continuation", return_value=None), \
-                unittest.mock.patch.object(design_approval, "design", return_value={}), \
-                unittest.mock.patch.object(design_approval, "rulings", return_value=[]), \
-                unittest.mock.patch.object(cost_tier, "facts", return_value={
-                    "version": 2, "start_tier": 1, "tiers": [1, 2, 3], "instance": None, "overlay": None}), \
-                unittest.mock.patch.object(model_catalog, "_read", side_effect=AssertionError("catalog read in approval")):
-            shown = design_approval.proposal(None, None, "job-a", dict(assignment, tier=3, tier_reason="scheduler change"))
-            self.assertEqual(shown["assignment"]["tier"], 3)
-            for bad, said in (({"tier": 9, "tier_reason": "x"}, "a tier no provider's tier map entry serves"),
-                              ({"tier": 2}, "tier_reason"), ({"tier": 2, "tier_reason": "two\nlines"}, "one nonblank line")):
-                with self.subTest(bad=bad):
-                    with self.assertRaises(ContractRefusal) as caught:
-                        design_approval.proposal(None, None, "job-a", dict(assignment, **bad))
-                    self.assertIn(said, caught.exception.message)
+        self.assertEqual(list(inspect.signature(design_approval.proposal).parameters), ["store", "custody", "job_id", "worker_of"])
+        self.assertNotIn("tier_reason", design_approval.ASSIGNMENT)
+        target = {"key": "implementation", "role": "implementation", "kind": "produce", "depends_on": ()}
+        pool = {"w1": {"worker_id": "w1", "provider": "claude"},
+                "w2": {"worker_id": "w2", "provider": "codex", "identity": {"vendor": "openai", "family": None,
+                                                                           "model": "gpt-x@high", "account": None, "worker": "w2"}}}
+        bound = {"worker": "w1"}
+        with unittest.mock.patch.object(design_approval, "_target", return_value=dict(target, tier=3)), \
+                unittest.mock.patch.object(design_approval, "_stage_row", return_value={"work_id": "job-a"}), \
+                unittest.mock.patch.object(design_approval, "_slot_worker", lambda store, job_id, held: bound["worker"]), \
+                unittest.mock.patch.object(design_approval.stage_roles, "origin_job", return_value="job-a"), \
+                unittest.mock.patch.object(design_approval.creation, "resolution_of", return_value={"scope": {"work": ["v12"], "tests": []}}), \
+                unittest.mock.patch.object(design_approval.creation, "job_verification_of", return_value=["sh", "tests/verify.sh"]), \
+                unittest.mock.patch.object(cost_tier, "start_of", return_value={"tier": 1, "reason": "start"}), \
+                unittest.mock.patch.object(cost_tier, "_pool", return_value=pool), \
+                unittest.mock.patch.object(cost_tier, "tier_map", return_value={"claude": {"3": SONNET}}):
+            shown = design_approval.assignment(None, "job-a")
+            self.assertEqual((shown["tier"], shown["worker"], shown["provider"], shown["model"]),
+                             (3, "w1", "claude", SONNET["model"] + "@" + SONNET["level"]))
+            self.assertEqual(set(shown), set(design_approval.ASSIGNMENT))
+            bound["worker"] = "w2"
+            shown = design_approval.assignment(None, "job-a")
+            self.assertEqual((shown["worker"], shown["provider"], shown["model"]), ("w2", "codex", "gpt-x@high"))
+            with unittest.mock.patch.object(design_approval, "_target", return_value=target):
+                self.assertEqual(design_approval.assignment(None, "job-a")["tier"], 1)
+            # Review r2 4: without a tier map, the worker's own composed selection as its deployment configures it --
+            # the model exactly, `[1m]` suffix kept -- never the pool's normalized identity.
+            from tools import worker_image_upgrade
+            lookup = lambda held: lambda worker_id: worker_image_upgrade.worker_in({"workers": held}, worker_id)
+            configured = [{"worker_id": "w2", "deployment": {"provider_contract": {"selection": {
+                "provider": "claude", "requested_model": "claude-fable-5[1m]", "reasoning_level": "medium"}}}}]
+            with unittest.mock.patch.object(cost_tier, "tier_map", return_value=None):
+                shown = design_approval.assignment(None, "job-a", worker_of=lookup(configured))
+                self.assertEqual((shown["provider"], shown["model"]), ("claude", "claude-fable-5[1m]@medium"))
+                plain = [dict(configured[0], deployment={"provider_contract": {"selection": dict(
+                    configured[0]["deployment"]["provider_contract"]["selection"], requested_model="claude-fable-5")}})]
+                self.assertNotEqual(design_approval.assignment(None, "job-a", worker_of=lookup(plain))["model"], shown["model"])
 
 
 if __name__ == "__main__":

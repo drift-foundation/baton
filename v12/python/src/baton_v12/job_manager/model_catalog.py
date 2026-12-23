@@ -445,11 +445,23 @@ def tier_selection(tier_map, provider, tier):
     """084T: THE SELECTION one assignment runs -- the provider selection's own members (`provider`,
     `requested_model`, `reasoning_level`, `reported_identity`) with its `tier` -- from the map's entry for `provider`
     at `tier`, or None when the map has none (`tier_entry`, the one capability question)."""
-    entry = tier_entry(tier_map, provider, tier)
-    if entry is None:
+    served = serving_tier(tier_map, provider, tier)
+    if served is None:
         return None
-    return {"provider": provider, "tier": tier, "requested_model": entry["model"], "reasoning_level": entry["level"],
+    entry = tier_entry(tier_map, provider, served)
+    return {"provider": provider, "tier": served, "requested_model": entry["model"], "reasoning_level": entry["level"],
             "reported_identity": entry["reported_identity"]}
+
+
+def serving_tier(tier_map, provider, tier):
+    """084B2b (owner Round 13 decision 2, DESIGN *Tier per assignment*: a stage's tier is a FLOOR): the tier of
+    `provider`'s map entry that serves a stage at `tier` -- `tier` itself when mapped, else the lowest mapped tier above
+    it -- or None when the map has none at or above it. Which entry at or above the floor runs is an open owner
+    decision (084L2); the nearest one is this build's interim answer, and the assignment records the tier it ran."""
+    if type(tier) is not int:
+        return None if tier_entry(tier_map, provider, tier) is None else tier
+    found = sorted(int(one) for one in ((tier_map or {}).get(provider) or {}) if int(one) >= tier)
+    return found[0] if found else None
 
 
 def tier_entry(tier_map, provider, tier):

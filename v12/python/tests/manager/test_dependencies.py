@@ -1036,6 +1036,12 @@ class NoPublicOperationTakesInternalState(unittest.TestCase):
         # record `launch_record_of` reads (the caller's own journalled
         # operation, as `operation` is).
         "settle", "start",
+        # 09I: 084C3/084D1 (DESIGN "Execution"): facts the Job owner reads from the Run's frozen records and hands
+        # the Worker Manager, never state it carries. `stage_class` is the selected stage's frozen kind
+        # (`implementation_recovery.prepare`); `lane` the worker lane the attempt ran in, derived from that kind
+        # (`session_continuity.resumes`); `advancing` and `intermediate` that the writer's producer follows the
+        # line's current checkpoint and is not the delivering one (`review_cycles.grant_writer`).
+        "stage_class", "lane", "advancing", "intermediate",
     }
 
     # Names that are BOOKKEEPING whatever they are attached to. This is the

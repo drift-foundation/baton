@@ -12,10 +12,12 @@ import pathlib
 import stat
 import tempfile
 import unittest
+from unittest import mock
 
 from baton_v12.job_manager import templates
 from tests.manager import disk_roots
-from tools import instance, stack_command
+from tests.tools.test_creation_ports import entry, stand_in_pool
+from tools import creation_ports, instance, stack_command
 
 WRITES = {"produce": [{"output": "proposal", "max_bytes": 104857600}, {"output": "handoff"}],
           "review": [{"output": "findings"}, {"output": "logs"}, {"output": "response"}]}
@@ -40,11 +42,23 @@ class TemplateCommand(unittest.TestCase):
         self.addCleanup(disk_roots.remove_owned_root, str(self.root))
         destination = self.root / "instance"
         destination.mkdir()
+        self.destination = destination
         self.selector = instance.layout(str(destination))["instance"]
         pathlib.Path(self.selector).write_text(json.dumps(instance.emit(
             str(destination), authority_uuid="0" * 32, identity={"build": "fixture"},
             runtime={"files": 1, "digest": "sha256:" + "0" * 64})))
         self.installed = destination / "config" / "templates"
+        # 084B2b: `check --instance` and `add` ask whether the instance's pool can run every stage. This minimal
+        # instance has no deployment, so its configured pool is stood in for (`test_creation_ports.stand_in_pool`, the
+        # shape `stage_execution._pool` freezes); `test_connected_creation` drives the real one. A claude producer and
+        # a codex reviewer, mapped at tiers 1 and 2, run drift.
+        self.pool = stand_in_pool({"claude": {"1": entry("opus"), "2": entry("opus")},
+                                   "codex": {"1": entry("gpt"), "2": entry("gpt")}})
+        self.asked = []
+        patched = mock.patch.object(creation_ports, "instance_pool",
+                                    side_effect=lambda root: self.asked.append(str(root)) or self.pool)
+        patched.start()
+        self.addCleanup(patched.stop)
 
     def write(self, document, name="team.json"):
         place = self.root / name
@@ -156,6 +170,50 @@ class TemplateCommand(unittest.TestCase):
         self.assertEqual(target.read_bytes(), pathlib.Path(place).read_bytes())
         self.assertEqual(self.invoke("add", self.write(drift("drift-staged/2", "Investigate"), "two.json"),
                                      "--instance", self.selector)[0], 0)
+
+    def test_084B2b_check_with_an_instance_refuses_a_template_its_pool_cannot_run(self):
+        """The infeasible pair: codex serves no tier 2, and drift's review (on codex) asks for it. Refused naming the
+        stage, its tier and the provider, with `pool set-tier` and the recheck as data; without --instance the file
+        is only checked."""
+        place = self.write(drift())
+        code, out, err = self.invoke("check", place, "--instance", self.selector)
+        self.assertEqual((code, err), (0, ""), out)
+        # Review r2 2/3: the pool read is the instance's own (its destination's deployment.json), never `state/`.
+        self.assertEqual(self.asked, [str(self.destination)])
+        document = drift()
+        document["stages"][-1]["tier"] = 3
+        place = self.write(document)
+        err = self.refused(self.invoke("check", place, "--instance", self.selector),
+                           "this instance's pool cannot run drift-staged/1: stage review (Review) runs at tier 3, and "
+                           "no tier map entry serves it for codex", "the file is valid and nothing was installed")
+        self.assertIn("pool set-tier codex 3 '<model>@<level>' --reported-identity '<identity>' --instance "
+                      + self.selector, err)
+        self.assertIn("template check " + place + " --instance " + self.selector, err)
+        asked = len(self.asked)
+        self.assertEqual(self.invoke("check", place)[0], 0)
+        self.assertEqual(len(self.asked), asked)
+
+    def test_084B2b_add_refuses_a_template_its_pool_cannot_run_before_any_effect(self):
+        document = drift()
+        document["stages"][1]["provider"] = "gemini"
+        place = self.write(document)
+        err = self.refused(self.invoke("add", place, "--instance", self.selector),
+                           "stage design (Design) names provider gemini, and the pool has no implementation worker of "
+                           "it", "nothing was installed")
+        self.assertIn("pool add-worker", err)
+        self.assertIn("template add " + place + " --instance " + self.selector, err)
+        self.assertFalse(self.installed.exists())
+        self.assertEqual(self.asked, [str(self.destination)])
+
+    def test_084B2b_add_to_an_instance_with_no_configured_pool_is_refused(self):
+        """The real reader (`creation_ports.instance_pool`): an instance with no deployment configuration has no
+        pool to run a template; refused, nothing installed."""
+        mock.patch.stopall()
+        err = self.refused(self.invoke("add", self.write(drift()), "--instance", self.selector),
+                           str(self.destination / "deployment.json") + " does not exist",
+                           "this instance has emitted no deployment configuration")
+        self.assertIn("template add ", err)
+        self.assertFalse(self.installed.exists())
 
     def test_a_built_in_name_is_refused(self):
         document = drift("implementation-review/9")

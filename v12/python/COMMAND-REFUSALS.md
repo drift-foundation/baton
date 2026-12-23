@@ -163,8 +163,10 @@ operands; only the command line changed.
 | `manager settle-attempt --job X` | `run settle-attempt R` |
 | `manager withdraw-start --job X` | `run withdraw-start R` |
 | `manager reassign-worker --job X` | `run reassign-worker R` |
-| `manager design-proposal --job X` | `run design-proposal R` |
-| `manager approve-design --job X` | `run approve-design R` |
+| `manager design-proposal --job X` | `run approval R` |
+| `manager approve-design --job X` | `run approve R` |
+| `run design-proposal` | `run approval` |
+| `run approve-design` | `run approve` |
 | `manager recover-answered --job X` | `run recover-answered R` |
 | `manager thread read --job X` | `run thread read R` |
 | `manager thread note --job X` | `run thread note R` |

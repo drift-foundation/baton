@@ -346,9 +346,10 @@ class BacklogRecovery(TestCase):
         registry.chmod(0o600)
         case.config['credential_sources'] = str(registry)
         from tests.job_manager.project_fixture import PROJECT
-        # This queued binding is the installed project-pool selection, not a
-        # legacy worker-bound Job. Admission must read back the same source pin.
-        selection['job_bindings'][1].update(project_pool=True,
+        # 09E (084L3, owner Round 12: any stage worker serves any template stage): the queued Job is bound to
+        # `implementation-worker` (the request's `implementation_worker`, not the project pool), so it waits for the capacity the
+        # held fault pins instead of taking the idle review worker. Admission reads back the same source pin.
+        selection['job_bindings'][1].update(
             project_source=dict(project_uuid=PROJECT, source=case.source, revision=case.base))
         document = case.composed_document(line_declared_base=case.base, **selection)
         instance.publish(places['deployment'], document)
@@ -373,7 +374,7 @@ class BacklogRecovery(TestCase):
         request = dict(schema=creation.PROJECT_REQUEST_SCHEMA, project_uuid=PROJECT,
             template=creation.templates.IMPLEMENTATION_REVIEW,  # 084S: a request names its template (084B2b: no default)
             task=dict(task_id='queued-backlog', job_id=queued_id, statement='Wait for the original worker.'),
-            source_selection=creation.INSTALLED_SOURCE,
+            source_selection=creation.INSTALLED_SOURCE, implementation_worker='implementation-worker',
             scope=dict(work=['harness.py'], tests=['harness.py']), acceptance=['Run after capacity is safely released.'])
         with mock.patch.object(stage_execution, '_checkout', return_value=case.checkout), mock.patch.object(jobs, '_clock', return_value=fixtures.SOON):
             creation.create_template_job(jobs, None, request=request,

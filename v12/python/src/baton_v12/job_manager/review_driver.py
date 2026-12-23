@@ -650,7 +650,7 @@ def _collected(control, port, adapter, *, attempt_id, retention_disposition,
 
 def prepare_implementation(control, *, line_id, attempt_id, generation,
                            worker_id, profile, based_checkpoint_id=None,
-                           preparing=None, advancing=False):
+                           preparing=None, advancing=False, intermediate=False):
     """Grant this attempt the line's ONE writer and compose its mount.
 
     `based_checkpoint_id` is what makes a correction round the SAME line rather
@@ -667,11 +667,14 @@ def prepare_implementation(control, *, line_id, attempt_id, generation,
 
     084C3: `advancing` admits the NEXT PRODUCER after an intermediate checkpoint, which it names in
     `based_checkpoint_id` (`review_cycles.grant_writer`); the caller decides it from the frozen stage lookup.
+    084D1: `intermediate` states this writer's producer is not the delivering one, so its accepted checkpoint is
+    never integration-eligible; the caller decides it from the same lookup.
     """
     granted = review_cycles.grant_writer(
         control, line_id=line_id, attempt_id=attempt_id, generation=generation,
         worker_id=worker_id, profile=profile,
-        based_checkpoint_id=based_checkpoint_id, advancing=advancing)
+        based_checkpoint_id=based_checkpoint_id, advancing=advancing,
+        intermediate=intermediate)
     # W285465: the acting preparation's own capability travels to the writer boundary, so
     # the writer holding the window is not refused by it at the line adoption. It is
     # validated at the adoption entry, which owns that rule; nothing here interprets it.

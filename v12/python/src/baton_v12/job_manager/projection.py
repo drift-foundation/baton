@@ -65,8 +65,9 @@ _DISPOSITIONS = {"completed": "completed", "unable": "exceptional",
 
 # Which state a claimed stage with a live runtime is IN, by what the stage is
 # for. One vocabulary, three kinds, written down rather than inferred.
-_RUNNING = {"design": "running", "design-review": "reviewing", "research": "running", "implementation": "running", "review": "reviewing",
-            "integration": "integrating",
+# 084B2c (review r2 rule): a template stage by its FROZEN KIND (`produce`, `review`), whatever its key; an operation
+# (no template stage) by its own key.
+_RUNNING = {"produce": "running", "review": "reviewing", "research": "running", "integration": "integrating",
             # W385695: A PUBLICATION STAGE WITH AN ATTACHED RUNTIME IS RUNNING.
             # It had no entry, so the first publication stage ever served
             # would have raised `KeyError` out of the projection instead of
@@ -496,8 +497,7 @@ def _observed_state(entry):
     if type(frozen) is dict:
         disposition = frozen.get("disposition")
         if disposition == "plan-rejected":
-            return ("changes-requested" if stage["kind"] in ("review", "design-review")
-                    else "exceptional")
+            return "changes-requested" if entry.get("review_stage") else "exceptional"
         if disposition in _DISPOSITIONS:
             return _DISPOSITIONS[disposition]
         # A disposition this build does not recognise is not read as the least
@@ -681,7 +681,8 @@ def _conversing(entry):
             # lost, because deciding that is a recovery act with its own
             # positive evidence and its own record.
             return "exceptional"
-    return _RUNNING[entry["stage"]["kind"]] if held is None else held
+    # A stage whose frozen records cannot be read has no kind to run by: reported exceptional, never guessed.
+    return _RUNNING.get(entry.get("stage_kind") or entry["stage"]["kind"], "exceptional") if held is None else held
 
 
 # The cleanup axis values that mean the ending REACHED ITS LAST STEP. Anything
@@ -841,6 +842,7 @@ def materialized(store, stages=None, *, job_ids=None, holders=()):
             stage = scheduler.effective_stage(stage, pool, allocation)
             reserved = scheduler.allocation_rows(store, stage_id)
             starts = owner_phase_start.selections(store, stage["job_id"])
+            roles = _review_roles(store, stage)
             owned[stage_id] = {
                 "takeover_allowed": manual_takeover.allowed(store, stage["job_id"], live["attempt_id"] if live else None),
                 "manual_takeover": manual_takeover.receipt_of(store, stage["job_id"]),
@@ -854,8 +856,9 @@ def materialized(store, stages=None, *, job_ids=None, holders=()):
                 **dict(zip(("frozen_stages", "frozen_stages_refusal"), _adopting_stages(store, stage["job_id"], starts))),
                 "stage": stage, "episode": live, "manual_phase": selections.get(stage["job_id"]),
                 # 084B3: whether this stage is a review by its frozen kind, the one predicate a response
-                # dependency reads (`native_handoffs.response_satisfies_dependency`).
-                "review_stage": _review_stage(store, stage),
+                # dependency reads (`native_handoffs.response_satisfies_dependency`); 084B2c: and whether it is the
+                # Job's delivery review, the one answer READY is read from (`job["delivery_review"]`).
+                **roles,
                 "recovery_gate": execution_gate(store, stage["job_id"]),
                 "same_job_recovery": same_job_recovery.current(store, stage["job_id"]),
                 # W385695 / DESIGN REC-9: AND THE PUBLICATION RECOVERY'S OWN
@@ -931,8 +934,7 @@ def materialized(store, stages=None, *, job_ids=None, holders=()):
                     if live is not None else None),
                 "answer": (
                     native_handoffs.answer_of(store, stage_id, live["episode"])
-                    if live is not None and stage["kind"] in ("review", "design-review")
-                    else None),
+                    if live is not None and roles["review_stage"] else None),
                 "managed_failure": (
                     failed_integration_of(store, stage_id, live["episode"])
                     if live is not None and stage["kind"] == "integration"
@@ -1218,8 +1220,10 @@ def cancellation_held_ending(entry):
 
 
 def _design_gate(store, stage):
-    from . import creation, design_approval, role_contract
-    if stage['kind'] != 'implementation' or creation.template_version_of(store, stage['job_id']) != role_contract.DESIGN_TEMPLATE_2:
+    """084E1: the stage an owner approval continues on its own episodes (`design_approval.gated`: the stage after the
+    one a template marks `"approval": "owner"`) waits, gated, until the approval at the current epoch opened it."""
+    from . import design_approval
+    if not design_approval.gated(store, stage):
         return None
     try:
         state = design_approval.eligible(store, stage['job_id'])
@@ -1229,13 +1233,13 @@ def _design_gate(store, stage):
     return documents.dependency_gate(stage_id=stage['stage_id'], state='design-approval', open=ready)
 
 
-def _review_stage(store, stage):
-    """`native_handoffs.is_review_stage` of one stage row; False (the gate stays shut) for a Job whose frozen stages
-    cannot be read, which its own admission reports."""
+def _review_roles(store, stage):
+    """`native_handoffs.review_roles` of one stage row (whether it is a review, and its Job's delivery review); both
+    False (the gate stays shut) for a Job whose frozen stages cannot be read, which its own admission reports."""
     try:
-        return native_handoffs.is_review_stage(store, stage["job_id"], stage["kind"])
+        return native_handoffs.review_roles(store, stage["job_id"], stage["kind"])
     except ContractRefusal:
-        return False
+        return {"stage_kind": None, "review_stage": False, "delivery_review": False}
 
 
 def gates_of(stage, held):
@@ -1295,7 +1299,7 @@ def gates_of(stage, held):
         # `answering`, and this is shut.
         recovered = entry.get('same_job_recovery')
         recovered_input = (recovered is not None and recovery is not None and recovery['open']
-            and stage['kind'] == 'review' and gate['job_id'] == stage['job_id'] and gate['kind'] == 'implementation'
+            and entry.get('review_stage') and gate['job_id'] == stage['job_id'] and gate['kind'] == 'implementation'
             and found is not None and found.get('episode') is not None
             and found['episode']['attempt_id'] == recovered['episodes'][stage_id]['attempt_id'])
         from . import manual_direction
@@ -1877,13 +1881,19 @@ def _status(store, operations, *, observed_at, job_ids=None, holders=()):
     attempt_waits = {}
     for one in account_pause.held_attempts(store):
         attempt_waits.setdefault(one["job_id"], []).append(one)
+    delivered = {}
     for job in snapshot["jobs"]:
         stages = []
+        # 084B2c (review r2 3/K): which stage is a review, and which delivers, is the one reader's (`review_roles`).
+        delivered[job["job_id"]] = None
         for row in snapshot["stages_by_job"][job["job_id"]]:
             entry = held[row["stage_id"]]
-            stage = _with_review_verdict(_stage_status(entry, held), operations)
+            stage = _with_review_verdict(_stage_status(entry, held), operations, entry.get("review_stage"))
+            # ADDITIVE: the stage's frozen kind, which a reader decides a stage's behaviour by (never its key).
+            stage["stage_kind"] = entry.get("stage_kind")
+            if entry.get("delivery_review"):
+                delivered[job["job_id"]] = row["kind"]
             if entry["state"] == "queued" and entry.get("attempt") and not entry.get("allocation") and not entry.get("cancellation"):
-                from . import scheduler
                 stage["capacity_wait"] = bound_worker_wait(store, scheduler.capacity_wait(store, entry["attempt"]), held)
                 # 05B (owner 2026-12-16): A READY STAGE NO WORKER CAN EVER
                 # TAKE AS FROZEN is a decision, not a queue. Derived on read
@@ -2092,15 +2102,26 @@ def _status(store, operations, *, observed_at, job_ids=None, holders=()):
             job.update(lifecycle="closed", closed_at=closure["recorded_at"], owner_closure=closure)
         if takeover:
             job["manual_takeover"] = takeover
-        if design_approval.selected(store, job['job_id']):
+        approved = design_approval.approving(store, job['job_id'])
+        if approved is not None:
+            # 084E1: the stage a template marks `"approval": "owner"`, by its frozen record: awaited once that stage
+            # succeeded -- a review by its accepted verdict, a producer by its completed checkpoint.
             state = design_approval.continuation(store, job['job_id'])
-            design_kind = 'design-review' if any(s['kind'] == 'design' for s in job['stages']) else 'review'
-            verdicts = [stage.get('review_verdict') for stage in job['stages'] if stage['kind'] == design_kind]
-            accepted = next((v for v in verdicts if v and v['disposition'] == 'accepted'), None)
+            held = [stage for stage in job['stages'] if stage['kind'] == approved['key']]
+            if stage_roles.is_review(approved):
+                verdicts = [stage.get('review_verdict') for stage in held]
+                done = next((v for v in verdicts if v and v['disposition'] == 'accepted'), None)
+            else:
+                done = next((dict(stage_id=stage['stage_id']) for stage in held if stage.get('state') == 'completed'), None)
+            # The owner's two commands as structured argv exits (`design_approval.approval_exits`), never one line.
+            named = dict(stage=approved['key'], name=approved['name'], exits=design_approval.approval_exits(job['job_id']))
             if state is not None:
-                job['design_approval'] = state
-            elif accepted:
-                job['design_approval'] = {'epoch': 0, 'receipt': None, 'opened': None, 'launched': None, 'design': accepted}
+                job['design_approval'] = dict(state, **named)
+            elif done:
+                job['design_approval'] = {'epoch': 0, 'receipt': None, 'opened': None, 'launched': None, 'design': done, **named}
+        # 084B2c (review r1 3): the key of the review whose verdict delivers this Job (`native_handoffs.review_roles`,
+        # by its frozen records; None when it has none), so a reader takes READY from that stage whatever its key.
+        job["delivery_review"] = delivered.get(job['job_id'])
         job["owner_decisions"] = snapshot["owner_decisions"][job["job_id"]]
         questions = snapshot["owner_questions"][job["job_id"]]
         if questions:
@@ -2220,7 +2241,7 @@ def _integration_of(store, job_id):
     return result if declined is None else dict(result, integration_declined=declined)
 
 
-def _with_review_verdict(stage, operations):
+def _with_review_verdict(stage, operations, review):
     """W385263: a review stage's matching verdict, read by the operations' owner.
 
     ONLY A SURFACE THAT HOLDS A CONTROL STORE CAN ANSWER, so the member is
@@ -2230,7 +2251,7 @@ def _with_review_verdict(stage, operations):
     reviewer's assignment generation are the ones this very document reports.
     """
     read = getattr(operations, "review_verdict", None)
-    if read is None or stage.get("kind") not in ("review", "design-review"):
+    if read is None or not review:
         return stage
     assignment = (stage.get("runtime") or {}).get("assignment") or {}
     verdict = read(attempt_id=stage.get("attempt_id"),

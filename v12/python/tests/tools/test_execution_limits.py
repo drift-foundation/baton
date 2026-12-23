@@ -3126,8 +3126,11 @@ class TheTwoReadersResolveOneJobIdentically(unittest.TestCase):
     def readers(self):
         from tools import single_worker
 
+        # 084D1: a configured implementation worker. The operands below name no stage key (an attempt adopted by
+        # id), which a worker serves under its configured role (`single_worker.given_for_job`); a role-less worker
+        # serves template stages only and would refuse it before the Job is read.
         given = {"input_manifest": {"manifest_digest": "sha256:runtime"},
-                 "policy_digest": "sha256:policy"}
+                 "policy_digest": "sha256:policy", "launch_role": "implementation"}
         reader = single_worker.job_execution_reader(self.store)
         # W363066/W370555: both readers resolve the stage's configuration
         # through `given_for_job`; the serving one via `_given_for`, the

@@ -152,6 +152,9 @@ class FakeBinding:
         self.bound = {}
         self.added = []
         self.asked = []
+        # 084B2e: the outputs each stage was asked to be served under, as the shipped `DeploymentBinding.serving`
+        # takes them (None: the caller passed none).
+        self.outputs = []
         self._identity = identity
 
     def instance(self):
@@ -166,8 +169,9 @@ class FakeBinding:
         self.bound[job_id] = {"job_id": job_id, "job_work_id": work_id}
         return self.bound[job_id]
 
-    def serving(self, job_id, *, stage, job, task=None):
+    def serving(self, job_id, *, stage, job, task=None, cap=None, outputs=None):
         self.asked.append((job_id, dict(stage)))
+        self.outputs.append(outputs)
         return []
 
 
@@ -1908,3 +1912,54 @@ class CorrespondencePreservesUnchangedGitReferences(unittest.TestCase):
         with self.assertRaisesRegex(git_profile.IntegrationProfileRefusal,
                                     "only unchanged references"):
             self.correspond()
+
+
+class TheRecoveryReviewKeepsItsOriginalsLimits(unittest.TestCase):
+    """084B2e (review r1 3): A PUBLICATION RECOVERY'S REVIEW IS ITS ORIGINAL'S DELIVERY REVIEW, held to that review's
+    frozen output limits. The original Run reviews twice -- `audit` writing findings at 16 KiB, then the delivery
+    review `recheck` at 4 KiB -- so its served manifest declares findings at 16 KiB, the larger; the recovery's review
+    stage (submitted with no frozen record of its own) is still assigned and sealed at 4 KiB. Simulated at the store
+    seam: the original's retained resolution and the recovery's lineage are the readers' own answers stood in."""
+
+    def records(self):
+        from baton_v12.job_manager import stage_roles, templates
+        stage = {"consumes": [], "depends_on": []}
+        return stage_roles.file_stages(templates.check_file({
+            "schema": "baton.v12.job-template/1", "template": "recheck-limit/1", "stages": [
+                dict(stage, id="writer", name="Write", role="writer", kind="produce",
+                     produces=[{"output": "proposal"}, {"output": "handoff"}]),
+                dict(stage, id="audit", name="Audit", role="audit", kind="review", depends_on=["writer"], consumes=["proposal"],
+                     produces=[{"output": "findings", "max_bytes": 16384}, {"output": "logs"}, {"output": "response"}]),
+                dict(stage, id="fix", name="Fix", role="writer", kind="produce", depends_on=["audit"],
+                     produces=[{"output": "proposal"}, {"output": "handoff"}]),
+                dict(stage, id="recheck", name="Recheck", role="audit", kind="review", depends_on=["fix"], consumes=["proposal"],
+                     produces=[{"output": "findings", "max_bytes": 4096}, {"output": "logs"},
+                               {"output": "response"}])]}))
+
+    def test_084B2e_the_recovery_review_is_sealed_at_its_originals_delivery_review_limit(self):
+        from unittest import mock
+        from baton_v12.job_manager import (creation, native_handoffs, publication_recovery, stage_roles,
+                                           submission)
+        records = self.records()
+        resolution = {"stages": [{"stage": dict(one)} for one in records], "template": {"version": "recheck-limit/1"}}
+        submitted = [{"kind": "publication", "depends_on": []},
+                     {"kind": "review", "depends_on": [{"job_id": "recovery", "kind": "publication"}]}]
+        served = stage_roles.declared_outputs(records)
+        with mock.patch.object(stage_roles, "origin_job", lambda store, job_id: job_id if job_id == "original" else None), \
+                mock.patch.object(stage_roles, "holds", lambda store, job_id: True), \
+                mock.patch.object(creation, "resolution_of", lambda store, job_id: resolution), \
+                mock.patch.object(submission, "submitted_stages", lambda store, job_id: submitted), \
+                mock.patch.object(publication_recovery, "prior_job_of",
+                                  lambda store, job_id: "original" if job_id == "recovery" else None):
+            self.assertEqual({one["name"]: one["constraints"]["max_bytes"] for one in served}["findings"], 16384)
+            member = native_handoffs.assignment_stage(None, job_id="recovery", stage_key="review", outputs=served)
+            sealed = stage_roles.assigned_outputs(served, member)
+            # (r2 3) AND THE RECOVERY RUNS UNDER ITS ORIGINAL RUN'S OUTPUTS (`job_outputs`, which reassignment and
+            # dispatch both read), never its review-sealed records' -- else no worker serving the original is eligible.
+            run = stage_roles.job_outputs(None, "recovery")
+            # AND AN ORDINARY JOB'S SUBMITTED REVIEW, recovering nothing, is read as before.
+            ordinary = stage_roles.job_stages(None, "ordinary")
+        self.assertEqual({one["output"]: one["max_bytes"] for one in member["produces"]}["findings"], 4096)
+        self.assertEqual({one["name"]: one["constraints"]["max_bytes"] for one in sealed}["findings"], 4096)
+        self.assertNotIn("outputs", stage_roles.stage_of(ordinary, "review"))
+        self.assertEqual(run, served)

@@ -33,6 +33,11 @@ REPORT_TASK_SCHEMA = "baton.v12.research-task/1"
 MAX_OUTPUT_BYTES = 2 ** 53 - 1
 # THE ONE SLUG GRAMMAR (R144, review r1 K): a template's stage ids and names (`job_manager.templates`, which reads
 # these) and a launch's stage key. Here, because the image receives this package and not `job_manager`.
+# 084E1 (DESIGN SCH-2n amendment): THE NEXT ASSIGNMENT AN OWNER APPROVAL BINDS, its members as the host's approval
+# document carries them (`job_manager.design_approval`) and the worker's prompt reads them (`claude_agent`): the stage
+# key, its role, tier, the worker its slot binds, that worker's provider and `model@level`, the work and test scope
+# and the verification argv.
+APPROVAL_ASSIGNMENT = ("stage", "role", "tier", "worker", "provider", "model", "scope", "verification")
 SLUG_LIMIT = 48
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 

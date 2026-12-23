@@ -24,6 +24,7 @@ from baton_v12.job_manager import (JobStore, STATUS_SCHEMA, cancellation,
 from baton_v12.job_manager.episodes import end_episode, live_of, open_next
 from baton_v12.job_manager.projection import owed_acts
 
+from tests.job_manager import test_correction_hold as hold
 from tests.job_manager import test_fresh_attempt as fresh
 from tests.job_manager import test_job_cancellation as cancelling
 from tests.job_manager import test_scheduling as scheduling
@@ -897,7 +898,8 @@ class TheWriteSideGuards(ControlCase):
         self.assertIsNone(live_of(self.jobs, "job-a/implementation"))
 
     def correction(self):
-        proved = {"verdict_id": "verdict-1", "attachment_id": "attach-1"}
+        # The proved verdict names the review that rejected it (084D1: `advance_correction` reopens that pair).
+        proved = {"verdict_id": "verdict-1", "attachment_id": "attach-1", "review_result": {"attempt_id": "review-attempt-1"}}
         with mock.patch.object(episodes, "_proved_verdict",
                                return_value=proved), \
                 mock.patch.object(episodes, "_corrected_line"), \
@@ -950,6 +952,70 @@ class TheWriteSideGuards(ControlCase):
                                                     "job-a"), 1)
         self.assertEqual(self.projected()["control"]["corrections"],
                          {"allowance": 0, "used": 1})
+
+
+class TheProducersOfAMultiPairRun(JobManagerCase):
+    """084D1: a Run with more than one producer. Which one DELIVERS -- whose checkpoint takes the managed verification
+    gate and becomes integration-eligible; every other producer's is intermediate -- is read from the frozen records
+    (`scheduler.delivers`), and a correction round reopens the pair its rejecting review judges. Borrows
+    `test_correction_hold`'s two-pair Job without inheriting (and so re-running) its tests."""
+
+    RECORDS, admit, attempt = (hold.TheHoldBindsThePairTheRejectingReviewJudges.RECORDS,
+                               hold.TheHoldBindsThePairTheRejectingReviewJudges.admit,
+                               hold.TheHoldBindsThePairTheRejectingReviewJudges.attempt)
+
+    def test_084D1_a_correction_round_reopens_the_pair_its_rejecting_review_judges(self):
+        """084D1 (review r1): `advance_correction` reads the pair by the proved verdict's review attempt, as the hold
+        does, so an intermediate producer's correction reopens that producer -- never the delivery pair."""
+        from unittest import mock
+        from baton_v12.job_manager import stage_roles
+
+        class Reopened(Exception):
+            pass
+
+        def reopened(store, stage, slot):
+            raise Reopened(slot, stage["stage_id"])
+        self.admit()
+        proved = {"verdict_id": "verdict-1", "attachment_id": "attachment-1",
+                  "review_result": {"attempt_id": self.attempt("design-review")}}
+        with mock.patch.object(stage_roles, "job_stages", return_value=self.RECORDS), \
+                mock.patch.object(episodes, "_proved_verdict", return_value=proved), \
+                mock.patch.object(episodes, "_live_episode", side_effect=reopened):
+            with self.assertRaises(Reopened) as caught:
+                episodes.advance_correction(self.jobs, object(), job_id="job-a", line_id="line-1",
+                                            checkpoint_id="checkpoint-1", verdict_id="verdict-1")
+        self.assertEqual(caught.exception.args, ("implementation", "job-a/design"))
+
+    def test_the_delivering_producer_is_read_from_the_frozen_records_and_never_the_key(self):
+        # 084D1: `scheduler.delivers` -- whether a stage row takes the managed verification gate -- answers exactly
+        # the stage member's `delivering` checkpoint, for every built-in stage and operation; and a Job whose frozen
+        # records make another key the last producer (a team template's three producers) delivers THAT key, so the
+        # key `implementation` is intermediate there.
+        from unittest import mock
+        from baton_v12.job_manager import native_handoffs, role_contract, scheduler, stage_roles, templates
+        from tests.job_manager import fixtures
+        self.jobs = self.store()
+        self.addCleanup(self.jobs.close)
+        for index, version in enumerate(templates.TEMPLATES):
+            with self.subTest(version=version):
+                job_id = f"job-delivers-{index}"
+                fixtures.template_row(self.jobs, job_id, version, submission_id=f"sub-delivers-{index}")
+                for one in stage_roles.job_stages(self.jobs, job_id):
+                    member = native_handoffs.assignment_stage(self.jobs, job_id=job_id, stage_key=one["key"],
+                                                              outputs=role_contract.contract_for(role_contract.HANDOFF_TEMPLATE)["outputs"])
+                    self.assertEqual(scheduler.delivers(self.jobs, {"job_id": job_id, "kind": one["key"]}),
+                                     member["checkpoint"] == "delivering", one["key"])
+                for operation in ("integration", "publication", "research"):
+                    self.assertFalse(scheduler.delivers(self.jobs, {"job_id": job_id, "kind": operation}))
+        self.assertFalse(scheduler.delivers(self.jobs, {"kind": "implementation"}))
+        records = tuple(stage_roles.owned_record(one) for one in (
+            {"key": "implementation", "name": "Explore", "role": "research", "kind": "produce", "depends_on": []},
+            {"key": "outline", "name": "Outline", "role": "design", "kind": "produce", "depends_on": ["implementation"]},
+            {"key": "build", "name": "Build", "role": "implementation", "kind": "produce", "depends_on": ["outline"]},
+            {"key": "check", "name": "Check", "role": "review", "kind": "review", "depends_on": ["build"]}))
+        with mock.patch.object(stage_roles, "job_stages", return_value=records):
+            self.assertEqual([scheduler.delivers(self.jobs, {"job_id": "job-team", "kind": one["key"]}) for one in records],
+                             [False, False, True, False])
 
 
 class NoSuccessorThroughAFreshAttempt(fresh.FreshAttemptCase):

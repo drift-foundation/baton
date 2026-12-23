@@ -43,6 +43,7 @@ composed the ports itself, all fixed in this candidate:
     pool that could serve it.
 """
 
+import contextlib
 import io
 import json
 import os
@@ -225,6 +226,13 @@ class ConnectedCreationCase(test_bootstrap.ValidFixture):
     def install_document(self):
         return json.loads(
             Path(os.path.join(self.state, "install-inputs.json")).read_text())
+
+    def creation_requests(self):
+        """Every creation request row this instance's Job store holds (the durable Job identity reservation)."""
+        if not os.path.exists(self.owned["job_store"]):
+            return []
+        store, _creation = self.rows()
+        return [tuple(one) for one in store._connection.execute("SELECT request_id, state FROM creation_requests")]
 
     def bindings(self):
         return {one["job_id"]: one
@@ -1355,52 +1363,147 @@ class TheReusableInstanceComposesHandoffCapableWorkers(
         self.assertEqual(code, 0, said)
         return workers
 
-    def test_a_3_creation_against_legacy_declarations_is_refused_before_any_effect(self):
-        """The reviewer's admission probe (review 2026-11-20T23-15-20Z C1),
-        inverted: default-declared workers cannot be given a `/3` Job, and
-        the refusal leaves no Work, no reservation, no Job and no binding."""
+    def test_084B2d_a_3_creation_over_legacy_declared_workers_is_created(self):
+        """084B2d (owner: any worker serves any stage; supersedes the review 2026-11-20T23-15-20Z C1 refusal):
+        default-declared workers (`proposal` alone) are given a `/3` Job -- the stage supplies its outputs when it
+        is served (`job_task.with_outputs`) -- so the creation succeeds, every worker serves every stage, and the
+        Job's own manifest declares the `/3` contract, never a worker's declaration."""
+        from baton_v12.job_manager import creation, native_handoffs, role_contract
         issued = []
         self.installed_with_repositories(
             issued, native_handoff_routing=dict(self.ROUTING))
         self.default_lanes(issued)
-        inputs_before = Path(os.path.join(self.state, "install-inputs.json")).read_bytes()
-        configuration_before = Path(os.path.join(self.state, "deployment.json")).read_bytes()
-        from tools.fresh_attempt_ports import BindingRefusal
-        caught, _said = self.refused(expected=BindingRefusal,
-                                     template=self.HANDOFF,
-                                     control_profile="native-handoff/1")
-        # 07U: workers composed for no `/3` are refused before admission, naming each one's rebuild for `/3`.
-        self.assertIn("these selected workers of this pool do not serve implementation-review/3, their declared "
-                      "outputs not the result it binds (implementation: 'impl-a'; review: 'review-a')",
-                      str(caught).replace('"', "'"))
-        # 080 (review r3 G2): these workers are bound to a repository record, which their rebuild reads again from
-        # the checkout it names.
-        self.assertEqual({tuple(one["command"][-4:]) for one in caught.exits},
-                         {("--template", "implementation-review/3", "--checkout", "<checkout>")})
+        held = self.answered(template=self.HANDOFF, control_profile="native-handoff/1")
+        self.assertEqual(held["template"]["version"], self.HANDOFF)
+        self.assertEqual(held["servable"], {"implementation": ["impl-a", "review-a"],
+                                            "review": ["impl-a", "review-a"]})
         store, _creation = self.rows()
-        self.assertEqual(store._connection.execute(
-            "SELECT count(*) FROM template_jobs").fetchone()[0], 0)
-        self.assertEqual(self.bindings(), {})
-        self.assertEqual(
-            Path(os.path.join(self.state, "install-inputs.json")).read_bytes(),
-            inputs_before)
-        self.assertEqual(
-            Path(os.path.join(self.state, "deployment.json")).read_bytes(),
-            configuration_before)
-        authority = self.authority()
-        for work_id in (self.owned["authority_uuid"][:8] + "-W1", self.work):
-            with self.assertRaises(Exception):
-                authority.project_work(work_id)
-        # A changed template is a new intent and needs a fresh UUID.
-        held = self.answered(job_id=fixture_job_id("default-template"))
-        self.assertEqual(held["template"]["origin"], "request")
+        self.assertTrue(native_handoffs.handoff_capable(store, held["job_id"]))
+        manifest = creation._snapshot_derived(store, held["job_id"])["input_manifest"]
+        self.assertEqual(manifest["outputs"], [dict(one) for one in role_contract.contract_for(self.HANDOFF)["outputs"]])
 
-    def test_the_declared_contract_is_held_again_at_dispatch(self):
-        """The selector's own rule, from documents: a `/3` Job's stage is
-        served only by a lane whose declarations are the contract's, and a
-        lane whose declarations are the legacy single output is not."""
-        from baton_v12.contracts import job_input_identity
-        from tools import stage_execution
+    def test_084B2b_an_infeasible_template_is_refused_before_any_effect_naming_stage_tier_and_provider(self):
+        """084B2b (proposal 2.7): creation asks 084T's one feasibility function over the instance's configured pool
+        and tier map before any effect. Two claude workers and a map serving claude only at tier 0: implementation-
+        review/1's stages run at the start tier (1), and a stage's tier is a floor (owner Round 13 decision 2) that no
+        entry reaches -- refused naming each stage, its tier and the provider, with `pool set-tier` as data; then a
+        tier-3 entry serves the tier-1 stages (at or above the floor), and the one remaining rule (the delivery review
+        on a provider other than every producer's) refuses only under required diversity, naming it."""
+        from tools import instance, pool_apply
+        from tools.fresh_attempt_ports import BindingRefusal
+        issued = []
+        self.installed_with_repositories(issued, native_handoff_routing=dict(self.ROUTING))
+        self.default_lanes(issued)
+        selector = instance.layout(self.state)["instance"]
+        said = io.StringIO()
+        self.assertEqual(pool_apply.set_tier(selector, "claude", "0", "claude-opus-5-5@low", "claude-opus-5-5",
+                                             remove=False, stream=said), 0, said.getvalue())
+        configuration_before = Path(os.path.join(self.state, "deployment.json")).read_bytes()
+        request_file = os.path.join(self.root, "request-infeasible.json")
+        caught, _said = self.refused(expected=BindingRefusal, request_file=request_file)
+        text = str(caught)
+        # REVIEW r1 5: BEFORE EITHER EFFECT -- no operands retained, no Job identity reserved.
+        self.assertFalse(os.path.exists(request_file))
+        self.assertEqual(store_rows := self.creation_requests(), [], store_rows)
+        self.assertIn("this instance's pool cannot run implementation-review/1: ", text)
+        self.assertIn("stage implementation (Implementation) runs at tier 1, and no tier map entry serves it for claude",
+                      text)
+        self.assertIn("stage review (Review) runs at tier 1, and no tier map entry serves it for claude", text)
+        self.assertIn("nothing was created or scheduled", text)
+        self.assertTrue(any(one["command"][-9:] == ["pool", "set-tier", "claude", "1", "<model>@<level>",
+                                                    "--reported-identity", "<identity>", "--instance", selector]
+                            for one in caught.exits), caught.exits)
+        # REVIEW r2 C-e/2/3/4: THE SAME PAIR, the same emitted instance, through `template check --instance` and
+        # `template add` -- a team template whose stages are named `writer`/`critic` -- refused alike, nothing
+        # installed.
+        team = self.team_pair()
+        for verb in ("check", "add"):
+            code, out, err = self.template(verb, team, "--instance", selector)
+            self.assertNotEqual(code, 0, (out, err))
+            self.assertIn("this instance's pool cannot run team-pair/1: stage writer (Writer) runs at tier 1, and no "
+                          "tier map entry serves it for claude", err)
+            self.assertIn("pool set-tier claude 1 '<model>@<level>'", err)
+        self.assertFalse((pool_apply.Instance(selector).config / "templates" / "team-pair-1.json").exists())
+        store, _creation = self.rows()
+        self.assertEqual(store._connection.execute("SELECT count(*) FROM template_jobs").fetchone()[0], 0)
+        self.assertEqual(self.bindings(), {})
+        self.assertEqual(Path(os.path.join(self.state, "deployment.json")).read_bytes(), configuration_before)
+        self.assertEqual(pool_apply.set_tier(selector, "claude", "3", "claude-opus-5-5@high", "claude-opus-5-5",
+                                             remove=False, stream=said), 0, said.getvalue())
+        # Owner Round 13: the delivery review on another provider is preferred, and required only under
+        # --provider-diversity required -- which two claude workers cannot meet; the fix is another worker.
+        caught, _said = self.refused(expected=BindingRefusal, request_file=request_file, provider_diversity="required")
+        self.assertIn("the delivery review review must run on a provider other than every producer's", str(caught))
+        self.assertEqual([one["label"] for one in caught.exits], ["Worker"])
+        self.assertFalse(os.path.exists(request_file))
+        self.assertEqual(self.bindings(), {})
+        # 084B2c (084B2b item 4): the team template the mapped pool runs is installed, and a Run of it is created from
+        # it. 084B2d: no worker is held to the file's declaration -- these legacy workers declare `proposal` alone --
+        # because every stage is served the Run's own outputs, the file's (`stage_roles.declared_outputs`).
+        from baton_v12.job_manager import creation, role_contract, stage_roles, templates
+        code, out, err = self.template("add", team, "--instance", selector)
+        self.assertEqual(code, 0, (out, err))
+        held = self.answered(request_file=request_file, template="team-pair/1")
+        self.assertEqual(held["servable"], {"writer": ["impl-a", "review-a"], "critic": ["impl-a", "review-a"]})
+        store, _creation = self.rows()
+        manifest = creation._snapshot_derived(store, held["job_id"])["input_manifest"]
+        installed = templates.installed_templates(self.state)["team-pair/1"]
+        self.assertEqual(manifest["outputs"], role_contract.declared_outputs(templates.run_outputs(installed)))
+        self.assertEqual(manifest["outputs"], stage_roles.job_outputs(store, held["job_id"]))
+
+    def test_084B2c_a_run_of_an_installed_team_template_is_created_from_it(self):
+        """084B2c (084B2b item 4): `template add` installs a team template, and `job create` creates a Run from it --
+        resolved from the installed file, its stages keyed by the file's ids (`writer`, `critic`) with the file's
+        records, each servable by any worker (owner Round 12), and native-handoff capable by its own declaration."""
+        from baton_v12.job_manager import native_handoffs, stage_roles
+        from tools import instance
+        issued = []
+        self.installed_with_repositories(issued, native_handoff_routing=dict(self.ROUTING))
+        workers = []
+        for worker_id, role, participant in (("impl-a", "implementation", "baton.impl-a"),
+                                             ("review-a", "review", "baton.reviewer")):
+            code, said, into = self.composed_by_command(worker_id, role, participant, "--template",
+                                                        "implementation-review/4")
+            self.assertEqual(code, 0, said)
+            workers.append(json.loads(Path(into).read_text()))
+        code, said = self.repeated(issued, workers, self.ROUTING)
+        self.assertEqual(code, 0, said)
+        code, out, err = self.template("add", self.team_pair(), "--instance", instance.layout(self.state)["instance"])
+        self.assertEqual(code, 0, (out, err))
+        held = self.answered(template="team-pair/1", control_profile="native-handoff/1")
+        self.assertEqual(held["template"]["version"], "baton.v12.job-template.team-pair/1")
+        self.assertEqual(held["servable"], {"writer": ["impl-a", "review-a"], "critic": ["impl-a", "review-a"]})
+        store, _creation = self.rows()
+        self.assertEqual([(one["key"], one["name"], one["kind"]) for one in stage_roles.job_stages(store, held["job_id"])],
+                         [("writer", "Writer", "produce"), ("critic", "Critic", "review")])
+        self.assertEqual([one["kind"] for one in self.submitted(held["job_id"])], ["writer", "critic"])
+        self.assertTrue(native_handoffs.handoff_capable(store, held["job_id"]))
+
+    def team_pair(self):
+        """A team template of the pair under its own stage names (`writer`, `critic`), naming no tier or provider."""
+        from tests.tools.test_template_command import WRITES
+        place = os.path.join(self.root, "team-pair.json")
+        Path(place).write_text(json.dumps({"schema": "baton.v12.job-template/1", "template": "team-pair/1", "stages": [
+            {"id": "writer", "name": "Writer", "role": "writer", "kind": "produce", "depends_on": [], "consumes": [],
+             "produces": WRITES["produce"]},
+            {"id": "critic", "name": "Critic", "role": "critic", "kind": "review", "depends_on": ["writer"],
+             "consumes": ["proposal"], "produces": WRITES["review"]}]}))
+        return place
+
+    def template(self, *argv):
+        from tools import stack_command
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = stack_command.cli(["template", *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_084B2d_the_stage_supplies_its_outputs_at_dispatch(self):
+        """The selector's own rule, from documents (084B2d, supersedes W385331's dispatch-time contract check): a `/3`
+        Job's stage is served by a lane whatever its workers declare -- the contract's or the legacy single output --
+        each served the Run's own OUTPUTS, under the Job input identity they name."""
+        from baton_v12.contracts import digest, job_input_identity
+        from baton_v12.job_manager import role_contract
+        from tools import job_task, stage_execution
 
         issued = []
         self.installed_with_repositories(
@@ -1418,31 +1521,23 @@ class TheReusableInstanceComposesHandoffCapableWorkers(
         raw = self.configuration()
         given = stage_execution.held_configuration(raw)
         producer = given["workers"][0]["deployment"]
+        outputs = [dict(one) for one in role_contract.contract_for(self.HANDOFF)["outputs"]]
         binding = {"job_id": "job-x", "job_work_id": self.work,
                    "review_work_id": self.work,
                    "line_declared_base": self.BASE,
                    "canonical_target_id": self.BASE,
                    "source_worker_id": "impl-a"}
         job = {"input_digest": job_input_identity(
-                   producer["input_manifest"],
+                   job_task.with_outputs(producer["input_manifest"], outputs),
                    what="a configured worker's input"),
                "policy_digest": producer["policy_digest"]}
 
-        def stage(kind):
-            held = [one for one in given["workers"] if one["role"] == kind][0]
+        def stage(kind, held):
+            worker = [one for one in held["workers"] if one["role"] == kind][0]
             return {"kind": kind, "job_id": "job-x",
                     "stage_id": f"job-x/{kind}",
-                    "profile_name": held["deployment"]["profile_name"],
-                    "profile_digest": held["deployment"]["profile_digest"]}
-
-        for kind in ("implementation", "review"):
-            served = stage_execution.servable_workers(
-                given, binding, stage(kind), job, None,
-                template_version=self.HANDOFF)
-            self.assertEqual([one["worker_id"] for one in served],
-                             ["impl-a" if kind == "implementation"
-                              else "review-a"])
-        from baton_v12.contracts import digest
+                    "profile_name": worker["deployment"]["profile_name"],
+                    "profile_digest": worker["deployment"]["profile_digest"]}
 
         altered = json.loads(json.dumps(raw))
         for one in altered["workers"]:
@@ -1450,17 +1545,18 @@ class TheReusableInstanceComposesHandoffCapableWorkers(
             manifest["outputs"] = manifest["outputs"][:1]
             manifest.pop("manifest_digest")
             manifest["manifest_digest"] = digest(manifest)
-        changed = stage_execution.held_configuration(altered)
+        legacy = stage_execution.held_configuration(altered)
+        for label, held in (("the contract", given), ("the legacy single output", legacy)):
+            for kind in ("implementation", "review"):
+                with self.subTest(declared=label, kind=kind):
+                    served = stage_execution.servable_workers(
+                        held, binding, stage(kind, held), job, None, outputs=outputs)
+                    self.assertEqual([one["worker_id"] for one in served],
+                                     ["impl-a" if kind == "implementation" else "review-a"])
+        # Without the Run's outputs a legacy lane serves its own declaration, which names another input.
         with self.assertRaises(ContractRefusal) as caught:
-            stage_execution.servable_workers(
-                changed, binding, stage("implementation"), job, None,
-                template_version=self.HANDOFF)
-        self.assertIn("the declared result contract", str(caught.exception))
-        with self.assertRaises(ContractRefusal) as caught:
-            stage_execution.servable_workers(
-                changed, binding, stage("implementation"), job, None)
-        self.assertNotIn("the declared result contract",
-                         str(caught.exception))
+            stage_execution.servable_workers(legacy, binding, stage("implementation", legacy), job, None)
+        self.assertIn("the submitted input", str(caught.exception))
 
     def test_an_unsupported_template_is_refused_by_the_command_and_nothing_changes(self):
         issued = []
@@ -1531,7 +1627,8 @@ class ThePackagedResourcesResolve(ConnectedCreationCase):
         self.installed()
         held = self.answered()
         version = held["template"]["version"]
-        self.assertEqual(version, templates.DEFAULT_TEMPLATE)
+        # 084B2b: no default; these cases name implementation-review/1 (`argv`).
+        self.assertEqual(version, templates.IMPLEMENTATION_REVIEW)
         carried = templates.template_document(version)
         self.assertEqual(carried["version"], version)
         # THE RESOLUTION IS OVER THAT DOCUMENT: the stages the Job was

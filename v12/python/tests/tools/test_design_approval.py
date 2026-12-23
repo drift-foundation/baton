@@ -2,6 +2,7 @@
 import copy
 import json
 import os
+import unittest
 from pathlib import Path
 from unittest import mock
 
@@ -47,6 +48,18 @@ class DesignApprovalCase(fixture.HandoffJobCase):
         instance.create(self.places['instance'], instance.emit(root, authority_uuid=self.config['authority_uuid'],
             identity={'fixture': True}, runtime=instance.manifest(self.places['distro']), now=fixture.fixtures.NOW))
 
+    def status_document(self):
+        """The status document an owner reads (`reading.read_status`), the one reader every case here uses."""
+        from baton_v12.job_manager import reading
+        return reading.read_status(self.job_path, authority_uuid=self.config['authority_uuid'], incarnation='status',
+                                   clock=lambda: fixture.fixtures.NOW, control_store=self.control_path)
+
+    def status_view(self):
+        """The Run's published view (`job_observation.job_view`) of `status_document`."""
+        from tools import job_observation
+        status = self.status_document()
+        return job_observation.job_view(status, status['jobs'][0])
+
     def provider(self, edits=None, status=0):
         run = super().provider(edits, status)
         def observed(argv, **options):
@@ -54,14 +67,19 @@ class DesignApprovalCase(fixture.HandoffJobCase):
             return run(argv, **options)
         return observed
 
-    def cli(self, action, document):
+    def cli(self, action, document=None):
+        """084E1: `run approval R` (ACTION `approval`, no document) or `run approve R --document FILE` (`approve`),
+        through the module the installed router hands them to."""
         import subprocess
         import sys
-        path = Path(self.root, 'approval-input.json')
-        path.write_text(json.dumps(document))
-        code = "from tools.job_manager import main; import sys; raise SystemExit(main(sys.argv[1:], clock=lambda: '" + fixture.fixtures.NOW + "'))"
+        extra = []
+        if document is not None:
+            path = Path(self.root, 'approval-input.json')
+            path.write_text(json.dumps(document))
+            extra = ['--document', str(path)]
+        code = "from tools.design_approval_command import main; import sys; raise SystemExit(main(sys.argv[1:], clock=lambda: '" + fixture.fixtures.NOW + "'))"
         result = subprocess.run([sys.executable, '-B', '-c', code, action, '--instance', self.places['instance'],
-            '--job', self.job_id, '--document', str(path)], capture_output=True, text=True, timeout=30, env=dict(os.environ, PYTHONPATH=os.pathsep.join((str(Path(__file__).resolve().parents[2]), str(Path(__file__).resolve().parents[2] / 'src')))))
+            '--job', self.job_id, *extra], capture_output=True, text=True, timeout=30, env=dict(os.environ, PYTHONPATH=os.pathsep.join((str(Path(__file__).resolve().parents[2]), str(Path(__file__).resolve().parents[2] / 'src')))))
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
@@ -164,12 +182,14 @@ class DesignApprovalCase(fixture.HandoffJobCase):
     def only_attempt(self, composed, role):
         """084L: the one attempt prepared in this role's lane, on whichever worker holds it (owner Round 12: a
         configured role restricts nothing within its lane)."""
-        from baton_v12.job_manager import scheduler
-        lane = 'review' if role == 'review' else 'implementation'
+        from baton_v12.job_manager import scheduler, stage_roles
+        jobs = composed.workers[0]['operations']._worker.stage.deployment.jobs
+        # 084B2c: a stage key's lane is its frozen record's (a producer keyed `review` runs in the producer lane).
+        record = stage_roles.stage_of(stage_roles.job_stages(jobs, self.job_id), role) if hasattr(self, 'job_id') else None
+        lane = stage_roles.lane(record) if record is not None else 'review' if role == 'review' else 'implementation'
         held = sorted(attempt for one in composed.workers if one['operations']._worker.stage is not None
                       for attempt in one['operations']._worker.stage._prepared
                       if scheduler.allocation_of(one['operations']._worker.stage.deployment.jobs, attempt)['lane'] == lane)
-        jobs = composed.workers[0]['operations']._worker.stage.deployment.jobs
         if len(held) > 1:
             # 084L3: design and implementation share the one producer binding, so its worker holds both; the key decides.
             held = [attempt for attempt in held if scheduler.allocation_of(jobs, attempt)['stage_id'].endswith('/' + role)]
@@ -229,14 +249,20 @@ class DesignApprovalCase(fixture.HandoffJobCase):
         self.design_starts = len(self.starts())
         self.design_commands = len(self.published_commands)
         self.design_work = self.work
-        self.assignment = dict(statement='Implement the approved design.', scope={'work': ['harness.py'], 'tests': ['tests']}, verification=['python3', '-c', 'print("verified code")'])
         return held
 
+    def configured_worker(self):
+        """The deployment's configured-worker lookup, as `run approval` / `run approve` pass it."""
+        import functools
+        from tools import worker_image_upgrade
+        return functools.partial(worker_image_upgrade.worker_in, json.loads(Path(self.places['deployment']).read_text()))
+
     def propose(self):
-        return approval.proposal(self.held.job, self.held.control, self.job_id, self.assignment)
+        return approval.proposal(self.held.job, self.held.control, self.job_id, worker_of=self.configured_worker())
 
     def approve(self, request=None, actor=None):
-        return approval.approve(self.held.job, self.held.control, self.a, request or self.propose(), actor=actor or self.actor)
+        return approval.approve(self.held.job, self.held.control, self.a, request or self.propose(), actor=actor or self.actor,
+                                worker_of=self.configured_worker())
 
     def ticks(self, n=3):
         for _ in range(n):
@@ -274,16 +300,26 @@ class DesignApproval(DesignApprovalCase):
         held = self.reviewed_design()
         from baton_v12.job_manager import reading
         from tools import job_observation, job_tui, job_viewer
-        status = reading.read_status(self.job_path, authority_uuid=self.a.authority_uuid,
-            incarnation='status', clock=lambda: fixture.fixtures.NOW, control_store=self.control_path)
+        status = self.status_document()
         view = job_observation.job_view(status, status['jobs'][0])
         self.assertEqual(view['headline'], 'DECISION')
         self.assertIn('DECISION', str(job_tui.frame(job_tui.State(), job_viewer.Snapshot(status, received_at=0), 0, 0, 30, 300)))
         earlier = self.rule('prior-rule', 'Original scope note')
         self.rule('current-rule', 'Implement within the approved scopes.', [earlier['message_id']])
         expected = self.propose()
-        self.assertEqual(self.cli('design-proposal', self.assignment), expected)
-        receipt = self.cli('approve-design', expected)
+        self.assertEqual(self.cli('approval'), expected)
+        # 084E1: the document binds the approved stage (a review: its accepted verdict) and the next assignment from
+        # frozen facts -- stage key, role, tier, provider, model@level, scope and the Job's verification; no
+        # design-proposed tier.
+        self.assertEqual(expected['stage'], dict(key='review', name=expected['stage']['name'], kind='review'))
+        self.assertIn('verdict_id', expected['design'])
+        self.assertEqual(set(expected['assignment']), set(approval.ASSIGNMENT))
+        from baton_v12.job_manager import creation
+        self.assertEqual((expected['assignment']['stage'], expected['assignment']['role'], expected['assignment']['tier']),
+                         ('implementation', 'implementation', 1))
+        self.assertEqual(expected['assignment']['verification'], creation.job_verification_of(held.job, self.job_id))
+        self.assertEqual(expected['assignment']['scope']['work'], ['DESIGN.md', 'harness.py'])
+        receipt = self.cli('approve', expected)
         self.assert_zero()
         # The post-commit seam belongs to the approval owner, and no code
         # effect is hidden in it. Exact replay never reaches it again.
@@ -293,7 +329,7 @@ class DesignApproval(DesignApprovalCase):
         print('SCH-2n post-commit ' + json.dumps(dict(receipt=receipt, effects=self.effects()), sort_keys=True))
         held.composed.close()
         self.reconnected(held)
-        self.assertEqual(canonical_text(self.cli('approve-design', expected)), canonical_text(receipt))
+        self.assertEqual(canonical_text(self.cli('approve', expected)), canonical_text(receipt))
         self.resumed(held)
         self.assertEqual(len(self.starts()) - self.design_starts, 1)
         self.assertEqual(len(self.published_commands) - self.design_commands, 1)
@@ -315,9 +351,12 @@ class DesignApproval(DesignApprovalCase):
             generation=self.deployment_of(held).generation_of(held.resumed))['based_checkpoint_id'], receipt['design']['checkpoint_id'])
         self.assertEqual(self.turn(held.control, 'implementation', held.resumed, held.resumed_roots,
             edits={'harness.py': "print('implemented')\n"}), 0)
-        self.assertIn('Implement the approved design.', self.prompts[-1])
+        # The continued stage's worker receives the receipt after its task (084E1), and runs its verification.
+        self.assertIn('Owner approval: the owner approved stage review', self.prompts[-1])
+        self.assertIn('The approved continuation (the next assignment after that approval;', self.prompts[-1])
+        self.assertIn('stage implementation, role implementation, tier 1, worker ' + receipt['assignment']['worker'], self.prompts[-1])
         self.assertEqual(len(self.prompts), 3)
-        self.assertIn(self.assignment['verification'], self.invocations)
+        self.assertIn(receipt['assignment']['verification'], self.invocations)
         self.assertEqual(set(self.effects().values()), {1})
         print('SCH-2n first code effect ' + json.dumps(dict(job_id=self.job_id, work_id=self.design_work, attempt_id=held.resumed, command=self.published_commands[-1], effects=self.effects()), sort_keys=True))
         self.ticks()
@@ -356,7 +395,7 @@ class DesignApproval(DesignApprovalCase):
         from baton_v12.job_manager import account_pause, reading, scheduler, worker_lock
         from tools import job_observation, work_show
         held = self.reviewed_design()
-        receipt = self.cli('approve-design', self.propose())
+        receipt = self.cli('approve', self.propose())
         selector = str(Path(self.root, 'instance.json'))
         owner = _Owner(held.job.authority_uuid, 'fixture.owner', 'principal:owner', 0, (str(self.root),))
         workers = scheduler.active_pool_document(held.job)['workers']
@@ -374,10 +413,7 @@ class DesignApproval(DesignApprovalCase):
         simulated.start()
         self.addCleanup(simulated.stop)
 
-        def view():
-            status = reading.read_status(self.job_path, authority_uuid=self.a.authority_uuid, incarnation='status',
-                                         clock=lambda: fixture.fixtures.NOW, control_store=self.control_path)
-            return job_observation.job_view(status, status['jobs'][0])
+        view = self.status_view
 
         with mock.patch.object(worker_lock, 'selector_of', lambda store: selector):
             account_pause.pause(held.job, owner, operation_id='pause-team', account='claude-team', reason='weekly limit')
@@ -419,7 +455,7 @@ class DesignApproval(DesignApprovalCase):
                 self.approve(request)
         committed = approval.continuation(self.held.job, self.job_id)['receipt']
         self.assert_zero()
-        self.assertEqual(self.cli('approve-design', request), committed)
+        self.assertEqual(self.cli('approve', request), committed)
 
     def test_concurrent_approval_and_conflicts(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -437,7 +473,7 @@ class DesignApproval(DesignApprovalCase):
             results = list(pool.map(lambda _: client(), range(2)))
         self.assertEqual(canonical_text(results[0]), canonical_text(results[1]))
         self.assertEqual(self.operations(self.held.job, approval.APPROVE), 1)
-        for member, value in [('statement', 'conflicting task'), ('verification', ['false']), ('scope', {'work': ['other'], 'tests': []})]:
+        for member, value in [('tier', 3), ('model', 'other@high'), ('verification', ['false']), ('scope', {'work': ['other'], 'tests': []})]:
             changed = copy.deepcopy(request)
             changed['assignment'][member] = value
             with self.assertRaises(ContractRefusal) as error:
@@ -458,6 +494,10 @@ class DesignApproval(DesignApprovalCase):
                 self.approve(changed)
         with self.assertRaises(ContractRefusal):
             self.approve(dict(request, epoch=5))
+        # Review r1 7: canonical content, not Python equality -- JSON `true` is not the tier `1`.
+        self.assertEqual(request['assignment']['tier'], 1)
+        with self.assertRaises(ContractRefusal):
+            self.approve(dict(request, assignment=dict(request['assignment'], tier=True)))
         self.assertIsNone(approval.continuation(self.held.job, self.job_id))
         self.assert_zero()
 
@@ -496,10 +536,10 @@ class DesignApproval(DesignApprovalCase):
         original = self.approve(request)
         authorize = approval.authorize_launch
         withdrawals = []
-        def invalidate(store, stage):
+        def invalidate(store, stage, **given):
             if stage['kind'] == 'implementation' and stage['episode'] == 2:
                 withdrawals.append(main_thread.withdraw(store, self.a, self.job_id, bound['message_id'], actor=self.actor, operation_id='withdraw'))
-            return authorize(store, stage)
+            return authorize(store, stage, **given)
         with mock.patch.object(approval, 'authorize_launch', invalidate):
             self.ticks(6)
         self.assertTrue(withdrawals)
@@ -541,6 +581,128 @@ class DesignApproval(DesignApprovalCase):
         self.assertEqual(context['design_approval']['rulings'], original['rulings'])
         self.code_turn(held)
         self.assertIn(other['message_id'], self.prompts[-1])
+
+    def test_the_binding_names_the_tier_maps_model_and_a_changed_map_is_stale(self):
+        """084E1: with a tier map frozen, the next assignment binds the provider's model@level at its tier; a map
+        change after `run approval` makes the document stale (refused, naming `run approval`) and no effect occurs."""
+        from baton_v12.job_manager import cost_tier, scheduler
+        held = self.reviewed_design()
+        bound = scheduler.slot_assignment(held.job, self.job_id, 'implementation')
+        workers = dict(cost_tier._pool(held.job))
+        worker = dict(workers[bound['worker_id']], provider='claude')
+        mapped = {'claude': {'1': {'model': 'model-a', 'level': 'medium', 'reported_identity': 'model-a-id'}}}
+        with mock.patch.object(cost_tier, '_pool', lambda store: dict(workers, **{bound['worker_id']: worker})), \
+                mock.patch.object(cost_tier, 'tier_map', lambda store: mapped):
+            request = self.propose()
+            self.assertEqual((request['assignment']['provider'], request['assignment']['tier'], request['assignment']['model']),
+                             ('claude', 1, 'model-a@medium'))
+            mapped['claude']['1'] = dict(mapped['claude']['1'], model='model-b')
+            with self.assertRaises(ContractRefusal) as stale:
+                self.approve(request)
+            self.assertIn('run approval R', str(stale.exception))
+            self.assertIsNone(approval.continuation(held.job, self.job_id))
+            receipt = self.approve(self.propose())
+        self.assertEqual(receipt['assignment']['model'], 'model-b@medium')
+        self.assertNotIn('tier_catalog_version', receipt)
+        self.assert_zero()
+
+    def test_a_launch_that_would_run_another_assignment_is_refused_and_the_epoch_advances(self):
+        """084E1 review r1 5: the receipt is enforced at launch. An attempt reserved with another selection than the
+        approved one (a tier map changed after approval) is refused naming `run approval` and `run approve` as
+        argv exits; the epoch advances so the owner approves what now runs, which then launches. SIMULATED at the
+        reservation's selection (`cost_tier.assigned_selection`, `scheduler.allocation_of`)."""
+        from baton_v12 import exits
+        from baton_v12.job_manager import cost_tier, scheduler
+        held = self.reviewed_design()
+        receipt = self.approve()
+        bound = receipt['assignment']
+        self.assertEqual(scheduler.slot_assignment(held.job, self.job_id, 'implementation')['worker_id'], bound['worker'])
+        approval.reconcile(held.job, held.control)
+        opened = approval.continuation(held.job, self.job_id)['opened']['implementation']
+        stage = dict(job_id=self.job_id, kind='implementation', stage_id=opened['stage_id'], attempt_id=opened['attempt_id'])
+        other = dict(provider='claude', tier=bound['tier'], requested_model='model-c', reasoning_level='medium', reported_identity='c')
+        with mock.patch.object(scheduler, 'allocation_of', lambda store, attempt: dict(worker_id=bound['worker'])), \
+                mock.patch.object(cost_tier, 'attempt_record', lambda store, attempt: dict(tier=bound['tier'])), \
+                mock.patch.object(cost_tier, 'assigned_selection', lambda store, attempt: other):
+            with self.assertRaises(ContractRefusal) as refused:
+                approval.authorize_launch(held.job, stage)
+            self.assertIn('claude model-c@medium', str(refused.exception))
+            self.assertEqual([one['command'][1:3] for one in exits.exits_of(refused.exception)], [['run', 'approval'], ['run', 'approve']])
+            state = approval.continuation(held.job, self.job_id)
+            self.assertEqual((state['epoch'], state['launched']), (1, None))
+            with self.assertRaises(ContractRefusal):
+                approval.authorize_launch(held.job, stage)
+            self.assertEqual(approval.continuation(held.job, self.job_id)['epoch'], 1)
+            mapped = {'claude': {str(bound['tier']): {'model': 'model-c', 'level': 'medium', 'reported_identity': 'c'}}}
+            workers = dict(cost_tier._pool(held.job))
+            worker = dict(workers[bound['worker']], provider='claude')
+            with mock.patch.object(cost_tier, '_pool', lambda store: dict(workers, **{bound['worker']: worker})), \
+                    mock.patch.object(cost_tier, 'tier_map', lambda store: mapped):
+                again = self.approve(self.propose())
+                self.assertEqual((again['epoch'], again['assignment']['model']), (1, 'model-c@medium'))
+                approval.authorize_launch(held.job, stage)
+        self.assertEqual(approval.continuation(held.job, self.job_id)['launched']['attempt_id'], opened['attempt_id'])
+
+    def test_an_unmapped_launch_is_checked_against_the_selection_it_runs(self):
+        """084E1 review r2 4/5: an unmapped attempt is checked against the selection it actually runs -- the serving
+        deployment's composed one, its model as configured -- never a normalized identity or the active pool: the same
+        model with a `[1m]` suffix is another assignment, and the reservation's own pool generation is read. SIMULATED
+        at the composed selection the deployment passes and at the reservation (`scheduler.allocation_of`)."""
+        from baton_v12.job_manager import scheduler
+        held = self.reviewed_design()
+        receipt = self.approve()
+        bound = receipt['assignment']
+        approval.reconcile(held.job, held.control)
+        opened = approval.continuation(held.job, self.job_id)['opened']['implementation']
+        stage = dict(job_id=self.job_id, kind='implementation', stage_id=opened['stage_id'], attempt_id=opened['attempt_id'])
+        plain = dict(provider='claude', requested_model='claude-fable-5', reasoning_level='medium')
+        self.assertEqual(approval.running(held.job, bound['worker'], 1, selection=plain), ('claude', 'claude-fable-5@medium'))
+        self.assertEqual(approval.running(held.job, bound['worker'], 1, selection=dict(plain, requested_model='claude-fable-5[1m]')),
+                         ('claude', 'claude-fable-5[1m]@medium'))
+        # The reservation's generation, not the active pool: a generation whose worker runs another model.
+        generation = {bound['worker']: dict(worker_id=bound['worker'], provider='claude', identity=dict(
+            vendor='anthropic', family=None, model='claude-fable-5@medium', account=None, worker=bound['worker']))}
+        with mock.patch.object(scheduler, 'allocation_of', lambda store, attempt: dict(worker_id=bound['worker'], generation=7)), \
+                mock.patch.object(scheduler, '_generation_workers', lambda store, number, digest=None: generation if number == 7 else None):
+            with self.assertRaises(ContractRefusal) as reserved:
+                approval.authorize_launch(held.job, stage)
+            self.assertIn('claude claude-fable-5@medium', str(reserved.exception))
+            self.assertEqual(approval.continuation(held.job, self.job_id)['epoch'], 1)
+            again = self.approve(self.propose())
+            suffixed = dict(plain, requested_model='claude-fable-5[1m]')
+            with self.assertRaises(ContractRefusal) as composed:
+                approval.authorize_launch(held.job, stage, selection=lambda: suffixed)
+            self.assertIn('claude-fable-5[1m]@medium', str(composed.exception))
+            self.assertEqual(approval.continuation(held.job, self.job_id)['epoch'], 2)
+        self.assertIsNone(approval.continuation(held.job, self.job_id)['launched'])
+        self.assertEqual(again['epoch'], 1)
+
+    def test_the_approval_reads_the_jobs_own_frozen_records_through_its_lineage(self):
+        """084E1 review r1 1: the approval follows the Job's frozen stage records (`stage_roles.job_stages`), not its
+        admitted template version: a fresh attempt (no creation row of its own) and a direct submission carrying the
+        records still wait for the owner. SIMULATED at the version and lineage reads."""
+        from baton_v12.job_manager import stage_roles
+        held = self.reviewed_design()
+        self.assertEqual(approval._stages(held.job, self.job_id), stage_roles.job_stages(held.job, self.job_id))
+        with mock.patch.object(approval.creation, 'template_version_of', lambda store, job_id: None):
+            self.assertEqual(approval.approving(held.job, self.job_id)['key'], 'review')
+        with mock.patch.object(stage_roles, 'origin_job', lambda store, job_id: None):
+            self.assertEqual(approval.approving(held.job, self.job_id)['key'], 'review')
+
+    def test_the_design_verbs_are_refused_naming_the_approval_verbs(self):
+        import contextlib, io
+        from tools import stack_command
+        run = '11111111-1111-4111-8111-111111111111'
+        for old, new in ((['run', 'design-proposal', run, '--instance', '/missing/i.json', '--document', 'a.json'],
+                          'use `baton-v12-stack run approval ' + run + ' --instance='),
+                         (['run', 'approve-design', run, '--instance', '/missing/i.json', '--document', 'a.json'],
+                          'use `baton-v12-stack run approve ' + run + ' --instance='),
+                         (['manager', 'approve-design', '--job', run, '--instance', '/missing/i.json', '--document', 'a.json'],
+                          'use `baton-v12-stack run approve ' + run + ' --instance=')):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                self.assertNotEqual(stack_command.cli(old), 0)
+            self.assertIn(new, err.getvalue())
 
     def test_ordinary_template_unchanged(self):
         from baton_v12.job_manager import templates
@@ -675,8 +837,9 @@ class ProviderPairingCase(DesignApprovalCase, providers.SelectedBase):
                 return super().turn(control, role, attempt_id, roots, **operands)
         return super().turn(control, role, attempt_id, roots, **operands)
 
-    def finish_turn(self, held, role, edits):
-        self.drive(held.job, held.composed, role, 'waiting', ticks=16)
+    def finish_turn(self, held, role, edits, kind=None):
+        """Drive the stage keyed KIND (the ROLE's own key by default) to its turn and run it on ROLE's worker."""
+        self.drive(held.job, held.composed, kind or role, 'waiting', ticks=16)
         attempts = self.worker_of(held.composed, role).stage._prepared
         pending = [a for a in attempts if a not in {c['attempt_id'] for c in self.calls}]
         self.assertEqual(len(pending), 1, pending)
@@ -724,7 +887,6 @@ class ProviderPairings(ProviderPairingCase):
             design = self.finish_turn(held, 'implementation', {'DESIGN.md': 'Reviewed design.\n', 'harness.py': "print('design')\n"})
             design_review = self.finish_turn(held, 'review', accepted)
             self.drive(held.job, held.composed, 'review', 'completed')
-            self.assignment = dict(statement='Implement the reviewed design.', scope={'work': ['harness.py'], 'tests': []}, verification=['python3', 'harness.py'])
             request = self.propose()
             receipt = self.approve(request)
             self.assertEqual(self.approve(request), receipt)
@@ -811,7 +973,6 @@ class DedicatedDesignCase(DesignApprovalCase):
         self.held = held
         self.a = self.authority()
         self.actor = dict(authority_uuid=self.a.authority_uuid, participant=fixture.OWNER, principal=self.a.principal_of(fixture.OWNER), uid=os.getuid())
-        self.assignment = dict(statement='Implement the design.', scope={'work': ['harness.py'], 'tests': []}, verification=['python3', 'harness.py'])
         receipt = self.approve()
         reviewer = scheduler.role_assignment(held.job, self.job_id, 'review')
         self.drive(held.job, held.composed, 'implementation', 'waiting')
@@ -955,16 +1116,10 @@ class DesignCorrections(NineWorkerCase):
         self.held = held
         self.a = self.authority()
         self.actor = dict(authority_uuid=self.a.authority_uuid, participant=fixture.OWNER, principal=self.a.principal_of(fixture.OWNER), uid=os.getuid())
-        self.assignment = dict(statement='Implement the design.', scope={'work': ['harness.py'], 'tests': []}, verification=['python3', 'harness.py'])
         accepted = {'review-report.json': json.dumps(dict(schema='baton.review-report/1', verdict='accepted', findings='Checked.'))}
         rejected = {'review-report.json': json.dumps(dict(schema='baton.review-report/1', verdict='changes-requested', findings='Correct the candidate.'))}
         def finish(kind, role, edits):
-            self.drive(held.job, held.composed, kind, 'waiting', ticks=16)
-            pending = [a for a in self.worker_of(held.composed, role).stage._prepared if a not in {c['attempt_id'] for c in self.calls}]
-            self.assertEqual(len(pending), 1)
-            attempt = pending[0]
-            self.assertEqual(self.turn(held.control, role, attempt, self.mounted(held.composed, role, attempt), edits=edits), 0)
-            return attempt
+            return self.finish_turn(held, role, edits, kind=kind)
         finish('design', 'design', {'DESIGN.md': 'First design.\n', 'harness.py': "print('design')\n"})
         finish('design-review', 'review', rejected)
         designer = scheduler.role_assignment(held.job, self.job_id, 'design')
@@ -1004,3 +1159,414 @@ class DesignCorrections(NineWorkerCase):
         self.assertEqual(len(set.union(*homes.values())), 2)
         self.assertEqual(len(self.calls), 8)
         self.assertEqual(len(self.published_commands), 8)
+
+
+class DeliveryOnAnotherProvider(NineWorkerCase):
+    def test_084D1_the_delivery_review_judges_the_accumulated_change_on_another_provider(self):
+        """084D1 (review r1, 10): design-code/2 under `--provider-diversity required` -- two producers on one sticky
+        binding, the design an INTERMEDIATE checkpoint (never integration-eligible, not even once its review accepts
+        it), the code the DELIVERING one, whose delivery review runs on ANOTHER PROVIDER than both and is the only act
+        that makes a checkpoint eligible. SIMULATED providers and engine, real serving path."""
+        from baton_v12.job_manager import review_verdicts, scheduler
+        self.selection_args = ['--provider-diversity', 'required']
+        held = self.started_design()
+        self.held = held
+        self.a = self.authority()
+        self.actor = dict(authority_uuid=self.a.authority_uuid, participant=fixture.OWNER, principal=self.a.principal_of(fixture.OWNER), uid=os.getuid())
+        accepted = {'review-report.json': json.dumps(dict(schema='baton.review-report/1', verdict='accepted', findings='Independently checked.'))}
+
+        def finish(kind, role, edits):
+            return self.finish_turn(held, role, edits, kind=kind)
+
+        def checkpoint(attempt):
+            verdict = review_verdicts.matching(held.control, attempt_id=attempt, generation=self.deployment_of(held).generation_of(attempt))
+            self.assertEqual(verdict['disposition'], 'accepted')
+            return review_cycles.checkpoint_of(held.control, verdict['checkpoint_id'])
+        design = finish('design', 'design', {'DESIGN.md': 'Reviewed design.\n'})
+        design_review = finish('design-review', 'review', accepted)
+        self.drive(held.job, held.composed, 'design-review', 'completed')
+        intermediate = checkpoint(design_review)
+        self.assertTrue(review_cycles.intermediate_checkpoint(held.control, intermediate['checkpoint_id']))
+        self.assertIsNone(review_cycles.integration_checkpoint(held.control, intermediate['line_id']))
+        self.approve(self.propose())
+        code = finish('implementation', 'implementation', {'harness.py': "print('code')\n"})
+        self.assertIsNone(review_cycles.integration_checkpoint(held.control, intermediate['line_id']))
+        review = finish('review', 'review', accepted)
+        self.drive(held.job, held.composed, 'review', 'completed')
+        delivered = checkpoint(review)
+        self.assertFalse(review_cycles.intermediate_checkpoint(held.control, delivered['checkpoint_id']))
+        self.assertEqual(review_cycles.integration_checkpoint(held.control, delivered['line_id'])['checkpoint_id'], delivered['checkpoint_id'])
+        # The accumulated change: the delivered checkpoint carries the design's and the code's edits since the source.
+        self.assertLessEqual({'DESIGN.md', 'harness.py'}, set(delivered['evidence']['paths']))
+        calls = {c['attempt_id']: c['provider'] for c in self.calls}
+        self.assertEqual(calls[design], calls[code])
+        self.assertNotIn(calls[review], {calls[design], calls[code]})
+        self.assertNotIn(calls[design_review], {calls[design]})
+        self.assertEqual(scheduler.run_diversity(held.job, self.job_id), 'required')
+
+
+class TeamTemplateDelivery(NineWorkerCase):
+    """084B2c (084D1 C-b; review r2 rule): a Run created from a team's INSTALLED template (`template add`) is
+    dispatched from that template's frozen records and reaches READY FOR INTEGRATION only once its delivery review
+    accepts, whatever its stage keys spell -- TABLE-DRIVEN over the subclasses' SPEC `(key, kind, extra)`: non-built-in
+    keys, and built-in keys used for other kinds (a producer keyed `review`, a review keyed `implementation`); a
+    provider binding (`provider` codex) is the creation check's own table (`test_creation_ports`), since dispatch
+    applies one only under a tier map. SIMULATED providers and engine, real creation (its up-front check included)
+    and serving path."""
+    template = 'team-staged/1'
+    spec = (('draft', 'produce', {}), ('plan', 'produce', {}), ('code', 'produce', {}), ('check', 'review', {}))
+    # 084B2d: an output's max_bytes every stage writing it declares (unset: the file's default).
+    limits = {}
+
+    @property
+    def design_role(self):
+        return self.spec[0][0]
+
+    def team_file(self):
+        stages, before = [], []
+        for key, kind, extra in self.spec:
+            produces = [dict({'output': name}, **({'max_bytes': self.limits[name]} if name in self.limits else {}))
+                        for name in (('proposal', 'handoff') if kind == 'produce' else ('findings', 'logs', 'response'))]
+            stages.append(dict({'id': key, 'name': key.title(), 'role': key, 'kind': kind, 'depends_on': before,
+                                'consumes': ['proposal'] if kind == 'review' else [], 'produces': produces}, **extra))
+            before = [key]
+        place = Path(self.root, 'team-staged.json')
+        place.write_text(json.dumps({'schema': 'baton.v12.job-template/1', 'template': self.template, 'stages': stages}))
+        return place
+
+    def started_design(self, **options):
+        import contextlib, io
+        from tools import bootstrap, stack_command
+        prepare = bootstrap.prepare
+
+        def installed(*args, **kwargs):
+            answer = prepare(*args, **kwargs)
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = stack_command.cli(['template', 'add', str(self.team_file()), '--instance', self.places['instance']])
+            self.assertEqual(code, 0, (out.getvalue(), err.getvalue()))
+            return answer
+        with mock.patch.object(bootstrap, 'prepare', side_effect=installed):
+            return super().started_design(**options)
+
+    ACCEPTED = {'review-report.json': json.dumps(dict(schema='baton.review-report/1', verdict='accepted',
+                                                      findings='Independently checked.'))}
+
+    def run_to(self, held, keys):
+        """Run each stage of KEYS (in order) to completion: a producer writes its own file, a review accepts."""
+        kinds = {key: kind for key, kind, _ in self.spec}
+        for key in keys:
+            edits = self.ACCEPTED if kinds[key] == 'review' else {key + '.txt': key + '\n'}
+            self.attempts[key] = self.finish_turn(held, key, edits, kind=key)
+            self.drive(held.job, held.composed, key, 'completed', ticks=16)
+
+    def test_084B2c_an_installed_template_reaches_ready_only_after_its_delivery_review(self):
+        from baton_v12.job_manager import review_verdicts, scheduler, stage_roles
+        from tools import job_observation
+        held = self.started_design()
+        self.held = held
+        self.attempts = {}
+        keys = [key for key, _, _ in self.spec]
+        self.assertEqual([one['key'] for one in stage_roles.job_stages(held.job, self.job_id)], keys)
+        for key in keys[:-1]:
+            self.run_to(held, [key])
+            # No checkpoint is integration-eligible before the delivery review accepts, nor published READY.
+            self.assertFalse(self.eligible(held))
+            self.assertNotEqual(self.status_view()['headline'], job_observation.READY_FOR_INTEGRATION)
+        delivery = keys[-1]
+        self.run_to(held, [delivery])
+        # Review r1 C-b: the published Run status reads READY once its delivery review accepts, whatever its key.
+        self.assertEqual(self.status_view()['headline'], job_observation.READY_FOR_INTEGRATION)
+        verdict = review_verdicts.matching(held.control, attempt_id=self.attempts[delivery],
+                                           generation=self.deployment_of(held).generation_of(self.attempts[delivery]))
+        self.assertEqual(verdict['disposition'], 'accepted')
+        delivered = review_cycles.checkpoint_of(held.control, verdict['checkpoint_id'])
+        self.assertEqual(review_cycles.integration_checkpoint(held.control, delivered['line_id'])['checkpoint_id'],
+                         delivered['checkpoint_id'])
+        # The accumulated change of every producer, on the one producer binding, reviewed by another worker.
+        producers = [key for key, kind, _ in self.spec if kind == 'produce']
+        self.assertLessEqual({key + '.txt' for key in producers}, set(delivered['evidence']['paths']))
+        worker = {key: scheduler.allocation_of(held.job, attempt)['worker_id'] for key, attempt in self.attempts.items()}
+        self.assertEqual(len({worker[key] for key in producers}), 1, worker)
+        self.assertNotEqual(worker[delivery], worker[producers[-1]])
+
+    def test_084B2d_an_ended_attempt_is_settled_by_its_frozen_lane_whatever_its_key(self):
+        """084B2d r1 3: owner settlement of an ended attempt compares the allocation's lane with the stage's FROZEN
+        record's (`scheduler.stage_lane`), never its key's built-in lane -- so `writer`, or a producer keyed `review`,
+        is settled instead of refused as differing from its allocation."""
+        from baton_v12.job_manager import scheduler
+        held = self.started_design()
+        self.held, self.attempts = held, {}
+        first = self.spec[0][0]
+        self.run_to(held, [first])
+        attempt = self.attempts[first]
+        row = scheduler.allocation_of(held.job, attempt)
+        settled = held.composed.settle_ended_attempt(stage={'job_id': self.job_id, 'kind': first, 'stage_id': row['stage_id'],
+                                                            'episode': row['episode'], 'attempt_id': attempt})
+        self.assertEqual((settled['attempt_id'], settled['cleanup']), (attempt, 'retained'))
+
+    def eligible(self, held):
+        lines = {one['line_id'] for one in held.control._connection.execute('SELECT line_id FROM review_lines')}
+        return any(review_cycles.integration_checkpoint(held.control, line) for line in lines)
+
+
+class CrossedKeyTemplateDelivery(TeamTemplateDelivery):
+    """Built-in keys used for OTHER kinds: a producer keyed `review`, its review keyed `implementation`."""
+    spec = (('review', 'produce', {}), ('implementation', 'review', {}))
+
+
+class TeamWordTemplateDelivery(TeamTemplateDelivery):
+    """Non-built-in keys, `writer` then `audit`."""
+    spec = (('writer', 'produce', {}), ('audit', 'review', {}))
+
+
+class SmallLimitTemplateDelivery(TeamTemplateDelivery):
+    """084B2d (084B2c r1 C-a; owner: any worker serves any stage): a team template whose review writes its findings
+    at 4 KiB -- an output declaration no worker of the pool makes (each declares its built-in's, 1 MiB) -- is
+    created and dispatched all the same, reaching READY (the inherited case), and THE STAGE'S FROZEN LIMIT GOVERNS:
+    the Run's own manifest, which every worker is served and its result is sealed against, and the review's
+    assignment declare 4 KiB, never the worker's limit."""
+    spec = (('writer', 'produce', {}), ('audit', 'review', {}))
+    limits = {'findings': 4096}
+
+    def test_084B2d_the_stages_4_kib_limit_is_what_every_worker_is_served(self):
+        from baton_v12.job_manager import creation, native_handoffs, stage_roles
+        held = self.started_design()
+        self.held = held
+        self.attempts = {}
+
+        def findings(outputs):
+            return next((one['constraints']['max_bytes'] for one in outputs if one['name'] == 'findings'), None)
+        declared = {findings(one['deployment']['input_manifest']['outputs']) for one in self.created_configuration['workers']}
+        self.assertNotIn(4096, declared)
+        self.run_to(held, ['writer', 'audit'])
+        self.assertEqual(findings(stage_roles.job_outputs(held.job, self.job_id)), 4096)
+        self.assertEqual(findings(creation._snapshot_derived(held.job, self.job_id)['input_manifest']['outputs']), 4096)
+        stage = native_handoffs.delivered_stage(held.control, self.attempts['audit'])
+        self.assertEqual([one for one in stage['produces'] if one['output'] == 'findings'],
+                         [{'output': 'findings', 'max_bytes': 4096}])
+
+
+class SharedOutputLimitDelivery(TeamTemplateDelivery):
+    """084B2d (r1 2, C-a): SUCCESSIVE REVIEWS WRITING ONE OUTPUT AT DIFFERENT LIMITS -- `audit` writes `findings` at
+    4 KiB, `recheck` at the file's default 1 MiB, so the Run's manifest declares `findings` at 1 MiB -- and the HOST
+    seals each assignment at its own stage's limit (`stage_roles.assigned_outputs`): 4,096 bytes of findings pass the
+    4 KiB review and 4,097 are refused there (`integrity`/`limit`), while the 1 MiB review takes 4,097. The inherited
+    case reaches READY."""
+    spec = (('writer', 'produce', {}),
+            ('audit', 'review', {'produces': [{'output': 'findings', 'max_bytes': 4096}, {'output': 'logs'},
+                                              {'output': 'response'}]}),
+            ('fix', 'produce', {}), ('recheck', 'review', {}))
+
+    def findings_of(self, total):
+        """An accepted review whose `findings` output (`findings.txt` with the text and a newline, `report.json` with
+        it JSON-escaped, 80 bytes more) totals exactly TOTAL bytes: N ASCII characters are 2N + 81 bytes; one newline
+        inside them (two bytes escaped) makes an even TOTAL."""
+        half = (total - 82) // 4
+        text = 'x' * ((total - 81) // 2) if total % 2 else 'x' * half + '\n' + 'x' * ((total - 82) // 2 - 1 - half)
+        return {'review-report.json': json.dumps(dict(schema='baton.review-report/1', verdict='accepted', findings=text))}
+
+    def reviewed(self, held, key, total):
+        """Run review KEY's turn writing TOTAL bytes of findings; the measured findings directory is TOTAL."""
+        attempt = self.finish_turn(held, key, self.findings_of(total), kind=key)
+        place = Path(self.mounted(held.composed, key, attempt)['workspace'], 'findings')
+        self.assertEqual(sum(one.stat().st_size for one in place.rglob('*') if one.is_file()), total)
+        self.attempts[key] = attempt
+        return attempt
+
+    def test_084B2d_4096_bytes_pass_the_4_kib_review_and_4097_pass_the_1_mib_review(self):
+        held = self.started_design()
+        self.held, self.attempts = held, {}
+        self.run_to(held, ['writer'])
+        self.reviewed(held, 'audit', 4096)
+        self.drive(held.job, held.composed, 'audit', 'completed', ticks=16)
+        self.run_to(held, ['fix'])
+        self.reviewed(held, 'recheck', 4097)
+        self.drive(held.job, held.composed, 'recheck', 'completed', ticks=16)
+
+    def test_084B2d_4097_bytes_at_the_4_kib_review_are_refused_by_the_host(self):
+        from baton_v12.job_manager import stage_roles
+        held = self.started_design()
+        self.held, self.attempts = held, {}
+        self.run_to(held, ['writer'])
+        # The Run's served manifest declares findings at 1 MiB (the larger stage's); the assignment is held to 4 KiB.
+        self.assertEqual([one['constraints']['max_bytes'] for one in stage_roles.job_outputs(held.job, self.job_id)
+                          if one['name'] == 'findings'], [1048576])
+        attempt = self.reviewed(held, 'audit', 4097)
+        spoken = []
+        for _ in range(16):
+            spoken += [one for one in sweep(held.job, held.composed, now=fixture.fixtures.NOW).get('spoken', [])
+                       if one.get('attempt_id') == attempt]
+        self.assertNotEqual(self.states(held.job, held.composed)['audit'], 'completed')
+        refused = [one['detail'] for one in spoken if one.get('outcome') == 'deferred' and one.get('detail')]
+        self.assertTrue(refused, spoken)
+        self.assertEqual({(one['category'], one['code']) for one in refused}, {('integrity', 'limit')})
+        self.assertIn('4096', refused[0]['message'])
+
+
+class CrossedKeyOwnerApproval(TeamTemplateDelivery):
+    """An owner approval after a review keyed `implementation` (a built-in key used for a review): once it accepts,
+    the published status names both approval commands, each its own verbatim decision line."""
+    spec = (('review', 'produce', {}), ('implementation', 'review', {'approval': 'owner'}),
+            ('writer', 'produce', {}), ('audit', 'review', {}))
+
+    def test_084B2c_an_installed_template_reaches_ready_only_after_its_delivery_review(self):
+        import shlex
+        from tools import job_observation
+        held = self.started_design()
+        self.held = held
+        self.attempts = {}
+        self.run_to(held, ['review', 'implementation'])
+        doc = self.status_document()
+        job = doc['jobs'][0]
+        view = job_observation.job_view(doc, job)
+        approvals = [one for one in job_observation.decision_actions(job, view['phases']) if one['phase'] == 'implementation']
+        self.assertEqual([one['reason'].split(' (step')[0] for one in approvals], ['Awaiting owner approval: Implementation'] * 2)
+        self.assertEqual([shlex.split(one['command'])[1:3] for one in approvals], [['run', 'approval'], ['run', 'approve']])
+        self.assertNotEqual(view['headline'], job_observation.READY_FOR_INTEGRATION)
+
+
+class TheLaunchedAssignmentIsTheReservations(unittest.TestCase):
+    def test_084B2c_without_a_selection_the_active_tier_map_is_never_read(self):
+        """084E1 r3 EDGE: an attempt with no tier record and no supplied selection runs what its reservation's pool
+        generation froze (`_launched`): the ACTIVE tier map's entry (opus) never answers for a reserved fable."""
+        from baton_v12.job_manager import cost_tier, scheduler
+        with mock.patch.object(scheduler, 'allocation_of', return_value={'worker_id': 'w', 'generation': 2}), \
+                mock.patch.object(cost_tier, 'attempt_record', return_value=None), \
+                mock.patch.object(cost_tier, 'assigned_selection', return_value=None), \
+                mock.patch.object(scheduler, '_generation_workers', return_value={'w': {'provider': 'claude'}}), \
+                mock.patch.object(scheduler, 'identity_of', return_value={'model': 'claude-fable-5@medium'}), \
+                mock.patch.object(cost_tier, 'tier_map', return_value={'claude': {'1': {'model': 'claude-opus-5-5', 'level': 'high'}}}):
+            launched = approval._launched(object(), {'attempt_id': 'a'}, {'tier': 1})
+        self.assertEqual(launched, dict(worker='w', tier=1, provider='claude', model='claude-fable-5@medium'))
+
+
+class AnAcceptedIntermediateReviewIsNotForward(unittest.TestCase):
+    """084D1 (review r1, C-a): an accepted review of an INTERMEDIATE checkpoint (its writer's grant says so) sends the
+    Work back to that producer's claim route, as an accepted design awaiting its owner's approval does; only the
+    delivery review's accepted answer moves forward (`StageComposition._next_route`)."""
+
+    def routed(self, *, intermediate=False, designing=False, outcome="accepted"):
+        from types import SimpleNamespace
+        from tools.stage_execution import StageComposition
+        from baton_v12.job_manager import design_approval
+        operations = object.__new__(StageComposition)
+        operations.role = "review"
+        operations.deployment = SimpleNamespace(jobs=object(), control=object())
+        operations._claim_route = lambda attempt_id: "claimed:" + attempt_id
+        worker = SimpleNamespace(_given_for=lambda stage: {"review_route": "forward"})
+        with mock.patch.object(review_cycles, "checkpoint_of", return_value={"writer_id": "writer"}), \
+                mock.patch.object(review_cycles, "writer_of", return_value={"runtime_attempt_id": "producer"}), \
+                mock.patch.object(review_cycles, "intermediate_checkpoint", return_value=intermediate), \
+                mock.patch.object(design_approval, "selected", return_value=designing), \
+                mock.patch.object(design_approval, "continuation", return_value=None):
+            return operations._next_route(worker, {"outcome": outcome, "checkpoint_id": "checkpoint",
+                                                   "attempt_id": "review"}, {"job_id": "job"})
+
+    def test_only_the_delivery_reviews_acceptance_is_forward(self):
+        self.assertEqual(self.routed(), "forward")
+        self.assertEqual(self.routed(intermediate=True), "claimed:producer")
+        self.assertEqual(self.routed(designing=True), "claimed:producer")
+        self.assertEqual(self.routed(outcome="correction"), "claimed:producer")
+
+    def test_an_accepted_intermediate_review_owes_no_source_receipts(self):
+        """Review r2 (C-a): under reconciliation an accepted intermediate review hands off without the receipts the
+        delivery review owes; the delivery review still refuses a line with no accepted integration checkpoint."""
+        from types import SimpleNamespace
+        from tools.stage_execution import StageComposition
+        operations = object.__new__(StageComposition)
+        operations.deployment = SimpleNamespace(control=object(), given={}, reconciles=lambda: True, line=lambda: {"line_id": "line-1"})
+        answered = {"outcome": "accepted", "line_id": "line-1", "checkpoint_id": "checkpoint", "verdict_id": "verdict"}
+        with mock.patch.object(review_cycles, "intermediate_checkpoint", return_value=True), \
+                mock.patch.object(review_cycles, "integration_checkpoint", side_effect=AssertionError("read")):
+            self.assertIs(operations._source_receipts(None, {"kind": "review"}, answered), answered)
+        with mock.patch.object(review_cycles, "intermediate_checkpoint", return_value=False), \
+                mock.patch.object(review_cycles, "integration_checkpoint", return_value=None), \
+                mock.patch("tools.stage_execution._bound_id", return_value=None):
+            with self.assertRaisesRegex(ContractRefusal, "holds no accepted integration checkpoint"):
+                operations._source_receipts(None, {"kind": "review"}, answered)
+
+
+class ProducerApproval(DedicatedDesignCase):
+    """084E1: AN APPROVAL AFTER A PRODUCER binds its frozen checkpoint and no verdict. Simulated by marking
+    design-code/2's design (a producer) `"approval": "owner"` in the records the approval reads: the stage after it
+    (the design review) waits, gated, until the owner approves; then exactly one attempt of it launches, and its
+    worker receives the receipt."""
+
+    def setUp(self):
+        super().setUp()
+        from types import MappingProxyType
+        from baton_v12.job_manager import stage_roles
+        moved = tuple(MappingProxyType({key: value for key, value in dict(one, **({'approval': 'owner'} if one['key'] == 'design' else {})).items()
+                                        if not (key == 'approval' and one['key'] != 'design')})
+                      for one in stage_roles.TEMPLATE_STAGES[role_contract.DESIGN_TEMPLATE_2])
+        stages = approval._stages
+        patch = mock.patch.object(approval, '_stages', lambda store, job_id: moved if stages(store, job_id) else ())
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_an_approval_after_a_producer_binds_its_checkpoint_and_holds_the_next_stage(self):
+        held = self.started_design()
+        self.assertEqual(self.turn(held.control, 'design', held.attempt_id, held.roots,
+            edits={'DESIGN.md': 'Design to approve.\n', 'harness.py': "print('design')\n"}), 0)
+        self.drive(held.job, held.composed, 'design', 'completed')
+        self.held = held
+        self.a = self.authority()
+        self.actor = dict(authority_uuid=self.a.authority_uuid, participant=fixture.OWNER, principal=self.a.principal_of(fixture.OWNER), uid=os.getuid())
+        self.ticks(4)
+        # The design review is the gated next stage: nothing launched for it before the approval.
+        reviewers = [a for one in held.composed.workers if one['operations']._worker.stage is not None
+                     for a in one['operations']._worker.stage._prepared if a != held.attempt_id]
+        self.assertEqual(reviewers, [])
+        request = self.propose()
+        self.assertEqual(request['stage'], dict(key='design', name=request['stage']['name'], kind='produce'))
+        self.assertNotIn('verdict_id', request['design'])
+        line = self.line(held)
+        self.assertEqual(request['design']['checkpoint_id'], line['current_checkpoint_id'])
+        self.assertEqual((request['assignment']['stage'], request['assignment']['role']), ('design-review', 'review'))
+        with self.assertRaises(ContractRefusal):
+            self.approve(dict(request, epoch=1))
+        changed = copy.deepcopy(request)
+        changed['design']['head'] = '0' * 40
+        with self.assertRaises(ContractRefusal):
+            self.approve(changed)
+        self.assertIsNone(approval.continuation(held.job, self.job_id))
+        # Review r1 2: a producer stopped at a question is answered by its review, never approved, and that answer
+        # review is not the gated continuation. SIMULATED at the yield record and the answer address.
+        from baton_v12.job_manager import scheduler, submission
+        row = next(one for one in submission.stages_of(held.job, self.job_id) if one['kind'] == 'design-review')
+        with mock.patch.object(approval.native_handoffs, 'yield_of', lambda *args: dict(message_id='question')):
+            with self.assertRaises(ContractRefusal) as asked:
+                self.propose()
+        self.assertIn('stopped at a question', str(asked.exception))
+        # Review r2 2: and only after its settled, successful ending -- a frozen checkpoint whose ending is not
+        # settled (or did not complete) is no approved production. SIMULATED at the ending record.
+        from baton_v12.job_manager import ending
+        with mock.patch.object(ending, 'ending_of', lambda *args: None), self.assertRaises(ContractRefusal) as unsettled:
+            self.propose()
+        self.assertIn('has not completed', str(unsettled.exception))
+        self.assertTrue(approval.gated(held.job, row))
+        with mock.patch.object(approval.native_handoffs, 'pending_answer_destination', lambda store, stage: 'reviewer'):
+            self.assertFalse(approval.gated(held.job, row))
+        receipt = self.approve(request)
+        self.assertEqual(self.approve(request), receipt)
+        # Review r1 4: the binding names the worker the review slot is bound to -- bound first by the approval when
+        # the Run had not bound it -- and the reservation keeps it.
+        self.assertEqual(scheduler.slot_assignment(held.job, self.job_id, 'review')['worker_id'], receipt['assignment']['worker'])
+        # Review r1 9: restart between the approval's commit and the continuation's dispatch.
+        held.composed.close()
+        self.reconnected(held)
+        starts = len(self.starts())
+        self.drive(held.job, held.composed, 'design-review', 'waiting')
+        review = self.only_attempt(held.composed, 'review')
+        self.assertEqual(scheduler.allocation_of(held.job, review)['worker_id'], receipt['assignment']['worker'])
+        roots = self.mounted(held.composed, 'review', review)
+        self.ticks()
+        held.composed.close()
+        self.reconnected(held)
+        self.ticks()
+        self.assertEqual(len(self.starts()) - starts, 1)
+        state = approval.continuation(held.job, self.job_id)
+        self.assertEqual(state['launched']['attempt_id'], review)
+        context = json.loads(Path(roots['inputs'], 'handoff.json').read_text())
+        self.assertEqual(context['design_approval'], receipt)

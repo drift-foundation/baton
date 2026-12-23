@@ -619,8 +619,8 @@ def _feasible(records, held, held_map, tiers, final, produced=()):
     from . import model_catalog
     from .scheduler import independent
     for one in records:
-        if held_map is not None and model_catalog.tier_entry(held_map, held[slot(one)].get("provider"),
-                                                             tiers[one["key"]]) is None:
+        if held_map is not None and model_catalog.serving_tier(held_map, held[slot(one)].get("provider"),
+                                                               tiers[one["key"]]) is None:
             return False
     by_kind = {}
     for key, worker in held.items():
@@ -645,11 +645,11 @@ def _same_vendor(reviewer, producers, produced):
     return provider is None or provider in {author.get("provider") for author in producers} | set(produced)
 
 
-def infeasible(stages, workers, held_map, default, *, diverse=False):
+def infeasible(stages, workers, held_map, default, *, candidates=None, fixed=None, diverse=False):
     """Why no binding set exists, naming each stage, its tier and the providers that lack it (the DECISION's and the
     up-front refusals' cause), or None when one does. Same arguments as `binding_sets`."""
     from . import model_catalog
-    if binding_sets(stages, workers, held_map, default, diverse=diverse):
+    if binding_sets(stages, workers, held_map, default, candidates=candidates, fixed=fixed, diverse=diverse):
         return None
     records = _template_stages(stages)
     lacking = []
@@ -660,7 +660,7 @@ def infeasible(stages, workers, held_map, default, *, diverse=False):
         if provider is not None and provider not in providers:
             lacking.append(f"stage {one['key']} ({one['name']}) names provider {provider}, and the pool has no "
                            f"{lane} worker of it")
-        elif held_map is not None and not any(model_catalog.tier_entry(held_map, one_provider, tier)
+        elif held_map is not None and not any(model_catalog.serving_tier(held_map, one_provider, tier) is not None
                                               for one_provider in providers):
             lacking.append(f"stage {one['key']} ({one['name']}) runs at tier {tier}, and "
                            + (f"no tier map entry serves it for {', '.join(providers)}" if providers
@@ -1065,7 +1065,7 @@ def answer_cause(record, provider, held_map, default):
     if record.get("provider") and provider != record["provider"]:
         return f"stage {record['key']} names provider {record['provider']}, and its addressed worker runs {provider}"
     tier = stage_tier(record, default)[0]
-    if model_catalog.tier_entry(held_map, provider, tier) is None:
+    if model_catalog.serving_tier(held_map, provider, tier) is None:
         return f"its addressed worker runs {provider}, and no tier map entry serves tier {tier} for it"
     return None
 

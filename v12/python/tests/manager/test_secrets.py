@@ -985,25 +985,22 @@ COVERED_ELSEWHERE = {
         "reason `released`; the caller's free reason is NOT a column here -- it "
         "is a member of the result the journalled release act walks, inside "
         "the same transaction, so a live bearer rolls this write back (measured)",
-    ("review_cycles.py", "release_writer", "review_lines"):
-        "the state the line returns to, decided from the row under the lock "
-        "out of a two-word closed vocabulary",
     # Work 03U: the ceased-writer retirement writes only closed constants,
     # row-derived states and the manager clock, inside one journalled act whose
     # signature walks the attempt and its generation first.
     ("review_cycles.py", "retire_ceased_writer", "line_writers"):
         "the constant state `revoked`, constant reason `released` and the "
         "manager clock inside the journalled ceased-writer retirement",
-    ("review_cycles.py", "retire_ceased_writer", "review_lines"):
-        "the state derived from the line row under the lock, either `idle` or "
-        "`correction-ready`, inside the same journalled act",
     ("review_cycles.py", "retire_settled_unable_writer", "line_writers"):
         "the constant state `revoked`, constant reason `released` and manager "
         "clock inside a journalled act; the writer selector and generation "
         "cross manager_signature before the transaction",
-    ("review_cycles.py", "retire_settled_unable_writer", "review_lines"):
-        "the state derived from the owned checkpoint, either `idle` or "
-        "`correction-ready`, inside the same journalled act",
+    # 09I: 084C3 folded the released line's `review_lines` write of `release_writer`, `retire_ceased_writer` and
+    # `retire_settled_unable_writer` into the one `_return_line`, each caller inside its own journalled act.
+    ("review_cycles.py", "_return_line", "review_lines"):
+        "the state `released_state` derives from the line's checkpoint and "
+        "the writer's granted flag under the lock, out of the closed "
+        "vocabulary `idle`, `correction-ready`, `review-ready`, `accepted`",
     ("review_cycles.py", "restore_abandoned_correction", "line_writers"):
         "the constant state `revoked`, this manager's clock and the module's "
         "own `_ABANDONED_REVOCATION` constant, inside the journalled restore act",

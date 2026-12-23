@@ -823,8 +823,9 @@ _GRANT_OPERANDS = ("writer_id", "line_id", "attempt_id", "generation",
                    "based_checkpoint_id")
 _GRANT_RESULT = ("writer_id", "line_id", "generation", "state")
 # 084C3: the next producer's grant carries `advancing: true` in its operands and its result; every other grant
-# carries neither, so its journalled signature is the one it always had.
-_GRANT_OPTIONAL = ("advancing",)
+# carries neither, so its journalled signature is the one it always had. 084D1: likewise `intermediate: true`, the
+# grant of a producer that is not the delivering one, whose accepted checkpoint is never integration-eligible.
+_GRANT_OPTIONAL = ("advancing", "intermediate")
 # W124331 review 2026-09-09T03:14Z [P1]. THE STATE EACH ACT RETURNS, which is
 # not the state its row is in later. A grant returns `active` and an
 # attachment returns `active`; the row afterwards is `revoked` and `ended`,
@@ -2134,7 +2135,7 @@ def _withdraw_publication(store, line_id):
 
 
 def grant_writer(store, *, line_id, attempt_id, generation, worker_id, profile,
-                 based_checkpoint_id=None, advancing=False):
+                 based_checkpoint_id=None, advancing=False, intermediate=False):
     """Attach exactly one generation-fenced writer to the durable line.
 
     084C3 (DESIGN "Execution"): THE NEXT PRODUCER'S WRITER. `advancing` is the caller's operand that this writer is the
@@ -2142,14 +2143,19 @@ def grant_writer(store, *, line_id, attempt_id, generation, worker_id, profile,
     not the delivering one). Such a writer is admitted only when it names the line's current frozen checkpoint, as a
     correction writer does, and that checkpoint is unreviewed (`review-ready`, no review attached) or accepted; an
     accepted one's eligibility is retired in the same act. Its release without a new checkpoint returns the line to
-    the state it followed (`released_state`)."""
+    the state it followed (`released_state`).
+
+    084D1: `intermediate` is the caller's operand that this writer's producer is not the delivering one (the frozen
+    stage lookup's). Its checkpoint takes no gate and is never delivered: an accepted verdict on it records the verdict
+    and grants no integration eligibility (`record_verdict`)."""
     profile_name = _profile(profile, ("validate",))
     boundaries.identity(worker_id, "a writer worker identity")
     if based_checkpoint_id is not None:
         boundaries.identity(based_checkpoint_id, "a based checkpoint identity")
-    if advancing is not True and advancing is not False:
-        raise ContractRefusal("integrity", "schema", f"a writer's advancing operand is true or false; this is "
-                                                     f"{name_value(advancing)}")
+    for flag, value in (("advancing", advancing), ("intermediate", intermediate)):
+        if value is not True and value is not False:
+            raise ContractRefusal("integrity", "schema", f"a writer's {flag} operand is true or false; this is "
+                                                         f"{name_value(value)}")
     line = line_of(store, line_id)
     if line["state"] == "materializing":
         raise ContractRefusal("refused", "precondition",
@@ -2168,9 +2174,9 @@ def grant_writer(store, *, line_id, attempt_id, generation, worker_id, profile,
                 "participant": assignment["participant"],
                 "principal": assignment["principal"],
                 "based_checkpoint_id": based_checkpoint_id}
-    if advancing:
-        # Present only when true, so every grant journalled before 084C3 keeps its signature.
-        operands["advancing"] = True
+    # Present only when true, so every grant journalled before 084C3/084D1 keeps its signature.
+    flags = {flag: True for flag, value in (("advancing", advancing), ("intermediate", intermediate)) if value}
+    operands.update(flags)
     signature = manager_signature("review-line.grant-writer", operands)
     operation_id = "review-line.grant-writer:" + writer_id
     found, result = store.replay(operation_id, signature,
@@ -2273,7 +2279,7 @@ def grant_writer(store, *, line_id, attempt_id, generation, worker_id, profile,
                            "WHERE line_id = ?", (line_id,))
         granted = {"writer_id": writer_id, "line_id": line_id,
                    "generation": generation, "state": "active"}
-        return dict(granted, advancing=True) if advancing else granted
+        return dict(granted, **flags)
 
     return store.transact(operation_id,
                           "review-line.grant-writer", signature, act)
@@ -2317,12 +2323,22 @@ def _advancing_checkpoint(store, line, based_checkpoint_id):
     return checkpoint
 
 
-def _advancing_grant(store, writer_id):
-    """Whether WRITER_ID's committed grant admitted the next producer (084C3), read through the grant's own closed
-    contract."""
+def _granted_flag(store, writer_id, flag):
+    """Whether WRITER_ID's committed grant states FLAG (`advancing`, 084C3: it admitted the next producer;
+    `intermediate`, 084D1: its producer is not the delivering one), read through the grant's own closed contract."""
     _, result = _committed_history(store, GRANT_KIND, GRANT_KIND + ":" + writer_id, f"writer {writer_id!r}",
                                    _GRANT_OPERANDS, _GRANT_RESULT, _ACT_RETURNS, _GRANT_OPTIONAL)
-    return result.get("advancing", False)
+    return result.get(flag, False)
+
+
+def intermediate_checkpoint(store, checkpoint_id):
+    """084D1: whether CHECKPOINT_ID (read through `checkpoint_of`) is an intermediate checkpoint -- frozen by a writer
+    whose grant states `intermediate`. A checkpoint with no granted writer of this manager's (a recovered one) is not."""
+    boundaries.identity(checkpoint_id, "an intermediate checkpoint identity")
+    writer_id = checkpoint_of(store, checkpoint_id)["writer_id"]
+    if store.operation_record(GRANT_KIND + ":" + writer_id) is None:
+        return False
+    return _granted_flag(store, writer_id, "intermediate")
 
 
 def released_state(store, writer_id, checkpoint_id):
@@ -2333,7 +2349,7 @@ def released_state(store, writer_id, checkpoint_id):
     if checkpoint_id is None:
         return "idle"
     boundaries.identity(checkpoint_id, "a released line's checkpoint identity")
-    if not _advancing_grant(store, writer_id):
+    if not _granted_flag(store, writer_id, "advancing"):
         return _CORRECTION_READY
     held = current_verdict(store, checkpoint_id)
     return "accepted" if held is not None and held["disposition"] == "accepted" else "review-ready"
@@ -3792,6 +3808,9 @@ def record_verdict(store, *, attachment_id, disposition, profile, port):
                 "review_fence_digest": digest(review_fence)}
     signature = manager_signature("review-line.verdict", operands)
     operation_id = "review-line.verdict:" + attachment_id
+    # 084D1: AN INTERMEDIATE CHECKPOINT IS NEVER DELIVERED. Its accepted verdict is recorded (the next producer follows
+    # it) and grants no integration eligibility, so nothing can integrate or read READY on it.
+    eligible = disposition == "accepted" and not intermediate_checkpoint(store, checkpoint["checkpoint_id"])
     found, result = store.replay(operation_id, signature,
                                  kind="review-line.verdict")
     if found:
@@ -3837,7 +3856,7 @@ def record_verdict(store, *, attachment_id, disposition, profile, port):
                       "correction-ready", "rejected": "rejected"}[disposition]
         connection.execute("UPDATE review_lines SET state = ? WHERE line_id = ?",
                            (next_state, line["line_id"]))
-        if disposition == "accepted":
+        if eligible:
             connection.execute(
                 "INSERT INTO integration_eligibility (checkpoint_id, line_id, "
                 "verdict_id, eligible_at) VALUES (?, ?, ?, ?)",

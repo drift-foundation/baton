@@ -106,18 +106,21 @@ def _reviewer_ceased(control, attempt_id):
 
 
 def _design_input(jobs, control, rows, stage, line=None):
+    """The pinned input of a retry of the review an owner approval follows (`design_approval.retried_pair`): the
+    current checkpoint of the producer it judges."""
     from baton_v12.job_manager import design_approval
     from baton_v12.worker_manager import review_cycles
     if design_approval.continuation(jobs, stage['job_id']) is not None:
-        owner.refuse('this Job design has already been approved')
-    design = next(row for row in rows if row['kind'] == 'design')
+        owner.refuse(f"this Job's {stage['kind']} has already been approved")
+    designing, _ = design_approval.retried_pair(jobs, stage['job_id'])
+    design = next(row for row in rows if row['kind'] == designing)
     producer = episodes.live_of(jobs, design['stage_id'])
     if producer is None:
-        owner.refuse('design-review requires a current design producer')
+        owner.refuse(f"{stage['kind']} requires a current {designing} producer")
     failed = episodes.live_of(jobs, stage['stage_id'])
     failed_id = failed['attempt_id'] if failed else None
     if not failed_id or not _reviewer_ceased(control, failed_id):
-        owner.refuse('design-review retry requires the selected reviewer ended before launch or settled after interruption')
+        owner.refuse(f"{stage['kind']} retry requires the selected reviewer ended before launch or settled after interruption")
     if line is None:
         line = custody.inspect(control, line_id=owner.selected_line(jobs, stage['job_id'], stage['work_id']), failed_review=failed_id, authority_uuid=jobs.authority_uuid,
                                work_id=stage['work_id'], attempt_ids=[producer['attempt_id']])
@@ -125,7 +128,7 @@ def _design_input(jobs, control, rows, stage, line=None):
     checkpoint = review_cycles.checkpoint_of(control, line['current_checkpoint_id'])
     writer = review_cycles.writer_of(control, checkpoint['writer_id'])
     if checkpoint['state'] != 'frozen' or writer['runtime_attempt_id'] != producer['attempt_id']:
-        owner.refuse('design-review checkpoint differs from the current design producer')
+        owner.refuse(f"{stage['kind']} checkpoint differs from the current {designing} producer")
     return dict(checkpoint_id=checkpoint['checkpoint_id'], producer=producer['attempt_id'])
 
 
@@ -147,6 +150,15 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
         if len(matches) != 1:
             owner.refuse('Start requires one unambiguous declared phase')
         stage = matches[0]
+        # 084E1: the pair an owner approval follows (design-code/2's design and design review), by the frozen lookup.
+        from baton_v12.job_manager import design_approval
+        designing, approval_review = design_approval.retried_pair(jobs, job_id)
+        # 084E1 (review r2 C-a): what the phase IS, by its frozen record (`owner.recovered_producer`): a producer, a
+        # review, and the producer it writes or judges -- never a stage key.
+        from baton_v12.job_manager import stage_roles
+        frozen, writing = owner.recovered_producer(jobs, job_id, stage['kind'])
+        producing = frozen is not None and stage_roles.is_producer(frozen)
+        reviewing = frozen is not None and stage_roles.is_review(frozen)
         work = authority.project_work(stage['work_id'])
         if not authority.holds_capability(actor['participant'], 'start-phase', scope=work['scope']):
             owner.refuse("the installed owner needs the start-phase capability in this Job's scope")
@@ -178,23 +190,23 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
             _settle_prior(configuration, jobs, control, rows, stage)
             custody.prove_assignment(control, authority.assignment_of(stage['work_id']))
             live = [owner.current_episode(jobs, row['stage_id']) for row in rows]
-            failed = owner.current_episode(jobs, stage['stage_id']) if stage['kind'] == 'design-review' else None
+            failed = owner.current_episode(jobs, stage['stage_id']) if stage['kind'] == approval_review else None
             line = custody.inspect(control, line_id=owner.selected_line(jobs, stage['job_id'], stage['work_id']), failed_review=failed['attempt_id'] if failed else None, authority_uuid=selected['authority_uuid'], work_id=stage['work_id'],
                                    attempt_ids=[one['attempt_id'] for one in live if one])
             from baton_v12.worker_manager import implementation_recovery, frozen_output_of
             recovered = implementation_recovery.current(control, line) if line is not None else None
             if recovered is not None:
                 failed = frozen_output_of(control, recovered['attempt_id'])
-                if stage['kind'] != 'implementation' or failed is None or failed['disposition'] != 'unable':
+                if not producing or failed is None or failed['disposition'] != 'unable':
                     owner.refuse(f"the recovered input already belongs to its selected implementation successor "
                                  f"{recovered['attempt_id']} on Run {recovered['job_id']}, so no further Start resumes this line"
                                  + implementation_recovery.next_action(recovered, instance=selector_path))
             candidate, evidence = _inputs(candidate, evidence, line)
             profile = stage_execution._profile_of(configuration, None)
-            if candidate is not None and stage['kind'] == 'design':
-                owner.refuse('design Start resumes the retained draft against the original brief; it takes no candidate')
+            if candidate is not None and stage['kind'] == designing:
+                owner.refuse(f"{designing} Start resumes the retained draft against the original brief; it takes no candidate")
             if line is not None:
-                if line['state'] == 'writing' and stage['kind'] not in ('implementation', 'design'):
+                if line['state'] == 'writing' and not producing:
                     owner.refuse('review requires a published checkpoint; resume the retained writer phase first')
                 if candidate is not None:
                     from baton_v12.worker_manager import attempts, review_cycles
@@ -207,13 +219,13 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
                         owner.refuse('candidate belongs to another development line')
             if provider is not None:
                 manual_direction.provider_workers(jobs, stage, provider)
-            if stage['kind'] == 'review' and not manual_direction.adopting(candidate):
+            if reviewing and not manual_direction.adopting(candidate):
                 custody.reviewable(control, line)
             if manual_direction.adopting(candidate):
-                if stage['kind'] != 'review' or not body or not body.strip():
+                if not reviewing or not body or not body.strip():
                     owner.refuse('adoption needs review and a nonblank owner reason')
                 manual_direction.verification(candidate, evidence, actor=actor)
-            design_input = _design_input(jobs, control, rows, stage, line) if stage['kind'] == 'design-review' else None
+            design_input = _design_input(jobs, control, rows, stage, line) if stage['kind'] == approval_review else None
             selection = owner.request(jobs, authority, job_id, phase, operation_id=operation_id, actor=actor,
                                       body=body, candidate=candidate, evidence=evidence, provider=provider, design_input=design_input)
         try:
@@ -225,12 +237,12 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
             job_control.refuse_closed(jobs._connection, job_id, 'owner Start', now=jobs._now(), stage_id=stage['stage_id'])
             if job_integration.receipt_of(jobs, job_id) or job_integration.declined_of(jobs, job_id):
                 owner.refuse('Start cannot replace a final owner integration disposition')
-            if stage['kind'] == 'design-review' and _design_input(jobs, control, rows, stage) != selection['design_input']:
-                owner.refuse('design checkpoint changed before design-review retry')
+            if stage['kind'] == approval_review and _design_input(jobs, control, rows, stage) != selection['design_input']:
+                owner.refuse(f"the {designing} checkpoint changed before the {approval_review} retry")
             from baton_v12.job_manager.store import job_signature
             if jobs.operation_record(operation + ':observation') is None:
                 observed = authority.project_work(stage['work_id'])
-                observed_line = custody.inspect(control, line_id=owner.selected_line(jobs, stage['job_id'], stage['work_id']), failed_review=selection['prior'][stage['stage_id']]['attempt_id'] if stage['kind'] == 'design-review' else None, authority_uuid=selected['authority_uuid'], work_id=stage['work_id'],
+                observed_line = custody.inspect(control, line_id=owner.selected_line(jobs, stage['job_id'], stage['work_id']), failed_review=selection['prior'][stage['stage_id']]['attempt_id'] if stage['kind'] == approval_review else None, authority_uuid=selected['authority_uuid'], work_id=stage['work_id'],
                                                 attempt_ids=[one['attempt_id'] for one in selection['prior'].values() if one])
                 jobs.transact(operation + ':observation', 'owner.start-observation',
                               job_signature('owner.start-observation', {'operation': operation}),
@@ -246,24 +258,23 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
             # claim route of its own stage, never an endpoint alias.
             # 084L (owner Round 12): the workers THE ONE ELIGIBILITY (`scheduler.eligible`) admits to this phase, from
             # the whole Run under its pins (`scheduler.run_bindings`); a configured role restricts nothing.
-            from baton_v12.job_manager import cost_tier, stage_roles
+            from baton_v12.job_manager import cost_tier
             eligible, _ = scheduler.eligible_among(configuration['workers'], stage_roles.job_stages(jobs, stage['job_id']),
                                                    scheduler.stage_record(jobs, stage),
                                                    bound=scheduler.run_bindings(jobs, stage['job_id']),
                                                    context=cost_tier.eligibility_context(jobs, stage))
-            writing = 'design' if stage['kind'] == 'design' else 'implementation'
-            producer = next(row for row in rows if row['kind'] == writing)
+            producer = next(row for row in rows if writing is not None and row['kind'] == writing['key'])
             prior = episodes.episodes_of(jobs, producer['stage_id'])
             routes = {claim['work_route'] for one in prior for claim in claimed_offers_for(control, one['attempt_id'])}
-            if stage['kind'] == 'design-review':
+            if stage['kind'] == approval_review:
                 failed = selection['prior'][stage['stage_id']]['attempt_id']
                 routes = {claim['work_route'] for claim in claimed_offers_for(control, failed)}
-            elif stage['kind'] == 'review':
+            elif reviewing:
                 # 084L3 (owner Round 12): the outgoing review route every worker that may produce hands on to when it
                 # produces (`single_worker.lane_given`), whatever its configured role.
                 routes = {single_worker.lane_given(one['deployment'], scheduler.PRODUCER_LANE)['review_route']
                           for one in scheduler.stage_workers(configuration['workers'])}
-            if not routes and stage['kind'] in ('implementation', 'design'):
+            if not routes and producing:
                 routes = {work['route']}
             if len(routes) != 1:
                 owner.refuse('the selected phase has no unambiguous configured route')
@@ -294,7 +305,7 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
             from baton_v12.worker_manager import implementation_recovery
             if isinstance(error, implementation_recovery.RecoveryRefusal):
                 error = error.at_instance(selector_path)
-            elif stage['kind'] == 'implementation' and isinstance(error, (ContractRefusal, ProfileRefusal)) and not any(word in str(error) for word in ('manager ', 'baton-v12-stack ')):
+            elif producing and isinstance(error, (ContractRefusal, ProfileRefusal)) and not any(word in str(error) for word in ('manager ', 'baton-v12-stack ')):
                 message = str(error) + implementation_recovery.next_action(selection, instance=selector_path)
                 error = (ContractRefusal(error.category, error.code, message) if isinstance(error, ContractRefusal)
                          else ProfileRefusal(message))

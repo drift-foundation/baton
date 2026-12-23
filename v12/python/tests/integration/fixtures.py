@@ -24,12 +24,16 @@ def submitted_stages(case, rows):
     retained template resolution. The real frozen stage lookup
     (`stage_roles.job_stages`) then reads the Job exactly as it reads a Job
     admitted from no template: each submitted key with the dependencies it was
-    submitted with (084C4, review r1 K)."""
-    from baton_v12.job_manager import stage_roles, submission
+    submitted with (084C4, review r1 K). 09I: and it is no publication
+    recovery (LABELLED FAKE: these Job stores hold no admission lineage), so
+    the 084B2e original-review read `job_stages` makes answers None."""
+    from baton_v12.job_manager import publication_recovery, stage_roles, submission
     def submitted(store, job_id):
         return [dict(one, depends_on=json.loads(one["depends_on"]))
                 for one in rows()]
     for owner, name, value in ((stage_roles, "origin_job",
+                                lambda store, job_id: None),
+                               (publication_recovery, "original_review",
                                 lambda store, job_id: None),
                                (submission, "submitted_stages", submitted)):
         patcher = mock.patch.object(owner, name, value)

@@ -758,7 +758,8 @@ class OwnerPhaseStart(native.HandoffJobCase):
                 mock.patch.object(composition, '_recovered', return_value=None), \
                 mock.patch.object(stage_execution.review_driver, 'prepare_implementation', side_effect=stale.exception):
             with self.assertRaises(ContractRefusal) as preparation:
-                composition._prepare(dict(job_id=self.JOB_ID, attempt_id='another-attempt'))
+                # 09H: a stage row carries its key (084D1 `_writer_flags` reads its frozen record by it).
+                composition._prepare(dict(job_id=self.JOB_ID, kind='implementation', attempt_id='another-attempt'))
         self.ops.close()
         self.assertIn('belongs to another successor', preparation.exception.message)
         self.assertIn(selected['attempt_id'], preparation.exception.message)
@@ -2961,7 +2962,6 @@ class DesignReviewRecovery(design_fixture.DedicatedDesignCase):
         self.held = held
         self.actor = dict(authority_uuid=self.a.authority_uuid, participant=native.OWNER,
                           principal=self.a.principal_of(native.OWNER), uid=os.getuid())
-        self.assignment = dict(statement='Implement the approved design.', scope={'work': ['harness.py'], 'tests': []}, verification=['python3', 'harness.py'])
         self.assertEqual(self.approve()['design']['checkpoint_id'], checkpoint)
 
 
@@ -2988,9 +2988,11 @@ class FailedCodeRecovery(design_fixture.DesignApprovalCase):
     def failed_review_inputs(self):
         from baton_v12.job_manager import owner_phase_start, design_approval
         from tools import owner_phase_start as cli
+        # 084E1: the approval binds the Job's own verification and scope, so the Job is created with the verification
+        # its code fails and a test scope.
+        self.selection_args = ['--verification', 'python3', '--verification', 'harness.py', '--test-scope', 'tests']
         held = self.reviewed_design()
         self.assertEqual(len(self.created_configuration['workers']), 9)
-        self.assignment['verification'] = ['python3', 'harness.py']
         receipt = self.approve()
         self.resumed(held)
         self.assertEqual(self.turn(held.control, 'implementation', held.resumed, held.resumed_roots,
@@ -3147,10 +3149,11 @@ class FailedCodeRecovery(design_fixture.DesignApprovalCase):
         from baton_v12.worker_manager import attempts, review_cycles
         from tools import stopped_settlement, stack_command
         from contextlib import redirect_stdout
+        # 084E1: the approval binds the Job's own verification, so the Job is created with the one its code fails.
+        self.selection_args = ['--verification', 'python3', '--verification', 'harness.py']
         held = self.reviewed_design()
         self.assertEqual(len(self.created_configuration['workers']), 9)
         self.assertEqual(len({w['deployment']['principal'] for w in self.created_configuration['workers']}), 9)
-        self.assignment['verification'] = ['python3', 'harness.py']
         receipt = self.approve()
         self.resumed(held)
         producer = held.resumed
@@ -3200,7 +3203,8 @@ class FailedCodeRecovery(design_fixture.DesignApprovalCase):
         self.assertEqual((fixed['participant'], fixed['principal']), (producer_assignment['participant'], producer_assignment['principal']))
         self.assertEqual(self.turn(held.control, 'implementation', new, self.mounted(held.composed, 'implementation', new),
             edits={'harness.py': "print('corrected approved code')\n"}), 0)
-        self.assertTrue(any('Implement the approved design.' in prompt for prompt in self.prompts))
+        # 084E1: the continued stage's worker receives the owner approval receipt after its task.
+        self.assertTrue(any('Owner approval: the owner approved stage' in prompt for prompt in self.prompts))
         self.drive(held.job, held.composed, 'review', 'waiting')
         reviewed = episodes.live_of(held.job, self.job_id + '/review')['attempt_id']
         reviewer = attempts.assignment_of(held.control, reviewed)

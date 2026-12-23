@@ -69,7 +69,7 @@ from baton_v12.integration.git_profile import GitIntegrationProfile
 from baton_v12.job_manager import (admission_drain, cancellation, ending, execution_limits,
                                    failure_analysis,
                                    native_handoffs, review_driver,
-                                   role_capability, role_contract, scheduler, stage_roles)
+                                   scheduler, stage_roles)
 from baton_v12.job_manager.delegation import INTEGRATION_OBSERVATION_SCHEMA
 from baton_v12.job_manager.scheduler import allocation_of
 from baton_v12.job_manager.submission import job_of
@@ -2103,9 +2103,7 @@ class StageComposition:
         # selection it runs and whether its checkpoint delivers. The task and the Job input identity are unchanged.
         # 084T: THE SELECTION THIS ASSIGNMENT RUNS, from the tier map its reservation read
         # (`cost_tier.assigned_selection`); the worker's own composed selection only when none was applied.
-        from baton_v12.job_manager import cost_tier
-        selection = (cost_tier.assigned_selection(jobs, stage.get("attempt_id"))
-                     or ((self.given or {}).get("provider_contract") or {}).get("selection"))
+        selection = assignment_selection(jobs, stage.get("attempt_id"), self.given)
         document = native_handoffs.assignment_context(
             jobs, control, deployment.authority, role=self.role,
             job_id=job_id, stage_id=stage["stage_id"], stage_key=stage.get("kind"),
@@ -2236,7 +2234,7 @@ class StageComposition:
                     generation=generation, worker_id=self.worker_id,
                     profile=deployment.profile,
                     based_checkpoint_id=line["current_checkpoint_id"],
-                    preparing=preparing)
+                    preparing=preparing, **self._writer_flags(stage, line))
             except implementation_recovery.RecoveryRefusal as error:
                 # The installed layout is owned by this composition; custody
                 # must not guess a selector from its store's filesystem path.
@@ -2256,6 +2254,24 @@ class StageComposition:
         held = dict(prepared, generation=generation)
         self._prepared[attempt_id] = held
         return held
+
+    def _writer_flags(self, stage, line):
+        """084D1 (DESIGN "Execution"): the producer facts this writer's grant states (`review_cycles.grant_writer`),
+        read from the Job's frozen records and never a key. `advancing`: it is the NEXT PRODUCER after an earlier one's
+        checkpoint -- an earlier producer comes before it and its line holds a checkpoint no correction is based on (a
+        `correction-ready` line is a correction round, or a design its owner continued, and is admitted as before;
+        whether the checkpoint may be followed is the grant's own rule). `intermediate`: it is not the delivering
+        producer, so its accepted checkpoint is never integration-eligible. A row naming no Job states neither."""
+        if not stage.get("job_id"):
+            return {}
+        from baton_v12.job_manager import scheduler, stage_roles
+        jobs = self.deployment.jobs
+        record = scheduler.stage_record(jobs, stage)
+        if not stage_roles.is_producer(record):
+            return {}
+        following = line["current_checkpoint_id"] is not None and line["state"] != review_cycles._CORRECTION_READY
+        return {"advancing": following and record["key"] in scheduler.stage_keys(jobs, stage["job_id"], stage_roles.is_producer)[1:],
+                "intermediate": not scheduler.delivers(jobs, stage)}
 
     def _published_checkpoint_line(self, stage):
         """W385695 R1: the line holding a PUBLICATION recovery's candidate,
@@ -2720,14 +2736,20 @@ class StageComposition:
         `published_proposal`'s historical committed publication, which neither
         republishes nor requires the original base to still be canonical.
         """
-        if stage.get("kind") not in ("review", "design-review") \
-                or answered.get("outcome") != "accepted":
-            return answered
         deployment = self.deployment
+        # 084B2d: a REVIEW stage by its frozen record (`scheduler.stage_record`), never its key's spelling.
+        if answered.get("outcome") != "accepted" \
+                or not stage_roles.is_review(scheduler.stage_record(getattr(deployment, "jobs", None), stage)):
+            return answered
         if not deployment.reconciles() and not _prepares(deployment.given):
             # A deployment that never reconciles keeps its accepted behaviour
             # exactly: the direct path issues these at admission as it always
             # has, and nothing here runs.
+            return answered
+        if answered.get("checkpoint_id") is not None \
+                and review_cycles.intermediate_checkpoint(deployment.control, answered["checkpoint_id"]):
+            # 084D1 (review r2, C-a): AN INTERMEDIATE CHECKPOINT IS NEVER DELIVERED, so its accepted review owes no
+            # source receipts and holds no integration checkpoint to compare; the delivery review's check is unchanged.
             return answered
         job_id = _bound_id(deployment, stage, None)
         line = (deployment.line() if job_id is None
@@ -3008,20 +3030,11 @@ class StageComposition:
         existing per-worker operand is the source, so a deployment that named a
         second one would be keeping two accounts of one configured fact.
         """
-        deployment = self.deployment
         attempt_id = answered["attempt_id"]
         fence = self._fence_operation(answered)
         if fence is None:
             return None
-        from baton_v12.job_manager import design_approval
-        design_review = (self.role == "review" and answered.get("outcome") == "accepted"
-                         and design_approval.selected(deployment.jobs, stage["job_id"])
-                         and design_approval.continuation(deployment.jobs, stage["job_id"]) is None)
         target = self._next_route(worker, answered, stage)
-        if design_review:
-            checkpoint = review_cycles.checkpoint_of(deployment.control, answered["checkpoint_id"])
-            writer = review_cycles.writer_of(deployment.control, checkpoint["writer_id"])
-            target = self._claim_route(writer["runtime_attempt_id"])
         return worker.handoff(
             expect=assignment, attempt_id=attempt_id,
             fence_operation_id=fence,
@@ -3072,15 +3085,25 @@ class StageComposition:
         # `awaiting-answer`, which owes no admission and no claim, so moving
         # the route makes nothing eligible and leaves the Work where a later
         # authorized continuation would find it.
+        #
+        # 084D1 (review r1, C-a): AN ACCEPTED REVIEW THAT IS NOT THE DELIVERY ONE IS NOT FORWARD EITHER. The checkpoint it
+        # accepted is intermediate (its writer's grant says so) and never integration-eligible, so the Work goes back to
+        # that producer's claim route for the next producer to follow it, exactly as an accepted design awaiting its
+        # owner's approval does. The delivery review's accepted answer is the one forward move.
         if answered.get("outcome") == "managed-verification-failed":
             return self._claim_route(answered["attempt_id"])
-        if answered.get("outcome") not in (
+        control = self.deployment.control
+        if answered.get("outcome") == "accepted":
+            from baton_v12.job_manager import design_approval
+            jobs = self.deployment.jobs
+            if self.role != "review" or not (review_cycles.intermediate_checkpoint(control, answered["checkpoint_id"]) or (
+                    design_approval.selected(jobs, stage["job_id"]) and design_approval.continuation(jobs, stage["job_id"]) is None)):
+                return worker._given_for(stage)["review_route"]
+        elif answered.get("outcome") not in (
                 "correction", native_handoffs.ANSWERED_OUTCOME,
                 native_handoffs.ESCALATED_OUTCOME):
             return worker._given_for(stage)["review_route"]
-        control = self.deployment.control
-        checkpoint = review_cycles.checkpoint_of(control,
-                                                 answered["checkpoint_id"])
+        checkpoint = review_cycles.checkpoint_of(control, answered["checkpoint_id"])
         writer = review_cycles.writer_of(control, checkpoint["writer_id"])
         return self._claim_route(writer["runtime_attempt_id"])
 
@@ -5013,7 +5036,8 @@ class Integration:
         This reader uses existing handles; opening a separate status process
         remains the independently allocated read-only opener work.
         """
-        if stage.get("kind") != "integration":
+        # 084B2d: the integration OPERATION (`scheduler.integration_operation`), not a team's producer keyed so.
+        if not scheduler.integration_operation(getattr(self.deployment, "jobs", None), stage):
             return None
         deployment = self.deployment
         row = attempt_runtime_of(deployment.control, stage["attempt_id"])
@@ -5679,8 +5703,10 @@ class StageDeployment:
             if retained is not None:
                 from baton_v12.job_manager import job_control, episodes, submission
                 ancestors = job_control.run_lineage_in(self.jobs._connection, job_id)[1:]
+                # 084B2d: the lineage's PRODUCERS by their frozen records, never their keys' spelling.
                 producers = {episode['attempt_id'] for prior in ancestors for stage in submission.stages_of(self.jobs, prior)
-                             if stage['kind'] in ('implementation', 'design') for episode in episodes.episodes_of(self.jobs, stage['stage_id'])}
+                             if stage_roles.is_producer(scheduler.stage_record(self.jobs, dict(stage, job_id=prior)))
+                             for episode in episodes.episodes_of(self.jobs, stage['stage_id'])}
                 if retained['producing_attempt'] not in producers:
                     _refuse('retained input producer is outside the replacement lineage')
                 from baton_v12.worker_manager import attempts
@@ -5726,7 +5752,7 @@ class StageDeployment:
                 try:
                     self.profile.validate(prior_line['line_path'], evidence)
                 except checkpoint_profiles.ProfileRefusal as refused:
-                    phase = next(one['kind'] for one in submission.stages_of(self.jobs, job_id) if one['kind'] in ('implementation', 'design'))
+                    phase = next(one['key'] for one in stage_roles.job_stages(self.jobs, job_id) if stage_roles.is_producer(one))
                     _refuse(f"retained replacement input checkpoint no longer verifies ({refused}); once its reference "
                             f"is restored, retry with `run start-phase {job_id} --instance <instance.json> "
                             f"--phase {phase} --request-id <new-uuid> --body <answer>`")
@@ -6748,9 +6774,9 @@ class StageDeployment:
         is never admissible on that candidate: the hold closes it in the same
         projection that would otherwise have queued it.
         """
-        if stage.get("kind") != "implementation" or not stage.get("job_id") \
-                or answered.get("outcome") is not None \
-                or answered.get("checkpoint_id") is None:
+        if not stage.get("job_id") or answered.get("outcome") is not None \
+                or answered.get("checkpoint_id") is None \
+                or not stage_roles.is_producer(scheduler.stage_record(self.jobs, stage)):
             return None
         from baton_v12.job_manager import correction_hold
         return correction_hold.hold_identical(
@@ -7190,12 +7216,22 @@ class StageExecution:
         # Publish its frozen phase context before that command, even when
         # preparation, launch and dispatch happen in one serving tick.
         self._inbox_tick()
+        if self.deployment is not None and stage.get('job_id') and not self._integration(stage):
+            # 084D1: THE APPROVAL FENCE HOLDS EVERY STAGE'S DISPATCH, not only a gated producer's: whatever stage
+            # follows an approval (a producer, a review) runs only the assignment the owner approved.
+            from baton_v12.job_manager import design_approval
+            design_approval.authorize_launch(self.deployment.jobs, stage, selection=self._running(stage))
         self._verification_preflight(stage, job)
         return self.pooled.dispatch(stage, job)
 
     def _verification_preflight(self, stage, job):
+        """The managed verifier's preflight, for the Job's DELIVERING producer only (084D1, `scheduler.delivers`):
+        an intermediate producer's checkpoint takes no verification gate, so its ending carries no gate evidence and
+        `private_verifier.require_candidate` accepts it as it stands. Decided by the Job's frozen records, never the
+        stage's key."""
         import time
-        if self.deployment is None or stage.get('kind') != 'implementation':
+        from baton_v12.job_manager import scheduler
+        if self.deployment is None or not scheduler.delivers(self.deployment.jobs, stage):
             return
         from baton_v12.job_manager import verification_profiles, design_approval
         from baton_v12.worker_manager import private_verifier
@@ -7205,7 +7241,6 @@ class StageExecution:
         service = self.deployment.private_verifier
         if service is None:
             private_verifier.refuse('Verifier setup error: profile-unavailable; configure the selected verifier service', 'precondition')
-        design_approval.authorize_launch(self.deployment.jobs, stage)
         started = time.monotonic()
         wanted = service.custody.prepare_base(stage, job, profile)
         replayed = service._read(wanted, 'request') is not None
@@ -7215,7 +7250,7 @@ class StageExecution:
         current = service.custody.prepare_base(stage, job, profile)
         if current != wanted or ready['request_digest'] != digest(current):
             private_verifier.refuse('preflight readiness is stale', 'digest')
-        design_approval.authorize_launch(self.deployment.jobs, stage)
+        design_approval.authorize_launch(self.deployment.jobs, stage, selection=self._running(stage))
         service.authorize_coding(current, ready)
         if service._read(wanted, 'startup-observation') is None:
             service._write(wanted, 'startup-observation', {'schema': 'baton.verifier-startup/1',
@@ -7510,7 +7545,7 @@ class StageExecution:
             return None
         from baton_v12.job_manager import episodes, submission
         for stage in submission.stage_rows(self.pooled.store):
-            if stage["stage_id"] == allocation["stage_id"] and stage.get("kind") == "integration":
+            if stage["stage_id"] == allocation["stage_id"] and scheduler.integration_operation(self.pooled.store, stage):
                 live = episodes.live_of(self.pooled.store, stage["stage_id"])
                 if live is not None and live["attempt_id"] == allocation["assignment_id"]:
                     return episodes.attempting(stage, live)
@@ -7537,7 +7572,7 @@ class StageExecution:
         answer or refusal is unchanged.
         """
         try:
-            if stage.get("kind") == "integration" and self.integrator is not None and self.deployment is not None \
+            if self.integrator is not None and self.deployment is not None and self._integration(stage) \
                     and not _prepares(self.deployment.given):
                 enforcement = self.integrator.enforce_temp_space(stage)
                 try:
@@ -7555,7 +7590,7 @@ class StageExecution:
                 return answer
             return self.pooled.refresh_runtime(stage)
         finally:
-            if stage.get("kind") == "integration" and self.integrator is not None:
+            if self.integrator is not None and self._integration(stage):
                 self.integrator.fence_failed(stage)
 
     def _name_this_instance(self, refused):
@@ -7696,10 +7731,11 @@ class StageExecution:
         # in the review lane -- so a destroyed design runtime left its worker
         # reserved forever. The scheduler's lane table is the one routing
         # answer, and the durable stages row keeps the kind check exact.
+        # 084B2d (r1 3): the lane read from the stage's FROZEN record (`scheduler.stage_lane`), never its key's spelling.
         declared = None if recorded is None else self._declared_kind(recorded["stage_id"])
         if (recorded is None or any(stage[key] != recorded[key] for key in ("stage_id", "episode"))
                 or stage["kind"] != declared
-                or scheduler.lane_of(stage["kind"]) != recorded["lane"]):
+                or scheduler.stage_lane(self.pooled.store, stage) != recorded["lane"]):
             _refuse("Start settlement differs from the exact allocation", category="refused", code="precondition")
         if recorded["allocation_state"] == "recovery-required":
             _refuse("Start cannot release a recovery-required provider allocation", category="refused", code="precondition")
@@ -7863,13 +7899,25 @@ class StageExecution:
     def observe(self, stage):
         return dict(self.pooled.observe(stage), integration=self.integrator.observe(stage))
 
+    def _running(self, stage):
+        """084E1: what this attempt runs (`assignment_selection` of its allocated worker's deployment), asked only
+        when its launch is an approved continuation's."""
+        return lambda: assignment_selection(self.deployment.jobs, stage["attempt_id"],
+                                            self.deployment.worker_for(stage)["deployment"])
+
+    def _integration(self, stage):
+        """084D1 (review r1, C-c): whether STAGE is the integration OPERATION (`scheduler.integration_operation`), not a
+        team's producer keyed `integration`. Without a deployment there are no frozen records, and the key answers."""
+        from baton_v12.job_manager import scheduler
+        return scheduler.integration_operation(getattr(self.deployment, "jobs", None), stage)
+
     def launch(self, stage, job):
         """Drive one claimed stage into its own accepted composition."""
-        if stage.get("kind") == "integration":
+        if self._integration(stage):
             return self.integrator.run(stage, job)
         from baton_v12.job_manager import design_approval
         if self.deployment is not None:
-            design_approval.authorize_launch(self.deployment.jobs, stage)
+            design_approval.authorize_launch(self.deployment.jobs, stage, selection=self._running(stage))
         return self.pooled.launch(stage, job)
 
     def conclude(self, stage, job):
@@ -7882,9 +7930,12 @@ class StageExecution:
         accepted one. The integration kind has no exchange to answer with, so
         its progress is the same re-enterable admission the launch performed.
         """
-        if stage.get("kind") == "integration":
+        if self._integration(stage):
             return self.integrator.run(stage, job)
-        if self.deployment is not None and stage.get("kind") == "implementation" and stage.get("job_id"):
+        # 084B2d: a producer's or a review's cancelled attempt by its frozen record, never its key's spelling.
+        record = (scheduler.stage_record(self.deployment.jobs, stage)
+                  if self.deployment is not None and stage.get("job_id") else None)
+        if record is not None and stage_roles.is_producer(record):
             from baton_v12.job_manager import cancellation
             from baton_v12.worker_manager import intake, model_attribution
             jobs, control = self.deployment.jobs, self.deployment.control
@@ -7909,7 +7960,7 @@ class StageExecution:
                 released = self.release_settled_assignment(allocation["worker_id"], runtime["assignment"], "cancel-held-unable:" + stage["attempt_id"])
                 scheduler.confirm_settlement(jobs, stage["attempt_id"], runtime["assignment"], released)
                 scheduler.release_settled(jobs, stage["attempt_id"], "cleanup-retained")
-        if self.deployment is not None and stage.get("kind") in ("review", "design-review") and stage.get("job_id"):
+        if record is not None and stage_roles.is_review(record):
             from baton_v12.job_manager import cancellation
             jobs, control = self.deployment.jobs, self.deployment.control
             fence = cancellation.fence_of(jobs, stage["job_id"])
@@ -8544,7 +8595,7 @@ def _producer_of(given, binding):
             f"configure", category="refused", code="precondition")
 
 
-def _with_job_task(held, binding, job_task, cap=None):
+def _with_job_task(held, binding, job_task, cap=None, outputs=None):
     """One held deployment, serving this Job's own task if it has one.
 
     `job_task` is the answer `single_worker.job_task_reader` gives for this
@@ -8578,13 +8629,15 @@ def _with_job_task(held, binding, job_task, cap=None):
     deployment does not bind. The binding answers where a Job's line, base
     and target come from; it does not answer whether the Job exists.
     """
-    if job_task is None:
-        return held
     from tools import job_task as composer
+    if job_task is None:
+        # 084B2d: a Job delivered the installed task is still served the Run's own outputs.
+        return composer.serving_outputs(held, outputs)
 
     # 07V: `cap` is this Job's own candidate cap (`job_task_reader(...).
-    # candidate_cap`), None for its template's own.
-    manifest = composer.manifest_for(held["input_manifest"], job_task, cap)
+    # candidate_cap`), None for its template's own. 084B2d: `outputs` the
+    # Run's own frozen outputs (`stage_roles.declared_outputs`), None for none.
+    manifest = composer.manifest_for(held["input_manifest"], job_task, cap, outputs)
     return dict(held, input_manifest=manifest,
                 task_bytes=composer.delivered_bytes(job_task))
 
@@ -8690,7 +8743,7 @@ def publication_input_identity(given, binding, job_task=None):
     return None
 
 
-def _served_deployment(given, worker, binding, job_task=None, policy_digest=None, cap=None):
+def _served_deployment(given, worker, binding, job_task=None, policy_digest=None, cap=None, outputs=None):
     """The held deployment this worker actually serves THIS Job's stage under.
 
     W130216 review [P1]. THE INTEGRATION ROLE IS THE ONE THAT CANNOT BE
@@ -8745,10 +8798,12 @@ def _served_deployment(given, worker, binding, job_task=None, policy_digest=None
     # submitted by hand, created before the relation existed, or created
     # against a deployment that composes none -- and its delivery is the
     # installed one exactly as before.
-    # 07V: this Job's candidate cap, as the worker's role is served it.
+    # 07V: this Job's candidate cap, as the worker's role is served it. 084B2d: and THE RUN'S OWN OUTPUTS (OUTPUTS,
+    # its frozen declaration), by the same rule: the stage supplies what is written, whatever the worker declares.
     from tools import job_task as composer
     held = _on_created_work(given, _with_job_task(
-        held, binding, job_task, composer.served_cap(worker["role"], cap)), binding)
+        held, binding, job_task, composer.served_cap(worker["role"], cap),
+        composer.served_cap(worker["role"], outputs)), binding)
     if worker["role"] == PUBLICATION_ROLE and binding["job_id"] is not None:
         # W385695 / REC-9 (review 2026-11-23T18-55-03Z R3): THE PUBLICATION
         # ROLE IS THE OTHER ONE THAT IS NOT CONFIGURED PER JOB. It is
@@ -8788,57 +8843,27 @@ def _served_deployment(given, worker, binding, job_task=None, policy_digest=None
         task_bytes=producer["task_bytes"]), binding)
 
 
-def _declared_contract_disagreement(manifest, template_version):
-    """The declared-result-contract pair when the selected template binds one
-    and this worker's declarations are not it, else `None`.
-
-    W385331 (review 2026-11-20T23-15-20Z C1): the compatibility the Job
-    manager proved before creation is checked again here, at selection and at
-    dispatch, through the same owned rule
-    (`role_capability.declared_result_contract`) -- so a worker whose
-    declarations changed since, or a Job whose template a configured lane never
-    declared for, is not handed to an adapter that must then refuse. A
-    baseline template (`/1`, `/2`) or a Job with no created template asks
-    nothing, which keeps every existing deployment's selection exactly as it
-    was.
-    """
-    if template_version is None \
-            or not role_contract.is_handoff_capable(template_version):
-        return None
-    contract = role_contract.contract_for(template_version)
-    # 07V: a manifest served for a Job created with a larger candidate cap
-    # declares that cap (`_with_job_task`), and is held to the contract with it.
-    cap = role_contract.job_candidate_cap(
-        role_contract.candidate_cap(manifest["outputs"]), template_version)
-    try:
-        role_capability.declared_result_contract(
-            contract, manifest["outputs"], what="this configured worker",
-            cap=cap)
-    except ContractRefusal:
-        return (digest(manifest["outputs"]), digest(contract["outputs"]))
-    return None
-
-
-def _disagreements(given, stage, job, binding, template_version=None,
-                   worker_request=None, record=None):
+def _disagreements(given, stage, job, binding, worker_request=None, record=None):
     """Every operand of this deployment that disagrees with this Job and stage.
 
     THESE ARE `single_worker._matches`'S OWN OPERANDS, in its own order, read
     from the held deployment the stage is actually SERVED under rather than
     restated. That provider still holds every one of them after allocation and
     is not weakened; assembly's part is to stop handing it a worker that must
-    then refuse. `template_version` adds the one declared-contract operand a
-    handoff-capable Job carries (W385331 C1).
+    then refuse. 084B2d: a worker's declared outputs are no operand -- the stage
+    supplies them when it is served (`job_task.with_outputs`), so W385331 C1's
+    declared-contract operand is retired.
     """
     from baton_v12.job_manager import profile_choices
     if "eligible_profiles" in stage and profile_choices.matches(stage, given["profile_name"], given["profile_digest"]):
         stage = profile_choices.selected(stage, given)
     manifest = given["input_manifest"]
-    declared = _declared_contract_disagreement(manifest, template_version)
     # 084L (owner Round 12): a configured role restricts nothing, so a TEMPLATE stage's (RECORD, its frozen record)
-    # kind is not compared here -- THE ONE ELIGIBILITY (`scheduler.eligible`) admitted its worker; an operation's is.
-    template = record is not None and (stage_roles.is_producer(record) or stage_roles.is_review(record))
-    named = {"the stage kind": (given["launch_role"], "review" if stage.get("kind") == "design-review" else stage.get("kind")),
+    # kind is not compared here -- THE ONE ELIGIBILITY (`scheduler.eligible`) admitted its worker; an operation's is,
+    # against its record's own lane (`stage_roles.lane`, 084B2d: never a key's spelling).
+    record = record if record is not None else stage_roles.key_stage(stage.get("kind"))
+    template = stage_roles.is_producer(record) or stage_roles.is_review(record)
+    named = {"the stage kind": (given["launch_role"], stage_roles.lane(record)),
              "the Work": (manifest["work_ref"]["work_id"],
                           binding["job_work_id"]),
              "the workload profile": (given["profile_name"],
@@ -8861,8 +8886,6 @@ def _disagreements(given, stage, job, binding, template_version=None,
                                       job["policy_digest"])}
     if template:
         del named["the stage kind"]
-    if declared is not None:
-        named["the declared result contract"] = declared
     if worker_request is not None:
         # 02O: THIS WORKER'S OWN BOUNDS must hold the Job's admitted request
         # for this phase; another worker's larger bounds never apply to it.
@@ -8935,7 +8958,7 @@ def _job_workers(deployment, stage, job=None):
     assigned = scheduler.role_assignment(deployment.jobs, stage["job_id"], stage["kind"])
     if job is None:
         job = job_of(deployment.jobs, stage["job_id"])
-    if stage.get("kind") == PUBLICATION_ROLE:
+    if stage_roles.is_operation(stage.get("kind"), PUBLICATION_ROLE, record):
         # W385695: THE TYPED PUBLICATION EDGE. A recovery Job's row carries
         # the identity its REVIEW stage is served under; its publication stage
         # is held to its own, the reservation's recorded publication input.
@@ -8961,14 +8984,10 @@ def _job_workers(deployment, stage, job=None):
     reader = single_worker.job_task_reader(deployment.jobs)
     return binding, servable_workers(
         given, binding, stage, job, reader(job_id=stage["job_id"]),
-        # THE CREATED TEMPLATE, read from the Job store's own creation
-        # record; `None` for a legacy or hand-submitted Job (W385331 C1).
-        template_version=native_handoffs.template_of(deployment.jobs,
-                                                     stage["job_id"]),
         execution_worker=assigned["worker_id"] if assigned and binding.get("project_source") else None,
         worker_request=_worker_request(deployment.jobs, stage),
         # 07V: the candidate cap this Job was created with.
-        cap=reader.candidate_cap(stage["job_id"]), record=record,
+        cap=reader.candidate_cap(stage["job_id"]), outputs=reader.outputs(stage["job_id"]), record=record,
         records=stage_roles.job_stages(deployment.jobs, stage["job_id"]),
         bound=scheduler.run_bindings(deployment.jobs, stage["job_id"]) if binding.get("project_source") else None,
         # 084L (owner round 4): the Run's tier map, default tier, produced providers and addressed answer.
@@ -8994,14 +9013,15 @@ def _worker_request(jobs, stage):
     for a Job admitted before per-phase resources were recorded (02O)."""
     from baton_v12.job_manager.submission import execution_limits_of
     requested = execution_limits_of(jobs, stage["job_id"])["requested"] or {}
-    kind = "review" if stage.get("kind") == "design-review" else stage.get("kind")
+    # 084B2d: keyed by the stage key; a request written per role answers by the frozen record's role
+    # (`templates._stages`' rule), never a role guessed from the key's spelling.
+    role = scheduler.stage_record(jobs, stage)["role"]
     return (requested.get("worker_resources") or {}).get(stage.get("kind"),
-            (requested.get("worker_resources") or {}).get(kind))
+            (requested.get("worker_resources") or {}).get(role))
 
 
-def servable_workers(given, binding, stage, job, job_task=None,
-                     template_version=None, execution_worker=None,
-                     worker_request=None, cap=None, record=None, records=(), bound=None, context=None):
+def servable_workers(given, binding, stage, job, job_task=None, execution_worker=None,
+                     worker_request=None, cap=None, record=None, records=(), bound=None, context=None, outputs=None):
     """The same rule, from DOCUMENTS alone. W358969.
 
     SPLIT OUT RATHER THAN COPIED, and the split is the point. A caller that
@@ -9017,6 +9037,10 @@ def servable_workers(given, binding, stage, job, job_task=None,
     two facts only a live deployment holds -- which binding a Job has, and the
     Job row itself -- so there is one rule and one refusal, and a caller
     holding the documents gets exactly what the scheduler would get.
+
+    084B2d: EVERY WORKER IS SERVED THE RUN'S OWN OUTPUTS (`job_task.with_outputs`): OUTPUTS, else the declaration of
+    the Run's frozen RECORDS, else of the records the submitted JOB's stages carry (creation's check)
+    (`stage_roles.declared_outputs`) -- never judged by what its own manifest declares.
     """
     # 084T (owner ruling 2026-12-21, no phase is special): a TEMPLATE stage is served by the workers eligible for it
     # (084L: `scheduler.eligible`), whatever its key -- RECORD, its frozen record (read from the Job store), else the one a submitted stage carries
@@ -9029,8 +9053,13 @@ def servable_workers(given, binding, stage, job, job_task=None,
     pin = execution_worker if execution_worker is not None else (
         None if binding.get("project_pool", False) else binding["source_worker_id"])
     from baton_v12.job_manager import cost_tier
-    # 084L3: a caller holding no frozen RECORDS still asks of a Run -- a review's includes the producer it reviews.
-    run = list(records) or ([stage_roles.key_stage("implementation"), record] if stage_roles.is_review(record) else [record])
+    # 084L3: a caller holding no frozen RECORDS still asks of a Run: the records its submitted JOB's stages carry, else
+    # (a raw submission) the stages the record depends on read by their keys (`stage_roles.key_stage`) -- 084B2d:
+    # never a built-in producer substituted by name.
+    run = list(records) or list(stage_roles.carried((job or {}).get("stages") or [], "a submitted Job's stages") or ()) \
+        or [stage_roles.key_stage(one) for one in record["depends_on"]] + [record]
+    if outputs is None:
+        outputs = stage_roles.declared_outputs(run)
     pins = dict(bound or {})
     if execution_worker is not None:
         pins.setdefault(cost_tier.slot(record), execution_worker)
@@ -9060,12 +9089,11 @@ def servable_workers(given, binding, stage, job, job_task=None,
     # the provider from the same derivation, so a worker admitted here is one
     # whose own validator holds the operands this compared.
     served = {one["worker_id"]: _served_deployment(given, one, binding,
-                                                   job_task, job["policy_digest"], cap)
+                                                   job_task, job["policy_digest"], cap, outputs)
               for one in lane}
     compatible = [one for one in lane
                   if not _disagreements(served[one["worker_id"]], stage, job,
-                                        binding, template_version,
-                                        worker_request, record)]
+                                        binding, worker_request, record)]
     # New project-pool Jobs separate input from first execution selection.
     # Explicit pins and ambiguous historical bindings keep their restriction.
     # A settled owner reassignment is authoritative for subsequent execution.
@@ -9076,7 +9104,7 @@ def servable_workers(given, binding, stage, job, job_task=None,
     # reserved and then have no session able to act for it. This constrains
     # eligibility to the actor already configured; it grants no second
     # integrator and no new profile or driver capability.
-    if stage.get("kind") == "integration":
+    if stage_roles.is_operation(stage.get("kind"), "integration", record):
         actor = given["integration_profile"]["integrator_participant"]
         compatible = [one for one in compatible
                       if one["deployment"]["participant"] == actor]
@@ -9087,27 +9115,39 @@ def servable_workers(given, binding, stage, job, job_task=None,
         # Run is cancelled and created anew.
         detail = "; ".join([f"{name}: {why}" for name, why in sorted(reasons.items())] + [
             f"{one['worker_id']}: disagrees on " + ", ".join(sorted(_disagreements(
-                served[one["worker_id"]], stage, job, binding, template_version, worker_request, record)))
+                served[one["worker_id"]], stage, job, binding, worker_request, record)))
             for one in lane])
-        fixes = ([scheduler._reassign_fix(stage.get("kind"), pin)] if execution_worker is not None
-                 else list(scheduler.CORRECTED_RUN_FIXES))
-        _refuse(f"no worker can serve the {stage.get('kind')!r} stage of Job {stage['job_id']!r} under the Run's "
-                f"bindings ({detail}). Fix: " + " or ".join(f"`{fix}`" for fix in fixes),
-                category="refused", code="precondition")
+        _refuse_fixed(f"no worker can serve the {stage.get('kind')!r} stage of Job {stage['job_id']!r} under the "
+                      f"Run's bindings ({detail}).", None if execution_worker is None
+                      else scheduler._reassign_fix(stage.get("kind"), pin))
     if not compatible:
         disagreeing = {one["worker_id"]:
                        sorted(_disagreements(served[one["worker_id"]], stage,
-                                             job, binding, template_version,
-                                             worker_request, record))
+                                             job, binding, worker_request, record))
                        for one in lane}
-        _refuse(f"no worker this deployment configures for the "
-                f"{stage.get('kind')!r} stage can serve Job "
-                f"{stage['job_id']!r}: {disagreeing or 'none is configured'}. "
-                f"Assembly supplies coherent operands rather than reserving a "
-                f"worker that must then refuse them, which would hold that "
-                f"worker's capacity for a stage nobody can serve",
-                category="refused", code="precondition")
+        _refuse_fixed(f"no worker this deployment configures for the "
+                      f"{stage.get('kind')!r} stage can serve Job "
+                      f"{stage['job_id']!r}: {disagreeing or 'none is configured'}. "
+                      f"Assembly supplies coherent operands rather than reserving a "
+                      f"worker that must then refuse them, which would hold that "
+                      f"worker's capacity for a stage nobody can serve.")
     return compatible
+
+
+def _refuse_fixed(message, reassign=None):
+    """084B2e (r2 K): a Run no worker can serve, refused with its fix as structured exits (`exits.refusal`, each
+    argv built by `pool.template`) and named in the prose by `command_errors.named`: REASSIGN, the one command that
+    moves a settled binding; else the Run is cancelled, THEN the work created anew (`scheduler.CORRECTED_RUN_FIXES`,
+    two steps in order, never alternatives)."""
+    import shlex
+    from baton_v12 import exits
+    from tools import command_errors, pool
+    steps = ([("reassign the stage to an eligible worker", reassign)] if reassign is not None else
+             list(zip(("cancel this Run", "then create the work again"), scheduler.CORRECTED_RUN_FIXES)))
+    built = [(label, *pool.template(shlex.split(fix))) for label, fix in steps]
+    raise exits.refusal("refused", "precondition", f"{message} Fix: " + ", then ".join(
+        command_errors.named(argv, fill) for _, argv, fill in built), [exits.exit(label, argv, label, fill)
+                                                                       for label, argv, fill in built])
 
 
 def _job_eligibility(composed):
@@ -10259,7 +10299,7 @@ def _integration_operations(given, worker, provider, control_store, authority,
             composed.append((binding["job_id"], single_worker.worker_operations(
                 _served_deployment(
                     given, worker, binding, tasks(job_id=binding["job_id"]),
-                    cap=tasks.candidate_cap(binding["job_id"])),
+                    cap=tasks.candidate_cap(binding["job_id"]), outputs=tasks.outputs(binding["job_id"])),
                 control_store,
                 authority, provider, engine_run=engine_run, clock=clock,
                 checkpoint=checkpoint, dispose=lambda: None,
@@ -10357,6 +10397,15 @@ def provider_separation(workers):
     if len({one["requested_model"] for one in selections}) > 1:
         return "same-provider/different-model"
     return "same-provider/same-model-fresh-context"
+
+
+def assignment_selection(jobs, attempt_id, given):
+    """084T: THE SELECTION one assignment runs -- the tier map's its reservation read (`cost_tier.assigned_selection`),
+    else the worker's own composed selection (GIVEN, its deployment) -- what its context delivers and (084E1) what an
+    approved continuation's launch is checked against."""
+    from baton_v12.job_manager import cost_tier
+    return (cost_tier.assigned_selection(jobs, attempt_id)
+            or ((given or {}).get("provider_contract") or {}).get("selection"))
 
 
 def worker_identity(worker, catalog=None, destination=None):
@@ -11486,7 +11535,7 @@ class StageObservation:
         Handles are local to the read, including all refusal paths, so the
         observation object carries no serving capability or disposal obligation.
         """
-        if stage.get("kind") != "integration":
+        if not scheduler.integration_operation(self.jobs, stage):
             return None
         from contextlib import nullcontext
         authority = getattr(self, 'authority', None)

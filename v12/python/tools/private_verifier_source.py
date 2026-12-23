@@ -55,7 +55,12 @@ class GitSource:
         if digest_of_bytes(task_bytes) != wanted['identity']['task_digest']:
             contract.refuse('base task differs from admission', 'digest')
         task = json.loads(task_bytes)
-        verification_context.held(task, sealed=admitted['sealed'], pinned=admitted['pinned'], pairing=dogfood_operator._task_pairing)
+        # 084D1: the producer's own journalled assignment context says whether its checkpoint delivers; an
+        # intermediate one takes no verification gate, so no context is built for it.
+        from baton_v12.job_manager import native_handoffs
+        assigned = native_handoffs.delivered_stage(self.control, stage['attempt_id'])
+        verification_context.held(task, sealed=admitted['sealed'], pinned=admitted['pinned'], pairing=dogfood_operator._task_pairing,
+                                  checkpoint=None if assigned is None else assigned['checkpoint'])
         context = task['verification_context']
         if digest(context) != wanted['source']['context_digest']:
             contract.refuse('base preflight context changed', 'digest')

@@ -38,6 +38,7 @@ from baton_v12.verification_context import (
     START_FAILURE, STATIC_STAGE, TASK_SCHEMA, TIMED_OUT, VIEW_STAGE,
     check_outcome, generation, held, import_path, ready, refused,
     reported_command, verdict)
+from tests.manager import test_verification_views as views  # 084D1: its `ViewCase` fixture, a base with no tests
 
 # The packet's one declared immutable input, measured there.
 VECTORS = ("sha256:fcc19dbdf021246c61d516987e5672c93053ab57a2e151af6bb66b6e"
@@ -195,6 +196,56 @@ def _called(tree):
             elif isinstance(node.func, ast.Attribute):
                 answer.add(node.func.attr)
     return answer
+
+
+class AnIntermediateCheckpointIsNeverGivenAContext(unittest.TestCase):
+    """084D1 (DESIGN "Execution", proposal 2.3): a producer that is not the delivering one makes an INTERMEDIATE
+    checkpoint, which takes no verification gate. Building a verification context for an assignment whose context
+    says `checkpoint: intermediate` is refused -- a defensive check: the manager never asks it for one."""
+
+    def test_an_intermediate_assignment_is_refused_before_anything_is_decided(self):
+        with self.assertRaises(ContextRefusal) as caught:
+            held(task(), sealed=sealed(), pinned=pinned(), pairing=pairing, checkpoint="intermediate")
+        self.assertEqual((caught.exception.cause, caught.exception.detail, caught.exception.stage),
+                         (INVALID_LAYOUT, "stage.checkpoint", STATIC_STAGE))
+
+    def test_the_delivering_producer_and_an_attempt_told_no_stage_are_held_as_before(self):
+        for checkpoint in ("delivering", None):
+            with self.subTest(checkpoint=checkpoint):
+                self.assertEqual(held(task(), sealed=sealed(), pinned=pinned(), pairing=pairing,
+                                      checkpoint=checkpoint), ready())
+
+    def test_the_word_is_the_assignment_contexts(self):
+        # Spelled in this module because it imports nothing from the distribution; held equal here.
+        from baton_v12.provider_policy import assignment
+        self.assertEqual(context_module.INTERMEDIATE_CHECKPOINT, assignment.INTERMEDIATE)
+
+class AnIntermediateAdapterTurnIsNeverCheckedStatically(views.ViewCase):
+    """084D1 (review r1, 4): the adapter's side of `AnIntermediateCheckpointIsNeverGivenAContext` -- its own Stage A
+    check is skipped for an intermediate checkpoint, over `test_verification_views`' staged `/input` (its `ViewCase`,
+    a base with no tests of its own)."""
+
+    def declaration(self, **changes):
+        return views.StageARefusesBeforeAnythingHappens.declaration(self, **changes)
+
+    def test_084D1_an_intermediate_checkpoint_is_never_checked_statically(self):
+        """084D1 (review r1, 4): an intermediate checkpoint takes no gate, so the declaration a delivering one would be
+        refused for is not checked at all: the provider runs and the candidate's verification is `not-run`."""
+        from tests.manager.test_claude_agent import assigned_stage
+        agent = views.claude_agent
+        pathlib.Path(self.inputs, agent.HANDOFF_DOCUMENT).write_text(views.json.dumps(
+            {"schema": agent.HANDOFF_CONTEXT_SCHEMA, "role": "implementation", "job_id": "job-084d1", "stage": assigned_stage()}))
+        self.tiny_source()
+        self.seal()
+        self.tiny_task(context=self.declaration(inputs=[{"name": "nobody-sealed-this", "destination": "sealed/other.json",
+                                                         "content_digest": self.pin_digest, "bytes": 1}]))
+        answered = agent.ClaudeAgent(run=self.runner(edits={"harness.py": "print('mapped')\n"}), home=self.scratch).work(
+            {"contract": "the frozen task", "role": "implementation"}, list(views.DECLARED))
+        record = self.result()
+        self.assertEqual(answered["disposition"], "completed")
+        self.assertEqual(record["disposition"], "candidate")
+        self.assertEqual(record["verification"]["state"], "not-run")
+        self.assertEqual([argv[0] for argv, _options in self.calls], [agent.PROVIDER_PROGRAM])
 
 
 class TheGenerationsRefuseInTheRightDirection(unittest.TestCase):

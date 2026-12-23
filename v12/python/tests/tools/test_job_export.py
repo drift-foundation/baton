@@ -508,7 +508,11 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
         self.assertIn(shlex.join(command_errors.installed_argv(['template', 'add', '<file>', '--instance', fresh])), err)
         self.assertEqual(self.works(fresh), {})
         team = os.path.join(self.root, 'drift-staged-1.json')
-        Path(team).write_text(json.dumps(test_template_command.drift()))
+        # 09H: 084B2b `template add` asks whether this instance's pool runs every stage; the fresh pool has no codex
+        # worker, so the team's file names no review provider.
+        document = test_template_command.drift()
+        document['stages'][-1].pop('provider')
+        Path(team).write_text(json.dumps(document))
         self.stack('template', 'add', team, '--instance', fresh)
         self.load(fresh, path)
         _, again = self.export(fresh, 'again.json')

@@ -2432,6 +2432,9 @@ def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack"):
             return 0
         except (maintenance.MaintenanceRefusal, instances.InstanceRefusal, StackRefusal,
                 runtime_upgrade.UpgradeRefusal, BindingRefusal, OSError, ValueError, sqlite3.Error) as refusal:
+            if command_errors.exit_lines(refusal):
+                _refused_with_exits(refusal, stream)  # 09I: the carried commands are the remedy, not a retry
+                return 2
             command_errors.diagnostic("refused: " + str(refusal) + "; next: retry " + taken.command + " with the original --instance after correcting the named condition", file=stream)
             return 2
     if taken.command == "upgrade-runtime":

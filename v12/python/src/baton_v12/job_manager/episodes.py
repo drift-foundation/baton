@@ -698,6 +698,9 @@ def advance_correction(store, custody, *, job_id, line_id, checkpoint_id,
                 "checkpoint_id": checkpoint_id,
                 "verdict_id": proved["verdict_id"],
                 "attachment_id": proved["attachment_id"]}
+    # 084D1 (review r1): THE PAIR THE REJECTING REVIEW JUDGES, as `correction_hold` reads it -- an intermediate
+    # producer's correction reopens that producer and its review, never the delivery pair. Work is the Job's.
+    stages = _stored_pair(store, job_id, attempt_id=proved["review_result"]["attempt_id"])
     signature = job_signature(CORRECT_KIND, operands)
     operation_id = correction_operation_id(job_id, checkpoint_id)
     # ASKED BEFORE THE PRECONDITIONS, because every one of them is about the

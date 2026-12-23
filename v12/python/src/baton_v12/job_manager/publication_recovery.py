@@ -1726,6 +1726,13 @@ def stage_job(store, stage, job):
     return job if expected is None else dict(job, input_digest=expected)
 
 
+def original_review(store, job_id):
+    """084B2e: the frozen record of the delivery review (`stage_roles.delivery_review`) of the Job a PUBLICATION
+    RECOVERY JOB_ID recovers -- the review its own review stage is -- or None for any other Job. A read."""
+    prior = prior_job_of(store, job_id)
+    return None if prior is None else stage_roles.delivery_review(stage_roles.job_stages(store, prior))
+
+
 def prior_job_of(store, job_id):
     """`prior_job_in`, for a caller that holds the store. A read.
 
@@ -2817,6 +2824,7 @@ def _bound(binding, jobs, *, job_id, prior_job_id, work_id, document, worker,
             f"Job and this operation will not quietly move it", reserved)
     serving = {}
     cap = creation.job_candidate_cap_of(jobs, prior_job_id)
+    outputs = stage_roles.job_outputs(jobs, prior_job_id)
     for stage in entry["stages"]:
         workers = binding.serving(
             job_id, stage=dict(stage),
@@ -2824,8 +2832,12 @@ def _bound(binding, jobs, *, job_id, prior_job_id, work_id, document, worker,
                      else job),
             task=creation.job_task_of(jobs, prior_job_id),
             # 07V: the original Job's candidate cap, as its task; the publisher
-            # keeps its own declaration (`job_task.served_cap`).
-            **({} if cap is None else {"cap": cap}))
+            # keeps its own declaration (`job_task.served_cap`). 084B2e (084B2d
+            # r1 EDGE): and the ORIGINAL Run's outputs, its frozen records'
+            # declaration (`stage_roles.job_outputs`), as its dispatch serves
+            # them (`single_worker.job_task_reader`'s `outputs`).
+            **({} if cap is None else {"cap": cap}),
+            **({} if outputs is None else {"outputs": outputs}))
         if not workers:
             raise _refusing(
                 f"no configured worker can serve Job {name_value(job_id)}'s "

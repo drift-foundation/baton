@@ -12,6 +12,7 @@
       "control": null,
       "control_mode": "AUTOMATIC",
       "created_at": "2026-09-02T00:00:00.000Z",
+      "delivery_review": null,
       "execution_limits": {
        "boundaries": {
         "host_verification": {
@@ -105,6 +106,7 @@
         "receipts": [],
         "runtime": null,
         "stage_id": "job-a/implementation",
+        "stage_kind": "produce",
         "state": "queued",
         "work_id": "0000000a-W1"
        }
@@ -137,6 +139,7 @@
       "control": null,
       "control_mode": "AUTOMATIC",
       "created_at": "2026-09-02T00:00:00.000Z",
+      "delivery_review": null,
       "execution_limits": {
        "boundaries": {
         "host_verification": {
@@ -234,6 +237,7 @@
         "receipts": [],
         "runtime": null,
         "stage_id": "job-a/implementation",
+        "stage_kind": "produce",
         "state": "claimed",
         "work_id": "0000000a-W1"
        }
@@ -266,6 +270,7 @@
       "control": null,
       "control_mode": "AUTOMATIC",
       "created_at": "2026-09-02T00:00:00.000Z",
+      "delivery_review": null,
       "execution_limits": {
        "boundaries": {
         "host_verification": {
@@ -363,6 +368,7 @@
         "receipts": [],
         "runtime": null,
         "stage_id": "job-a/implementation",
+        "stage_kind": "produce",
         "state": "claimed",
         "work_id": "0000000a-W1"
        }
@@ -397,6 +403,7 @@
       "control": null,
       "control_mode": "AUTOMATIC",
       "created_at": "2026-09-02T00:00:00.000Z",
+      "delivery_review": null,
       "execution_limits": {
        "boundaries": {
         "host_verification": {
@@ -490,6 +497,7 @@
         "receipts": [],
         "runtime": null,
         "stage_id": "one/review",
+        "stage_kind": "review",
         "state": "queued",
         "work_id": "work:one"
        }
@@ -522,6 +530,7 @@
       "control": null,
       "control_mode": "AUTOMATIC",
       "created_at": "2026-09-02T00:00:00.000Z",
+      "delivery_review": null,
       "execution_limits": {
        "boundaries": {
         "host_verification": {
@@ -683,6 +692,7 @@
          "worker": "review"
         },
         "stage_id": "one/review",
+        "stage_kind": "review",
         "state": "offered",
         "work_id": "work:one",
         "worker_identity": {
@@ -724,6 +734,7 @@
       "control": null,
       "control_mode": "AUTOMATIC",
       "created_at": "2026-09-02T00:00:00.000Z",
+      "delivery_review": null,
       "execution_limits": {
        "boundaries": {
         "host_verification": {
@@ -928,6 +939,7 @@
          "worker": "review"
         },
         "stage_id": "one/review",
+        "stage_kind": "review",
         "state": "starting",
         "work_id": "work:one",
         "worker_identity": {

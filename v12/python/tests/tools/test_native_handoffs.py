@@ -57,7 +57,9 @@ from tests.tools import test_stage_execution as composed
 OWNER = "baton.slaw"
 REVIEWER = "baton.reviewer"
 # R144: the files this project's producers edit (`harness.py`, and a design's DESIGN.md), the scope its Jobs admit.
-PROJECT_SCOPE = {"work": ["harness.py", "DESIGN.md"], "tests": []}
+# 084D1: also the two field failures `test_manual_takeover.ManualDirection.modelled` models (reply_size.py,
+# headline.py), whose failed producers are recovered only within this scope (R144).
+PROJECT_SCOPE = {"work": ["harness.py", "DESIGN.md", "reply_size.py", "headline.py"], "tests": []}
 HANDOFF_OUTPUTS = composed.SHARED_OUTPUTS + (
     (role_contract.HANDOFF_OUTPUT, "directory-result"),
     (role_contract.RESPONSE_OUTPUT, "directory-result"))

@@ -1908,9 +1908,10 @@ class AReviewIsKnownByItsFrozenKind(HandoffCase):
 
     def frozen(self, *records):
         from baton_v12.job_manager import stage_roles
+        # Each stage depends on the one before it, as a template's file chains them.
         return mock.patch.object(stage_roles, "job_stages", return_value=tuple(
-            {"key": key, "name": key, "role": key, "kind": kind, "depends_on": (), "workers": None}
-            for key, kind in records))
+            {"key": key, "name": key, "role": key, "kind": kind, "depends_on": tuple(one for one, _ in records[:index][-1:]),
+             "workers": None} for index, (key, kind) in enumerate(records)))
 
     def test_a_team_review_stage_opens_the_response_window(self):
         from baton_v12.job_manager import projection
@@ -1918,10 +1919,13 @@ class AReviewIsKnownByItsFrozenKind(HandoffCase):
         with self.frozen(("draft", "produce"), ("qa", "review")):
             self.assertTrue(native_handoffs.is_review_stage(self.jobs, "job-a", "qa"))
             self.assertFalse(native_handoffs.is_review_stage(self.jobs, "job-a", "draft"))
-            review = projection._review_stage(self.jobs, {"job_id": "job-a", "kind": "qa"})
+            roles = projection._review_roles(self.jobs, {"job_id": "job-a", "kind": "qa"})
+            review = roles["review_stage"]
+            # 084B2c: the one reader also answers its frozen kind and that it is the Job's delivery review.
+            self.assertEqual(roles, {"stage_kind": "review", "review_stage": True, "delivery_review": True})
         self.assertTrue(native_handoffs.response_satisfies_dependency({"kind": "qa"}, waiting, review=review))
         with self.frozen(("review-prep", "produce"), ("qa", "review")):
-            producer = projection._review_stage(self.jobs, {"job_id": "job-a", "kind": "review-prep"})
+            producer = projection._review_roles(self.jobs, {"job_id": "job-a", "kind": "review-prep"})["review_stage"]
         self.assertFalse(native_handoffs.response_satisfies_dependency({"kind": "review-prep"}, waiting,
                                                                        review=producer))
         # THE WINDOW STILL CLOSES once the yield is answered.

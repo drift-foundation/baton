@@ -86,7 +86,8 @@ def resolve(selected, configured, template):
                 configuration_digest=digest(held), configuration_revision=held['revision'], project=held['project'], profile=profile)
 
 
-def resolve_template(request, configuration):
+def resolve_template(request, configuration, installed=None):
+    """084B2c (review r1 1): INSTALLED, a team template's checked file (`templates.run_template`), is resolved from too."""
     from . import templates
     taken = boundaries.document(request, 'profile-aware template request', required=templates.REQUEST_MEMBERS, optional=templates.REQUEST_OPTIONAL + ('verification_profile',))
     config = boundaries.document(configuration, 'profile-aware template configuration', required=templates.CONFIGURATION_MEMBERS + ('verification_profiles',), optional=templates.CONFIGURATION_OPTIONAL)
@@ -94,7 +95,7 @@ def resolve_template(request, configuration):
     selected = selection(legacy_request.pop('verification_profile')) if 'verification_profile' in legacy_request else None
     legacy_config = dict(config)
     configured = legacy_config.pop('verification_profiles')
-    answer = templates.resolve(legacy_request, configuration=legacy_config)
+    answer = templates.resolve(legacy_request, configuration=legacy_config, installed=installed)
     answer.update(schema=RESOLUTION_SCHEMA, verification_profile=resolve(selected, configured, answer['template']['version']),
                   verification_operands={'selection': selected, 'configuration': registry(configured)})
     return own(answer)

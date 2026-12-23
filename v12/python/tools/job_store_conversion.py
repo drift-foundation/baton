@@ -1148,6 +1148,8 @@ def _comparable(status):
 def cutover(place, *, stream, now=_now):
     document = instance.read(place)
     places, _ = _held(document)
+    # 09E (review r1): a record an earlier build verified is refused here too; on a later format the store is moved.
+    _shapes(document)
     with stack.admission(Path(document["state"])):
         _stopped(Path(document["state"]))
         record = _load(places["record"])

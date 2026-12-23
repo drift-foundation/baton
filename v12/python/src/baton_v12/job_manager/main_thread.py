@@ -74,6 +74,21 @@ def _yields(store, job_id):
     return _records(store, native_handoffs.YIELD_KIND, job_id)
 
 
+def _answering_review(store, job_id, phase):
+    """084E1: the review stage a reply to a producer's question belongs to: the review that judges the producer stage
+    PHASE yielded from (`stage_roles.pair`), else the Job's delivery review; its stage id, or None."""
+    from . import stage_roles
+    rows = _job(store, job_id)
+    try:
+        stages = stage_roles.job_stages(store, job_id) if rows else ()
+    except ContractRefusal:
+        return None
+    asked = next((row["kind"] for row in rows if phase is not None and row["stage_id"] == phase), None)
+    review = next((one for one in stages if asked is not None and stage_roles.is_review(one)
+                   and (stage_roles.pair(stages, one) or {}).get("key") == asked), None) or stage_roles.delivery_review(stages)
+    return next((row["stage_id"] for row in rows if review is not None and row["kind"] == review["key"]), None)
+
+
 def read(store, authority, job_id, *, thread=None):
     """One read API for clients, including stores predating thread metadata."""
     thread_id = identity(job_id, thread)
@@ -87,8 +102,7 @@ def read(store, authority, job_id, *, thread=None):
         phase = None if yielded is None else yielded["stage_id"]
         origin = phase
         if message.get("reply_to"):
-            review_kind = "design-review" if yielded is not None and any(row["stage_id"] == phase and row["kind"] == "design" for row in _job(store, job_id)) else "review"
-            origin = next((row["stage_id"] for row in _job(store, job_id) if row["kind"] == review_kind), None)
+            origin = _answering_review(store, job_id, phase if yielded is not None else None)
         entries.append(((index, 0, 0), dict(message, phase=origin, thread_id=thread_id)))
         if message["kind"] in ("finding-request", "clarification-request"):
             reply = authority.work_message_reply(message["message_id"])

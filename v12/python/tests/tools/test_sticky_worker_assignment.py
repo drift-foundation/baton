@@ -272,8 +272,10 @@ class Admission(serving.ServingCase):
         same = ['--implementation-worker', 'impl-a', '--review-profile', reviewers['review-b'], '--provider-diversity', 'required']
         refused = self.command('Same provider', 'Review on the implementer provider', *same)
         self.assertNotEqual(refused.code, 0)
-        for words in ("--provider-diversity required cannot be met", "implementation worker 'impl-a' runs vendor openai",
-                      "runs vendor openai", "change or drop --review-profile", "pool add-worker", "--role review",
+        # 084B2b (review r1 5): refused UP FRONT, before the request is retained, by its own selection.
+        for words in ("this request's own selection (--implementation-worker, --review-profile) cannot run "
+                      "implementation-review/1", "must run on a provider other than every producer's (required provider "
+                      "diversity)", "change or drop --implementation-worker or --review-profile", "pool add-worker", "--role review",
                       "--provider-diversity preferred", "nothing was created"):
             self.assertIn(words, refused.err)
         store, _ = self.rows()
@@ -294,7 +296,7 @@ class Admission(serving.ServingCase):
         self.assertNotIn('Traceback', installed.stderr)
         refusals = [line for line in installed.stderr.splitlines() if line.startswith('refused:')]
         self.assertEqual(len(refusals), 1, installed.stderr)
-        self.assertTrue(refusals[0].startswith('refused: --provider-diversity required cannot be met'), installed.stderr)
+        self.assertTrue(refusals[0].startswith("refused: this request's own selection (--implementation-worker, --review-profile) cannot run"), installed.stderr)
         self.assertEqual(installed.stdout, '')
         self.installed_refusal = installed.stderr
         mixed = ['--implementation-worker', 'impl-a', '--review-profile', reviewers['review-a'], '--review-profile', reviewers['review-b'],
