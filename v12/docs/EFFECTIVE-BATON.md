@@ -210,6 +210,32 @@ baton-v12-stack job open-host-run J --instance I --request-id K --statement 'Han
 baton-v12-stack run note-host-phase --help
 ```
 
+Opening the Run is only the start. Baton knows nothing about host work except
+what its phases and notes say, so a board left alone shows every host Job in
+its first phase until it closes. Keep it current as the work moves:
+
+- **Post a note at every step that changes what a reader should expect:** a
+  round started, a review came back, a blocker appeared. The latest note shows
+  in `status` and in the TUI's state column, with its author and time; earlier
+  notes stay in the history. Lead with the state (`RUNNING:`, `BLOCKED:`,
+  `ACCEPTED:`) so the list says it at a glance.
+- **Finish a phase when that work is done, and start the next.** When a fix is
+  accepted but waits for something else, such as the next release, finish
+  `fix` as a success with the evidence (the accepted diff, its digest, the
+  review) and start a phase named for the wait, such as `join`. The list then
+  tells waiting work apart from running work.
+- **The Run id is in `status`,** printed beside each host phase as
+  `fix (host) — <run>/fix`.
+
+```sh
+baton-v12-stack run note-host-phase R --instance I --request-id K --phase fix --body 'RUNNING: round 3, fixing the review item 2'
+baton-v12-stack run finish-host-phase R --instance I --request-id K --phase fix --outcome success --evidence path/to/accepted.diff --evidence <sha256> --note 'ACCEPTED by independent review round 3; waiting for the release'
+baton-v12-stack run start-host-phase R --instance I --request-id K --phase join --statement 'Accepted; waiting for the release join'
+```
+
+A script that drives host work posts these notes itself, so the board never
+depends on someone remembering.
+
 ## Verification answers a question
 
 A focused regression answers whether the correction addresses the reported
