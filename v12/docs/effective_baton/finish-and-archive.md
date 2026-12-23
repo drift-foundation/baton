@@ -41,6 +41,8 @@ baton-v12-stack job record-integration 0AC --instance I --candidate <0AC head> \
 baton-v12-stack job finish 0AC --instance I
 ```
 
+`job finish` closes the Job `satisfying` on the recorded integration (the recorded receipt is its acceptance) and archives it; a rerun answers "already finished and archived". A Job an earlier release's finish archived while leaving it open is closed the same way by `job finish J`, with no other operand.
+
 Keep each Job's candidate in its own commit, exactly as written. An edit of your own (a fix-up, a rename, a merge resolution) is a separate commit after it, so each recorded commit still carries its Job's candidate.
 
 Then bring the new commits into the instance, so the next Jobs start from them:

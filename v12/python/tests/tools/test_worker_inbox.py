@@ -179,14 +179,14 @@ class InboxAcceptance(fixture.HandoffCase):
         deployment = SimpleNamespace(jobs=self.jobs, control=self.control, authority=self.authority)
         stage = dict(job_id='job-a', stage_id='job-a/implementation', episode=1, attempt_id='empty-start')
         implementation = StageComposition(deployment, role='implementation', worker_id='impl')
-        empty = implementation.handoff_document_for(stage)
+        empty = implementation.handoff_document_for(stage, outputs=[])
         expected = native_handoffs.delivered_context(self.jobs, self.control, self.authority, role='implementation', job_id='job-a', stage_id=stage['stage_id'], episode=1)
         self.assertEqual(empty, native_handoffs.context_bytes(expected))
         self.note('before-start')
         for role in ('implementation', 'review'):
             composition = StageComposition(deployment, role=role, worker_id=role)
             stage.update(stage_id='job-a/'+role, attempt_id=role+'-start')
-            raw = composition.handoff_document_for(stage)
+            raw = composition.handoff_document_for(stage, outputs=[])
             page = worker_inbox.phase_start(self.jobs, self.authority, 'job-a', stage['attempt_id'])
             self.assertEqual(page['entries'][0]['body'], 'before-start')
             self.assertGreater(page['last_sequence'], 0)
@@ -194,7 +194,7 @@ class InboxAcceptance(fixture.HandoffCase):
             self.assertEqual(record['page'], page)
             self.assertEqual(record['attempt_id'], stage['attempt_id'])
             self.assertEqual(native_handoffs.context_bytes(native_handoffs.delivered_of(self.control, stage['attempt_id'])), raw)
-            self.assertEqual(composition.handoff_document_for(stage), raw)
+            self.assertEqual(composition.handoff_document_for(stage, outputs=[]), raw)
 
 
 from tests.tools import test_native_handoffs as composed_fixture

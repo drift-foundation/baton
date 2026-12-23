@@ -56,6 +56,13 @@ class NoLiveProviderCli(unittest.TestCase):
         assert_provider_cli_guarded(self)
 
 
+def printed_commands(said):
+    """The argv every printed command line runs (each rendered by the shared renderer); `test_tier_map` reads it too."""
+    from tools import job_observation
+    return [shlex.split(job_observation.split_command_fact(line)[1]) for line in said.splitlines()
+            if job_observation.is_command_fact(line)]
+
+
 def fresh_ids(text):
     """07Z: `text` with every request id a printed retry generated (a fresh UUID) as `<fresh>`."""
     return re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", "<fresh>", text)
@@ -140,10 +147,7 @@ class InstalledPoolCase(connected.ConnectedCreationCase):
         return json.loads(Path(self.state, "install-inputs.json").read_text())
 
     def fixes(self, said):
-        """The argv every printed command line runs (each rendered by the shared renderer)."""
-        from tools import job_observation
-        return [shlex.split(job_observation.split_command_fact(line)[1]) for line in said.splitlines()
-                if job_observation.is_command_fact(line)]
+        return printed_commands(said)
 
     def run_printed(self, argv):
         """07Z (review r1, C-b): EXECUTE a printed `pool` retry exactly as printed (its installed executable aside)."""
@@ -808,9 +812,10 @@ class OneRolePools(InstalledPoolCase):
         self.assertIn("NOT READY no review worker: Runs cannot complete review; add one with", said)
         self.assertIn("--role review", said)
         self.assertNotIn("no implementation worker", said)
-        # A Job that owes review is refused before any effect, naming the role and the command that adds one.
+        # A Job that owes review is refused before any effect, naming why and the command that adds an independent
+        # worker (084L3, owner Round 12: the lone worker could take either stage, never both).
         caught, _said = self.refused(expected=BindingRefusal)
-        self.assertIn("configures no 'review' worker", str(caught))
+        self.assertIn("no configured worker can take the implementation stage", str(caught))
         self.assertIn(" pool add-worker '<worker-id>' --instance '<instance.json>' --request-id <fresh> --role review",
                       fresh_ids(str(caught)))
 
@@ -1871,7 +1876,7 @@ class SetCandidateCap(InstalledPoolCase):
         # fresh attempt asks before admission (`creation.job_candidate_cap_of` beside its task).
         for job_id in (earlier, later):
             answered = self.serving(job_id, full, creation.job_candidate_cap_of(store, job_id))
-            self.assertEqual(answered, {"implementation": ["impl-1"], "review": ["review-1"]}, job_id)
+            self.assertEqual(answered, {"implementation": ["impl-1", "review-1"], "review": ["impl-1", "review-1"]}, job_id)
         # Asked without the later Job's cap, no worker would serve it: the cap must travel, and it does.
         self.assertEqual(self.serving(later, full, None), {"implementation": [], "review": []})
         # AND THE POOL WORKER'S SERVING COMPOSITION (`single_worker.given_for_job`) delivers each Job its own cap,
@@ -1882,7 +1887,8 @@ class SetCandidateCap(InstalledPoolCase):
         reader = single_worker.job_task_reader(store)
         for worker in stage_execution.held_configuration(self.configuration())["workers"]:
             for job_id, cap in ((earlier, old), (later, self.RAISED)):
-                served = single_worker.given_for_job(worker["deployment"], reader, {"job_id": job_id})
+                # 084L3: a stage names its kind, which selects the lane its worker serves it in (`lane_given`).
+                served = single_worker.given_for_job(worker["deployment"], reader, {"job_id": job_id, "kind": worker["role"]})
                 self.assertEqual(self.candidate(served["input_manifest"])["constraints"]["max_bytes"], cap)
                 self.assertEqual(job_input_identity(served["input_manifest"]),
                                  submission.job_of(store, job_id)["input_digest"], (worker["worker_id"], job_id))
@@ -1920,7 +1926,7 @@ class SetCandidateCap(InstalledPoolCase):
         self.assertEqual(creation.job_candidate_cap_of(store, job_id), role_contract.MAX_PROPOSAL_BYTES)
         self.assertEqual(self.serving(job_id, role_contract.HANDOFF_TEMPLATE,
                                       creation.job_candidate_cap_of(store, job_id)),
-                         {"implementation": ["impl-1"], "review": ["review-1"]})
+                         {"implementation": ["impl-1", "review-1"], "review": ["impl-1", "review-1"]})
         self.assert_workers_unchanged(role_contract.HANDOFF_TEMPLATE)
 
     def test_the_same_size_again_is_unchanged_even_while_serving(self):
@@ -2146,60 +2152,35 @@ class ANewRuntimeOrCatalogReMintsThePoolGeneration(InstalledPoolCase):
                         if one["worker_id"] == "review-1")["identity"]
         self.assertEqual(identity["family"], "retuned")
 
-    def test_moving_sonnet_from_tier_1_to_3_keeps_the_tier_list_and_still_takes_refresh_and_the_hold(self):
-        """Owner ruling R2 (05Q review r5, blocker A): the active tier scale
-        is the CONFIGURED POOL GENERATION's, never the tier list alone. An
-        overlay moves Sonnet from tier 1 to tier 3: version, start tier and
-        the placed tiers (1, 2, 3) are what the active generation froze, yet
-        a `--tier` is refused until `pool refresh`, then accepted for the
-        refreshed generation and held from dispatch until the next start
-        activates it -- the real configured pool, through the activation."""
-        from baton_v12.contracts import ContractRefusal
-        from baton_v12.job_manager import cost_tier, model_catalog, scheduler
+    def test_a_tier_map_entry_re_mints_the_configured_pool_and_an_owner_tier_awaits_its_activation(self):
+        """084T (owner ruling 2026-12-21, tier map): the active tier scale is
+        the CONFIGURED POOL GENERATION's, which freezes the tier map. `pool
+        set-tier` re-derives the configured pool itself; a `--tier` is then
+        accepted against it, held from dispatch while the stale generation is
+        active, and applies once the next start activates it."""
+        from baton_v12.job_manager import cost_tier, scheduler
         store = self.job_store()
         configured = self.configuration()["pool_generation"]
         self.assertEqual(self.starts(store), configured)
         read = lambda: pool.configured_scale(self.state, store=store)
         frozen = dict(scheduler.active_pool_document(store)["catalog"])
-        tier_of = lambda: {one["worker_id"]: one.get("cost_tier") for one in scheduler.active_pool_document(store)["workers"]}
-        self.assertEqual((frozen["tiers"], tier_of()["impl-1"]), ([1, 2, 3], 1))
-        overlay = Path(model_catalog.overlay_path(self.state))
-        overlay.parent.mkdir(parents=True, exist_ok=True)
-        overlay.write_text(json.dumps({"schema": model_catalog.SCHEMA, "models": [
-            {"pattern": "claude-sonnet-*", "vendor": "anthropic", "family": "sonnet", "tier": 3, "fitted_for": []}]}))
-        # THE TIER LIST DID NOT CHANGE: every scale fact of the instance's catalog is the active generation's.
-        now = model_catalog.frozen(model_catalog.for_instance(self.state), self.state)
-        self.assertEqual([now[key] for key in ("version", "start_tier", "tiers")],
-                         [frozen[key] for key in ("version", "start_tier", "tiers")])
-        with self.assertRaises(ContractRefusal) as refused:
-            cost_tier.owner_scale(store, self.state, configured=read)
-        self.assertIn("the configured pool has not been re-derived for it (it names pool generation %d and this runtime "
-                      "and model catalog mint generation %d" % (configured, configured + 1), refused.exception.message)
-        self.assertIn("`baton-v12-stack pool refresh --instance " + self.selector + "`", refused.exception.message)
-        code, out = self.pool("refresh", "--instance", self.selector)
+        self.assertEqual((frozen["tiers"], "tier_map" in frozen), ([], False))
+        # No per-worker tier is frozen any more: the tier map is the one place a tier names a model.
+        self.assertTrue(all("cost_tier" not in one for one in scheduler.active_pool_document(store)["workers"]))
+        code, out = self.pool("set-tier", "claude", "2", "claude-opus-5-5@high", "--reported-identity", "claude-opus-5-5",
+                              "--instance", self.selector)
         self.assertEqual(code, 0, out)
+        self.assertIn("generation %d -> %d" % (configured, configured + 1), out)
         scale = cost_tier.owner_scale(store, self.state, configured=read)
         self.assertEqual((scale["tiers"], scale["awaits_generation"], scale["active_generation"]),
-                         ([1, 2, 3], configured + 1, configured))
-        cost_tier.record_owner_tier(store, work_id="work-1", tier=3, request_id="request-1", origin="job create", scale=scale)
-        # THE DISPATCH HOLD on the stale generation, where Sonnet is still a tier-1 worker.
-        stage = {"job_id": "job-1", "work_id": "work-1", "kind": "implementation", "stage_id": "job-1/implementation",
-                 "attempt_id": "attempt-1", "episode": 1}
-        plan = lambda: cost_tier.implementation_plan(
-            store, stage, [{"worker_id": "impl-1"}],
-            {one["worker_id"]: one for one in scheduler.active_pool_document(store)["workers"]})
-        held = plan()
-        self.assertEqual((held["chosen"], held["allowed"], held["awaits"]["awaits_generation"], tier_of()["impl-1"]),
-                         (None, set(), configured + 1, 1))
-        self.assertIn("restart the stack", cost_tier.empty_cause(stage, dict(held, catalog=frozen), "implementation",
-                                                                 "reference")[1])
-        # Through the activation: the refreshed generation is active, Sonnet is tier 3 and the tier applies.
+                         ([2], configured + 1, configured))
+        cost_tier.record_owner_tier(store, work_id="work-1", tier=cost_tier.check_tier(2, tiers=scale["tiers"]),
+                                    request_id="request-1", origin="job create", scale=scale)
+        self.assertEqual(cost_tier.awaited(store, "work-1")["awaits_generation"], configured + 1)
         self.assertEqual(self.starts(store), configured + 1)
         self.assertIsNone(cost_tier.awaited(store, "work-1"))
-        chosen = plan()
-        self.assertEqual((tier_of()["impl-1"], chosen["tier"], chosen["chosen"], chosen["allowed"], chosen["reason"]),
-                         (3, 3, 3, {"impl-1"}, "owner"))
-        # In step again: the active scale, no hold.
+        active = scheduler.active_pool_document(store)["catalog"]
+        self.assertEqual((active["tiers"], active["tier_map"]["claude"]["2"]["model"]), ([2], "claude-opus-5-5"))
         self.assertNotIn("awaits_generation", cost_tier.owner_scale(store, self.state, configured=read))
 
     def test_an_owner_tier_is_accepted_against_the_refreshed_configured_pool_before_it_is_activated(self):
@@ -2221,7 +2202,7 @@ class ANewRuntimeOrCatalogReMintsThePoolGeneration(InstalledPoolCase):
         overlay = Path(model_catalog.overlay_path(self.state))
         overlay.parent.mkdir(parents=True, exist_ok=True)
         overlay.write_text(json.dumps({"schema": model_catalog.SCHEMA, "models": [
-            {"pattern": "claude-sonnet-*", "vendor": "anthropic", "family": "sonnet", "tier": 5, "fitted_for": []}]}))
+            {"pattern": "claude-sonnet-*", "vendor": "anthropic", "family": "retuned", "fitted_for": []}]}))
         # Edited, not refreshed: no scale to record under; the one command, no restart demanded.
         self.assertEqual((read()["refreshed"], read()["configured"], read()["generation"]),
                          (False, configured, configured + 1))
@@ -2233,12 +2214,13 @@ class ANewRuntimeOrCatalogReMintsThePoolGeneration(InstalledPoolCase):
         code, out = self.pool("refresh", "--instance", self.selector)
         self.assertEqual(code, 0, out)
         pending = read()
-        self.assertEqual((pending["generation"], pending["catalog"]["tiers"]), (configured + 1, [1, 2, 3, 5]))
+        # 084T: the catalog places no tier; with no tier map set, any tier is accepted (none is served yet).
+        self.assertEqual((pending["generation"], pending["catalog"]["tiers"]), (configured + 1, []))
         # Reading it activated nothing.
         self.assertEqual(scheduler.active_generation(store), before[1])
         scale = cost_tier.owner_scale(store, self.state, configured=read)
         self.assertEqual((scale["tiers"], scale["awaits_generation"], scale["active_generation"]),
-                         ([1, 2, 3, 5], configured + 1, configured))
+                         ([], configured + 1, configured))
         held = cost_tier.record_owner_tier(store, work_id="work-1", tier=cost_tier.check_tier(5, tiers=scale["tiers"]),
                                            request_id="request-1", origin="job replace-run", scale=scale)
         self.assertEqual(held["awaits_generation"], configured + 1)
@@ -2249,87 +2231,30 @@ class ANewRuntimeOrCatalogReMintsThePoolGeneration(InstalledPoolCase):
         self.assertEqual(cost_tier.owner_tier(store, "work-1")["tier"], 5)
         # A configured pool that does not validate refuses, naming its own fault.
         overlay.write_text(json.dumps({"schema": model_catalog.SCHEMA, "models": [
-            {"pattern": "claude-sonnet-*", "vendor": "openai", "family": "sonnet", "tier": 5, "fitted_for": []}]}))
+            {"pattern": "claude-sonnet-*", "vendor": "openai", "family": "sonnet", "fitted_for": []}]}))
         with self.assertRaises(ContractRefusal) as refused:
             read()
         self.assertIn("does not validate, so no tier scale can be read from it", refused.exception.message)
 
 
 
-class PoolCheckSaysTheTiers(InstalledPoolCase):
-    """05C (SCH-3c, clarification 9), 05Q: `pool check` shows each worker's
-    tier and judges readiness against the instance's start tier."""
+class PoolCheckSaysNoTier(InstalledPoolCase):
+    """084T (owner ruling 2026-12-21): readiness means the installed
+    templates are runnable; the catalog places no tier, so `pool check`
+    shows each worker's identity without one and judges no start tier."""
 
-    def overlay(self, document):
+    def test_an_everyday_pool_is_ready_without_a_note_and_a_start_tier_changes_nothing(self):
+        self.pair()
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertIn("anthropic/sonnet/claude-sonnet-5-5@medium\n", said)
+        self.assertNotIn("tier", said)
+        self.assertIn("ready to schedule", said)
         place = Path(model_catalog.overlay_path(self.state))
         place.parent.mkdir(parents=True, exist_ok=True)
-        place.write_text(json.dumps(dict({"schema": model_catalog.SCHEMA}, **document)))
-
-    def test_a_pool_only_above_the_start_tier_is_not_ready(self):
-        """06K (owner ruling 2026-12-17): a higher tier runs only by the
-        owner's nomination, so a pool with no worker at the start tier is
-        not ready; the fault names the worker to add or the start tier to set."""
-        self.registered()
-        code, said = self.first("--model", "claude-fable-5[1m]", "--reported-identity", "claude-fable-5")
-        self.assertEqual(code, 0, said)
-        code, said = self.add("review-1", "--model", "claude-fable-5[1m]", "--reported-identity", "claude-fable-5",
-                              role="review")
-        self.assertEqual(code, 0, said)
-        code, said = self.pool("check", "--instance", self.selector)
-        self.assertIn("anthropic/fable/claude-fable-5@medium tier 2", said)
-        self.assertNotEqual(code, 0, said)
-        self.assertIn("no implementation worker is at the start tier 1 (tiers present: 2); a higher tier is used only "
-                      "when the owner nominates it", said)
-        self.assertIn('set "start_tier": 2 in ' + model_catalog.overlay_path(self.state), said)
-        self.assertNotIn("ready to schedule", said)
-
-    def test_an_everyday_pool_is_ready_without_a_note(self):
-        self.pair()
-        code, said = self.pool("check", "--instance", self.selector)
-        self.assertIn("anthropic/sonnet/claude-sonnet-5-5@medium tier 1", said)
-        self.assertNotIn("provider default", said)
-        self.assertNotIn("NOTE", said)
-        self.assertIn("ready to schedule", said)
-
-    def test_a_pool_below_the_instance_start_tier_is_not_ready(self):
-        """05Q review r1 finding 8: readiness reflects the start tier."""
-        self.pair()
-        self.overlay({"start_tier": 2, "models": []})
-        code, said = self.pool("check", "--instance", self.selector)
-        self.assertNotEqual(code, 0, said)
-        self.assertIn("no implementation worker is at the start tier 2 (tiers present: 1)", said)
-        self.assertIn('set "start_tier": 1 in ' + model_catalog.overlay_path(self.state), said)
-        self.assertIn("pool refresh --instance " + self.selector, said)
-        self.assertNotIn("ready to schedule", said)
-
-    def test_an_all_untiered_pool_is_not_ready_and_an_overlay_tier_0_places_it(self):
-        """05Q: Haiku is untiered in the release; an overlay may place it at
-        tier 0, below the everyday start tier (used only when asked)."""
-        self.registered()
-        code, said = self.first("--model", "claude-haiku-5-5", "--reported-identity", "claude-haiku-5-5")
-        self.assertEqual(code, 0, said)
-        self.assertIn("note      claude-haiku-5-5@medium is untiered", said)
-        code, said = self.add("review-1", "--model", "claude-sonnet-5-5", "--reported-identity", "claude-sonnet-5-5",
-                              role="review")
-        self.assertEqual(code, 0, said)
-        code, said = self.pool("check", "--instance", self.selector)
-        self.assertNotEqual(code, 0, said)
-        self.assertIn("no implementation worker has a cost tier (untiered model@level: impl-1; model unknown to the "
-                      "catalog: none), and an untiered or unknown worker is never picked", said)
-        # 05Q review r2: the fault itself names the entry and the command, complete.
-        self.assertIn('add {"pattern": "claude-haiku-5-5@medium", "vendor": "anthropic", "family": "haiku", "tier": 1, '
-                      '"fitted_for": []} to "models" in ' + model_catalog.overlay_path(self.state), said)
-        self.assertIn("pool refresh --instance " + self.selector, said)
-        self.overlay({"models": [{"pattern": "claude-haiku-*", "vendor": "anthropic", "family": "haiku", "tier": 0,
-                                  "fitted_for": []}]})
-        code, said = self.pool("check", "--instance", self.selector)
-        self.assertIn("anthropic/haiku/claude-haiku-5-5@medium tier 0", said)
-        self.assertIn("no implementation worker is at the start tier 1 (tiers present: 0)", said)
-        self.overlay({"start_tier": 0, "models": [{"pattern": "claude-haiku-*", "vendor": "anthropic", "family": "haiku",
-                                                   "tier": 0, "fitted_for": []}]})
+        place.write_text(json.dumps({"schema": model_catalog.SCHEMA, "start_tier": 2, "models": []}))
         code, said = self.pool("check", "--instance", self.selector)
         self.assertNotIn("start tier", said)
-        self.assertIn("ready to schedule", said)
+        self.assertNotIn("NOT READY", said)
 
 
 class AWorkerNamesItsReasoningLevel(InstalledPoolCase):
@@ -2337,7 +2262,7 @@ class AWorkerNamesItsReasoningLevel(InstalledPoolCase):
     provider worker names BOTH its model and its reasoning level, with no
     default anywhere; Baton passes the level verbatim and never validates it
     against its catalog (the CLI is the authority); `pool check` shows each
-    worker as the model@level it names, at that pair's tier, and reports a
+    worker as the model@level it names, and reports a
     worker composed before the rule, with no level, as NOT READY."""
 
     def selection(self, worker_id):
@@ -2356,19 +2281,16 @@ class AWorkerNamesItsReasoningLevel(InstalledPoolCase):
         code, said = self.add("review-2", "--model", "claude-haiku-5-5", "--reported-identity", "claude-haiku-5-5",
                               "--reasoning-level", "low", role="review")
         self.assertEqual(code, 0, said)
-        # A pair the catalog places nowhere is accepted untiered, with the overlay entry that places it.
-        self.assertIn("note      claude-haiku-5-5@low is untiered", said)
-        self.assertIn('{"pattern": "claude-haiku-5-5@low", "vendor": "anthropic", "family": "haiku", "tier": 1', said)
-        # The tier follows the named level, whatever the model version's default (high for Opus 4.8).
+        self.assertNotIn("untiered", said)
         code, said = self.add("review-3", "--model", "claude-opus-4-8", "--reported-identity", "claude-opus-4-8",
                               "--reasoning-level", "low", role="review")
         self.assertEqual(code, 0, said)
         code, said = self.pool("check", "--instance", self.selector)
-        self.assertIn("anthropic/opus/claude-opus-5-5@medium tier 1", said)
-        self.assertIn("anthropic/opus/claude-opus-5-5@max tier 3", said)
-        self.assertIn("anthropic/opus/claude-opus-4-8@low tier 1", said)
-        self.assertIn("anthropic/haiku/claude-haiku-5-5@low untiered", said)
-        self.assertIn("review-2's claude-haiku-5-5@low is untiered", said)
+        # 084T: each worker shows as the model@level it names; the tier map, not the worker, places a tier.
+        for shown in ("anthropic/opus/claude-opus-5-5@medium\n", "anthropic/opus/claude-opus-5-5@max\n",
+                      "anthropic/opus/claude-opus-4-8@low\n", "anthropic/haiku/claude-haiku-5-5@low\n"):
+            self.assertIn(shown, said)
+        self.assertNotIn("tier", said)
         self.assertNotIn("provider default", said)
 
     def test_a_level_the_catalog_does_not_list_is_passed_verbatim(self):
@@ -2378,7 +2300,7 @@ class AWorkerNamesItsReasoningLevel(InstalledPoolCase):
                                 "--reasoning-level", "ultra")
         self.assertEqual(code, 0, said)
         self.assertEqual(self.selection("impl-1")["reasoning_level"], "ultra")
-        self.assertIn("note      claude-opus-5-5@ultra is untiered", said)
+        self.assertNotIn("untiered", said)
 
     def test_a_worker_without_a_level_is_refused_with_the_command_and_the_flag_as_a_template(self):
         """06D A1: the refusal carries the same command plus the missing
@@ -2513,7 +2435,7 @@ class AWorkerNamesItsReasoningLevel(InstalledPoolCase):
     def test_an_existing_worker_without_a_level_is_not_ready_and_nothing_changes(self):
         """06D A4: a worker composed before the rule (simulated: the check
         switched off for its add) is NOT READY with the one recomposition
-        template, reads as model@unknown and untiered; pool check stops and
+        template, reads as model@unknown; pool check stops and
         rewrites nothing."""
         self.registered()
         with mock.patch.object(next_run_bindings, "provider_choice"):
@@ -2527,7 +2449,7 @@ class AWorkerNamesItsReasoningLevel(InstalledPoolCase):
         self.assertEqual(code, 1, said)
         self.assertIn("NOT READY worker impl-1 names no reasoning level\nrecompose: ", said)
         self.assertNotIn("NOTE", said)
-        self.assertIn("anthropic/sonnet/claude-sonnet-5-5@unknown untiered", said)
+        self.assertIn("anthropic/sonnet/claude-sonnet-5-5@unknown\n", said)
         self.assertNotIn("provider default", said)
         self.recompose_template("impl-1", said)
         self.assertNotIn("worker review-1:", said)
@@ -2628,14 +2550,6 @@ class TheOverlayCannotChangeAVendor(InstalledPoolCase):
         self.refused_everywhere(place, "vendor is not overridable", "correct that entry's vendor to \"anthropic\"",
                                 "pool refresh")
 
-    def test_a_pair_entry_naming_another_vendor_is_refused_even_at_creation(self):
-        """05Q review r1 finding 4: the entry tiering the worker's model@level
-        is vendor-checked too, though its identity entry is correct."""
-        place = self.overlay({"models": [
-            {"pattern": "claude-sonnet-5-5", "vendor": "anthropic", "family": "sonnet", "tier": None, "fitted_for": []},
-            {"pattern": "claude-sonnet-*@medium", "vendor": "openai", "family": "sonnet", "tier": 1, "fitted_for": []}]})
-        self.refused_everywhere(place, "vendor is not overridable", "claude-sonnet-*@medium")
-
     def test_a_providers_map_is_refused_naming_the_overlay(self):
         place = self.overlay({"providers": {"claude": "openai", "codex": "anthropic"}})
         self.refused_everywhere(place, "sets \"providers\"", "remove \"providers\" from " + place)
@@ -2660,3 +2574,184 @@ class TheOverlayCannotChangeAVendor(InstalledPoolCase):
         # And an openai catch-all cannot relabel the anthropic workers.
         place = self.overlay({"models": [{"pattern": "*", "vendor": "openai", "family": "any", "tier": 1, "fitted_for": []}]})
         self.refused_everywhere(place, "vendor is not overridable")
+
+
+class WorkerCaps(InstalledPoolCase):
+    """099 (Drift 2026-12-22, owner: a team sets its own worker caps): `pool add-worker --cpus N --memory SIZE`,
+    `pool set-resources W` on a stopped instance, and `pool check` printing each worker's caps."""
+
+    GIB = 1024**3
+
+    def setUp(self):
+        super().setUp()
+        # The operator holds the workspace group, so the repeat records it and the durable status read
+        # `set-resources` takes (as `upgrade-image` does) reads this never-started instance (07R P5).
+        held = mock.patch("os.getgroups", lambda real=os.getgroups: real() + [int(GROUP)])
+        held.start()
+        self.addCleanup(held.stop)
+
+    def bounds(self, document, worker_id):
+        worker = next(one for one in document["workers"] if one["worker_id"] == worker_id)["deployment"]
+        self.assertEqual(worker["resource_bounds"], worker["provider_contract"]["runtime_profile"]["resource_bounds"])
+        return worker["resource_bounds"], worker["profile_digest"]
+
+    def test_add_worker_takes_cpus_and_memory_and_pool_check_prints_every_workers_caps(self):
+        self.registered()
+        code, said = self.first("--cpus", "8", "--memory", "16G")
+        self.assertEqual(code, 0, said)
+        code, said = self.add("review-1", role="review")
+        self.assertEqual(code, 0, said)
+        for document in (self.inputs(), self.configuration()):
+            self.assertEqual(self.bounds(document, "impl-1")[0], {"cpu_millis": 8000, "memory_bytes": 16 * self.GIB})
+            # OMITTED, TODAY'S DEFAULTS (owner: the defaults stay 2 CPUs / 4 GiB).
+            self.assertEqual(self.bounds(document, "review-1")[0], {"cpu_millis": 2000, "memory_bytes": 4 * self.GIB})
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertEqual(code, 0, said)
+        [impl] = [line for line in said.splitlines() if line.startswith("worker    impl-1 ")]
+        [review] = [line for line in said.splitlines() if line.startswith("worker    review-1 ")]
+        self.assertIn(" worker.impl-1  caps 8 CPUs, 16 GiB  anthropic/", impl)
+        self.assertIn(" worker.review-1  caps 2 CPUs, 4 GiB  anthropic/", review)
+        # ONE PARSER: a fractional CPU count is exact, a finer one or a malformed size refuses with nothing changed.
+        before = self.snapshot()
+        for flags, needle in ((("--cpus", "1.0005"), "at most three decimals"), (("--memory", "lots"), "--memory is a size"),
+                              (("--memory", "1M"), "memory_bytes must be a positive bounded integer")):
+            with self.subTest(flags=flags):
+                code, said = self.add("impl-2", *flags, request="bad-" + flags[1])
+                self.assertEqual(code, 2, said)
+                self.assertIn(needle, said)
+                self.assertIn("Nothing was changed.", said)
+                self.assertEqual(self.snapshot(), before)
+        code, said = self.add("impl-2", "--cpus", "1.5", "--memory", "3072M")
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.bounds(self.inputs(), "impl-2")[0], {"cpu_millis": 1500, "memory_bytes": 3 * self.GIB})
+
+    def test_set_resources_changes_one_stopped_worker_in_place_and_mints_a_generation(self):
+        self.pair()
+        before_inputs = self.inputs()
+        caps, digest = self.bounds(before_inputs, "impl-1")
+        review = self.bounds(before_inputs, "review-1")
+        code, said = self.pool("set-resources", "impl-1", "--cpus", "6", "--memory", "12G", "--instance", self.selector)
+        self.assertEqual(code, 0, said)
+        self.assertIn("resources impl-1 2 CPUs, 4 GiB -> 6 CPUs, 12 GiB; every other selection it was composed with is "
+                      "kept; attempts already admitted keep the caps they were admitted with", said)
+        after = self.inputs()
+        # THE GENERATION THE NEXT ACTIVATION MINTS for the changed pool (`pool.minted_generation`: this pool was never
+        # activated, so 1), recorded and printed, so start activates the new caps (a stale one would refuse).
+        self.assertIn("generation " + str(after["pool_generation"]) + ";", said)
+        self.assertIsNone(pool.stale_generation(os.path.join(self.state, "deployment.json")))
+        for document in (after, self.configuration()):
+            new, changed = self.bounds(document, "impl-1")
+            self.assertEqual(new, {"cpu_millis": 6000, "memory_bytes": 12 * self.GIB})
+            # A NEW RUNTIME PROFILE, the other worker untouched.
+            self.assertNotEqual(changed, digest)
+            self.assertEqual(self.bounds(document, "review-1"), review)
+        old = next(one for one in before_inputs["workers"] if one["worker_id"] == "impl-1")
+        new = next(one for one in after["workers"] if one["worker_id"] == "impl-1")
+        for member in ("participant", "role"):
+            self.assertEqual(new[member], old[member])
+        for member in ("image_digest", "network", "credential_profile", "task_document", "workspace_group"):
+            self.assertEqual(new["deployment"][member], old["deployment"][member])
+        self.assertEqual(new["deployment"]["provider_contract"]["selection"], old["deployment"]["provider_contract"]["selection"])
+        # ONE MEMBER NAMED KEEPS THE OTHER; THE SAME CAPS AGAIN CHANGE NOTHING.
+        code, said = self.pool("set-resources", "impl-1", "--memory", "8G", "--instance", self.selector)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.bounds(self.inputs(), "impl-1")[0], {"cpu_millis": 6000, "memory_bytes": 8 * self.GIB})
+        settled = self.snapshot()
+        code, said = self.pool("set-resources", "impl-1", "--cpus", "6", "--memory", "8G", "--instance", self.selector)
+        self.assertEqual(code, 0, said)
+        self.assertIn("unchanged worker impl-1 already has 6 CPUs, 8 GiB", said)
+        self.assertEqual(self.snapshot(), settled)
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertIn("caps 6 CPUs, 8 GiB", said)
+
+    def test_every_set_resources_refusal_names_its_runnable_fix_and_changes_nothing(self):
+        self.pair()
+        before = self.snapshot()
+        # NAMING NO CAP, AN UNKNOWN WORKER, A BAD SIZE.
+        for argv, needle, fix in (
+                (("impl-1",), "name the caps to change", ["pool", "set-resources", "impl-1", "--cpus", "<cpus>"]),
+                (("nobody", "--cpus", "4"), "worker 'nobody' is not configured", ["pool", "check", "--instance"]),
+                (("impl-1", "--memory", "4X"), "--memory is a size", None)):
+            with self.subTest(argv=argv):
+                code, said = self.pool("set-resources", *argv, "--instance", self.selector)
+                self.assertEqual(code, 2, said)
+                self.assertIn(needle, said)
+                self.assertIn("Nothing was changed.", said)
+                if fix:
+                    self.assertTrue(any(one[1:1 + len(fix)] == fix for one in self.fixes(said)), said)
+                self.assertEqual(self.snapshot(), before)
+        # A CONFIGURED WORKER'S CAPS ARE NOT ADD-WORKER'S: the refusal names set-resources, which runs as printed.
+        code, said = self.add("impl-1", "--cpus", "4", request="again")
+        self.assertEqual(code, 2, said)
+        [fix] = [one for one in self.fixes(said) if one[1:3] == ["pool", "set-resources"]]
+        self.assertEqual(fix[3:], ["impl-1", "--cpus", "4", "--memory", "<size>", "--instance", self.selector])
+        self.assertEqual(self.snapshot(), before)
+        code, said = self.run_printed([*fix[:fix.index("--memory")], *fix[fix.index("--instance"):]])
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.bounds(self.inputs(), "impl-1")[0], {"cpu_millis": 4000, "memory_bytes": 4 * self.GIB})
+
+    def test_a_serving_instance_refuses_naming_its_stop_command(self):
+        self.pair()
+        before = self.snapshot()
+        held = instance.read(self.selector)
+        with mock.patch.object(stack, "ownership", lambda record: stack.LIVE):
+            code, said = self.pool("set-resources", "impl-1", "--cpus", "8", "--instance", self.selector)
+        self.assertEqual(code, 2, said)
+        self.assertIn("`pool set-resources` reconfigures what it serves: stop it, rerun this command", said)
+        for verb in ("stop", "start"):
+            self.assertIn(instance.lifecycle(instance.layout(held["destination"]), verb, instance.channel(held),
+                                             held.get("identity"), self.selector), said)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_live_stage_on_the_old_profile_is_remapped_onto_the_new_one(self):
+        """The worker's runtime profile changes, so a live stage its old profile serves is recorded in
+        `stage_image_upgrades` (the remap `pool upgrade-image` records, `worker_image_upgrade.remap_stages`) and the
+        change strands no pin; the stage's Job keeps the caps it was admitted with (`test_worker_resource_caps`)."""
+        from baton_v12.job_manager import stage_roles
+        from tools import worker_image_upgrade
+        self.pair()
+        _caps, digest = self.bounds(self.inputs(), "impl-1")
+        old = next(one for one in self.inputs()["workers"] if one["worker_id"] == "impl-1")["deployment"]
+        stage = {"stage_id": "job-1/implementation", "kind": "implementation", "profile_name": old["profile_name"],
+                 "profile_digest": digest, "approval_gated": False,
+                 "frozen": dict(stage_roles.key_stage("implementation"))}
+        # THE REAL PREFLIGHT AND REPEAT (review r1): only the Jobs' stages are fed.
+        with mock.patch.object(worker_image_upgrade, "upgrade_stages", lambda selector, status: [stage]):
+            code, said = self.pool("set-resources", "impl-1", "--cpus", "4", "--instance", self.selector)
+        self.assertEqual(code, 0, said)
+        for amended in (self.inputs(), self.configuration()):
+            new = next(one for one in amended["workers"] if one["worker_id"] == "impl-1")["deployment"]
+            self.assertNotEqual(new["profile_digest"], digest)
+            # Both workers' old profile serves the stage (one image and model), so its recorded membership is kept.
+            self.assertEqual(amended["stage_image_upgrades"], {"job-1/implementation": {
+                "worker_ids": ["impl-1", "review-1"], "kind": "implementation", "original_name": old["profile_name"],
+                "original_digest": digest}})
+
+    def test_a_host_only_run_pins_nothing_and_is_not_read(self):
+        """Review r1: a Run with no submitted stage (a host-only Run) has no submission to read stages from."""
+        from tools import worker_image_upgrade
+        self.assertEqual(worker_image_upgrade.upgrade_stages({}, {"jobs": [{"job_id": "host-run", "stages": []}]}), [])
+
+    def test_a_pending_image_upgrade_refuses_naming_its_retry(self):
+        """Review r1: a resize is a publication; during an interrupted `pool upgrade-image` it refuses, naming that
+        command's retry, so the upgrade's recorded configuration stays the one its retry compares."""
+        from tools import worker_image_upgrade
+        self.pair()
+        Path(self.state, worker_image_upgrade.INTENT).write_text(json.dumps({"selection": {
+            "worker": "impl-1", "from_image": "sha256:" + "1" * 64, "image": "sha256:" + "3" * 64, "cli_build": "2.1.248",
+            "source": "/src"}}))
+        before = self.snapshot()
+        code, said = self.pool("set-resources", "impl-1", "--cpus", "4", "--instance", self.selector)
+        self.assertEqual(code, 2, said)
+        self.assertIn("retry the pending pool upgrade-image before publishing configuration", said)
+        self.assertTrue(any(one[1:3] == ["pool", "upgrade-image"] for one in self.fixes(said)), said)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_check_of_an_install_document_prints_every_workers_caps(self):
+        """Review r1: `pool check --inputs` names each worker's caps like the installed check."""
+        self.registered()
+        self.assertEqual(self.first("--cpus", "3", "--memory", "6G")[0], 0)
+        code, said = self.pool("check", "--inputs", os.path.join(self.state, "install-inputs.json"))
+        self.assertEqual(code, 0, said)
+        [line] = [one for one in said.splitlines() if one.startswith("worker    impl-1 ")]
+        self.assertTrue(line.endswith(" worker.impl-1  caps 3 CPUs, 6 GiB"), line)

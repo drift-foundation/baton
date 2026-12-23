@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 
+from baton_v12 import provider_policy
 from tools import instance, pool, worker_image_upgrade as images
 from tools.runtime_upgrade import UpgradeRefusal, unresolved
 from tools.worker_image_upgrade import file_identity
@@ -72,7 +73,8 @@ def provider_workers(deployment):
 def probe_operand(worker):
     """The probe's one operand: the worker's stored selection and adapter options."""
     dep = worker["deployment"]
-    options = dict(network=dep["network"], design=worker["role"] == "design")
+    # 084B1c: the adapter's own variant, never the worker's role (a worker may name none).
+    options = dict(network=dep["network"], **provider_policy.adapter_options(dep["provider_contract"]["adapter"]))
     return json.dumps([dep["provider_contract"]["selection"], options])
 
 

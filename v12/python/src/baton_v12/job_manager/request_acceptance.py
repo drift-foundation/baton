@@ -175,6 +175,13 @@ def manual_binding(store, job_id):
     return None if row is None else dict(job_id=job_id, legacy_receipt=json.loads(row[0]), binding=None)
 
 
+def is_manual_request(store, request_id):
+    """084S: whether REQUEST_ID is an accepted MANUAL container request. Its Authority Run is the request id; its
+    MANUAL record is the document's own job id (`create_manual`), so a Run is resolved as MANUAL here, never there."""
+    held = status(store, request_id)
+    return held is not None and held["acceptance"]["workflow"] == MANUAL_WORKFLOW
+
+
 def require_manual_lineage(store, execution):
     from . import manual, admission_drain
     if admission_drain.execution_state(store)["open"] is not None:

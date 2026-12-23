@@ -556,8 +556,10 @@ class ServingEnding(ServingContextCase):
         # so that assertion could hold either way. The basis is the preservation policy.
         preserved = Path(roots["inputs"])
         self.assertTrue(preserved.is_dir(), preserved)
+        # 084B3: the attempt's assignment context (`handoff.json`) is delivered
+        # beside the task on every attempt of a template stage.
         self.assertEqual(sorted(one.name for one in preserved.iterdir()),
-                         ["assignment.json", "input.json", "source", "task.json"])
+                         ["assignment.json", "handoff.json", "input.json", "source", "task.json"])
         # AND THE MATERIAL IS THE MATERIAL, not an empty shell left behind.
         self.assertTrue((preserved / "task.json").read_bytes())
         self.assertEqual(self.calls_count(), 1)

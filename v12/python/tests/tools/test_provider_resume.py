@@ -1297,7 +1297,9 @@ class ManagerProcessDeath(CrashBoundaries):
         def captured(composition, serving, stage):
             asked.append((serving, dict(stage)))
             raise RuntimeError("the manager process died here")
-        with mock.patch.object(type(worker.stage), "resume_interrupted", captured):
+        # 084L3: every template worker composes per lane; each lane's composition is a `StageComposition`.
+        from tools import stage_execution
+        with mock.patch.object(stage_execution.StageComposition, "resume_interrupted", captured):
             self.assertEqual(self.ticks(held, 1), 1)
         [(serving, stage)] = asked
         self.assertEqual(stage["attempt_id"], second)
@@ -2369,9 +2371,14 @@ class DesignResumes(ClaudeScript, design.NineWorkerCase):
         inputs = self.mounted(held.composed, "design", second)["inputs"]
         task = json.loads(Path(inputs, "task.json").read_text())
         self.assertIn(task["instructions"], prompt)
-        self.assertEqual(json.loads(Path(inputs, "handoff.json").read_text())["role"], "design")
+        # 084L3 (owner Round 12: a configured role restricts nothing): the
+        # Job's source pin makes its implementation worker the designer, so the
+        # handoff and the settled phase name that worker's launch role; the
+        # handoff carries the design stage.
+        handoff = json.loads(Path(inputs, "handoff.json").read_text())
+        self.assertEqual((handoff["role"], handoff["stage"]["key"]), ("implementation", "design"))
         settled = session_continuity.settled_of(held.control, second)
-        self.assertEqual((settled["phase"], settled["outcome"]), ("design", "resumed"))
+        self.assertEqual((settled["phase"], settled["outcome"]), ("implementation", "resumed"))
         self.assertEqual(model_attribution.assessment_of(held.control, second)["outcome"], "matched")
 
 
@@ -3802,3 +3809,14 @@ class StatusWords(TestCase):
         self.assertEqual(attempts[2]["ending"], "resume-discarded")
         self.assertTrue(attempts[3]["context"].startswith("context fresh (resume discarded: the provider refused)"))
         self.assertEqual(view._live_session_text(stage), view.provider_session_text(successor))
+
+
+class OnlyAProducerResumes(TestCase):
+    """084C3: which attempts resume is read through the frozen stage lookup, not a list of stage words."""
+
+    def test_producers_resume_and_reviews_and_operations_are_fresh(self):
+        self.assertEqual({key: session_continuity.resumes(key) for key in (
+            "implementation", "design", "review", "design-review", "publication", "integration", None)},
+            {"implementation": True, "design": True, "review": False, "design-review": False, "publication": False,
+             "integration": False, None: False})
+        self.assertEqual(sorted(session_continuity.ROLES), ["design", "implementation"])

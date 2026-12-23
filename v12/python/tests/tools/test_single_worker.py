@@ -8325,6 +8325,187 @@ class ThreeWorkersOneJobThreeImages(SingleWorkerCase):
         self.assertNotEqual(messages[0], messages[1])
 
 
+class RolelessWorkerServesAnyTemplateStage(SingleWorkerCase):
+    """084B1c: A WORKER NAMING NO ROLE (`launch_role: null`) is admitted, serves a producer and a review assignment
+    of one Job, each in the lane its stage's kind selects, and refuses an operation's stage (publication,
+    integration, a MANUAL report). The MANUAL report is keyed by its template, never by a role word."""
+
+    configured_as = ThreeWorkersOneJobThreeImages.configured_as
+    held = ThreeWorkersOneJobThreeImages.held
+    stage_for = ThreeWorkersOneJobThreeImages.stage_for
+    job_for = ThreeWorkersOneJobThreeImages.job_for
+    worker_for = ThreeWorkersOneJobThreeImages.worker_for
+
+    def roleless(self):
+        given, manifest = self.configured_as(0, "implementation")
+        return dict(given, launch_role=None), manifest
+
+    def test_a_worker_with_no_role_is_admitted_for_every_lane(self):
+        given, _manifest = self.roleless()
+        held = single_worker._held(given)
+        self.assertIsNone(held["launch_role"])
+        self.assertEqual(single_worker.launch_roles(held), ("implementation", "review"))
+
+    def test_it_serves_a_produce_and_a_review_assignment_of_one_job(self):
+        given, manifest = self.roleless()
+        worker, job = self.worker_for(given), self.job_for(manifest)
+        for key, lane in (("implementation", "implementation"), ("review", "review"),
+                          ("design", "implementation"), ("design-review", "review")):
+            with self.subTest(stage=key):
+                stage = self.stage_for(key)
+                self.assertIsNone(worker._matches(stage, job))
+                self.assertEqual(worker._given_for(stage)["launch_role"], lane)
+        self.assertIsNone(worker.given["launch_role"], "the installed configuration is never written to")
+
+    def test_it_refuses_an_operations_stage(self):
+        given, manifest = self.roleless()
+        worker, job = self.worker_for(given), self.job_for(manifest)
+        for key in ("integration", "publication", "research"):
+            with self.subTest(stage=key), self.assertRaises(ContractRefusal) as caught:
+                worker._matches(self.stage_for(key), job)
+            self.assertIn("not a template stage", caught.exception.message)
+
+    def test_a_team_stage_reads_its_lane_from_the_jobs_frozen_record(self):
+        """A team template's stage key is no built-in: the lane comes from the Job's own frozen record (its kind),
+        never from the key or the role word."""
+        given, _manifest = self.roleless()
+        held = single_worker._held(given)
+        records = {"investigate": {"key": "investigate", "name": "Investigate", "role": "investigator",
+                                   "kind": "produce", "depends_on": ()},
+                   "critique": {"key": "critique", "name": "Critique", "role": "critic",
+                                "kind": "review", "depends_on": ("investigate",)}}
+
+        def reader(*, job_id):
+            return None
+        reader.stage_record = lambda stage: records[stage["kind"]]
+        for key, lane in (("investigate", "implementation"), ("critique", "review")):
+            with self.subTest(stage=key):
+                self.assertEqual(single_worker.given_for_job(held, reader, self.stage_for(key))["launch_role"], lane)
+
+    def test_a_configured_role_restricts_nothing(self):
+        # 084L3 (owner Round 12): a review-configured worker takes an implementation stage, launched in its lane
+        # (`single_worker.lane_given`), and its own lane's stages under its own role; an operation stays refused.
+        given, manifest = self.configured_as(1, "review")
+        for key in ("implementation", "design-review"):
+            self.assertIsNone(self.worker_for(given)._matches(self.stage_for(key), self.job_for(manifest)), key)
+        self.assertEqual(single_worker.lane_given(given, "implementation")["launch_role"], "implementation")
+        self.assertIs(single_worker.lane_given(given, "review"), given)
+        with self.assertRaises(ContractRefusal):
+            self.worker_for(given)._matches(self.stage_for("integration"), self.job_for(manifest))
+
+    def test_a_design_adapter_launches_every_lane_its_worker_serves(self):
+        # 084L3 review r2/r3 item 7: a design-configured worker's design adapter, its label unchanged, launches the
+        # implementation and review lanes `lane_given` composes for it (`provider_policy.launch_roles`), so Codex
+        # accepts them; an operation's role stays its own.
+        from baton_v12 import provider_policy
+        for provider in ("claude", "codex"):
+            label = provider_policy._context_label(provider, design=True)
+            self.assertEqual(label["roles"], ["design"])  # an installed design adapter's label, unchanged
+            for role in single_worker.launch_roles({"launch_role": "design"}):
+                provider_policy.validate_execution({"provider": provider, "design": True, "context_label": label}, role)
+        self.assertEqual(single_worker.launch_roles({"launch_role": "design"}), ("design", "implementation", "review"))
+        self.assertEqual(single_worker.launch_roles({"launch_role": "integration"}), ("integration",))
+
+    def test_the_manual_report_is_keyed_by_its_phase_identity(self):
+        """A Job with a MANUAL phase is served the report delivery whatever the worker's role says; a report-only
+        worker offered any other Job's stage is refused; an ordinary stage keyed `research` (Drift's producer) is
+        no MANUAL report."""
+        from baton_v12.job_manager import research
+        given, _manifest = self.roleless()
+        held = dict(single_worker._held(given), provider_contract={"adapter": {"research": True}})
+
+        def reader(*, job_id):
+            return None
+        reader.research = lambda job_id: None
+        with self.assertRaises(ContractRefusal) as caught:
+            single_worker.given_for_job(held, reader, self.stage_for("implementation"))
+        self.assertIn("no selected phase", caught.exception.message)
+        reader.research = lambda job_id: {"document": {"marker": job_id}}
+        seen = []
+        original = research.delivery
+        research.delivery = lambda given, phase: seen.append(phase) or "report"
+        self.addCleanup(setattr, research, "delivery", original)
+        self.assertEqual(single_worker.given_for_job(held, reader, dict(self.stage_for("research"), job_id="job-a")),
+                         "report")
+        self.assertEqual(seen, [{"marker": "job-a"}])
+        self.assertFalse(research.report_only(dict(held, provider_contract={"adapter": {}})))
+        reader.research = lambda job_id: None
+        self.assertIsNone(single_worker.manual_phase(reader, dict(self.stage_for("research"), job_id="job-a")))
+        self.assertIsNone(single_worker.manual_phase(None, dict(self.stage_for("research"), job_id="job-a")))
+
+
+class AModelFreeProviderWorkerLaunches(SingleWorkerCase):
+    """084B1c (review r1 items 2, 4, C-d): a provider worker naming only its provider account and image (provider and
+    CLI build; no model, no reported identity, no role) is admitted, and each assignment's selection names the model
+    its argv, runtime profile and attribution read."""
+
+    from baton_v12.provider_policy import CLAUDE_BUILDS, CODEX_BUILDS
+    BUILDS = {"claude": sorted(CLAUDE_BUILDS)[0], "codex": sorted(CODEX_BUILDS)[0]}
+    del CLAUDE_BUILDS, CODEX_BUILDS
+
+    def provider_config(self, provider):
+        from baton_v12 import provider_policy as policy
+        selection = {"provider": provider, "cli_build": self.BUILDS[provider]}
+        adapter = policy.adapter(selection, network=self.config["network"])
+        profile = {"schema": "baton.single-implementation-runtime-profile/2", "provider": provider,
+                   "cli_build": selection["cli_build"], "runtime_uid": os.getuid(),
+                   "image_digest": self.config["image_digest"]}
+        slot = policy.credential_slot(provider)
+        given = copy.deepcopy(self.config)
+        given.update(schema=single_worker.PROVIDER_CONFIG_SCHEMA, provider_context=None, verifier_layout=None,
+                     launch_role=None, credential_slots=[slot],
+                     credential_profile={slot: next(iter(self.config["credential_profile"].values()))},
+                     provider_contract={"selection": selection, "runtime_profile": profile, "adapter": adapter},
+                     provider_home_root=os.path.join(os.path.dirname(self.config["workspace_storage"]), "job-work"),
+                     profile_digest=digest(profile), adapter_digest=digest(adapter))
+        manifest = copy.deepcopy(given["input_manifest"])
+        manifest.update(runtime_profile_digest=digest(profile), tool_policy_digest=digest(policy.POLICY))
+        manifest.pop("manifest_digest")
+        manifest["manifest_digest"] = digest(manifest)
+        given["input_manifest"] = manifest
+        return given
+
+    def test_each_provider_is_admitted_and_an_assignment_names_the_model(self):
+        from baton_v12 import provider_policy as policy
+        from baton_v12.provider_policy import attribution
+        for provider in self.BUILDS:
+            with self.subTest(provider=provider):
+                held = single_worker._held(self.provider_config(provider))
+                self.assertIsNone(held["launch_role"])
+                contract = held["provider_contract"]
+                self.assertNotIn("requested_model", contract["selection"])
+                delivery = policy.delivery(contract, adapter_digest=held["adapter_digest"],
+                                           profile_digest=held["profile_digest"],
+                                           tool_policy_digest=held["input_manifest"]["tool_policy_digest"],
+                                           authority_uuid="a" * 32, job_id="job-a", worker_id="w", attempt_id="att")
+                with self.assertRaises(policy.PolicyRefusal) as refused:
+                    policy.argv(contract["adapter"], contract["selection"], "prompt")
+                self.assertIn("names no model", str(refused.exception))
+                for lane, model in (("implementation", "model-produce"), ("review", "model-review")):
+                    assigned = attribution.assigned(delivery, {"model": model, "reported_identity": model + "-id"})
+                    ran = assigned["contract"]
+                    self.assertEqual(ran["runtime_profile"]["model"], model)
+                    self.assertEqual(ran["runtime_profile"]["reported_identity"], model + "-id")
+                    argv = policy.argv(ran["adapter"], ran["selection"], "prompt")
+                    self.assertIn(model, argv)
+                    policy.validate_execution(ran["adapter"], lane)
+
+    def test_a_model_without_its_identity_is_refused(self):
+        from baton_v12 import provider_policy as policy
+        with self.assertRaises(policy.PolicyRefusal):
+            policy.selection({"provider": "claude", "cli_build": "2.1.247", "requested_model": "m"})
+
+    def test_required_context_stays_a_configured_implementation_rule(self):
+        """Review r1 EDGE: a role-less worker cannot also require a producer's retained context, which its review
+        assignments would refuse."""
+        given = copy.deepcopy(self.config)
+        given.update(launch_role=None, schema=single_worker.CONTEXT_CONFIG_SCHEMA,
+                     provider_context={"mode": "required", "storage": self.root, "profile_digest": "sha256:" + "c" * 64})
+        with self.assertRaises(ContractRefusal) as refused:
+            single_worker._held(given)
+        self.assertIn("retained implementation only", refused.exception.message)
+
+
 class TheDeploymentCanStopWhatItStarted(SingleWorkerCase):
     """W236087 R2a: the composed worker's own cancellation, and its honesty.
 

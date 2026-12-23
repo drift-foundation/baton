@@ -586,7 +586,8 @@ def _converse(store, operations, held):
                 stage_id=stage_id, episode=attempt["episode"],
                 attempt_id=attempt["attempt_id"], act=act, outcome="deferred",
                 detail=dict(reason, **_noted(
-                    _defer(store, _owed_of(attempt, act), reason)))))
+                    _defer(store, _owed_of(attempt, act), reason,
+                           operation_id=_journal_exits(store, _owed_of(attempt, act), refusal))))))
             continue
         if act == "conclude":
             held = _held(store, _owed_of(attempt, act), performed)
@@ -773,7 +774,8 @@ def _recover_endings(store, operations, spoken):
                 stage_id=intent["stage_id"], episode=intent["episode"],
                 attempt_id=intent["attempt_id"], act="conclude",
                 outcome="deferred",
-                detail=dict(reason, **_noted(_defer(store, owed, reason)))))
+                detail=dict(reason, **_noted(_defer(store, owed, reason,
+                                                    operation_id=_journal_exits(store, owed, refusal))))))
             continue
         held = _held(store, {"stage_id": intent["stage_id"],
                              "episode": intent["episode"], "act": "conclude",
@@ -1049,7 +1051,7 @@ def _refresh(store, operations):
                 # reason names by its operation identity.
                 _defer(store, dict(members, act=REFRESH_ACT),
                        {"category": refusal.category, "code": refusal.code, "message": refusal.message},
-                       operation_id=_refresh_exits(store, members, refusal))
+                       operation_id=_journal_exits(store, members, refusal))
             continue
         except delegation.RefreshUnavailable as unreachable:
             # AN ENGINE THAT COULD NOT BE ASKED IS NOT A RUNTIME THAT IS GONE.
@@ -1135,8 +1137,13 @@ def _shaped(held):
     return exits
 
 
-def _refresh_exits(store, members, refusal):
-    """Journal a refresh refusal's exits, once per distinct content, and answer the record's operation identity.
+def _journal_exits(store, members, refusal):
+    """Journal a deferral's refusal exits, once per distinct content, and answer the record's operation identity.
+
+    05L-D round 3 for an integration refresh; 09A review r1 item 4 for every
+    refused owed act (a refused conclude names its cancel/replace commands),
+    so status prints them from data (`projection._deferral_exits`). The record
+    kind keeps its name (`REFRESH_EXITS`).
 
     None when the refusal carries none. BEST EFFORT, as `_defer` is and for its
     reason: a failure here leaves the reason without its commands, never the

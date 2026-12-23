@@ -10,15 +10,84 @@ import io
 import json
 import os
 import re
+import shlex
 from pathlib import Path
+from unittest import mock
 from uuid import uuid4
 
 from baton_v12.authority import Authority
 from tools import command_errors, instance, job_export, project_catalog, stack_command
-from tests.tools import test_connected_creation, test_job_capture_command
+from tests.job_manager import fixtures as job_manager_fixtures
+from tests.tools import test_connected_creation, test_job_capture_command, test_parked_work_nomination
 
 SCHEMA_FILE = Path(__file__).resolve().parents[3] / 'docs' / 'job-export.schema.json'
 STAMPS = ('app_version', 'source_authority_uuid', 'exported_at')
+
+
+# Job 09C: THE TWO TABLES JOB STORE SCHEMA 20 CHANGED (084L), FROZEN AS SCHEMA 19 WROTE THEM -- the format the
+# previous release installs and this release's `job export` reads (`JobStore.EXPORT_READABLE`, DESIGN DEP-3a).
+SCHEMA_19_TABLES = ("""CREATE TABLE pool_workers (
+  generation INTEGER NOT NULL REFERENCES pool_generations(generation),
+  worker_id TEXT NOT NULL,
+  lane TEXT NOT NULL CHECK (lane IN ('implementation', 'publication', 'review')),
+  participant TEXT NOT NULL,
+  canonical_principal TEXT NOT NULL,
+  profile_name TEXT NOT NULL,
+  profile_digest TEXT NOT NULL,
+  eligible_kinds TEXT NOT NULL,
+  PRIMARY KEY (generation, worker_id),
+  UNIQUE (generation, participant),
+  UNIQUE (generation, worker_id, lane, participant, canonical_principal)
+)""", """CREATE TABLE stage_allocations (
+  assignment_id TEXT PRIMARY KEY,
+  stage_id TEXT NOT NULL,
+  episode INTEGER NOT NULL,
+  generation INTEGER NOT NULL,
+  worker_id TEXT NOT NULL,
+  lane TEXT NOT NULL CHECK (lane IN ('implementation', 'publication', 'review')),
+  participant TEXT NOT NULL,
+  canonical_principal TEXT NOT NULL,
+  preferred_worker_id TEXT,
+  selection_outcome TEXT NOT NULL CHECK (selection_outcome IN
+    ('initial', 'preferred', 'fallback')),
+  allocation_state TEXT NOT NULL CHECK (allocation_state IN
+    ('reserved', 'recovery-required', 'released')),
+  reserved_at TEXT NOT NULL,
+  recovery_required_at TEXT,
+  released_at TEXT,
+  release_reason TEXT,
+  FOREIGN KEY (stage_id, episode) REFERENCES episodes(stage_id, episode),
+  FOREIGN KEY (generation, worker_id, lane, participant, canonical_principal)
+    REFERENCES pool_workers(generation, worker_id, lane, participant,
+                            canonical_principal),
+  CHECK ((allocation_state = 'reserved' AND recovery_required_at IS NULL
+          AND released_at IS NULL AND release_reason IS NULL)
+      OR (allocation_state = 'recovery-required'
+          AND recovery_required_at IS NOT NULL AND released_at IS NULL
+          AND release_reason IS NULL)
+      OR (allocation_state = 'released' AND released_at IS NOT NULL
+          AND release_reason IS NOT NULL))
+)""")
+
+
+def as_schema_19(path):
+    """A schema-20 Job store holding no pool worker or allocation, rewritten as schema 19 wrote it: the two changed
+    tables (and their indexes) in their schema-19 form, and the recorded version 19."""
+    import sqlite3
+    tables = ('stage_allocations', 'pool_workers')
+    with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as db:
+        assert db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == '20'
+        for table in tables:
+            assert db.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0] == 0, table
+        indexes = [sql for (sql,) in db.execute("SELECT sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL AND tbl_name IN (?, ?)", tables)]
+        db.execute('PRAGMA foreign_keys = OFF')
+        db.execute('BEGIN IMMEDIATE')
+        for table in tables:
+            db.execute('DROP TABLE ' + table)
+        for ddl in (*SCHEMA_19_TABLES, *indexes):
+            db.execute(ddl)
+        db.execute("UPDATE meta SET value = '19' WHERE key = 'schema_version'")
+        db.execute('COMMIT')
 
 
 class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
@@ -77,11 +146,26 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
                 authority._core.close(work, operation_id=str(uuid4()), outcome=outcome, rationale=rationale,
                                       actor=self.owner.participant)
 
-    def export(self, selector, name):
+    # 084S: the template these fixtures' Run-less Jobs are given before a load (load refuses a null one).
+    NAMED = 'implementation-review/4'
+
+    def export(self, selector, name, *, fill=True):
+        """The export file and its document; FILL: each null template (a Job that never had a Run) set to `NAMED` in
+        both, as the operator does before a load. `self.unnamed`: the Jobs it filled."""
         path = os.path.join(self.root, name)
         out, _ = self.stack('job', 'export', '--instance', selector, '--output', path)
         self.assertIn('exported ', out)
-        return path, json.loads(Path(path).read_text())
+        return path, (self.named(path) if fill else json.loads(Path(path).read_text()))
+
+    def named(self, path):
+        """The export file at PATH with each null template set to `NAMED`; `self.unnamed`: the Jobs it named."""
+        document = json.loads(Path(path).read_text())
+        self.unnamed = [job['job_id'] for job in document['jobs'] if job['template'] is None]
+        if self.unnamed:
+            for job in document['jobs']:
+                job['template'] = job['template'] or self.NAMED
+            Path(path).write_text(json.dumps(document, ensure_ascii=False))
+        return document
 
     def fresh_instance(self):
         """A second, empty instance of the same release. The installer fixture's worker documents are sealed over
@@ -118,6 +202,9 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
                          [('design', 'A1 question'), ('ops', 'B2 note'), ('design', 'A3 answer: multi\nline')])
         self.assertEqual(by_id[self.second]['prerequisites'], [self.first])
         self.assertEqual(by_id[self.first]['state'], 'open')
+        # 084S: a Job that never had a Run carries a null template (the member is always written); the operator names
+        # one before the load (`export`'s fill).
+        self.assertEqual(set(self.unnamed), set(by_id))
         # Review C-c: the owner's prose only; a citation that means the same everywhere stays typed; a Run's does not.
         closures = {w: (by_id[w]['outcome'], by_id[w]['rationale'], by_id[w]['evidence'])
                     for w in (self.done, self.dropped, self.on_main, self.by_run)}
@@ -297,9 +384,13 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
         Path(other).write_text(json.dumps(changed))
         _, err = self.load(fresh, other, request, expected=2)
         self.assertRegex(err, 'already bound to `job load` with other arguments: --input')
-        # Loading the source's own export back into it changes nothing.
-        out, _ = self.load(self.selector, path)
+        # Loading an instance's own export back into it changes nothing.
+        own, _ = self.export(fresh, 'own.json')
+        out, _ = self.load(fresh, own)
         self.assertIn('0 loaded', out)
+        # 084S: the source's Run-less Jobs hold no template, so a file naming one is other content, never added.
+        _, err = self.load(self.selector, path, expected=2)
+        self.assertIn('with other template than', err)
 
     def test_an_id_clash_refuses_the_whole_load_with_the_fix(self):
         path, exported = self.export(self.selector, 'jobs.json')
@@ -365,6 +456,156 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
         self.assertEqual(tuple(schema['$defs']['job']['properties']['evidence']['oneOf'][1]['properties']['kind']['enum']),
                          job_export.CARRIED_EVIDENCE)
 
+    # -- 084S: each Job's template -------------------------------------------------
+
+    def with_templates(self, name, templates_by_job):
+        path, exported = self.export(self.selector, name)
+        for job in exported['jobs']:
+            if job['job_id'] in templates_by_job:
+                job['template'] = templates_by_job[job['job_id']]
+        Path(path).write_text(json.dumps(exported))
+        return path, exported
+
+    def test_084S_an_entry_without_a_template_is_refused_naming_the_member(self):
+        # Review r2: a missing member and a null one are named together, in the file's order.
+        path, exported = self.export(self.selector, 'old.json')
+        del next(job for job in exported['jobs'] if job['job_id'] == self.first)['template']
+        next(job for job in exported['jobs'] if job['job_id'] == self.second)['template'] = None
+        Path(path).write_text(json.dumps(exported))
+        fresh = self.fresh_instance()
+        _, err = self.load(fresh, path, expected=2)
+        order = [job['job_id'] for job in exported['jobs'] if job['job_id'] in (self.first, self.second)]
+        self.assertIn(' names no template for Job ' + ', '.join(order) + ' (', err)
+        self.assertIn('set each one\'s `template` member', err)
+        self.assertIn('"template": "implementation-review/4"', err)
+        self.assertIn('nothing was loaded', err)
+        self.assertEqual(self.works(fresh), {})
+
+    def test_084S_design_code_1_loads_as_design_code_2_and_is_recorded_on_the_job(self):
+        path, exported = self.with_templates('dc1.json', {self.first: 'design-code/1', self.done: 'implementation-review/4'})
+        fresh = self.fresh_instance()
+        self.load(fresh, path)
+        _, again = self.export(fresh, 'again.json')
+        carried = {job['job_id']: job['template'] for job in again['jobs']}
+        self.assertEqual((carried[self.first], carried[self.done], carried[self.second]),
+                         ('design-code/2', 'implementation-review/4', self.NAMED))
+        # The load recorded it on the Job, in the Job store's journal.
+        with instance.read_stores(instance.read(fresh), incarnation='084S-test') as (authority, store):
+            self.assertEqual(job_export.job_template(authority, store, self.first), 'design-code/2')
+            self.assertEqual(store.operation_record(job_export.KIND_TEMPLATE + ':' + self.first)['kind'],
+                             job_export.KIND_TEMPLATE)
+        # The same file again changes nothing: its design-code/1 is read as the design-code/2 the Job holds.
+        out, _ = self.load(fresh, path)
+        self.assertIn('0 loaded, ' + str(len(exported['jobs'])) + ' unchanged', out)
+
+    def test_084S_a_template_neither_carried_nor_installed_refuses_naming_template_add(self):
+        from tests.tools import test_template_command
+        path, _ = self.with_templates('team.json', {self.first: 'drift-staged/1'})
+        fresh = self.fresh_instance()
+        _, err = self.load(fresh, path, expected=2)
+        self.assertIn('names the template(s) drift-staged/1 (Job ' + self.first + '), which this instance neither '
+                      'carries nor has installed', err)
+        self.assertIn(shlex.join(command_errors.installed_argv(['template', 'add', '<file>', '--instance', fresh])), err)
+        self.assertEqual(self.works(fresh), {})
+        team = os.path.join(self.root, 'drift-staged-1.json')
+        Path(team).write_text(json.dumps(test_template_command.drift()))
+        self.stack('template', 'add', team, '--instance', fresh)
+        self.load(fresh, path)
+        _, again = self.export(fresh, 'again.json')
+        self.assertEqual(next(job for job in again['jobs'] if job['job_id'] == self.first)['template'], 'drift-staged/1')
+
+    def test_084S_a_null_template_is_refused_naming_every_such_job(self):
+        output = os.path.join(self.root, 'null.json')
+        out, _ = self.stack('job', 'export', '--instance', self.selector, '--output', output)
+        path, exported = output, json.loads(Path(output).read_text())
+        # Review r2: the export names the edits before the load it prints.
+        first, then = [line for line in out.splitlines() if line.startswith(('first, ', 'then, '))]
+        self.assertIn(' names no template for Job ' + ', '.join(job['job_id'] for job in exported['jobs']), first)
+        self.assertIn('`job load` refuses the file until then', first)
+        self.assertIn(' job load --input ' + output, then)
+        fresh = self.fresh_instance()
+        _, err = self.load(fresh, path, expected=2)
+        self.assertIn(' names no template for Job ' + ', '.join(job['job_id'] for job in exported['jobs']), err)
+        self.assertIn('set each one\'s `template` member', err)
+        self.assertIn('nothing was loaded', err)
+        self.assertEqual(self.works(fresh), {})
+
+    def test_084S_a_built_in_name_this_release_lacks_is_never_offered_template_add(self):
+        path, _ = self.with_templates('999.json', {self.first: 'implementation-review/999'})
+        _, err = self.load(self.fresh_instance(), path, expected=2)
+        self.assertIn('implementation-review/999 (Job ' + self.first + '), a built-in template this release does not '
+                      'carry', err)
+        self.assertNotIn('template add', err)
+
+    def test_084S_the_schema_pattern_admits_what_load_admits(self):
+        from baton_v12.job_manager import research
+        schema = json.loads(SCHEMA_FILE.read_text())
+        pattern = schema['$defs']['job']['properties']['template']['pattern']
+        for good in ('implementation-review/4', 'ab/1', 'a' * 48 + '/12', research.TEMPLATE):
+            self.assertRegex(good, pattern)
+            self.assertEqual(job_export._template_of(good, 'w'), good)
+        for bad in ('a/1', 'a' * 49 + '/1', 'Ab/1', 'ab/0', 'ab'):
+            self.assertNotRegex(bad, pattern)
+            with self.assertRaises(job_export.LoadRefusal):
+                job_export._template_of(bad, 'w')
+
+    def test_084S_the_template_is_the_latest_selected_runs_manual_included(self):
+        """Review r1 #4/#5: the Runs are the Authority's Run selection (a refused reservation is none, so it never
+        counts), the latest with a template wins; a MANUAL Run's is `research.TEMPLATE`; a retry reads its origin's;
+        a creation interrupted before its row reads its retained request; with no Run, the template a load recorded."""
+        from baton_v12.job_manager import cost_tier, creation, creation_requests, request_acceptance, research, stage_roles
+        created = {'origin-1': 'baton.v12.job-template.implementation-review/2', 'run-3': 'team-review/1'}
+        def runs(*ids):
+            return mock.Mock(job_runs=lambda work: dict(history=[dict(job_id=one) for one in ids]))
+        with mock.patch.object(request_acceptance, 'is_manual_request', side_effect=lambda store, run: run == 'manual-1'), \
+                mock.patch.object(stage_roles, 'origin_job', side_effect=lambda store, run: 'origin-1' if run == 'retry-1' else None), \
+                mock.patch.object(creation, 'template_version_of', side_effect=lambda store, run: created.get(run)), \
+                mock.patch.object(creation_requests, 'retained_request', side_effect=lambda store, run: dict(
+                    request=dict(template='baton.v12.job-template.implementation-review/3')) if run == 'pending-1' else None), \
+                mock.patch.object(cost_tier, 'committed_result', return_value=dict(template='design-code/2')):
+            store = object()
+            self.assertEqual(job_export.job_template(runs('retry-1'), store, 'W'), 'implementation-review/2')
+            self.assertEqual(job_export.job_template(runs('retry-1', 'manual-1'), store, 'W'), research.TEMPLATE)
+            self.assertEqual(job_export.job_template(runs('manual-1', 'run-3'), store, 'W'), 'team-review/1')
+            self.assertEqual(job_export.job_template(runs('pending-1'), store, 'W'), 'implementation-review/3')
+            self.assertEqual(job_export.job_template(runs('run-3', 'unknown'), store, 'W'), 'team-review/1')
+            self.assertEqual(job_export.job_template(runs(), store, 'W'), 'design-code/2')
+        self.assertIsNone(job_export.job_template(runs(), None, 'W'))
+
+    def test_084S_a_refused_reservation_is_no_run_and_never_names_the_template(self):
+        """Review r1 #4: the reservation a refused `job schedule` leaves (`intended`, no Run selection,
+        test_job_capture_command 834-844) does not override the template a load recorded."""
+        from baton_v12.job_manager import creation
+        path, exported = self.with_templates('r.json', {self.second: 'implementation-review/2'})
+        fresh = self.fresh_instance()
+        self.load(fresh, path)
+        with instance.read_stores(instance.read(fresh), incarnation='084S-test') as (authority, store):
+            self.assertEqual(authority.job_runs(self.second)['history'], [])
+            with mock.patch.object(creation, 'template_version_of', return_value='baton.v12.job-template.design-code/2'):
+                self.assertEqual(job_export.job_template(authority, store, self.second), 'implementation-review/2')
+
+    def test_084S_a_template_that_is_no_name_and_number_is_refused(self):
+        path, _ = self.with_templates('bad.json', {self.first: 'implementation review'})
+        _, err = self.load(self.fresh_instance(), path, expected=2)
+        self.assertIn(self.first + ') template: ', err)
+        self.assertIn('nothing was loaded', err)
+
+    def test_084S_an_interrupted_template_record_is_completed_by_its_own_load(self):
+        from baton_v12.contracts import ContractRefusal
+        path, exported = self.with_templates('t.json', {self.second: 'implementation-review/2'})
+        fresh = self.fresh_instance()
+        first = str(uuid4())
+        with mock.patch.object(job_export, '_record_templates',
+                               side_effect=ContractRefusal('refused', 'precondition', 'the Job store is busy')):
+            _, err = self.load(fresh, path, first, expected=2)
+        self.assertIn('recording their tiers, kinds, templates and archives failed', err)
+        _, err = self.load(fresh, path, expected=2)
+        self.assertRegex(err, 'was recorded by the load ' + first + r', which did not finish recording its .*template')
+        self.load(fresh, path, first)
+        _, again = self.export(fresh, 'again.json')
+        self.assertEqual(next(job for job in again['jobs'] if job['job_id'] == self.second)['template'],
+                         'implementation-review/2')
+
     # -- review r1 --------------------------------------------------------------
 
     def test_a_null_display_id_is_assigned_once_and_matches_on_a_later_load(self):
@@ -392,12 +633,12 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
         refused = ContractRefusal('refused', 'precondition', 'the Job store is busy')
         with mock.patch.object(cost_tier, 'record_asked', side_effect=refused):
             _, err = self.load(fresh, path, first, expected=2)
-        self.assertIn(str(len(exported['jobs'])) + ' Jobs were loaded, but recording their tiers, kinds and archives failed', err)
+        self.assertIn(str(len(exported['jobs'])) + ' Jobs were loaded, but recording their tiers, kinds, templates and archives failed', err)
         self.assertIn('rerun this same command to complete them: baton-v12-stack job load --instance ' + fresh, err)
         self.assertNotIn('nothing was loaded', err)
         # Another request never completes it, and names the load that must.
         _, err = self.load(fresh, path, expected=2)
-        self.assertRegex(err, 'was recorded by the load ' + first + ', which did not finish recording its tier and fit; complete it '
+        self.assertRegex(err, 'was recorded by the load ' + first + ', which did not finish recording its [a-z, ]*template; complete it '
                          'by rerunning that load: baton-v12-stack job load .*--request-id ' + first)
         # Another file is not that load's: its tier differs from what the interrupted load asked, so the ordinary fix.
         changed = json.loads(Path(path).read_text())
@@ -407,7 +648,8 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
         Path(other).write_text(json.dumps(changed))
         def ordinary_clash():
             _, err = self.load(fresh, other, expected=2)
-            self.assertRegex(err, 'already holds Job .*' + tiered['job_id'] + '.* with other tier')
+            # 084S: before the interrupted load finishes, an earlier Job's unrecorded template may clash first.
+            self.assertRegex(err, 'already holds Job .* with other (tier|template)')
             self.assertNotIn('was recorded by the load', err)
         ordinary_clash()
         self.load(fresh, path, first)
@@ -417,11 +659,12 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
         ordinary_clash()
         # A Job made here without a tier is never given one by a load.
         native = json.loads(Path(path).read_text())
-        target = next(job for job in native['jobs'] if job['job_id'] == self.second)
+        target = next(job for job in native['jobs'] if job['job_id'] == self.done)
         target['tier'] = 3
-        Path(path).write_text(json.dumps(native))
+        # 084S: that Job alone, so no other Job's unrecorded template clashes first.
+        Path(path).write_text(json.dumps(dict(native, jobs=[target])))
         _, err = self.load(self.selector, path, expected=2)
-        self.assertRegex(err, 'already holds Job .*' + self.second + '.* with other tier')
+        self.assertRegex(err, 'already holds Job .*' + self.done + '.* with other tier')
 
     def test_an_installed_release_prints_commands_its_own_executable_runs(self):
         """Review r2 K: an export retry names the running (unpacked release's) executable. Review r3 K: the next step,
@@ -456,25 +699,31 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
                             instance.verify(held)
                     else:
                         instance.verify(held)
+        self.named(output)  # 084S: the operator names the Run-less Jobs' templates first
         loaded, _ = self.stack(*argv[1:])
         self.assertIn(' loaded, 0 unchanged', loaded)
         self.assertEqual(set(self.works(fresh)), {job['job_id'] for job in json.loads(Path(output).read_text())['jobs']})
 
     def test_a_tier_job_create_accepts_is_accepted_by_load(self):
-        """Review r3 D: load checks a tier as `job create` does (the one owner scale, overlay included)."""
-        from baton_v12.job_manager import model_catalog
+        """Review r3 D: load checks a tier as `job create` does (the one owner scale). R144 (084T): that scale is the
+        instance's tier map (`pool set-tier`); with none yet any tier is accepted, so the fresh instance maps tiers 1
+        and 2 first. A tier it does not serve refuses the load naming the Job, and (R144, owner rule 2026-12-21)
+        the CLI prints the `pool set-tier` that maps it, whole; once mapped, load and create both accept it."""
         path, exported = self.export(self.selector, 'jobs.json')
         target = next(job for job in exported['jobs'] if job['job_id'] == self.first)
         target['tier'] = 5
         Path(path).write_text(json.dumps(exported))
         fresh = self.fresh_instance()
+        for tier, pair in (('1', 'claude-sonnet-5-5@medium'), ('2', 'claude-opus-5-5@high')):
+            self.stack('pool', 'set-tier', 'claude', tier, pair, '--reported-identity', pair.split('@')[0], '--instance', fresh)
         _, err = self.load(fresh, path, expected=2)
-        self.assertIn('Job ' + self.first + ': ', err)
+        self.assertIn('Job ' + self.first + ': --tier 5 is a tier no provider', err)
+        self.assertIn(shlex.join(command_errors.installed_argv(['pool', 'set-tier', '<provider>', '5', '<model>@<level>',
+                                                                '--reported-identity', '<identity>', '--instance', fresh])),
+                      err.splitlines()[-1])
         self.assertEqual(self.works(fresh), {})
-        overlay = Path(model_catalog.overlay_path(self.state))
-        overlay.parent.mkdir(parents=True, exist_ok=True)
-        overlay.write_text(json.dumps({'schema': model_catalog.SCHEMA, 'models': [
-            {'pattern': 'claude-opus-5-5@max', 'vendor': 'anthropic', 'family': 'opus', 'tier': 5, 'fitted_for': []}]}))
+        self.stack('pool', 'set-tier', 'claude', '5', 'claude-opus-5-5@max', '--reported-identity', 'claude-opus-5-5',
+                   '--instance', fresh)
         self.load(fresh, path)
         _, again = self.export(fresh, 'again.json')
         self.assertEqual(next(job for job in again['jobs'] if job['job_id'] == self.first)['tier'], 5)
@@ -509,9 +758,12 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
     def earlier_release(self):
         """This instance, as an EARLIER release installed it: its recorded runtime is another one (so every command
         that verifies the runtime refuses it), and its stores are the formats the earliest supported releases write
-        (Authority schema 12, Job store schema 19; this fixture fails, and needs a frozen store, once they change)."""
+        (Authority schema 12, Job store schema 19; this fixture fails, and needs a frozen store, once they change).
+        Job 09C: this release writes Job store schema 20 (084L), so the fixture's Job store is turned back into the
+        schema the previous release wrote (`as_schema_19`)."""
         import sqlite3
         selected = instance.read(self.selector)
+        as_schema_19(selected['job_store'])
         for store, version in ((self.owned['authority_store'], 12), (selected['job_store'], 19)):
             with contextlib.closing(sqlite3.connect('file:' + store + '?mode=ro', uri=True)) as db:
                 self.assertEqual(db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], str(version))
@@ -527,8 +779,13 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
                 if p.is_file() and not p.name.endswith(('-wal', '-shm'))}
 
     def test_the_new_export_reads_an_earlier_releases_instance_and_writes_nothing_there(self):
+        from baton_v12.contracts import ContractRefusal
         self.earlier_release()
         before = self.snapshot()
+        # Job 09C: only `job export` widens the shared read-only opener to schema 19; every other reader refuses it.
+        with self.assertRaisesRegex(ContractRefusal, "is schema '19', an older format"):
+            with instance.read_stores(instance.read(self.selector), incarnation='test'):
+                pass
         path, exported = self.export(self.selector, 'old.json')
         self.assertEqual(self.snapshot(), before, 'nothing in the old instance was written')
         self.assertEqual({job['job_id'] for job in exported['jobs']} >= {self.first, self.second, self.done}, True)
@@ -725,7 +982,7 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
         request = str(uuid4())
         with mock.patch.object(job_archive, 'mirror', side_effect=ContractRefusal('refused', 'precondition', 'busy')):
             _, err = self.load(fresh, path, request, expected=2)
-        self.assertIn('recording their tiers, kinds and archives failed', err)
+        self.assertIn('recording their tiers, kinds, templates and archives failed', err)
         self.assertEqual(self.archived(fresh), {})
         _, err = self.load(fresh, path, expected=2)
         self.assertRegex(err, 'was recorded by the load ' + request + ', which did not finish recording its archived_at')
@@ -747,31 +1004,155 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
         self.assertFalse(any(archived for archived, _ in self.status_archived(fresh).values()))
         self.assertEqual(self.works(fresh)[self.done]['status'], 'closed')
 
-    def test_an_open_job_is_never_archived_by_load(self):
+    def test_093_an_archived_open_job_without_a_terminal_run_loads_open_and_archived(self):
+        """093 (owner 2026-12-22, "we want to carry over archive", superseding 08Y's "an open Job never loads archived"):
+        the archive is carried whatever the close state. An open Job with no Run (so no recorded integration to close
+        it on) keeps open, loads parked and archived at its source time; an archive time is still a durable instant."""
         self.archive_some()
         path, exported = self.export(self.selector, 'jobs.json')
         fresh = self.fresh_instance()
         opened = json.loads(Path(path).read_text())
         next(job for job in opened['jobs'] if job['job_id'] == self.first)['archived_at'] = '2026-12-21T00:00:00.000Z'
         Path(path).write_text(json.dumps(opened))
-        _, err = self.load(fresh, path, expected=2)
-        self.assertRegex(err, self.first + r'\) is open, and an open Job is never archived; remove its archived_at; nothing was loaded')
-        self.assertEqual(self.works(fresh), {})
         # Review r1 EDGE: an archive time is a durable instant, checked before anything is written.
         timed = json.loads(Path(path).read_text())
-        next(job for job in timed['jobs'] if job['job_id'] == self.first)['archived_at'] = None
         next(job for job in timed['jobs'] if job['job_id'] == self.done)['archived_at'] = 'yesterday'
-        Path(path).write_text(json.dumps(timed))
-        _, err = self.load(fresh, path, expected=2)
+        Path(path + '.timed').write_text(json.dumps(timed))
+        _, err = self.load(fresh, path + '.timed', expected=2)
         self.assertRegex(err, self.done + r'\) archived_at is .*yesterday.*0000-00-00T00:00:00.000Z; nothing was loaded')
         self.assertEqual(self.works(fresh), {})
-        # The archive owner refuses it too, should a caller skip the file check.
+        out, _ = self.load(fresh, path)
+        self.assertRegex(out, 'loaded parked, archived Job .*' + self.first)
+        self.assertEqual(self.works(fresh)[self.first]['status'], 'open')
+        self.assertEqual(self.archived(fresh)[self.first], (True, '2026-12-21T00:00:00.000Z'))
+        self.assertEqual(self.status_archived(fresh)[self.first], (True, '2026-12-21T00:00:00.000Z'))
+        # It exports again open and archived, exactly as loaded.
+        _, again = self.export(fresh, 'again.json')
+        carried = next(job for job in again['jobs'] if job['job_id'] == self.first)
+        self.assertEqual((carried['state'], carried['archived_at']), ('open', '2026-12-21T00:00:00.000Z'))
+
+
+class ManualRunTemplate(job_manager_fixtures.JobManagerCase):
+    """084S review r2 #5: a MANUAL Run's template, with the request id (its Authority Run) distinct from the MANUAL
+    document's job id, through the real admission (`fixtures.admitted_manual`, `request_acceptance.create_manual`)."""
+
+    def test_a_manual_run_is_resolved_through_its_accepted_request(self):
+        from baton_v12.job_manager import request_acceptance, research
+        store = self.store()
+        job_manager_fixtures.admitted_manual(store, 'study', dict(scope=['docs'], wall_seconds=100))
+        run = request_acceptance.manual_binding(store, 'study')['request_id']
+        self.assertNotEqual(run, 'study')
+        self.assertEqual(job_export.run_template(store, run), research.TEMPLATE)
+        self.assertIsNone(job_export.run_template(store, 'study'))
+        self.assertIsNone(job_export.run_template(store, str(uuid4())))
+
+
+class LoadedJobsSchedule(test_connected_creation.ConnectedCreationCase):
+    """096 (Drift, 12.14.4): a Job exported by ANOTHER Authority and loaded here keeps its full ID -- that
+    Authority's prefix -- and is scheduled under it; this Authority's own load record is what makes that Work its
+    own. A Work id with a foreign prefix this Authority never recorded is still refused, with the prefix rule's own
+    words."""
+
+    OTHER_AUTHORITY = 'f0e1d2c3' + '4' * 24
+    NAMED = ExportAndLoad.NAMED
+    named = ExportAndLoad.named
+    capture_pair = test_job_capture_command.ParkedCreateAndRevise.capture_pair
+    start_argv = test_parked_work_nomination.NominationCase.start_argv
+    schedule_argv = test_parked_work_nomination.NominationCase.schedule_argv
+    display = test_parked_work_nomination.NominationCase.display
+    stack = ExportAndLoad.stack
+    create = ExportAndLoad.create
+    export = ExportAndLoad.export
+    load = ExportAndLoad.load
+
+    def setUp(self):
+        super().setUp()
+        here = self.state
+        # THE SOURCE: an instance of its own Authority, holding two Jobs (the second requires the first).
+        self.state = os.path.join(self.root, 'other-authority', 'instance')
+        self.persisted_identity(self.OTHER_AUTHORITY)
+        # The fixture's worker documents are sealed over `config['authority_uuid']`, so the source's are sealed
+        # over its own Authority while it is installed.
+        from baton_v12.contracts import digest
+        sealed = dict(self.config['input_manifest'], work_ref=dict(authority_uuid=self.OTHER_AUTHORITY,
+                                                                   work_id=self.OTHER_AUTHORITY[:8] + '-W1'))
+        sealed.pop('manifest_digest')
+        sealed['manifest_digest'] = digest(sealed)
+        with mock.patch.dict(self.config, authority_uuid=self.OTHER_AUTHORITY, input_manifest=sealed):
+            self.installed(jobs=[], line_declared_base='a' * 40, canonical_target_id='target-1')
+        source = instance.layout(self.state)['instance']
+        self.assertEqual(instance.read(source)['authority_uuid'], self.OTHER_AUTHORITY)
+        first = self.create('Loaded first', 'Carried over and scheduled', selector=source)
+        second = self.create('Loaded second', 'Needs the first', selector=source)
+        self.stack('job', 'prerequisite', 'add', second, '--instance', source, '--requires', first,
+                   '--request-id', str(uuid4()))
+        self.path, self.exported = self.export(source, 'other-authority.json')
+        self.assertEqual(self.exported['source_authority_uuid'], self.OTHER_AUTHORITY)
+        # THE TARGET: this test's own instance, a different Authority, which loads the file and schedules.
+        self.state = here
+        self.installed(jobs=[], line_declared_base='a' * 40, canonical_target_id='target-1')
+        self.selector = instance.layout(self.state)['instance']
+        self.assertNotEqual(self.owned['authority_uuid'], self.OTHER_AUTHORITY)
+        self.first, self.second = first, second
+
+    def loaded(self):
+        """The two Jobs, by their roles, loaded here under their full IDs, into a fresh instance (as an upgrade
+        does: export, fresh install, load) before anything is captured here, so they keep their display IDs."""
+        self.load(self.selector, self.path)
+        self.capture_pair()
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            for work in (self.first, self.second):
+                self.assertTrue(work.startswith(self.OTHER_AUTHORITY[:8] + '-W'), work)
+                self.assertIsNotNone(authority.work_loaded_by(work))
+        return self.first, self.second
+
+    def schedule(self, work):
+        out, _ = self.stack(*self.schedule_argv(self.display(work)))
+        return json.loads(out)
+
+    def test_a_loaded_job_is_scheduled_under_its_full_id_and_its_run_is_created(self):
+        first, second = self.loaded()
+        self.assertEqual(self.schedule(first)['job_id'], self.job)
+        # 084S: the export now carries the template its Run was created from (the latest Run's).
+        from baton_v12.job_manager import templates
+        argv = self.schedule_argv(self.display(first))
+        named = templates.short_name(templates.version_named(argv[argv.index('--template') + 1]))
+        _, exported = self.export(self.selector, 'scheduled.json')
+        carried = {job['job_id']: job['template'] for job in exported['jobs']}
+        self.assertEqual((carried[first], carried[second]), (named, ExportAndLoad.NAMED))
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            selection = authority.work_selection(first)['selection']
+            self.assertEqual((selection['work_id'], selection['job_id']), (first, self.job))
+            self.assertEqual(authority.job_runs(first)['selected_job_id'], self.job)
+            # The loaded edge between the two loaded Jobs is kept.
+            self.assertEqual([edge['requires'] for edge in authority.prerequisites(second)['edges']], [first])
+
+    def test_a_new_job_requires_a_loaded_one(self):
+        first, _ = self.loaded()
+        new = self.create('New here', 'Needs the loaded one')
+        self.assertTrue(new.startswith(self.owned['authority_uuid'][:8] + '-W'))
+        self.stack('job', 'prerequisite', 'add', new, '--instance', self.selector, '--requires', first,
+                   '--request-id', str(uuid4()))
+        out, _ = self.stack('job', 'prerequisites', new, '--instance', self.selector)
+        self.assertEqual([one['work_id'] for one in json.loads(out)['prerequisites']], [first])
+        self.assertEqual(self.schedule(first)['job_id'], self.job)
+        # The new Job's prerequisite now names the loaded Job's Run, and is not yet done.
+        out, _ = self.stack('job', 'prerequisites', new, '--instance', self.selector)
+        read = json.loads(out)
+        self.assertEqual([(one['work_id'], one['job_id']) for one in read['prerequisites']], [(first, self.job)])
+        self.assertFalse(read['ready'])
+
+    def test_a_never_recorded_foreign_work_id_is_refused_with_the_original_message(self):
+        """Drift's own refusal, word for word, for a Work this Authority never recorded (here: the source's Job
+        before any load)."""
         from baton_v12.authority import Refusal
-        from tools import job_capture_command
-        job = dict(next(job for job in opened['jobs'] if job['job_id'] == self.first), prerequisites=[])
-        with Authority.open(instance.layout(instance.read(fresh)['destination'])['authority_store']) as authority:
-            owner = project_catalog._authenticate(instance.read(fresh), fresh)
-            project, source = job_capture_command.select_project(authority, owner, self.creation_project)
-            with self.assertRaisesRegex(Refusal, 'an open Job never loads archived'):
-                authority.load_works(owner, project_uuid=project, source=source, jobs=[job], operation_id=str(uuid4()))
-        self.assertEqual(self.works(fresh), {})
+        self.capture_pair()
+        with Authority.open(self.owned['authority_store']) as authority:
+            capture = dict(authority.work_capture(self.captures[0]['work_id']), work_id=self.first)
+            with self.assertRaises(Refusal) as refused:
+                authority.reserve_work_job(self.owner, capture=capture, source=self.source, job_id=str(uuid4()),
+                                           request_digest='sha256:' + '0' * 64, route='baton.impl', producers=['baton.impl'])
+            self.assertIsNone(authority.work_selection(self.captures[0]['work_id']))
+            here = authority.authority_uuid
+        self.assertEqual(str(refused.exception), "a Job's input manifest on its own Work Work reference names Work '"
+                         + self.first + "', which does not carry the prefix of authority '" + here + "'")

@@ -4,7 +4,7 @@ from ..records import read_documents as read_rows
 import json
 import hashlib
 from .catalog import _owner, _uuid, select_project
-from .capture import work_capture
+from .capture import check_own_work, work_capture
 from .errors import Refusal
 from .identity import V12, check_work_id, check_text, signature_of
 
@@ -37,6 +37,9 @@ def reserve_work_job(core, owner, *, capture, source, job_id, request_digest, ro
         raise Refusal('nomination capture belongs to another Authority')
     work_id = capture.get('work_id')
     check_work_id(work_id)
+    # 096: the schedule is where a Work id meets this Authority, so the prefix relation is decided here: a Job
+    # loaded with another Authority's prefix is this one's by its load record; a never-recorded one refuses.
+    check_own_work(core, work_id)
     operation = 'work-job-select:' + job_id
     if not isinstance(producers, (tuple, list)) or not producers:
         raise Refusal('nomination requires configured implementation participants')

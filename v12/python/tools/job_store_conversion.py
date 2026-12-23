@@ -479,13 +479,24 @@ def _verify_legacy_roots(connection):
         raise ConversionRefusal("Run lineage differs from original binding and recovery receipts")
 
 
-def _shapes():
-    """Both formats' normalized shapes, derived from this build's SCHEMA."""
+def _shapes(document=None):
+    """Both formats' normalized shapes, derived from this build's SCHEMA. 084L2 (DEP-3a): under a later format the
+    refusal carries the supported move as exits (`store.move_exits`): the release that installed the instance
+    (DOCUMENT's, when known) exports its Jobs, this release is installed fresh and loads them."""
     if schema.SCHEMA_VERSION != TARGET_VERSION:
-        raise ConversionRefusal(
+        from baton_v12 import exits
+        from baton_v12.job_manager.store import move_exits
+        from tools import job_export
+        export = (instance.own_argv(instance.layout(document["destination"]), ["job", "export", "--output", "<jobs.json>"])
+                  if document else None)
+        raise exits.attach(ConversionRefusal(
             "this converter carries schema 18 to 19 and this build's Job store "
             "format is " + str(schema.SCHEMA_VERSION) + "; it is the wrong "
-            "converter for this build. Nothing was changed.")
+            "converter for this build, which converts no store in place. Move the "
+            "instance's Jobs by export, fresh install and load. Nothing was changed."),
+            move_exits(export, "export the instance's Jobs with the release that installed it (its own command)"
+                       + ("" if document else "; no command can be printed without the instance"),
+                       job_export.load_argv("<jobs.json>"), job_export.LOAD_FILL))
     beside = sqlite3.connect(":memory:")
     try:
         beside.row_factory = sqlite3.Row
@@ -796,7 +807,7 @@ def convert(place, settled_status, *, stream, now=_now, retry=None):
     converter_digest = _converter_sha256()
     document = instance.read(place)
     places, authority_uuid = _held(document)
-    shapes = _shapes()
+    shapes = _shapes(document)
     with stack.admission(Path(document["state"])):
         _stopped(Path(document["state"]))
         record = _load(places["record"])
@@ -1017,7 +1028,7 @@ def verify(place, *, stream, now=_now, reader=None):
     reader = reader or job_status.read
     document = instance.read(place)
     places, authority_uuid = _held(document)
-    shapes = _shapes()
+    shapes = _shapes(document)
     with stack.admission(Path(document["state"])):
         _stopped(Path(document["state"]))
         record = _load(places["record"])

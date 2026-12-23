@@ -181,6 +181,41 @@ ACCEPTANCE_MARKER = "owner-closure-acceptance: "
 ACCEPTANCE_MEMBERS = ("schema", "proposal_id", "candidate_digest",
                       "verification", "review", "approval", "integration",
                       "evidence_reference", "evidence_digest", "commit")
+# 093 (PushCoin D57, owner 2026-12-22): a v12 Run's reviewed candidate is accepted by the owner's recorded integration
+# (`job record-integration`, the Job store's receipt), not by an Authority proposal's four receipts. Its acceptance
+# rides the same line: the Run, its accepted candidate, tree and verdict, the integration operation and its commit.
+RUN_ACCEPTANCE_SCHEMA = "baton.v12.run-integration-acceptance/1"
+RUN_ACCEPTANCE_MEMBERS = ("schema", "run", "candidate", "tree", "verdict", "integration", "commit")
+ACCEPTANCES = {ACCEPTANCE_SCHEMA: ACCEPTANCE_MEMBERS, RUN_ACCEPTANCE_SCHEMA: RUN_ACCEPTANCE_MEMBERS}
+
+
+def _acceptance_document(acceptance):
+    """The members of one acceptance its schema names (`ACCEPTANCES`)."""
+    return {name: acceptance[name] for name in ACCEPTANCES[acceptance["schema"]]}
+
+
+def integration_run_fault(outcome, named):
+    """093: THE rule of a closure proved by a Run's recorded integration (`--integration-run`), shared by `job close` and
+    this close: it is a satisfying closure, and that receipt is its whole acceptance, so it names no other proof
+    (`named`: the other proof operands given, as flags). The refusal text, or None."""
+    if named or outcome != SATISFYING:
+        return ("--integration-run closes --outcome satisfying on the Run's recorded integration alone, not with "
+                + (", ".join(named) or repr(outcome)))
+    return None
+
+
+def run_acceptance(store, work_id, run):
+    """093: the acceptance the recorded integration of `run` (a Run the Job store binds to `work_id`) makes, with the
+    closure's prose (`job_archive.integration_closure`), or `(None, None)` when the Run has no integration receipt."""
+    from baton_v12.job_manager import job_archive
+    closure = job_archive.integration_closure(store, work_id, run)
+    if closure is None:
+        return None, None
+    receipt = closure["receipt"]
+    candidate = receipt.get("candidate") or {}
+    return dict(schema=RUN_ACCEPTANCE_SCHEMA, run=closure["run"], candidate=candidate.get("head_object"),
+                tree=candidate.get("tree_object"), verdict=candidate.get("verdict_id"),
+                integration=receipt.get("operation_id"), commit=closure["commit"]), closure["rationale"]
 
 
 def _acceptance_line(acceptance):
@@ -190,8 +225,7 @@ def _acceptance_line(acceptance):
     which is what makes it comparable on retry rather than merely readable.
     """
     return ACCEPTANCE_MARKER + json.dumps(
-        {name: acceptance[name] for name in ACCEPTANCE_MEMBERS},
-        sort_keys=True, separators=(",", ":"))
+        _acceptance_document(acceptance), sort_keys=True, separators=(",", ":"))
 
 
 def _composed_rationale(operator_text, acceptance):
@@ -216,7 +250,7 @@ def _rationale_parts(stored):
         held = json.loads(body)
     except ValueError:
         return stored, None
-    if type(held) is not dict or held.get("schema") != ACCEPTANCE_SCHEMA:
+    if type(held) is not dict or type(held.get("schema")) is not str or held["schema"] not in ACCEPTANCES:
         return stored, None
     return stored[:place], held
 
@@ -682,7 +716,8 @@ def _closure_request(taken, expect):
             "work": taken.work, "outcome": taken.outcome,
             "rationale": taken.rationale, "proposal": taken.proposal,
             "candidate_digest": taken.expect_candidate_digest,
-            "expect_assignment": expect}
+            "expect_assignment": expect,
+            **({"integration_run": taken.integration_run} if getattr(taken, "integration_run", None) else {})}
 
 # -- the verbs ---------------------------------------------------------------
 
@@ -737,7 +772,7 @@ def pending_answer(taken):
         # named. Reported as its own fact: a closure that committed is not
         # undone by a later edit, and an operator auditing a closed Work wants
         # to know about the edit anyway.
-        if accepted is not None and taken.root is not None:
+        if accepted is not None and taken.root is not None and accepted["schema"] == ACCEPTANCE_SCHEMA:
             answer["evidence_now"] = _evidence_now(
                 taken.root, accepted["evidence_reference"],
                 accepted["evidence_digest"])[0]
@@ -1086,13 +1121,22 @@ def _close(taken):
              (("--proposal", taken.proposal),
               ("--expect-candidate-digest", taken.expect_candidate_digest),
               ("--root", taken.root)) if value is not None]
-    if taken.outcome == SATISFYING:
+    ran = [name for name, value in (("--integration-run", taken.integration_run), ("--job-store", taken.job_store))
+           if value is not None]
+    if ran:
+        # 093: a Run's recorded integration is the whole acceptance of a satisfying closure, read from its Job store.
+        fault = ("--integration-run and --job-store go together" if len(ran) != 2
+                 else integration_run_fault(taken.outcome, named))
+        if fault is not None:
+            return command_errors.refused(fault + "; nothing was changed", code=2)
+    if taken.outcome == SATISFYING and not ran:
         if len(named) != 3:
             return command_errors.refused(
                 "a satisfying closure names the candidate it accepts: "
                 "--proposal, --expect-candidate-digest and --root are "
                 "required, because the claim being recorded is that THOSE "
-                "bytes were approved and integrated", code=2)
+                "bytes were approved and integrated (a v12 Run's recorded "
+                "integration: --integration-run and --job-store)", code=2)
     elif named:
         # AN OPERAND SUPPLIED AND IGNORED IS ONE THE CALLER BELIEVES IT CHOSE.
         # These three bind the acceptance a SATISFYING closure records; on any
@@ -1134,6 +1178,18 @@ def _close(taken):
             if accepted is not None:
                 acceptance = dict(accepted, required=True,
                                   outcome=work["outcome"])
+        elif taken.outcome == SATISFYING and taken.integration_run is not None:
+            # 093: the Run's recorded integration is the acceptance (the Job store's receipt, read-only).
+            from baton_v12.job_manager import JobStore
+            from tools.job_manager import _utc_clock
+            with JobStore.open_readonly(taken.job_store, authority_uuid=taken.authority_uuid,
+                                        incarnation="disposition-close-reader", clock=_utc_clock()) as jobs:
+                accepted, _prose = run_acceptance(jobs, taken.work, taken.integration_run)
+            if accepted is None:
+                return command_errors.refused(
+                    f"a satisfying closure of {taken.work!r} is refused: Run {taken.integration_run!r} of this Job has "
+                    f"no recorded integration (`job record-integration`); nothing was changed", code=2)
+            acceptance = dict(accepted, outcome=taken.outcome, required=True)
         elif taken.outcome == SATISFYING:
             proposal, fault = _candidate(authority, taken.work, taken.proposal,
                                          taken.expect_candidate_digest)
@@ -1224,7 +1280,7 @@ def _close(taken):
                     "outcome": taken.outcome,
                     "rationale": _composed_rationale(
                         taken.rationale,
-                        {name: acceptance[name] for name in ACCEPTANCE_MEMBERS}
+                        _acceptance_document(acceptance)
                         if acceptance["required"] else None)}
         if expect is not None:
             operands["expect"] = expect
@@ -1238,7 +1294,7 @@ def _close(taken):
                       "outcome": work["outcome"]},
                   "preserved": preserved}
         # LATER DRIFT, BESIDE THE COMMITTED OUTCOME AND NOT INSTEAD OF IT.
-        if acceptance["required"] and taken.root is not None:
+        if acceptance["required"] and taken.root is not None and acceptance["schema"] == ACCEPTANCE_SCHEMA:
             answer["evidence_now"] = _evidence_now(
                 taken.root, acceptance["evidence_reference"],
                 acceptance["evidence_digest"])[0]
@@ -1338,6 +1394,9 @@ def main(argv=None):
     closing.add_argument("--proposal", default=None)
     closing.add_argument("--expect-candidate-digest", default=None)
     closing.add_argument("--root", default=None)
+    closing.add_argument("--integration-run", default=None, metavar="R",
+                         help="093: a satisfying closure accepting Run R's recorded integration (job record-integration)")
+    closing.add_argument("--job-store", default=None, help="093: the Job store holding --integration-run's receipt")
     closing.add_argument("--expect-assignment", default=None,
                          help="a JSON document holding the exact assignment "
                               "identity this close ends, when one is live")
@@ -1353,7 +1412,8 @@ def main(argv=None):
                            help="full lowercase commit hash, a Job ID (display such as 04J, or full), or Run UUID")
     elsewhere.add_argument("--expect-assignment", default=None,
                            help="JSON file naming the exact live assignment being ended")
-    elsewhere.set_defaults(outcome="satisfied-elsewhere", proposal=None, expect_candidate_digest=None, root=None)
+    elsewhere.set_defaults(outcome="satisfied-elsewhere", proposal=None, expect_candidate_digest=None, root=None,
+                           integration_run=None, job_store=None)
 
     taken = parser.parse_args(argv)
     from baton_v12.authority.errors import Refusal

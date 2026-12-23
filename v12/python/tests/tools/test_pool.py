@@ -603,6 +603,33 @@ class ComposingCase(PoolCase):
     def composing(self, **changes):
         return pool.composed(self.held, **self.selection(**changes))
 
+    FORGED = "f0e1d2c3-W7"
+    FOREIGN_SAID = "the composed input manifest Work reference names Work '%s', which does not carry the prefix of authority"
+
+    def refused_foreign(self, call):
+        """096: one composition naming a Work of another Authority this one never recorded."""
+        self.assertFalse(self.held["authority_uuid"].startswith(self.FORGED.split("-")[0]))
+        with self.assertRaises(pool.PoolRefusal) as caught:
+            call()
+        self.assertIn(self.FOREIGN_SAID % self.FORGED, str(caught.exception))
+
+    def argv(self, into, *extra):
+        return [pool.VERB_COMPOSE, "--deployment", self.place,
+                "--worker-id", "impl-c", "--role", "implementation",
+                "--participant", "baton.impl-c",
+                "--image-reference", "baton-v12-worker:test",
+                "--image-digest", self.IMAGE, "--cli-build", "2.1.247",
+                "--network", self.config["network"],
+                "--provider", "claude", "--requested-model", "claude-sonnet-5-5",
+                "--reported-identity", "claude-sonnet-5-5", "--reasoning-level", "medium",
+                "--credential-sources",
+                os.path.join(self.root, "credential-sources.json"),
+                "--credential", "claude=operator-file:w202663-development",
+                "--workspace-group", str(self.config["workspace_group"]),
+                "--task-document", self.task_file(),
+                "--record", self.RECORD, "--checkout", self.checkout,
+                "--into", into, "--legacy-verifier-layout", *extra]
+
 
 class ComposingAWorkerForThisInstance(ComposingCase):
     """Everything the verb binds and derives, for an explicitly legacy worker."""
@@ -888,6 +915,25 @@ class ComposingAWorkerForThisInstance(ComposingCase):
         self.assertEqual(json.loads(Path(into).read_text())["deployment"]["provider_contract"]["selection"]
                          ["reasoning_level"], "high")
 
+    def test_096_a_job_of_another_authority_this_one_never_recorded_is_refused(self):
+        """096 (review r1 finding 2): the composed manifest no longer relates a Work id to its Authority, so the Work
+        a worker is composed for is held to the schedule's rule: `--job` naming a foreign prefix this Authority's
+        `job load` never recorded refuses with the prefix rule's words, and nothing is written."""
+        self.record_in(self.checkout)
+        into = os.path.join(self.root, "composed", "impl-f.json")
+        import contextlib
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            code = pool.main(self.argv(into, "--work-id", self.FORGED, "--template", pool.TEMPLATE_VERSION), stream=said)
+        self.assertNotEqual(code, 0)
+        self.assertIn(self.FOREIGN_SAID % self.FORGED, said.getvalue())
+        self.assertFalse(os.path.lexists(into))
+
+    def test_096_a_configured_foreign_work_is_refused(self):
+        """096 (review r2 finding 2): with no `--job`, the deployment's own `job_work_id` is held to the same rule."""
+        self.held = dict(self.held, job_work_id=self.FORGED)
+        self.refused_foreign(lambda: self.composing())
+
     def test_a_compose_naming_no_provider_selection_prints_every_missing_flag_and_runs_filled(self):
         """06DS r5 A1: through the installed dispatcher, compose-worker naming
         no provider, identity, model or level is refused with one template
@@ -1072,6 +1118,12 @@ class ComposingTheDeterministicPublicationWorker(ComposingCase):
     def staging(self):
         return bootstrap.publication_staging(
             Path(self.held["state_root"]).parent)
+
+    def test_096_a_publication_worker_for_a_foreign_work_never_recorded_is_refused(self):
+        """096 (review r2 finding 2): the publication worker's Work, named or configured, is held to the same rule."""
+        self.refused_foreign(lambda: self.composing(**self.publication(work_id=self.FORGED)))
+        self.held = dict(self.held, job_work_id=self.FORGED)
+        self.refused_foreign(lambda: self.composing(**self.publication()))
 
     def test_the_wrapper_admits_the_role(self):
         """THE REVIEWER'S PROBE, as a case: the installer's own worker
@@ -1350,23 +1402,6 @@ class ComposingAWorkerForASelectedTemplate(ComposingCase):
         with self.assertRaises(pool.PoolRefusal):
             self.composing(template_version="")
         self.unchanged()
-
-    def argv(self, into, *extra):
-        return [pool.VERB_COMPOSE, "--deployment", self.place,
-                "--worker-id", "impl-c", "--role", "implementation",
-                "--participant", "baton.impl-c",
-                "--image-reference", "baton-v12-worker:test",
-                "--image-digest", self.IMAGE, "--cli-build", "2.1.247",
-                "--network", self.config["network"],
-                "--provider", "claude", "--requested-model", "claude-sonnet-5-5",
-                "--reported-identity", "claude-sonnet-5-5", "--reasoning-level", "medium",
-                "--credential-sources",
-                os.path.join(self.root, "credential-sources.json"),
-                "--credential", "claude=operator-file:w202663-development",
-                "--workspace-group", str(self.config["workspace_group"]),
-                "--task-document", self.task_file(),
-                "--record", self.RECORD, "--checkout", self.checkout,
-                "--into", into, "--legacy-verifier-layout", *extra]
 
     def test_the_command_line_selects_the_template_and_says_so(self):
         self.record_in(self.checkout)
@@ -1756,8 +1791,12 @@ class ExplicitProviderPolicy(ComposingCase):
                 deployment = worker['deployment']
                 self.assertEqual(worker['role'], 'design')
                 adapter = deployment['provider_contract']['adapter']
+                # 084L3 (review r2/r3 item 7): today's design adapter, label unchanged, also launches the implementation
+                # and review lanes its worker serves (`provider_policy.launch_roles`) -- no reinstall.
                 self.assertEqual(adapter['context_label']['roles'], ['design'])
-                self.assertIn(b'Assigned role: design', provider_policy.context_label(adapter, 'design'))
+                for role in ('design', 'implementation', 'review'):
+                    self.assertIn(b'Assigned role: ' + role.encode(), provider_policy.context_label(adapter, role))
+                    provider_policy.validate_execution(adapter, role)
                 profile = deployment['provider_contract']['runtime_profile']
                 from tools import next_run_bindings
                 self.assertEqual(profile['name'], next_run_bindings.content_named(profile, provider)['name'])

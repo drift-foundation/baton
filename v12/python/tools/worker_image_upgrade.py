@@ -12,8 +12,8 @@ import stat
 from baton_v12 import provider_policy
 from baton_v12.contracts import ContractRefusal, digest
 from baton_v12.job_manager import profile_choices
-from baton_v12.job_manager.stage_roles import assignment_role
-from tools import installed_worker, instance, job_status, next_run_bindings
+from baton_v12.job_manager import stage_roles
+from tools import bootstrap, installed_worker, instance, job_status, next_run_bindings
 from tools import pool, runtime_upgrade, stack
 from tools.fresh_attempt_ports import DeploymentBinding
 
@@ -47,10 +47,12 @@ def worker_in(document, worker_id):
 def replacement(worker, image, build):
     deployment = worker["deployment"]
     binding = deployment.get("provider_contract")
-    if not binding or worker["role"] not in ("design", "implementation", "review"):
-        raise pool.PoolRefusal("upgrade-image selects a design, implementation or review provider worker")
+    # 084B1c: A PROVIDER WORKER THAT SERVES TEMPLATE STAGES -- one with no role, or one whose role a built-in stage
+    # has -- and never by a list of stage names; its adapter keeps its own variant.
+    if not binding or not any(bootstrap.serves(worker["role"], one) for one in stage_roles.KEYED.values()):
+        raise pool.PoolRefusal("upgrade-image selects a provider worker that serves template stages")
     selection = provider_policy.selection(dict(binding["selection"], cli_build=build))
-    adapter = provider_policy.adapter(selection, network=deployment["network"], design=worker["role"] == "design")
+    adapter = provider_policy.adapter(selection, network=deployment["network"], **provider_policy.adapter_options(binding["adapter"]))
     profile = dict(binding["runtime_profile"], image_reference=image, image_digest=image, cli_build=build)
     # Certification keys include the name. A new digest must never reuse the old certification key.
     profile = next_run_bindings.content_named(profile, selection["provider"])
@@ -61,6 +63,20 @@ def replacement(worker, image, build):
     return dict(image_digest=image, profile_name=profile["name"], profile_digest=digest(profile),
                 adapter_digest=digest(adapter), input_manifest=manifest,
                 provider_contract=dict(selection=selection, adapter=adapter, runtime_profile=profile))
+
+
+def frozen_stages(store, job_id, stages):
+    """084B1c: each of one Job's STAGES with its FROZEN record (`scheduler.stage_record`, the Job's own retained
+    resolution) as `frozen`, and `approval_gated`: whether an owner approval gates it -- every stage the Job's
+    records mark approved (`stage_roles.approval_after`), and for an approved review the producer it judges
+    (`stage_roles.pair`). Never a key list and never another template's records."""
+    from baton_v12.job_manager import scheduler
+    records = stage_roles.job_stages(store, job_id)
+    approved = [one for one in records if stage_roles.approval_after(one)]
+    gated = {one["key"] for one in approved} | {producer["key"] for producer in (
+        stage_roles.pair(records, one) for one in approved if stage_roles.is_review(one)) if producer is not None}
+    return [dict(stage, frozen=scheduler.stage_record(store, stage, records), approval_gated=stage["kind"] in gated)
+            for stage in stages]
 
 
 def qualify(worker, source, build):
@@ -80,18 +96,20 @@ def qualify(worker, source, build):
 
 
 def upgrade_stages(selector, status):
-    """Read the submitted choices. A status row can name a historical allocation's profile."""
+    """Read the submitted choices. A status row can name a historical allocation's profile. 099 (review r1): a Run with
+    no submitted stage (a host-only Run, open or closed) has no submission and pins no worker profile, so it is
+    skipped rather than read."""
     from baton_v12.job_manager import JobStore
     from baton_v12.job_manager.submission import stages_of
     from tools import stage_execution
 
-    jobs = [job["job_id"] for job in status["jobs"] if not job.get("integration")]
+    jobs = [job["job_id"] for job in status["jobs"] if not job.get("integration") and job.get("stages")]
     if not jobs:
         return []
     store = JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
                                    incarnation=pool.INCARNATION, clock=stage_execution._now)
     try:
-        return [stage for job in jobs for stage in stages_of(store, job)]
+        return [stage for job in jobs for stage in frozen_stages(store, job, stages_of(store, job))]
     finally:
         store.close()
 
@@ -133,22 +151,31 @@ def _replace_worker(document, inputs, stages, selected, after, new_inputs):
         raise pool.PoolRefusal("stored stage upgrades disagree between install inputs and deployment")
     changes = replacement(worker, selected["image"], selected["cli_build"])
     worker_in(after, selected["worker"])["deployment"].update(changes)
-    updates = after.setdefault("stage_image_upgrades", {})
+    remap_stages(document["workers"], worker, stages, after.setdefault("stage_image_upgrades", {}))
+    worker_in(new_inputs, selected["worker"])["deployment"].update(changes)
+
+
+def remap_stages(workers, worker, stages, updates):
+    """THE ONE STAGE REMAP of a worker given a new runtime profile (an image switch, 099: new resource caps): each of
+    the Jobs' `stages` (`upgrade_stages`) whose frozen record `worker`'s CURRENT profile serves is recorded in
+    `updates` (`stage_image_upgrades`) as running on the worker's new one, so the change strands no live pin; a stage
+    already recorded keeps its entry. `workers` are the configured workers before the change."""
+    old = worker["deployment"]
     for stage in stages:
         key = stage["stage_id"]
-        role = assignment_role(stage["kind"])
-        if key in updates or role != worker["role"] or not profile_choices.matches(stage, old["profile_name"], old["profile_digest"]):
+        record = stage["frozen"]
+        if key in updates or not bootstrap.serves(worker["role"], record) or not profile_choices.matches(stage, old["profile_name"], old["profile_digest"]):
             continue
-        members = sorted(other["worker_id"] for other in document["workers"]
-                         if other["role"] == role and profile_choices.matches(
+        members = sorted(other["worker_id"] for other in workers
+                         if bootstrap.serves(other["role"], record) and profile_choices.matches(
                              stage, other["deployment"]["profile_name"], other["deployment"]["profile_digest"]))
-        # Design-stage reservations use the recorded membership even for a single original worker.
-        explicit_members = len(members) > 1 or "eligible_profiles" in stage or stage["kind"] in ("design", "design-review")
+        # Approval-gated stage reservations use the recorded membership even for a single original worker.
+        explicit_members = len(members) > 1 or "eligible_profiles" in stage or stage["approval_gated"]
         identity = {"worker_ids": members} if explicit_members else {"worker_id": worker["worker_id"]}
         if "eligible_profiles" in stage:
             identity["eligible_profiles"] = stage["eligible_profiles"]
         updates[key] = dict(identity, kind=stage["kind"], original_name=stage["profile_name"], original_digest=stage["profile_digest"])
-    worker_in(new_inputs, selected["worker"])["deployment"].update(changes)
+    return updates
 
 
 LAYOUT_RETIRED = "verifier-layout.retired"

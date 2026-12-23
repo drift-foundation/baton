@@ -42,7 +42,7 @@ def select(control, delivery, *, phase, logs_root, home_root=None):
     attempt = delivery["attempt_id"]
     row = attempts.attempt_runtime_of(control, attempt)
     if row is None or row["execution_runtime"] not in ("not-started", "start-requested"):
-        previous = selection_of(control, attempt)
+        previous = _read(control, "provider.selection", attempt)
         if previous != {"delivery": delivery, "phase": phase, "logs_root": logs_root, "home_root": home_root}:
             raise ContractRefusal("integrity", "schema", "model selection cannot change after runtime start")
         return previous
@@ -51,7 +51,15 @@ def select(control, delivery, *, phase, logs_root, home_root=None):
 
 
 def selection_of(control, attempt):
-    return _read(control, "provider.selection", attempt)
+    """The provider selection recorded for ATTEMPT before its runtime start, its delivery's selection being the one
+    the attempt's assignment ran (084B3, `attribution.assigned`): the worker's, with what the attempt's journalled
+    assignment context names. So the argv, the attribution judged against the reported identity and the commit
+    trailers read one selection. `None` for an attempt with no recorded selection."""
+    held = _read(control, "provider.selection", attempt)
+    if held is None:
+        return None
+    from ..job_manager import native_handoffs
+    return dict(held, delivery=attribution.assigned(held["delivery"], native_handoffs.delivered_stage(control, attempt)))
 
 
 def turn_attribution(selection, *, job, run):

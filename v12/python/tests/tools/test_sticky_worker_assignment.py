@@ -10,7 +10,7 @@ from unittest import mock
 
 from baton_v12.contracts import ContractRefusal
 from baton_v12.job_manager import JobStore, scheduler, submission
-from tests.job_manager import fixtures, test_scheduling as scheduling
+from tests.job_manager import fixtures, test_scheduling as scheduling, test_worker_lock as locks
 from tests.tools import test_creation_while_serving as serving
 from tests.tools import test_stage_execution as lifecycle
 from tools import instance, job_manager, pool, worker_assignment
@@ -145,6 +145,77 @@ class Allocation(scheduling.PoolCase):
         self.assertEqual(len(scheduler.allocation_rows(self.jobs)), 2)
 
 
+class AliasOfTheSoleReviewer(locks.Locking, scheduling.PoolCase):
+    """084L4 (review r4 item 2, the reviewer's repro): sole reviewer A (review-a, the only worker on the review's
+    profile), its alias A' (impl-a: A's principal, producer B's profile) and producer B (impl-b). Creation's frozen
+    profiles admit A' and B alike for the implementation; reservation keeps WORKER-level feasibility
+    (`cost_tier.binding_sets` via `cost_tier.narrow`), so A' never produces -- with or without a tier map."""
+
+    def prepare(self, tier_map):
+        from baton_v12.job_manager import model_catalog
+        rows = [dict(scheduling.worker('impl-a', 'implementation', 'baton.impl-a', ['implementation']), provider='codex'),
+                dict(scheduling.worker('impl-b', 'implementation', 'baton.impl-b', ['implementation']), provider='codex'),
+                dict(scheduling.worker('review-a', 'review', 'baton.review-a', ['review']), provider='claude',
+                     profile_name='solo')]
+        document = scheduling.pool(workers=rows)
+        if tier_map is not None:
+            document['catalog'] = model_catalog.frozen(model_catalog.load(), '/inst', tier_map)
+        self.activate(document, scheduling.principals(document, {'baton.impl-a': 'principal:review-a'}))
+        admitted_document(self.jobs, fixtures.submission(jobs=[fixtures.job('one', stages=[
+            fixtures.stage('implementation', 'work:one'), fixtures.stage('review', 'work:one', profile_name='solo')])]))
+        return self.attempting(self.jobs, 'one/implementation')
+
+    def check(self, tier_map):
+        impl = self.prepare(tier_map)
+        with self.assertRaises(ContractRefusal):
+            scheduler.reserve(self.jobs, impl, excluded={'worker_ids': ['impl-b']})
+        self.assertEqual(scheduler.allocation_rows(self.jobs), [])
+        self.assertEqual(scheduler.reserve(self.jobs, impl)['worker_id'], 'impl-b')
+        scheduler.release(self.jobs, impl['attempt_id'], 'completed')
+        self.assertEqual(scheduler.reserve(self.jobs, self.attempting(self.jobs, 'one/review'))['worker_id'], 'review-a')
+
+    def test_without_a_tier_map_the_alias_never_produces(self):
+        self.check(None)
+
+    def test_with_a_tier_map_the_alias_never_produces(self):
+        from tests.job_manager.test_cost_tier import MAP
+        self.check(MAP)
+
+    def test_without_a_tier_map_recovery_never_recommends_the_alias(self):
+        """084L4 review r1 EDGE: the reassignment/recovery choice (`cost_tier.fresh_choice`) is the next reservation's."""
+        from baton_v12.job_manager import cost_tier
+        impl = self.prepare(None)
+        self.assertEqual(cost_tier.fresh_choice(self.jobs, impl, scheduler.hard_eligible(self.jobs, impl)), {'impl-b'})
+
+    def test_a_locked_sole_reviewer_names_its_unlock(self):
+        """084L4 review r1 EDGE: when only the locked reviewer completes the Run, the decision is its unlock."""
+        impl = self.prepare(None)
+        self.locking()
+        self.lock('lock-review-a', worker_id='review-a')
+        with self.assertRaises(ContractRefusal) as caught:
+            scheduler.reserve(self.jobs, impl)
+        for words in ('holds a locked or closed worker', 'review-a', 'pool unlock'):
+            self.assertIn(words, caught.exception.message)
+        self.assertNotIn('no binding set', caught.exception.message)
+        self.assertEqual(scheduler.allocation_rows(self.jobs), [])
+
+    def test_a_locked_producer_and_sole_reviewer_are_one_alternative(self):
+        """084L4 review r2 EDGE: with B and A both locked, unlocking A alone admits nothing, so the one alternative
+        unlocks both, its steps required together."""
+        impl = self.prepare(None)
+        self.locking()
+        self.lock('lock-review-a', worker_id='review-a')
+        self.lock('lock-impl-b', worker_id='impl-b')
+        with self.assertRaises(ContractRefusal) as caught:
+            scheduler.reserve(self.jobs, impl)
+        decision = scheduler.admission_impossible(self.jobs, impl)
+        self.assertEqual(len(decision['fixes']), 1, decision)
+        self.assertIn(' && ', decision['fixes'][0])
+        for worker in ('impl-b', 'review-a'):
+            self.assertIn(worker, decision['fixes'][0])
+        self.assertIn('run exactly ONE of these:\n  1. ' + decision['fixes'][0], caught.exception.message)
+
+
 class Admission(serving.ServingCase):
     def mixed_pool(self):
         self.pool(two_codex=True)
@@ -171,7 +242,10 @@ class Admission(serving.ServingCase):
         self.assertEqual(result.code, 0, result.err)
         jobs, _ = self.rows()
         review = next(s for s in submission.stages_of(jobs, result.said['job_id']) if s['kind'] == 'review')
-        self.assertEqual({p['profile_name'] for p in review['eligible_profiles']}, set(profiles))
+        # 084L3 (owner Round 12): every configured worker's profile -- an implementation worker may review too.
+        every = {w['deployment']['profile_name'] for w in self.configuration()['workers'] if w['role'] not in ('integration', 'publication', 'research')}
+        self.assertTrue(set(profiles) <= every)
+        self.assertEqual({p['profile_name'] for p in review['eligible_profiles']}, every)
         self.assertEqual(self.command('Pool profiles', 'Use the qualified project pool').said, result.said)
 
     def test_direct_mixed_creation_exact_replay_and_frozen_profiles(self):
@@ -230,6 +304,41 @@ class Admission(serving.ServingCase):
         preferred = self.command('Same preferred', 'Same provider is allowed when preferred',
                                  '--implementation-worker', 'impl-a', '--review-profile', reviewers['review-b'], '--provider-diversity', 'preferred')
         self.assertEqual(preferred.code, 0, preferred.err)
+
+    def test_a_review_profile_alone_pairs_with_any_independent_producer(self):
+        """084L3 review r2 item 2: every worker may produce, but one selected
+        reviewer R is refused only when NO producer is independent of it --
+        never because R could also produce (R reviewing R) while an
+        implementer I -> R pairing is feasible (`cost_tier.binding_sets`)."""
+        self.mixed_pool()
+        reviewers = {w['worker_id']: w['deployment']['profile_name'] for w in self.configuration()['workers'] if w['role'] == 'review'}
+        only = self.command('Review profile alone', 'One reviewer, any producer', '--review-profile', reviewers['review-b'])
+        self.assertEqual(only.code, 0, only.err)
+
+    def test_idle_workers_never_let_the_sole_reviewer_produce(self):
+        """084L3 review r3 item 2 (the repro): idle workers, the Codex
+        implementers and review-a, the only worker on its (Claude) profile,
+        and a Job selecting review-a's profile alone. Creation carries the
+        feasible pairings (`creation_ports._admissible_review`) into the
+        frozen profiles, so dispatch never reserves review-a for the
+        implementation -- with every implementer unavailable it waits."""
+        from baton_v12.job_manager import attempting, live_of, scheduler, stage_rows
+        from tests.job_manager.test_review_driver import Profile
+        self.pool(two_codex=True)
+        reviewer = next(w['deployment']['profile_name'] for w in self.configuration()['workers'] if w['worker_id'] == 'review-a')
+        self.assertEqual([w['worker_id'] for w in self.configuration()['workers'] if w['deployment']['profile_name'] == reviewer], ['review-a'])
+        made = self.command('Idle workers', 'Only one reviewer is selected', '--review-profile', reviewer)
+        self.assertEqual(made.code, 0, made.err)
+        job_id = made.said['job_id']
+        jobs, _ = self.started(Profile())
+        implementation = next(s for s in submission.stages_of(jobs, job_id) if s['kind'] == 'implementation')
+        self.assertNotIn(reviewer, {p['profile_name'] for p in implementation.get('eligible_profiles') or [implementation]})
+        row = next(one for one in stage_rows(jobs) if one['stage_id'] == job_id + '/implementation')
+        stage = attempting(row, live_of(jobs, row['stage_id']))
+        with self.assertRaises(ContractRefusal):
+            scheduler.reserve(jobs, stage, excluded={'worker_ids': ['impl-a', 'impl-b']})
+        coders = {w['deployment']['profile_name'] for w in self.configuration()['workers'] if w['worker_id'] in ('impl-a', 'impl-b')}
+        self.assertEqual({p['profile_name'] for p in implementation.get('eligible_profiles') or [implementation]}, coders)
 
     def test_shared_subscription_allows_concurrent_distinct_workers(self):
         self.pool(two_codex=True)
@@ -422,8 +531,9 @@ class DesignAssignments(scheduling.PoolCase):
         reviewer = scheduler.reserve(self.jobs, stages['design-review'])
         self.assertEqual(reviewer['worker_id'], 'review-b')
         scheduler.release(self.jobs, reviewer['assignment_id'], 'completed')
+        # 084L: design-code/2's design and implementation share the Run's one producer binding, so the designer codes.
         code = scheduler.reserve(self.jobs, stages['implementation'])
-        self.assertEqual(code['worker_id'], 'impl-a')
+        self.assertEqual(code['worker_id'], designer['worker_id'])
         scheduler.release(self.jobs, code['assignment_id'], 'completed')
         self.assertEqual(scheduler.reserve(self.jobs, stages['review'])['worker_id'], 'review-b')
         self.assertEqual(self.jobs._connection.execute("SELECT COUNT(*) FROM assignment_history WHERE role='review'").fetchone()[0], 1)
@@ -434,8 +544,9 @@ class DesignAssignments(scheduling.PoolCase):
         scheduler.release(self.jobs, designer['assignment_id'], 'completed')
         reviewer = scheduler.reserve(self.jobs, stages['design-review'])
         scheduler.release(self.jobs, reviewer['assignment_id'], 'completed')
+        # 084L: the one producer binding -- the designer codes.
         code = scheduler.reserve(self.jobs, stages['implementation'], excluded={'worker_ids': ['impl-a']})
-        self.assertEqual(code['worker_id'], 'impl-b')
+        self.assertEqual(code['worker_id'], designer['worker_id'])
         scheduler.release(self.jobs, code['assignment_id'], 'completed')
         self.jobs.close()
         self.jobs = self.store(incarnation='design-restart')
@@ -447,10 +558,13 @@ class DesignAssignments(scheduling.PoolCase):
         scheduler.release(self.jobs, designer['assignment_id'], 'completed')
         reviewer = scheduler.reserve(self.jobs, stages['design-review'])
         scheduler.release(self.jobs, reviewer['assignment_id'], 'completed')
+        # 084L: the designer holds the one producer binding; with it unavailable the code stage waits and the
+        # binding is not moved.
+        before = scheduler.role_assignment(self.jobs, 'one', 'implementation')
         with self.assertRaises(ContractRefusal) as caught:
-            scheduler.reserve(self.jobs, stages['implementation'], excluded={'worker_ids': ['impl-a']})
+            scheduler.reserve(self.jobs, stages['implementation'], excluded={'worker_ids': ['impl-a', designer['worker_id']]})
         self.assertFalse(caught.exception.durable)
-        self.assertIsNone(scheduler.role_assignment(self.jobs, 'one', 'implementation'))
+        self.assertEqual(scheduler.role_assignment(self.jobs, 'one', 'implementation'), before)
 
     def test_code_cannot_be_alias_of_sticky_reviewer(self):
         stages = self.prepare_design('preferred', {'baton.impl-b': 'principal:review-b'})
@@ -458,8 +572,10 @@ class DesignAssignments(scheduling.PoolCase):
         scheduler.release(self.jobs, designer['assignment_id'], 'completed')
         reviewer = scheduler.reserve(self.jobs, stages['design-review'])
         scheduler.release(self.jobs, reviewer['assignment_id'], 'completed')
-        with self.assertRaises(ContractRefusal):
-            scheduler.reserve(self.jobs, stages['implementation'], excluded={'worker_ids': ['impl-a']})
+        # 084L3 (owner Round 12: a configured role restricts nothing): another worker may code, never the sticky
+        # reviewer nor its alias.
+        code = scheduler.reserve(self.jobs, stages['implementation'], excluded={'worker_ids': ['impl-a']})
+        self.assertNotIn(code['worker_id'], ('impl-a', 'impl-b', reviewer['worker_id']))
 
 
 class DesignerIndependence(lifecycle.StageCase):
@@ -593,7 +709,7 @@ class PoolPolicyTransition(design_fixture.NineWorkerCase):
         from tools import job_manager
         with mock.patch.object(job_manager, 'main', wraps=job_manager.main) as called:
             self.create_second(held, template=design_fixture.role_contract.DESIGN_TEMPLATE_2,
-                selection_args=['--design-profile', 'design-codex-pushcoin', '--implementation-profile', 'implementation-codex-default', '--review-profile', 'review-claude', '--provider-diversity', 'required'])
+                selection_args=['--design-profile', 'producer-codex-pushcoin', '--implementation-profile', 'producer-codex-pushcoin', '--review-profile', 'review-claude', '--provider-diversity', 'required'])
             new_create_args = copy.deepcopy(called.call_args.args[0])
         self.replay_creation(new_create_args)
         self.drive(held.job, held.composed, 'design', 'waiting')

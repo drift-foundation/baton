@@ -16,7 +16,10 @@ TABLES = ('meta', 'operations', 'submissions', 'jobs', 'job_execution_limits',
           'assignment_history')
 
 
-def load(store, job_ids=None):
+def load(store, job_ids=None, holders=()):
+    """The status read's Job-owned records; scoped to the Runs JOB_IDS when given. 095: HOLDERS are Runs loaded
+    beside them and never rendered -- each the Run whose attempt holds the worker a rendered Run's ready phase waits
+    for (`projection.unloaded_holders`), so a scoped read observes that attempt canonically."""
     if isinstance(store._connection, Records):
         return store
     tables = {}
@@ -29,12 +32,17 @@ def load(store, job_ids=None):
         scope = rendered = None
         if job_ids is not None:
             rendered = set(job_ids)
-            scope = _scope(connection, rendered)
+            scope = _scope(connection, rendered | set(holders))
         for table in TABLES:
             tables[table] = _table(connection, table, errors, *run_scope.where(connection, table, scope and scope[:2]))
         # Capacity is instance-wide even when the requested Job view is scoped.
+        # 095: with the Run, phase and reservation instant of each, so a Job waiting for its bound worker names
+        # what that worker runs, also in a read scoped to another Run.
         tables["capacity_allocations"] = [dict(row) for row in connection.execute(
-            "SELECT worker_id, canonical_principal, allocation_state FROM stage_allocations WHERE allocation_state IN ('reserved', 'recovery-required')")]
+            "SELECT allocation.assignment_id, allocation.worker_id, allocation.canonical_principal, allocation.allocation_state, allocation.stage_id, "
+            "allocation.reserved_at, stage.job_id, stage.kind, stage.work_id FROM stage_allocations allocation "
+            "LEFT JOIN stages stage ON stage.stage_id = allocation.stage_id "
+            "WHERE allocation.allocation_state IN ('reserved', 'recovery-required')")]
         # 05J: and so are the worker temp-space reservations and failures: the
         # ledger's ACTUAL rows, read here from the real store.
         from . import temp_space_ledger

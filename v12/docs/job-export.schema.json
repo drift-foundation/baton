@@ -60,6 +60,7 @@
     "objective",
     "tier",
     "fit",
+    "template",
     "labels",
     "tags",
     "prerequisites",
@@ -112,6 +113,14 @@
       "null"
      ],
      "description": "The Job's task kind slug, or null."
+    },
+    "template": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "pattern": "^(baton\\.v12\\.manual-research/1|(?=[a-z0-9-]{2,48}/)[a-z0-9]+(-[a-z0-9]+)*/[1-9][0-9]*)$",
+     "description": "The Job's template as NAME/N (NAME a slug of 2-48 characters), or baton.v12.manual-research/1 for a MANUAL Job: its latest Run's, else the one a load recorded on it. Export writes null for a Job that never had a Run; load refuses null and a missing member alike (there is no default template), reads design-code/1 as design-code/2 and refuses a template the instance neither carries nor has installed."
     },
     "labels": {
      "type": "array",
@@ -264,7 +273,7 @@
       "string",
       "null"
      ],
-     "description": "Optional: present only for a closed Job archived in the source, the UTC instant of its archive. Load records it archived at that instant; absent or null, the Job loads visible. An open Job never carries it."
+     "description": "Optional: present only for a Job archived in the source, open or closed, the UTC instant of its archive. Load records it archived at that instant; absent or null, the Job loads visible."
     }
    }
   }

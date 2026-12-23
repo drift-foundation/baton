@@ -45,6 +45,8 @@ from baton_v12.integration.git_profile import (GitIntegrationProfile,
                                                IntegrationProfileRefusal)
 from baton_v12.source_profiles import GIT_PROFILE
 
+from .fixtures import submitted_stages
+
 NOW = "2026-09-10T05:00:00.000Z"
 UUID = "0123456789abcdef0123456789abcdef"
 WORK = "0123456f-W133117"
@@ -418,6 +420,7 @@ class ResultCase(unittest.TestCase):
         patch = mock.patch.multiple(admission, **patches)
         patch.start()
         self.addCleanup(patch.stop)
+        submitted_stages(self, lambda: self.stages)
         self.manager = SimpleNamespace(_connection=lambda: None)
         self.jobs = SimpleNamespace(_connection=lambda: None,
                                     authority_uuid=UUID)

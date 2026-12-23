@@ -262,6 +262,11 @@ class Authority:
         from . import capture
         return capture.work_capture(self._core, work_id)
 
+    def work_loaded_by(self, work_id):
+        """096: the `job load` request that recorded this Work, or None (`capture.loaded_by`)."""
+        from . import capture
+        return capture.loaded_by(self._core, work_id)
+
     def work_project(self, work_id):
         from . import catalog
         return catalog.work_project(self._core, work_id)

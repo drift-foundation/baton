@@ -72,8 +72,9 @@ WHAT IT REFUSES, every one of them a ruling rather than a preference:
     -- and the qualification is recorded as PRODUCER EVIDENCE. Reuse means the
     recovery pipeline does not repeat that producer verifier; it does not mean
     anything was accepted. The substantive reviewer still owes its own tests.
-  * NO IMPLEMENTATION AND NO VERIFICATION STAGE. `owned_stages` refuses
-    `implementation`, `verification` and `integration` by name, and the only
+  * NO PRODUCER AND NO VERIFICATION STAGE. `owned_stages` refuses any
+    producer stage key (read through the frozen stage lookup),
+    `verification` and `integration` by name, and the only
     admissible set is `("publication", "review")` in that order.
   * NEVER MAP PUBLICATION TO IMPLEMENTATION. `scheduler.lane_of` is now a
     TABLE whose publication entry is the publication lane and which refuses a
@@ -108,7 +109,7 @@ from ..contracts.errors import name_value, sample_of
 from ..worker_manager import boundaries, frozen_output_of
 from . import (cancellation, creation, documents, episodes, failure_analysis,
                fresh_attempt, job_control, role_contract, schema, scheduler,
-               submission)
+               stage_roles, submission)
 from .store import job_signature
 
 __all__ = ["RECOVERY_SELECTION", "RECOVERY_DECISION", "RECOVERY_TEMPLATE",
@@ -121,7 +122,8 @@ __all__ = ["RECOVERY_SELECTION", "RECOVERY_DECISION", "RECOVERY_TEMPLATE",
            "PROPOSAL_BYTES", "ORIGINAL_PROPOSAL_BYTES",
            "resolved_profile", "admitted_bounds",
            "corrective_declaration",
-           "PUBLICATION_STAGE", "REVIEW_STAGE", "FORBIDDEN_STAGES",
+           "PUBLICATION_STAGE", "REVIEW_STAGE", "FORBIDDEN_OPERATIONS",
+           "forbidden_stage",
            "SELECTED_STAGES", "SELECTED_STAGE_SETS", "owned_stages",
            "OWNER_CAPABILITY", "OWNER_AUTHORIZATION", "OWNER_DECISION",
            "DISPOSITIONS", "APPROVED", "DENIED", "HELD",
@@ -477,11 +479,13 @@ def admitted_bounds(policy, *, admitted_at, stages):
 # be a review of something nothing has published.
 PUBLICATION_STAGE = "publication"
 REVIEW_STAGE = "review"
-# AND THE THREE WORDS THAT ARE NEVER IN A SELECTED SET, named so the refusal
-# can say them. `implementation` is REC-9's "without redispatching
-# implementation"; `verification` is the producer verifier this recovery
-# explicitly does not repeat; `integration` is a disposition nobody selected.
-FORBIDDEN_STAGES = ("implementation", "verification", "integration")
+# AND THE WORDS THAT ARE NEVER IN A SELECTED SET, named so the refusal can say
+# them. Any PRODUCER stage key, as the frozen stage lookup reads it (084C4; no
+# role word here), is REC-9's "without redispatching implementation";
+# `verification` is the producer verifier this recovery explicitly does not
+# repeat; `integration` is a disposition nobody selected. Both are operations,
+# not template stages.
+FORBIDDEN_OPERATIONS = ("verification", "integration")
 SELECTED_STAGES = (PUBLICATION_STAGE, REVIEW_STAGE)
 SELECTED_STAGE_SETS = (SELECTED_STAGES,)
 if REVIEW_STAGE not in documents.STAGE_KINDS:             # pragma: no cover
@@ -490,14 +494,33 @@ if REVIEW_STAGE not in documents.STAGE_KINDS:             # pragma: no cover
         "recovery hands its candidate to")
 
 
-def owned_stages(value):
-    """The selected stage set, proved to be the one the owner may select."""
+def forbidden_stage(word, frozen=()):
+    """True when WORD may never be in a selected stage set: a producer stage
+    key, or one of `FORBIDDEN_OPERATIONS`. FROZEN are the recovered Job's
+    frozen stage records when known (`stage_roles.job_stages`), so a key is
+    read as that Job's template declares it; a key they lack is read through
+    `stage_roles.key_stage`."""
+    if type(word) is not str:
+        return False
+    record = stage_roles.stage_of(frozen, word) or stage_roles.key_stage(word)
+    return word in FORBIDDEN_OPERATIONS or stage_roles.is_producer(record)
+
+
+def owned_stages(value, frozen=()):
+    """The selected stage set, proved to be the one the owner may select
+    (FROZEN as `forbidden_stage` reads them)."""
     if type(value) in (list, tuple):
         held = tuple(value)
     else:
         _refuse(f"a selected stage set is a list of stage words; this is "
                 f"{name_value(value)}", category="integrity", code="schema")
-    named = [one for one in FORBIDDEN_STAGES if one in held]
+    # THE EXACT RECOVERY SEQUENCE IS ACCEPTED FIRST: its words name the
+    # recovery Job's own stages, never the original Job's, so an original
+    # producer keyed `review` does not deny it (review r2, 8).
+    if held in SELECTED_STAGE_SETS:
+        return held
+    named = list(dict.fromkeys(one for one in held
+                               if forbidden_stage(one, frozen)))
     if named:
         _denied(f"the selected stage set names {', '.join(named)}; an "
                 f"output-publication recovery PUBLISHES an existing output "
@@ -722,11 +745,13 @@ def _failed_publication(jobs, control, *, job_id, stage_id, episode):
         _refuse(f"Job {name_value(job_id)} carries no stage "
                 f"{name_value(stage_id)}; a publication recovery is about the "
                 f"producer stage of the Job it names")
-    if stage["kind"] != "implementation":
+    delivering = stage_roles.delivering(stage_roles.job_stages(jobs, job_id))
+    if delivering is None or stage["kind"] != delivering["key"]:
         _refuse(f"stage {name_value(stage_id)} is "
                 f"{name_value(stage['kind'])} and an output-publication "
-                f"recovery follows the IMPLEMENTATION that completed and then "
-                f"failed to publish; another stage's ending is another ending")
+                f"recovery follows the DELIVERING PRODUCER that completed and "
+                f"then failed to publish; another stage's ending is another "
+                f"ending")
     found = episodes.episode_of(jobs, stage_id, episode)
     if found is None:
         _refuse(f"stage {name_value(stage_id)} has no episode {episode}; the "
@@ -1872,7 +1897,7 @@ def decide(jobs, control, *, job_id, stage_id, episode, decision_id,
     decided_at = boundaries.instant(now if now is not None else jobs._now(),
                                     "an owner decision instant")
     taken = _expected(expected)
-    selected = owned_stages(stages)
+    selected = owned_stages(stages, stage_roles.job_stages(jobs, job_id))
     # WHO IS DECIDING, BEFORE ANY DIGEST IS COMPARED. Everything around it is
     # a pure read, so the order changes no effect -- what it changes is the
     # sentence an unauthorized caller is given.
@@ -2362,13 +2387,15 @@ def _prior(jobs, decision):
         _refuse(f"submission {name_value(held['submission_id'])} records Job "
                 f"{name_value(job_id)} and its document does not carry it",
                 category="integrity", code="schema")
+    # THE PRIOR JOB'S DELIVERY REVIEW, as the frozen stage lookup reads it.
+    final = stage_roles.delivery_review(stage_roles.job_stages(jobs, job_id))
     review = None
     for one in entry["stages"]:
-        if one["kind"] == REVIEW_STAGE:
+        if final is not None and one["kind"] == final["key"]:
             review = one
     if review is None:
-        _refuse(f"Job {name_value(job_id)} carries no "
-                f"{name_value(REVIEW_STAGE)} stage; its recovery hands the "
+        _refuse(f"Job {name_value(job_id)} carries no delivery review "
+                f"stage; its recovery hands the "
                 f"published candidate to the independent review this "
                 f"deployment already configures for it, and there is no "
                 f"configured profile here to reuse")

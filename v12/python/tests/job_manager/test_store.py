@@ -127,16 +127,21 @@ class Ownership(JobManagerCase):
             self.assertEqual(latest(indexed, "a"), expected[0])
 
     def test_an_older_format_is_refused_by_both_openers_unchanged(self):
-        """Owner policy 2026-12-03: no opener migrates. Schema 18 names this build's converter; an older
-        store is told that converter requires 18, since its last-serving build may predate 18."""
+        """Owner policy 2026-12-03: no opener migrates. 084L (DESIGN DEP-3a): there is no converter to schema 20;
+        schema 19 is told to export with this release and load into a fresh install, and an older store to
+        convert to 19 with the release that installed it first."""
         store = self.store()
         store.transact("sample-1", "sample", job_signature("sample", {}), lambda conn: {"job_id": "a"})
         connection = store._connection
         # Schema 18 lacks Run lineage; 17 also lacks admission roots; 16 lacks the per-Job index.
-        connection.execute("DROP TABLE run_lineage")
-        connection.execute("UPDATE meta SET value='18' WHERE key='schema_version'")
+        connection.execute("UPDATE meta SET value='19' WHERE key='schema_version'")
         store.close()
-        for version in ("18", "17", "16"):
+        for version in ("19", "18", "17", "16"):
+            if version == "18":
+                beside = sqlite3.connect(self.job_path, isolation_level=None)
+                beside.execute("DROP TABLE run_lineage")
+                beside.execute("UPDATE meta SET value='18' WHERE key='schema_version'")
+                beside.close()
             if version == "17":
                 beside = sqlite3.connect(self.job_path, isolation_level=None)
                 beside.execute("DROP TABLE admission_legacy_roots")
@@ -158,12 +163,18 @@ class Ownership(JobManagerCase):
                     said = str(raised.exception)
                     self.assertIn(f"is schema '{version}', an older format", said)
                     self.assertIn(f"serves schema {SCHEMA_VERSION} only", said)
-                    if version == "18":
-                        self.assertIn("admin run-store --instance <instance.json> convert", said)
-                    else:
-                        self.assertIn("Its converter requires schema 18. Use the documented forward "
-                                      "conversion for your source version.", said)
-                        self.assertNotIn("run-store --instance", said)
+                    # 084L2: the export, fresh install and load travel as exits (commands as data), not prose.
+                    from baton_v12 import exits
+                    carried = exits.exits_of(raised.exception)
+                    self.assertEqual([one["label"] for one in carried], ["export", "install", "load"])
+                    self.assertEqual(carried[0]["command"][1:4], ["job", "export", "--instance"])
+                    self.assertEqual(carried[0]["command"][-2:], ["--output", "<jobs.json>"])
+                    self.assertIsNone(carried[1]["command"])
+                    # The load runs on the NEW instance with its own command, which `job export` prints (review r1 #3).
+                    self.assertIsNone(carried[2]["command"])
+                    self.assertIn("`job load` line `job export` prints", carried[2]["text"])
+                    self.assertNotIn("run-store", said + repr(carried))
+                    self.assertEqual("convert it to schema 19 with the release that installed it" in said, version != "19")
                     self.assertIn("Nothing was changed", said)
                     with open(self.job_path, "rb") as handle:
                         self.assertEqual(handle.read(), older)
@@ -651,8 +662,11 @@ class AStoreFromBeforeEpisodesIsNotMigratedOnOpen(JobManagerCase):
                     opener(self.job_path, authority_uuid=UUID, incarnation="jobs-1", clock=self.clock)
                 self.assertEqual((raised.exception.category, raised.exception.code), ("refused", "precondition"))
                 self.assertIn("is schema '1', an older format", str(raised.exception))
-                self.assertIn("Its converter requires schema 18. Use the documented forward conversion "
-                              "for your source version.", str(raised.exception))
+                # 084L: no converter to schema 20; an older store is converted to 19 by its release, then exported.
+                self.assertIn("convert it to schema 19 with the release that installed it", str(raised.exception))
+                # 084L2: the export travels as an exit (commands as data), not prose.
+                from baton_v12 import exits
+                self.assertEqual(exits.exits_of(raised.exception)[0]["command"][1:4], ["job", "export", "--instance"])
                 with open(self.job_path, "rb") as handle:
                     self.assertEqual(handle.read(), before)
 

@@ -210,6 +210,12 @@ def _catalog(operands):
     return project_catalog.main(operands)
 
 
+def _template(operands):
+    """084A1 (SCH-1c): `template add|check|list|show`, a team's job templates as files."""
+    from tools import template_command
+    return template_command.main(operands)
+
+
 def _noun(name, fallback=None, own=None):
     """01L S6a: a new noun whose verbs the rename table owns.
 
@@ -286,6 +292,8 @@ COMMANDS = {
     # instance and admitting one -- are installation tooling (OBS-0a), so an
     # operator holding the bundle reaches them without a checkout.
     "pool": _pool,
+    # 084A1: job templates are files a team installs (DESIGN SCH-1c).
+    "template": _template,
 }
 
 
@@ -307,6 +315,7 @@ COMMAND_HELP = {
     "instance": "Instance execution lifecycle and credential cleanup.",
     "admin": "Store conversion, display IDs, recovery sets and writer qualification.",
     "attempt": "Read one attempt's logs and diagnostics.",
+    "template": "Check, install, list and show job templates (JSON files).",
 }
 
 

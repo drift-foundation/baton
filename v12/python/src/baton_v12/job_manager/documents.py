@@ -94,7 +94,7 @@ __all__ = ["ACTS", "CONTRACTS", "CORRECTION_ENDINGS", "DEPENDENCY_MEMBERS",
            "publication_act", "publication_gate",
            "publication_handoff",
            "recovery_analysis", "recovery_successor",
-           "submission_recorded", "submission_signature", "sweep_report",
+           "stage_key", "submission_recorded", "submission_signature", "sweep_report",
            "template_job_created"]
 
 # W156162 moved this to /2. A Job may now carry `execution_limits`, and a
@@ -192,6 +192,13 @@ MANUAL_STATUS_SCHEMA = "baton.v12.job-status/10"
 # is that answer: /1 to /3 and every ordinary template keep the three kinds
 # they shipped with, and `publication` is reachable only through the `/4`
 # recovery generation the output-publication-recovery owner admits.
+#
+# 084S (review r6 C-b; re-plan 2026-12-22): A SUBMITTED STAGE IS KEYED BY ITS
+# TEMPLATE STAGE KEY, and `STAGE_KINDS` is no longer the closed list of keys.
+# It stays only as the vocabulary of the keys a stage is read by WITHOUT a
+# frozen record -- the built-in keys and the operations (publication,
+# integration, research) -- and gates no worker or lane. `stage_key` is the
+# one rule.
 PUBLICATION_STAGE = "publication"
 STAGE_KINDS = ("implementation", PUBLICATION_STAGE, "review", "integration", "research", "design", "design-review")
 ORDINARY_STAGE_KINDS = ("implementation", "review", "integration", "design", "design-review")
@@ -370,7 +377,9 @@ EXCHANGE_ACTS = ("dispatch", "conclude")
 # Bounds on one submission. A control plane that accepts an unbounded document
 # accepts an unbounded amount of durable work from one call.
 MAX_JOBS = 64
-MAX_STAGES = len(ORDINARY_STAGE_KINDS) + 1
+# 084S: a Job carries a template file's stages (`templates.MAX_FILE_STAGES`, 8)
+# and one operation after them; `test_documents` holds the two together.
+MAX_STAGES = 9
 
 SUBMISSION_MEMBERS = ("schema", "submission_id", "jobs")
 JOB_MEMBERS = ("job_id", "input_digest", "policy_digest", "test_scope",
@@ -505,6 +514,8 @@ def _job(entry, schema=SUBMISSION_SCHEMA):
     scope = _paths(taken["test_scope"], job_id)
     stages = _sequence(taken["stages"], f"Job {job_id}'s stages", MAX_STAGES)
     owned = [_stage(job_id, one, schema) for one in stages]
+    from . import stage_roles
+    stage_roles.carried(owned, f"Job {job_id}'s stages")
     _unique([one["kind"] for one in owned], "stage kind", f"Job {job_id}")
     _generation_shape(job_id, owned, schema)
     held = {"job_id": job_id, "input_digest": input_digest,
@@ -575,6 +586,25 @@ def _paths(value, job_id):
     return scope
 
 
+def stage_key(value, what, *, recorded):
+    """084S: THE ONE RULE for the stage key a submitted stage, or a dependency, names (the store's `kind`).
+
+    A stage carrying its template's frozen record (`stage`, RECORDED) is keyed by that record's key: any stage key
+    a template file admits (`provider_policy.assignment.is_stage_key`, the one grammar), whose record says what the
+    stage is. A stage carrying none is read through its key alone (`stage_roles.key_stage`), so its key is one of
+    `STAGE_KINDS`. A dependency is RECORDED too: it names a stage `_resolvable` finds in the same submission."""
+    from ..provider_policy.assignment import SLUG_LIMIT, is_stage_key
+    if value in STAGE_KINDS:
+        return value
+    if not recorded:
+        _refuse(f"{what} is one of {', '.join(STAGE_KINDS)}, or a template's stage key when the stage carries the "
+                f"frozen record (`stage`) its template resolution wrote; this is {name_value(value)}")
+    if not is_stage_key(value):
+        _refuse(f"{what} is a template stage key: a slug of 1-{SLUG_LIMIT} lowercase letters, digits and single "
+                f"hyphens (for example 'design-review'); this is {name_value(value)}")
+    return value
+
+
 def _generation_shape(job_id, owned, schema):
     """WHICH STAGE SET THIS SUBMISSION GENERATION ADMITS.
 
@@ -595,10 +625,13 @@ def _generation_shape(job_id, owned, schema):
         if kinds != ("research",) or owned[0]["depends_on"]:
             _refuse("a selected research assignment admits exactly one independent research stage")
         return owned
-    if "research" in kinds:
+    # 084T: a template stage keyed `research` is a producer; only the MANUAL operation needs its phase.
+    from . import stage_roles
+    if any(stage_roles.is_research_operation(one["kind"], one.get("stage")) for one in owned):
         _refuse("a research stage needs a selected MANUAL phase")
     if schema != SUBMISSION_RECOVERY_SCHEMA:
-        if PUBLICATION_STAGE in kinds:
+        # 084S: the publication OPERATION; a recorded template stage keyed `publication` is an ordinary stage.
+        if any(stage_roles.is_operation(one["kind"], PUBLICATION_STAGE, one.get("stage")) for one in owned):
             _refuse(f"Job {name_value(job_id)} carries a "
                     f"{name_value(PUBLICATION_STAGE)} stage and this "
                     f"submission is {name_value(schema)}; a publication stage "
@@ -614,7 +647,8 @@ def _generation_shape(job_id, owned, schema):
                 f"A recovery publishes an existing output and hands it to "
                 f"review, and it never redispatches the work that produced it "
                 f"or repeats the producer's own verifier")
-    review = [one for one in owned if one["kind"] == "review"][0]
+    from . import stage_roles
+    review = [one for one in owned if stage_roles.is_review(stage_roles.key_stage(one["kind"]))][0]
     gates = {stage_id(one["job_id"], one["kind"]) for one in
              review["depends_on"]}
     wanted = stage_id(job_id, PUBLICATION_STAGE)
@@ -628,13 +662,11 @@ def _generation_shape(job_id, owned, schema):
 
 def _stage(job_id, entry, schema=SUBMISSION_SCHEMA):
     taken = boundaries.document(entry, f"a stage of Job {job_id}",
-                                required=STAGE_MEMBERS, optional=("eligible_profiles", "provider_diversity", "resource_bounds"))
-    if taken["kind"] not in STAGE_KINDS:
-        _refuse(f"a stage kind is one of {', '.join(STAGE_KINDS)}; this is "
-                f"{name_value(taken['kind'])}")
-    kind = taken["kind"]
-    if "provider_diversity" in taken and kind not in ("review", "design-review"):
-        _refuse("provider diversity is a review requirement")
+                                required=STAGE_MEMBERS, optional=("eligible_profiles", "provider_diversity", "resource_bounds",
+                                                                  # 084A2: the frozen stage record (`stage_roles`).
+                                                                  "stage"))
+    kind = stage_key(taken["kind"], "a stage kind", recorded="stage" in taken)
+    from . import stage_roles
     work_id = boundaries.text(taken["work_id"], f"the Work {kind} stage names")
     profile_name = boundaries.text(taken["profile_name"],
                                    "a requested profile name")
@@ -646,8 +678,22 @@ def _stage(job_id, entry, schema=SUBMISSION_SCHEMA):
     _unique([stage_id(one["job_id"], one["kind"]) for one in gates],
             "dependency", f"Job {job_id}'s {kind} stage")
     from .profile_choices import own as choices
-    return {**choices(taken), "kind": kind, "work_id": work_id, "profile_name": profile_name,
-            "profile_digest": profile_digest, "depends_on": gates}
+    owned = {**choices(taken), "kind": kind, "work_id": work_id, "profile_name": profile_name,
+             "profile_digest": profile_digest, "depends_on": gates}
+    if "stage" in taken:
+        # The record a template resolution froze for this stage: its key is the stage's persisted `kind` (schema 19)
+        # and its dependencies are this stage's same-Job gates.
+        record = stage_roles.owned_record(taken["stage"], f"Job {job_id}'s {kind} stage record")
+        if record["key"] != kind or sorted(record["depends_on"]) != sorted(
+                gate["kind"] for gate in gates if gate["job_id"] == job_id):
+            _refuse(f"Job {name_value(job_id)}'s {kind} stage carries the frozen record of stage "
+                    f"{name_value(record['key'])} with the dependencies {record['depends_on']}; a stage's record "
+                    f"names that stage and its own gates. Re-resolve the request")
+        owned["stage"] = record
+    # 084S: what the stage IS comes from its frozen record when it carries one, never from its key's spelling.
+    if "provider_diversity" in taken and not stage_roles.is_review(stage_roles.stage_of_document(owned)):
+        _refuse("provider diversity is a review requirement")
+    return owned
 
 
 def _sequence_or_empty(value, what):
@@ -667,10 +713,7 @@ def _dependency(job_id, kind, entry):
                                        f"{kind} stage",
                                 required=DEPENDENCY_MEMBERS)
     named = boundaries.identity(taken["job_id"], "a depended-on Job id")
-    if taken["kind"] not in STAGE_KINDS:
-        _refuse(f"a dependency names a stage kind out of "
-                f"{', '.join(STAGE_KINDS)}; this is "
-                f"{name_value(taken['kind'])}")
+    stage_key(taken["kind"], "a dependency's stage kind", recorded=True)
     if named == job_id and taken["kind"] == kind:
         _refuse(f"Job {name_value(job_id)}'s {kind} stage depends on itself; a "
                 f"stage that gates on its own completion is never eligible")

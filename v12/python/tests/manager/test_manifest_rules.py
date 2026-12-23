@@ -386,7 +386,9 @@ class ExportedSemanticRulesOwnTheirCallers(unittest.TestCase):
         for wrapper in ("check_work_ref", "check_content_manifest"):
             with self.subTest(wrapper=wrapper):
                 self.assertNotIn(wrapper, called)
-        self.assertIn("_relate_work_ref", called)
+        # 096: the prefix relation is the Authority's (`check_own_work`); this
+        # pure composite cannot see the load record that admits a loaded Job.
+        self.assertNotIn("_relate_work_ref", called)
         self.assertIn("_check_content_manifest", called)
 
 
@@ -464,10 +466,19 @@ class TheCanonicalVectorIsTheBaseline(unittest.TestCase):
                          "https://host.test/x")
 
     def test_a_work_id_must_carry_its_authoritys_prefix(self):
+        """096: the RULE is `check_work_ref`'s and still refuses; the manifest
+        composite no longer applies it, because a loaded Job keeps another
+        Authority's prefix and only the Authority's load record says it is its
+        own (`authority.capture.check_own_work`, test_job_export)."""
         vector = self.vector()
         work_ref = dict(vector["work_ref"], work_id="ffffffff-W1")
-        self.refusing("does not carry the prefix",
-                      self.resealed(work_ref=work_ref))
+        with self.assertRaises(ContractRefusal) as caught:
+            check_work_ref(work_ref, "a Work reference")
+        self.assertIn("does not carry the prefix", caught.exception.message)
+        owned = check_manifest_structure(self.resealed(work_ref=work_ref),
+                                         "inputManifest",
+                                         what="an input manifest")
+        self.assertEqual(owned["work_ref"], work_ref)
 
     def test_the_schema_itself_owns_every_manifest_path(self):
         """The dependency this module RELIES on, pinned so it cannot drift.
@@ -1166,10 +1177,11 @@ class SuccessfulSchemaReuse(unittest.TestCase):
             self.assertEqual(caught.exception.code, 'secret-leak')
         self.assertEqual(check_manifest_structure(value, 'inputManifest'), value)
         self.assertEqual(len(self.calls), 1)
-        value['work_ref']['work_id'] = 'ffffffff-W99'
+        # 096: a semantic rule the composite still owns (the prefix relation moved to the Authority).
+        value['outputs'] = [dict(value['outputs'][0], name=value['sources'][0]['name'])]
         value['manifest_digest'] = digest({k: v for k, v in value.items() if k != 'manifest_digest'})
         for _ in range(2):
-            with self.assertRaisesRegex(ContractRefusal, 'prefix'):
+            with self.assertRaisesRegex(ContractRefusal, 'reuses an input/output name'):
                 check_manifest_structure(value, 'inputManifest')
         self.assertEqual(len(self.calls), 2)
 

@@ -42,6 +42,7 @@ their package-side owners by the assertions at the foot of this module.
 """
 
 import json
+from types import MappingProxyType
 
 from ..contracts import ContractRefusal, canonical_bytes, digest, own
 from ..contracts.errors import name_value
@@ -70,6 +71,9 @@ __all__ = ["CONTRACT_SCHEMA", "CONTRACT_MEMBERS", "CONSTRAINT_MEMBERS",
            # 07V
            "candidate_cap", "with_candidate_cap", "template_candidate_cap", "job_candidate_cap",
            "check_any_role_contract", "check_handoff_role_contract",
+           # 084A1
+           "OUTPUT_ORDER", "KIND_OUTPUTS", "KIND_OWES", "PAIRED_OUTPUTS", "MAX_DECLARED_BYTES", "declared_caps",
+           "document_of_bytes",
            "handoff_document", "is_handoff_capable"]
 
 # -- the closed vocabulary ---------------------------------------------------
@@ -410,6 +414,19 @@ _PROPOSAL100M = dict(_HANDOFF, schema=PROPOSAL100M_CONTRACT_SCHEMA,
                                   if one["name"] == CANDIDATE_OUTPUT else dict(one)
                                   for one in _HANDOFF_OUTPUTS))
 
+# 084A1 (DESIGN SCH-1c): BATON'S OUTPUT VOCABULARY, which a template file's `produces` is written in. Every output a
+# stage's workers declare, in this one order; which of them each kind writes (a produce turn its candidate and
+# handoff, a review turn its findings, logs and response) and owes; the pair that appears together or not at all;
+# and the largest max_bytes a file may declare (the 100 MiB candidate above).
+OUTPUT_ORDER = (CANDIDATE_OUTPUT, review_driver.FINDINGS_OUTPUT, review_driver.LOGS_OUTPUT, HANDOFF_OUTPUT,
+                RESPONSE_OUTPUT)
+KIND_OUTPUTS = MappingProxyType({"produce": (CANDIDATE_OUTPUT, HANDOFF_OUTPUT),
+                                 "review": (review_driver.FINDINGS_OUTPUT, review_driver.LOGS_OUTPUT, RESPONSE_OUTPUT)})
+KIND_OWES = MappingProxyType({"produce": (CANDIDATE_OUTPUT,),
+                              "review": (review_driver.FINDINGS_OUTPUT, review_driver.LOGS_OUTPUT)})
+PAIRED_OUTPUTS = (HANDOFF_OUTPUT, RESPONSE_OUTPUT)
+MAX_DECLARED_BYTES = MAX_PROPOSAL_BYTES
+
 DESIGN_TEMPLATE = "baton.v12.job-template.design-code/1"
 DESIGN_CONTRACT_SCHEMA = "baton.v12.development-role-contract.design-code/1"
 _DESIGN = dict(_HANDOFF, schema=DESIGN_CONTRACT_SCHEMA, template=DESIGN_TEMPLATE)
@@ -492,11 +509,17 @@ def role_contract_of_bytes(payload, *, what="a development role contract"):
     then agree on a digest and disagree on the contract. `object_pairs_hook`
     is where that is visible at all.
     """
+    return check_role_contract(document_of_bytes(payload, MAX_CONTRACT_BYTES, what=what), what=what)
+
+
+def document_of_bytes(payload, limit, *, what):
+    """One JSON document read from UTF-8 BYTES of at most `limit`, duplicate keys refused (084A1: the one reader a
+    development role contract and a job template file share); `role_contract_of_bytes` says why each rule holds."""
     if type(payload) is not bytes:
         _refuse(f"{what} is read from bytes; this is {name_value(payload)}")
-    if len(payload) > MAX_CONTRACT_BYTES:
-        _refuse(f"{what} is {len(payload)} encoded bytes and this contract "
-                f"admits {MAX_CONTRACT_BYTES}")
+    if len(payload) > limit:
+        _refuse(f"{what} is {len(payload)} encoded bytes and at most {limit} "
+                f"are admitted")
 
     def _pairs(pairs):
         seen = {}
@@ -515,7 +538,7 @@ def role_contract_of_bytes(payload, *, what="a development role contract"):
         _refuse(f"{what} is UTF-8 text")
     except ValueError:
         _refuse(f"{what} is one readable JSON document")
-    return check_role_contract(document, what=what)
+    return document
 
 
 def _checked(document, revision, what):
@@ -666,6 +689,13 @@ def contract_for(version):
 # declaring their template's exact outputs; a JOB's own manifest declares the instance's cap where it is larger than
 # its template's (`job_candidate_cap`), fixed when the Job is created and inherited by its replacements, and the
 # dispatch check holds a served manifest to the contract with that one cap (`role_capability`).
+def declared_caps(version):
+    """084A1: `[[name, max_bytes], ...]` of the outputs `version`'s contract declares, in order, or None for a
+    template bound to none -- what a template file's `produces` is proved against (`templates`, at import)."""
+    contract = contract_for(version)
+    return None if contract is None else [[one["name"], one["constraints"]["max_bytes"]] for one in contract["outputs"]]
+
+
 def candidate_cap(outputs):
     """The max_bytes a list of output descriptors declares for the candidate (`proposal`), or None."""
     return next((one["constraints"]["max_bytes"] for one in outputs

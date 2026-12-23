@@ -29,6 +29,8 @@ def exit(label, command, text, fill=None):
 
 
 def _copy(one):
+    if type(one["command"]) is str:  # a whole line an older owner journalled (a credential hold's): kept, never split
+        return dict(_copy(dict(one, command=None)), command=one["command"])
     return exit(one["label"], one["command"], one["text"], one.get("fill"))
 
 
@@ -44,7 +46,21 @@ def refusal(category, code, message, exits):
     return attach(ContractRefusal(category, code, message), exits)
 
 
+def carried(error):
+    """The exits list ERROR carries, not copied: its own `exits` member, else (R144, owner rule 2026-12-21: every
+    place that shows a refusal prints its exit commands) the nearest error of its cause/context chain that carries
+    one, so a refusal re-raised with new words keeps the commands of the one it replaced. [] when none does; an own
+    empty list says none deliberately and ends the walk."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        held = getattr(error, "exits", None)
+        if type(held) is list:
+            return held
+        error = error.__cause__ or error.__context__
+    return []
+
+
 def exits_of(error):
-    """The exits an error carries as data, each a fresh copy; [] when it carries none."""
-    held = getattr(error, "exits", None)
-    return [_copy(one) for one in held] if type(held) is list else []
+    """The exits an error carries as data (`carried`), each a fresh copy; [] when it carries none."""
+    return [_copy(one) for one in carried(error) if type(one) is dict]

@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from ..contracts import digest
 from ..contracts.errors import name_value, refuse as _refuse
 from ..worker_manager import boundaries
-from . import documents, episodes, submission
+from . import documents, episodes, stage_roles, submission
 from .store import job_signature
 
 __all__ = ["REQUEST_KIND", "TARGET_KIND", "EFFECTS", "TARGET_STATES",
@@ -462,20 +462,32 @@ def held_ending(entry):
 def held_unable_selected(jobs, control, stage, role, disposition):
     """The ONE held-unable cancellation predicate (03U reuses it, never copies it).
 
-    An implementation or design attempt that ended `unable`, that its Job's
-    cancellation fence selected by exact stage, episode and attempt, and whose
-    model attribution is `held`: its cancellation belongs to
-    `review_driver.retire_held_unable`. Answers that held assessment or None.
+    A producer attempt that ended `unable`, that its Job's cancellation fence
+    selected by exact stage, episode and attempt, and whose model attribution
+    is `held`: its cancellation belongs to `review_driver.retire_held_unable`.
+    Answers that held assessment or None.
+
+    084C2: WHAT THE STAGE IS COMES FROM THE JOB'S FROZEN RECORD (`stage_roles`),
+    never a role word. `role` is no longer read; its callers (wave-3 owners of
+    `admission_drain` and `tools/stage_execution`) drop it in turn.
     """
-    if role not in ("implementation", "design") or disposition != "unable" or not stage.get("job_id"):
+    del role
+    if disposition != "unable" or not stage.get("job_id"):
         return None
     from ..worker_manager import model_attribution
     fence = fence_of(jobs, stage["job_id"])
-    if selected_attempt(fence, stage["stage_id"], stage["episode"], stage["attempt_id"]):
+    if (selected_attempt(fence, stage["stage_id"], stage["episode"], stage["attempt_id"])
+            and _is_producer_of_job(jobs, stage["job_id"], stage["kind"])):
         account = model_attribution.assessment_of(control, stage["attempt_id"])
         if account and account["outcome"] == "held":
             return account
     return None
+
+
+def _is_producer_of_job(jobs, job_id, key):
+    """Whether stage KEY of JOB_ID is a producer in the Job's frozen stage records."""
+    record = stage_roles.stage_of(stage_roles.job_stages(jobs, job_id), key)
+    return record is not None and stage_roles.is_producer(record)
 
 
 def selected_stage_attempt(jobs, stage):
@@ -493,9 +505,13 @@ def selected_attempt(fence, stage_id, episode, attempt_id):
 
 
 def pending_unable_retirement(entry, observed):
+    """A producer's unable ending that `held_unable_selected` leaves to `retire_held_unable`, not yet settled.
+
+    084C2: this and `cancelled_ended_review` hold no Job store, so they read the stage key through the lookup's
+    Job-less reader (`stage_roles.key_stage`); their callers gain the store when they move to `job_stages`."""
     intent = (entry.get("ending") or {}).get("intent")
     return bool(intent and entry["ending"]["settlement"] is None and intent["disposition"] == "unable"
-                and entry["stage"]["kind"] == "implementation" and (observed.get("runtime") or {}).get("model_attribution_hold")
+                and stage_roles.is_producer(stage_roles.key_stage(entry["stage"]["kind"])) and (observed.get("runtime") or {}).get("model_attribution_hold")
                 and selected_attempt(entry.get("cancellation"), intent["stage_id"], intent["episode"], intent["attempt_id"]))
 
 
@@ -503,7 +519,7 @@ def cancelled_ended_review(fence, ending, runtime, allocation):
     if not fence or not ending or not runtime or not allocation or allocation["allocation_state"] == "released":
         return False
     intent = ending.get("intent")
-    if not intent or ending["settlement"] is not None or intent["kind"] != "review" or intent["disposition"] != "unable":
+    if not intent or ending["settlement"] is not None or not stage_roles.is_review(stage_roles.key_stage(intent["kind"])) or intent["disposition"] != "unable":
         return False
     return (runtime.get("execution_runtime") == "destroyed" and runtime.get("cleanup") in ("pending", "retained")
             and allocation["assignment_id"] == intent["attempt_id"]

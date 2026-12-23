@@ -37,6 +37,10 @@ def _files(path):
 @contextmanager
 def _selected(place, settled_status=None, retry=None):
     document = instance.read(place)
+    if settled_status is not None:
+        # 084L2 (review r2 EDGE): convert on a build without the Run-store converter refuses BEFORE any lock, WAL fold
+        # or record, so its "Nothing was changed" holds.
+        preservation._shapes(document)
     paths = names(instance.layout(document["destination"])["authority_store"])
     with stack.admission(Path(document["state"])):
         preservation._stopped(Path(document["state"]))
@@ -169,7 +173,7 @@ def convert(place, settled_status, *, stream, retry=None):
                 if os.path.lexists(path):
                     _require(not Path(path).is_symlink(), "symlink conversion file refused")
                     os.unlink(path)
-        result = convert_copy(paths["store"], paths["partial"], job_store=document["job_store"])
+        result = convert_copy(paths["store"], paths["partial"], job_store=document["job_store"], document=document)
         _unchanged(paths, record)
         os.replace(paths["partial"], paths["converted"])
         preservation._fsync_directory(paths["store"])
@@ -228,8 +232,9 @@ def show(place, *, stream):
     return 0
 
 
-def convert_copy(source, destination, *, job_store):
-    """Explicit offline copy; the installed caller supplies stopped ownership."""
+def convert_copy(source, destination, *, job_store, document=None):
+    """Explicit offline copy; the installed caller supplies stopped ownership. DOCUMENT, the instance's selector
+    document when known, lets a refusal name that instance's own commands (084L2)."""
     from baton_v12.authority import schema, run_selection
     from baton_v12.job_manager import reading, schema as job_schema
     source, destination = str(Path(source).absolute()), str(Path(destination).absolute())
@@ -239,7 +244,7 @@ def convert_copy(source, destination, *, job_store):
         meta = dict(jobs.execute('SELECT key,value FROM meta'))
         _require(meta.get('store_kind') == job_schema.STORE_KIND and meta.get('schema_version') == '18',
                  'Authority history conversion requires the retained schema-18 Run store; convert Authority first')
-        _require(JobStore._schema_shape(jobs) == preservation._shapes()[18], 'unsupported Run source shape')
+        _require(JobStore._schema_shape(jobs) == preservation._shapes(document)[18], 'unsupported Run source shape')
         lineage = reading.legacy_run_lineage(jobs)
         operations = [dict(row) for row in jobs.execute('SELECT * FROM operations')]
         run_authority = meta['authority_uuid']

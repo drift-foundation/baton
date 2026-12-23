@@ -114,9 +114,10 @@ def record(core, owner, *, work, archived, operation_id, expected, runs):
 
 
 def loaded(core, owner, *, work_id, archived_at, operation_id):
-    """08Y (owner ruling 2026-12-21): a closed Job that a Job load records, inside the load's own transaction, archived
+    """08Y (owner ruling 2026-12-21): a Job that a Job load records, inside the load's own transaction, archived
     as the source instance had it, at the source's archive time `archived_at` (a durable instant). The Job was recorded
-    by that same load, so it has no Run; an open Job is never archived."""
+    by that same load, so it has no Run. 093 (owner 2026-12-22, "we want to carry over archive"): open or closed alike,
+    as the source archived it (an open Job with a terminal Run outcome is archivable there)."""
     check_timestamp(archived_at, what='a loaded archive time')
     return _journal(core, owner, work=work_id, archived=True, operation_id=operation_id,
-                    guard=lambda current, previous: require_closed(current) or (), at=archived_at)
+                    guard=lambda current, previous: (), at=archived_at)

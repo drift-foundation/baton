@@ -127,10 +127,14 @@ def read(session):
 
 
 class Case(unittest.TestCase):
-    def session(self, first=None):
+    def session(self, first=None, *, diagnostics=True):
+        """094: these cases pin the phase diagnostics, which a Run's Details show unchanged with `d`
+        (`State.diagnostics`); the plain default is `tests.tools.test_job_rounds`."""
         self.clocks = Clocks()
         self.fed = Fed(first)
-        return job_tui.Session(self.fed, clock=lambda: self.clocks.now, wall=lambda: self.clocks.wall)
+        session = job_tui.Session(self.fed, clock=lambda: self.clocks.now, wall=lambda: self.clocks.wall)
+        session.state = dataclasses.replace(session.state, diagnostics=diagnostics)
+        return session
 
     def painted(self, session, rows=24, columns=100):
         return session.frame(rows, columns)
@@ -774,7 +778,8 @@ class RecordedNames(creation_tests.CreationCase, Case):
             self.assertIn(name, lines[4 + index])
             self.assertNotIn("(" + job_id[:8] + ")", lines[4 + index])
             self.assertTrue(lines[4 + index].endswith(headline))
-            self.assertIn("Fixture project", lines[4 + index])
+            # 098: the row carries no project cell (a page title names the instance catalog's project).
+            self.assertNotIn("Fixture project", lines[4 + index])
             self.assertNotIn(job_id, self.text(session))
 
         for index, job_id in enumerate(ordered):
@@ -783,7 +788,9 @@ class RecordedNames(creation_tests.CreationCase, Case):
             session.key("open")
             self.assertEqual(session.state.job_id, job_id)
             self.assertTrue(self.painted(session, columns=160).lines[0].startswith(name))
-            self.assertIn("Fixture project", self.painted(session, columns=160).lines[0])
+            # 098 (review r1): the Details title no longer repeats the project; the body names it.
+            self.assertNotIn("Fixture project", self.painted(session, columns=160).lines[0])
+            self.assertTrue(any(line.startswith("  Project: Fixture project · Team: ") for line in self.painted(session, rows=40, columns=160).lines))
             session.key("back")
         doc["jobs"].reverse()
         publish(doc)
@@ -848,7 +855,7 @@ class TheList(Case):
         self.assertEqual(listed[5], "")
         session.key("open")
         detail = self.painted(session, rows=30, columns=160).lines
-        self.assertEqual(detail[0], "job-w385263-a1 | Binding unavailable   " + view["labelled_headline"])
+        self.assertEqual(detail[0], "job-w385263-a1   " + view["labelled_headline"])   # 098: the binding is in the body
         self.assertEqual(detail[1].strip(), view["headline_reason"])
         self.assertTrue(detail[2].strip().startswith(view["summary"] + " · Run age "), detail[2])
         body = [line.strip() for line in detail]
@@ -1642,7 +1649,7 @@ class WhatItIsBuiltOn(Case):
         session.key("down")
         session.key("open")
         detail = self.painted(session, columns=120).lines
-        self.assertEqual(detail[0], "study-closed | Binding unavailable   " + seen(doc, "study-closed")["labelled_headline"])
+        self.assertEqual(detail[0], "study-closed   " + seen(doc, "study-closed")["labelled_headline"])   # 098: the binding is in the body
         self.assertIn(seen(doc, "study-closed")["summary"], detail[2])
 
     def test_case_16_it_edits_nothing_it_is_built_on_and_is_reachable_beside_monitor(self):
@@ -2000,7 +2007,7 @@ class WorkIdentity(Case):
                                     for row, start, end in painted.highlights))
                 session.key('back')
                 session.key('open')
-                self.assertTrue(session.frame(24, 200).lines[0].startswith(work['display_name'] + ' |'))
+                self.assertTrue(session.frame(24, 200).lines[0].startswith(work['display_name'] + '   '))   # 098: no project | team in the title
                 self.assertIn(work['work_id'], self.text(session))
                 session.key('back')
         self.assertEqual(works, original)
@@ -2219,7 +2226,7 @@ class LargeSnapshots(unittest.TestCase):
             self.path.write_text(json.dumps(self.doc))
             return b'r'
         self.terminal(['--project', 'large-project'], [(None, b'large-job-0001'),
-            (b'G', b'large-job-0259'), (b'\n', b'evidence-15'), (refresh, b'UPDATED-TAIL')])
+            (b'G', b'large-job-0259'), (b'\n', b'd diagnostics'), (b'd', b'evidence-15'), (refresh, b'UPDATED-TAIL')])
 
 
 class SearchNKey(Case):
@@ -2743,8 +2750,8 @@ class LayoutNomination(unittest.TestCase):
             with self.subTest(columns=columns):
                 painted, shown = self.shown_rows(columns)
                 self.assertEqual(len(shown), len(view.jobs), painted.lines)
-                # One `project | team` separator column shared by every row.
-                self.assertEqual(len({line.index(' | ') for line in shown}), 1, shown)
+                # 098: no `project | team` cell on any row (the page title names them).
+                self.assertFalse([line for line in shown if ' | ' in line], shown)
                 starts = set()
                 for line, (job_id, seen, _) in zip(shown, view.jobs):
                     self.assertLessEqual(len(line), columns)
@@ -2753,29 +2760,24 @@ class LayoutNomination(unittest.TestCase):
                     status = job_observation.index_status(next(record for key, _, record in view.jobs if key == job_id), seen)[0]
                     self.assertTrue(line.endswith(status), (columns, line))
                     starts.add(len(line) - len(status))
-                # The status column is shared too: `project | team` sit
-                # immediately before it on every row.
+                # The status column is shared by every row.
                 self.assertEqual(len(starts), 1, (columns, shown))
         self.assertEqual(self.doc, self.original)
 
-    def test_wide_rows_spell_project_and_team_in_full_before_the_status(self):
+    def test_wide_rows_spell_the_name_then_the_counts_before_the_status_and_no_project_or_team(self):
+        # 098 (owner 2026-12-22): the rows drop their `project | team` cell.
         view = self.session.view
         painted, shown = self.shown_rows(200)
-        project_width = max(len(seen['project_name']) for _, seen, _ in view.jobs)
-        team_width = max(len(seen['team_name']) for _, seen, _ in view.jobs)
-        sep = shown[0].index(' | ')
-        for line, (job_id, seen, _) in zip(shown, view.jobs):
+        counts = max(len(one.get('progress', '')) for _, one, _ in view.jobs)
+        for line, (job_id, seen, record) in zip(shown, view.jobs):
             self.assertTrue(line[8:].startswith(seen['job_name']), line)
-            self.assertEqual(line[sep - project_width:sep], seen['project_name'].rjust(project_width))
-            self.assertEqual(line[sep + 3:sep + 3 + team_width], seen['team_name'].rjust(team_width))
-            self.assertEqual(line[sep + 3 + team_width:sep + 5 + team_width], '  ')
-            # 04N: the Run's counts are their own column between team and the
-            # status, which stays the row's last field.
-            counts = max(len(one.get('progress', '')) for _, one, _ in view.jobs)
-            self.assertEqual(line[sep + 5 + team_width:sep + 7 + team_width + counts], seen.get('progress', '').ljust(counts) + '  ')
-            status = job_observation.index_status(next(record for key, _, record in view.jobs if key == job_id), seen)[0]
-            self.assertTrue(line.endswith(status), line)
-            self.assertEqual(len(line), sep + 9 + team_width + counts + len(status))
+            for word in ('Alpha', 'Beta project', 'Blue team', 'Crimson reviewers', ' | '):
+                self.assertNotIn(word, line)
+            # 04N: the Run's counts are their own column before the manual
+            # marker and the status, which stays the row's last field.
+            status = job_observation.index_status(record, seen)[0]
+            tail = seen.get('progress', '').ljust(counts) + '  ' + job_observation.control_indicator(record) + ' ' + status
+            self.assertTrue(line.endswith(tail), (line, tail))
 
     def test_selection_identity_filters_search_and_nomination_are_preserved(self):
         s = self.session
@@ -2806,7 +2808,7 @@ class LayoutNomination(unittest.TestCase):
         self.assertEqual([one for one in s.view.ids()],
                          ['aaaa1111-0000-4000-8000-000000000001', ('authority', 'f86a9f41-W1')])
         painted, shown = self.shown_rows(120)
-        self.assertEqual(len({line.index(' | ') for line in shown}), 1, shown)
+        self.assertFalse([line for line in shown if ' | ' in line], shown)
         s.filter(None)
         # Nomination continuation: the parked Work's admitted Job inherits the
         # selection when the link is observed.
@@ -3076,7 +3078,7 @@ class DecisionStatus(Case):
             for entry in [one.strip() for one in re.split(r'\s{2,}|\|', bar) if one.strip()]:
                 self.assertRegex(entry, r'^(\?|:|/|[A-Za-z]|↑↓|Enter|Esc|Backspace|PgUp/PgDn|Home/End|:jobs)( \S+)* ?', entry)
         for words in ('M manual', 'blank: automatic, or no Run', '> marks the selected', 'phase/attempt/round',
-                      'project | team', 'not in the current snapshot', 'host/<phase>', '? marks a contradiction'):
+                      'the team and project', 'regex, whole label', 'not in the current snapshot', 'host/<phase>', '? marks a contradiction'):
             self.assertIn(words, job_tui.HELP)
         session = self.session(document(running_job('auto'), dict(running_job('manual'), control_mode='MANUAL')))
         read(session)
@@ -4892,16 +4894,16 @@ class ColumnHeader(unittest.TestCase):
                 self.assertTrue(header.startswith('  ID '), header)
                 self.assertEqual(len(shown), len(view.jobs), painted.lines)
                 for line, (job_id, seen, record) in zip(shown, view.jobs):
-                    # The titles sit over their columns: the name, the
-                    # `project | team` separator, P/A/R, M and the status.
+                    # The titles sit over their columns: the name, P/A/R, M
+                    # and the status. 098: no `project | team` column.
                     self.assertEqual(header[8], 'J', header)
-                    self.assertEqual(header.index(' | '), line.index(' | '), (header, line))
+                    self.assertNotIn(' | ', header + line)
                     status = job_observation.index_status(record, seen)[0]
                     start = len(line) - len(status)
                     self.assertEqual(header.index(' STATE') + 1, start, (header, line))
                     self.assertEqual(header[start - 2], 'M', header)
                     if seen.get('progress'):
-                        at = line.index(seen['progress'], line.index(' | '))
+                        at = line.index(seen['progress'], 8 + len(seen['job_name'][:4]))
                         self.assertTrue(header.startswith(('P/A/R', 'PAR'), at), (header, line))
                 # No explanation: the titles are short words, never sentences.
                 self.assertNotIn(':', header)
@@ -4910,14 +4912,14 @@ class ColumnHeader(unittest.TestCase):
 
     def test_narrow_titles_are_abbreviated_and_a_dropped_column_drops_its_title(self):
         painted, _ = self.shown_rows(200)
-        self.assertIn('PROJECT', painted.lines[3])
+        # 098: no PROJECT or TEAM title (the page title names them once).
+        for title in ('PROJECT', 'TEAM', ' | '):
+            self.assertNotIn(title, painted.lines[3])
         self.assertIn('P/A/R', painted.lines[3])
         painted, shown = self.shown_rows(60)
         header = painted.lines[3]
-        sep = header.index(' | ')
-        project = len(header[:sep]) - len(header[:sep].rstrip('ABCDEFGHIJKLMNOPQRSTUVWXYZ'))
-        self.assertLess(project, len('PROJECT'), header)
-        self.assertEqual(sep, shown[0].index(' | '))
+        self.assertTrue(header.startswith('  ID '), header)
+        self.assertNotIn(' | ', header + shown[0])
         # With no Run on any row there is no progress cell, so no P/A/R title.
         self.fed.next = dict(self.doc, jobs=[])
         read(self.session)
@@ -4930,7 +4932,7 @@ class ColumnHeader(unittest.TestCase):
         shown = [line for line in shown if not line.endswith(job_tui.ABSENT)]
         self.assertEqual(len(shown), 3, painted.lines)
         for line in shown:
-            self.assertEqual(header.index(' | '), line.index(' | '), (header, line))
+            self.assertNotIn(' | ', header + line)
 
     def test_the_tier_column_shows_the_start_and_current_tier(self):
         """05C (SCH-3c): TIER after P/A/R; blank for an untiered Run, and no
@@ -4955,8 +4957,8 @@ class ColumnHeader(unittest.TestCase):
         read(self.session)
         self.assertNotIn('TIER', self.shown_rows(200)[0].lines[3])
         self.assertEqual(job_tui._title('tier', 2), 'T')
-        self.assertEqual(job_tui._title('project', 3), 'PRJ')
-        self.assertEqual(job_tui._title('team', 2), 'TM')
+        self.assertNotIn('project', job_tui.COLUMN_TITLES)
+        self.assertNotIn('team', job_tui.COLUMN_TITLES)
         self.assertIn('TIER:', job_tui.HELP)
         self.assertIn('1 everyday, 2 strong, 3 hard', job_tui.HELP)
 
@@ -4982,7 +4984,7 @@ class ColumnHeader(unittest.TestCase):
                 self.assertEqual(rule, '-' * columns)
                 line = next(one for one in shown if progress in one)
                 self.assertNotIn('impl/', line)
-                at = line.index(progress, line.index(' | '))
+                at = line.index(progress)
                 self.assertTrue(header.startswith(('P/A/R', 'PAR'), at), (header, line))
                 self.assertEqual(line[header.index('TIER'):header.index('TIER') + 4], '2   ', (header, line))
                 self.assertLess(header.index('P/A/R'), header.index('TIER'))
@@ -5313,7 +5315,7 @@ class ProgressStatusAndLabels(Case):
             read(session)
             for columns in (40, 60, 80, 200):
                 with self.subTest(labelled=labelled, columns=columns):
-                    _, prefix, name, _, _, _, _, labels = job_tui._list_layout(session.view, columns)
+                    _, prefix, name, _, _, labels = job_tui._list_layout(session.view, columns)
                     self.assertGreaterEqual(name, 2)
                     self.assertEqual(bool(labels), labelled)
                     blocks, _, _ = job_tui._list_blocks(session.state, session.view, columns)
@@ -5568,7 +5570,7 @@ class ProgressStatusAndLabels(Case):
             with self.subTest(columns=columns):
                 painted = self.painted(session, columns=columns)
                 self.assertLessEqual(max(map(len, painted.lines)), columns)
-                _, _, name, _, _, _, _, width = job_tui._list_layout(session.view, columns)
+                _, _, name, _, _, width = job_tui._list_layout(session.view, columns)
                 self.assertGreater(width, 0)
                 self.assertLessEqual(width, max(job_tui.LABELS_MIN, columns // 4))
                 top = next(index for index, line in enumerate(painted.lines) if line.startswith("  ID "))
@@ -5590,3 +5592,234 @@ class ProgressStatusAndLabels(Case):
         read(plain)
         self.assertEqual(job_tui._list_layout(plain.view, 120)[-1], 0)
         self.assertNotIn("LABELS", self.text(plain, columns=120))
+
+
+MEMINFO = "MemTotal:       67108864 kB\nMemFree:         1000000 kB\nMemAvailable:   39594230 kB\nHugePages_Total:       0\n"
+
+
+class HostPart(Case):
+    """098 Part A (owner 2026-12-22): every page title carries the host's load
+    and memory between the page's own words and the version line, read with
+    `os.getloadavg()` and /proc/meminfo on the refresh tick and fitted by the
+    title's rungs; an unreadable source omits its piece and never fails the paint."""
+
+    NUMBER = release_fixture.EXAMPLES[1]
+    VERSION = "baton " + NUMBER + " (3c0dd082, dirty)"
+
+    def test_the_full_and_short_forms_from_injected_readers(self):
+        forms = job_tui.host_forms(load=lambda: (3.42, 2.1, 1.875), meminfo=lambda: MEMINFO)
+        self.assertEqual(forms, ("load 3.42 2.10 1.88 · mem 41% (26/64 GB)", "load 3.42 · mem 41%"))
+
+    def test_an_unreadable_source_omits_its_piece(self):
+        def broken():
+            raise OSError("no /proc here")
+        load = lambda: (1.0, 2.0, 3.0)
+        self.assertEqual(job_tui.host_forms(load=load, meminfo=broken), ("load 1.00 2.00 3.00", "load 1.00"))
+        self.assertEqual(job_tui.host_forms(load=load, meminfo=lambda: "MemTotal: 1 kB\n"), ("load 1.00 2.00 3.00", "load 1.00"))
+        self.assertEqual(job_tui.host_forms(load=load, meminfo=lambda: "garbage"), ("load 1.00 2.00 3.00", "load 1.00"))
+        self.assertEqual(job_tui.host_forms(load=load, meminfo=lambda: "MemTotal: 0 kB\nMemAvailable: 0 kB\n"), ("load 1.00 2.00 3.00", "load 1.00"))
+        self.assertEqual(job_tui.host_forms(load=broken, meminfo=lambda: MEMINFO), ("mem 41% (26/64 GB)", "mem 41%"))
+        self.assertEqual(job_tui.host_forms(load=broken, meminfo=broken), ())
+
+    def test_full_short_and_omitted_by_width_before_the_version_is_shortened(self):
+        state = job_tui.State(version=self.VERSION, host=("load 3.42 2.10 1.88 · mem 41% (26/64 GB)", "load 3.42 · mem 41%"))
+        title = "[Jobs][Workers][Help]  3 Jobs"
+        full = title + " | load 3.42 2.10 1.88 · mem 41% (26/64 GB) | " + self.VERSION
+        short = title + " | load 3.42 · mem 41% | " + self.VERSION
+        bare = title + " | " + self.VERSION
+        for columns, expected in ((len(full), full), (len(full) - 1, short), (len(short), short), (len(short) - 1, bare),
+                                  (len(bare), bare), (len(bare) - 1, title + " | baton " + self.NUMBER + " (3c0dd082)"),
+                                  (len(title) + 9 + len(self.NUMBER), title + " | baton " + self.NUMBER), (len(title), title)):
+            with self.subTest(columns=columns):
+                self.assertEqual(job_tui._titled(state, title, columns), expected)
+        # The page's own title is never cut for it.
+        self.assertEqual(job_tui._titled(state, title, len(title) + 3), title)
+
+    def test_the_session_reads_it_on_each_refresh_tick_and_paints_it_in_every_title(self):
+        reads = []
+        def host():
+            reads.append(1)
+            return job_tui.host_forms(load=lambda: (len(reads), 0.5, 0.25), meminfo=lambda: MEMINFO)
+        self.fed = Fed(document(queued_job("queued-job")))
+        session = job_tui.Session(self.fed, clock=lambda: 100.0, wall=lambda: EPOCH, host=host)
+        self.addCleanup(session.close)
+        self.assertEqual(len(reads), 1)                      # read at start, held in state like the version
+        read(session)
+        self.assertEqual(len(reads), 2)
+        session.frame(24, 200)
+        self.assertEqual(len(reads), 2)                      # a repaint reads nothing
+        self.assertIn(" | load 2.00 0.50 0.25 · mem 41% (26/64 GB)", session.frame(24, 200).lines[0])
+        for name in ("open", "command"):
+            session.key(name)
+        session.key("text:workers")
+        session.key("open")
+        self.assertIn(" | load 2.00 0.50 0.25 · mem 41%", session.frame(24, 200).lines[0])
+        session.key("help")
+        self.assertIn("load", job_tui.HELP)
+        self.assertIn("MemTotal - MemAvailable", job_tui.HELP)
+
+    def test_an_unreadable_host_never_fails_the_paint(self):
+        def broken():
+            raise OSError("unreadable")
+        session = job_tui.Session(Fed(document(queued_job("queued-job"))), clock=lambda: 100.0, wall=lambda: EPOCH,
+                                  host=lambda: job_tui.host_forms(load=broken, meminfo=broken))
+        self.addCleanup(session.close)
+        read(session)
+        line = session.frame(24, 200).lines[0]
+        self.assertNotIn("load", line)
+        self.assertNotIn("mem", line)
+
+
+class LabelRegex(Case):
+    """098 Part B (owner 2026-12-22): each +include/-exclude label term is a
+    regular expression matched against the WHOLE label (`re.fullmatch`); an
+    invalid pattern filters nothing and says so on the filter line."""
+
+    LABELS = {"work-a": ["14.5"], "work-b": ["14.4"], "work-c": ["later"], "work-d": ["pc"], "work-e": ["drift"],
+              "work-f": ["14"], "work-g": ["pcx"]}
+
+    def setUp(self):
+        self.session_ = self.session(with_works(document(), *(progress_work(key, labels=value, name="Job " + key)
+                                                              for key, value in self.LABELS.items())))
+        read(self.session_)
+
+    def kept(self, expression):
+        view = job_tui.label_view(self.session_.view, expression)
+        return sorted(job_tui.job_identity(one) for one in view.jobs)
+
+    def test_plain_words_match_whole_labels(self):
+        self.assertEqual(self.kept("later"), ["work-c"])
+        self.assertEqual(self.kept("+pc"), ["work-d"])            # whole label: not pcx
+        self.assertEqual(self.kept("-pc"), sorted(set(self.LABELS) - {"work-d"}))
+        self.assertEqual(self.kept("14"), ["work-f"])
+
+    def test_a_regex_include_selects_every_matching_label(self):
+        self.assertEqual(self.kept("14\\..*"), ["work-a", "work-b"])
+        self.assertEqual(self.kept("14.*"), ["work-a", "work-b", "work-f"])
+
+    def test_a_regex_exclude_drops_every_matching_label(self):
+        self.assertEqual(self.kept("-14.*"), ["work-c", "work-d", "work-e", "work-g"])
+        self.assertEqual(self.kept("14.* -14\\.4"), ["work-a", "work-f"])
+
+    def test_alternation_selects_either(self):
+        self.assertEqual(self.kept("pc|drift"), ["work-d", "work-e"])
+
+    def test_a_pattern_the_parser_overflows_on_filters_nothing_and_never_ends_the_session(self):
+        # Review r1: `re.compile` raises OverflowError, not re.error, for this one.
+        self.assertEqual(self.kept("a{4294967296}"), sorted(self.LABELS))
+        session = self.session_
+        session.key("labels")
+        for char in "a{4294967296}":
+            session.key("text:" + char)
+        session.key("open")
+        self.assertIn("Labels: invalid regex, filtering nothing (L edit): 'a{4294967296}'", self.text(session, columns=120))
+
+    def test_question_mark_help_names_the_label_regex_and_the_host_at_60_and_80_columns(self):
+        # Review r1: the `?` answer was cut before these at 60x24 and 80x24.
+        session = self.session_
+        session.key("help")
+        for columns in (60, 80):
+            with self.subTest(columns=columns):
+                said = " ".join(line.strip() for line in self.painted(session, 24, columns).lines)
+                for words in ("regex, whole label", "MemTotal - MemAvailable", "team and project"):
+                    self.assertIn(words, said)
+
+    def test_an_invalid_pattern_filters_nothing_and_says_so_on_the_filter_line(self):
+        self.assertEqual(self.kept("14("), sorted(self.LABELS))
+        self.assertEqual(self.kept("later -[x"), sorted(self.LABELS))
+        session = self.session_
+        session.key("labels")
+        self.assertIn("Labels (+include -exclude; regex, whole label): ", self.text(session, columns=120))
+        for char in "14(":
+            session.key("text:" + char)
+        session.key("open")
+        text = self.text(session, columns=120)
+        self.assertIn("Labels: invalid regex, filtering nothing (L edit): '14(': missing ), unterminated subpattern", text)
+        self.assertEqual(len(session.view.jobs), len(self.LABELS))
+        # Review r1: a long malformed expression keeps the warning whole at 60 columns.
+        long = "+release-14\\.[0-9]+ -drift -pc +(unterminated"
+        session.key("labels")
+        for _ in session.state.draft:
+            session.key("erase")
+        for char in long:
+            session.key("text:" + char)
+        session.key("open")
+        self.assertEqual(session.state.labels, long)
+        line = next(one for one in self.painted(session, columns=60).lines if one.startswith("Labels"))
+        self.assertTrue(line.startswith("Labels: invalid regex, filtering nothing (L edit): "), line)
+        self.assertEqual(len(session.view.jobs), len(self.LABELS))
+        self.assertIn("regex matched against the whole label",
+                      dict(job_tui.BINDINGS[job_tui.LIST])["L"])
+        self.assertIn("regex, whole label", job_tui.HELP)
+
+
+class TeamAndProjectHeader(Case):
+    """098 Part C (owner 2026-12-22: one instance = one team = one project):
+    the Job rows carry no `project | team` cell; every page title names the
+    team and project once, from the instance catalog, fitted by the title's
+    rungs and never cutting the page's own title."""
+
+    def doc(self):
+        from baton_v12.job_manager import project_views
+        bound = dict(schema=project_views.SCHEMA, state="bound", project_id="proj-1", team_id="team-1",
+                     project_name="pc-app", team_name="PushCoin")
+        doc = document(dict(queued_job("aaaa1111-0000-4000-8000-000000000001"), display_name="Fix it", project_binding=bound))
+        doc["project_catalog"] = dict(state="available", projects=[dict(project_uuid="proj-1", display_name="pc-app", team_uuid="team-1")],
+                                      teams=[dict(team_uuid="team-1", display_name="PushCoin")])
+        return doc
+
+    def test_rows_carry_no_project_or_team_and_the_header_names_both(self):
+        session = self.session(self.doc())
+        read(session)
+        lines = self.painted(session, columns=200).lines
+        self.assertIn(" | team PushCoin · project pc-app", lines[0])
+        row = next(line for line in lines if "Fix it" in line)
+        for word in ("pc-app", "PushCoin", " | "):
+            self.assertNotIn(word, row)
+        header = next(line for line in lines if line.startswith("  ID "))
+        self.assertNotIn("PROJECT", header)
+        self.assertNotIn("TEAM", header)
+        self.assertEqual(job_tui.site_forms(self.doc()), ("team PushCoin · project pc-app", "PushCoin · pc-app"))
+        # The Job keeps its own binding, and its Details still name its project.
+        session.key("open")
+        lines = self.painted(session, columns=200).lines
+        self.assertTrue(lines[0].startswith("Fix it   ") and "pc-app" not in lines[0].split(" | ")[0], lines[0])
+        self.assertIn("  Project: pc-app · Team: PushCoin", lines)
+        # No readable catalog: no header part.
+        self.assertEqual(job_tui.site_forms(dict(self.doc(), project_catalog=dict(state="unavailable", reason="x"))), ())
+        self.assertEqual(job_tui.site_forms(None), ())
+        # Review r1: a malformed teams list names no team and fails nothing; a name is one terminal-safe line.
+        malformed = self.doc()
+        malformed["project_catalog"]["teams"] = 1
+        self.assertEqual(job_tui.site_forms(malformed), ("project pc-app", "pc-app"))
+        odd = self.doc()
+        odd["project_catalog"]["teams"][0]["display_name"] = "Push\nCoin"
+        self.assertEqual(job_tui.site_forms(odd)[0], "team Push\\nCoin · project pc-app")
+        odd["project_catalog"]["teams"] = 1
+        self.fed.next = odd
+        read(session)
+        self.assertIn(" | project pc-app", self.painted(session, columns=200).lines[0])
+
+    def test_narrow_terminals_drop_the_header_part_before_the_page_title(self):
+        number = release_fixture.EXAMPLES[1]
+        state = job_tui.State(version="baton " + number + " (3c0dd082)", site=("team PushCoin · project pc-app", "PushCoin · pc-app"),
+                              host=("load 1.00 1.00 1.00 · mem 10% (6/64 GB)", "load 1.00 · mem 10%"))
+        title = "[Jobs][Workers][Help]  1 Job · 0 to decide"
+        site = " | team PushCoin · project pc-app"
+        tried = [job_tui._titled(state, title, columns) for columns in range(200, len(title) - 1, -1)]
+        self.assertTrue(all(one.startswith(title) for one in tried))
+        self.assertEqual(tried[0], title + site + " | load 1.00 1.00 1.00 · mem 10% (6/64 GB) | baton " + number + " (3c0dd082)")
+        # The host goes, then the version shortens, then the team and project shorten and go, then the version.
+        order = list(dict.fromkeys(tried))
+        self.assertEqual(order, [title + site + " | load 1.00 1.00 1.00 · mem 10% (6/64 GB) | baton " + number + " (3c0dd082)",
+                                 title + site + " | load 1.00 · mem 10% | baton " + number + " (3c0dd082)",
+                                 title + site + " | baton " + number + " (3c0dd082)",
+                                 title + site + " | baton " + number,
+                                 title + " | PushCoin · pc-app | baton " + number,
+                                 title + " | baton " + number,
+                                 title])
+        session = self.session(self.doc())
+        read(session)
+        line = self.painted(session, columns=60).lines[0]
+        self.assertTrue(line.startswith("[Jobs][Workers][Help]"), line)
+        self.assertNotIn("PushCoin", line)

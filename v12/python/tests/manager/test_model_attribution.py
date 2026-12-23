@@ -327,3 +327,64 @@ class TheTurnAttributionIsWhatWasPassed(unittest.TestCase):
         unnamed = model_attribution.turn_attribution({"provider": "codex", "requested_model": "gpt-6.3-astra"}, job="J", run="R")
         self.assertIsNone(unnamed["level"])
         self.assertIn("Model-Level: unknown\n", checkpoint_profiles.turn_message(unnamed))
+
+
+class TheAssignmentsSelectionIsTheOneRead(unittest.TestCase):
+    """084B3 (DESIGN SCH-1c; owner 2026-12-21): an assignment runs the model, level and reported identity its
+    assignment context's stage member names; the argv, the attribution judged against the reported identity and
+    the commit trailers all read that one selection (`attribution.assigned`)."""
+
+    STAGE = {"provider": "claude", "model": "fixture-assigned", "level": "max", "reported_identity": "fixture-other"}
+
+    def test_the_stage_names_the_model_level_and_reported_identity(self):
+        selection = fixture.delivery()["contract"]["selection"]
+        held = subject.assigned_selection(selection, self.STAGE)
+        self.assertEqual((held["requested_model"], held["reasoning_level"], held["reported_identity"]),
+                         ("fixture-assigned", "max", "fixture-other"))
+        self.assertEqual({key: value for key, value in held.items()
+                          if key not in ("requested_model", "reasoning_level", "reported_identity")},
+                         {key: value for key, value in selection.items()
+                          if key not in ("requested_model", "reasoning_level", "reported_identity")})
+        # NO STAGE, OR ONE STATING NOTHING, IS THE WORKER'S OWN SELECTION, unchanged.
+        self.assertIs(subject.assigned_selection(selection, None), selection)
+        self.assertEqual(subject.assigned_selection(selection, {"provider": None, "model": None, "level": None,
+                                                                "reported_identity": None}), selection)
+
+    def test_a_stage_repeating_the_workers_selection_is_the_delivery_itself(self):
+        delivery = fixture.delivery()
+        selection = delivery["contract"]["selection"]
+        same = {"provider": selection["provider"], "model": selection["requested_model"],
+                "level": selection.get("reasoning_level"), "reported_identity": selection["reported_identity"]}
+        self.assertIs(subject.assigned(delivery, same), delivery)
+
+    def test_another_providers_assignment_is_refused(self):
+        with self.assertRaises(ValueError):
+            subject.assigned_selection(fixture.delivery()["contract"]["selection"], dict(self.STAGE, provider="codex"))
+
+    def test_attribution_is_judged_against_the_assigned_reported_identity(self):
+        delivery = fixture.delivery()
+        delivery["contract"]["adapter"]["participation_sources"] = [{"field": "modelUsage", "kind": "keys"}]
+        assigned = subject.assigned(delivery, self.STAGE)
+        for reported, outcome in (("fixture-other", "matched"), ("fixture-reported", "conflicting")):
+            with self.subTest(reported=reported):
+                value = subject.record(assigned, phase="implementation", raw=fixture.terminal(reported),
+                                       evidenced_build=assigned["contract"]["selection"]["cli_build"])
+                self.assertEqual((value["mapped_identity"], value["requested_model"], value["outcome"]),
+                                 ("fixture-other", "fixture-assigned", outcome))
+
+    def test_the_recorded_selection_and_the_trailers_read_the_journalled_stage(self):
+        from unittest import mock
+        from baton_v12.job_manager import native_handoffs
+        from baton_v12.worker_manager import model_attribution
+        from tools import stage_execution
+        delivery = fixture.delivery()
+        recorded = {"delivery": delivery, "phase": "implementation", "logs_root": None, "home_root": None}
+        with mock.patch.object(model_attribution, "_read", return_value=recorded), \
+                mock.patch.object(native_handoffs, "delivered_stage", return_value=self.STAGE):
+            selection = model_attribution.selection_of(object(), "attempt-084b3")["delivery"]["contract"]["selection"]
+            given = {"provider_contract": {"selection": delivery["contract"]["selection"]}}
+            trailers = stage_execution.turn_attribution(given, {"work_ref": {"work_id": "W"}},
+                                                        {"job_id": "R", "attempt_id": "attempt-084b3"}, object())
+        self.assertEqual((selection["requested_model"], selection["reasoning_level"]), ("fixture-assigned", "max"))
+        self.assertEqual((trailers["model"], trailers["level"], trailers["job"], trailers["run"]),
+                         ("fixture-assigned", "max", "W", "R"))

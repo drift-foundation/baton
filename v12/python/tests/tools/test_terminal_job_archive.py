@@ -1037,13 +1037,147 @@ class JobFinish(JobArchiveCase):
                  "`baton-v12-stack job finish " + self.display(1) + "` archives the Job"]
         at = [due.index(one) for one in steps]
         self.assertEqual(at, sorted(at), due)
+        self.grant()
         answer = self.finish()
         self.assertEqual((answer["outcome"], answer["run"], answer["candidate"], answer["commit"]), ("integrated", self.job_id(), head, landed))
+        self.assert_closed_on(landed, head)
         self.assert_archived()
         self.assertEqual(self.finish()["result"], "already finished and archived")
 
     def job_id(self):
         return self.job
+
+    # -- 093 (PushCoin D57, owner 2026-12-22): record-integration then finish ends CLOSED and archived ------------------
+
+    def record_integration(self, head, landed):
+        code, out, err = self.stack("job", "record-integration", self.display(1), "--instance", self.selector, "--candidate", head,
+                                    "--commit", landed, "--repository", str(self.source), "--reference",
+                                    "refs/heads/" + self.git(self.source, "symbolic-ref", "--short", "HEAD"))
+        self.assertEqual(code, 0, err)
+
+    def assert_closed_on(self, landed, head, archived=True):
+        """Closed SATISFYING on the recorded integration (its receipt the acceptance), and archived, in the Authority,
+        `job status` and `status`."""
+        from tools import disposition_command
+        work = self.closure()
+        self.assertEqual((work["status"], work["outcome"]), ("closed", "satisfying"))
+        prose, accepted = disposition_command._rationale_parts(work["rationale"])
+        self.assertTrue(prose.startswith("Integrated as " + landed + " (recorded by baton.slaw with job record-integration at "), prose)
+        self.assertNotIn(head, prose)
+        self.assertNotIn(self.job, prose)
+        self.assertEqual((accepted["schema"], accepted["run"], accepted["candidate"], accepted["commit"]),
+                         (disposition_command.RUN_ACCEPTANCE_SCHEMA, self.job, head, landed))
+        shown = json.loads(self.stack("job", "status", self.display(1), "--instance", self.selector)[1])
+        self.assertEqual((shown["work"]["status"], shown["work"]["outcome"], shown["archive"]["archived"]), ("closed", "satisfying", archived))
+        code, out, err = installed_command("status", "--instance", self.selector, "--json", "--archive", "all")
+        self.assertEqual(code, 0, err)
+        document = json.loads(out)
+        [row] = [one for one in document["works"] if one["work_id"] == work["work_id"]]
+        self.assertEqual((row["status"], row["archived"]), ("closed", archived))
+        self.assertEqual({one["archived"] for one in document["job_rows"] if one["work_id"] == work["work_id"]}, {archived})
+
+    def test_093_record_integration_then_finish_ends_closed_and_archived_and_a_rerun_says_already(self):
+        head, landed = self.candidate("Integrate (" + self.display(1) + ")")
+        self.grant()
+        # Review r1 #1: `job close --integration-run R` closes satisfying only on a RECORDED integration: before one,
+        # the Run is not terminal, and the operand takes no other acceptance.
+        close = ("close", "--participant", "baton.slaw", "--request-id", str(uuid4()), "--outcome", "satisfying",
+                 "--integration-run", self.job, "--rationale", "integrated")
+        code, out, err = self.cmd(*close)
+        self.assertEqual(code, 2, err)
+        self.assertIn("Run " + self.job + " of Job " + self.display(1) + " has no recorded integration (`job record-integration`); "
+                      "nothing was closed", err)
+        code, out, err = self.cmd(*close[:-2], "--proposal", "p", "--rationale", "integrated")
+        self.assertEqual(code, 2, err)
+        self.assertIn("--integration-run closes --outcome satisfying on the Run's recorded integration alone, not with --proposal", err)
+        self.assertEqual(self.closure()["status"], "open")
+        self.record_integration(head, landed)
+        self.assertEqual(self.closure()["status"], "open")
+        # Review r1 concern: an integrated Job not yet archived exports as it is (open), never closed by the export.
+        place = os.path.join(self.root, "export-open-093.json")
+        self.assertEqual(self.stack("job", "export", "--instance", self.selector, "--output", place)[0], 0)
+        [carried] = [one for one in json.loads(Path(place).read_text())["jobs"] if one["job_id"] == self.captures[1]["work_id"]]
+        self.assertEqual((carried["state"], carried.get("archived_at")), ("open", None))
+        code, out, err = self.cmd("finish")
+        self.assertEqual((code, out), (0, self.display(1) + ": finished: integrated at " + landed[:8] + " (accepted candidate), archived\n"), err)
+        self.assert_closed_on(landed, head)
+        self.assert_archived()
+        answer = self.finish()
+        self.assertEqual((answer["result"], answer["archived"]), ("already finished and archived", True))
+
+    def test_093_an_acceptance_line_of_no_known_schema_is_prose(self):
+        """Review r2 EDGE: a (loaded) rationale whose acceptance line names no known schema -- a list, say -- is prose,
+        never a crash of the reader export and pending share."""
+        from tools import disposition_command
+        for schema in ([], {}, 7, "other"):
+            stored = "owner prose\n\n" + disposition_command.ACCEPTANCE_MARKER + json.dumps({"schema": schema})
+            self.assertEqual(disposition_command._rationale_parts(stored), (stored, None))
+
+    def test_093_job_close_integration_run_by_a_participant_without_close_names_the_owner_retry_which_closes(self):
+        """Review r2 K: the owner retry a close-grant refusal prints keeps --integration-run, and runs as printed."""
+        head, landed = self.candidate("Integrate (" + self.display(1) + ")")
+        self.grant()
+        self.record_integration(head, landed)
+        code, out, err = self.cmd("close", "--participant", "baton.nobody", "--request-id", str(uuid4()), "--outcome", "satisfying",
+                                  "--integration-run", self.job, "--rationale", "Integrated as " + landed)
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("does not hold the close capability", err)
+        self.assertEqual(self.closure()["status"], "open")
+        [(argv, code, out, said)] = RunCompletion.replay(self, err, "--integration-run")
+        self.assertEqual(code, 0, said)
+        self.assertIn(self.job, argv)
+        work = self.closure()
+        self.assertEqual((work["status"], work["outcome"]), ("closed", "satisfying"))
+        self.assertEqual(self.finish()["result"], "already closed")
+        self.assert_archived()
+
+    def test_093_an_archived_open_integrated_job_is_closed_by_finish_and_exports_closed_archived(self):
+        """The 12.14.2/12.14.4 shape: record-integration, then an archive that left the Job open. `job finish J` (no
+        --message) closes it on the recorded integration and keeps it archived; before that, `job export` carries it
+        closed and archived, and `job load` loads it so."""
+        from tests.tools.test_job_export import ExportAndLoad
+        head, landed = self.candidate("Integrate (" + self.display(1) + ")")
+        self.grant()
+        self.record_integration(head, landed)
+        code, out, err = self.cmd("archive", "--request-id", str(uuid4()))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.closure()["status"], "open")
+        self.assert_archived()
+        place = os.path.join(self.root, "export-093.json")
+        code, out, err = self.stack("job", "export", "--instance", self.selector, "--output", place)
+        self.assertEqual(code, 0, err)
+        [carried] = [one for one in json.loads(Path(place).read_text())["jobs"] if one["job_id"] == self.captures[1]["work_id"]]
+        self.assertEqual((carried["state"], carried["outcome"], carried["evidence"]), ("closed", "satisfying", None))
+        self.assertTrue(carried["rationale"].startswith("Integrated as " + landed + " (recorded by "), carried["rationale"])
+        self.assertNotIn(head, carried["rationale"])
+        self.assertNotIn(self.job, carried["rationale"])
+        shown = json.loads(self.stack("job", "status", self.display(1), "--instance", self.selector)[1])
+        self.assertEqual((shown["work"]["status"], shown["archive"]["archived"]), ("open", True))
+        archived_at = job_archive.states(self.rows()[0])[self.captures[1]["work_id"]]["recorded_at"]
+        self.assertEqual(carried["archived_at"], archived_at)
+        answer = self.finish()
+        self.assertEqual((answer["outcome"], answer["commit"], answer["evidence_from"], answer["result"], answer["archive"]),
+                         ("integrated", landed, "recorded integration", "finished", None))
+        self.assert_closed_on(landed, head)
+        self.assert_archived()
+        self.assertEqual(self.finish()["result"], "already finished and archived")
+        # The finished Job exports exactly as the repaired export carried it: the round trip of an integrated Job.
+        again = os.path.join(self.root, "export-093-again.json")
+        code, out, err = self.stack("job", "export", "--instance", self.selector, "--output", again)
+        self.assertEqual(code, 0, err)
+        self.assertIn(carried, json.loads(Path(again).read_text())["jobs"])
+        # The exported file loads it closed and archived at its source time, into a fresh instance.
+        self.works = lambda selector: ExportAndLoad.works(self, selector)
+        del self.job  # the Run id this case kept; the installer fixture's own `job` document builder is needed again
+        fresh = ExportAndLoad.fresh_instance(self)
+        self.NAMED = ExportAndLoad.NAMED  # 084S: a Job that never had a Run is named a template before the load
+        ExportAndLoad.named(self, place)
+        code, out, err = self.stack("job", "load", "--instance", fresh, "--input", place, "--request-id", str(uuid4()))
+        self.assertEqual(code, 0, err)
+        self.assertRegex(out, "loaded closed, archived Job .*" + self.captures[1]["work_id"])
+        loaded = ExportAndLoad.works(self, fresh)[self.captures[1]["work_id"]]
+        self.assertEqual((loaded["status"], loaded["outcome"]), ("closed", "satisfying"))
+        self.assertEqual(ExportAndLoad.archived(self, fresh)[self.captures[1]["work_id"]], (True, archived_at))
 
     # 07A: `job candidate J --diff FILE` -- the accepted candidate's exact bytes, read-only.
     def out_dir(self):

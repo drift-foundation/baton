@@ -166,6 +166,9 @@ class Comparison(unittest.TestCase):
 
     def test_dedicated_design_pipeline(self):
         design = self.workload(9, role_contract.DESIGN_TEMPLATE_2, 9)
+        # 084L (owner Round 12): a Run's design and implementation share one producer binding, which any producer-lane
+        # worker holds whatever its configured role; all nine workers serve.
+        self.assertEqual(design['completed'], 9)
         self.assertEqual(len(design['workers']), 9)
         self.assertEqual(design['same_subscription_progress'], ['claude', 'codex-default', 'codex-pushcoin'])
 
@@ -173,16 +176,17 @@ class Comparison(unittest.TestCase):
         legacy = self.workload(3, role_contract.DESIGN_TEMPLATE, 9)
         self.assertEqual(legacy['completed'], 9)
 
-    def test_three_worker_pool_refuses_new_design_template(self):
-        from tools.fresh_attempt_ports import BindingRefusal
+    def test_three_worker_pool_serves_new_design_template(self):
+        # 084L (owner Round 12, superseding the refusal for want of a design worker): the implementation workers
+        # hold the design's producer binding.
+        from baton_v12.job_manager import scheduler
         case = fixtures.NineWorkerCase()
         case.pool_size = 3
         case.setUp()
         self.addCleanup(case.doCleanups)
-        with self.assertRaisesRegex(BindingRefusal, "no 'design' worker"):
-            case.started_design()
-        self.assertEqual(case.published_commands, [])
-        self.assertEqual(case.invocations, [])
+        held = case.started_design()
+        case.drive(held.job, held.composed, 'design', 'waiting', ticks=16)
+        self.assertTrue(scheduler.role_assignment(held.job, case.job_id, 'design')['worker_id'].startswith('implementation-'))
 
 
 class InFlight(unittest.TestCase):
@@ -194,7 +198,7 @@ class InFlight(unittest.TestCase):
         from baton_v12.job_manager import submission
 
         case = fixtures.NineWorkerCase()
-        case.selection_args = ['--design-profile', 'design-' + subscription]
+        case.selection_args = ['--design-profile', 'producer-' + subscription]  # 084L: the shared producer
         case.setUp()
         self.addCleanup(case.doCleanups)
         held = case.started_design()

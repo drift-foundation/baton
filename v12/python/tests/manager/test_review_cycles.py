@@ -770,6 +770,155 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class TheNextProducerFollowsAnIntermediateCheckpoint(unittest.TestCase):
+    """084C3 (DESIGN "Execution"): after an intermediate checkpoint the line admits the next producer's writer only
+    when it names that frozen checkpoint, as a correction writer does. Borrows `ReviewCycles`' fixture without
+    inheriting (and so re-running) its tests."""
+
+    setUp, tearDown, attempt, line, port, complete, freeze, verdict, writer, review = (
+        ReviewCycles.setUp, ReviewCycles.tearDown, ReviewCycles.attempt, ReviewCycles.line, ReviewCycles.port,
+        ReviewCycles.complete, ReviewCycles.freeze, ReviewCycles.verdict, ReviewCycles.writer, ReviewCycles.review)
+
+    def advancing(self, line_id, round_number, based):
+        attempt = f"writer-attempt-{round_number}"
+        if not self.store._connection.execute("SELECT 1 FROM attempts WHERE runtime_attempt_id = ?",
+                                              (attempt,)).fetchone():
+            self.attempt(attempt, round_number, "baton.impl", f"writer-{round_number}")
+        return grant_writer(self.store, line_id=line_id, attempt_id=attempt, generation=round_number,
+                            worker_id=f"worker-{round_number}", profile=self.profile, based_checkpoint_id=based,
+                            advancing=True)
+
+    def intermediate(self):
+        line = self.line()
+        first = self.writer(line["line_id"], 1)
+        checkpoint = self.freeze(first, 1)
+        self.assertEqual(line_of(self.store, line["line_id"])["state"], "review-ready")
+        return line, checkpoint
+
+    def unable(self, attempt_id):
+        # A turn that produced nothing (`unable`): the only writer a release ends.
+        self.store._connection.execute("UPDATE attempts SET runtime_id = ?, execution_runtime = 'quiescent', "
+                                       "worker_disposition = 'unable' WHERE runtime_attempt_id = ?",
+                                       ("runtime-" + attempt_id, attempt_id))
+
+    def test_the_next_producer_is_admitted_only_naming_the_current_frozen_checkpoint(self):
+        line, checkpoint = self.intermediate()
+        for based in (None, "checkpoint-elsewhere"):
+            with self.subTest(based=based):
+                with self.assertRaises(ContractRefusal) as caught:
+                    self.advancing(line["line_id"], 2, based)
+                self.assertEqual((caught.exception.category, caught.exception.code), ("stale-assignment", "generation"))
+                self.assertIn("the next producer's writer must name the current checkpoint", str(caught.exception))
+        # A writer that is not the next producer is still refused on a checkpoint awaiting its review.
+        with self.assertRaisesRegex(ContractRefusal, "does not admit a writer"):
+            grant_writer(self.store, line_id=line["line_id"], attempt_id="writer-attempt-2", generation=2,
+                         worker_id="worker-2", profile=self.profile, based_checkpoint_id=checkpoint["checkpoint_id"])
+        self.assertEqual(line_of(self.store, line["line_id"])["state"], "review-ready")
+        second = self.advancing(line["line_id"], 2, checkpoint["checkpoint_id"])
+        self.assertEqual((second["state"], second["advancing"]), ("active", True))
+        self.assertEqual(self.advancing(line["line_id"], 2, checkpoint["checkpoint_id"]), second)
+        # The grant's own closed contract reads the advancing grant back (review r1 item 3).
+        held = writer_for_attempt(self.store, attempt_id="writer-attempt-2", generation=2)
+        self.assertEqual((held["writer_id"], held["based_checkpoint_id"]),
+                         (second["writer_id"], checkpoint["checkpoint_id"]))
+        self.assertEqual(line_of(self.store, line["line_id"])["state"], "writing")
+        # The delivering producer's checkpoint is reviewed and becomes the eligible one; the intermediate is not.
+        delivered = self.freeze(second, 2)
+        self.assertEqual(writer_for_attempt(self.store, attempt_id="writer-attempt-2", generation=2)["state"],
+                         "revoked")
+        self.verdict(self.review(delivered["checkpoint_id"], 2), 2, "accepted")
+        self.assertEqual(integration_checkpoint(self.store, line["line_id"])["checkpoint_id"],
+                         delivered["checkpoint_id"])
+
+    def test_the_next_producer_follows_an_accepted_review_and_retires_its_eligibility(self):
+        # produce -> review (accepted) -> produce -> review, with no approval (review r1 item 4).
+        line, checkpoint = self.intermediate()
+        self.verdict(self.review(checkpoint["checkpoint_id"], 1), 1, "accepted")
+        self.assertEqual(integration_checkpoint(self.store, line["line_id"])["checkpoint_id"],
+                         checkpoint["checkpoint_id"])
+        second = self.advancing(line["line_id"], 2, checkpoint["checkpoint_id"])
+        self.assertEqual(self.store._connection.execute("SELECT count(*) FROM integration_eligibility WHERE line_id = ?",
+                                                        (line["line_id"],)).fetchone()[0], 0)
+        delivered = self.freeze(second, 2)
+        self.verdict(self.review(delivered["checkpoint_id"], 2), 2, "accepted")
+        self.assertEqual(integration_checkpoint(self.store, line["line_id"])["checkpoint_id"],
+                         delivered["checkpoint_id"])
+
+    def test_a_released_next_producer_after_an_accepted_review_retries_without_eligibility(self):
+        line, checkpoint = self.intermediate()
+        self.verdict(self.review(checkpoint["checkpoint_id"], 1), 1, "accepted")
+        second = self.advancing(line["line_id"], 2, checkpoint["checkpoint_id"])
+        self.unable("writer-attempt-2")
+        released = review_cycles.release_writer(self.store, writer_id=second["writer_id"], generation=2,
+                                                port=self.port("baton.impl"), reason="no candidate")
+        # Review r2 item 8: the line returns to its accepted checkpoint so the next producer may retry, and that
+        # intermediate checkpoint stays withdrawn from delivery.
+        self.assertEqual(released["state"], "accepted")
+        self.assertEqual(self.store._connection.execute("SELECT count(*) FROM integration_eligibility WHERE line_id = ?",
+                                                        (line["line_id"],)).fetchone()[0], 0)
+        self.assertEqual(self.advancing(line["line_id"], 3, checkpoint["checkpoint_id"])["state"], "active")
+
+    def test_the_next_producer_never_follows_an_idle_awaited_or_corrected_line(self):
+        line = self.line()
+        with self.assertRaisesRegex(ContractRefusal, "line state 'idle' has none"):
+            self.advancing(line["line_id"], 2, None)
+        line, checkpoint = self.intermediate()
+        review = self.review(checkpoint["checkpoint_id"], 1)
+        with self.assertRaisesRegex(ContractRefusal, "line state 'reviewing' has none"):
+            self.advancing(line["line_id"], 2, checkpoint["checkpoint_id"])
+        self.verdict(review, 1, "changes-requested")
+        with self.assertRaisesRegex(ContractRefusal, "line state 'correction-ready' has none"):
+            self.advancing(line["line_id"], 2, checkpoint["checkpoint_id"])
+        with self.assertRaisesRegex(ContractRefusal, "advancing operand is true or false"):
+            grant_writer(self.store, line_id=line["line_id"], attempt_id="writer-attempt-1", generation=1,
+                         worker_id="worker-1", profile=self.profile, advancing="yes")
+
+    def test_a_checkpoint_awaiting_its_review_is_not_followed(self):
+        line, checkpoint = self.intermediate()
+        self.review(checkpoint["checkpoint_id"], 1)
+        self.store._connection.execute("UPDATE review_lines SET state = 'review-ready' WHERE line_id = ?",
+                                       (line["line_id"],))
+        with self.assertRaisesRegex(ContractRefusal, "awaits its review"):
+            self.advancing(line["line_id"], 2, checkpoint["checkpoint_id"])
+
+    def test_a_released_next_producer_returns_the_line_to_its_intermediate_checkpoint(self):
+        line, checkpoint = self.intermediate()
+        second = self.advancing(line["line_id"], 2, checkpoint["checkpoint_id"])
+        self.unable("writer-attempt-2")
+        released = review_cycles.release_writer(self.store, writer_id=second["writer_id"], generation=2,
+                                                port=self.port("baton.impl"), reason="no candidate")
+        self.assertEqual(released["state"], "review-ready")
+        self.assertEqual(review_cycles.released_state(self.store, second["writer_id"], checkpoint["checkpoint_id"]),
+                         "review-ready")
+        self.assertEqual(self.advancing(line["line_id"], 3, checkpoint["checkpoint_id"])["state"], "active")
+
+    def test_an_advancing_flag_is_true_in_both_accounts_or_absent_from_both(self):
+        # Review r2 concern: a journalled grant stating `advancing` false, or in one account only, is refused.
+        line, checkpoint = self.intermediate()
+        second = self.advancing(line["line_id"], 2, checkpoint["checkpoint_id"])
+        operation = "review-line.grant-writer:" + second["writer_id"]
+        record = self.store.operation_record(operation)
+        signature, result = json.loads(record["signature"]), json.loads(record["result"])
+        for operands, answered in ((dict(signature["operands"], advancing=False), dict(result, advancing=False)),
+                                   (dict(signature["operands"], advancing=False), {k: v for k, v in result.items()
+                                                                                    if k != "advancing"}),
+                                   (signature["operands"], {k: v for k, v in result.items() if k != "advancing"})):
+            with self.subTest(operands=operands.get("advancing"), result=answered.get("advancing")):
+                self.store._connection.execute("UPDATE operations SET signature = ?, result = ? WHERE operation_id = ?",
+                                               (json.dumps(dict(signature, operands=operands)), json.dumps(answered),
+                                                operation))
+                with self.assertRaisesRegex(ContractRefusal, "states advancing differently"):
+                    writer_for_attempt(self.store, attempt_id="writer-attempt-2", generation=2)
+
+    def test_an_ordinary_grant_keeps_its_signature(self):
+        line = self.line()
+        writer = self.writer(line["line_id"], 1)
+        self.assertNotIn("advancing", writer)
+        record = self.store.operation_record("review-line.grant-writer:" + writer["writer_id"])
+        self.assertNotIn("advancing", json.loads(record["result"]))
+        self.assertNotIn("advancing", json.loads(record["signature"])["operands"])
+
+
 class TypedReadersAnswerRowsTheirOwnACTSExplain(unittest.TestCase):
     """W103076: `review_of` and `verdict_of`, and why they cross-bind.
 

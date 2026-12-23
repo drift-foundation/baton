@@ -4,8 +4,8 @@
 are new; this act records every new Job with its canonical ID and display ID,
 its capture (title and objective), labels, tags, threads and their messages in
 publication order with their original authors and times, its prerequisite
-edges and, for a closed Job, its outcome and rationale and (08Y) its archived
-state at the source's archive time. An open Job loads parked. Every step is the existing Authority act it would be for a Job made
+edges, for a closed Job its outcome and rationale, and (08Y; 093 open or closed
+alike) its archived state at the source's archive time. An open Job loads parked. Every step is the existing Authority act it would be for a Job made
 here (capture, tag, thread, post, prerequisite), each under an operation id
 derived from this one, so nothing is half loaded and an exact retry replays.
 """
@@ -56,8 +56,6 @@ def load(core, owner, *, project_uuid, source, jobs, operation_id):
             check_text(job['outcome'], 'a loaded outcome')
             check_text(job['rationale'], 'a loaded rationale')
         if job.get('archived_at') is not None:
-            if job['state'] != 'closed':
-                raise Refusal('Job ' + job['job_id'] + ' is open, and an open Job never loads archived')
             check_timestamp(job['archived_at'], what='a loaded archive time')
     digest = jobs_sha256(jobs)
     at = core._now()

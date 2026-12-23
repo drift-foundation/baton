@@ -546,6 +546,9 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     # a pseudo-terminal this module allocates itself; case-owned temporary
     # files, no engine, provider, network or shared resource.
     "tests.tools.test_job_tui",
+    # 094: the rounds composer, the TUI Details over it and `job rounds`, over fed documents,
+    # mocked instance reads and case-owned temporary files; no engine, provider, network or shared resource.
+    "tests.tools.test_job_rounds",
     "tests.tools.test_run_progress",
     "tests.tools.test_wait_states",
     # 05C: the model catalog, identity ranking over case-owned job stores and
@@ -699,6 +702,20 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     "tests.job_manager.test_serving_renewal",
     "tests.job_manager.test_store_readonly",
     "tests.job_manager.test_templates",
+    # 084A1 (SCH-1c): the built-in template files against the former table, the one validator's refusals, and the
+    # `template` commands over a minimal instance selector. PARALLEL: pure, or files under the case's own
+    # disk-backed root; no store, service, engine or provider.
+    "tests.job_manager.test_template_files",
+    "tests.tools.test_template_command",
+    # 084B1a (SCH-1c tier map): `pool set-tier` over a minimal instance selector. PARALLEL: files under the case's
+    # own disk-backed root; no store, service, engine or provider.
+    "tests.tools.test_tier_map",
+    # 084T (SCH-3c): the binding-set feasibility function and per-assignment tier selection over a real disposable
+    # Job store and pool activation. PARALLEL: a real disposable store per case; no engine or provider.
+    "tests.tools.test_binding_sets",
+    # 084A2 (proposal 2.5): the frozen stage lookup's answers for the six built-ins, resolved stage records and
+    # `episodes._stored_pair` through it. PARALLEL: pure, or a real disposable store per case; no engine or provider.
+    "tests.job_manager.test_stage_lookup",
     "tests.job_manager.test_run_replacement",
     "tests.job_manager.test_run_replacement_dispatch",
     "tests.tools.test_worker_resource_caps",

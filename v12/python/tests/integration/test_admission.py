@@ -17,7 +17,7 @@ from baton_v12.integration.admission import (admit_candidate,
 from baton_v12.source_profiles import GIT_PROFILE
 
 from .fixtures import (CoordinatorCase, PATHS, TARGET, TEST_SCOPE, UUID_A,
-                       UUID_B, eligibility, target)
+                       UUID_B, eligibility, submitted_stages, target)
 
 
 WORK = "0000000a-W1"
@@ -137,6 +137,7 @@ class AdmissionCase(CoordinatorCase):
         self.retained_manifests = {
             self.proposal["input_digest"]: {"job_input_digest": self.job["input_digest"]}}
         self.patch = mock.patch.multiple(admission, **patches)
+        submitted_stages(self, lambda: self.stages)
         self.patch.start()
         self.addCleanup(self.patch.stop)
 

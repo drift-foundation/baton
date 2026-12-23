@@ -637,5 +637,53 @@ class NoSuccessorThroughAFreshAttempt(fresh.FreshAttemptCase):
         self.assertIsNotNone(fresh.fresh_attempt_of(self.jobs, fresh.FRESH))
 
 
+class TheLookupDecidesWhatACancelledStageIs(unittest.TestCase):
+    """084C2: the cancellation predicates ask the frozen stage lookup (`stage_roles`) whether a stage is a producer
+    or a review; no role word decides."""
+
+    STAGE = {"job_id": "job-a", "stage_id": "job-a/draft", "kind": "draft", "episode": 1, "attempt_id": "a-1"}
+    FENCE = {"trigger": "operator", "observed": [{"stage_id": "job-a/draft", "episode": 1, "attempt_id": "a-1"}]}
+    HELD = {"outcome": "held", "attempt_id": "a-1"}
+
+    def selected(self, kind, role="review", key="draft"):
+        from baton_v12.job_manager import stage_roles
+        from baton_v12.worker_manager import model_attribution
+        records = ({"key": key, "name": "Draft", "role": "writer", "kind": kind, "depends_on": (),
+                    "workers": "w"},)
+        with mock.patch.object(cancellation, "fence_of", return_value=self.FENCE), \
+                mock.patch.object(stage_roles, "job_stages", return_value=records), \
+                mock.patch.object(model_attribution, "assessment_of", return_value=self.HELD):
+            return cancellation.held_unable_selected(None, None, dict(self.STAGE, kind=key), role, "unable")
+
+    def test_the_frozen_kind_wins_over_a_built_in_key(self):
+        self.assertEqual(self.selected("produce", key="review"), self.HELD)
+        self.assertIsNone(self.selected("review", key="implementation"))
+
+    def test_a_frozen_producer_of_any_key_is_held_unable_whatever_role_word_is_passed(self):
+        self.assertEqual(self.selected("produce"), self.HELD)
+        self.assertEqual(self.selected("produce", role="implementation"), self.HELD)
+
+    def test_a_frozen_review_is_not_held_unable(self):
+        self.assertIsNone(self.selected("review", role="implementation"))
+
+    def ending(self, key):
+        intent = {"kind": key, "disposition": "unable", "stage_id": "s", "episode": 1, "attempt_id": "a-1"}
+        return {"intent": intent, "settlement": None}
+
+    def test_the_storeless_predicates_read_each_key_through_the_lookup(self):
+        fence = {"trigger": "operator", "observed": [{"stage_id": "s", "episode": 1, "attempt_id": "a-1"}]}
+        observed = {"runtime": {"model_attribution_hold": "cause"}}
+        for key, producer in (("implementation", True), ("design", True), ("review", False),
+                              ("design-review", False), ("publication", False)):
+            entry = {"ending": self.ending(key), "stage": {"kind": key}, "cancellation": fence}
+            self.assertEqual(cancellation.pending_unable_retirement(entry, observed), producer, key)
+        runtime = {"execution_runtime": "destroyed", "cleanup": "pending"}
+        allocation = {"allocation_state": "held", "assignment_id": "a-1"}
+        for key, review in (("review", True), ("design-review", True), ("implementation", False),
+                            ("design", False), ("publication", False)):
+            self.assertEqual(cancellation.cancelled_ended_review(fence, self.ending(key), runtime, allocation),
+                             review, key)
+
+
 if __name__ == "__main__":
     unittest.main()

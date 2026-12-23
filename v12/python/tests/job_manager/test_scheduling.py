@@ -2,6 +2,7 @@
 
 import json
 import threading
+import unittest
 from types import SimpleNamespace
 
 from baton_v12.contracts import ContractRefusal
@@ -152,15 +153,21 @@ class PoolDocuments(PoolCase):
             reserve(self.jobs, attempt)
 
     def test_upgraded_design_phase_preserves_attempts_and_limits_reassignment(self):
-        from .fixtures import successor
+        from .fixtures import planned, successor
         kinds = ["design", "design-review", "implementation", "review"]
         document = pool()
         for w in document["workers"]:
             if w["lane"] == "review":
                 w["eligible_kinds"].append("design-review")
-        document["workers"].append(worker("designer", "implementation", "baton.designer", ["design"]))
+        # 084L (owner Round 11): ONE SHARED PRODUCER. design and implementation share the Run's producer binding, so
+        # the designer is a stage worker (no lane), which serves both.
+        document["workers"].append(worker("designer", None, "baton.designer", None))
         self.activate(document)
-        submit(self.jobs, submission(jobs=[job("one", stages=[stage(k, "work:one") for k in kinds])]))
+        # 084C1: the Job's stages are design-code/2's chain, so the frozen stage lookup pairs each review with the
+        # producer it depends on (a raw Job with no dependencies has no pair to reassign within).
+        submit(self.jobs, submission(jobs=[job("one", stages=[
+            stage(k, "work:one", depends_on=[{"job_id": "one", "kind": before} for before in kinds[:at][-1:]])
+            for at, k in enumerate(kinds)])]))
         design = self.attempting(self.jobs, "one/design")
         review = self.attempting(self.jobs, "one/design-review")
         attempts = [(design, ["designer"]), (review, ["review-a", "review-b"])]
@@ -168,11 +175,15 @@ class PoolDocuments(PoolCase):
         new_profile = "sha256:" + "6" * 64
         updates = {}
         for attempt, members in attempts:
-            receipts.append(reserve(self.jobs, attempt))
+            receipts.append(reserve(self.jobs, planned(self.jobs, attempt)))
             updates[attempt["stage_id"]] = dict(kind=attempt["kind"], original_name="reference",
                                                 original_digest=PROFILE, worker_ids=members)
         updates["one/review"] = dict(kind="review", original_name="reference",
                                     original_digest=PROFILE, worker_ids=["review-a", "review-b"])
+        # 084L: the designer holds the Run's one producer binding, so its new image covers the implementation stage too
+        # (without it the activation would strand the binding, as `validate_pool` refuses).
+        updates["one/implementation"] = dict(kind="implementation", original_name="reference",
+                                            original_digest=PROFILE, worker_ids=["designer"])
         for w in document["workers"]:
             if w["worker_id"] in ("designer", "review-a", "review-b"):
                 w["profile_digest"] = new_profile
@@ -182,11 +193,11 @@ class PoolDocuments(PoolCase):
         document["stage_image_upgrades"] = updates
         self.activate(document)
         for (attempt, _), receipt in zip(attempts, receipts):
-            self.assertEqual(reserve(self.jobs, attempt), receipt)
+            self.assertEqual(reserve(self.jobs, planned(self.jobs, attempt)), receipt)
             self.assertEqual(scheduler.effective_stage(attempt, document, receipt)["profile_digest"], PROFILE)
             scheduler.release(self.jobs, attempt["attempt_id"], "completed")
             current = successor(self.jobs, attempt)
-            reservation = reserve(self.jobs, current)
+            reservation = reserve(self.jobs, planned(self.jobs, current))
             self.assertEqual((reservation["worker_id"], reservation["worker_profile_digest"]), (receipt["worker_id"], new_profile))
             scheduler.release(self.jobs, current["attempt_id"], "completed")
         actor = dict(participant="owner", principal="owner-principal", uid=0, authority_uuid=UUID)
@@ -194,7 +205,22 @@ class PoolDocuments(PoolCase):
         with self.assertRaisesRegex(ContractRefusal, "eligibility"):
             scheduler.reassign(self.jobs, operation_id="foreign", worker_id="foreign", **request)
         scheduler.reassign(self.jobs, operation_id="move", worker_id="review-b", **request)
-        self.assertEqual(reserve(self.jobs, successor(self.jobs, review))["worker_id"], "review-b")
+        self.assertEqual(reserve(self.jobs, planned(self.jobs, successor(self.jobs, review)))["worker_id"], "review-b")
+        # 084C1 review r1: the operand `_reassign_fix` prints for a design review (its stage key) is accepted, and
+        # moves the one review binding both reviews share.
+        scheduler.release(self.jobs, self.attempting(self.jobs, "one/design-review")["attempt_id"], "completed")
+        scheduler.reassign(self.jobs, operation_id="back", worker_id="review-a",
+                           **dict(request, role="design-review", expected_worker_id="review-b"))
+        self.assertEqual(scheduler.role_assignment(self.jobs, "one", "review")["worker_id"], "review-a")
+
+    def test_a_stage_image_upgrade_kind_that_is_no_text_is_refused(self):
+        """084C1 review r1: a list or object kind is the same controlled refusal, never a TypeError."""
+        for kind in (["review"], {"kind": "review"}):
+            document = pool()
+            document["stage_image_upgrades"] = {"one/review": dict(kind=kind, original_name="reference",
+                                                                   original_digest=PROFILE, worker_id="review-a")}
+            with self.assertRaisesRegex(ContractRefusal, "does not name a worker for this role"):
+                scheduler.own_pool(document)
 
     def test_cross_lane_eligibility_is_refused(self):
         document = pool(workers=[worker("wrong", "review", "baton.wrong",
@@ -232,6 +258,267 @@ class PoolDocuments(PoolCase):
         self.activate(document)
         self.assertEqual(allocation_of(self.jobs, review["attempt_id"]), allocation)
         self.assertTrue(profile_choices.matches(scheduler.effective_stage(future, document), proposed_worker["profile_name"], proposed_worker["profile_digest"]))
+
+
+class Eligibility(unittest.TestCase):
+    """084L (owner Round 12, 2026-12-22: "workers can fulfil any role, sticky context matters only"): THE ONE WORKER
+    ELIGIBILITY, `scheduler.eligible(worker, job, stage)`, decided from the whole Run -- one row per case, pool x pin x
+    stage, each the exact set of workers the function admits. A configured role restricts nothing (084L3): what decides
+    is review independence, a named provider, the tier map, required diversity and the Run's pins. Pure: no store, no
+    fixture."""
+
+    @staticmethod
+    def worker(worker_id, role, provider=None, participant=None):
+        return scheduler.worker_shape({"worker_id": worker_id, "role": role, "provider": provider,
+                                       "participant": participant or "baton." + worker_id})
+
+    POOLS = {"impl+review": [("I", "implementation"), ("R", "review")],
+             "design+review": [("D", "design"), ("R", "review")],
+             "role-less": [("S", None), ("R", "review")],
+             "two-stage": [("S1", None), ("S2", None)],
+             "mixed": [("D", "design"), ("I", "implementation"), ("S", None), ("R", "review")],
+             "review-only": [("R1", "review"), ("R2", "review")],
+             "lone": [("S", None)]}
+
+    def records(self, *keys, provider=None):
+        from baton_v12.job_manager import stage_roles
+        return [dict(stage_roles.key_stage(key), provider=provider) if key == "design" and provider
+                else dict(stage_roles.key_stage(key)) for key in keys]
+
+    def admitted(self, pool, records, key, pin=None, providers=None, diversity=None):
+        from baton_v12.job_manager import cost_tier
+        workers = [self.worker(*one, (providers or {}).get(one[0])) for one in self.POOLS[pool]]
+        record = next(one for one in records if one["key"] == key)
+        bound = {} if pin is None else {cost_tier.slot(next(one for one in records if one["key"] == "implementation")): pin}
+        job = {"stages": records, "workers": workers, "bound": bound, "diversity": diversity}
+        return sorted(one["worker_id"] for one in workers if scheduler.eligible(one, job, record)[0])
+
+    # (pool, pin of the producer binding, stage) -> admitted workers, design-code/2 (design and implementation share
+    # the producer binding, design-review and review the review binding). The table: work/scratch/084L-eligibility-cases.md.
+    CASES = [("impl+review", None, (("I", "R"),) * 4), ("impl+review", "I", ("I", "R", "I", "R")),
+             ("impl+review", "R", ("R", "I", "R", "I")),
+             ("design+review", None, (("D", "R"),) * 4), ("design+review", "D", ("D", "R", "D", "R")),
+             ("design+review", "R", ("R", "D", "R", "D")),
+             ("role-less", None, (("R", "S"),) * 4), ("role-less", "S", ("S", "R", "S", "R")),
+             ("two-stage", None, (("S1", "S2"),) * 4), ("two-stage", "S1", ("S1", "S2", "S1", "S2")),
+             ("two-stage", "S2", ("S2", "S1", "S2", "S1")),
+             ("mixed", None, (("D", "I", "R", "S"),) * 4),
+             ("mixed", "D", ("D", ("I", "R", "S"), "D", ("I", "R", "S"))),
+             ("mixed", "I", ("I", ("D", "R", "S"), "I", ("D", "R", "S"))),
+             ("mixed", "S", ("S", ("D", "I", "R"), "S", ("D", "I", "R"))),
+             ("mixed", "R", ("R", ("D", "I", "S"), "R", ("D", "I", "S"))),
+             ("review-only", None, (("R1", "R2"),) * 4), ("review-only", "R1", ("R1", "R2", "R1", "R2")),
+             ("lone", None, ((), (), (), ())), ("lone", "S", ((), (), (), ()))]
+
+    def test_design_code_two_cases(self):
+        records = self.records("design", "design-review", "implementation", "review")
+        for pool, pin, row in self.CASES:
+            for key, expected in zip(("design", "design-review", "implementation", "review"), row):
+                with self.subTest(pool=pool, pin=pin, stage=key):
+                    self.assertEqual(self.admitted(pool, records, key, pin),
+                                     [expected] if type(expected) is str else list(expected))
+
+    def test_ordinary_template_cases(self):
+        records = self.records("implementation", "review")
+        for pool, pin, key, expected in [("impl+review", None, "implementation", ["I", "R"]),
+                                         ("impl+review", None, "review", ["I", "R"]),
+                                         ("impl+review", "R", "review", ["I"]),
+                                         ("design+review", None, "implementation", ["D", "R"]),
+                                         ("two-stage", None, "implementation", ["S1", "S2"]),
+                                         ("two-stage", "S2", "review", ["S1"]),
+                                         ("review-only", None, "implementation", ["R1", "R2"]),
+                                         ("lone", None, "implementation", [])]:
+            with self.subTest(pool=pool, pin=pin, stage=key):
+                self.assertEqual(self.admitted(pool, records, key, pin), expected)
+
+    def test_any_worker_serves_research_design_and_implementation(self):
+        # Drift's flow: Research, Design and Implementation share one producer binding, which any worker may hold --
+        # an implementation-role, a design-role or a review-role one -- while another reviews.
+        records = self.records("research", "design", "implementation", "review")
+        records[0] = dict(records[0], kind="produce", role="research")
+        for pool, both, pin, reviewer in (("impl+review", ["I", "R"], "R", ["I"]), ("design+review", ["D", "R"], "R", ["D"])):
+            for key in ("research", "design", "implementation"):
+                with self.subTest(pool=pool, stage=key):
+                    self.assertEqual(self.admitted(pool, records, key), both)
+                    self.assertEqual(self.admitted(pool, records, key, pin), [pin])
+            self.assertEqual(self.admitted(pool, records, "review", pin), reviewer)
+
+    def test_a_worker_never_reviews_its_own_production(self):
+        records = self.records("implementation", "review")
+        for pin, reviewer in (("S1", ["S2"]), ("S2", ["S1"])):
+            with self.subTest(pin=pin):
+                self.assertEqual(self.admitted("two-stage", records, "review", pin), reviewer)
+        workers = [self.worker("I", "implementation"), self.worker("R", "review", participant="baton.I")]
+        job = {"stages": records, "workers": workers, "bound": {}, "diversity": None}
+        self.assertFalse(scheduler.eligible(workers[1], job, records[1])[0])
+
+    def test_a_review_worker_produces_and_an_implementation_worker_reviews(self):
+        # 084L3 (review r1 item 7): the configured role restricts nothing -- routes and composition serve every lane
+        # (`bootstrap.lanes_of`, `stage_execution.StageWorkerComposition`).
+        records = self.records("implementation", "review")
+        reviewer, implementer = self.worker("R", "review"), self.worker("I", "implementation")
+        job = {"stages": records, "workers": [reviewer, implementer], "bound": {"implementation": "R"}, "diversity": None}
+        self.assertEqual(scheduler.eligible(reviewer, job, records[0]), (True, None))
+        self.assertEqual(scheduler.eligible(implementer, job, records[1]), (True, None))
+        self.assertIn("binding holds worker 'R'", scheduler.eligible(implementer, job, records[0])[1])
+        self.assertIn("no binding set runs every stage", scheduler.eligible(reviewer, job, records[1])[1])
+
+    def test_a_design_with_its_own_binding(self):
+        # The design names a provider, so it runs under its own slot (`cost_tier.slot`, `implementation@claude`).
+        records = self.records("design", "design-review", "implementation", "review", provider="claude")
+        claude = {"D": "claude", "S": "claude"}
+        self.assertEqual(self.admitted("mixed", records, "design", providers=claude), ["D", "S"])
+        self.assertEqual(self.admitted("mixed", records, "implementation", providers=claude), ["D", "I", "R", "S"])
+
+    def test_a_worker_without_the_named_provider_is_never_admitted_for_its_slot(self):
+        # Review r4 10: the named provider holds -- through `cost_tier.binding_sets` -- so no worker that runs no
+        # provider, or another one, takes a Claude-specific slot.
+        records = self.records("design", "design-review", "implementation", "review", provider="claude")
+        self.assertEqual(self.admitted("mixed", records, "design"), [])
+        self.assertEqual(self.admitted("mixed", records, "design", providers={"D": "codex", "S": "codex"}), [])
+        self.assertEqual(self.admitted("mixed", records, "design", providers={"S": "claude"}), ["S"])
+
+    def test_a_tier_map_holds_each_stage_to_its_tier(self):
+        records = self.records("implementation", "review")
+        workers = [self.worker("I", "implementation", "claude"), self.worker("R", "review", "codex")]
+        held_map = {"claude": {"1": {"model": "m", "level": "l"}}, "codex": {"1": {"model": "n", "level": "l"}}}
+        for tier, admitted in ((1, ["I", "R"]), (2, [])):
+            job = {"stages": records, "workers": workers, "bound": {}, "diversity": None,
+                   "tier_map": held_map, "default": {"tier": tier, "reason": "test"}}
+            with self.subTest(tier=tier):
+                self.assertEqual([one["worker_id"] for one in workers if scheduler.eligible(one, job, records[0])[0]],
+                                 admitted)
+
+    def test_required_diversity_picks_the_other_vendor(self):
+        records = self.records("implementation", "review")
+        providers = {"I": "anthropic", "J": "anthropic", "R": "openai", "Q": "anthropic"}
+        pool = [("I", "implementation"), ("J", "implementation"), ("R", "review"), ("Q", "review")]
+        workers = [self.worker(one, role, providers[one]) for one, role in pool]
+        # Owner Round 13: the delivery review on another vendor is preferred, and required only under required diversity.
+        for diversity, admitted in ((None, ["J", "R", "Q"]), ("required", ["R"])):
+            job = {"stages": records, "workers": workers, "bound": {"implementation": "I"}, "diversity": diversity}
+            with self.subTest(diversity=diversity):
+                self.assertEqual([one["worker_id"] for one in workers if scheduler.eligible(one, job, records[1])[0]],
+                                 admitted)
+        same = [self.worker("I", "implementation", "anthropic"), self.worker("R", "review", "anthropic")]
+        job = {"stages": records, "workers": same, "bound": {}, "diversity": "required"}
+        self.assertEqual([one["worker_id"] for one in same if scheduler.eligible(one, job, records[0])[0]], [])
+
+    def test_an_addressed_reviewer_sharing_the_producers_provider_is_served_by_the_answer_rules(self):
+        # Review r4 7 (02J): reviewer A holds the technical review; a handoff addresses B, of the producer's provider.
+        # A's binding stays, and B is judged by the answer rules (`cost_tier.answer_cause`), not substituted into it --
+        # where the delivery review's other-provider rule would refuse it.
+        records = self.records("implementation", "review")
+        held_map = {"claude": {"1": {"model": "m", "level": "l"}}, "codex": {"1": {"model": "n", "level": "l"}}}
+        workers = [self.worker("I", "implementation", "claude"), self.worker("A", "review", "codex"),
+                   self.worker("B", "review", "claude"), self.worker("C", "review", "claude")]
+        job = {"stages": records, "workers": workers, "bound": {"implementation": "I", "review": "A"},
+               "diversity": None, "tier_map": held_map, "default": {"tier": 1, "reason": "test"}}
+        admitted = lambda held: [one["worker_id"] for one in workers if scheduler.eligible(one, held, records[1])[0]]
+        self.assertEqual(admitted(job), ["A"])
+        self.assertIn("binding holds worker 'A'", scheduler.eligible(workers[2], job, records[1])[1])
+        self.assertEqual(admitted(dict(job, addressed="baton.B")), ["A", "B"])
+        self.assertEqual(job["bound"], {"implementation": "I", "review": "A"})
+        # The answer rules still hold: a tier the provider has no entry for, and the producer itself, are refused.
+        self.assertIn("no tier map entry serves tier 2", scheduler.eligible(
+            workers[2], dict(job, addressed="baton.B", default={"tier": 2, "reason": "test"}), records[1])[1])
+        self.assertIn("its own production", scheduler.eligible(
+            dict(workers[2], participant="baton.I"), dict(job, addressed="baton.I"), records[1])[1])
+
+    def test_each_refusal_names_its_reason(self):
+        from baton_v12.job_manager import stage_roles
+        records = self.records("design", "design-review", "implementation", "review")
+        workers = [self.worker(*one) for one in self.POOLS["mixed"]]
+        job = {"stages": records, "workers": workers, "bound": {}, "diversity": None}
+        self.assertIn("is an operation, not a template stage",
+                      scheduler.eligible(workers[2], job, stage_roles.key_stage("integration"))[1])
+        self.assertEqual(scheduler.eligible(workers[3], job, records[0]), (True, None))
+        pinned = dict(job, bound={"implementation": "I"})
+        self.assertIn("binding holds worker 'I'", scheduler.eligible(workers[2], pinned, records[0])[1])
+        alone = dict(job, workers=[self.worker("S", None)])
+        self.assertIn("once it takes 'design', no binding set runs every stage of the Run",
+                      scheduler.eligible(alone["workers"][0], alone, records[0])[1])
+
+
+class StageWorkers(PoolCase):
+    """084L (DESIGN SCH-1c storage, schema 20): a pool worker without a stage lane serves every template stage, each
+    allocation keeping its stage's lane; so does a lane-bearing worker (084L3, owner Round 12: a configured role
+    restricts nothing), its lane only a preference (`scheduler.home_lane`)."""
+
+    def chain(self, job_id):
+        from .fixtures import planned
+        submit(self.jobs, submission("sub-" + job_id, jobs=[job(job_id, stages=[
+            stage("implementation", "work:" + job_id),
+            stage("review", "work:" + job_id, depends_on=[{"job_id": job_id, "kind": "implementation"}])])]))
+        return lambda kind: planned(self.jobs, self.attempting(self.jobs, job_id + "/" + kind))
+
+    def test_a_stage_worker_is_stored_without_a_lane_and_allocations_keep_their_stage_lane(self):
+        self.activate(pool(workers=[worker("any-a", None, "baton.any-a", None),
+                                    worker("any-b", None, "baton.any-b", None)]))
+        self.assertEqual(self.jobs.schema_version, 20)
+        self.assertEqual({(row["worker_id"], row["lane"], row["eligible_kinds"]) for row in pool_workers(self.jobs)},
+                         {("any-a", None, None), ("any-b", None, None)})
+        one = self.chain("one")
+        produced = reserve(self.jobs, one("implementation"))
+        self.assertEqual(produced["lane"], "implementation")
+        scheduler.release(self.jobs, produced["assignment_id"], "completed")
+        reviewed = reserve(self.jobs, one("review"))
+        # Independence is the Run's: the reviewer is the other stage worker, in the review lane.
+        self.assertEqual(reviewed["lane"], "review")
+        self.assertNotEqual(reviewed["worker_id"], produced["worker_id"])
+        scheduler.release(self.jobs, reviewed["assignment_id"], "completed")
+        # The same worker later holds a producer allocation of another Run (one live allocation per worker).
+        two = self.chain("two")
+        later = reserve(self.jobs, two("implementation"))
+        self.assertEqual(later["lane"], "implementation")
+        self.assertIn(later["worker_id"], ("any-a", "any-b"))
+
+    def test_a_stage_worker_names_neither_a_lane_nor_kinds_and_serves_no_operation(self):
+        from baton_v12.job_manager import stage_roles
+        for lane, kinds in (("implementation", None), (None, ["implementation"])):
+            with self.assertRaisesRegex(ContractRefusal, "lane and eligible stage kinds together"):
+                scheduler.own_pool(pool(workers=[worker("odd", lane, "baton.odd", kinds)]))
+        older = dict(pool(workers=[worker("any", None, "baton.any", None)]), schema=scheduler.ORDINARY_POOL_SCHEMA)
+        with self.assertRaisesRegex(ContractRefusal, "a stage worker is " + POOL_SCHEMA):
+            scheduler.own_pool(older)
+        held = scheduler.own_pool(pool(workers=[worker("any", None, "baton.any", None)]))["workers"][0]
+        self.assertEqual((held["lane"], held["eligible_kinds"]), (None, None))
+        for key in ("design", "implementation", "design-review", "review"):
+            self.assertTrue(scheduler.worker_serves(held, stage_roles.key_stage(key)), key)
+        for key in ("integration", "publication", "research"):
+            self.assertFalse(scheduler.worker_serves(held, stage_roles.key_stage(key)), key)
+
+    def test_a_worker_changing_its_role_strands_nothing_and_an_operation_only_one_does(self):
+        # 084L3 (owner Round 12): a pin is stranded only when the worker no longer serves a stage it holds -- its
+        # configured lane and kinds restrict nothing; a worker configured for operations only takes no template stage.
+        one = self.chain("one")
+        document = pool(workers=[worker("impl", "implementation", "baton.impl", ["implementation"]),
+                                 worker("review-a", "review", "baton.review-a", ["review"])])
+        self.activate(document)
+        produced = reserve(self.jobs, one("implementation"))
+        swap = lambda **facts: pool(workers=[dict(entry, **facts) if entry["worker_id"] == produced["worker_id"]
+                                             else entry for entry in document["workers"]])
+        self.assertEqual(self.activate(swap(lane=None, eligible_kinds=None))["generation"], 2)
+        self.assertEqual(self.activate(swap(eligible_kinds=["design"]))["generation"], 3)
+        self.assertEqual(self.activate(swap(lane="review", eligible_kinds=["review"]))["generation"], 4)
+        with self.assertRaisesRegex(ContractRefusal, "pool would strand worker " + produced["worker_id"]):
+            self.activate(swap(eligible_kinds=["integration"]))
+
+    def test_one_producer_binding_runs_design_and_implementation_whatever_its_kinds(self):
+        """084L (owner Round 12; was 084X review r1's binding conflict): a producer configured for design holds the
+        Run's one producer binding through implementation -- its configured kinds restrict nothing in its lane."""
+        from .fixtures import planned
+        document = pool()
+        document["workers"].append(worker("designer", "implementation", "baton.designer", ["design"]))
+        self.activate(document)
+        kinds = ["design", "implementation"]
+        submit(self.jobs, submission(jobs=[job("one", stages=[
+            stage(k, "work:one", depends_on=[{"job_id": "one", "kind": before} for before in kinds[:at][-1:]])
+            for at, k in enumerate(kinds)])]))
+        design = reserve(self.jobs, planned(self.jobs, self.attempting(self.jobs, "one/design")))
+        scheduler.release(self.jobs, design["assignment_id"], "completed")
+        built = reserve(self.jobs, planned(self.jobs, self.attempting(self.jobs, "one/implementation")))
+        self.assertEqual(built["worker_id"], design["worker_id"])
 
 
 class Capacity(PoolCase):
@@ -282,17 +569,21 @@ class Capacity(PoolCase):
         self.assertEqual(len(allocation_rows(self.jobs)), 1)
 
     def test_capacity_miss_does_not_hide_an_unrelated_review_slot(self):
+        # 084L3 (owner Round 12): the implementation workers busy, a free review worker produces (its lane is only a
+        # preference); the last free worker still takes the review, and only then is capacity missed.
         self.activate()
         attempts = self.attempts([
             job("impl-1", stages=[stage("implementation", "work:i1")]),
             job("impl-2", stages=[stage("implementation", "work:i2")]),
             job("impl-3", stages=[stage("implementation", "work:i3")]),
-            job("review-1", stages=[stage("review", "work:r1")])])
-        reserve(self.jobs, attempts[0])
-        reserve(self.jobs, attempts[1])
-        with self.assertRaises(ContractRefusal):
-            reserve(self.jobs, attempts[2])
+            job("review-1", stages=[stage("review", "work:r1")]),
+            job("impl-4", stages=[stage("implementation", "work:i4")])])
+        self.assertEqual({reserve(self.jobs, one)["worker_id"] for one in attempts[:2]}, {"impl-a", "impl-b"})
+        third = reserve(self.jobs, attempts[2])
+        self.assertEqual((third["lane"], third["worker_id"][:7]), ("implementation", "review-"))
         self.assertEqual(reserve(self.jobs, attempts[3])["lane"], "review")
+        with self.assertRaisesRegex(ContractRefusal, "reserved or recovery-required"):
+            reserve(self.jobs, attempts[4])
 
     def test_one_stage_episode_wins_a_two_connection_reservation_race(self):
         self.activate()
@@ -406,8 +697,9 @@ class SelectionAndSettlement(PoolCase):
             self.jobs, attempt["attempt_id"])["allocation_state"], "released")
 
     def test_no_static_eligible_worker_is_exceptional_not_forever_deferred(self):
+        # 084L3: a worker configured for an operation only takes no template stage.
         document = pool(workers=[
-            worker("review-a", "review", "baton.review-a", ["review"])])
+            worker("integrator", "implementation", "baton.integrator", ["integration"])])
         self.activate(document)
         attempt = self.attempts([
             job("one", stages=[stage("implementation", "work:one")])])[0]
@@ -431,11 +723,14 @@ class SelectionAndSettlement(PoolCase):
                                 stage("review", "work:review")])]))
         implementation = self.attempting(self.jobs, "line/implementation")
         review = self.attempting(self.jobs, "line/review")
-        reserve(self.jobs, implementation)
-        scheduler.release(self.jobs, implementation["attempt_id"], "completed")
-        with self.assertRaises(ContractRefusal) as caught:
-            reserve(self.jobs, review)
-        self.assertTrue(caught.exception.durable)
+        # 084L4 (review r4 item 2): worker-level feasibility holds without a tier map too, so a Run whose review no
+        # worker independent of the producer could take is refused before it produces, not after.
+        for held in (implementation, review):
+            with self.assertRaises(ContractRefusal) as caught:
+                reserve(self.jobs, held)
+            self.assertIn("a review's worker must not be a producer's", caught.exception.message)
+            self.assertIsNotNone(scheduler.admission_impossible(self.jobs, held))
+        self.assertEqual(allocation_rows(self.jobs), [])
 
     def test_external_opinion_exclusions_compare_all_three_identities(self):
         document = pool(workers=[
@@ -1641,8 +1936,9 @@ class AFreshJobComposesBesideAReservedAllocation(PoolCase):
             worker("reviewer-2", "review", "baton.reviewer-2", ["review"]),
             worker("coder-3", "implementation", "baton.coder-3",
                    ["implementation"])])
+        # 084L3: every free worker may produce, so the reviewer shares the reserved principal too.
         self.activate(shared, resolved=dict(
-            principals(shared), **{"baton.coder-3": "principal:coder-2"}))
+            principals(shared), **{"baton.coder-3": "principal:coder-2", "baton.reviewer-2": "principal:coder-2"}))
         submit(self.jobs, submission("sub-job3", jobs=[
             job("job-3", stages=[stage("implementation", "0000000a-W3")])]))
         attempt = self.attempting(self.jobs, "job-3/implementation")

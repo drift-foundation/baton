@@ -10,13 +10,14 @@ checkpoint profile, the fence port and the Authority are deterministic fakes.
 """
 
 import threading
+import unittest
 
 from baton_v12.contracts import ContractRefusal
 from baton_v12.job_manager import (JobStore, Unobserved, correction_hold,
                                    episodes, job_control, owed_acts, status)
 
 from tests.job_manager import test_review_driver as driver
-from .fixtures import NOW, UUID
+from .fixtures import NOW, UUID, WORK_A, WORK_B, JobManagerCase, admitted_submit, job, stage, submission
 
 
 def _gates(answered):
@@ -103,6 +104,7 @@ class TheAllowanceIsExhaustedAndTheRunHolds(HoldCase):
             self.jobs, self.control, job_id="job-a",
             answered=self.answered(sixth))
         self.assertEqual(held["reason"], correction_hold.EXHAUSTED)
+        self.assertEqual(held["bound"]["implementation"]["stage_id"], "job-a/implementation")
         self.assertEqual((held["used"], held["allowance"], held["origin"]),
                          (5, 5, "default"))
         self.assertEqual(held["verdict"]["verdict_id"], sixth["verdict_id"])
@@ -380,6 +382,70 @@ class OneVerdictHasExactlyOneOutcome(HoldCase):
                            "hold": correction_hold.KIND}[won[0]]])
 
 
+class TheContinueNamesTheHeldProducerStage(unittest.TestCase):
+    """084C2: no phase is special. The continue starts the held pair's producer stage, the key its bound stage
+    identity names -- also for a hold journalled before 084C2 on design-code/2's design pair."""
+
+    def continue_line(self, producer):
+        held = {"job_id": "job-a", "work_id": "W1",
+                "bound": {"implementation": {"stage_id": f"job-a/{producer}"}, "review": {"stage_id": "job-a/x"}}}
+        return dict(correction_hold.exits(held))["continue one more round"]
+
+    def test_the_bound_producer_stage_is_the_phase(self):
+        # 08W: the continue is an argv (`exits`), its printed line rendered from it.
+        for producer in ("implementation", "design", "draft"):
+            words = self.continue_line(producer)
+            self.assertEqual(words[words.index("--phase") + 1], producer)
+
+
+class TheHoldBindsThePairTheRejectingReviewJudges(JobManagerCase):
+    """084C2 (design-code/2's keys, frozen with no approval): in a template with two review pairs and no approval,
+    a rejection by the EARLIER review binds the earlier pair -- `episodes._stored_pair` by the verdict's review
+    attempt, the one resolver, with its same-Work check -- never the delivery pair."""
+
+    RECORDS = tuple({"key": key, "name": key, "role": key, "kind": kind, "depends_on": tuple(after), "workers": "w"}
+                    for key, kind, after in (("design", "produce", ()), ("design-review", "review", ("design",)),
+                                             ("implementation", "produce", ("design-review",)),
+                                             ("review", "review", ("implementation",))))
+
+    def admit(self, design_review_work=WORK_A):
+        self.jobs = self.store()
+        self.addCleanup(self.jobs.close)
+        after = lambda key: [{"job_id": "job-a", "kind": key}]  # noqa: E731
+        admitted_submit(self.jobs, submission(jobs=[job("job-a", stages=[
+            stage("design"), stage("design-review", design_review_work, depends_on=after("design")),
+            stage("implementation", depends_on=after("design-review")),
+            stage("review", depends_on=after("implementation"))])]))
+
+    def pair(self, attempt):
+        from unittest import mock
+        from baton_v12.job_manager import stage_roles
+        with mock.patch.object(stage_roles, "job_stages", return_value=self.RECORDS):
+            found = episodes._stored_pair(self.jobs, "job-a", attempt_id=attempt)
+        return {slot: row["stage_id"] for slot, row in found.items()}
+
+    def attempt(self, key):
+        return episodes.live_of(self.jobs, f"job-a/{key}")["attempt_id"]
+
+    def test_each_review_binds_its_own_pair(self):
+        self.admit()
+        self.assertEqual(self.pair(self.attempt("design-review")),
+                         {"implementation": "job-a/design", "review": "job-a/design-review"})
+        self.assertEqual(self.pair(self.attempt("review")),
+                         {"implementation": "job-a/implementation", "review": "job-a/review"})
+
+    def test_an_attempt_no_review_ran_reads_the_pair_a_round_advances(self):
+        self.admit()
+        self.assertEqual(self.pair("custody-only-attempt"),
+                         {"implementation": "job-a/implementation", "review": "job-a/review"})
+
+    def test_a_pair_of_two_works_is_refused(self):
+        self.admit(design_review_work=WORK_B)
+        with self.assertRaises(ContractRefusal) as caught:
+            self.pair(self.attempt("design-review"))
+        self.assertIn("one development line carries one Work", caught.exception.message)
+
+
 class ExistingRunsLoad(HoldCase):
     """A Run admitted before Job 054 carries no allowance field and no hold
     record: it reads the default, and its status has no hold member."""
@@ -402,4 +468,3 @@ class ExistingRunsLoad(HoldCase):
             self.assertEqual(job_control.correction_allowance_in(
                 self.jobs._connection, "job-a", 9),
                 {"allowance": 0, "origin": "control profile documentation/1"})
-

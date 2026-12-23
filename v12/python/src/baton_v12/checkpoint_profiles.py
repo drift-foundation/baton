@@ -24,6 +24,7 @@ and commits one commit attributed to the vendor model (`capture`).
 
 import contextlib
 import contextvars
+import errno
 import fnmatch
 import os
 import re
@@ -194,7 +195,139 @@ def _empty(directory, keep=()):
             os.unlink(place)
 
 
-def copy_result(source, destination, *, reserved=()):
+def ignored_paths(workspace):
+    """09A (DESIGN FILE-3): THE ONE answer to "which of this line workspace's
+    paths do its .gitignore rules exclude", as Git interprets them.
+
+    Asked of BATON'S OWN Git (`host_git.beside`: Baton's line repository as
+    GIT_DIR, the workspace as the work tree, Baton's fixed config), never the
+    worker's `.git`. The workspace's own `.gitignore` files at every depth,
+    negations included, decide; a path Baton's commit tracks is never ignored.
+    A wholly ignored directory is one entry ending in `/` and Git does not
+    descend into it. The worker protocol's reserved outputs at the root are
+    never answered as ignored (they are read by sealing), and neither is a
+    `.gitignore` file (review r1 item 3: capture copies every one, so staging
+    in Baton's repository reads the same rules this answer was made from).
+
+    AN EMBEDDED REPOSITORY (a directory holding its own `.git`) is a directory
+    Git's listing does not enter; capture copies it as plain files (its `.git`
+    skipped). Review r1/r2 item 1: its entries are asked of the same Git, the
+    same work tree and so the same rules (the line root's and every nested
+    `.gitignore`), level by level with `check-ignore`; an ignored directory is
+    not entered, one holding a path Baton's commit tracks is entered instead.
+
+    Answers a frozenset of workspace-relative paths; an empty one when the
+    workspace has no Baton line repository or Git cannot answer, which is the
+    behaviour before 09A (everything counted and copied), never a dead end.
+    Every walk that counts or copies a line's files skips exactly these
+    (`copied`).
+    """
+    if not baton_made(workspace) or os.path.islink(workspace) or not os.path.isdir(workspace):
+        return frozenset()
+    repository = line_repository(workspace)
+
+    def git(*words, given=None):
+        try:
+            command = host_git.beside(repository, workspace, *_CLOSED, *words, "-z")
+        except host_git.Refused:
+            return None
+        code, said = host_git.answer(command, exact=True, timeout=600, status=True, input=given)
+        if code == 1 and words[0] == "check-ignore":
+            return []
+        if code != 0:
+            return None
+        return [one for one in said.split("\0") if one and ".." not in one.split("/") and not one.startswith("/")]
+
+    found = git("ls-files", "--others", "--ignored", "--exclude-standard", "--directory")
+    others = git("ls-files", "--others", "--exclude-standard")
+    if found is None or others is None:
+        return frozenset()
+    found = set(found)
+    level = [one for one in others if one.endswith("/") and _embedded(workspace, one)]
+    held = None
+    for _depth in range(_EMBEDDED_DEPTH):
+        if not level:
+            break
+        if held is None:
+            tracked = git("ls-files", "--cached") or []
+            held = {one[:index + 1] for one in tracked for index, ch in enumerate(one) if ch == "/"}
+        entries = []
+        for directory in level:
+            with contextlib.suppress(OSError), os.scandir(os.path.join(workspace, directory)) as listing:
+                entries.extend(directory + one.name + ("/" if one.is_dir(follow_symlinks=False) else "")
+                               for one in listing if one.name != ".git")
+        if len(entries) > _EMBEDDED_ENTRIES:
+            break
+        asked = git("check-ignore", "--stdin", given=("\0".join(entries) + "\0").encode("utf-8", "surrogateescape"))
+        if asked is None:
+            break
+        hit = set(asked) - held
+        found |= hit
+        level = [one for one in entries if one.endswith("/") and one not in hit]
+    return frozenset(one for one in found if one.rstrip("/").rsplit("/", 1)[-1] != ".gitignore" and not any(
+        fnmatch.fnmatchcase(one.rstrip("/").split("/", 1)[0], reserved) for reserved in PROTOCOL_RESERVED))
+
+
+# 09A: bounds on asking about embedded repositories; past either, the rest is
+# simply counted and copied (the behaviour before 09A), never refused here.
+_EMBEDDED_DEPTH = 64
+_EMBEDDED_ENTRIES = 200_000
+
+
+def _embedded(workspace, directory):
+    """Whether workspace-relative `directory` (ending in `/`) holds its own `.git`."""
+    place = os.path.join(workspace, directory.rstrip("/"))
+    return not os.path.islink(place) and os.path.lexists(os.path.join(place, ".git"))
+
+
+# 09A review r2 item 2: the attempt protocol's declared output paths this
+# profile reserves (`reserved`), recorded inside Baton's own `.git` at every
+# delivery, so the workspace proofs count by the same reservations capture
+# copies by. Never in a worktree, never mounted.
+RESERVATIONS = "baton-reserved"
+
+
+def _reservations(repository):
+    return os.path.join(repository, ".git", RESERVATIONS)
+
+
+def line_reserved(workspace):
+    """The reserved output paths recorded for line `workspace` at its last
+    delivery (`GitCheckpointProfile.deliver`); empty when none is recorded
+    (a line delivered before 09A: its declared outputs are then counted)."""
+    if not baton_made(workspace):
+        return frozenset()
+    try:
+        with open(_reservations(line_repository(workspace)), "rb") as held:
+            said = held.read(1 << 20).decode("utf-8", "surrogateescape")
+    except OSError:
+        return frozenset()
+    return frozenset(one for one in said.split("\0") if one)
+
+
+def is_ignored(ignored, relative, directory):
+    """Whether workspace-relative `relative` (a directory when `directory`) is
+    in `ignored`, the set `ignored_paths` answered."""
+    return (relative + "/" if directory else relative) in ignored
+
+
+def copied(relative, mode, *, reserved=(), ignored=frozenset()):
+    """09A review r1 item 2: THE ONE rule for whether capture copies the
+    workspace entry `relative` (its `lstat` mode `mode`): not a `.git` entry at
+    any depth, not a protocol-reserved output at the root nor a `reserved`
+    path, a regular file, link or directory, and not in `ignored`
+    (`ignored_paths`). `copy_result` copies exactly these; the workspace
+    proofs count exactly these against the ceilings."""
+    name = relative.rsplit("/", 1)[-1]
+    if name == ".git" or relative in reserved or ("/" not in relative and any(
+            fnmatch.fnmatchcase(name, one) for one in PROTOCOL_RESERVED)):
+        return False
+    if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode) or stat.S_ISDIR(mode)):
+        return False
+    return not (ignored and is_ignored(ignored, relative, stat.S_ISDIR(mode)))
+
+
+def copy_result(source, destination, *, reserved=(), ignored=frozenset()):
     """Copy a stopped worker's workspace into `destination`, as data.
 
     Regular files with their executable bit; symlinks as links, never
@@ -203,17 +336,20 @@ def copy_result(source, destination, *, reserved=()):
     open it as an embedded repository), and so is anything that is not a
     regular file, link or directory. The worker protocol's reserved outputs
     (`PROTOCOL_RESERVED` at the root, plus `reserved` relative paths) are not
-    candidate files and are skipped. Answers the skipped special paths.
+    candidate files and are skipped, and so is every path in `ignored`
+    (`ignored_paths`, 09A): an ignored directory is not entered. Answers the
+    skipped special paths.
     """
     skipped = []
     exact = set(reserved)
 
     def walk(handle, into, prefix):
         for name in sorted(os.listdir(handle)):
-            if name == ".git" or prefix + name in exact or (
-                    not prefix and any(fnmatch.fnmatchcase(name, one) for one in PROTOCOL_RESERVED)):
-                continue
             found = os.stat(name, dir_fd=handle, follow_symlinks=False)
+            if not copied(prefix + name, found.st_mode, reserved=exact, ignored=ignored):
+                if copied(prefix + name, stat.S_IFREG, reserved=exact, ignored=ignored):
+                    skipped.append(prefix + name)
+                continue
             target = os.path.join(into, name)
             if stat.S_ISLNK(found.st_mode):
                 os.symlink(os.readlink(name, dir_fd=handle), target)
@@ -236,8 +372,6 @@ def copy_result(source, destination, *, reserved=()):
                     walk(child, target, prefix + name + "/")
                 finally:
                     os.close(child)
-            else:
-                skipped.append(prefix + name)
 
     root = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -633,6 +767,9 @@ class GitCheckpointProfile:
         # Written whole or not at all (a sibling then a rename), so a reader
         # never meets a marker whose kind it cannot tell.
         durable.replace(marker, (head + "\n" + (RESTORING + "\n" if restore else "")).encode("utf-8"), mode=0o666)
+        if os.path.isdir(os.path.join(repository, ".git")) and not os.path.islink(os.path.join(repository, ".git")):
+            durable.replace(_reservations(repository), "\0".join(self._reserved).encode("utf-8", "surrogateescape"),
+                            mode=0o600)
         # The worker protocol's own outputs (completion envelope, result roots,
         # declared outputs) are not candidate files and stay where the sealed
         # account and recovery read them, as they did in a persistent line.
@@ -724,8 +861,19 @@ class GitCheckpointProfile:
                     count += 1
                     name = f"{before}-{digest(attribution or {})[7:23]}-{count}.tar"
             def archived(stream):
+                # 09A review r2 concern: the ceilings no longer count `.git`,
+                # so the evidence archive is bounded by the byte ceiling
+                # itself; past it the gap is recorded below, never the turn.
+                from .worker_manager import workspaces
+                left = [workspaces.MAX_BYTES]
+
+                def bounded(member):
+                    left[0] -= member.size
+                    if left[0] < 0:
+                        raise OSError(errno.EFBIG, "the worker's .git exceeds the byte ceiling")
+                    return member
                 with tarfile.open(fileobj=stream, mode="w") as archive:
-                    archive.add(worker_git, arcname=".git", recursive=True)
+                    archive.add(worker_git, arcname=".git", recursive=True, filter=bounded)
             try:
                 durable.replace(os.path.join(evidence, name), archived, mode=0o600)
             except OSError as failure:
@@ -733,9 +881,10 @@ class GitCheckpointProfile:
                 # `.git` never blocks the turn's files. The gap is recorded
                 # (the facility already removed its staging file).
                 with open(os.path.join(evidence, name + ".incomplete"), "w") as note:
-                    note.write(f"the worker's .git could not be archived: {type(failure).__name__}\n")
+                    note.write(f"the worker's .git could not be archived: {type(failure).__name__}"
+                               f"{' (' + failure.strerror + ')' if failure.strerror else ''}\n")
         _empty(repository, keep=(".git",))
-        copy_result(workspace, repository, reserved=self._reserved)
+        copy_result(workspace, repository, reserved=self._reserved, ignored=ignored_paths(workspace))
         self._run(closed_vector(repository, "add", "--all"), "turn staging")
         changed = self._runner((closed_vector(repository, "diff", "--cached", "--quiet")))
         if type(changed) is not dict or changed.get("returncode") not in (0, 1):

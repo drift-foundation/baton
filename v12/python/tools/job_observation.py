@@ -45,6 +45,7 @@ def _status_text(value):
 
 
 COMMAND_FACT = "Run exactly as shown: "
+PENDING_ACTION = "Pending action: "     # 094: the label of each owner act a Run's first phase carries (`owner_facts`)
 FIX_FACT_PREFIX = "Fix (alternative "
 # 05L-D round 4: a command the owner must complete first is a TEMPLATE, and its
 # label says so and names the words to replace. It is still one verbatim line.
@@ -76,6 +77,25 @@ def _command_text(value):
     if type(value) is not str or not value or any(ord(char) < 32 or 127 <= ord(char) < 160 for char in value):
         return None
     return value
+
+
+def is_argv(value):
+    """Whether VALUE is an exit's command: a non-empty list of words."""
+    return type(value) is list and bool(value) and all(type(word) is str for word in value)
+
+
+def argv_text(argv):
+    """R144: THE ONE printed line of an exit's argv (`shlex.join`, then `_command_text`'s verbatim rule), or None
+    when it is not an argv or not one printable line."""
+    return _command_text(shlex.join(argv)) if is_argv(argv) else None
+
+
+def exit_command_text(command):
+    """R144 (owner rule 2026-12-21: every place that shows a refusal or a decision prints its exit commands): THE ONE
+    printed line of an exit's `command`, whichever shape its owner published -- an argv (`argv_text`), or a line an
+    older owner journalled whole (a credential hold's, a cost tier nomination's), verbatim -- or None when it names
+    none or is not one printable line. Every status, TUI and CLI reader of exits prints through it."""
+    return argv_text(command) if type(command) is list else _command_text(command)
 
 
 def lifecycle_problem(job):
@@ -196,15 +216,7 @@ def provider_session_text(record):
         text += " (carried from worker " + _status_text(record["carried_from"]) + ")"
     if outcome == "requested":
         return text
-    marked = lambda state, value: (value if state == "measured" else
-                                   "at least " + value + " (incomplete)" if state == "incomplete" else value)
-    spent = []
-    cost, cost_state = record.get("cost_microusd"), record.get("cost_state")
-    spent.append(marked(cost_state, "$" + format(cost / 1000000, ".2f")) if type(cost) is int
-                 else "cost " + ("incomplete" if cost_state == "incomplete" else "unavailable"))
-    elapsed = record.get("elapsed_ms")
-    spent.append(marked(record.get("elapsed_state"), _seconds_text(elapsed)) if type(elapsed) is int
-                 else "time unavailable")
+    spent = [_session_cost(record), _session_time(record) or "time unavailable"]
     if type(record.get("turns")) is int:
         spent.append(str(record["turns"]) + " turns")
     usage = _mapping(record.get("usage"))
@@ -216,6 +228,23 @@ def provider_session_text(record):
     spent.append(("tokens " + ", ".join(tokens) + (" (incomplete)" if usage_state == "incomplete" else ""))
                  if tokens else "tokens " + ("incomplete" if usage_state == "incomplete" else "unavailable"))
     return text + "; " + "; ".join(spent)
+
+
+def _marked(state, value):
+    return value if state == "measured" else "at least " + value + " (incomplete)" if state == "incomplete" else value
+
+
+def _session_cost(record):
+    """One attempt's cost from its provider-session record (`$1.23`, marked when incomplete)."""
+    cost, cost_state = record.get("cost_microusd"), record.get("cost_state")
+    return (_marked(cost_state, "$" + format(cost / 1000000, ".2f")) if type(cost) is int
+            else "cost " + ("incomplete" if cost_state == "incomplete" else "unavailable"))
+
+
+def _session_time(record):
+    """One attempt's measured provider time from its provider-session record, or None."""
+    elapsed = record.get("elapsed_ms")
+    return _marked(record.get("elapsed_state"), _seconds_text(elapsed)) if type(elapsed) is int else None
 
 
 def tier_cell(job):
@@ -301,8 +330,7 @@ def nomination_facts(job):
         return []
     return (["No progress: " + str(tier.get("no_progress_rounds")) + " round(s) at cost tier " + str(tier.get("current"))
              + "; tiers above it run only when the owner nominates one (tier " + str(tier.get("nominated_tier")) + ")"]
-            + _exit_facts([dict(one, command=one.get("command") if isinstance(one.get("command"), str) else None)
-                           for one in exits]))
+            + exit_facts(shown_exits(exits)))
 
 
 def decision_actions(job, phases):
@@ -486,18 +514,16 @@ def decision_actions(job, phases):
             # 05B (owner 2026-12-16): a ready phase no worker can ever take as
             # frozen is an owner decision naming its cause and exits, never QUEUED.
             fixes = impossible_commands(impossible, job)
-            exits = [one for one in _rows(impossible.get("exits")) if isinstance(one.get("text"), str)]
-            if exits:
-                # 06K review r2: SEPARATE exits, never one chained action: each command is its own verbatim
-                # action (in order), and an exit with no command is said with why none is printed.
-                for index, one in enumerate(exits, 1):
-                    step = impossible_reason(impossible) + " (exit " + str(index) + " of " + str(len(exits)) + ": " + one["text"] + ")"
-                    command = _command_text(one.get("command"))
-                    if command:
-                        add(identity, step, command, verbatim=True)
-                    else:
-                        add(identity, step, "no command is printed; the exit says why")
-            elif not impossible.get("alternatives"):
+            exits = shown_exits(impossible.get("exits"))
+            # 06K review r2: SEPARATE exits, never one chained action: each command is its own verbatim action (in
+            # order), and an exit with no command is said with why none is printed. R144: and the 05B fixes after them.
+            for index, one in enumerate(exits, 1):
+                step = impossible_reason(impossible) + " (exit " + str(index) + " of " + str(len(exits)) + ": " + one["text"] + ")"
+                if one["command"]:
+                    add(identity, step, one["command"], verbatim=True)
+                else:
+                    add(identity, step, "no command is printed; the exit says why")
+            if not impossible.get("alternatives"):
                 # 05B templates keep their placeholder spelling (a separate Job).
                 add(identity, impossible_reason(impossible), "; ".join(fixes))
             elif not fixes:
@@ -570,11 +596,7 @@ def cleanup_facts(job):
     facts = []
     for one in cleanup_leftovers(job):
         facts.append("Cleanup needs attention: " + _leftover(one))
-        for exit_ in _rows(one.get("exits")):
-            argv = _mapping(exit_).get("command")
-            facts.append("  " + _status_text(exit_.get("label")) + ": " + _status_text(exit_.get("text")))
-            if type(argv) is list and argv and all(type(word) is str for word in argv):
-                facts.append(COMMAND_FACT + _command_text(shlex.join(argv)))
+        facts.extend(exit_facts(shown_exits(one.get("exits"))))
     return facts
 
 
@@ -1467,11 +1489,9 @@ def _stage_line(stage, observed_at, job=None, *, fault_sentence=None, canonical=
         held["reason"] = impossible_reason(stage["admission_impossible"])
         held["facts"].append("DECISION: " + impossible_reason(stage["admission_impossible"]))
         fixes = impossible_commands(stage["admission_impossible"], job or {})
-        exits = [one for one in _rows(stage["admission_impossible"].get("exits")) if isinstance(one.get("text"), str)]
-        if exits:
-            # 06K review r2: each exit its own prose fact, then its command verbatim on its own line.
-            held["facts"].extend(_exit_facts([dict(one, command=_command_text(one.get("command"))) for one in exits]))
-        elif not stage["admission_impossible"].get("alternatives"):
+        # 06K review r2, R144: each exit its own prose fact, then its command verbatim on its own line; then the fixes.
+        held["facts"].extend(exit_facts(shown_exits(stage["admission_impossible"].get("exits"))))
+        if not stage["admission_impossible"].get("alternatives"):
             held["facts"].append("Fix: " + "; ".join(fixes))
         elif not fixes:
             held["facts"].append("Fix: no command is printed; the reason says why")
@@ -1493,10 +1513,7 @@ def _stage_line(stage, observed_at, job=None, *, fault_sentence=None, canonical=
     if stage.get("temp_space_exits") and not (failed and stage.get("kind") == "integration"):
         # 05S: the attempt ended on a missing or invalid verifier directory.
         held["facts"].append("Temp space: this attempt did not start because its verifier temp directory was missing or invalid")
-        for one in _wait_exits(stage["temp_space_exits"]):
-            held["facts"].append("Exit (" + one["label"] + "): " + one["text"])
-            if one["command"]:
-                held["facts"].append(COMMAND_FACT + one["command"])
+        held["facts"].extend(exit_facts(shown_exits(stage["temp_space_exits"])))
     if stage.get("temp_space_assessment") == "unavailable" and state == "queued":
         # 05S: one bounded line (the 100-column list keeps every stage row
         # whole): every read-only status now says this of each ready stage.
@@ -2129,16 +2146,15 @@ def worker_rows(document, observed_at=None):
     return rows
 
 
+BOUND_WORKER = "bound-worker"  # 095: the cause of a phase waiting for its bound worker (`projection.bound_worker_wait`)
 # The detail position of a WAITING phase, by the kind of its first cause.
 WAIT_LABELS = {"capacity": "worker capacity", "account-paused": "account paused", "account-unresolved": "account paused",
-               "account-changed": "account mapping changed"}
+               "account-changed": "account mapping changed", BOUND_WORKER: "for its bound worker"}
 
 
 def _wait_exits(exits):
-    """05U round 8 (P2): a credential hold's exits `[{label, command, text}]`. `text` is prose (escaped, one line);
-    `command` is VERBATIM (`_command_text`), exactly as `fix` is, because escaping would change what a paste runs."""
-    return [dict(label=_status_text(one.get("label")), command=_command_text(one.get("command")), text=_status_text(one.get("text")))
-            for one in (exits if type(exits) is list else []) if isinstance(one, dict)]
+    """05U round 8 (P2): a credential hold's exits `[{label, command, text}]`, read by the one reader (`shown_exits`)."""
+    return shown_exits(exits)
 
 
 def wait_causes(stage):
@@ -2153,11 +2169,39 @@ def wait_causes(stage):
     wait = _mapping(_mapping(stage).get("capacity_wait"))
     if wait.get("state") != "WAITING":
         return []
-    found = [dict(kind=_status_text(one.get("kind")), reason=_status_text(one.get("reason")),
+    found = [dict(kind=BOUND_WORKER, reason=bound_wait_text(one), detail=bound_wait_text(one), fix=None)
+             if one.get("kind") == BOUND_WORKER else
+             dict(kind=_status_text(one.get("kind")), reason=_status_text(one.get("reason")),
                   detail=_status_text(one.get("detail") or one.get("reason")), fix=_command_text(one.get("fix")),
                   **({"exits": _wait_exits(one["exits"])} if _wait_exits(one.get("exits")) else {}))
              for one in (wait.get("causes") if type(wait.get("causes")) is list else []) if isinstance(one, dict)]
     return found or [dict(kind="capacity", reason=_status_text(wait.get("reason")), detail=_status_text(wait.get("reason")), fix=None)]
+
+
+def bound_wait_text(cause, *, at=True):
+    """095 (owner Round 13): THE ONE SENTENCE of a phase waiting for its bound worker, from the cause's facts. What
+    holds the worker is said with the busy/held reading the workers page uses (`confirmed_running`,
+    `observed_agent_exit`) on that attempt's recorded execution runtime: busy only while it is positively running."""
+    busy = _mapping(_mapping(cause).get("busy"))
+    named = ("Job " + _status_text(busy["display_id"]) if busy.get("display_id")
+             else "Run " + _status_text(busy["job_id"]) if busy.get("job_id") else "an unknown Run")
+    # The reservation instant, named as one (the workers page's busy time counts from the running entry instead);
+    # AT False leaves it out, for the TUI list row (owner round 4: the time is for `job status` and Details).
+    where = (named + ", phase " + _status_text(busy.get("phase") or UNKNOWN)
+             + (", reserved at " + _status_text(busy.get("since") or UNKNOWN) if at else ""))
+    held = dict(attempt_id=busy.get("attempt_id"), runtime=dict(execution_runtime=busy.get("execution_runtime")))
+    if confirmed_running(held):
+        state = "busy with " + where
+    elif observed_agent_exit(held):
+        state = "held by " + where + "; that attempt has stopped and the worker is not released yet"
+    elif busy.get("execution_runtime") == "not-started":
+        state = "held by " + where + "; that attempt has not started yet"
+    elif busy.get("execution_runtime") == "start-requested":
+        state = "held by " + where + "; that attempt's start is requested and it is not confirmed running yet"
+    else:
+        state = ("held by " + where + "; that attempt is not confirmed running (runtime "
+                 + _status_text(busy.get("execution_runtime") or UNKNOWN) + ")")
+    return "waiting for its worker " + _status_text(_mapping(cause).get("worker_id") or UNKNOWN) + " (" + state + ")"
 
 
 def attempt_wait(stage):
@@ -2182,17 +2226,10 @@ def wait_reason(stage):
     causes = [cause for cause in wait_causes(stage) if cause["kind"] != "capacity"]
     if not causes:
         return None
-    # The observation's own bounded reason when it gave one, else each cause's.
-    return _status_text(wait.get("reason")) if wait.get("reason") else "; ".join(cause["reason"] for cause in causes)
-
-
-def _exit_facts(exits):
-    facts = []
-    for one in exits:
-        facts.append("Exit (" + one["label"] + "): " + one["text"])
-        if one["command"]:
-            facts.append(COMMAND_FACT + one["command"])
-    return facts
+    # The observation's own bounded reason when it gave one, else each cause's; a bound worker's is always its own (095).
+    if wait.get("reason") and not any(cause["kind"] == BOUND_WORKER for cause in causes):
+        return _status_text(wait.get("reason"))
+    return "; ".join(cause["reason"] for cause in causes)
 
 
 RESUME_HOLDS = {
@@ -2207,14 +2244,7 @@ def _resume_exits(row):
     """Job 05K round 11: one resume label's exits as a reader prints them. They are published AS DATA in the shape
     every refusal's exits have (05L-D): `command` is an argv, joined here by the shell's own quoting rule through the
     verbatim command renderer, or None when the exit names none; `label` and `text` are prose, escaped."""
-    exits = []
-    for one in (row.get("exits") if type(row.get("exits")) is list else []):
-        if not isinstance(one, dict):
-            continue
-        argv = one.get("command")
-        command = _command_text(shlex.join(argv)) if type(argv) is list and argv and all(type(word) is str for word in argv) else None
-        exits.append(dict(label=_status_text(one.get("label")), command=command, text=_status_text(one.get("text"))))
-    return exits
+    return shown_exits(row.get("exits"))
 
 
 def resume_held_facts(stage):
@@ -2227,7 +2257,7 @@ def resume_held_facts(stage):
         if exits:
             facts.append(RESUME_HOLDS.get(row.get("hold"), "Resume discarded: the line is not restored yet, so no fresh attempt "
                                                            "is started; the manager retries on every tick"))
-            facts.extend(_exit_facts(exits))
+            facts.extend(exit_facts(exits))
     return facts
 
 
@@ -2236,6 +2266,15 @@ def resume_hold_exits(stage, hold):
     (`cancel`, then `re-run`); [] for every other stage and for a hold that could print no command."""
     row = _session_of(stage, _mapping(stage).get("attempt_id"))
     return [one for one in _resume_exits(row) if one["command"]] if row.get("hold") == hold else []
+
+
+def bound_waits(job):
+    """095: `[[reason, row words]]` of a Run's phases waiting for their bound worker (`bound_wait_text`), in phase
+    order: the index row says such a reason in its row words, without the reservation time and never cut
+    (`index_reason`)."""
+    return [[bound_wait_text(cause), bound_wait_text(cause, at=False)] for stage in _rows(_mapping(job).get("stages"))
+            for cause in _rows(_mapping(_mapping(stage).get("capacity_wait")).get("causes"))
+            if cause.get("kind") == BOUND_WORKER and wait_causes(stage)]
 
 
 def wait_facts(stage):
@@ -2247,12 +2286,13 @@ def wait_facts(stage):
         if cause.get("exits"):
             # 05U round 8 (P2): a credential hold prints EVERY exit: what it is in prose, then its command on its
             # own line, verbatim. A command is never inside the prose above, which is escaped.
-            facts.extend(_exit_facts(cause["exits"]))
+            facts.extend(exit_facts(cause["exits"]))
         elif cause["fix"]:
             facts.append(COMMAND_FACT + cause["fix"])
         elif cause["kind"] == "account-paused":
             facts.append("Resume: no command is printed here; run `account resume` for the named account on this instance")
-        elif cause["kind"] != "capacity":
+        elif cause["kind"] not in ("capacity", BOUND_WORKER):
+            # 095: a phase waiting for its bound worker keeps its context; the wait is the accepted behaviour.
             facts.append("Fix: no supported command is printed for this cause")
     return facts
 
@@ -2386,6 +2426,9 @@ REFRESH_ACT = "refresh"
 def refresh_exits(stage):
     """05L-D round 3: THE EXITS OF AN INTEGRATION START'S OUTSTANDING REASON, FROM DATA: `[{label, command, text}]`.
 
+    09A: and of every other outstanding reason of the current attempt that journalled its exits (a refused
+    conclude names its cancel and replace commands); `projection` publishes exits only for such a row.
+
     The reason is the reconciler's own refusal (a legacy start, a foreign
     holder of the start's name, an engine that did not answer). Its commands
     are published as the row's `exits`: each an argv the refusal itself
@@ -2399,7 +2442,7 @@ def refresh_exits(stage):
     stage = _mapping(stage)
     attempt, exits = stage.get("attempt_id"), []
     for row in _rows(stage.get("deferral")):
-        if row.get("outstanding") is not True or row.get("act") != REFRESH_ACT or row.get("attempt_id") != attempt:
+        if row.get("outstanding") is not True or row.get("attempt_id") != attempt:
             continue
         shown_exits(row.get("exits"), exits)
     return exits
@@ -2420,9 +2463,7 @@ def shown_exits(held, exits=None):
     for one in (held if type(held) is list else []):
         if not isinstance(one, dict):
             continue
-        argv = one.get("command")
-        command = (_command_text(shlex.join(argv)) if type(argv) is list and argv and all(type(word) is str for word in argv)
-                   else None)
+        command = exit_command_text(one.get("command"))
         shown = dict(label=_status_text(one.get("label")), command=command, text=_status_text(one.get("text")))
         fill = one.get("fill")
         if type(fill) is list and fill and all(type(word) is str for word in fill):
@@ -2657,6 +2698,11 @@ def index_reason(observed):
     if not reasons or observed.get("closed_settled"):
         return ""
     text = reasons[0]
+    row = dict((one[0], one[1]) for one in observed.get("bound_waits", ()))
+    if text in row:
+        # 095: a phase waiting for its bound worker names the worker and the Job and phase holding it; the time is
+        # in Details and `job status`. The row wraps rather than cut it.
+        return row[text]
     return text if len(text) <= 48 else text[:47] + "…"
 
 
@@ -3747,10 +3793,10 @@ def job_view(document, job, *, labels=None, fault_sentence=None, row=None):
         for action in actions:
             if action.get("verbatim"):
                 # The command is its own fact, so no wrapping splits it (02Y R2).
-                phases[0]["facts"].extend(["Pending action: " + action["phase"] + ": " + action["reason"],
+                phases[0]["facts"].extend([PENDING_ACTION + action["phase"] + ": " + action["reason"],
                                            COMMAND_FACT + action["command"]])
             else:
-                phases[0]["facts"].append("Pending action: " + action["phase"] + ": " + action["reason"] + "; " + action["command"])
+                phases[0]["facts"].append(PENDING_ACTION + action["phase"] + ": " + action["reason"] + "; " + action["command"])
         phases[0]["facts"].extend(nomination_facts(job))
         phases[0]["facts"].extend(cleanup_facts(job))
         # 05U: a later phase waiting on a paused account is named where detail opens, with its resume.
@@ -3796,7 +3842,7 @@ def job_view(document, job, *, labels=None, fault_sentence=None, row=None):
         reason = ("Owner closure by " + _status_text(closure["recorded_by"]["participant"]) + " at "
                   + _status_text(closure["recorded_at"]) + "; comment: " + json.dumps(closure["comment"], ensure_ascii=True)
                   + ("; " + reason if reason else ""))
-    return {**{key: _status_text(value) for key, value in _mapping(labels).items()}, "headline": headline, "labelled_headline": label + headline + (" · ARCHIVED" if job.get("archived") else ""), "headline_reason": reason, "wait_reasons": wait_reasons, "phases": phases, "open_admitted": count,
+    return {**{key: _status_text(value) for key, value in _mapping(labels).items()}, "headline": headline, "labelled_headline": label + headline + (" · ARCHIVED" if job.get("archived") else ""), "headline_reason": reason, "wait_reasons": wait_reasons, "bound_waits": bound_waits(job) if type(job.get("cancellation")) is not dict else [], "phases": phases, "open_admitted": count,
             "review_verdict": review_verdict(job), "integration": integration_receipt(job),
             "integration_declined": integration_declined(job),
             "recorded_runtimes": sum(stage.get("runtime") is not None for stage in _rows(_mapping(job).get("stages"))),
@@ -4246,3 +4292,207 @@ def project_jobs(document, *, now=None, installed=None, managed_integration=Fals
         return document
     return dict(document, job_rows=[dict(row, **shared_job_view(document, row, now=now, installed=installed, managed_integration=managed_integration))
                                     for row in document.get('job_rows', [])])
+
+
+# 094 (owner 2026-12-22): THE IMPLEMENTER/REVIEWER EXCHANGE IN PLAIN WORDS.
+# `run_rounds` is the one composer of a Run's rounds: the status read's own
+# phase words (state, time, worker) and what each attempt handed in, as the
+# recorded exchange holds it (`job_status.read_rounds`, from
+# `run_progress.exchange`). `rounds_lines` is the one renderer: the TUI
+# Details (wrapped to the screen) and `job rounds` print its lines, whole.
+ROUNDS_SCHEMA = "baton.job-rounds/1"
+_ENDING_WORDS = {
+    "superseded-by-correction": "replaced by a correction round",
+    "owner-started": "replaced when the owner started the phase again",
+    "resume-discarded": "its resumed turn was discarded; a fresh attempt followed",
+    "abandoned-after-restart": "abandoned after a restart",
+    "abandoned-after-exclusion": "abandoned by the owner",
+    "claim-refused": "never started (its claim was refused)",
+    "declined": "never started (declined)",
+    "expired": "never started (its offer expired)",
+    "settlement-expired": "never started (its settlement expired)"}
+_STATE_WORDS = {"completed": "finished", "answering": "handing in its result", "exceptional": "stopped",
+                "cancelled": "cancelled", "failed": "failed", "running": "running", "queued": "waiting to start",
+                "blocked": "waiting for an earlier phase"}
+
+
+def _plain(word):
+    return str(word).replace("-", " ").replace("_", " ")
+
+
+def _attempt_outcome(recorded, stage, reviewer):
+    verdicts = recorded.get("verdicts") or []
+    if reviewer and verdicts:
+        return _plain(verdicts[-1]["disposition"])
+    ending = recorded.get("ending")
+    if ending:
+        return _ENDING_WORDS.get(ending, _plain(ending))
+    if recorded.get("attempt_id") == stage.get("attempt_id"):
+        state = stage.get("state")
+        return _STATE_WORDS.get(state, _plain(state or UNKNOWN))
+    return "no ending recorded"
+
+
+def _round_attempt(stage, made, recorded, round_number):
+    """One attempt of round ROUND_NUMBER. `duration` is only the measured provider time (an attempt opens when its
+    phase is submitted, so its opened-to-ended span can include waiting for an earlier phase); `opened_at` and
+    `ended_at` are the recorded instants, named as such."""
+    reviewer = bool(made.get("review"))
+    session = _session_of(stage, recorded.get("attempt_id"))
+    held = {"round": round_number, "phase": made.get("stage_id"), "kind": made.get("kind"),
+            "role": "Review" if reviewer else "Implementer" if made.get("producer") else _plain(made.get("kind")).capitalize(),
+            "attempt": recorded.get("attempt_id"), "episode": recorded.get("episode"),
+            "opened_at": recorded.get("opened_at"), "ended_at": recorded.get("ended_at"),
+            "duration": (_session_time(session) if session else None) or "time not measured",
+            "cost": _session_cost(session) if session else None,
+            "outcome": _attempt_outcome(recorded, stage, reviewer), "problem": recorded.get("problem"),
+            "report": recorded.get("report")}
+    if reviewer:
+        held["verdicts"] = [dict(one) for one in recorded.get("verdicts") or []]
+    return held
+
+
+def _review_round(review, producers):
+    """The round a review attempt belongs to: that of the producer attempt its verdict judged (the reviewed
+    checkpoint's writer); with no verdict naming one, the producer attempt opened last before it."""
+    judged = [one.get("reviewed_attempt") for one in review.get("verdicts") or [] if one.get("reviewed_attempt")]
+    for index, one in enumerate(producers):
+        if judged and one.get("attempt_id") == judged[-1]:
+            return index + 1
+    return max([index + 1 for index, one in enumerate(producers) if str(one.get("opened_at")) <= str(review.get("opened_at"))] or [1])
+
+
+def run_rounds(document, job, recorded, *, seen=None, unavailable=None, work=None):
+    """094: one Run's rounds (schema `baton.job-rounds/1`). `recorded` is the
+    Run's recorded exchange (`run_progress.exchange`), or None with
+    `unavailable` saying why it could not be read; `seen` is the Run's
+    `job_view` when the caller has it; `work` the Job's display id when the
+    caller knows it. Every phase keeps its head facts; each exchange (a
+    producer phase and the review that judges it, `stage_roles`' pairing as
+    the exchange records it) numbers its rounds by the producer's attempts,
+    and a review attempt belongs to the round of the attempt it judged. Pure."""
+    seen = seen or job_view(document, job)
+    stages = {stage.get("stage_id"): stage for stage in _rows(_mapping(job).get("stages"))}
+    taken = {one["stage_id"]: one for one in _rows(_mapping(recorded).get("stages"))}
+    exchanges, placed = [], {}
+    for checked in taken.values():
+        made = next((one for one in taken.values() if checked.get("judges") is not None and one.get("kind") == checked["judges"]), None)
+        if not checked.get("review") or made is None or made["stage_id"] in placed:
+            continue
+        rounds = {}
+        for index, one in enumerate(made["attempts"]):
+            rounds.setdefault(index + 1, []).append(_round_attempt(stages.get(made["stage_id"], made), made, one, index + 1))
+        for one in checked["attempts"]:
+            number = _review_round(one, made["attempts"])
+            rounds.setdefault(number, []).append(_round_attempt(stages.get(checked["stage_id"], checked), checked, one, number))
+        members = [made["stage_id"], checked["stage_id"]]
+        exchanges.append({"phases": members, "rounds": [{"round": number, "attempts": sorted(
+            rounds[number], key=lambda one: (one["phase"] == checked["stage_id"], str(one["opened_at"])))} for number in sorted(rounds)]})
+        placed.update((member, len(exchanges) - 1) for member in members)
+    for stage_id, made in taken.items():
+        if stage_id not in placed and made["attempts"]:
+            exchanges.append({"phases": [stage_id], "rounds": [
+                {"round": index + 1, "attempts": [_round_attempt(stages.get(stage_id, made), made, one, index + 1)]}
+                for index, one in enumerate(made["attempts"])]})
+            placed[stage_id] = len(exchanges) - 1
+    phases = []
+    for phase in seen.get("phases", []):
+        stage_id = phase.get("stage_id")
+        story = exchanges[placed[stage_id]] if stage_id in placed else {"rounds": []}
+        mine = [one["round"] for one in story["rounds"] for attempt in one["attempts"] if attempt["phase"] == stage_id]
+        phases.append({"phase": stage_id, "label": phase.get("phase_label") or phase.get("kind"), "kind": phase.get("kind"),
+                       # The read model's own words for where the phase is (held, stopped, awaiting design approval, ...).
+                       "state": str(phase.get("row_position") or _STATE_WORDS.get(phase.get("state"), _plain(phase.get("state") or UNKNOWN))),
+                       "round": max(mine) if mine else None, "elapsed": phase.get("duration"),
+                       "worker": phase.get("served_by"), "exchange": placed.get(stage_id),
+                       "caps": phase_caps(job, phase.get("kind"))})
+    return {"schema": ROUNDS_SCHEMA, "run": _mapping(job).get("job_id"), "job": work or seen.get("work_display") or seen.get("work_id"),
+            "phases": phases, "exchanges": exchanges if recorded is not None else [],
+            "unavailable": None if recorded is not None else (unavailable or "the recorded exchange was not read")}
+
+
+def phase_caps(job, kind):
+    """099: `2 CPUs, 4 GiB`, the caps every attempt of the Run's phase `kind` runs with (frozen at the Job's admission,
+    `worker_resources.admitted`), or None when the Run's published document carries no execution limits."""
+    from baton_v12.contracts import ContractRefusal
+    from baton_v12.job_manager import worker_resources
+    if kind == "host":
+        return None                                          # a host phase runs on no worker (review r1)
+    held = worker_resources.admitted(_mapping(job).get("execution_limits"), kind)
+    try:
+        return None if held is None else worker_resources.text(worker_resources.caps(held))
+    except ContractRefusal:                                  # a reader never fails on a malformed published row
+        return None
+
+
+def owner_facts(facts):
+    """094: the facts a phase owes the owner, in order -- each pending action, each verbatim command and the
+    fact that introduces a command (a no-progress nomination, a paused account's wait) -- for the plain Details."""
+    facts = list(facts)
+    return [fact for at, fact in enumerate(facts)
+            if is_command_fact(fact) or str(fact).startswith(PENDING_ACTION) or (at + 1 < len(facts) and is_command_fact(facts[at + 1]))]
+
+
+def phase_head(phase):
+    """094: a phase's head line: where it is (the read model's row words), round N, elapsed, worker (provider model@level)."""
+    words = [phase["state"]]
+    if phase.get("round"):
+        words.append("round " + str(phase["round"]))
+    if phase.get("elapsed") and phase["elapsed"] != "duration unknown":
+        words.append(str(phase["elapsed"]))
+    if phase.get("worker"):
+        words.append(str(phase["worker"]))
+    if phase.get("caps"):
+        words.append("caps " + str(phase["caps"]))
+    return " · ".join(words)
+
+
+def _file_lines(label, held):
+    """A retained text whole, line by line, or its absence in plain words with its path."""
+    if held.get("text") is not None:
+        return [(1, label + ":")] + [(2, line) for line in held["text"].rstrip("\n").split("\n")]
+    return [(1, label + " not shown: " + str(held.get("problem") or "not recorded")
+             + ((" — " + str(held["path"])) if held.get("path") else ""))]
+
+
+def _attempt_lines(attempt):
+    facts = [one for one in (attempt.get("duration"), attempt.get("cost"), attempt.get("outcome")) if one]
+    lines = [(0, attempt["role"] + ": " + ", ".join(facts))]
+    if attempt.get("problem"):
+        lines.append((1, "Its records could not be read: " + str(attempt["problem"])))
+    report = attempt.get("report")
+    if "verdicts" in attempt:
+        if not attempt["verdicts"] and not attempt.get("problem"):
+            lines.append((1, "No verdict is recorded for this review."))
+        for verdict in attempt["verdicts"]:
+            lines.append((1, "Verdict: " + _plain(verdict["disposition"]) + " (" + str(verdict.get("recorded_at")) + ")"))
+            lines.extend(_file_lines("Findings", verdict.get("findings") or {}))
+    elif report is None:
+        if not attempt.get("problem"):
+            lines.append((1, "No report: this attempt handed in no result."))
+        return lines
+    else:
+        lines.extend(_file_lines("Report", {"text": report["recap"]} if report.get("recap") is not None
+                                 else {"problem": "the result carries no report"}))
+    for one in (report or {}).get("files") or []:
+        lines.extend(_file_lines(str(one["name"]), one))
+    if (report or {}).get("problem"):
+        lines.append((1, "Its attached files could not be read: " + str(report["problem"])))
+    return lines
+
+
+def rounds_lines(rounds, phase=None):
+    """094: `[(depth, text)]`, every round of the exchange `phase` belongs to (every
+    exchange when None), in order: each attempt's line (time, cost, outcome), then
+    what it handed in, whole. Callers indent by depth and wrap; nothing is cut."""
+    if rounds.get("unavailable"):
+        return [(0, "Rounds not shown: " + rounds["unavailable"])]
+    exchanges = rounds["exchanges"]
+    if phase is not None:
+        exchanges = [one for one in exchanges if phase in one["phases"]]
+    lines = []
+    for exchange in exchanges:
+        for one in exchange["rounds"]:
+            lines.append((0, "Round " + str(one["round"])))
+            lines.extend((depth + 1, text) for attempt in one["attempts"] for depth, text in _attempt_lines(attempt))
+    return lines or [(0, "Nothing handed in is recorded for this phase; d shows its diagnostics.")]

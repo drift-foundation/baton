@@ -24,14 +24,14 @@ it can be refused is a template that knows what one development line is. This
 module is that place, and both stages of a resolved Job name ONE Work.
 
 WHAT A TEMPLATE IS HERE, AND WHAT IT IS NOT. It is a FROZEN, VERSIONED
-definition compiled into this build: the stages an ordinary Job owes, their
-roles, the dependency between them, which result each one consumes and
-produces, the completion/correction/failure rules, and the single override the
-request may state. It is NOT a template language, a workflow editor, a
-manifest format or a registry a caller can extend -- `resolve` takes a request
-and a deployment configuration and nothing that could introduce a stage. The
-owner's ruling is explicit: "Start with implementation followed by independent
-review, not a general workflow framework."
+definition: the stages an ordinary Job owes, their roles, the dependency
+between them, which result each one consumes and produces, the
+completion/correction/failure rules, and the single override the request may
+state. 084A1 (DESIGN SCH-1c, superseding "not a general workflow framework"):
+templates are FILES -- the six built-ins ship as files beside this module and a
+team installs its own with `template add` -- all read by one validator,
+`check_file`. It is still NOT a per-Job manifest: `resolve` takes a request
+and a deployment configuration and nothing that could introduce a stage.
 
 THE THREE DOCUMENTS, AND WHO OWNS EACH MEMBER.
 
@@ -87,6 +87,8 @@ manager-owned admission that consumes a resolution, and the thin command that
 requests it, are W361912's.
 """
 
+import os
+import re
 from types import MappingProxyType
 
 from . import (documents, execution_limits, fresh_attempt, job_control,
@@ -94,6 +96,7 @@ from . import (documents, execution_limits, fresh_attempt, job_control,
 from ..contracts import ContractRefusal, check_relative_path, digest, own
 from ..contracts.errors import name_value
 from ..contracts.secrets import check_no_durable_secret
+from ..provider_policy.assignment import SLUG as _SLUG, SLUG_LIMIT, is_slug
 from ..worker_manager import boundaries
 
 __all__ = ["ACCEPTANCE_LIMIT", "CANDIDATE_OUTPUT", "CONFIGURATION_MEMBERS",
@@ -109,7 +112,11 @@ __all__ = ["ACCEPTANCE_LIMIT", "CANDIDATE_OUTPUT", "CONFIGURATION_MEMBERS",
            "check_template", "owned_resolution", "PHASE_NAMES", "phase_names",
            "resolution_digest",
            "resolve", "submission_for_admission", "submission_id_for",
-           "template_document", "template_of"]
+           "template_document", "template_of",
+           # 084A1
+           "BUILTINS", "BUILTIN_FILES", "FILE_SCHEMA", "INSTALLED_DIRECTORY", "MAX_FILE_BYTES", "builtin_bytes",
+           "check_file", "file_name", "file_of_bytes", "installable", "installed_templates",
+           "reserved_name", "run_outputs", "versioned", "written_outputs"]
 
 # The two documents a caller hands in and the one this build answers with.
 # Each version is IN its name, for the reason `documents` gives for the
@@ -119,17 +126,17 @@ REQUEST_SCHEMA = "baton.v12.job-template-request/1"
 CONFIGURATION_SCHEMA = "baton.v12.job-template-configuration/1"
 RESOLUTION_SCHEMA = "baton.v12.job-template-resolution/1"
 
-# THE ONE TEMPLATE THIS BUILD CARRIES, and its exact version. The name says
-# which workflow it is and the suffix says which revision of it, so a second
-# revision is a second entry in the table below rather than an edit to this
-# one -- the same shape `execution_limits.GENERATIONS` uses, and for the same
-# reason: an edited entry is the reinterpretation the structure exists to
-# prevent.
+# THE SIX BUILT-IN VERSIONS (084A1, DESIGN SCH-1c). Each is a FILE now -- `templates/<name>-<n>.json` beside this
+# module, packaged with the release and loaded by the one validator below -- and these names are their exact
+# versions. A second revision is a second file rather than an edit to one, the same shape
+# `execution_limits.GENERATIONS` uses: an edited entry is the reinterpretation the structure exists to prevent.
 IMPLEMENTATION_REVIEW = "baton.v12.job-template.implementation-review/1"
-# AND ITS SECOND REVISION, W371294. The version is `role_contract`'s own,
-# because that module's descriptor NAMES the template it describes -- so there
-# is one spelling of this string rather than two that agree until they don't.
+# The versions bound to a role contract are `role_contract`'s own spellings, so there is one of each.
 IMPLEMENTATION_REVIEW_2 = role_contract.BASELINE_TEMPLATE
+IMPLEMENTATION_REVIEW_3 = role_contract.HANDOFF_TEMPLATE
+IMPLEMENTATION_REVIEW_4 = role_contract.PROPOSAL100M_TEMPLATE
+DESIGN_CODE = role_contract.DESIGN_TEMPLATE
+DESIGN_CODE_2 = role_contract.DESIGN_TEMPLATE_2
 
 # WHICH DECLARED OUTPUT CARRIES THE CANDIDATE, spelled here and held to its
 # owners by a case rather than by this sentence. `v12/worker/claude_agent.py`
@@ -151,10 +158,10 @@ ROLE_MEMBERS = ("role", "kind", "depends_on", "consumes", "produces")
 # AND ONE OPTIONAL MEMBER, `phase`: THE WORKFLOW AUTHOR'S OWN NAME FOR THE
 # STAGE (SCH-1b). It is display text rather than an identity: the stage keeps
 # its persisted `kind` and `stage_id`. A registered version's names live in
-# `PHASE_NAMES`, OUTSIDE its frozen declaration, because SCH-2n keeps every
-# existing registered version byte-identical and a saved resolution of it
-# admissible; a template authored after this (a custom workflow) may declare
-# them on its roles instead. Either way every role has exactly one name.
+# `PHASE_NAMES` (read from its file's stage names), OUTSIDE its frozen
+# declaration, because SCH-2n keeps every existing registered version
+# byte-identical and a saved resolution of it admissible; a custom declaration
+# may carry them on its roles instead. Either way every role has exactly one name.
 ROLE_OPTIONAL = ("phase",)
 # A phase name is a label, not a sentence: refused at load above this length.
 PHASE_NAME_LIMIT = 40
@@ -163,212 +170,9 @@ PHASE_NAME_LIMIT = 40
 TEMPLATE_MEMBERS = ("version", "terminal_policy", "permitted_overrides",
                     "roles", "completion", "correction", "failure")
 
-# -- the frozen table --------------------------------------------------------
-#
-# AUTHORED HERE AND FROZEN BELOW, and review 2026-10-26T17-46-15Z R2 is why
-# the freeze is not optional. The first form exported this literal and
-# `template_of` answered with `TEMPLATES[version]` ITSELF, so one supported
-# lookup was enough to change every later resolution of that version:
-# `template_of(v)["completion"]["delivers"] = "not-the-reviewed-proposal"`
-# and the next resolve delivered exactly that, with no refusal anywhere. The
-# answer being detached was not the property that mattered; the reviewer's
-# probe went in through the door that was not.
-#
-# TUPLES WERE NOT THE ANSWER EITHER, and that was the mistake in my reasoning.
-# A tuple of DICTS freezes the sequence and nothing in it, so the roles could
-# not be appended to and every one of them could still be rewritten member by
-# member. Immutability has to reach all the way down or it is decoration.
-_AUTHORED = {
-    IMPLEMENTATION_REVIEW: {
-        "version": IMPLEMENTATION_REVIEW,
-        # ONE TERMINAL POLICY, taken from the vocabulary that has one member.
-        # `documents.TERMINAL_POLICIES` is an enum of one because W71830 ruled
-        # that a wedged Job is reported and contained; a template that let a
-        # request choose would be offering a decision nobody has made.
-        "terminal_policy": documents.TERMINAL_POLICIES[0],
-        # THE ONE OVERRIDE AN ORDINARY REQUEST MAY STATE. SCH-1a asks for
-        # "default execution/verification limits with permitted overrides",
-        # and `execution_limits` is exactly that surface -- already owned,
-        # already ranged, already generation-pinned. Nothing else is
-        # permitted: the stage set, the dependency, the terminal policy and
-        # the output contracts are the template's, and a request that could
-        # move them would be the per-Job manifest the owner forbade.
-        "permitted_overrides": ("execution_limits",),
-        "roles": (
-            {"role": "implementation", "kind": "implementation",
-             "depends_on": (), "consumes": (),
-             "produces": (CANDIDATE_OUTPUT,)},
-            # THE DEPENDENCY IS THE TEMPLATE'S, not a request's. SCH-4:
-            # "Dependencies name the stage they constrain", and what
-            # constrains an independent review is the implementation whose
-            # candidate it reads -- so this gate is declared once here and
-            # every resolved Job carries it.
-            {"role": "review", "kind": "review",
-             "depends_on": ("implementation",),
-             "consumes": (CANDIDATE_OUTPUT,),
-             "produces": (review_driver.FINDINGS_OUTPUT,
-                          review_driver.LOGS_OUTPUT)},
-        ),
-        # THE THREE RULES, each member a word an owning module already
-        # decides, so this table reports them rather than deciding them a
-        # second time. REV-1 keeps verification, review, acceptance and
-        # integration separate acts; what a template owes a reader is which
-        # act ends an ordinary Job, which one sends it round again, and what
-        # happens when neither can.
-        "completion": {
-            # `review_driver.VERDICT_OUTCOMES` is ("accepted", "correction",
-            # "held"); `accepted` is the one that hands a producer account on.
-            "outcome": review_driver.VERDICT_OUTCOMES[0],
-            "deciding_role": "review",
-            # Read from exactly one output, because "two outputs offering a
-            # verdict is a reviewer with two answers".
-            "verdict_output": review_driver.FINDINGS_OUTPUT,
-            # REV-4: the delivered product is the reviewed proposal, durably
-            # available rather than silently merged.
-            "delivers": CANDIDATE_OUTPUT,
-        },
-        "correction": {
-            "outcome": review_driver.VERDICT_OUTCOMES[1],
-            # `documents.CORRECTION_ENDINGS` is the closed set that is
-            # deliberately NOT an offer ending: the offer was accepted, the
-            # claim was taken, the worker answered and a reviewer read it.
-            "episode_ending": documents.CORRECTION_ENDINGS[0],
-            # REV-3: routine repairs iterate directly on the same line.
-            # Both roles are attempted again, which is why the ending opens
-            # two successors inside one transaction.
-            "repeats": ("implementation", "review"),
-        },
-        "failure": {
-            "outcome": review_driver.VERDICT_OUTCOMES[2],
-            "terminal_policy": documents.TERMINAL_POLICIES[0],
-            # What an operator reads on a stage this control plane owes
-            # nothing further for.
-            "stage_state": "exceptional",
-            # REC-7's supported repeat, named by the operation that owns it
-            # rather than described. It is a SEPARATE act on a separate
-            # request; naming it here is not performing it.
-            "recovery_operation": fresh_attempt.ADMIT_KIND,
-        },
-    },
-}
-
-# -- the second revision -----------------------------------------------------
-#
-# W371294, owner W371072 E371253. `/2` DIFFERS FROM `/1` IN EXACTLY TWO WAYS:
-# its version, and the development role contract bound to it in
-# `role_contract.TEMPLATE_CONTRACTS`. The stages, the dependency, the consumed
-# result, the produced outputs and all three rules are the same workflow.
-#
-# SO THE BODY IS DERIVED FROM `/1` RATHER THAN RETYPED, and that is the
-# correction rather than a saving. A second literal would let the two
-# revisions' graphs drift apart silently while one descriptor claimed to
-# describe the workflow both run -- and the descriptor is exactly a statement
-# about THIS graph's outputs. `_frozen` below copies every mapping into a
-# fresh one at every depth, so the two entries share no mutable member.
-#
-# WHAT `/2` DOES NOT DO, because the approved carrier change says "keep /1
-# unchanged" and "do not change the configured default implicitly": `/1`'s
-# declaration is byte-for-byte what it was, `DEFAULT_TEMPLATE` still names it,
-# and nothing resolves `/2` unless a request selects it by name. The request
-# schema needs no change for that -- its `template` operand is already text.
-#
-# AND THE DESCRIPTOR IS NOT A MEMBER HERE. `TEMPLATE_MEMBERS` is closed, so a
-# `role_contract` member on this entry would have had to exist on `/1` too,
-# which is the silent reinterpretation of an already admitted Job that the
-# whole admission slice exists to prevent. The binding lives with the
-# descriptor, whose owner is `role_contract`.
-_AUTHORED[IMPLEMENTATION_REVIEW_2] = dict(
-    _AUTHORED[IMPLEMENTATION_REVIEW], version=IMPLEMENTATION_REVIEW_2)
-
-# -- the third revision: the handoff-capable workflow ------------------------
-#
-# W385331. `/3` DIFFERS FROM `/1` AND `/2` IN EXACTLY THREE WAYS: its version,
-# the native-handoff role contract bound to it in
-# `role_contract.TEMPLATE_CONTRACTS`, and the two DECLARED OUTPUTS its roles
-# produce -- `handoff` on the implementation role and `response` on the review
-# role. The stages, the dependency, the consumed result and all three rules are
-# the same workflow.
-#
-# THE OUTPUT LISTS ARE THE ONLY PART RETYPED, and they are retyped from
-# `role_contract`'s own spellings rather than from literals here, so the
-# descriptor and the graph cannot name two different outputs. The assertions at
-# the foot of this module prove that both directions agree.
-#
-# WHAT `/3` DOES NOT DO. `/1` and `/2` are byte-for-byte what they were,
-# `DEFAULT_TEMPLATE` still names `/1`, and nothing resolves `/3` unless a
-# request selects it by name -- which is the same restraint `/2` was added
-# under and for the same reason: a configured default that moved implicitly
-# would reinterpret every bare request.
-#
-# AND THE THREE RULES ARE UNCHANGED, which is the part worth saying out loud.
-# `completion` still ends an ordinary Job on an ACCEPTED technical review of
-# the delivered candidate; `correction` still repeats both roles on a
-# changes-requested verdict. A continuation is NEITHER of those: it is not a
-# completion, so it appears in none of these rules, and it is not a correction,
-# so it spends no correction round. Adding it as a fourth rule here would have
-# made it a verdict outcome, and a reviewer answering a question gives no
-# verdict.
-_AUTHORED[role_contract.HANDOFF_TEMPLATE] = dict(
-    _AUTHORED[IMPLEMENTATION_REVIEW],
-    version=role_contract.HANDOFF_TEMPLATE,
-    roles=(
-        {"role": "implementation", "kind": "implementation",
-         "depends_on": (), "consumes": (),
-         "produces": (CANDIDATE_OUTPUT, role_contract.HANDOFF_OUTPUT)},
-        {"role": "review", "kind": "review",
-         "depends_on": ("implementation",),
-         "consumes": (CANDIDATE_OUTPUT,),
-         "produces": (review_driver.FINDINGS_OUTPUT,
-                      review_driver.LOGS_OUTPUT,
-                      role_contract.RESPONSE_OUTPUT)},
-    ))
-
-# THE HANDOFF-CAPABLE VERSION, named here for the same reason
-# `IMPLEMENTATION_REVIEW_2` is: there is ONE spelling of this string, and it is
-# the descriptor's own.
-IMPLEMENTATION_REVIEW_3 = role_contract.HANDOFF_TEMPLATE
-IMPLEMENTATION_REVIEW_4 = role_contract.PROPOSAL100M_TEMPLATE
-_AUTHORED[IMPLEMENTATION_REVIEW_4] = dict(
-    _AUTHORED[IMPLEMENTATION_REVIEW_3], version=IMPLEMENTATION_REVIEW_4)
-
-DESIGN_CODE = role_contract.DESIGN_TEMPLATE
-_AUTHORED[DESIGN_CODE] = dict(_AUTHORED[IMPLEMENTATION_REVIEW_3], version=DESIGN_CODE)
-DESIGN_CODE_2 = role_contract.DESIGN_TEMPLATE_2
-_AUTHORED[DESIGN_CODE_2] = dict(_AUTHORED[IMPLEMENTATION_REVIEW_3], version=DESIGN_CODE_2,
-    roles=(
-        dict(_AUTHORED[IMPLEMENTATION_REVIEW_3]["roles"][0], role="design", kind="design"),
-        dict(_AUTHORED[IMPLEMENTATION_REVIEW_3]["roles"][1], role="design-review", kind="design-review", depends_on=("design",)),
-        dict(_AUTHORED[IMPLEMENTATION_REVIEW_3]["roles"][0], depends_on=("design-review",)),
-        _AUTHORED[IMPLEMENTATION_REVIEW_3]["roles"][1]))
-
 # WHICH TEMPLATE A BARE REQUEST MEANS WHEN A DEPLOYMENT CONFIGURES NOTHING.
 # It is still RESOLVED and still SHOWN: the saving is typing, not visibility.
 DEFAULT_TEMPLATE = IMPLEMENTATION_REVIEW
-
-# THE REGISTERED VERSIONS' PHASE NAMES (SCH-1b), keyed by version and role.
-# Held beside the frozen table rather than inside it, so no registered
-# declaration's bytes move (SCH-2n). Checked at import with the same rules a
-# declared `phase` meets -- nonblank and distinct within a template -- and
-# asserted to name every role of every registered version.
-#
-# design-code/1 is the legacy one-assignment workflow -- "one implementation
-# assignment producing both design and code" -- so its producing phase is
-# named for what it does. design-code/2's two review phases share the review
-# lane (`stage_roles.assignment_role`), which is exactly why their NAMES are
-# what tell an owner which one is running.
-_ORDINARY_PHASES = {"implementation": "Implementation", "review": "Review"}
-PHASE_NAMES = MappingProxyType({
-    IMPLEMENTATION_REVIEW: MappingProxyType(_ORDINARY_PHASES),
-    IMPLEMENTATION_REVIEW_2: MappingProxyType(_ORDINARY_PHASES),
-    IMPLEMENTATION_REVIEW_3: MappingProxyType(_ORDINARY_PHASES),
-    IMPLEMENTATION_REVIEW_4: MappingProxyType(_ORDINARY_PHASES),
-    DESIGN_CODE: MappingProxyType({"implementation": "Design and code",
-                                   "review": "Review"}),
-    DESIGN_CODE_2: MappingProxyType({"design": "Design",
-                                     "design-review": "Design review",
-                                     "implementation": "Code implementation",
-                                     "review": "Code review"})})
-del _ORDINARY_PHASES
 
 # -- the request -------------------------------------------------------------
 
@@ -492,6 +296,27 @@ def _entries(value, what):
     return list(value)
 
 
+def _phase_name(phase, version, owner, taken):
+    """SCH-1b's ONE check of a display name, for a declaration's role and a template file's stage alike: text,
+    nonblank, at most `PHASE_NAME_LIMIT` characters and unique in its template. `owner` says who carries it ("role
+    'review'"); `taken` maps each name already used to its owner and gains this one."""
+    # BLANK FIRST, the empty string included: `boundaries.text` would refuse "" without SCH-1b's remedy.
+    if type(phase) is str and not phase.strip():
+        _refuse(f"template {name_value(version)}'s {owner} names a blank phase; the phase name is what every status "
+                f"surface shows for this stage, so give it a nonblank display name (for example 'Design review')")
+    phase = boundaries.text(phase, f"template {version}'s {owner}'s phase name")
+    if len(phase) > PHASE_NAME_LIMIT:
+        _refuse(f"template {name_value(version)}'s {owner} names a {len(phase)}-character phase; a phase name is a "
+                f"short label every status surface shows, so shorten it to at most {PHASE_NAME_LIMIT} characters (for "
+                f"example 'Design review')")
+    if phase in taken:
+        _refuse(f"template {name_value(version)} names the phase {name_value(phase)} on both its {taken[phase]} and "
+                f"{owner}; two phases may share a worker role or provider but never a name, so give each phase its "
+                f"own display name (for example 'Design review' and 'Code review')")
+    taken[phase] = owner
+    return phase
+
+
 def check_template(definition):
     """One table entry, held to the shape every resolution depends on.
 
@@ -565,29 +390,7 @@ def check_template(definition):
                     f"what every status surface shows for this stage, so give "
                     f"the role a `phase` display name (for example "
                     f"'Design review')")
-        phase = boundaries.text(phase, f"template {version}'s role {name}'s "
-                                       f"phase name")
-        if not phase.strip():
-            _refuse(f"template {name_value(version)}'s role "
-                    f"{name_value(name)} names a blank phase; the phase name "
-                    f"is what every status surface shows for this stage, so "
-                    f"give it a nonblank display name (for example "
-                    f"'Design review')")
-        if len(phase) > PHASE_NAME_LIMIT:
-            _refuse(f"template {name_value(version)}'s role "
-                    f"{name_value(name)} names a {len(phase)}-character "
-                    f"phase; a phase name is a short label every status "
-                    f"surface shows, so shorten it to at most "
-                    f"{PHASE_NAME_LIMIT} characters (for example "
-                    f"'Design review')")
-        if phase in phases:
-            _refuse(f"template {name_value(version)} names the phase "
-                    f"{name_value(phase)} on both its {name_value(phases[phase])} "
-                    f"and {name_value(name)} roles; two phases may share a "
-                    f"worker role or provider but never a name, so give each "
-                    f"phase its own display name (for example 'Design review' "
-                    f"and 'Code review')")
-        phases[phase] = name
+        _phase_name(phase, version, f"role {name_value(name)}", phases)
         for member in ("depends_on", "consumes", "produces"):
             role[member] = _entries(
                 role[member], f"template {version}'s role {name}'s {member}")
@@ -671,6 +474,452 @@ def _frozen(value):
     return value
 
 
+# 07U (owner ruling 2026-12-19): an operator names a template by its short name (`--template
+# implementation-review/4`); the exact version is this prefix plus that name. An exact version is taken as is.
+TEMPLATE_PREFIX = "baton.v12.job-template."
+
+
+def version_named(name, also=()):
+    """The exact version an operator's `--template` names: its short name completed, else the words as given (an
+    unknown one is refused by `template_of` in its own words). `also`: versions beyond `TEMPLATES` a caller composes
+    for (080: the publication worker's recovery template)."""
+    return TEMPLATE_PREFIX + name if type(name) is str and TEMPLATE_PREFIX + name in (*TEMPLATES, *also) else name
+
+
+def short_name(version):
+    """The name an operator types for `version` (`implementation-review/4`)."""
+    return version[len(TEMPLATE_PREFIX):] if version.startswith(TEMPLATE_PREFIX) else version
+
+
+def _detached(value):
+    if type(value) is MappingProxyType or type(value) is dict:
+        return {name: _detached(member) for name, member in value.items()}
+    if type(value) in (tuple, list):
+        return [_detached(one) for one in value]
+    return value
+
+
+# -- 084A1 / DESIGN SCH-1c: templates are files ---------------------------------
+#
+# A TEMPLATE IS A FILE a team writes and installs (`template add FILE --instance I`), and the six built-ins ship as
+# files of the same format beside this module. ONE VALIDATOR, `check_file`, reads every one of them: the built-ins at
+# import, `template check` and `template add`, and (later Jobs) every creation naming a template. A file names each
+# stage's id (its stage key), display name, role (the team's word: any slug, no reserved word; it chooses no worker),
+# kind (`produce` or `review`, the two behaviours Baton implements), dependencies, consumed outputs and the outputs the
+# stage itself writes, in Baton's order; optionally its `tier` and `provider` (084B2a, owner rulings 2026-12-20/21: a
+# worker is a provider account and serves any stage, so a file names no worker), an owner approval after it, frozen
+# instructions and resource limits. Completion, correction and failure are derived from the kinds, never written.
+#
+# WHAT THIS SLICE CHANGES AND WHAT IT DOES NOT. The registered declarations below (`TEMPLATES`) are DERIVED from the
+# built-in files and are byte-identical to the former hand-written table (the pinned digests in
+# test_proposal_output_limit and test_design_approval), so every existing Job and Run reads exactly as before, schema
+# 19 included. Installed team templates are validated and listed here; no creation resolves one yet.
+FILE_SCHEMA = "baton.v12.job-template/1"
+FILE_MEMBERS = ("schema", "template", "stages")
+STAGE_MEMBERS = ("id", "name", "role", "kind", "depends_on", "consumes", "produces")
+STAGE_OPTIONAL = ("tier", "provider", "approval", "instructions", "resource_limits")
+DECLARATION_MEMBERS = ("output",)
+DECLARATION_OPTIONAL = ("max_bytes",)
+KINDS = ("produce", "review")
+PRODUCE, REVIEW = KINDS
+APPROVALS = ("owner",)
+MAX_FILE_BYTES = 65536
+MAX_FILE_STAGES = 8
+MAX_INSTRUCTIONS_BYTES = 4096
+NAME_MINIMUM = 2
+_VERSIONED = re.compile("(" + _SLUG.pattern.removesuffix(r"\Z") + r")/([1-9][0-9]*)\Z")
+BUILTIN_DIRECTORY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates")
+BUILTIN_FILES = ("implementation-review-1.json", "implementation-review-2.json", "implementation-review-3.json",
+                 "implementation-review-4.json", "design-code-1.json", "design-code-2.json")
+# Where `template add` installs a team's file, immutable, inside its instance.
+INSTALLED_DIRECTORY = os.path.join("config", "templates")
+_ORDER = ", ".join(role_contract.OUTPUT_ORDER)
+
+
+def file_name(name):
+    """The file one `NAME/N` is kept in: `NAME-N.json` (the built-ins' and an instance's spelling)."""
+    return name.replace("/", "-") + ".json"
+
+
+def file_of_bytes(payload, *, what="a job template file"):
+    """One template file's JSON document, from at most `MAX_FILE_BYTES` of UTF-8, duplicate keys refused (the one
+    strict reader, `role_contract.document_of_bytes`)."""
+    return role_contract.document_of_bytes(payload, MAX_FILE_BYTES, what=what)
+
+
+def _slug(value, what, *, minimum=1):
+    if not is_slug(value, minimum):
+        _refuse(f"{what} is a slug of {minimum}-{SLUG_LIMIT} lowercase letters, digits and single hyphens (for "
+                f"example 'design-review'); this is {name_value(value)}. Rename it")
+    return value
+
+
+def versioned(value, what):
+    """`NAME/N` -> (NAME, N), or a refusal naming the spelling."""
+    held = _VERSIONED.match(value) if type(value) is str else None
+    if held is None or not NAME_MINIMUM <= len(held.group(1)) <= SLUG_LIMIT:
+        _refuse(f"{what} is NAME/N -- NAME a slug of {NAME_MINIMUM}-{SLUG_LIMIT} lowercase letters, digits and single "
+                f"hyphens, N a positive integer (for example 'drift-staged/1'); this is {name_value(value)}. "
+                f"Write it that way")
+    return held.group(1), int(held.group(2))
+
+
+def _list(value, what):
+    if type(value) is not list:
+        _refuse(f"{what} is a JSON list; this is {name_value(value)}. Write it as [...]")
+    return value
+
+
+def _declarations(value, where):
+    """A stage's `produces`, the outputs it writes: [[output, max_bytes], ...] in Baton's order, each name once,
+    max_bytes defaulted."""
+    held = []
+    for one in _list(value, f"{where}'s produces"):
+        entry = boundaries.document(one, f"an entry of {where}'s produces", required=DECLARATION_MEMBERS,
+                                    optional=DECLARATION_OPTIONAL)
+        output = entry["output"]
+        if output not in role_contract.OUTPUT_ORDER:
+            _refuse(f"{where} produces {name_value(output)}, which is not one of Baton's outputs ({_ORDER}). "
+                    f"Use those names")
+        size = entry.get("max_bytes", role_contract.MAX_OUTPUT_BYTES)
+        if type(size) is not int or not 1 <= size <= role_contract.MAX_DECLARED_BYTES:
+            _refuse(f"{where}'s {output} max_bytes is an integer from 1 to {role_contract.MAX_DECLARED_BYTES} "
+                    f"(100 MiB); this is {name_value(size)}. Set it in that range, or omit it for "
+                    f"{role_contract.MAX_OUTPUT_BYTES} (1 MiB)")
+        if output in _output_names(held):
+            _refuse(f"{where} produces {name_value(output)} twice. Declare each output once")
+        held.append([output, size])
+    names = _output_names(held)
+    if names != [name for name in role_contract.OUTPUT_ORDER if name in names]:
+        _refuse(f"{where}'s produces lists {', '.join(names)}, out of Baton's order. Reorder it as "
+                f"{', '.join(name for name in role_contract.OUTPUT_ORDER if name in names)} (the order is "
+                f"{_ORDER})")
+    return held
+
+
+def _output_names(declarations):
+    """The output names of normalized [[output, max_bytes], ...] declarations, in their order."""
+    return [name for name, _ in declarations]
+
+
+def written_outputs(stage):
+    """The outputs a checked file stage WRITES, in Baton's order: its `produces` names -- what a later stage may
+    consume and what its derived declaration produces."""
+    return tuple(_output_names(stage["produces"]))
+
+
+def stage_tier(value, where):
+    """THE ONE CHECK of a stage's `tier` (a template file's stage and a frozen record alike): a non-negative integer,
+    or a refusal naming the fix."""
+    if type(value) is not int or value < 0:
+        _refuse(f"{where}'s tier is a non-negative integer (for example 2); this is {name_value(value)}. Write a "
+                f"tier number, or remove it to run at the Job's default tier")
+    return value
+
+
+def stage_provider(value, where):
+    """THE ONE CHECK of a stage's `provider` (a template file's stage and a frozen record alike): any slug; nothing
+    lists providers, so a further provider needs only its adapter."""
+    return _slug(value, f"{where}'s provider")
+
+
+def run_outputs(held):
+    """THE RUN'S OUTPUT DECLARATION for a checked file: the union of its stages' outputs, in Baton's order, each at the
+    largest max_bytes a stage declares for it (each stage's own cap travels with its stage). For every built-in it is
+    the former declaration, its role contract's outputs and caps (asserted at import)."""
+    caps = {}
+    for stage in held["stages"]:
+        for name, size in stage["produces"]:
+            caps[name] = max(size, caps.get(name, 0))
+    return [[name, caps[name]] for name in role_contract.OUTPUT_ORDER if name in caps]
+
+
+def reserved_name(name):
+    """Is NAME a built-in template's name, which no installed template may take (`installable`, `template check`)?"""
+    return name in {one["name"] for one in BUILTINS.values()}
+
+
+def _stage(value, index, earlier, names, template):
+    what = f"template {template}"
+    where = f"{what}'s stage {index + 1}"
+    taken = boundaries.document(value, where, required=STAGE_MEMBERS, optional=STAGE_OPTIONAL)
+    key = _slug(taken["id"], f"{where}'s id")
+    where = f"{what}'s stage {name_value(key)}"
+    if key in earlier:
+        _refuse(f"{what} has two stages with the id {name_value(key)}. Give each stage its own id")
+    name = _phase_name(taken["name"], template, f"stage {name_value(key)}", names)
+    role = _slug(taken["role"], f"{where}'s role")
+    if taken["kind"] not in KINDS:
+        _refuse(f"{where}'s kind is one of {', '.join(KINDS)} (a worker changes files, or judges a candidate); "
+                f"this is {name_value(taken['kind'])}. Use one of them")
+    depends = _list(taken["depends_on"], f"{where}'s depends_on")
+    for one in depends:
+        if type(one) is not str:
+            _refuse(f"{where}'s depends_on lists stage ids; {name_value(one)} is not one. Write the id of an earlier "
+                    f"stage as a string")
+        if one == key:
+            _refuse(f"{where} depends on itself. Remove {name_value(key)} from its depends_on")
+        if one not in earlier:
+            _refuse(f"{where} depends on {name_value(one)}, which is no earlier stage. Name an earlier stage's id, "
+                    f"and list stages in the order they run")
+    if len(set(depends)) != len(depends):
+        _refuse(f"{where} names a dependency twice. Name each once")
+    consumes = _list(taken["consumes"], f"{where}'s consumes")
+    for one in consumes:
+        # What a dependency makes available is what it writes, and each kind writes only its own outputs.
+        if not any(one in written_outputs(earlier[up]) for up in depends):
+            _refuse(f"{where} consumes {name_value(one)}, which no stage it depends on writes (a produce stage writes "
+                    f"{', '.join(role_contract.KIND_OUTPUTS['produce'])}; a review "
+                    f"{', '.join(role_contract.KIND_OUTPUTS['review'])}). Depend on the stage that writes it, or "
+                    f"remove it from consumes")
+    if len(set(consumes)) != len(consumes):
+        _refuse(f"{where} consumes an output twice. Name each once")
+    produces = _declarations(taken["produces"], where)
+    kind = taken["kind"]
+    written = _output_names(produces)
+    foreign = [one for one in written if one not in role_contract.KIND_OUTPUTS[kind]]
+    if foreign:
+        _refuse(f"{where} is a {kind} stage and produces {', '.join(foreign)}, which another kind writes (a produce "
+                f"stage writes {', '.join(role_contract.KIND_OUTPUTS['produce'])}; a review "
+                f"{', '.join(role_contract.KIND_OUTPUTS['review'])}). Remove {', '.join(foreign)} from its produces")
+    owed = [one for one in role_contract.KIND_OWES[kind] if one not in written]
+    if owed:
+        _refuse(f"{where} is a {kind} stage and does not produce {', '.join(owed)}, which that kind writes. Add "
+                f"{', '.join(owed)} to its produces")
+    held = {"id": key, "name": name, "role": role, "kind": kind, "depends_on": list(depends),
+            "consumes": list(consumes), "produces": produces}
+    # 084B2a (owner rulings 2026-12-20/21): THE STAGE'S OWN TIER AND PROVIDER, each optional. A tier is any
+    # non-negative integer (what it means is the instance's tier map, read up front with an instance); a provider is
+    # any slug -- nothing here lists providers, so a further provider needs only its adapter.
+    if "tier" in taken:
+        held["tier"] = stage_tier(taken["tier"], where)
+    if "provider" in taken:
+        held["provider"] = stage_provider(taken["provider"], where)
+    if "approval" in taken:
+        if taken["approval"] not in APPROVALS:
+            _refuse(f"{where}'s approval is {', '.join(name_value(one) for one in APPROVALS)}, or omitted; this is "
+                    f"{name_value(taken['approval'])}. Write \"approval\": \"owner\" or remove it")
+        held["approval"] = taken["approval"]
+    if "instructions" in taken:
+        text = taken["instructions"]
+        if type(text) is not str or not text.strip() or len(text.encode("utf-8")) > MAX_INSTRUCTIONS_BYTES:
+            _refuse(f"{where}'s instructions are nonblank text of at most {MAX_INSTRUCTIONS_BYTES} UTF-8 bytes. "
+                    f"Shorten them, or remove the member")
+        held["instructions"] = text
+    if "resource_limits" in taken:
+        from .worker_resources import caps
+        caps(taken["resource_limits"], partial=True)
+        held["resource_limits"] = taken["resource_limits"]
+    return held
+
+
+def _shape(document, what):
+    """Every rule of a template file that needs nothing outside it (DESIGN SCH-1c, Validation)."""
+    # A FRACTIONAL TIER (`2.5`) is refused as a tier, naming the fix, before the JSON owner refuses it as a float.
+    stages = document.get("stages") if type(document) is dict else None
+    for index, one in enumerate(stages if type(stages) is list else ()):
+        if type(one) is dict and type(one.get("tier")) is float:
+            key = one.get("id")
+            stage_tier(one["tier"], f"template {document.get('template')}'s stage "
+                                    f"{name_value(key) if type(key) is str else index + 1}")
+    taken = boundaries.document(own(document, what=what), what, required=FILE_MEMBERS)
+    if taken["schema"] != FILE_SCHEMA:
+        _refuse(f"{what} is {name_value(FILE_SCHEMA)}; this says {name_value(taken['schema'])}. Set \"schema\" "
+                f"to {name_value(FILE_SCHEMA)}")
+    template = taken["template"]
+    name, number = versioned(template, f"{what}'s template")
+    what = f"template {template}"
+    stages = _list(taken["stages"], f"{what}'s stages")
+    if not 1 <= len(stages) <= MAX_FILE_STAGES:
+        _refuse(f"{what} has {len(stages)} stages and a template has 1-{MAX_FILE_STAGES}. Split or merge stages")
+    held, names = {}, {}
+    for index, one in enumerate(stages):
+        stage = _stage(one, index, held, names, template)
+        held[stage["id"]] = stage
+    order = list(held.values())
+    # SERIAL: stages run one at a time, so each stage must (transitively) follow the one listed before it.
+    ancestors = {}
+    for stage in order:
+        ancestors[stage["id"]] = set(stage["depends_on"]).union(*(ancestors[up] for up in stage["depends_on"]))
+    for before, stage in zip(order, order[1:]):
+        if before["id"] not in ancestors[stage["id"]]:
+            _refuse(f"{what}'s stage {name_value(stage['id'])} does not depend on {name_value(before['id'])}, so the "
+                    f"two could run at once, and stages run one at a time. Add {name_value(before['id'])} to its "
+                    f"depends_on")
+    # EACH REVIEW JUDGES EXACTLY ONE PRODUCER'S CANDIDATE, and a producer has at most one review (S2 is later).
+    reviewed = {}
+    for stage in order:
+        if stage["kind"] != "review":
+            continue
+        producers = [up for up in stage["depends_on"] if held[up]["kind"] == "produce"]
+        if role_contract.CANDIDATE_OUTPUT not in stage["consumes"] or len(producers) != 1:
+            _refuse(f"{what}'s review stage {name_value(stage['id'])} must consume "
+                    f"{name_value(role_contract.CANDIDATE_OUTPUT)} from exactly one producer it depends on; it "
+                    f"depends on {len(producers)} producer(s) and consumes {', '.join(stage['consumes']) or 'nothing'}. "
+                    f"Name the one producing stage it judges in depends_on and {name_value(role_contract.CANDIDATE_OUTPUT)} "
+                    f"in consumes")
+        if producers[0] in reviewed:
+            _refuse(f"{what}'s producer {name_value(producers[0])} has two reviews, {name_value(reviewed[producers[0]])} "
+                    f"and {name_value(stage['id'])}; several reviews of one producer are a later slice (S2). Keep one "
+                    f"review per producer")
+        reviewed[producers[0]] = stage["id"]
+    producers = [stage for stage in order if stage["kind"] == "produce"]
+    last = order[-1]
+    if not producers or last["kind"] != "review" or reviewed.get(producers[-1]["id"]) != last["id"]:
+        _refuse(f"{what}'s last stage {name_value(last['id'])} is not the delivery review. The last stage is the review "
+                f"of the last producer{' (' + name_value(producers[-1]['id']) + ')' if producers else ''}, so every "
+                f"other stage finishes before it: end the template with that review")
+    approvals = [stage["id"] for stage in order if "approval" in stage]
+    if len(approvals) > 1:
+        _refuse(f"{what} asks for owner approval after {', '.join(name_value(one) for one in approvals)}; a template "
+                f"has at most one approval. Keep one")
+    if approvals and approvals[0] == last["id"]:
+        _refuse(f"{what} asks for owner approval after its last stage {name_value(last['id'])}; delivery is the owner's "
+                f"integration already. Move the approval to an earlier stage, or remove it")
+    # THE PAIRED OUTPUTS: a template's producers write `handoff` exactly when its reviews write `response`.
+    handoff, response = role_contract.PAIRED_OUTPUTS
+    paired = {stage["id"]: (handoff if stage["kind"] == PRODUCE else response) in written_outputs(stage)
+              for stage in order}
+    if len(set(paired.values())) != 1:
+        without = [key for key, has in paired.items() if not has]
+        _refuse(f"{what}'s producers write {name_value(handoff)} exactly when its reviews write {name_value(response)}, "
+                f"and {', '.join(name_value(one) for one in without)} do(es) not. Add {name_value(handoff)} to every "
+                f"producer's and {name_value(response)} to every review's produces, or remove both everywhere")
+    # 084L2 (owner Round 13 decision 1): a delivery review on a producer's provider is the Run's question, not the
+    # file's -- another provider is preferred, and required only under `--provider-diversity required`, which the
+    # binding sets (`cost_tier.binding_sets`) refuse up front when no set meets it.
+    return {"template": template, "version": TEMPLATE_PREFIX + template, "name": name, "number": number,
+            "digest": digest(taken), "stages": order}
+
+
+def check_file(document, *, what="a job template file"):
+    """ONE template file, checked by every rule that needs nothing outside it (DESIGN SCH-1c), or a refusal naming the
+    fix. Answers the normalized file: its `template`, exact `version`, `name`, `number`, `digest` (of its canonical
+    JSON) and `stages` (each `produces` an [[output, max_bytes], ...] list, and `tier`/`provider` when stated)."""
+    return _shape(document, what)
+
+
+def installable(held, installed):
+    """`template add`'s identity rule: a built-in's name is refused; an installed `NAME/N` with the same digest is
+    `True` (a no-op), with another digest refused naming the next free version after N; else `False` (install it)."""
+    if reserved_name(held["name"]):
+        _refuse(f"{held['name']} is a built-in template name. Name your template something of your own (for example "
+                f"'team-{held['name']}/1')")
+    same = installed.get(held["template"])
+    if same is None:
+        return False
+    if same["digest"] == held["digest"]:
+        return True
+    # THE NEXT FREE VERSION AFTER THIS ONE: `/1` conflicting with `/2` free names `/2`, whatever later ones exist.
+    following = held["number"] + 1
+    while held["name"] + "/" + str(following) in installed:
+        following += 1
+    _refuse(f"{held['template']} is installed with other content ({same['digest']}); an installed template never "
+            f"changes. Set \"template\" to {name_value(held['name'] + '/' + str(following))} and add it again")
+
+
+def installed_templates(destination):
+    """`NAME/N` -> the checked template (with its `path`) of every file installed under `<destination>/config/
+    templates/`, each checked as `template add` checked it (a file not named for its template refuses)."""
+    place = os.path.join(str(destination), INSTALLED_DIRECTORY)
+    try:
+        names = sorted(os.listdir(place))
+    except FileNotFoundError:
+        return {}
+    held = {}
+    for one in names:
+        if one.startswith("."):
+            continue
+        path = os.path.join(place, one)
+        with open(path, "rb") as reading:
+            payload = reading.read(MAX_FILE_BYTES + 1)
+        checked = check_file(file_of_bytes(payload, what=f"the installed template file {path}"),
+                             what=f"the installed template file {path}")
+        if file_name(checked["template"]) != one:
+            _refuse(f"{path} holds {checked['template']}, not the template its name says. Move it out of {place}")
+        held[checked["template"]] = dict(checked, path=path)
+    return held
+
+
+def builtin_bytes(name):
+    """The packaged file of built-in `NAME/N`, exactly as shipped."""
+    with open(os.path.join(BUILTIN_DIRECTORY, file_name(name)), "rb") as reading:
+        return reading.read(MAX_FILE_BYTES + 1)
+
+
+def _declaration(held):
+    """A built-in file as the frozen declaration `resolve` and every reader already read: its stages as roles keyed
+    by stage id (a built-in's stage ids are today's kind words, so no stage id moves), each producing its own kind's
+    outputs (`role_contract.KIND_OUTPUTS`), and the three rules derived from the kinds -- completion on the delivery
+    review, correction repeating the last producer and that review, failure held."""
+    order = held["stages"]
+    last = order[-1]
+    producer = [one for one in order if one["kind"] == "produce"][-1]
+    roles = []
+    for one in order:
+        role = {"role": one["id"], "kind": one["id"], "depends_on": tuple(one["depends_on"]),
+                "consumes": tuple(one["consumes"]),
+                "produces": written_outputs(one)}
+        if "resource_limits" in one:
+            role["resource_limits"] = dict(one["resource_limits"])
+        roles.append(role)
+    return {
+        "version": held["version"],
+        # ONE TERMINAL POLICY, from the vocabulary that has one member (W71830: a wedged Job is reported and
+        # contained), and THE ONE OVERRIDE an ordinary request may state, `execution_limits` (SCH-1a).
+        "terminal_policy": documents.TERMINAL_POLICIES[0],
+        "permitted_overrides": ("execution_limits",),
+        "roles": tuple(roles),
+        # REV-1/REV-4: the delivery review's accepted verdict, read from its one findings output, delivers the
+        # reviewed candidate.
+        "completion": {"outcome": review_driver.VERDICT_OUTCOMES[0], "deciding_role": last["id"],
+                       "verdict_output": review_driver.FINDINGS_OUTPUT, "delivers": CANDIDATE_OUTPUT},
+        # REV-3: routine repairs iterate on the same line, the producer and then its review.
+        "correction": {"outcome": review_driver.VERDICT_OUTCOMES[1],
+                       "episode_ending": documents.CORRECTION_ENDINGS[0], "repeats": (producer["id"], last["id"])},
+        # REC-7's supported repeat, named by its owning operation; naming it is not performing it.
+        "failure": {"outcome": review_driver.VERDICT_OUTCOMES[2], "terminal_policy": documents.TERMINAL_POLICIES[0],
+                    "stage_state": "exceptional", "recovery_operation": fresh_attempt.ADMIT_KIND},
+    }
+
+
+# THE BUILT-INS, read and checked at import: a file the validator refuses fails the build where it ships.
+BUILTINS = {}
+for _file in BUILTIN_FILES:
+    with open(os.path.join(BUILTIN_DIRECTORY, _file), "rb") as _reading:
+        _held = check_file(file_of_bytes(_reading.read(MAX_FILE_BYTES + 1), what=f"the built-in template {_file}"),
+                           what=f"the built-in template {_file}")
+    assert file_name(_held["template"]) == _file, _file
+    BUILTINS[_held["template"]] = _held
+BUILTINS = _frozen(BUILTINS)
+del _file, _reading, _held
+
+# THE ONE BRIDGE, until 084E and 084A2. design-code/1's file is its approved target -- two explicit producer/
+# reviewer pairs on the implementation and review roles, named Design, Design review, Implementation and Review (owner
+# O4). Its Runs still continue the approved design inside one implementation assignment (`design_approval`,
+# `episodes._stored_pair(design=True)`), and its workers' role contract has the two roles. So until the approval is a
+# field (084E) and the lanes come from the file (084A2), a design-code/1 Run keeps its former declaration --
+# implementation-review/3's graph under its own version -- and its former names, and nothing admitted, installed or
+# pinned moves. The golden test lists this as the file's one intended difference.
+_RUNTIME_BRIDGE = {DESIGN_CODE: (IMPLEMENTATION_REVIEW_3, {"implementation": "Design and code", "review": "Review"})}
+
+_AUTHORED = {}
+_NAMES = {}
+for _held in BUILTINS.values():
+    _source, _named = _RUNTIME_BRIDGE.get(_held["version"], (None, None))
+    if _source is None:
+        _AUTHORED[_held["version"]] = _declaration(_held)
+        _NAMES[_held["version"]] = {one["id"]: one["name"] for one in _held["stages"]}
+    else:
+        _AUTHORED[_held["version"]] = dict(_declaration(BUILTINS[short_name(_source)]), version=_held["version"])
+        _NAMES[_held["version"]] = _named
+del _held, _source, _named
+
+# THE REGISTERED VERSIONS' PHASE NAMES (SCH-1b), keyed by version and role: each built-in file's stage names. Held
+# beside the frozen table rather than inside it, so no registered declaration's bytes move (SCH-2n).
+PHASE_NAMES = MappingProxyType({version: MappingProxyType(names) for version, names in _NAMES.items()})
+del _NAMES
+
 TEMPLATES = _frozen(_AUTHORED)
 # THE AUTHORED DICTIONARIES BECOME UNREACHABLE BY NAME. `_frozen` copied every
 # mapping into a fresh one, so after this statement no name in this module
@@ -742,6 +991,18 @@ for _version in role_contract.TEMPLATE_CONTRACTS:
             _role["consumes"]), _role
 del _version, _contract, _declared, _produced, _role, _named
 
+# 084A1/084B2a: EACH BUILT-IN FILE'S RUN OUTPUT DECLARATION (the union of what its stages write) IS THE FORMER ONE --
+# names, order and caps equal to its bound role contract's outputs (or, for `/1`, which is bound to none, the legacy
+# one-output-each declaration at the legacy cap) -- and each file role is one of the contract's roles.
+for _held in BUILTINS.values():
+    _caps = role_contract.declared_caps(_held["version"]) or [
+        [one, role_contract.MAX_OUTPUT_BYTES] for one in role_contract.OUTPUT_ORDER[:3]]
+    _contract = role_contract.contract_for(_held["version"])
+    assert _detached(run_outputs(_held)) == _caps, _held["template"]
+    for _each in _held["stages"]:
+        assert _contract is None or _each["role"] in {one["role"] for one in _contract["roles"]}, _each
+del _held, _caps, _contract, _each
+
 
 def template_of(version):
     """One template this build carries, selected by its exact version.
@@ -768,23 +1029,6 @@ def template_of(version):
                 f"resolving the nearest one would run a Job under stages, "
                 f"gates and rules nobody selected")
     return TEMPLATES[version]
-
-
-# 07U (owner ruling 2026-12-19): an operator names a template by its short name (`--template
-# implementation-review/4`); the exact version is this prefix plus that name. An exact version is taken as is.
-TEMPLATE_PREFIX = "baton.v12.job-template."
-
-
-def version_named(name, also=()):
-    """The exact version an operator's `--template` names: its short name completed, else the words as given (an
-    unknown one is refused by `template_of` in its own words). `also`: versions beyond `TEMPLATES` a caller composes
-    for (080: the publication worker's recovery template)."""
-    return TEMPLATE_PREFIX + name if type(name) is str and TEMPLATE_PREFIX + name in (*TEMPLATES, *also) else name
-
-
-def short_name(version):
-    """The name an operator types for `version` (`implementation-review/4`)."""
-    return version[len(TEMPLATE_PREFIX):] if version.startswith(TEMPLATE_PREFIX) else version
 
 
 def schedule_words(job, selector="<instance>", *, source_commit="<commit>", run_id=None):
@@ -839,14 +1083,6 @@ def template_document(version):
     at a template.
     """
     return _detached(template_of(version))
-
-
-def _detached(value):
-    if type(value) is MappingProxyType or type(value) is dict:
-        return {name: _detached(member) for name, member in value.items()}
-    if type(value) in (tuple, list):
-        return [_detached(one) for one in value]
-    return value
 
 
 def submission_id_for(job_id):
@@ -1250,13 +1486,16 @@ def _stages(definition, task, profiles):
     owes, which gates them and which worker profile each one requests is what
     selecting a template MEANS.
     """
+    from . import stage_roles
     job_id = task["job_id"]
-    kinds = {role["role"]: role["kind"] for role in definition["roles"]}
+    frozen = stage_roles.template_stages(definition["version"])
     held = []
-    for role in definition["roles"]:
+    for role, record in zip(definition["roles"], frozen):
         kind = role["kind"]
-        from .stage_roles import assignment_role
-        profile_kind = assignment_role(kind)
+        # THE DEPLOYMENT'S PROFILES ARE KEYED BY THE ROLE ITS WORKERS WERE COMPOSED FOR (`creation_ports`), so the
+        # profile is still read by the stage's role -- today's answer. 084T/084B1b replace the per-role profiles when
+        # workers lose their role; the worker LANE is `stage_roles.lane`, from the kind.
+        profile_kind = record["role"]
         if profile_kind not in profiles:
             _refuse(f"template {name_value(definition['version'])} carries a "
                     f"{kind} stage and this deployment configures no {kind} "
@@ -1279,10 +1518,14 @@ def _stages(definition, task, profiles):
             "work_id": task["work_id"],
             "profile_name": profile["profile_name"],
             "profile_digest": profile["profile_digest"],
-            "depends_on": [{"job_id": job_id, "kind": kinds[one]}
-                           for one in role["depends_on"]],
+            # THE GATES ARE THE RECORD'S DEPENDENCIES (084A2): one translation of a declaration's dependencies to
+            # stage keys, `stage_roles.template_stages`, and every stage key is the store's `kind`.
+            "depends_on": [{"job_id": job_id, "kind": one} for one in record["depends_on"]],
             "consumes": list(role["consumes"]),
             "produces": list(role["produces"]),
+            # 084A2: THE FROZEN STAGE RECORD (`stage_roles`) -- key, name, role, kind, dependencies and any tier,
+            # provider, approval and instructions -- so the resolution itself states what each stage is. Optional on read (`owned_resolution`).
+            "stage": stage_roles.resolved(record),
         })
     return held
 
@@ -1317,7 +1560,9 @@ def _submission(definition, task, source, scope, stages, overrides,
                          "profile_name": stage["profile_name"],
                          "profile_digest": stage["profile_digest"],
                          "depends_on": [dict(gate)
-                                        for gate in stage["depends_on"]]}
+                                        for gate in stage["depends_on"]],
+                         # 084A2: the submitted stage carries the same frozen record its resolved stage does.
+                         "stage": dict(stage["stage"])}
                         for stage in stages]}
     # New resolutions materialize per-phase resource caps into /2 limits.
     # Historical /1 submissions still read and replay without rewriting.
@@ -1466,15 +1711,18 @@ def owned_resolution(resolution):
     if len(stages) > documents.MAX_STAGES:
         _refuse(f"a resolution carries {len(stages)} stages and a Job admits "
                 f"{documents.MAX_STAGES}")
+    from . import stage_roles
     for one in stages:
         # `phase` IS OPTIONAL HERE AND ONLY HERE: every resolution this build
         # composes carries it, and a resolution saved before phase names
         # existed is still owned, admitted and read honestly without one --
         # the observation surfaces label such a stage role-derived instead.
         stage = boundaries.document(one, "a resolved stage",
-                                    required=RESOLVED_STAGE_MEMBERS, optional=("phase", "eligible_profiles", "provider_diversity", "resource_bounds"))
+                                    required=RESOLVED_STAGE_MEMBERS, optional=("phase", "stage", "eligible_profiles", "provider_diversity", "resource_bounds"))
         if "phase" in stage:
             boundaries.text(stage["phase"], "a resolved stage's phase name")
+        if "stage" in stage:
+            stage_roles.owned_record(stage["stage"], "a resolved stage's frozen record")
         if stage["kind"] not in documents.STAGE_KINDS:
             _refuse(f"a resolved stage's kind is one of "
                     f"{', '.join(documents.STAGE_KINDS)}; this is "
@@ -1516,7 +1764,15 @@ def owned_resolution(resolution):
     # rather than at the end, so a malformed document member refuses as the
     # submission it claims to be instead of surviving until something tried
     # to read it.
-    documents.owned_submission(taken["submission"])
+    submission = documents.owned_submission(taken["submission"])
+    # 084A2: EVERY STAGE CARRIES ITS FROZEN RECORD OR NONE DOES, in the resolved stages and in the submitted ones
+    # alike. None is a resolution saved before records existed; some, or one copy without the other, is an
+    # incomplete one, refused rather than read as partly legacy.
+    resolved_records = stage_roles.carried(stages, "a resolution's stages") is not None
+    submitted = [one for entry in submission["jobs"] for one in entry["stages"]]
+    if (stage_roles.carried(submitted, "a resolution's submitted stages") is not None) != resolved_records:
+        _refuse("a resolution's resolved and submitted stages both carry their frozen stage records, or (saved before "
+                "084A2) neither does; this one carries them in one copy only. Re-resolve the request")
     return taken
 
 
@@ -1626,7 +1882,8 @@ def submission_for_admission(resolution, *, generation=None):
 
 
 def _phases_as_saved(expected, saved):
-    """The re-derivation, without the phase names a SAVED stage never had.
+    """The re-derivation, without the phase names (and, 084A2, the frozen `stage` records, resolved and submitted) a
+    SAVED stage never had.
 
     SCH-2n: a resolution saved before phase names existed stays admissible.
     Its stages lack the display-only `phase` member this build now adds, and
@@ -1638,9 +1895,17 @@ def _phases_as_saved(expected, saved):
     held = saved.get("stages")
     if type(stages) is not list or type(held) is not list or len(stages) != len(held):
         return expected
-    return dict(expected, stages=[
-        {key: value for key, value in one.items() if key != "phase" or "phase" in old}
+    answer = dict(expected, stages=[
+        {key: value for key, value in one.items() if key not in ("phase", "stage") or key in old}
         for one, old in zip(stages, held)])
+    # 084A2: A RESOLUTION SAVED BEFORE FROZEN RECORDS carries them in neither copy (`owned_resolution` holds the two
+    # together), so its re-derivation is compared without them in the submitted stages too.
+    if not any("stage" in old for old in held):
+        answer["submission"] = dict(expected["submission"], jobs=[
+            dict(entry, stages=[{key: value for key, value in one.items() if key != "stage"}
+                                for one in entry["stages"]])
+            for entry in expected["submission"]["jobs"]])
+    return answer
 
 
 def _without_origin(resolution):

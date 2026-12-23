@@ -882,15 +882,17 @@ class RestartRetention(DocumentAcceptance):
             connection.execute("UPDATE meta SET value='18' WHERE key='schema_version'")
         current = self.root / "current-authority.sqlite3"
         intermediate = destination.read_bytes()
-        authority_conversion.convert_copy(destination, current, job_store=str(runs))
+        # Job 084L (schema 20, owner 2026-12-21): the schema-18 Run store step is no longer this build's converter --
+        # the upgrade is `job export` / `job load` (DEP-3a) -- so the conversion refuses before writing anything.
+        from tools.job_store_conversion import ConversionRefusal
+        with self.assertRaisesRegex(ConversionRefusal, "wrong converter for this build") as raised:
+            authority_conversion.convert_copy(destination, current, job_store=str(runs))
+        # 084L2: it names the supported move as exits: export, fresh install, load (no instance here: no export argv).
+        from baton_v12 import exits
+        self.assertEqual([one["label"] for one in exits.exits_of(raised.exception)], ["export", "install", "load"])
+        self.assertFalse(current.exists())
         self.assertEqual(destination.read_bytes(), intermediate)
         self.assertEqual(source.read_bytes(), before)
-        # Job 015: ... -> 10 -> 11, the last step in place as upgrade-runtime takes it.
-        self.assertEqual(Authority.upgrade_store_in_place(str(current), expected_authority_uuid=UUID), (10, 12))
-        with Authority.open(str(current)) as authority:
-            self.assertEqual(authority.create_work("0000000a-W99", "impl", operation_id="original"), receipt)
-            self.assertIsNone(authority.work_project("0000000a-W99"))
-            self.assertEqual(authority.admission_permits(self.instance_id), [])
         with self.assertRaisesRegex(ValueError, "Run stores require"):
             admission_conversion.convert(source, self.root / "wrong", kind="jobs")
 

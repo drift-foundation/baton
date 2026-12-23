@@ -8,13 +8,34 @@ well-formed one and vary the operands a case cares about. A fixture that
 validated eligibility would be testing item 4 through item 3's door.
 """
 
+import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from baton_v12.contracts import digest
 from baton_v12.integration import IntegrationStore, TARGET_SCHEMA
 from baton_v12.source_profiles import GIT_PROFILE
+
+def submitted_stages(case, rows):
+    """THE JOB STORE'S SUBMITTED STAGES, answered from the stage ROWS a case
+    patches `admission.stages_of` with (ROWS() read at call time), and no
+    retained template resolution. The real frozen stage lookup
+    (`stage_roles.job_stages`) then reads the Job exactly as it reads a Job
+    admitted from no template: each submitted key with the dependencies it was
+    submitted with (084C4, review r1 K)."""
+    from baton_v12.job_manager import stage_roles, submission
+    def submitted(store, job_id):
+        return [dict(one, depends_on=json.loads(one["depends_on"]))
+                for one in rows()]
+    for owner, name, value in ((stage_roles, "origin_job",
+                                lambda store, job_id: None),
+                               (submission, "submitted_stages", submitted)):
+        patcher = mock.patch.object(owner, name, value)
+        patcher.start()
+        case.addCleanup(patcher.stop)
+
 
 # WHAT THE NAMED PRODUCERS ACTUALLY EMIT. The profile kind is one of
 # `source_profiles.PROFILES`; the path set is the sorted, relative, canonical

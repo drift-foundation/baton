@@ -377,7 +377,8 @@ def manifest_on_work(manifest, work_id):
         return manifest
     held = dict(manifest)
     held["work_ref"] = dict(manifest["work_ref"], work_id=work_id)
-    return _identified(held, "a Job's input manifest on its own Work")
+    from baton_v12.authority.capture import JOB_WORK_MANIFEST
+    return _identified(held, JOB_WORK_MANIFEST)
 
 
 def served_cap(role, cap):

@@ -179,6 +179,8 @@ class ExportedSurface(unittest.TestCase):
                     "revise_work", "work_objective_history",
                     # 06C (DESIGN DEP-3a): `job load` records exported Jobs in one owner transaction.
                     "load_works",
+                    # 096: the load record that makes a loaded Job's foreign-prefixed Work this Authority's own.
+                    "work_loaded_by",
                     # Job 015: the 10 -> 11 store step, run by upgrade-runtime.
                     "upgrade_store_in_place",
                     "register_project", "register_team", "rename_project",

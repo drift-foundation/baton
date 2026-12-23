@@ -1244,6 +1244,110 @@ class WhatItRefusesBeforeItTouchesAnything(Fixture):
                       self.refused(jobs=[self.job(), self.job(work_id="0000000a-W2")]))
 
 
+class AWorkerWithNoRoleServesEveryTemplateStage(Fixture):
+    """084B1c: a worker naming no role (`role: null`) is a provider account in an image. It serves both internal
+    lanes, so it produces a Job's candidate and reviews; its independence is the Run's binding, not a static role
+    split; and its routes are both lanes'."""
+
+    def roleless(self):
+        return dict(self.document(), workers=[self.worker("any-a", None, "baton.any-a"),
+                                              self.worker("any-b", None, "baton.any-b"),
+                                              self.worker("integ-a", "integration", "baton.integrator")],
+                    jobs=[self.job(producer="any-a")])
+
+    def test_the_lanes_and_stages_a_worker_serves(self):
+        from baton_v12.job_manager import stage_roles
+        self.assertEqual(bootstrap.lanes_of(None), ("implementation", "review"))
+        self.assertEqual(bootstrap.lanes_of("integration"), ("integration",))
+        for key in ("implementation", "review", "design", "design-review"):
+            self.assertTrue(bootstrap.serves(None, stage_roles.key_stage(key)), key)
+        for key in ("integration", "publication", "research"):
+            self.assertFalse(bootstrap.serves(None, stage_roles.key_stage(key)), key)
+        self.assertTrue(bootstrap.serves("review", stage_roles.key_stage("design-review")))
+        # 084L3 (owner Round 12): a configured role restricts nothing -- it leads its lanes, and an operation role
+        # serves its own operation only.
+        self.assertTrue(bootstrap.serves("review", stage_roles.key_stage("implementation")))
+        self.assertEqual(bootstrap.lanes_of("review"), ("review", "implementation"))
+        self.assertEqual(bootstrap.lanes_of("design"), ("design", "implementation", "review"))
+        self.assertEqual((bootstrap.lane_role("design", "implementation"), bootstrap.lane_role("design", "review"),
+                          bootstrap.lane_role(None, "review")), ("design", "review", "review"))
+        self.assertTrue(bootstrap.serves("integration", stage_roles.key_stage("integration")))
+        self.assertFalse(bootstrap.serves("integration", stage_roles.key_stage("implementation")))
+
+    def test_a_pool_of_roleless_workers_serves_a_jobs_every_stage(self):
+        """No 'no review worker' refusal, and the Job's producer is a configured producer."""
+        held = bootstrap.held(self.roleless())
+        self.assertEqual([one["role"] for one in held["workers"]], [None, None, "integration"])
+
+    def test_the_role_member_is_still_named(self):
+        document = self.roleless()
+        del document["workers"][0]["role"]
+        self.assertIn("workers[0].role", self.refused(**document))
+
+    def test_capacity_and_the_emitted_deployment(self):
+        document = dict(self.roleless(), authority_uuid="0" * 32)
+        held = bootstrap.capacity(document)["workers_by_role"]
+        self.assertEqual(held["implementation"], ["any-a", "any-b"])
+        self.assertEqual(held["review"], ["any-a", "any-b"])
+        configured = bootstrap.configuration(document)
+        self.assertEqual(configured["schema"], bootstrap.MULTI_JOB_SCHEMA)
+        self.assertEqual([one["deployment"]["launch_role"] for one in configured["workers"]],
+                         [None, None, "integration"])
+
+    def test_its_routes_are_both_lanes(self):
+        routes = []
+
+        class Authority:
+            def add_route_handler(self, route, participant):
+                routes.append((route, participant))
+
+            def __getattr__(self, name):
+                raise AssertionError("only routes are composed here: " + name)
+        document = dict(self.roleless(), jobs=[])
+        with open(os.devnull, "w") as quiet:
+            try:
+                bootstrap._compose(Authority(), document, stream=quiet)
+            except AssertionError:
+                pass
+        self.assertEqual(routes[:4], [(bootstrap.ROUTES["implementation"], "baton.any-a"),
+                                      (bootstrap.ROUTES["review"], "baton.any-a"),
+                                      (bootstrap.ROUTES["implementation"], "baton.any-b"),
+                                      (bootstrap.ROUTES["review"], "baton.any-b")])
+
+    def test_a_question_may_be_addressed_to_a_roleless_reviewer(self):
+        routed = dict(self.roleless(), native_handoff_routing={"reviewer": "baton.any-b",
+                                                               "decision_recipient": "baton.slaw"})
+        bootstrap.held(routed)
+        routed["native_handoff_routing"]["reviewer"] = "baton.nobody"
+        self.assertIn("not a configured review worker", self.refused(**routed))
+
+    def test_a_question_is_never_routed_to_the_jobs_own_producer(self):
+        """Review r1: the Authority refuses an implementer's question routed to that implementer."""
+        routed = dict(self.roleless(), native_handoff_routing={"reviewer": "baton.any-a",
+                                                               "decision_recipient": "baton.slaw"})
+        self.assertIn("is an implementation participant", self.refused(**routed))
+        bootstrap.held(dict(routed, jobs=[]))
+        # A project-pool Job pins no producer (review r2), so its source worker may still be asked.
+        bootstrap.held(dict(routed, jobs=[dict(self.job(producer="any-a"), project_pool=True)]))
+
+    def test_a_mixed_pool_names_each_jobs_producer(self):
+        """Review r1: one worker per role plus a role-less one is the multi-Job document, so the Job's explicit
+        source worker travels."""
+        document = dict(self.document(), authority_uuid="0" * 32)
+        document["workers"].append(self.worker("any-a", None, "baton.any-a"))
+        document["jobs"] = [self.job(producer="any-a")]
+        configured = bootstrap.configuration(document)
+        self.assertEqual(configured["schema"], bootstrap.MULTI_JOB_SCHEMA)
+        self.assertEqual(configured["job_bindings"][0]["source_worker_id"], "any-a")
+
+    def test_a_role_that_is_not_a_word_or_null_is_refused_by_name(self):
+        for bad in ({}, 7, []):
+            with self.subTest(role=bad):
+                document = self.roleless()
+                document["workers"][0]["role"] = bad
+                self.assertIn("workers[0].role", self.refused(**document))
+
+
 class AnIncompleteDeploymentIsRefusedBeforeAnythingIsMade(Fixture):
     """F1. The nested `deployment` merely had to be nonempty.
 
@@ -1404,8 +1508,9 @@ class WhatItDerives(ValidFixture):
 
     def test_capacity_is_what_is_configured_rather_than_a_concurrency_claim(self):
         held = self.prepared(**self.several())["capacity"]
+        # 084L3 (owner Round 12): every worker that takes template stages serves each lane.
         self.assertEqual(held["workers_by_role"]["implementation"],
-                         ["impl-a", "impl-b"])
+                         ["impl-a", "impl-b", "review-a"])
         self.assertEqual(held["job_affinity"],
                          {"job-a": "impl-a", "job-b": "impl-b"})
         self.assertEqual(held["targets"], ["target-1"])

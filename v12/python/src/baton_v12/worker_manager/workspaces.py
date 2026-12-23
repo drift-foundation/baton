@@ -1715,6 +1715,118 @@ def adopt_workspace_group(roots, gid):
 
 
 _LINE_DIR = 0o2775
+# 09A: how many of the largest counted paths a line ceiling refusal names.
+_NAMED_LARGEST = 5
+
+
+class _LineTally:
+    """09A: what one line walk counts against the ceilings -- exactly what
+    capture copies (`checkpoint_profiles.copied`, over the one shared answer of
+    `checkpoint_profiles.ignored_paths`, Baton's own Git) -- by top-level path
+    and by file, so a ceiling refusal names the largest counted paths. An
+    ignored path is not walked at all (`_ignored`); a `.git` entry, a reserved
+    output or a special file is walked as before and not counted."""
+
+    def __init__(self):
+        from .. import checkpoint_profiles
+        self.rule = checkpoint_profiles
+        self.ignored = self.reserved = frozenset()
+        self._reset()
+
+    @classmethod
+    def _of(cls, place):
+        """The tally for line `place`, holding its ignored paths."""
+        tally = cls()
+        tally.ignored = tally.rule.ignored_paths(place)
+        tally.reserved = tally.rule.line_reserved(place)
+        return tally
+
+    def _reset(self):
+        self.entries, self.bytes, self.files = {}, {}, []
+
+    def _ignored(self, relative, mode):
+        return bool(self.ignored) and self.rule.is_ignored(self.ignored, relative, stat.S_ISDIR(mode))
+
+    def _counts(self, relative, mode):
+        """Whether entry `relative` counts: the root, or what capture copies."""
+        return not relative or self.rule.copied(relative, mode, reserved=self.reserved, ignored=self.ignored)
+
+    @staticmethod
+    def _top(relative, directory):
+        head, _, rest = relative.partition("/")
+        return head + "/" if rest or directory else head
+
+    def _entry(self, relative, directory=False):
+        if relative:
+            key = self._top(relative, directory)
+            self.entries[key] = self.entries.get(key, 0) + 1
+
+    def _size(self, relative, amount):
+        key = self._top(relative, False)
+        self.bytes[key] = self.bytes.get(key, 0) + amount
+        self.files.append((amount, relative))
+        if len(self.files) > 4 * _NAMED_LARGEST:
+            self.files = sorted(self.files, reverse=True)[:_NAMED_LARGEST]
+
+    def _settle(self, total):
+        """Review r1 item 4: the byte ceiling is judged after the WHOLE walk,
+        so the refusal names the largest paths of everything counted."""
+        if total > MAX_BYTES:
+            self._over("byte ceiling", by_bytes=True)
+
+    def _over(self, ceiling, *, by_bytes=False, at=None):
+        """Raise the ceiling refusal: the largest counted paths, and exits."""
+        if at is not None:
+            named = f"the deepest path reached is {path_value(at)}"
+        elif by_bytes:
+            tops = sorted(self.bytes.items(), key=lambda one: (-one[1], one[0]))[:_NAMED_LARGEST]
+            files = sorted(self.files, reverse=True)[:_NAMED_LARGEST]
+            named = ("the largest counted paths are "
+                     + _bounded(f"{path_value(path)} ({_mib(amount)})" for path, amount in tops)
+                     + "; the largest files "
+                     + _bounded(f"{path_value(path)} ({_mib(amount)})" for amount, path in files))
+        else:
+            tops = sorted(self.entries.items(), key=lambda one: (-one[1], one[0]))[:_NAMED_LARGEST]
+            named = ("the paths with the most entries counted before the walk stopped are "
+                     + _bounded(f"{path_value(path)} ({amount})" for path, amount in tops))
+        _line_ceiling(ceiling, named)
+
+
+# 09A review r1 concern: a list of worker-named paths in a refusal is bounded,
+# so the refusal stays under the message bound whatever the names are.
+_NAMED_BUDGET = 900
+
+
+def _bounded(parts):
+    """`parts` joined by commas, cut (and marked) before `_NAMED_BUDGET`."""
+    shown = []
+    for one in parts:
+        if shown and len(", ".join(shown + [one])) > _NAMED_BUDGET:
+            return ", ".join(shown) + ", …"
+        shown.append(one if len(one) <= _NAMED_BUDGET else one[:_NAMED_BUDGET] + "…")
+    return ", ".join(shown)
+
+
+def _mib(amount):
+    return f"{amount / (1024 * 1024):.1f} MiB"
+
+
+def _line_ceiling(ceiling, named):
+    """09A item 4: the one line-ceiling refusal. It names what was counted and
+    carries its exits as data (`exits`), never a dead end."""
+    from .. import command_line, exits
+    from ..job_manager.job_archive import STEPS
+    words = {name: command_line.argv(command_line.filled(STEPS[name], job="<job>", run="<run>", reason="<reason>",
+                                                       request_id="<request-id>"))
+             for name in ("cancel", "replace")}
+    raise exits.refusal("integrity", "limit", (
+        f"the development line exceeds the {ceiling}: {named}. Only the files Baton copies count; paths the "
+        f"line's .gitignore rules exclude are neither counted nor copied. Ignore such output in the project's "
+        f".gitignore, or cancel this Run and replace it (the commands below)"), [
+        exits.exit("cancel", words["cancel"], "cancel the Run whose line is over the ceiling",
+                   command_line.fill_of(words["cancel"])),
+        exits.exit("replace", words["replace"], "then start the Job again on a fresh Run",
+                   command_line.fill_of(words["replace"]))])
 
 
 def _prove_line_access(place, pinned, gid):
@@ -1850,6 +1962,10 @@ def prove_line_integrity(place, pinned, identity):
     seen = {}
     counted_children = {}
     recording = seen
+    # 09A: an ignored path is neither walked nor counted here; only what
+    # capture copies counts against the ceilings (`_LineTally`).
+    tally = _LineTally._of(place)
+    counted = 0
 
     def named(relative):
         """The failing entry as an operator can act on it. The RELATIVE path
@@ -1894,8 +2010,8 @@ def prove_line_integrity(place, pinned, identity):
             _denied("a development-line entry changed while it was proved; "
                     "nothing was granted")
 
-    def visit(descriptor, depth, relative):
-        nonlocal count, total, deepest
+    def visit(descriptor, depth, relative, counting=True):
+        nonlocal count, counted, total, deepest
         deepest = max(deepest, len(held))
         try:
             found = os.fstat(descriptor)
@@ -1906,19 +2022,23 @@ def prove_line_integrity(place, pinned, identity):
         account(relative, (found.st_dev, found.st_ino, found.st_uid,
                            found.st_nlink, found.st_mode))
         count += 1
-        if count > MAX_ENTRIES or depth > MAX_DEPTH:
-            _refuse("the development line exceeds the filesystem ceiling",
-                    code="limit")
+        counting = counting and tally._counts(relative, found.st_mode)
+        if counting:
+            counted += 1
+            tally._entry(relative, stat.S_ISDIR(found.st_mode))
+        if counted > MAX_ENTRIES:
+            tally._over("filesystem ceiling")
+        if counting and depth > MAX_DEPTH:
+            tally._over("depth ceiling", at=relative)
         if found.st_uid != identity.uid:
             _denied("the development line carries an entry this deployment's "
                     "execution identity does not own")
         if stat.S_ISREG(found.st_mode):
             if found.st_nlink != 1:
                 _denied("the development line carries a hardlinked file")
-            total += found.st_size
-            if total > MAX_BYTES:
-                _refuse("the development line exceeds the byte ceiling",
-                        code="limit")
+            if counting:
+                total += found.st_size
+                tally._size(relative, found.st_size)
             return
         if not stat.S_ISDIR(found.st_mode):
             _denied("the development line carries a special file")
@@ -1935,9 +2055,6 @@ def prove_line_integrity(place, pinned, identity):
         if recording is not None:
             counted_children[relative] = len(entries)
         for entry in entries:
-            if count >= MAX_ENTRIES or depth >= MAX_DEPTH:
-                _refuse("the development line exceeds the filesystem ceiling",
-                        code="limit")
             below = f"{relative}/{entry.name}" if relative else entry.name
             try:
                 observed = entry.stat(follow_symlinks=False)
@@ -1945,11 +2062,27 @@ def prove_line_integrity(place, pinned, identity):
                 _access_failure(
                     "proving the development line could not inspect",
                     named(below), failure, what=inside)
+            # 09A: an ignored path is not copied, so it is not proved or
+            # counted, and an ignored directory is not entered.
+            if tally._ignored(below, observed.st_mode):
+                continue
+            if counted >= MAX_ENTRIES and counting and tally._counts(below, observed.st_mode):
+                tally._over("filesystem ceiling")
+            if depth >= MAX_DEPTH:
+                # 09A review r2 item 2: the depth ceiling, like the others,
+                # bounds what capture copies; what it does not copy (a `.git`
+                # entry, a reserved output) is not walked past it.
+                if counting and tally._counts(below, observed.st_mode):
+                    tally._over("depth ceiling", at=below)
+                continue
             if stat.S_ISLNK(observed.st_mode):
                 account(below, (observed.st_dev, observed.st_ino,
                                 observed.st_uid, observed.st_nlink,
                                 observed.st_mode))
                 count += 1
+                if counting and tally._counts(below, observed.st_mode):
+                    counted += 1
+                    tally._entry(below)
                 continue
             if not (stat.S_ISDIR(observed.st_mode) or stat.S_ISREG(observed.st_mode)):
                 _denied("the development line carries a special file")
@@ -1984,7 +2117,7 @@ def prove_line_integrity(place, pinned, identity):
                                                       observed.st_ino):
                     _denied("a development-line entry changed while it was "
                             "proved")
-                visit(child, depth + 1, below)
+                visit(child, depth + 1, below, counting)
             finally:
                 held.pop()
                 os.close(child)
@@ -2015,14 +2148,16 @@ def prove_line_integrity(place, pinned, identity):
         if (found.st_dev, found.st_ino) != tuple(pinned):
             _denied("the development line no longer has its recorded pin")
         visit(root, 0, "")
+        tally._settle(total)
         peak = deepest
         # THE SECOND PASS IS THE PRE-GRANT REVALIDATION. Same bounded walk,
         # same no-follow opens, and this time every entry is compared against
         # the fingerprint the first pass recorded for that exact path.
         recording = None
-        count = 0
-        total = 0
+        count = counted = total = 0
+        tally._reset()
         visit(root, 0, "")
+        tally._settle(total)
     except OSError as failure:
         # BACKSTOP. Every boundary that touches the filesystem above reports
         # its own operation and path; this only keeps an unforeseen one from
@@ -2082,28 +2217,46 @@ def _prove_line_consumable(place, pinned):
     count = 0
     total = 0
     deepest = 0
+    # 09A (DESIGN FILE-3): the ceilings measure what capture copies
+    # (`_LineTally`). A path the line's .gitignore rules exclude is neither
+    # opened nor counted, and an ignored directory is not entered; a `.git`
+    # entry, a reserved output or a special file is proved (or skipped) as
+    # before and not counted. `entries` answers every entry walked.
+    tally = _LineTally._of(place)
+    counted = 0
 
-    def visit(descriptor, relative):
-        nonlocal count, total, deepest
+    def walked(relative, mode, counting=True):
+        """Note one walked entry; answer whether it (and below it) counts."""
+        nonlocal count, counted
+        count += 1
+        if not (counting and tally._counts(relative, mode)):
+            return False
+        counted += 1
+        tally._entry(relative, stat.S_ISDIR(mode))
+        if counted > MAX_ENTRIES:
+            tally._over("filesystem ceiling")
+        return True
+
+    def visit(descriptor, relative, counting=True):
+        nonlocal total, deepest
         deepest = max(deepest, len(held))
         found = os.fstat(descriptor)
-        count += 1
-        if count > MAX_ENTRIES:
-            _refuse("the development line exceeds the filesystem ceiling",
-                    code="limit")
+        counting = walked(relative, found.st_mode, counting)
         if stat.S_ISREG(found.st_mode):
-            total += found.st_size
-            if total > MAX_BYTES:
-                _refuse("the development line exceeds the byte ceiling",
-                        code="limit")
+            if counting:
+                total += found.st_size
+                tally._size(relative, found.st_size)
             return
         if not stat.S_ISDIR(found.st_mode):
             # 06O rule B: a special file is counted and skipped -- capture
             # skips it too (DESIGN FILE-3) -- never refused here.
             return
         if relative.count("/") > MAX_DEPTH:
-            _refuse("the development line exceeds the depth ceiling",
-                    code="limit")
+            # 09A review r2 item 2: only what capture copies is refused for
+            # depth; an uncounted subtree is not walked past the ceiling.
+            if counting:
+                tally._over("depth ceiling", at=relative)
+            return
         try:
             names = sorted(os.listdir(descriptor))
         except OSError as failure:
@@ -2121,10 +2274,10 @@ def _prove_line_consumable(place, pinned):
                 kind = os.lstat(name, dir_fd=descriptor).st_mode
             except OSError:
                 kind = None
+            if kind is not None and tally._ignored(below, kind):
+                continue
             if kind is not None and not (stat.S_ISREG(kind) or stat.S_ISDIR(kind) or stat.S_ISLNK(kind)):
-                count += 1
-                if count > MAX_ENTRIES:
-                    _refuse("the development line exceeds the filesystem ceiling", code="limit")
+                walked(below, kind, counting)
                 continue
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             try:
@@ -2145,10 +2298,7 @@ def _prove_line_consumable(place, pinned):
                     # tested only for entries this walk OPENS, so a trailing
                     # run of symlinks passed it however long it was. The target
                     # is still never followed and no mode is touched.
-                    count += 1
-                    if count > MAX_ENTRIES:
-                        _refuse("the development line exceeds the filesystem "
-                                "ceiling", code="limit")
+                    walked(below, seen.st_mode, counting)
                     continue
                 _access_failure(
                     "this manager cannot open", below, failure,
@@ -2171,7 +2321,7 @@ def _prove_line_consumable(place, pinned):
             # is touched anywhere in here.
             held.append(child)
             try:
-                visit(child, below)
+                visit(child, below, counting)
             finally:
                 held.pop()
                 os.close(child)
@@ -2192,6 +2342,7 @@ def _prove_line_consumable(place, pinned):
             _denied("the development line no longer has the object identity "
                     "its lifecycle recorded")
         visit(root, "")
+        tally._settle(total)
         peak = deepest
     finally:
         for descriptor in reversed(held):

@@ -140,6 +140,67 @@ def _codex_resume_valid(invocation, requested, phase, delivery, ledger):
     return invocation["resumed_session"] == requested and ledger["outcome"] == "resumed"
 
 
+# 084B3 (DESIGN SCH-1c; owner 2026-12-21): WHAT AN ASSIGNMENT RUNS is named by its assignment context's `stage`
+# member, and these are the selection members it names, as (stage member, selection member). The tier map's entry
+# states the model, the level and the identity the provider reports for it, and every reader -- the argv, the
+# attribution judged against `reported_identity`, the commit trailers -- reads the assigned selection.
+ASSIGNED_MEMBERS = (("model", "requested_model"), ("level", "reasoning_level"),
+                    ("reported_identity", "reported_identity"))
+
+
+def assigned_selection(selection, stage):
+    """THE ONE RULE for the selection an assignment runs: `selection` (the worker's) with each member the
+    assignment's `stage` member states, or `selection` unchanged when there is no stage or it states none. A stage
+    naming another provider than the worker's is refused: a worker runs only its own provider's models."""
+    if stage is None or selection is None:
+        return selection
+    if type(stage) is not dict or type(selection) is not dict:
+        raise PolicyRefusal("an assignment's stage and its worker's selection are documents")
+    if stage.get("provider") is not None and stage["provider"] != selection.get("provider"):
+        raise PolicyRefusal("the assignment names provider " + str(stage["provider"]) + " and this worker runs "
+                            + str(selection.get("provider")))
+    held = dict(selection)
+    for member, name in ASSIGNED_MEMBERS:
+        if stage.get(member) is not None:
+            held[name] = _text(stage[member], "the assignment's " + member)
+    return held
+
+
+def assigned(delivery, stage):
+    """A provider delivery for the selection the assignment runs (`assigned_selection`), recomposed WHOLE by the one
+    delivery composer (`provider_policy.delivery`): the command policy realizes the assigned model and level, the
+    runtime profile names them, and both digests are this delivery's own, so the argv check, the launch and the
+    attribution judgement all read one consistent document. `delivery` itself when the assignment states nothing
+    new, so a delivery whose assignment repeats the worker's selection keeps its digest."""
+    if delivery is None or stage is None:
+        return delivery
+    from . import adapter as composed_adapter, content_named, delivery as composed_delivery, digest
+    contract = delivery["contract"]
+    selection = assigned_selection(contract["selection"], stage)
+    if selection == contract["selection"]:
+        return delivery
+    held = contract["adapter"]
+    from . import adapter_options
+    adapter = composed_adapter(selection, network=held.get("network"), **adapter_options(held))
+    # 084B1c: the model pair the assignment runs, when it (or the worker) names one; a model-free worker's profile
+    # names none until its assignment does.
+    profile = dict(contract["runtime_profile"], **{key: selection[name] for key, name in
+                                                   (("model", "requested_model"), ("reported_identity", "reported_identity"))
+                                                   if name in selection})
+    if "reasoning_level" in selection or "reasoning_level" in profile:
+        profile["reasoning_level"] = selection.get("reasoning_level")
+    # A CONTENT-NAMED PROFILE (`content_named`) IS RENAMED BY ITS NEW CONTENT, so its name never describes the
+    # worker's model and level; a profile with a fixed name keeps it.
+    held_profile = contract["runtime_profile"]
+    prefix = str(held_profile.get("name", "")).rpartition("-")[0]
+    if prefix and content_named(held_profile, prefix) == held_profile:
+        profile = content_named(profile, prefix)
+    return composed_delivery({"selection": selection, "adapter": adapter, "runtime_profile": profile},
+                             adapter_digest=digest(adapter), profile_digest=digest(profile),
+                             tool_policy_digest=delivery["tool_policy_digest"], **delivery["home_identity"],
+                             attempt_id=delivery["attempt_id"])
+
+
 def record(delivery, *, phase, evidenced_build, raw, partial=False,
            raw_digest=None, log_retained=True, invocation=None, resume=None):
     selected = delivery["contract"]["selection"]

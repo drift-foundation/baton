@@ -240,23 +240,15 @@ class HandoffCase(driver.ReviewResultCase):
     def template_job(self, version=TEMPLATE, job_id="job-a"):
         """The creation record a real `create_template_job` would have left.
 
-        WRITTEN AS A ROW, exactly as `DriverCase.attempt` writes the manager
+        WRITTEN AS A ROW (the shared `fixtures.template_row`, with a real
+        resolution of VERSION), exactly as `DriverCase.attempt` writes the manager
         rows a runtime would have written: what this suite is about is what the
         host does with an admitted template version, and composing a whole
         creation through its four deployment ports would be proving the
         creation operation instead.
         """
-        request = {"schema": "baton.v12.job-template-request/1"}
-        self.jobs._connection.execute(
-            "INSERT OR REPLACE INTO template_jobs (job_id, work_id, "
-            "submission_id, template_version, state, request, request_digest, "
-            "resolution_digest, resolution, task_document, "
-            "submission_signature, intended_at, created_at, incarnation, "
-            "holder) VALUES (?, ?, 'sub-1', ?, 'created', ?, ?, ?, ?, NULL, "
-            "?, ?, ?, 'jobs-3', NULL)",
-            (job_id, WORK_A, version, json.dumps(request), digest(request),
-             digest({"v": version}), json.dumps({"template": version}),
-             json.dumps({"kind": "submit"}), NOW, NOW))
+        from tests.job_manager import fixtures
+        fixtures.template_row(self.jobs, job_id, version)
         return version
 
     # -- the implementation round, with a REAL retained handoff --------------
@@ -1816,6 +1808,125 @@ class TheHoldIsRecordedOnceAndRereadForever(HandoffCase):
         self.assertNotEqual(answered["reply"]["message"]["destination"],
                             REVIEWER)
         self.assertEqual(len(self.authority.handoff_escalations(WORK_A)), 1)
+
+
+class TheAssignmentContextCarriesTheStage(HandoffCase):
+    """084B3 (proposal 2.3): what differs per assignment travels in the attempt's assignment context, beside the
+    shared task: the stage member, composed from the Job's frozen stage records and the selection the assignment
+    runs, journalled under the attempt and read back by every reader."""
+
+    SELECTION = {"provider": "claude", "requested_model": "claude-test-model", "reasoning_level": "high",
+                 "reported_identity": "claude-test-model", "cli_build": "1"}
+
+    def served(self, job_id="job-a"):
+        """The output descriptors of the manifest a Job's attempts are served: its template's bound contract."""
+        from baton_v12.job_manager import creation
+        return role_contract.contract_for(creation.created_job_of(self.jobs, job_id)["template_version"])["outputs"]
+
+    def context(self, kind, selection=None):
+        return native_handoffs.assignment_context(
+            self.jobs, self.control, self.authority, role=kind, job_id="job-a", stage_id="job-a/" + kind,
+            stage_key=kind, episode=1, outputs=self.served(), selection=selection)
+
+    def test_the_producer_and_the_reviewer_are_told_their_own_stage(self):
+        producer, reviewer = self.context("implementation", self.SELECTION), self.context("review")
+        # THE HANDOFF HALF IS UNCHANGED and the stage rides beside it.
+        self.assertEqual(producer["recipient"], REVIEWER)
+        self.assertNotIn("request", reviewer)
+        self.assertEqual(producer["stage"], {
+            "key": "implementation", "name": "Implementation", "role": "implementation", "kind": "produce",
+            "instructions": None, "produces": [{"output": "proposal", "max_bytes": 1048576},
+                                               {"output": "handoff", "max_bytes": 1048576}],
+            "tier": None, "provider": "claude", "model": "claude-test-model", "level": "high",
+            "reported_identity": "claude-test-model", "checkpoint": "delivering"})
+        self.assertEqual((reviewer["stage"]["kind"], reviewer["stage"]["checkpoint"], reviewer["stage"]["model"]),
+                         ("review", None, None))
+        self.assertEqual([one["output"] for one in reviewer["stage"]["produces"]], ["findings", "logs", "response"])
+        self.assertNotEqual(native_handoffs.context_bytes(producer), native_handoffs.context_bytes(reviewer))
+
+    def test_an_operation_is_no_template_stage(self):
+        self.assertIsNone(native_handoffs.assignment_stage(self.jobs, job_id="job-a", stage_key="integration",
+                                                           outputs=self.served()))
+
+    def test_every_built_in_stage_composes_from_its_frozen_records_and_the_served_outputs(self):
+        # REVIEW r2 ITEM 5: nothing is read from a record's `workers` or a built-in file; every built-in stage
+        # composes from its frozen record and the outputs its served manifest declares, `/1` included.
+        from baton_v12.job_manager import stage_roles, templates
+        from tests.job_manager import fixtures
+        for index, version in enumerate(templates.TEMPLATES):
+            with self.subTest(version=version):
+                job_id = f"job-built-in-{index}"
+                fixtures.template_row(self.jobs, job_id, version, submission_id=f"sub-built-in-{index}")
+                # THE SERVED MANIFEST declares the Run's whole output set: the union of its stages' own file
+                # declarations (084B2a), in Baton's order -- its bound contract's outputs where it has one.
+                files = {one["id"]: [list(each) for each in one["produces"]]
+                         for one in templates.BUILTINS[templates.short_name(version)]["stages"]}
+                declared = templates.run_outputs(templates.BUILTINS[templates.short_name(version)])
+                if role_contract.declared_caps(version) is not None:
+                    self.assertEqual(declared, role_contract.declared_caps(version))
+                outputs = [{"name": name, "constraints": {"max_bytes": size}} for name, size in declared]
+                stages = [dict(one, workers=None) for one in stage_roles.job_stages(self.jobs, job_id)]
+                with mock.patch.object(stage_roles, "job_stages", return_value=tuple(stages)):
+                    members = [native_handoffs.assignment_stage(self.jobs, job_id=job_id, stage_key=one["key"],
+                                                                outputs=outputs) for one in stages]
+                # REVIEW r3 ITEM 5: EACH STAGE IS TOLD EXACTLY ITS OWN OUTPUTS -- the served manifest's, narrowed by
+                # its kind -- which are its file stage's own declaration, never the whole manifest.
+                for member in members:
+                    self.assertEqual([[one["output"], one["max_bytes"]] for one in member["produces"]],
+                                     files[member["key"]], member["key"])
+                producers = [one for one in members if one["kind"] == "produce"]
+                self.assertEqual([one["checkpoint"] for one in producers],
+                                 ["intermediate"] * (len(producers) - 1) + ["delivering"])
+                self.assertTrue(all(one["checkpoint"] is None for one in members if one["kind"] == "review"))
+
+    def test_the_served_candidate_cap_is_the_candidates(self):
+        # A JOB CAP ABOVE 100 MiB (07V) is the served manifest's and is carried as it stands.
+        outputs = role_contract.with_candidate_cap(self.served(), 300 << 20)
+        produces = native_handoffs.assignment_stage(self.jobs, job_id="job-a", stage_key="implementation",
+                                                    outputs=outputs)["produces"]
+        self.assertEqual(produces[0], {"output": "proposal", "max_bytes": 300 << 20})
+
+    def test_the_journalled_stage_is_what_every_reader_reads(self):
+        document = self.context("implementation", self.SELECTION)
+        native_handoffs.record_delivery(self.control, attempt_id="attempt-084b3", document=document)
+        self.assertEqual(native_handoffs.delivered_stage(self.control, "attempt-084b3"), document["stage"])
+        self.assertIsNone(native_handoffs.delivered_stage(self.control, "attempt-never-delivered"))
+        # ONE ATTEMPT IS TOLD ONE THING: a different document under it collides.
+        with self.assertRaises(ContractRefusal):
+            native_handoffs.record_delivery(self.control, attempt_id="attempt-084b3",
+                                            document=self.context("review"))
+        torn = dict(document, stage={"key": "implementation"})
+        native_handoffs.record_delivery(self.control, attempt_id="attempt-torn", document=torn)
+        with self.assertRaises(ContractRefusal):
+            native_handoffs.delivered_stage(self.control, "attempt-torn")
+
+
+class AReviewIsKnownByItsFrozenKind(HandoffCase):
+    """084B3 (review r2 C-d): routing, eligibility and answer recording ask ONE predicate -- the stage's frozen kind
+    (`native_handoffs.is_review_stage`) -- so a team review stage keyed `qa` opens its response window exactly as
+    `review` does, and a producer keyed `review-prep` never does."""
+
+    def frozen(self, *records):
+        from baton_v12.job_manager import stage_roles
+        return mock.patch.object(stage_roles, "job_stages", return_value=tuple(
+            {"key": key, "name": key, "role": key, "kind": kind, "depends_on": (), "workers": None}
+            for key, kind in records))
+
+    def test_a_team_review_stage_opens_the_response_window(self):
+        from baton_v12.job_manager import projection
+        waiting = {"state": native_handoffs.AWAITING_STATE, "handoff": {"message": "a question"}, "continuation": None}
+        with self.frozen(("draft", "produce"), ("qa", "review")):
+            self.assertTrue(native_handoffs.is_review_stage(self.jobs, "job-a", "qa"))
+            self.assertFalse(native_handoffs.is_review_stage(self.jobs, "job-a", "draft"))
+            review = projection._review_stage(self.jobs, {"job_id": "job-a", "kind": "qa"})
+        self.assertTrue(native_handoffs.response_satisfies_dependency({"kind": "qa"}, waiting, review=review))
+        with self.frozen(("review-prep", "produce"), ("qa", "review")):
+            producer = projection._review_stage(self.jobs, {"job_id": "job-a", "kind": "review-prep"})
+        self.assertFalse(native_handoffs.response_satisfies_dependency({"kind": "review-prep"}, waiting,
+                                                                       review=producer))
+        # THE WINDOW STILL CLOSES once the yield is answered.
+        self.assertFalse(native_handoffs.response_satisfies_dependency(
+            {"kind": "qa"}, dict(waiting, continuation={"answered": True}), review=True))
 
 
 if __name__ == "__main__":  # pragma: no cover

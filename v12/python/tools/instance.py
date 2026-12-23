@@ -510,13 +510,15 @@ def job_store_place(document):
 
 
 @contextlib.contextmanager
-def read_stores(document, *, incarnation, clock=None):
+def read_stores(document, *, incarnation, clock=None, readable=None):
     """THE read-only opener of one instance's stores (06C review D): a context
     manager yielding `(Authority, Job store or None)`, both opened read-only, so
     nothing is created, migrated, locked or written. The Job store is None only
     when it is proven absent (`job_store_place`). The runtime is NOT verified:
     reading needs no runtime of the instance's own (`job export` reads an
-    instance an earlier release installed)."""
+    instance an earlier release installed). READABLE (Job 09C, 084L DEP-3a): the
+    Job store schema versions read, default this build's only; `job export`
+    passes `JobStore`'s `EXPORT_READABLE`, the previous release's format too."""
     from baton_v12.authority import Authority
     from baton_v12.job_manager import JobStore
     with contextlib.ExitStack() as stack:
@@ -530,7 +532,8 @@ def read_stores(document, *, incarnation, clock=None):
                 from tools.job_manager import _utc_clock
                 clock = _utc_clock()
             jobs = stack.enter_context(JobStore.open_readonly(place, authority_uuid=document["authority_uuid"],
-                                                              incarnation=incarnation, clock=clock))
+                                                              incarnation=incarnation, clock=clock,
+                                                              **({} if readable is None else {"readable": readable})))
         yield authority, jobs
 
 

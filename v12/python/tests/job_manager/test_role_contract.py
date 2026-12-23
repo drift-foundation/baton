@@ -631,7 +631,7 @@ class TheRegistryBindsTwoRevisionsAndPreservesTheFirst(unittest.TestCase):
 
     def test_the_two_revisions_resolve_to_the_same_stages(self):
         """Same graph, so the only difference a Job sees is the version it
-        records."""
+        records (084B2a: a stage's frozen record names no worker template)."""
         one = templates.resolve(
             self.request(template=templates.IMPLEMENTATION_REVIEW),
             configuration=self.CONFIGURATION)

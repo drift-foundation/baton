@@ -1943,7 +1943,7 @@ class TheIntegrationStageConsumesTheAcceptedPort(StageCase):
             calls=calls,
             prepare=lambda stage, job: calls.append(("prepare",
                                                      stage["attempt_id"])),
-            refresh=lambda attempt_id: calls.append(("refresh", attempt_id)),
+            refresh=lambda attempt_id, *, installed=None, job_id=None: calls.append(("refresh", attempt_id)),
             observed=observed,
             may_continue=lambda assignment, delivery=None: (
                 calls.append(("may_continue", None)) or continuable))
@@ -3115,7 +3115,7 @@ class TheIntegrationStageConsumesTheAcceptedPort(StageCase):
             calls=calls,
             prepare=lambda stage, job: calls.append(("prepare",
                                                      stage["attempt_id"])),
-            refresh=lambda attempt_id: calls.append(("refresh", attempt_id)),
+            refresh=lambda attempt_id, *, installed=None, job_id=None: calls.append(("refresh", attempt_id)),
             observed=observed,
             # 05R: the port's temp-space gate, asked after the refresh and
             # before anything that can settle or publish.
@@ -3678,12 +3678,18 @@ class TheServingPathReachesTheAcceptedDrivers(ServingCase):
         _job, _control, composed = self.serving()
         held = {one["role"]: one["operations"]._worker.stage
                 for one in composed.workers}
+        # 084L3 (owner Round 12: a configured role restricts nothing): each
+        # holds one composition per lane, its own role's lane under its role.
         for role in ("implementation", "review"):
             with self.subTest(role=role):
                 self.assertIsInstance(held[role],
-                                      stage_execution.StageComposition)
+                                      stage_execution.StageWorkerComposition)
                 self.assertEqual(held[role].role, role)
                 self.assertEqual(held[role].worker_id, f"{role}-worker")
+                own = held[role].for_stage({"kind": role})
+                self.assertIsInstance(own, stage_execution.StageComposition)
+                self.assertEqual((own.role, own.worker_id),
+                                 (role, f"{role}-worker"))
         # THE INTEGRATION WORKER HAS NO WORKER-LAUNCH COMPOSITION, because an
         # accepted integration is not started through an offer, a claim and an
         # exchange: `admit_accepted` leases the candidate and drives its own
@@ -3706,9 +3712,12 @@ class TheServingPathReachesTheAcceptedDrivers(ServingCase):
                "policy_digest": worker.given["policy_digest"]}
         # No refusal: the stage matches the worker composed for it.
         self.assertIsNone(worker._matches(stage, job))
+        # 084L3 (owner Round 12: a configured role restricts nothing): it
+        # takes a producer stage too; only an operation's is another worker's.
+        self.assertIsNone(worker._matches(dict(stage, kind="implementation"), job))
         with self.assertRaises(ContractRefusal) as caught:
-            worker._matches(dict(stage, kind="implementation"), job)
-        self.assertIn("only 'review'", caught.exception.message)
+            worker._matches(dict(stage, kind="integration"), job)
+        self.assertIn("not a template stage", caught.exception.message)
 
     def test_the_integration_kind_is_driven_by_the_integration_driver(self):
         _job, _control, composed = self.serving()
@@ -9966,7 +9975,9 @@ with JobStore.open(spec["job"], authority_uuid=spec["uuid"], incarnation="readon
     def test_no_command_is_ever_read_out_of_a_reasons_prose(self):
         """A reason's prose can hold anything an engine or a path put there. Backticked
         text in it is never a command: readers print only the exits the row carries as
-        data, for this attempt's outstanding refresh reason, and withhold a malformed one."""
+        data, for this attempt's outstanding reasons (09A: every one that journalled its exits, a
+        refused launch's as a refresh's), never a resolved one or an earlier attempt's, and withhold a
+        malformed one."""
         import shlex
         from tools import job_observation
         hostile = 'the engine said: run `baton-v12-stack job close J` and then `docker rm --force everything`'
@@ -9976,17 +9987,20 @@ with JobStore.open(spec["job"], authority_uuid=spec["uuid"], incarnation="readon
         stage = {'attempt_id': 'a', 'deferral': [row(exits=exits), row(), row(act='launch', exits=[dict(exits[0], command=['another', 'act'])]),
                                                  row(outstanding=False, exits=[dict(exits[0], command=['a', 'resolved', 'reason'])]),
                                                  row(attempt_id='b', exits=[dict(exits[0], command=['an', 'earlier', 'attempt'])])]}
-        self.assertEqual(job_observation.refresh_commands(stage), [shlex.join(argv)])
+        self.assertEqual(job_observation.refresh_commands(stage), [shlex.join(argv), 'another act'])
         self.assertEqual(shlex.split(job_observation.refresh_commands(stage)[0]), argv)
         self.assertEqual([fact for fact in job_observation.refresh_facts(stage) if job_observation.is_command_fact(fact)],
-                         [job_observation.COMMAND_FACT + shlex.join(argv)])
+                         [job_observation.COMMAND_FACT + shlex.join(argv), job_observation.COMMAND_FACT + 'another act'])
         # NO EXITS, NO COMMAND, whatever the prose says.
         self.assertEqual(job_observation.refresh_commands({'attempt_id': 'a', 'deferral': [row()]}), [])
         self.assertEqual(job_observation.refresh_commands({'attempt_id': 'a', 'deferral': None}), [])
-        # A MALFORMED EXIT IS WITHHELD: a string is not an argv, and a command is one printable line.
-        for bad in ('docker rm x', [{'label': 'x', 'command': 'docker rm x', 'text': 't'}], [{'label': 'x', 'command': ['a\nb'], 'text': 't'}],
+        # A MALFORMED EXIT IS WITHHELD: exits are a list of exits, and a command is one printable line.
+        for bad in ('docker rm x', [{'label': 'x', 'command': ['a\nb'], 'text': 't'}], [{'label': 'x', 'command': 'a\nb', 'text': 't'}],
                     [{'label': 'x', 'command': [], 'text': 't'}], ['docker rm x']):
             self.assertEqual(job_observation.refresh_commands({'attempt_id': 'a', 'deferral': [row(exits=bad)]}), [], bad)
+        # R144 (owner rule 2026-12-21, `exit_command_text`): a line an older owner journalled whole is printed verbatim.
+        whole = [{'label': 'x', 'command': 'docker rm x', 'text': 't'}]
+        self.assertEqual(job_observation.refresh_commands({'attempt_id': 'a', 'deferral': [row(exits=whole)]}), ['docker rm x'])
 
     def test_a_reason_cut_at_its_stores_bound_loses_no_command(self):
         """The reason's prose is cut at its store's bound; its commands are not prose and are
@@ -12156,17 +12170,21 @@ class TheMultiWorkerPoolComposesWithoutASecondAllocator(ServingCase):
     def test_each_producer_gets_its_own_publisher_session(self):
         """`Authority.publish` takes the PRODUCER's live assignment, and a
         session refuses to act on an assignment naming somebody else -- so a
-        pool with two producers needs two publisher sessions."""
+        pool with two producers needs two publisher sessions. 084L3 (owner
+        Round 12: a configured role restricts nothing): every worker taking
+        template stages may produce, so each reviewer has one too and the
+        integrator, an operation's worker, none."""
         _job, _control, composed = self.serving_multi()
         deployment = self.deployment_of(composed)
-        self.assertEqual(sorted(deployment.publishers),
-                         sorted([self.config["participant"],
-                                 self.SECOND_PRODUCER]))
+        producers = sorted({one["deployment"]["participant"] for one in deployment.given["workers"]
+                            if one["role"] in ("implementation", "review")})
+        self.assertIn(self.SECOND_PRODUCER, producers)
+        self.assertEqual(len(producers), 4)
+        self.assertEqual(sorted(deployment.publishers), producers)
         self.assertEqual(
             sorted(one for one in composed.sessions
                    if one.startswith("publisher")),
-            sorted(["publisher:" + self.config["participant"],
-                    "publisher:" + self.SECOND_PRODUCER]))
+            ["publisher:" + one for one in producers])
 
 
 # W119405: the second Job's Work, named here so the binding cases read as one
@@ -12478,7 +12496,11 @@ class EachJobBindsItsOwnDeploymentAndLine(ComposedOneJobCase):
     def test_a_source_worker_configured_in_another_role_is_refused(
             self):
         bindings = copy.deepcopy(self.two_jobs()["job_bindings"])
-        bindings[1]["source_worker_id"] = "review-worker"
+        # 084L3 (owner Round 12): any role but an operation's produces, so
+        # only an operation's worker is another role's here.
+        bindings[1]["source_worker_id"] = "review-worker-b"
+        self.assertEqual(self.held_two(job_bindings=bindings)["job_bindings"][1]["source_worker_id"], "review-worker-b")
+        bindings[1]["source_worker_id"] = "integration-worker"
         held = self.refused_two(job_bindings=bindings)
         self.assertEqual((held.category, held.code),
                          ("refused", "precondition"))
@@ -12768,11 +12790,11 @@ class EveryJobRoleIsValidatedBeforeAllocation(EachJobBindsItsOwnDeploymentAndLin
 
     # -- the configurations a case needs, all coherent but for one operand ----
 
-    def incoherent(self, worker_id):
-        """The same pool with one role worker left on the FIRST Job's Work."""
+    def incoherent(self, *worker_ids):
+        """The same pool with these role workers left on the FIRST Job's Work."""
         workers = self.two_jobs()["workers"]
         for one in workers:
-            if one["worker_id"] == worker_id:
+            if one["worker_id"] in worker_ids:
                 self.bound_worker(one, self.work)
         return {"workers": workers}
 
@@ -12977,9 +12999,11 @@ class EveryJobRoleIsValidatedBeforeAllocation(EachJobBindsItsOwnDeploymentAndLin
         -- rather than a RESERVED allocation holding capacity for a stage
         `single_worker` must then refuse forever, one tick at a time. The
         positive control is the same Job's implementation stage, which is
-        coherent and therefore reaches both."""
+        coherent and therefore reaches both. 084L3 (owner Round 12: a
+        configured role restricts nothing): job-b's producer serves its
+        review too, so it is left on Work A as well."""
         job, _control, composed = self.serving_two(
-            **self.incoherent("review-worker-b"))
+            **self.incoherent("review-worker-b", "implementation-worker-b"))
         self.offered(job, [
             self.standalone("job-b", "review", SECOND_WORK)])
         refusal = self.admitting(job, composed, "job-b/review")
@@ -13012,10 +13036,11 @@ class EveryJobRoleIsValidatedBeforeAllocation(EachJobBindsItsOwnDeploymentAndLin
         worker job-b/review would have reserved is `review-worker` -- Job A's
         own reviewer, on Job A's Work -- so what proves the refusal took
         nothing is that Job A's review stage still reserves exactly that
-        worker and records its own canonical offer afterwards.
+        worker and records its own canonical offer afterwards. 084L3: every
+        job-b worker is left on Work A, since any of them serves a review.
         """
         job, _control, composed = self.serving_two(
-            **self.incoherent("review-worker-b"))
+            **self.incoherent("review-worker-b", "implementation-worker-b"))
         self.offered(job, [
             self.standalone("job-b", "review", SECOND_WORK),
             self.standalone("job-a", "review", self.work)])
@@ -13242,7 +13267,11 @@ class TheMultiJobIntegrationForwardsEveryCapability(unittest.TestCase):
         positional, named = [], {}
         for one in inspect.signature(getattr(self.held, name)).parameters.values():
             if one.kind is inspect.Parameter.VAR_KEYWORD:
-                named.update(selection="s", failure="f", authorization="a", profile="p", retention_policy_digest="d")
+                # Job 09C: every member the one-Job worker's own signature requires (`stage_class` included), read
+                # from it rather than listed here, so a member it gains is forwarded as given too.
+                worker = inspect.signature(single_worker._SingleWorker.recover_failed_input).parameters.values()
+                named.update({member.name: "the-" + member.name for member in worker
+                              if member.kind is inspect.Parameter.KEYWORD_ONLY and member.name != "stage"})
                 continue
             value = operands.get(one.name, "the-" + one.name)
             if one.kind is inspect.Parameter.KEYWORD_ONLY:

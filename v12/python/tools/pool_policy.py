@@ -4,6 +4,7 @@ from copy import deepcopy
 from contextlib import contextmanager
 
 from baton_v12.contracts import ContractRefusal, digest
+from baton_v12.job_manager import scheduler
 
 MEMBER = 'execution_policy_selection'
 
@@ -49,7 +50,8 @@ def prepare(document, inputs):
     after, new_inputs = deepcopy(document), deepcopy(inputs)
     supported = [digest(policy(seconds)) for seconds in (3600, 7200)]
     for worker in after['workers']:
-        if worker['role'] not in ('design', 'implementation', 'review'):
+        # 084L3 (owner Round 12): every worker that takes template stages, a stage worker (no role) too.
+        if not scheduler.template_role(worker['role']):
             continue
         given = worker['deployment']
         matching = [one for one in new_inputs['workers'] if one['worker_id'] == worker['worker_id']]

@@ -646,8 +646,12 @@ def write_frame(stream, document):
     stream.flush()
 
 
+def _is_bounded(value):
+    return type(value) is str and bool(value) and len(value) <= MAX_IDENTITY
+
+
 def _bounded(value, what):
-    if type(value) is not str or not value or len(value) > MAX_IDENTITY:
+    if not _is_bounded(value):
         raise Uncorrelated(f"{what} is bounded non-empty text")
     return value
 
@@ -805,6 +809,12 @@ def session_of(document):
     return given
 
 
+# 084B3: A LAUNCH NAMES ANY STAGE A TEAM TEMPLATE DECLARES (or an operation's own key), so a phase key is held to
+# what this program holds every manager-authored name to -- bounded non-empty text (`_is_bounded`) -- and never to a
+# fixed phase vocabulary. Its grammar is the manager's, which composed it; this program only reads it.
+MAX_RESOURCE_PHASES = 64
+
+
 def _job_execution(document, place):
     """`/3`'s Job context, held at the boundary the container reads it.
 
@@ -837,7 +847,7 @@ def _job_execution(document, place):
             f"{', '.join(JOB_EXECUTION_MEMBERS)}"
             + (f"; missing {', '.join(missing)}" if missing else "")
             + (f"; unexpected {', '.join(extra)}" if extra else ""))
-    if "stage_kind" in held and held["stage_kind"] not in ("implementation", "review", "integration", "research", "design", "design-review", "publication"):
+    if "stage_kind" in held and not _is_bounded(held["stage_kind"]):
         raise WorkerFault("launch", "unknown resource phase")
     if "resource_bounds" in held:
         caps = held["resource_bounds"]
@@ -899,8 +909,8 @@ def _job_execution(document, place):
             f"not name; a setting nobody here reads is one nobody here honours")
     for name, value in sorted(requested.items()):
         if name == "worker_resources":
-            kinds = ("implementation", "review", "integration", "research", "design", "design-review", "publication")
-            if type(value) is not dict or set(value) - set(kinds):
+            if type(value) is not dict or len(value) > MAX_RESOURCE_PHASES \
+                    or not all(_is_bounded(one) for one in value):
                 raise WorkerFault("launch", "invalid phase resource caps")
             for caps in value.values():
                 if type(caps) is not dict or set(caps) - {"cpu_millis", "memory_bytes"}:

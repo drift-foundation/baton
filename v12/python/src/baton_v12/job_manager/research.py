@@ -16,9 +16,22 @@ def refusal(message):
     return ContractRefusal("refused", "precondition", message)
 
 
+# THE MANUAL REPORT'S ONE STAGE, named by its template (084B1c): the operation's key, its role and the lane it is
+# launched in. Whether an execution IS a MANUAL report is its own MANUAL phase identity (`manual.phase_for_execution`),
+# never a stage key or role word: a team template's ordinary `research` producer is not one.
+STAGE = "research"
+
+
 def template():
-    return {"version": TEMPLATE, "roles": [{"role": "research", "kind": "research", "consumes": [],
+    return {"version": TEMPLATE, "roles": [{"role": STAGE, "kind": STAGE, "consumes": [],
                                            "depends_on": [], "produces": [REPORT]}]}
+
+
+def report_only(given):
+    """084B1c: does this worker deployment run only the MANUAL report? Its selected adapter is the report-only one
+    (`provider_policy.adapter(research=True)`), whatever role the worker names."""
+    from ..provider_policy import adapter_options
+    return adapter_options((given.get("provider_contract") or {}).get("adapter") or {})["research"]
 
 
 def outputs():
@@ -35,7 +48,7 @@ def delivery(given, phase):
     adapter = binding.get("adapter") or {}
     if (adapter.get("provider") != "claude" or adapter.get("research") is not True or not adapter.get("participation_sources")):
         raise refusal("research requires a selected report-only Claude provider with participation evidence")
-    if (given["launch_role"] != "research" or manifest["outputs"] != outputs()
+    if (given["launch_role"] not in (None, STAGE) or manifest["outputs"] != outputs()
             or given["retention_disposition"] != "retain"):
         raise refusal("research needs a report-only worker with retained findings")
     commit = phase.get("source_commit") or json.loads(given["task_bytes"]).get("base_commit")
@@ -47,11 +60,11 @@ def delivery(given, phase):
     manifest = dict(manifest, human_contract=contract, work_ref=dict(manifest["work_ref"], work_id=phase["work_id"]))
     manifest.pop("manifest_digest")
     manifest["manifest_digest"] = digest(manifest)
-    return dict(given, input_manifest=manifest, task_bytes=body)
+    return dict(given, launch_role=STAGE, input_manifest=manifest, task_bytes=body)
 
 
 def compatible(given, phase):
-    if (given.get("launch_role") != "research" or given["profile_name"] != phase["profile_name"]
+    if (not report_only(given) or given["profile_name"] != phase["profile_name"]
             or given["profile_digest"] != phase["profile_digest"] or given["policy_digest"] != phase["policy_digest"]):
         return False
     material = delivery(given, phase)
@@ -61,7 +74,7 @@ def compatible(given, phase):
 
 def prepare_submission(execution_job_id, descriptor):
     stage = {key: descriptor[key] for key in ("kind", "work_id", "profile_name", "profile_digest")}
-    if stage["kind"] != "research":
+    if stage["kind"] != STAGE:
         raise refusal("the selected assignment must declare the research role")
     stage["depends_on"] = []
     job = {key: descriptor[key] for key in ("input_digest", "policy_digest")}

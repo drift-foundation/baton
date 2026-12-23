@@ -71,12 +71,17 @@ def catalog(document, path, authority_uuid, jobs=None, control=None, authority=N
         from . import work_views
         result.update(work_views.join(document, work_snapshot, projects, teams))
         result.update(work_views.job_projection(result, jobs, authority, control, recovery))
-        result["project_catalog"] = dict(state="available", projects=projects)
+        # 098: the catalog's teams too, so a viewer's page header names the instance's team and project.
+        result["project_catalog"] = dict(state="available", projects=projects,
+                                         teams=[dict(team_uuid=uuid, display_name=name) for uuid, name in teams.items()])
         indexed = {row["project_uuid"]: row for row in projects}
         works = {work.get("work_id"): work for work in result.get("works") or [] if isinstance(work, dict)}
         result["jobs"] = []
         for job in document["jobs"]:
             job = host_run_identity(job, works)
+            # 095: a phase waiting for its bound worker names the busy Job by its display id.
+            from .projection import bound_wait_names
+            job = bound_wait_names(job, works)
             view = dict(job.get("project_binding") or {})
             if view.get("state") == "bound":
                 row = indexed.get(view["project_id"])

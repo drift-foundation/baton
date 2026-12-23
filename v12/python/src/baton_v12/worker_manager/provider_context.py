@@ -16,7 +16,7 @@ import uuid
 
 from ..contracts import ContractRefusal, canonical_text, check_no_durable_secret, digest, digest_of_bytes
 from ..contracts.errors import refuse
-from ..job_manager import ending, episodes, submission
+from ..job_manager import ending, episodes, stage_roles, submission
 from ..job_manager.store import job_signature
 from .. import worker_response
 from . import attempts, boundaries, intake, manifests, output, review_cycles
@@ -525,6 +525,12 @@ def _operation(action, context_id, use_id, revision):
 
 
 
+# THE CONTEXT IDENTITY'S ONE PURPOSE, as every admitted identity has spelled it (it is digested into each journalled
+# admission, so the spelling cannot change). It names what the context is for -- a producer's line -- and is no stage
+# key or role: every producer's context carries it (084C3).
+CONTEXT_PURPOSE = "implementation"
+
+
 def _payload(action, payload):
     keys = _ACTION_KEYS[action]
     # Historical admissions predate qualification_run. Validate their original
@@ -537,8 +543,8 @@ def _payload(action, payload):
         identity = _document(held["identity"], ("authority_uuid", "job_id", "work_id", "line_id", "participant", "principal", "purpose"))
         for value in identity.values():
             _text(value)
-        if identity["purpose"] != "implementation":
-            _refuse("only implementation context is supported")
+        if identity["purpose"] != CONTEXT_PURPOSE:
+            _refuse(f"only a {CONTEXT_PURPOSE!r} context is supported")
         for key in ("attempt_id", "writer_id", "stage_id"):
             _text(held[key])
         for key in ("profile_digest", "job_digest", "limits_digest", "input_digest", "policy_digest"):
@@ -729,8 +735,11 @@ def contexts(control):
 
 def _job_attempt(jobs, attempt_id):
     matches = [(stage, episode) for stage in submission.stage_rows(jobs) for episode in episodes.episodes_of(jobs, stage["stage_id"]) if episode["attempt_id"] == attempt_id]
-    if len(matches) != 1 or matches[0][0]["kind"] != "implementation":
-        _refuse("attempt is not a unique implementation episode")
+    # 084C3: A PRODUCER'S episode, read through the Job's frozen stage records, not by its stage key's word.
+    held = (stage_roles.stage_of(stage_roles.job_stages(jobs, matches[0][0]["job_id"]), matches[0][0]["kind"])
+            if len(matches) == 1 else None)
+    if held is None or not stage_roles.is_producer(held):
+        _refuse("attempt is not a unique producer episode")
     stage, episode = matches[0]
     return stage, episode, submission.job_of(jobs, stage["job_id"])
 
@@ -767,7 +776,7 @@ def _facts(control, jobs, authority, attempt_id, writer_id, profile_digest, *, l
     os.close(source_fd)
     if source_pins[-1] != [line["source_device"], line["source_inode"]]:
         _refuse("source object changed")
-    identity = {"authority_uuid": jobs.authority_uuid, "job_id": job["job_id"], "work_id": assignment["work_id"], "line_id": line["line_id"], "participant": assignment["participant"], "principal": assignment["principal"], "purpose": "implementation"}
+    identity = {"authority_uuid": jobs.authority_uuid, "job_id": job["job_id"], "work_id": assignment["work_id"], "line_id": line["line_id"], "participant": assignment["participant"], "principal": assignment["principal"], "purpose": CONTEXT_PURPOSE}
     return {"identity": identity, "attempt_id": attempt_id, "writer_id": writer_id, "assignment": assignment, "stage_id": stage["stage_id"], "episode": episode["episode"], "profile_digest": profile_digest, "job_digest": digest(job), "limits_digest": digest(submission.execution_limits_of(jobs, job["job_id"])), "repo_pin": pins, "source_pin": source_pins, "input_digest": runtime["input_digest"], "policy_digest": runtime["policy_digest"]}
 
 

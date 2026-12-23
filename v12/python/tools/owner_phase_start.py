@@ -12,14 +12,13 @@ import tempfile
 
 from baton_v12.authority import Authority, claim_signature
 from baton_v12.contracts import digest, digest_of_bytes
-from baton_v12.job_manager import JobStore, episodes, owner_phase_start as owner, start_withdrawal, submission
+from baton_v12.job_manager import JobStore, episodes, owner_phase_start as owner, scheduler, start_withdrawal, submission
 from baton_v12.worker_manager import AuthorityPort, ControlStore, claimed_offers_for
 from baton_v12.worker_manager import owner_phase_start as custody, review_cycles
 from tools import instance, single_worker, stack, stage_execution, stopped_settlement
 from tools.fresh_attempt_ports import InstanceOwnership
 from tools.manual_job import _owner_actor
 from baton_v12.job_manager import manual_direction
-from baton_v12.job_manager.stage_roles import assignment_role
 
 
 def _reference(value):
@@ -245,6 +244,13 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
             # Use the declared outgoing implementation route for review. For
             # a writer phase (implementation or design) reuse the original
             # claim route of its own stage, never an endpoint alias.
+            # 084L (owner Round 12): the workers THE ONE ELIGIBILITY (`scheduler.eligible`) admits to this phase, from
+            # the whole Run under its pins (`scheduler.run_bindings`); a configured role restricts nothing.
+            from baton_v12.job_manager import cost_tier, stage_roles
+            eligible, _ = scheduler.eligible_among(configuration['workers'], stage_roles.job_stages(jobs, stage['job_id']),
+                                                   scheduler.stage_record(jobs, stage),
+                                                   bound=scheduler.run_bindings(jobs, stage['job_id']),
+                                                   context=cost_tier.eligibility_context(jobs, stage))
             writing = 'design' if stage['kind'] == 'design' else 'implementation'
             producer = next(row for row in rows if row['kind'] == writing)
             prior = episodes.episodes_of(jobs, producer['stage_id'])
@@ -253,13 +259,16 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
                 failed = selection['prior'][stage['stage_id']]['attempt_id']
                 routes = {claim['work_route'] for claim in claimed_offers_for(control, failed)}
             elif stage['kind'] == 'review':
-                routes = {one['deployment']['review_route'] for one in configuration['workers'] if one['role'] == 'implementation'}
+                # 084L3 (owner Round 12): the outgoing review route every worker that may produce hands on to when it
+                # produces (`single_worker.lane_given`), whatever its configured role.
+                routes = {single_worker.lane_given(one['deployment'], scheduler.PRODUCER_LANE)['review_route']
+                          for one in scheduler.stage_workers(configuration['workers'])}
             if not routes and stage['kind'] in ('implementation', 'design'):
                 routes = {work['route']}
             if len(routes) != 1:
                 owner.refuse('the selected phase has no unambiguous configured route')
             route = routes.pop()
-            workers = [one for one in configuration['workers'] if one['role'] == assignment_role(stage['kind']) and authority.handles_route(route, one['deployment']['participant'])]
+            workers = [one for one in eligible if authority.handles_route(route, one['deployment']['participant'])]
             if not workers:
                 owner.refuse('no configured phase-specific worker handles the selected route')
             fixed = authority.assignment_of(stage['work_id'])
@@ -302,8 +311,13 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
 def _failed_input(configuration, jobs, control, authority, selection):
     from baton_v12.job_manager import failure_analysis
     from baton_v12.worker_manager import failure_cause, frozen_output_of
+    from baton_v12.job_manager import owner_phase_start as selected_start, stage_roles
     adopt = manual_direction.adopting(selection['candidate'])
-    if selection['stage_kind'] != 'implementation' and not adopt:
+    # 084C3: the selected stage's FROZEN record and its exact producer classify the recovery, never a key's word.
+    selected, producing = selected_start.recovered_producer(jobs, selection['job_id'], selection['stage_kind'])
+    if producing is None or not (adopt or stage_roles.is_producer(selected)):
+        if adopt:
+            owner.refuse('adoption requires a review of exactly one producer')
         return None
     prior = selection['producer'] if adopt else selection['prior'][selection['stage_id']]
     if adopt:
@@ -326,7 +340,7 @@ def _failed_input(configuration, jobs, control, authority, selection):
     frozen = frozen_output_of(control, original)
     if frozen is None or frozen['disposition'] != 'unable':
         if adopt:
-            owner.refuse('adoption requires a sealed verification-failed implementation')
+            owner.refuse('adoption requires a sealed verification-failed producer')
         return None
     declaration = failure_cause.declaration_of(failure_cause.attempt_failure_cause_of(control, original))
     if declaration is None or failure_cause.decode(declaration['declared_ending']) != (True, 'verification-failed'):
@@ -335,10 +349,11 @@ def _failed_input(configuration, jobs, control, authority, selection):
         return None
     failure = failure_analysis.classified_failure(control, original)
     authorization = owner.recovery_authorization(jobs, authority, selection)
-    stage = next(row for row in submission.stages_of(jobs, selection['job_id']) if row['kind'] == 'implementation')
+    stage = next(row for row in submission.stages_of(jobs, selection['job_id']) if row['kind'] == producing['key'])
     operations = stopped_settlement._composed(configuration, jobs, control)
     try:
         retained = operations.recover_failed_input(stage=dict(stage, **prior), selection=selection, failure=failure,
+            stage_class=selected['kind'],
             authorization=authorization, profile=stage_execution._profile_of(configuration, None),
             retention_policy_digest=configuration['retention_policy_digest'])
         if adopt:

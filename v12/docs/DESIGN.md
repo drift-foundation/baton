@@ -408,6 +408,7 @@ records and their replay contracts; no existing Run or Job is reinterpreted.
 **ID-6.** Roles describe intent: design, implementation, research, review, tuning,
 integration and approval. Providers/models are independently configured runtime
 capabilities. A capable worker may serve multiple intents serially. Implementation and review each retain their assigned worker for the Run under SCH-3a.
+*Owner ruling 2026-12-22 (Job 084, Round 12: "workers can fulfil any role, sticky context matters only"; supersedes any reading of this rule, SCH-3, SCH-3a or the nine-worker selection that binds a worker to a role lane):* a role names a stage's intent and chooses no worker. Any worker may serve any stage (research, design, implementation or review), subject only to review independence (judged on canonical principals, never on aliases), provider diversity when the Run requires it, the stage's tier floor and explicit pins (SCH-1c, *Binding and independence*). A worker's configured role stays readable and restricts nothing. "Retain their assigned worker" now reads per binding slot: later stages and rounds of the Run keep the worker that holds their context (sticky context).
 Release execution capacity between attempts when settlement permits it. Required independent review
 is a hard separation constraint.
 
@@ -986,7 +987,11 @@ each resource. The effective values MUST be validated at admission against the
 profile ceiling, persisted for inspection, and passed to Docker. Excessive or
 invalid values MUST refuse, never clamp. CPU uses integer millicpus and RAM
 uses integer bytes. RAM is distinct from Docker's total RAM-plus-swap limit;
-this selection does not introduce a swap policy.
+this selection does not introduce a swap policy. A team sets its own worker
+ceilings (Job 099, owner 2026-12-22): `pool add-worker --cpus N --memory SIZE`
+(omitted: 2 CPUs / 4 GiB) and `pool set-resources` on a stopped instance, which
+recomposes the worker under a new runtime profile and pool generation, remaps
+live stages onto it and leaves every admitted Job's caps unchanged.
 
 Historical admissions MUST retain their 2 CPU / 2 GiB defaults and explicit
 pins on replay, restart and retry. A new default MUST NOT rewrite an existing
@@ -1989,8 +1994,22 @@ stopped, the manager copies the workspace into Baton's repository: regular
 files with their executable bit; symlinks as links, never followed; every
 `.git` entry at any depth is skipped and the top-level one is kept as an
 opaque tarball for evidence, never opened; devices, FIFOs and sockets are
-skipped. How the worker produced its files does not matter, and its own
-commits are not imported. No earlier ending step refuses what capture skips or
+skipped. Paths the line's `.gitignore` rules exclude, as Git interprets them
+(negations and nested `.gitignore` files included; a path Baton's commit
+tracks is never ignored; a `.gitignore` file itself is always copied), are not
+copied; an ignored directory is not entered. Baton's own Git answers which
+paths those are, with Baton's line repository as the Git directory and the
+workspace as the work tree, and the same rules are applied inside an embedded
+repository (a directory with its own `.git`); the worker's `.git` is never
+opened for it (Job 09A, owner 2026-12-22). The entry, byte and depth ceilings
+count only what is copied -- not `.git` entries, reserved protocol or declared
+outputs (recorded beside Baton's repository at each delivery) or special files
+-- and every ending-time check uses the same rule; untracked files that are not
+ignored count and are copied. The top-level `.git` evidence tarball is bounded
+by the byte ceiling; past it the gap is recorded and the turn still captured. A byte-ceiling refusal is judged after
+the whole walk and names the largest counted paths; every ceiling refusal
+carries its exits, which status prints. How the worker produced its files does not
+matter, and its own commits are not imported. No earlier ending step refuses what capture skips or
 copies: special files and changed links never end a turn (owner rule B,
 2026-12-18). Every other materialization of a turn's files, including the
 `/3` Git-line verification view, treats them the same way: specials skipped,
@@ -2280,6 +2299,12 @@ findings, completion/correction/failure rules, and default execution/verificatio
 limits with permitted overrides. Start with implementation followed by independent
 review, not a general workflow framework. Deployment supplies workers, credentials
 and capacity; these are not operator-authored per-Run manifests.
+*Owner-approved 2026-12-20 (Job 084):* "not a
+general workflow framework" is superseded by SCH-1c, as are templates compiled into
+the build: templates are files, a team installs its own, and the built-in templates
+ship as files of the same format. A template is still not a per-Run manifest: a Run
+names one installed template, and deployment still supplies workers, credentials and
+capacity.
 
 The Run manager owns validation and admission of the instantiated workflow through
 the existing owning APIs. The CLI requests the operation and reports its result.
@@ -2289,6 +2314,14 @@ source/result provenance, independent review and the resolved limits. SCH-1,
 DB-3 through DB-7, REC-7 and OBS-0/OBS-0a continue to apply. This extends SCH-1;
 it does not authorize live execution, deployment or authority cutover. Decision:
 [template-first creation](../../work/records/2026/10/finding-v12-development-coordination-pilot/FINDING.md#2026-10-24t003647z--template-based-job-creation-follows-accepted-retry).
+
+*Owner rulings 2026-12-20/21 (Job 084; approved 2026-12-21):* under SCH-1c provider workers are
+composed for no template: "every command that composes a worker names the template it
+is composed for" applies to the deterministic publication worker only, and the
+refusal of a selected worker whose declared outputs are not its template's result
+contract is replaced by SCH-1c's up-front check, since outputs come from the stage.
+"Every command that creates or schedules a Run names its template" stands, and no
+build default template remains anywhere (SCH-1c, *No default template*).
 
 **SCH-1b. Workflow phase names (owner 2026-12-16).** A workflow author names
 each template phase. A template defines a distinct, nonblank display name per
@@ -2313,6 +2346,262 @@ names survive later registry changes and custom templates no longer
 registered. A Run without a recorded template phase name — admitted before
 phase names, or by plain submission — is reported honestly under its
 role-derived label, marked as such, never relabelled.
+*Owner-approved 2026-12-20 (Job 084):* under SCH-1c "the stage kind and stage
+id remain the persisted identities and command operands" reads "the stage key and
+stage id"; a stage's `kind` names its behaviour, and display names stay display.
+Phase names are held in each template file, so names held beside frozen
+declarations are no longer needed.
+
+**SCH-1c. Templates are files; teams define their own (owner-approved 2026-12-20, Job 084).**
+Owner direction 2026-12-20: Baton supports arbitrary team-defined templates and
+stages and does not guess what teams need. A stage's role is the team's word; its
+kind is one of the behaviours Baton implements; code branches on kind, never on a
+role name.
+
+- *File.* `baton.v12.job-template/1`: UTF-8 JSON, at most 64 KiB, duplicate keys and
+  unknown members refused. Top level: `schema`, `template` (`NAME/N`: NAME a slug of
+  lowercase letters, digits and single hyphens of 2–48 characters, N a positive
+  integer; exact version `baton.v12.job-template.NAME/N`) and `stages` (1–8). A stage
+  carries `id` (slug; the stage key, which with the Job makes the stage id and is the
+  command operand; built-ins use today's kind words, so their stage ids do not move),
+  `name` (SCH-1b display name), `role` (a slug the team chooses, shown and delivered
+  to the worker; no behaviour depends on it and it has no reserved word), `kind` (`produce`: a worker changes files and Baton commits them
+  as one candidate (FILE-4); `review`: a worker judges a candidate and returns a
+  verdict), `depends_on` (stage ids), `consumes` (output names produced by a stage it
+  depends on) and `produces` (the outputs the stage itself writes, `[{output,
+  max_bytes}]` in Baton's order `proposal`, `findings`, `logs`, `handoff`, `response`,
+  1 byte to 100 MiB, default 1 MiB); optionally `tier` (a tier of the instance's tier
+  map; the stage runs exactly at it, up or down from the Job's default tier; *owner
+  ruling 2026-12-22, Round 13 decision 2, supersedes "exactly": it is the stage's
+  floor, see Tier per assignment*),
+  `provider` (a provider id; the stage runs on a worker of that provider instead of
+  the Run's default producer or reviewer worker), `approval` (`"owner"`),
+  `instructions` (at most 4096 bytes,
+  frozen in the Run and delivered after the Job's task on every turn of the stage;
+  behaviour is never inferred from it) and `resource_limits` (§6 phase caps). Output
+  names are Baton's: a produce stage writes `proposal` and optionally `handoff`, a
+  review writes `findings`, `logs` and optionally `response`; a template's producers
+  write `handoff` exactly when its reviews write `response`. The Run's output
+  declaration is the union of its stages' outputs in Baton's order. No phase is
+  special (owner 2026-12-21): no behaviour depends on a stage's id, name, role word
+  or position beyond what these fields and the request's operands declare. Completion, correction and failure are derived from the kinds: completion
+  is the delivery review's accepted verdict, delivering the last producer's
+  `proposal`; correction reruns the producer that made the current candidate, then
+  the review; failure holds. The terminal policy and the one permitted override
+  (`execution_limits`) are unchanged.
+- *Approval is a field, not a kind.* An approving stage would have no worker, role,
+  outputs or model, and a field keeps the approval its own decision line
+  (SCH-1b). SCH-2n governs every stage marked `approval: owner` (see its amendment).
+- *Validation.* One validator runs on `template check FILE [--instance I]`, `template
+  add`, every creation naming a template and every built-in at load. Beside SCH-1b's
+  name rules and the existing graph checks it refuses, naming the fix: a malformed or
+  unknown member, a duplicate id or an unknown output; a cycle, or dependencies that
+  let two stages run at once; a review that does not consume `proposal` from exactly
+  one producer it depends on; a last stage that is not the delivery review (the review
+  of the last producer), so every other stage, including any earlier review, finishes
+  before it; a producer with more than one review; more than one `approval`, or one on
+  the last stage; a stage writing another kind's outputs; a `provider` that is not
+  a slug; a delivery review whose `provider` equals a producer's `provider` (*owner
+  ruling 2026-12-22, Round 13 decision 1, supersedes this last refusal: another
+  provider is preferred and required only by the Run's `--provider-diversity
+  required`, which the binding sets check up front; the file may name the same
+  provider*). With an
+  instance (`--instance`, `template add`, creation) it also refuses a `provider` with
+  no installed adapter and applies the up-front check below.
+- *Execution.* Transitions are serial and come from the frozen graph: a stage is
+  eligible when the stages it depends on succeeded and, past an `approval`, the owner
+  approved at the current epoch. Producers build on the Run's one line, the first
+  from the Job's source commit and each later one from the line's current checkpoint.
+  After an intermediate checkpoint the line admits the next producer's writer only
+  when it names that frozen checkpoint, as a correction writer does today.
+  The worker receives the Job's task, scope and acceptance, then the stage's id, name,
+  role and frozen `instructions`, the outputs it writes and the model and level its
+  assignment runs, then any approval receipt. The producer the delivery review
+  consumes is the delivering one; a checkpoint of any other producer is
+  intermediate: it is frozen and advances the line,
+  takes no verification gate, is shown as not verified, and is never
+  delivery-eligible. The task, the Job's shared input whose bytes make the Job input
+  identity, is unchanged and keeps its verification command; the Job's input manifest
+  declares the Run's output declaration. What differs per assignment travels in the
+  attempt's assignment context, the host-published read-only document beside the task
+  (today's native handoff context, now delivered on every attempt). It gains a
+  `stage` member: key, name, role, kind, instructions, the outputs the stage writes,
+  the tier, provider and `model@level` the assignment runs, and the checkpoint
+  disposition `intermediate` or `delivering`. It is composed before launch and
+  journalled under the attempt, so every recomposition and replay of that delivery
+  reads the same bytes, and producer and reviewer assignments share one Job input
+  identity. For an intermediate assignment Baton prepares no verifier, the
+  verification context refuses to build, and the adapter skips its own check and
+  returns a successful candidate with verification `not-run` (reason: intermediate
+  checkpoint), which the manager accepts without gate evidence. The delivering
+  producer takes managed verification and the gate apply to it as to
+  an implementation today. The approval fence is checked at dispatch for every stage
+  after an approval. A review judges the change since the last accepted review, or
+  since the Job's source if none, so a review after unreviewed producers judges the
+  complete accumulated change; independence excludes every producer of the Run.
+  Correction, correction allowance, no-progress rounds, failure holds and
+  cancellation are unchanged and apply to the producer the review consumed from. The
+  Run is ready for integration only when every stage of the serial graph has
+  succeeded and the delivery review (the last stage) has accepted; integration and
+  every reader select that review even when earlier reviews exist.
+- *One frozen stage lookup.* One module answers, from the Run's frozen resolution,
+  whether a stage produces or reviews, its lane (from its kind, never its role), its
+  tier and provider, the producer a review
+  judges, the delivering stage, the delivery review, the approval after a stage and
+  the next stage. Every behaviour that today tests a role or stage-kind word
+  (`implementation`, `review`, `design`, `design-review`, `research`) asks this lookup;
+  no other product module compares a stage or worker against such a word.
+- *Identity and the Job store.* A template is `NAME/N` plus the digest of its canonical
+  bytes. `template add` of an installed `NAME/N` with the same bytes is a no-op, with
+  other bytes is refused naming `N+1`, and a built-in's name is refused. The creation
+  request and the Run's retained resolution carry the whole file and its digest; the
+  Run reads stages, names,
+  instructions and rules only from them (SCH-1), and a replacement Run takes its
+  predecessor's bytes unless the owner names another template. *Job store schema 20
+  (Job 084 round 7, 2026-12-21; supersedes the round-6 text that stored name, role
+  and kind as separate columns, waited for every reader and kept the lane
+  constraints):* the stages table keeps the stage key in its existing `kind` column
+  (the key it has always held, unique per Job, `stage_id(job, key)`); a stage's name,
+  role and kind are not stored again but read from the frozen resolution through the
+  lookup, so the schema waits for no reader. A pool worker records no lane: a worker
+  that serves stages names none and serves both stage lanes, and only the
+  deterministic publication worker keeps the publication lane. *Owner ruling 2026-12-22 (Job 084, Round 12: "workers can fulfil any role, sticky context matters only"):* a
+  lane or role that an existing pool or install document still names on a worker that
+  serves stages is read and restricts nothing: that worker serves both stage lanes too,
+  and its configured lane is at most a preference among otherwise equal binding sets.
+  Only an operation's lane (publication, integration, a MANUAL report) keeps meaning. An allocation keeps
+  the lane of its stage, derived from the stage's kind, and refers to its worker
+  without a lane, so one worker can hold a producer allocation and later a review
+  allocation (still one live allocation per worker). The same bump creates 08C's
+  `conclude_refusals` table (owner 2026-12-21): per attempt, each distinct conclude
+  refusal message with its first and last time and its count, at most 8, written only
+  when the message changes, never overwritten and kept when the conclude settles;
+  status shows them. A release bumps once.
+  There is no converter from schema 19 and no in-place branch: the upgrade is
+  export/load (DEP-3a); this release's `job export` reads a schema-19 instance
+  read-only, and after a fresh install the team loads its Jobs, installs its templates,
+  rebuilds its pool and schedules explicitly.
+- *Installation.* The six built-ins ship as read-only files packaged with the runtime.
+  A team keeps its templates in its repository and installs each with `template add
+  FILE --instance I` as an immutable file under `<instance>/config/templates/`, after
+  the pool's workers are added and its tier map is set, since `template add` refuses a
+  template the pool cannot run. `template check`, `template list` (with each stage the
+  pool cannot run) and `template
+  show` complete the family. Installing a template needs no image or worker rebuild
+  and no restart.
+- *Workers.* *Owner rulings 2026-12-20/21 (Job 084; approved 2026-12-21):* a worker is a provider account in an image
+  (with its network, resource and workspace settings); its provider is its account's.
+  It names no role, template, model or level, and any worker serves any stage of any
+  template: a stage's outputs come from its assignment context and the adapter
+  declares and writes exactly those; nothing is compared against a worker's
+  composition. `pool add-worker` and `pool compose-worker` refuse `--role`,
+  `--template`, `--model`, `--requested-model`, `--reasoning-level` and
+  `--reported-identity`, naming the command without them, and the 07U per-template
+  rebuild is retired. The deterministic publication worker is unchanged. Baton's
+  internal operations (the MANUAL report, publication, integration) are keyed by
+  their own template or operation identity. A provider is an id with an adapter:
+  nothing in templates, the tier map, the picker or the checks enumerates providers,
+  so a further provider (for example Gemini) needs only its adapter and its catalog
+  vendor entry. `pool add-worker` and `pool check` print each worker's provider and
+  account.
+  *Owner ruling 2026-12-22 (Job 084, Round 12: "workers can fulfil any role, sticky context matters only"; supersedes "names no role" and the refusal of `--role`):* existing
+  configurations load unchanged. A worker's configured role (an install document's
+  `role`, `pool add-worker --role`, `pool compose-worker --role`) stays readable,
+  is never required and restricts nothing, so `--role` is accepted rather than
+  refused. The refusal of `--template`, `--model`, `--requested-model`,
+  `--reasoning-level` and `--reported-identity` stands.
+- *Tier map.* *Owner rulings 2026-12-20/21 (Job 084; approved 2026-12-21):* a mandatory instance setting: per provider, each tier it
+  serves maps to one `model@level` and the identity the provider reports for that
+  model. `pool set-tier PROVIDER TIER MODEL@LEVEL --reported-identity ID --instance I`
+  sets an entry and `pool set-tier PROVIDER TIER --remove --instance I` removes one,
+  with the stack stopped; the map is frozen in each pool generation, so a reservation
+  reads no file, and a change mints a generation. The map is kept in the instance's
+  configuration (its pool settings). No release ships a model in it; INSTALL shows a
+  marked example. Any `model@level` is passed through as stated (owner 2026-12-21):
+  the shipped model catalog does not gate which models may be mapped and gives at
+  most a vendor or family hint; the level follows 06D's spelling, and attribution
+  checks against the entry's `--reported-identity`. The map is the owner's statement
+  of what that provider's accounts can run. Readiness has no start-tier rule (owner
+  2026-12-21): `pool check` is NOT READY without a map, or when a stage of an
+  installed template cannot be run by the pool and the map, naming the `pool
+  set-tier` command.
+- *Tier per assignment.* *Owner rulings 2026-12-20/21 (Job 084; approved 2026-12-21):* a Job's default tier is the owner's `--tier`,
+  else the instance's start tier; a stage's `tier` overrides it up or down and the
+  stage runs exactly that tier. There is no review floor, no nearest-lower fallback and
+  no design-proposed tier. Each assignment freezes its tier, provider and `model@level`
+  in its assignment context, and every reader (argv, attribution, commit trailers,
+  status) reads that selection. A tier change never needs another worker.
+  *Owner ruling 2026-12-22 (Job 084, Round 13 decision 2; supersedes "the stage runs
+  exactly that tier"):* a stage's tier is a floor. Any worker at or above the stage's
+  tier may serve it: a worker whose provider's tier map has an entry at the stage's
+  tier or a higher one. Not yet ruled (open owner decision, 084L2): which of a
+  provider's entries at or above the floor an assignment runs. Teams set tiers
+  per stage in the template (in practice design 2, implementation 1, review 1 or 2),
+  so a template stage's `tier` is part of the release that carries this rule. The
+  Job's default tier still applies to a stage that names none, and no review floor
+  over the producer's tier returns.
+- *Binding and independence.* *Owner rulings 2026-12-20/21 (Job 084; approved 2026-12-21):* a stage naming `provider` runs on a worker of
+  that provider; a stage without one runs on the Run's default producer worker
+  (produce) or default reviewer worker (review). A Run binds one worker per kind and
+  provider it uses, re-picked only when that worker is removed, held, paused or
+  reassigned, and every re-pick keeps these rules. The first dispatch binds the whole
+  set at once, choosing only among sets that can run every stage of the Run: each
+  stage's tier has a tier-map entry for its worker's provider, no review's worker is a
+  producer's worker, and the delivery review's provider differs from every producer's
+  provider. SCH-3b ranks among those sets. A model change within a worker starts a
+  fresh context.
+  *Owner rulings 2026-12-22 (Job 084, Round 12 and Round 13 decisions 1 and 3;
+  supersede the delivery review's other provider as a hard rule (O9) and any role
+  restriction on a slot):* any worker may fill a producer slot or a reviewer slot. A
+  binding set is feasible when each stage's tier floor is met (*Tier per assignment*),
+  no review's worker shares a worker, participant or canonical principal with any
+  producer of the Run (independence is judged on principals, so an alias of a
+  producer never reviews it), and, only under `--provider-diversity required`, the
+  delivery review's provider differs from every producer's provider (and from every
+  provider that already produced in the Run). Otherwise a delivery review on another
+  provider is preferred, not required. Sets rank: the slots a set keeps as bound
+  first, then a delivery review off every producer's provider, then SCH-3b's
+  identity distance, then a worker whose configured lane matches its slot (a
+  preference only), then worker ID; a fresh reservation without a tier map keeps the
+  same order (identity distance, then lane), then SCH-3a's least recently assigned. Stickiness is kept (decision 3): a Job waits for its bound
+  worker while that worker is busy and never takes a fresh context instead; the
+  binding is re-picked only when its worker is removed, held, paused or reassigned.
+- *Checked up front, never mid-Run.* `template check --instance I`, `template add`,
+  `pool check` (for every installed template, so a tier-map or pool change that
+  strands one is reported) and creation (`job create --schedule`, `job schedule`,
+  `job replace-run`) refuse when no binding set exists, naming the stage, its tier and
+  the provider, and the fix (`pool set-tier` or `pool add-worker`). Stages without a
+  `tier` are checked at the Job's default tier at creation and at the start tier
+  elsewhere. A worker removed or paused after creation takes SCH-3c's existing
+  DECISION hold, not a template refusal. Workers composed before this change are
+  rebuilt with the pool at the upgrade.
+  *Owner ruling 2026-12-22 (Job 084, Round 12: "workers can fulfil any role, sticky context matters only"; supersedes the rebuild sentence):* workers composed before this
+  change load unchanged and are not rebuilt: their configured role restricts nothing,
+  and a design adapter keeps its recorded roles while serving any stage.
+- *No default template* (owner 2026-12-21). Creation, scheduling and template
+  resolution take no build default. `job export` records each Job's template and
+  `job load` records it on the Job, recording design-code/1 as design-code/2; an
+  export entry without one is refused, naming the `template` member to add.
+- *Status.* Every surface shows the frozen stage name keyed by stage key, counts
+  attempts per stage, shows the approval on its own line and intermediate
+  checkpoints as not verified, and reads the declared delivery review.
+- *Built-ins.* implementation-review/1 and /2 share one graph and one baseline
+  validation; /3 adds the handoff outputs and /4 the 100 MiB candidate cap.
+  design-code/1 keeps its approved continuation as two explicit producer/reviewer
+  pairs reusing the `implementation` and `review` roles, so one sticky implementer
+  writes the design and the code; design-code/2 is the same graph with a `design`
+  role. Both carry `approval: owner` on their design review. Each file is proved
+  against the former tables before those are removed; design-code/1's explicit pairs
+  and display names are the one intended difference.
+  *Owner rulings 2026-12-20/21 (Job 084; approved 2026-12-21):* design-code/1 is retired (owner
+  2026-12-21), leaving five built-ins; a loaded Job that used it continues as
+  design-code/2, whose design and implementation run on the Run's default producer
+  worker and whose two reviews run on its default reviewer worker. No built-in names
+  a `tier` or a `provider`.
+- *Out of the first version.* Parallel stages; several reviews of one producer;
+  sending work back from an approval point; approval by anyone but the owner;
+  outputs other than the two kinds' own; retiring installed templates; templates
+  including templates; per-Job stage edits.
 
 **Creation on a serving instance (owner 2026-11-26).** The same ordinary
 creation command MUST work whether or not the instance's manager is serving.
@@ -2421,6 +2710,8 @@ archive/restore visibility actions. Existing MANUAL Runs retain their lifecycle.
 
 **SCH-2n. Owner approval of a reviewed design.** Select the design-to-code workflow by frozen template version at Run creation. It carries design, independent design review, owner approval, code implementation and independent code review with correction. Existing ordinary template versions retain their bytes and outcomes. Only an opted-in Run with a matching accepted design verdict shows “Awaiting design approval” and the reviewed revision.
 
+*Owner-approved 2026-12-20 (Job 084):* under SCH-1c these rules govern every stage a template marks `approval: owner`, and the Run shows “Awaiting owner approval: NAME”. Commands: `run approval R` writes the approval document and `run approve R --document FILE` approves it; `run design-proposal` and `run approve-design` are refused naming them. The approval may follow a producer, with no verdict: it then binds the Run and its Job, the stage key, the exact producer checkpoint (id, head and tree), the next assignment (stage key, role, tier, provider and `model@level`, work scope, test scope and verification; owner rulings 2026-12-20/21, proposed, replacing the worker template), the owner, the ID and content digest of each active ruling, and the epoch. After a review it binds the same plus that review's exact accepted verdict ID. Decision identity (Run and epoch), exact replay, refusal of conflicting content and of a stale epoch, checkpoint or ruling, epoch invalidation by recorded replacement chains, the single-transaction receipt and continuation, and exactly one launch of the next stage after restart apply unchanged to both. The next stage's worker receives the receipt.
+
 Through v12, show the proposed implementation assignment and accept approval from the authenticated owner. Bind the Run and its Job, design checkpoint, head and tree, exact accepted independent verdict ID for that design, owner identity, implementation work scope, test scope and verification, and the ID and content digest of each active owner ruling. Commit the receipt and one pending continuation together in a single Run Store transaction. The decision identity is the Run and the continuation’s approval epoch, which starts at zero. The rest of the binding is the decision’s content. Only an authenticated owner request reaches the lookup, which runs in this order. An existing decision under that identity with identical content returns its original receipt and leaves launch eligibility unchanged, even after its epoch is superseded. Different content under an existing identity refuses and names the recorded decision. With no decision recorded under that identity, a stale or unknown epoch refuses. Otherwise refuse a stale design revision, a foreign or unaccepted verdict, or a ruling digest that is no longer current; else commit, rechecking the epoch inside the transaction. No refusal changes a receipt, the epoch or eligibility.
 
 Deliver the approved design bytes, scope, verification and frozen ruling snapshot to the code worker. New rulings arrive through the inbox. Before launch, invalidation follows the recorded replacement chain from each ruling message bound by the latest approval. The chain is that message, the message recorded as replacing it, the message replacing that one, and so on. Each recorded replacement or withdrawal event on a chain advances the epoch once and holds dispatch until a fresh owner approval at the new epoch binds the current snapshot. Identify an event by its recorded replacement or withdrawal message, not its text. Replaying or redelivering an event, including after restart, returns the recorded hold without advancing the epoch again. A ruling outside every chain is a new ruling delivered through the inbox. It does not advance the epoch, even if its text matches a bound ruling. For example, R0 binds message A0, B1 replaces A0, and A2 restores A0’s text by replacing B1. Each replacement advances the epoch once, leaving it at 2. A delayed approval for epoch 1 is refused at epoch 2. Replaying R0 returns R0 and keeps dispatch held. Only a fresh approval at epoch 2 binding A2 makes the continuation eligible. Launch authorization requires a committed approval at the current epoch whose bound rulings are all current. Retain every receipt and the same continuation. Replaying an earlier receipt cannot reinstate a superseded approval. After restart between approval commit and dispatch, the eligible continuation launches exactly one implementation attempt on the original Run and Job. Preserve the design verdict while the code candidate receives its own independent review. The owner retains integration authority. See the [owner ruling and acceptance case](../../work/records/2026/11/finding-v12-approved-design-continuation/FINDING.md).
@@ -2445,6 +2736,10 @@ Owner clarification: ordinary pipeline transitions and design-resolvable questio
 and two independent reviewer lanes. Smaller pools are valid configurations but
 do not prove that target. Contention on one resource serializes that resource;
 independent Runs may share an immutable base and run concurrently.
+*Owner ruling 2026-12-22 (Job 084, Round 12: "workers can fulfil any role, sticky context matters only"):* the lanes above count capacity, not roles: any worker serves
+either kind of stage. Because a Job waits for its sticky bound worker, a team adds
+workers per account (several may share one subscription) so that sticky waits stay
+short; the subscription and the host set the ceilings.
 
 Owner selection, 2026-12-02 UTC. The Baton-v12 project pool target is nine distinct workers. Each of the codex-default, codex-pushcoin and Claude subscriptions backs one designer, one implementer and one reviewer per project. Design phases select from designers. Each worker has its own ID, context and serial execution capacity. Independent workers may execute concurrently on the same subscription. Smaller configured pools remain supported. [Decision record](../../work/records/2026/12/finding-v12-nine-project-workers-79800f5a/FINDING.md).
 
@@ -2457,6 +2752,22 @@ relevant producer and that reviewer. `design-code/1` remains the legacy workflow
 with one implementation assignment producing both design and code. New design
 Runs without eligible designers wait or report missing eligibility, never fall
 back to implementation workers.
+*Owner-approved 2026-12-20 (Job 084):* under SCH-1c both workflows are files.
+design-code/2's stages are design (role design), design-review (role review,
+`approval: owner`), implementation (role implementation) and review (role review).
+design-code/1 has the same four stages with the design stage on the implementation
+role, which keeps one sticky implementer for design and code. The shared review role
+keeps one sticky reviewer, and the fixed independence pairs become SCH-1c's rule
+(every producer of the Run is excluded).
+*Owner rulings 2026-12-20/21 (Job 084; approved 2026-12-21):* design-code/1 is retired and roles choose
+no worker (SCH-1c, *Built-ins* and *Binding and independence*).
+*Owner ruling 2026-12-22 (Job 084, Round 12: "workers can fulfil any role, sticky context matters only"; explicitly supersedes "Design phases select from designers" in the
+2026-12-02 selection and "New design Runs without eligible designers wait or report
+missing eligibility, never fall back to implementation workers" above):* any worker
+may serve a design stage. A design Run waits only for its bound worker, or when no
+worker meets the stage's independence, required diversity, tier floor and pins, and
+then it reports that as a DECISION. The nine-worker pool remains a valid
+configuration whose configured roles restrict nothing.
 
 Each worker MUST have a distinct canonical principal, private writable home,
 execution checkout and provider context. Context identity includes Authority,
@@ -2471,6 +2782,7 @@ accepted design verdicts, exact approved bytes, scopes, verification, rulings,
 epoch invalidation and exactly-once continuation across the phase boundary.
 
 **SCH-3a. First assignment and continuity (owner 2026-11-30).** Assignment stickiness is per Run. JR-4 governs fresh selection on a replacement Run and carries forward review history and independence obligations. At first assignment for a Run role, consider available project workers satisfying the Run’s allowed profiles and all hard independence requirements. For review, prefer a provider different from the implementer’s. Distinct subscriptions to the same provider count as one provider for this comparison. If only same-provider reviewers are available, select one when the Run permits it. A hard cross-provider requirement waits for a qualifying reviewer. Within the highest eligible rank, select the worker least recently given a new assignment, considering never-assigned workers first. Break an exact tie by ascending stable worker ID. Continuing an existing assignment does not count as a new assignment.
+*Owner ruling 2026-12-22 (Job 084, Round 12: "workers can fulfil any role, sticky context matters only"):* a "Run role" here is a binding slot (SCH-1c); every worker is a candidate for every slot, and "the Run's allowed profiles" are explicit pins, never a role lane. A cross-provider review is required only under `--provider-diversity required`.
 
 **SCH-3b. Ranking by worker identity (owner 2026-12-16; refines the provider comparison in SCH-3a).** Every worker profile declares an identity: vendor, model family and model. Account and worker ID come from the pool. The model is the model at its reasoning level, `model@level` (owner 2026-12-16, Job 05Q): the same model at two levels is two identities that differ in model. Each attempt records that identity as configured; a provider-reported actual model is recorded when available, and otherwise the attempt is labelled unconfirmed. Until its result is assessed it is pending instead, saying why: the provider has not started, the report is read when the Run hands in its result, or the handed-in result awaits assessment; a Run that ended without handing in a result is unconfirmed (Job 08A, PushCoin D50, 2026-12-21). For a fresh review assignment, rank each eligible reviewer by its first identity attribute that differs from the reviewed candidate's author, in this order: vendor, then family, then model, then account, then worker. A reviewer differing in vendor outranks one differing only in family, and so on, so the picker mixes identities as far as the pool allows. Within a rank, SCH-3a's least-recently-assigned rule and stable tie-break apply. Hard rules are unchanged: author exclusion, exact profile eligibility, context separation, and a required cross-provider review (`--provider-diversity required` is a floor at the vendor level). A same-vendor pairing is a lower rank, not forbidden, unless such a floor applies. Stickiness for context reuse is unchanged; ranking applies only to a fresh choice. Later work, not part of this rule: a configurable floor and rank, a deliberate exploration share and a pairings report judged by escaped defects (FINDING review-pairing, Job 05C).
 
@@ -2481,6 +2793,34 @@ epoch invalidation and exactly-once continuation across the phase boundary.
 - **Recording:** each attempt records its tier and why it was chosen (start, design or owner), and the Job records its starting and final tier.
 
 Tiers never override hard rules or the SCH-3b floor, and stickiness for context reuse is unchanged. Re-tiering to a new worker starts a fresh context, except that a same-vendor worker change tries the best-effort session resume of §9 (owner 2026-12-16, Job 05K).
+
+*Owner rulings 2026-12-20/21 (Job 084; approved 2026-12-21):* for every template stage, which from
+14.3 is every Run's stage:
+1. "A worker is a model at a reasoning level" (06D) becomes "an assignment runs a
+   model at a reasoning level", taken from the instance's tier map (SCH-1c).
+   `pool add-worker`'s `--model`, `--reasoning-level` and `--reported-identity` and
+   `pool compose-worker`'s `--requested-model`, `--reasoning-level` and
+   `--reported-identity` are removed, superseding the 06D bullet's flag requirements
+   and clarification 1's `--model` requirement. Every rule here or in SCH-3b about a
+   worker's model, level, identity or tier reads as the assignment's.
+2. The Job's default tier is the owner's `--tier`, else the start tier, and a stage's
+   own `tier` overrides it up or down. The review floor (05C), the nearest-lower
+   fallback and the design-proposed tier (clarification 8) are retired.
+3. The tiers are those the frozen tier map names. The catalog's tier placements
+   (`models[].tier`) are no longer read; the catalog keeps model identity, vendor,
+   family and level evidence as hints and gates no tier-map entry: a mapped
+   `model@level` runs as stated and its attribution is checked against the entry's
+   reported identity (owner 2026-12-21). The start-tier readiness rule (clarification
+   9) is retired: `pool check` asks only whether every installed template's stages
+   can be run by the pool and the tier map (owner 2026-12-21). A map change takes the
+   same refresh validation and dispatch hold as a tier-list change today.
+4. Untiered and unknown workers no longer exist, since workers name no model. "No
+   worker at the Run's tier" becomes "no binding set for the Run" (SCH-1c), with the
+   same DECISION hold and exits.
+Unchanged: level spelling, verbatim passing, no default, not confirmed by the
+provider; non-negative tier numbers, with tier 0 used only when asked; owner
+nominations (`job revise`, `job replace-run --tier`); no-progress rounds; every
+record.
 
 **SCH-3c reasoning levels and the start tier (owner 2026-12-16, Job 05Q).**
 - **A worker is a model at a reasoning level, and names both (owner ruling 2026-12-18, Job 06D; supersedes the optional level and the provider-default level of 05Q).** Every provider worker carries BOTH a model and a reasoning level; there is no default anywhere. `pool add-worker` (`--model`, `--reasoning-level`) and `pool compose-worker` (`--requested-model`, `--reasoning-level`) refuse a worker of any role but publication that lacks either. The one check (`next_run_bindings.provider_choice`) runs where the installed pool's composer builds a worker's runtime identities (`deployment_identities`, for `pool compose-worker` and `pool add-worker`), and on a precomposed `--worker FILE` and in `pool check`, so no path creates a worker without both; a level is one token of lowercase letters and digits in words joined by single hyphens, so the argv, every display and the `Model-Level` trailer carry it byte for byte. Every template a refusal prints comes from one builder: the owner's own command, in the owner's flag spelling, with each missing flag (`<model>`, `<level>`) inserted before any `--`; a precomposed document lacking either is refused with the one recomposition template (`pool compose-worker` generated from the flags that command requires and the operands the document records, a placeholder for each value it does not record), and `--reasoning-level` with `--worker FILE` is refused (recompose it). The deterministic publication worker has no provider and is exempt. The provider selection carries the level as `reasoning_level`, and Baton passes the model and the level verbatim on every fresh and resumed start: Codex `-c model_reasoning_effort="LEVEL"`, Claude `--effort LEVEL`, after the model argument. Baton does not validate a level against its catalog: the provider CLI is the authority, and a CLI refusal at start is reported as is. The level lives only in the selection, and every reader (argv, status, the TUI, `pool check`, tier, the commit trailers `Model` and `Model-Level`) reads it and nothing else: `model@level` as passed, and a worker naming none reads as `model@unknown`, untiered, `Model-Level: unknown`, everywhere. A level is what Baton requested: no provider confirms the level it served, so attempt detail says "not confirmed by the provider". Every worker but publication that names no level (with a selection or without one, any role) is NOT READY in `pool check`, with the one recomposition template naming `--reasoning-level <level>`; nothing is stopped or rewritten.
@@ -2498,7 +2838,7 @@ Tiers never override hard rules or the SCH-3b floor, and stickiness for context 
 6. **Catalog matching.** Patterns are globs matched against `--model` with any `[...]` suffix stripped; the first entry whose model glob matches gives identity, and the first entry placing the pair gives the tier. A pattern with `@` also matches the worker's level (05Q). A bare pattern places every level; no pattern names `default`. Initial tiers (version 2): 1 `claude-sonnet-*`, `gpt-6*-sol*`, `gpt-6*-terra*`, `claude-opus-*@low`, `@medium`, `gpt-6*-astra*@low`, `@medium`, `@high`; 2 `claude-opus-*@high`, `@xhigh`, `gpt-6*-astra*@xhigh`, `claude-fable-*@low`, `@medium`, `@high`; 3 `claude-opus-*@max`, `gpt-6*-astra*@max`, `@ultra`, `claude-fable-*@xhigh`, `@max`; untiered `claude-haiku-*`, `gpt-6*-luna*`.
 7. **Re-tiering and stickiness.** A re-tiering (a design tier, a restart on a new catalog version, entering tiering) is an intended exception to implementation stickiness: it rebinds implementation to a worker of the new tier. A bound reviewer below the reviewed attempt's tier is re-picked, and the re-pick is recorded. A bound reviewer at or above it stays bound for context reuse.
 8. **Design-proposed tier.** A design proposal may carry an optional `tier` and `tier_reason`, recorded when the design is approved. An owner `--tier` given at creation or replace-run always overrides it.
-9. **No workers at the start tier (owner 2026-12-17).** A pool with no implementation worker at the start tier is not ready (`pool check` names the fixes: add a worker at that tier, or set `start_tier` to a tier present), since a higher tier is used only when the owner nominates it and a lower one only when asked; a Run there holds DECISION naming the same fixes and the nomination.
+9. **No workers at the start tier (owner 2026-12-17; retired 2026-12-21 by the Job 084 rulings, item 3 above: readiness asks only whether every installed template's stages can run).** A pool with no implementation worker at the start tier is not ready (`pool check` names the fixes: add a worker at that tier, or set `start_tier` to a tier present), since a higher tier is used only when the owner nominates it and a lower one only when asked; a Run there holds DECISION naming the same fixes and the nomination.
 10. **No-progress rounds (coordinator 2026-12-16; escalation removed by owner ruling 2026-12-17).** A round makes no progress when its changes-requested findings have the same content digest as the previous changes-requested verdict of the Run, or when its attempt was abandoned without a candidate; the count is shown, never acted on. An unchanged candidate takes the Job 054 hold, and the correction-round allowance and its hold are unchanged at every tier. A Run that reserved a worker before this rule stays untiered and keeps its frozen meaning (no tier choice, no review floor). A replacement Run starts at the owner's tier, else its design's, else the instance's start tier (05Q). Every record is journalled in the Job store (no schema change): the Run's tier records (start, design), each attempt's tier and why, each round's findings digest, the owner's tier and the Job's `fit`. `job create`/`job revise --tier N --fit KIND` (parked) and `job replace-run --tier N` record the owner's tier for the Job; the Job status carries `cost_tier` and `fit`, each phase its attempt tier, and the index shows TIER (blank for an untiered Run).
 
 
@@ -4601,7 +4941,11 @@ installed commands only, and every refusal names its fix.
      parked `job create` records no Run and needs no worker. It is refused
      before any effect, naming the
      role and the `pool add-worker … --role <role>` line, rather than admitted
-     as a Run that waits naming the role. The Jobs an install document carries
+     as a Run that waits naming the role. *Owner ruling 2026-12-22 (Job 084,
+     Round 12):* a role restricts no worker, so a stage is unserved only when
+     no binding set exists (SCH-1c, *Checked up front*); the refusal names the
+     stage, its tier and provider and the `pool set-tier` or `pool add-worker`
+     fix, never a `--role`. The Jobs an install document carries
      are created by `instance bootstrap` directly, outside that port, so
      bootstrap's `held` holds the same rule to them: it refuses a document
      whose non-terminal `jobs` owe a stage no worker serves, naming the same
@@ -4813,9 +5157,13 @@ in-place legacy-compatibility branch without the owner's approval.
   retained request when the creation never committed. Runs, attempts, evidence
   records, credentials, pool and catalog configuration, projects and earlier
   objective revisions are not carried. Archive visibility is carried (owner
-  ruling 2026-12-21, Job 08Y): an archived closed Job carries its archive time
+  ruling 2026-12-21, Job 08Y): an archived Job carries its archive time
   (`archived_at`, optional in export version 1), and load records it archived
-  at that time through the archive owner; an open Job never loads archived. Export is
+  at that time through the archive owner. Owner 2026-12-22 (Job 093, PushCoin
+  D57, superseding 08Y's "an open Job never loads archived"): the archive is
+  carried open or closed alike, and an archived open Job with a recorded
+  integration (an earlier finish archived it open) is exported closed
+  `satisfying` with the prose `job finish` closes it with. Export is
   read-only: the Authority's read API and the Job store's readers, through the
   one read-only instance opener (`instance.read_stores`).
 - **Export reads an earlier release's instance (owner ruling 2026-12-20,
@@ -4844,7 +5192,14 @@ in-place legacy-compatibility branch without the owner's approval.
   then journalled in the Job store, where they live; an interrupted load
   completes them only when that same load (its O) is rerun; a later load
   never adds a tier or kind to an existing Job. A Job keeps its canonical ID,
-  display ID, authors and message times. A closed Job loads closed with its
+  display ID, authors and message times. A loaded open Job is scheduled under
+  that full ID, whose prefix is another Authority's (owner 2026-12-22, Job
+  096): the Authority's own load record of the Job (its capture receipt's
+  `load_request_id`) is what makes it this Authority's Work. The prefix rule
+  is decided where the Authority is known (`authority.capture.relate_own_work`,
+  at nomination and for `pool compose-worker --job`), not in the pure manifest
+  checks, and still refuses, with its original message, a
+  foreign-prefixed Work id the Authority never recorded. A closed Job loads closed with its
   outcome and rationale. An open Job loads parked, because no Run is carried.
   All loaded Jobs belong to one project of the new instance.
 - **Idempotent by canonical ID.** A Job whose canonical ID already exists with

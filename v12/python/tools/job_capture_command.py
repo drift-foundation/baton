@@ -372,10 +372,13 @@ def create_main(argv, *, prog='baton-v12-stack job create', stream=None):
                 said = exc.message if isinstance(exc, ContractRefusal) else str(exc)
                 if args.source_file is None:
                     if isinstance(exc, ContractRefusal):
-                        raise command_errors.CommandRefusal(said + '; nothing was recorded') from exc
+                        raise command_errors.relayed(exc, said + '; nothing was recorded') from exc
                     raise
                 refused += 1
-                results.append(dict(state='refused', request_id=entry['request_id'], title=entry['title'], reason=said))
+                from baton_v12 import exits
+                held_exits = exits.exits_of(exc)
+                results.append(dict(state='refused', request_id=entry['request_id'], title=entry['title'], reason=said,
+                                    **({'exits': held_exits} if held_exits else {})))
     for result in results:
         if args.json:
             continue
@@ -435,7 +438,7 @@ def revise_main(argv, *, prog='baton-v12-stack job revise', stream=None):
                 receipt = receipt if created else (authority.operation_result(args.request_id) or act() if textual else shown)
             receipt = dict(receipt, **_recorded(jobs, _asked(held, work_id, args.request_id)))
         except ContractRefusal as refusal:
-            raise command_errors.CommandRefusal(refusal.message + '; nothing was recorded') from refusal
+            raise command_errors.relayed(refusal, refusal.message + '; nothing was recorded') from refusal
     if args.json:
         print(json.dumps(receipt, sort_keys=True), file=stream)
     elif args.title is None and args.objective is None:
@@ -513,7 +516,7 @@ def checked_tier(store, destination, tier, *, nothing='recorded'):
     rerun = 'rerun this command (nothing was ' + nothing + ', so the same --request-id is still unused)'
     scale = cost_tier.owner_scale(store, destination, rerun=rerun,
                                   configured=lambda: pool.configured_scale(destination, store=store))
-    cost_tier.check_tier(tier, tiers=scale['tiers'])
+    cost_tier.check_tier(tier, tiers=scale['tiers'], instance=scale.get('instance'))
     return dict(catalog_version=scale['version'],
                 **({'awaits_generation': scale['awaits_generation']} if scale.get('awaits_generation') else {}))
 

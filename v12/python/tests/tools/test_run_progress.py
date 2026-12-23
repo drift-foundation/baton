@@ -54,6 +54,27 @@ class RecordedRounds(unittest.TestCase):
         self.assertEqual(self.count(), 1)
         self.assertEqual(run_progress.review_rounds(self.jobs, self.case.store, 'replacement', []), 0)
 
+    def test_094_the_exchange_reads_each_review_attempts_own_recorded_verdicts(self):
+        # The real verdict owner records both rounds; the reader returns each attempt's own, with its
+        # findings read from the locator the verdict retains (said with its path when the file is absent).
+        line = self.case.cycles.line()
+        first, _, one = self.round(line, 1)
+        _, _, two = self.round(line, 2, first['checkpoint_id'], 'accepted')
+        for attempt, verdict, disposition in (('review-attempt-1', one, 'changes-requested'), ('review-attempt-2', two, 'accepted')):
+            [held] = run_progress._verdicts(self.case.store, attempt)
+            self.assertEqual((held['verdict_id'], held['disposition']), (verdict['verdict_id'], disposition))
+            self.assertRegex(held['recorded_at'], r'^2026-12-15T12:00:0[12]')
+            self.assertEqual(set(held['findings']), {'path', 'text', 'problem'})
+            self.assertTrue(held['findings']['text'] is not None or held['findings']['path'], held['findings'])
+            # The round is the reviewed checkpoint's writer's attempt, read from the verdict's own checkpoint.
+            from baton_v12.worker_manager import review_cycles
+            writer = review_cycles.writer_of(self.case.store, review_cycles.checkpoint_of(self.case.store, verdict['checkpoint_id'])['writer_id'])
+            self.assertEqual(held['reviewed_attempt'], writer['runtime_attempt_id'])
+            self.assertIsNotNone(held['reviewed_attempt'])
+        self.assertEqual(run_progress._verdicts(self.case.store, 'review-attempt-3'), [])
+        self.assertIsNone(run_progress._response(self.case.store, 'never-ran'), 'no sealed result: no report')
+        self.assertEqual(run_progress.exchange(self.jobs, self.case.store, 'run'), {'job_id': 'run', 'stages': []})
+
     def test_missing_control_or_refused_history_is_unknown(self):
         self.assertIsNone(run_progress.review_rounds(self.jobs, None, 'run', self.stages))
         line = self.case.cycles.line()

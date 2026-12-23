@@ -12,16 +12,35 @@ from . import manifests, output, review_cycles, failure_cause
 DOCUMENT = 'implementation-response.json'
 
 
+RESTORE = 'restore the named digest from backup to its recorded custody locator'
+
+
+def _start_phase(phase):
+    """Job 09C: the owner's `run start-phase` for PHASE, rendered from its argv by the one renderer
+    (`command_line.inline`) as a template naming the words the owner replaces."""
+    from .. import command_line
+    return command_line.inline(['run', 'start-phase', '<run>', '--instance', command_line.instance(), '--phase', phase,
+                                '--request-id', '<request-id>'])
+
+
 def refuse(reason):
     errors.refuse('review response evidence: ' + reason
-        + '; fix: restore the named digest from backup to its recorded custody locator and retry. '
+        + '; fix: ' + RESTORE + ' and retry. '
           'If the original evidence cannot be recovered, select a fresh implementation with '
-          '`baton-v12-stack run start-phase RUN --phase implementation --request-id NEW-ID` '
-          '(replace RUN and NEW-ID); retain logs, ledger and source identity in /baton/out/attachments, '
+        + _start_phase('implementation')
+        + '; retain logs, ledger and source identity in /baton/out/attachments, '
           'then obtain a new independent review. Do not rewrite the accepted manifest.')
 
 
-def _custody_parts(artifact):
+def refuse_review(reason):
+    """094: the same custody refusal for a REVIEW's own retained response (the attachments its findings cite):
+    its recovery is the review, never a fresh implementation."""
+    errors.refuse('review attachment evidence: ' + reason + '; fix: ' + RESTORE + ', or rerun the review with '
+                  + _start_phase('review'))
+
+
+def _custody_parts(artifact, refused=None):
+    refuse = refused or globals()['refuse']
     locator = urlsplit(artifact['locator'])
     path = unquote(locator.path)
     if locator.scheme != 'file' or locator.netloc or locator.query or locator.fragment or not path.startswith('/'):
@@ -32,11 +51,13 @@ def _custody_parts(artifact):
     return parts
 
 
-def _read(artifact, limit):
-    """Read sealed local custody, not the producer's mutable response room."""
+def _read(artifact, limit, refused=None):
+    """Read sealed local custody, not the producer's mutable response room. REFUSED says a failure in place of
+    `refuse` (`refuse_review` for a review's own response)."""
+    refuse = refused or globals()['refuse']
     if type(artifact['bytes']) is not int or not 0 <= artifact['bytes'] <= limit:
         refuse('retained attachment exceeds its byte limit')
-    parts = _custody_parts(artifact)
+    parts = _custody_parts(artifact, refused)
     try:
         with ExitStack() as stack:
             parent = stack.enter_context(worker_response.opened('/', os.O_PATH | os.O_DIRECTORY))
@@ -146,7 +167,8 @@ def files_for(control, checkpoint_id, *, adoption=None):
     return delivered
 
 
-def _claimed_files(result, producer):
+def _claimed_files(result, producer, refused=None):
+    refuse = refused or globals()['refuse']
     claims = [one['result_metadata'][worker_response.SCHEMA] for one in result['outputs']
               if worker_response.SCHEMA in one.get('result_metadata', {})]
     if len(claims) != 1:
@@ -167,7 +189,7 @@ def _claimed_files(result, producer):
     def read(name, limit):
         if name not in artifacts:
             refuse('response lists an attachment absent from its manifest: ' + name)
-        return _read(artifacts[name], limit)
+        return _read(artifacts[name], limit, refused)
 
     return claim, read
 

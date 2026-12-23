@@ -24,6 +24,7 @@ def main(argv, *, clock=None, stream=None):
         result = recover(args, clock=clock or _utc_clock())
     except (ContractRefusal, runtime_upgrade.UpgradeRefusal, instance.InstanceRefusal, stack.StackRefusal) as error:
         print("Recovery held: " + str(error), file=stream or sys.stderr)
+        command_errors.print_exits(error, stream or sys.stderr)
         return 1
     print(json.dumps(result), file=stream or sys.stdout)
     return 0

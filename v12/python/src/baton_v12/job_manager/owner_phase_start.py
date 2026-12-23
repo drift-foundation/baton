@@ -20,6 +20,19 @@ def refuse(message):
     raise ContractRefusal('refused', 'precondition', message)
 
 
+def recovered_producer(store, job_id, key):
+    """084C3: the selected stage's frozen record (KEY among the Job's frozen stages) and the EXACT PRODUCER a recovery
+    of it works on: the stage itself when it produces, the producer it judges when it is a review (`stage_roles.pair`),
+    else `None`. One reader for the Start selection and the owner's failed-input recovery."""
+    from . import stage_roles
+    stages = stage_roles.job_stages(store, job_id)
+    selected = stage_roles.stage_of(stages, key)
+    if selected is None:
+        return None, None
+    return selected, (selected if stage_roles.is_producer(selected) else
+                      stage_roles.pair(stages, selected) if stage_roles.is_review(selected) else None)
+
+
 def selections(store, job_id):
     return main_thread._records(store, KIND, job_id)
 
@@ -185,7 +198,8 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
         if candidate is not None and candidate.get('correction', False) is None:
             if stage['kind'] != 'review' or not body or not evidence:
                 refuse('candidate adoption requires review, an owner reason and exact verification evidence')
-            producer = next((row for row in rows if row['kind'] == 'implementation'), None)
+            _, producing = recovered_producer(store, job_id, stage['kind'])     # 084C3: the review's exact producer
+            producer = next((row for row in rows if producing is not None and row['kind'] == producing['key']), None)
             record['producer'] = current_episode(store, producer['stage_id']) if producer else None
             if record['producer'] is None or record['producer']['attempt_id'] != candidate['attempt_id']:
                 refuse('adoption candidate is not the current implementation attempt')

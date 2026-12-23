@@ -133,12 +133,18 @@ def protocol_residue(store, adapter, original, manifest):
 
 
 @_actionable_prepare
-def prepare(store, *, selection, failure, authorization, profile, adapter, retention_policy_digest):
+def prepare(store, *, selection, failure, authorization, profile, adapter, retention_policy_digest, stage_class):
+    """Prepare the Start-pinned failed producer's input for its successor.
+
+    084C3: `stage_class` is the selected stage's FROZEN KIND (`produce` or `review`), which the Job owner reads from
+    the Job's records; the stage is classified by it, never by its key's word, and any other value refuses."""
     original = failure['attempt_id']
-    review = selection['stage_kind'] == 'review' and (selection.get('candidate') or {}).get('correction', False) is None
+    from ..job_manager import stage_roles
+    stage = {"kind": stage_class}
+    review = stage_roles.is_review(stage) and (selection.get('candidate') or {}).get('correction', False) is None
     prior = selection.get('producer') if review else selection['prior'][selection['stage_id']]
-    if (selection['stage_kind'] != 'implementation' and not review) or prior is None or original != prior['attempt_id']:
-        refuse('failed input is not the Start pinned implementation producer')
+    if (not stage_roles.is_producer(stage) and not review) or prior is None or original != prior['attempt_id']:
+        refuse('failed input is not the Start pinned producer')
     fixed = attempts.assignment_of(store, original)
     if (failure['authority_uuid'], failure['work_id'], failure['generation']) != (selection['actor']['authority_uuid'], selection['work_id'], fixed['generation']):
         refuse('failed input belongs to another Authority, Work or generation')
@@ -154,8 +160,10 @@ def prepare(store, *, selection, failure, authorization, profile, adapter, reten
         refuse('a later writer superseded the failed producer')
     if store._connection.execute("SELECT 1 FROM review_attachments WHERE line_id=? AND state='active'", (line['line_id'],)).fetchone():
         refuse('failed input cannot replace an active review')
-    if line['state'] not in ('idle', 'correction-ready'):
-        refuse('failed input line is not available for implementation')
+    # The state the failed producer's release returned the line to (`review_cycles.released_state`), which for the
+    # next producer's writer is the checkpoint it followed (084C3).
+    if line['state'] != review_cycles.released_state(store, writer['writer_id'], line['current_checkpoint_id']):
+        refuse('failed input line is not available for the failed producer')
     settlement = review_cycles._recovery_exclusion(store, original, retention_policy_digest, 'implementation input')
     token = answered_recovery.unable_workspace_token(store, original)
     if not token['returned'] or token['activating']:

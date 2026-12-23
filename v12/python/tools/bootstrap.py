@@ -257,6 +257,45 @@ def workers_of(document):
     return document.get("workers") or []
 
 
+def lanes_of(role):
+    """084B1c, 084L3 (owner Round 12, 2026-12-22: "workers can fulfil any role"): THE ONE RULE for the lanes a worker
+    configured with ROLE serves: an operation role (publication, integration, a MANUAL report:
+    `scheduler.OPERATION_LANES`) its own; any other role, or none (`role: null`, a provider account in an image),
+    every template stage, i.e. both internal lanes (`stage_roles.KIND_LANES`), each assignment in the lane its stage's
+    kind selects (`lane_role`) -- its own role first. A configured role restricts nothing else."""
+    from baton_v12.job_manager.scheduler import template_role
+    from baton_v12.job_manager.stage_roles import KIND_LANES
+    if not template_role(role):
+        return (role,)
+    return tuple(dict.fromkeys(([] if role is None else [role]) + list(KIND_LANES.values())))
+
+
+def lane_role(role, lane):
+    """084L3: THE ROLE a worker configured with ROLE (not an operation role) launches an assignment in LANE under:
+    its own when its role runs in that lane (a design worker's design and implementation), else the lane's."""
+    from baton_v12.job_manager import stage_roles
+    return role if role is not None and stage_roles.lane(stage_roles.key_stage(role)) == lane else lane
+
+
+def serves(role, stage):
+    """084B1c: THE ONE RULE for whether a worker configured with ROLE serves STAGE (a frozen stage record,
+    `stage_roles`): every template stage (a producer or a review) unless ROLE is an operation role (`lanes_of`),
+    which serves the stages of its own role; a template stage is never an operation's."""
+    from baton_v12.job_manager import scheduler, stage_roles
+    if not scheduler.template_role(role):
+        return stage["role"] == role
+    return stage_roles.is_producer(stage) or stage_roles.is_review(stage)
+
+
+def by_lane(workers):
+    """084B1c: the workers serving each lane (`lanes_of`), a role-less worker under each of its lanes."""
+    held = {}
+    for worker in workers:
+        for lane in lanes_of(worker.get("role")):
+            held.setdefault(lane, []).append(worker)
+    return held
+
+
 IDENTITY_SCHEMA = "baton.v12.instance-identity/1"
 # HOW BIG AN IDENTITY RECORD MAY BE. It names a schema and 32 hexadecimal
 # characters; anything approaching this is not one. The bound exists so a
@@ -484,8 +523,11 @@ def _missing(document):
         if type(worker) is not dict:
             absent.append("workers[%d] (a document)" % index)
             continue
+        # 084B1c: `role` is always named, and null names a worker with no role (`lanes_of`).
         absent += ["workers[%d].%s" % (index, name) for name in _WORKER
-                   if worker.get(name) in (None, "", {})]
+                   if worker.get(name) in (None, "", {}) and not (name == "role" and name in worker and worker[name] is None)]
+        if "role" in worker and worker["role"] is not None and type(worker["role"]) is not str:
+            absent.append("workers[%d].role (one role word, or null for a worker with no role)" % index)
     for index, job in enumerate(document.get("jobs") or []):
         if type(job) is not dict:
             absent.append("jobs[%d] (a document)" % index)
@@ -550,9 +592,7 @@ def held(document):
     if not os.path.isabs(document["state_root"]):
         faults.append("state_root must be absolute; runtime state resolves "
                       "against whatever directory a recipe ran from otherwise")
-    by_role = {}
-    for worker in workers_of(document):
-        by_role.setdefault(worker["role"], []).append(worker)
+    by_role = by_lane(workers_of(document))
     # Superseded 2026-12-15: every required role used to be demanded whenever
     # any worker was configured ("a pool with a hole in it").
     # OWNER 2026-12-15 (Job 04S): NO ROLE IS REQUIRED OF A POOL. A pool may
@@ -566,18 +606,23 @@ def held(document):
     # terminal Job owes no stage.
     jobs = jobs_of(document)
     owing = list(range(len(jobs)))
-    unserved = [role for role in ("implementation", "review") if not by_role.get(role)]
+    # 084L3 (owner Round 12): any worker that takes template stages serves either; a review needs one independent of
+    # the producer, so a Job owes two such workers.
+    from baton_v12.job_manager.scheduler import stage_workers
+    serving = stage_workers(workers_of(document))
+    unserved = ("implementation", "review")[min(len(serving), 2):]
     if owing and unserved:
         settled = terminal_jobs(document, [job["job_id"] for job in jobs])
         owing = [index for index in owing if jobs[index]["job_id"] not in settled]
     for role in unserved if owing else ():
         faults.append(
-            "this instance configures no " + repr(role) + " worker, and "
+            "this instance configures no " + repr(role) + " worker" + (" independent of its producer" if serving else "")
+            + ", and "
             + ", ".join("jobs[%d]" % index for index in owing) + " owe a "
             + role + " stage no worker can serve. Add one with `"
             + command_errors.command_text(_add_worker_words(role))
             + "` before installing Jobs that owe that stage, or install without them")
-    for role in set(by_role) - set(WORKER_ROLES):
+    for role in {one["role"] for one in workers_of(document)} - set(WORKER_ROLES) - {None}:
         faults.append("this deployment serves " + ", ".join(WORKER_ROLES)
                       + " and a worker names the role " + repr(role))
     # W385695: ONE DEDICATED PUBLICATION WORKER, UNDER ITS OWN PARTICIPANT.
@@ -606,13 +651,14 @@ def held(document):
     # THE INDEPENDENCE RULE, held here rather than discovered after containers
     # have started. `stage_execution.INDEPENDENT` refuses a deployment whose
     # implementation and review could never produce an independent review.
-    producers = {one["participant"] for one in by_role.get("implementation", [])}
-    reviewers = {one["participant"] for one in by_role.get("review", [])}
+    # 084B1c: a worker with no role serves both lanes by design; its independence is the Run's binding (no review's
+    # worker is a producer's worker), so only configured roles are compared here.
+    producers, reviewers = _role_participants(document)
     shared = producers & reviewers
     if shared:
         faults.append("implementation and review may share no participant, and "
                       + ", ".join(sorted(shared)) + " serves both")
-    faults += _routing_faults(document, reviewers, producers)
+    faults += _routing_faults(document, *_routing_participants(document))
 
     # EVERY JOB RULE, UNCHANGED, WHENEVER JOBS ARE SUPPLIED. The fresh install
     # names none; one that names some is held to exactly what it always was.
@@ -714,7 +760,7 @@ def record_workspace_group(places, workers, channel, identity, *, stream):
             store.close()
     except Exception as failure:                             # noqa: BLE001 -- deferred to the first start, said
         _group_deferred(places, gid, channel, identity, "%s: %s" % (type(failure).__name__, str(failure)[:300]),
-                        stream=stream, fix="fix that (a group just joined needs a new login), then ")
+                        stream=stream, fix="fix that (a group just joined needs a new login), then ", error=failure)
         return None
     print("workspace     group %s recorded for this instance's workers" % gid, file=stream)
     return gid
@@ -733,14 +779,17 @@ def _workspace_group_of(workers):
     return next(iter(groups)) if len(groups) == 1 else None
 
 
-def _group_deferred(places, gid, channel, identity, reason, *, stream, fix=""):
+def _group_deferred(places, gid, channel, identity, reason, *, stream, fix="", error=None):
     """07R (review r3): THE ONE REPORT of a workspace group not recorded now -- every path that could not record
-    it says so, why, and the exact commands (`instance.lifecycle`) whose start records it. Never silent."""
-    from tools import instance
+    it says so, why, and the exact commands (`instance.lifecycle`) whose start records it. Never silent. R144: and
+    the commands ERROR, the refusal that deferred it, carries (`command_errors.print_exits`)."""
+    from tools import command_errors, instance
     line = lambda verb: "`" + instance.lifecycle(places, verb, channel, identity) + "`"  # noqa: E731
     print("workspace     group %s not recorded yet (%s); %srecord it by starting the instance once: %s, wait until "
           "%s says it is serving, then %s. `pool upgrade-image` needs it recorded"
           % (gid, reason, fix, line("start"), line("status"), line("stop")), file=stream)
+    if error is not None:
+        command_errors.print_exits(error, stream)
 
 
 def record_after_repeat(state_root, workers, *, stream, holds_admission=False):
@@ -774,7 +823,7 @@ def record_after_repeat(state_root, workers, *, stream, holds_admission=False):
             except Exception:                    # noqa: BLE001 -- unreadable now: the deferral below says what to run
                 pass
             # 07Z (07R review r5): the reason WHOLE -- a cut could halve a command it names.
-            _group_deferred(places, gid, channel, identity, str(refusal), stream=stream)
+            _group_deferred(places, gid, channel, identity, str(refusal), stream=stream, error=refusal)
             return None
         return record_workspace_group(places, workers, channel, identity, stream=stream)
 
@@ -856,17 +905,31 @@ def _routing_preflight(document):
     """
     if type(document) is not dict or ROUTING[0] not in document:
         return
-    by_role = {}
-    for worker in workers_of(document):
-        if type(worker) is dict:
-            by_role.setdefault(worker.get("role"), []).append(worker)
-    reviewers = {one.get("participant") for one in by_role.get("review", [])}
-    producers = {one.get("participant")
-                 for one in by_role.get("implementation", [])}
-    faults = _routing_faults(document, reviewers, producers)
+    faults = _routing_faults(document, *_routing_participants(document))
     if faults:
         raise BootstrapRefusal("this deployment cannot be prepared: "
                                + "; ".join(faults) + ". Nothing was changed.")
+
+
+def _role_participants(document):
+    """The participants of the workers configured for the producer lane and for the review lane, by role."""
+    workers = [one for one in workers_of(document) if type(one) is dict]
+    return tuple({one.get("participant") for one in workers if one.get("role") == role}
+                 for role in ("implementation", "review"))
+
+
+def _routing_participants(document):
+    """084B1c: (reviewers, producers) for the routing rules. A worker with no role serves both lanes, so a question
+    may be addressed to one -- unless a Job nominates it as its producer: the Authority refuses an implementer's
+    question routed to that implementer (`authority.messages`), so a nominated producer counts as a producer."""
+    producers, reviewers = _role_participants(document)
+    workers = [one for one in workers_of(document) if type(one) is dict]
+    # A project-pool Job pins no producer (`capacity`'s affinity is None), so only a pinned one counts.
+    nominated = {job.get("source_worker_id") for job in jobs_of(document)
+                 if type(job) is dict and not job.get("project_pool")}
+    reviewers |= {one.get("participant") for one in workers if one.get("role") is None}
+    producers |= {one.get("participant") for one in workers if one.get("worker_id") in nominated}
+    return reviewers, producers
 
 
 def routing_of(document):
@@ -938,6 +1001,10 @@ def variant(document):
     # such a deployment is the multi-Job document from the start, rather than
     # one that would have to change shape at its first recovery.
     if by_role.get(PUBLICATION_ROLE) or any("work_selection" in job or "project_source" in job for job in jobs_of(document)):
+        one_each = False
+    # 084B1c: AND A POOL WITH A ROLE-LESS WORKER NAMES EACH JOB'S PRODUCER: `/1` derives one producer per role and
+    # would drop the explicit source-worker binding.
+    if None in by_role:
         one_each = False
     # AN INSTANCE THAT BINDS NOTHING IS THE MULTI-JOB DOCUMENT WITH AN EMPTY
     # BINDING LIST. `/1` DERIVES its single binding from its own global Work,
@@ -1036,12 +1103,10 @@ def capacity(document):
     reports is what is CONFIGURED and how the Jobs are bound to it -- not a
     promise that arbitrary Jobs traverse review and integration at once.
     """
-    by_role = {}
-    for worker in workers_of(document):
-        by_role.setdefault(worker["role"], []).append(worker["worker_id"])
+    by_role = by_lane(workers_of(document))
     jobs = jobs_of(document)
     return {"schema": variant(document),
-            "workers_by_role": {role: sorted(by_role.get(role, []))
+            "workers_by_role": {role: sorted(one["worker_id"] for one in by_role.get(role, []))
                                 for role in ROLES},
             "jobs": len(jobs),
             "job_affinity": {job["job_id"]: (None if job.get("project_pool") else job["source_worker_id"])
@@ -1127,9 +1192,9 @@ def _compose(authority, document, *, stream):
     created = []
     integrator = document["integration_profile"]["integrator_participant"]
     for worker in workers_of(document):
-        route = ROUTES[worker["role"]]
-        authority.add_route_handler(route, worker["participant"])
-        print("route %-14s -> %s" % (route, worker["participant"]), file=stream)
+        for route in dict.fromkeys(ROUTES[lane] for lane in lanes_of(worker["role"])):
+            authority.add_route_handler(route, worker["participant"])
+            print("route %-14s -> %s" % (route, worker["participant"]), file=stream)
     # W385331: THE NATIVE HANDOFF ROUTING IS INSTANCE POLICY, set whether or
     # not a Job is bound -- it names addresses, not a Work -- and said out
     # loud, for the owner grant's reason. The reviewer's grant is per bound

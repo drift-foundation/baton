@@ -56,6 +56,16 @@ No running container is resized, restarted or replaced by this change.
 
 ## Installed pool rollout
 
+On an installed instance (Job 099), `pool add-worker W ... --cpus 8 --memory 16G`
+composes a worker with those ceilings (omitted: 2 CPUs / 4 GiB), and `pool
+set-resources W --cpus N --memory SIZE --instance I` changes a configured
+worker's ceilings on a stopped instance: the worker is recomposed in place under
+a new runtime profile, live stages its old profile serves are remapped onto it
+(`stage_image_upgrades`, as `pool upgrade-image` records them), and a new pool
+generation is minted. Admitted Jobs keep their caps. `pool check` prints each
+worker's caps; `job status` (`resources`) and the TUI Details print each phase's.
+--cpus and --memory are parsed by one parser (`worker_resources.parsed`).
+
 This proposal does not perform a live rollout. Install the matching host build
 and worker image together: the worker launch reader must understand the new
 resource fields. Before rollout, retain the installed deployment, image digests

@@ -778,6 +778,52 @@ def hold_record(job_id, *, work_id="00A", producer="code", reason="allowance-exh
                                  "attempt_id": "review-" + str(episode)}}}
 
 
+def template_resolution(version, job_id="job-a", work_id=WORK_A, scope=None):
+    """A real resolution of built-in VERSION for one Job, every role's profile configured with a fixed profile (084A2;
+    084B2a: the deployment's profiles are keyed by role, as `templates.resolve` reads them, not by the kind's lane).
+    SCOPE is the Job's admitted scope (R144: a case whose producers edit its project's files admits those)."""
+    from baton_v12.job_manager import stage_roles, templates
+    lanes = {one["role"] for one in stage_roles.template_stages(version)}
+    return templates.resolve(
+        {"schema": templates.REQUEST_SCHEMA, "template": version,
+         "task": {"job_id": job_id, "work_id": work_id, "statement": "Exercise the frozen stage lookup."},
+         "source": {"input_digest": INPUT_DIGEST, "policy_digest": POLICY_DIGEST},
+         "scope": scope or {"work": ["v12/python/src"], "tests": []}, "acceptance": ["Each stage answers as before."]},
+        configuration={"schema": templates.CONFIGURATION_SCHEMA,
+                       "profiles": {lane: {"profile_name": lane + "-pool", "profile_digest": PROFILE}
+                                    for lane in sorted(lanes)}})
+
+
+def template_row(store, job_id, version, resolution=None, *, work_id=WORK_A, submission_id="sub-1"):
+    """THE ONE WRITER of the creation record a real `create_template_job` leaves, as a row (084A2). Its retained
+    resolution is by default a real one of VERSION for this Job, and the row records that resolution's own digest,
+    so `creation.resolution_of` reads it as it reads a created Job's. A case about an unreadable or stage-less
+    retention passes its own RESOLUTION."""
+    import json
+    from baton_v12.contracts import digest
+    if resolution is None:
+        resolution = template_resolution(version, job_id=job_id, work_id=work_id)
+    request = {"schema": "baton.v12.job-template-request/1"}
+    store._connection.execute(
+        "INSERT OR REPLACE INTO template_jobs (job_id, work_id, submission_id, template_version, state, request, "
+        "request_digest, resolution_digest, resolution, task_document, submission_signature, intended_at, "
+        "created_at, incarnation, holder) VALUES (?, ?, ?, ?, 'created', ?, ?, ?, ?, NULL, ?, ?, ?, 'jobs-3', NULL)",
+        (job_id, work_id, submission_id, version, json.dumps(request), digest(request), digest(resolution),
+         json.dumps(resolution), json.dumps({"kind": "submit"}), NOW, NOW))
+    return version
+
+
+def fresh_attempt_row(store, job_id, prior_job_id, *, submission_id=None, work_id=WORK_A, state="admitted"):
+    """THE ONE WRITER of a fresh attempt's reservation row (`fresh_attempts`), linking JOB_ID back to PRIOR_JOB_ID
+    (084A2: shared by the retry-lineage cases). `intended` leaves it unadmitted."""
+    store._connection.execute(
+        "INSERT INTO fresh_attempts (job_id, prior_job_id, prior_attempt_ids, work_id, submission_id, state, request, "
+        "submission_signature, intended_at, admitted_at, incarnation) VALUES (?, ?, '[]', ?, ?, ?, '{}', 'x', ?, ?, "
+        "'jobs-1')",
+        (job_id, prior_job_id, work_id, submission_id or "sub-" + job_id, state, NOW,
+         NOW if state == "admitted" else None))
+
+
 def installed_selector(root, authority_uuid):
     """Retain a real selector for a source-run, simulated installed fixture."""
     from pathlib import Path

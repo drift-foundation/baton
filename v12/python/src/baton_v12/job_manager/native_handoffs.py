@@ -68,12 +68,14 @@ from ..worker_manager import (attempts, boundaries, frozen_output_of,
                               manager_signature, review_cycles)
 from . import documents, episodes, job_control, role_contract
 from .store import job_signature
+from ..provider_policy import assignment
 
 __all__ = ["ANSWER_DISPOSITION", "ESCALATE_DISPOSITION", "HandoffPort",
            "REQUEST_OPERATION", "RESPOND_OPERATION", "commit_answer",
            "commit_request", "message_identity",
            "CONTEXT_SCHEMA", "context_bytes", "cross_bound",
-           "delivered_context",
+           "delivered_context", "assignment_context", "assignment_stage", "delivered_stage",
+           "STAGE_MEMBERS", "CHECKPOINTS", "INTERMEDIATE", "DELIVERING",
            "AWAITING_STATE", "ANSWERED_STATE", "ANSWER_KIND",
            "CONTINUE_KIND", "HOLD_KIND", "YIELD_KIND", "answer_of",
            "answer_operation_id", "record_answer",
@@ -83,7 +85,7 @@ __all__ = ["ANSWER_DISPOSITION", "ESCALATE_DISPOSITION", "HandoffPort",
            "pending_answer_destination",
            "continuation_operation_id", "handoff_capable", "hold_of",
            "hold_operation_id", "record_hold",
-           "record_yield", "response_satisfies_dependency",
+           "record_yield", "response_satisfies_dependency", "is_review_stage",
            "yield_of", "yield_operation_id", "advance_continuation",
            "DELIVERY_KIND", "MAX_RETAINED_CONTINUATION",
            "continuation_custody", "continuation_for_request",
@@ -236,12 +238,15 @@ def pending_answer_destination(store, stage):
     `None` for every other stage, every legacy Job and every review that is
     judging a submitted candidate, which therefore select exactly as before.
     """
-    if type(stage) is not dict or stage.get("kind") not in ("review", "design-review"):
+    if type(stage) is not dict:
         return None
     job_id = stage.get("job_id")
     if type(job_id) is not str or not handoff_capable(store, job_id):
         return None
     try:
+        # 084B3: A REVIEW BY ITS FROZEN KIND, whatever its key or role word.
+        if not is_review_stage(store, job_id, stage.get("kind")):
+            return None
         implementation = episodes._stored_pair(store, job_id)["implementation"]
     except ContractRefusal:
         return None
@@ -253,6 +258,14 @@ def pending_answer_destination(store, stage):
             store, implementation["stage_id"], live["episode"]) is not None:
         return None
     return yielded["destination"]
+
+
+def is_review_stage(store, job_id, key):
+    """084B3: THE ONE PREDICATE routing, eligibility and answer recording ask -- whether JOB_ID's stage KEY is a
+    review, by the Job's frozen stage records (`stage_roles`), never by a fixed key or role word."""
+    from . import stage_roles
+    record = stage_roles.stage_of(stage_roles.job_stages(store, job_id), key)
+    return record is not None and stage_roles.is_review(record)
 
 
 def template_of(store, job_id):
@@ -688,7 +701,7 @@ def record_answer(store, *, stage_id, episode, attempt_id, message_id,
                 f"{ESCALATE_DISPOSITION}; this is {name_value(disposition)}",
                 category="integrity", code="schema")
     stage = _stage_row(store, stage_id)
-    if stage["kind"] not in ("review", "design-review"):
+    if not is_review_stage(store, stage["job_id"], stage["kind"]):
         _refuse(f"stage {name_value(stage_id)} is a {stage['kind']} stage and "
                 f"a reply is recorded against the review stage that gave it",
                 category="integrity", code="schema")
@@ -705,7 +718,7 @@ def record_answer(store, *, stage_id, episode, attempt_id, message_id,
 # -- the dependency question -------------------------------------------------
 
 
-def response_satisfies_dependency(stage, predecessor):
+def response_satisfies_dependency(stage, predecessor, *, review):
     """Whether a REVIEW stage's dependency is satisfied FOR A RESPONSE.
 
     THIS IS NOT DEPENDENCY SUCCESS AND THE GATE SAYS SO. `completed` means the
@@ -721,7 +734,8 @@ def response_satisfies_dependency(stage, predecessor):
     needs is one bounded reading of the existing gate, and it is bounded by
     four conjuncts that are all facts about committed records:
 
-      * the dependent is a REVIEW stage -- nothing else has a response role;
+      * the dependent is a REVIEW stage by its frozen kind -- nothing else
+        has a response role;
       * the predecessor is in the awaiting-answer state, which only a
         committed yield record produces;
       * that yield is still UNANSWERED as far as this store knows -- once the
@@ -734,10 +748,10 @@ def response_satisfies_dependency(stage, predecessor):
     "no premature queued ownership window" means here: before the yield
     commits the predecessor is `answering` and the gate is shut.
     """
-    # `.get`, because `gates_of` is asked about partial stage documents by
-    # readers that carry only the dependency member; a stage that does not
-    # say it is a review stage is not one.
-    if type(stage) is not dict or stage.get("kind") not in ("review", "design-review"):
+    # 084B3: REVIEW is `is_review_stage` of the dependent, read where the
+    # view is built (`projection`): its frozen kind, never a key word. A
+    # stage not known to be a review stage is not one.
+    if type(stage) is not dict or review is not True:
         return False
     if predecessor is None or predecessor.get("state") != AWAITING_STATE:
         return False
@@ -1209,6 +1223,91 @@ def delivered_context(store, custody, authority, *, role, job_id, stage_id,
             "request": request,
             "checkpoint": {"reference": request["checkpoint_ref"],
                            "digest": digest(checkpoint["evidence"])}}
+
+
+# -- 084B3: the assignment context's `stage` member ---------------------------
+#
+# WHAT DIFFERS PER ASSIGNMENT TRAVELS HERE AND NOT IN THE TASK (proposal 2.3, review r4 C-b). The task is the Job's
+# shared input: its bytes make the input manifest and the Job input identity, so producer and reviewer assignments
+# of one Run share both. The stage an attempt runs, the outputs it writes, the selection it runs (tier, provider,
+# `model@level` and the identity the provider reports) and whether its checkpoint delivers are composed here, once,
+# before launch, delivered beside the task in the document above, and journalled under the attempt with it
+# (`record_delivery`), so every recomposition and replay of the delivery reads the journalled bytes.
+
+STAGE_MEMBERS, CHECKPOINTS = assignment.STAGE_MEMBERS, assignment.CHECKPOINTS
+INTERMEDIATE, DELIVERING = assignment.INTERMEDIATE, assignment.DELIVERING
+
+
+def _produces(record, outputs):
+    """The outputs a stage writes, `[{output, max_bytes}]` in the served order: those of the Run's frozen output
+    declaration -- OUTPUTS, the output descriptors of the input manifest the attempt is served, with the candidate
+    cap the Job was created with (07V) -- that its kind writes (`role_contract.KIND_OUTPUTS`). Every assignment of the
+    Run is served that one manifest, so the Job input identity is unchanged."""
+    written = role_contract.KIND_OUTPUTS[record["kind"]]
+    return [{"output": one["name"], "max_bytes": one["constraints"]["max_bytes"]} for one in outputs
+            if one["name"] in written]
+
+
+def assignment_stage(store, *, job_id, stage_key, outputs, selection=None):
+    """THE `stage` MEMBER one attempt of JOB_ID's stage STAGE_KEY is delivered, or `None` when STAGE_KEY is no
+    template stage of the Job (an operation: publication, integration, research).
+
+    Read from the Job's frozen stage records (`stage_roles.job_stages`) and nothing else: `key`, `name`, `role`,
+    `kind`, the frozen `instructions` (`None` when the template states none); `produces` is OUTPUTS, the served input
+    manifest's output descriptors, narrowed to what the kind writes (`_produces`). `checkpoint` is
+    `delivering` for the producer the delivery review consumes, `intermediate` for every other producer, `None` for
+    a review. SELECTION is the provider selection the assignment runs: 084T, the frozen tier map's entry with the
+    `tier` it runs at (`cost_tier.assigned_selection`), else -- no tier map applied -- the worker's own, and `tier` is
+    then the stage's own (`None` when it states none). A worker with no provider selection (a deterministic worker) runs no
+    model, so `provider`, `model`, `level` and `reported_identity` are `None`."""
+    from . import stage_roles
+    stages = stage_roles.job_stages(store, job_id)
+    record = stage_roles.stage_of(stages, stage_key)
+    if record is None or not (stage_roles.is_producer(record) or stage_roles.is_review(record)):
+        return None
+    selection = selection or {}
+    checkpoint = None
+    if stage_roles.is_producer(record):
+        delivering = stage_roles.delivering(stages)
+        checkpoint = DELIVERING if delivering is not None and delivering["key"] == record["key"] else INTERMEDIATE
+    return assignment.check_stage({"key": record["key"], "name": record["name"], "role": record["role"],
+                                   "kind": record["kind"],
+            "instructions": record.get("instructions"), "produces": _produces(record, outputs),
+            "tier": selection.get("tier", record.get("tier")), "provider": selection.get("provider"),
+            "model": selection.get("requested_model"), "level": selection.get("reasoning_level"),
+            "reported_identity": selection.get("reported_identity"), "checkpoint": checkpoint})
+
+
+def assignment_context(store, custody, authority, *, role, job_id, stage_id, stage_key, episode, outputs,
+                       selection=None):
+    """THE ASSIGNMENT CONTEXT one attempt is delivered: the native handoff context `delivered_context` composes (for
+    a handoff-capable Job), carrying the attempt's `stage` member (`assignment_stage`); for every other Job a
+    document of the stage member alone. `None` only when the attempt runs no template stage and has no handoff
+    context, so an operation's delivery is what it always was."""
+    held = delivered_context(store, custody, authority, role=role, job_id=job_id, stage_id=stage_id,
+                             episode=episode)
+    member = assignment_stage(store, job_id=job_id, stage_key=stage_key, outputs=outputs, selection=selection)
+    if member is None:
+        return held
+    if held is None:
+        held = {"schema": CONTEXT_SCHEMA, "role": role, "job_id": job_id}
+    held["stage"] = member
+    return held
+
+
+def delivered_stage(control, attempt_id):
+    """The `stage` member this attempt was delivered, read from its journalled delivery (`delivered_of`), or `None`
+    for an attempt delivered none. Every reader of what an assignment ran (attribution, commit trailers) asks this,
+    never a recomposition."""
+    delivered = delivered_of(control, attempt_id)
+    held = None if delivered is None else delivered.get("stage")
+    if held is not None:
+        try:
+            assignment.check_stage(held)
+        except ValueError as refused:
+            _refuse(f"the journalled delivery of attempt {name_value(attempt_id)} carries a stage member this build "
+                    f"does not read: {refused}", category="integrity", code="schema")
+    return held
 
 
 def retained_continuation(result, receipt, classified):

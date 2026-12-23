@@ -1005,6 +1005,140 @@ def schema_11_store(path, authority_uuid):
     return authority_uuid[:8] + "-W7"
 
 
+class AWorkerWithNoRoleIsUpgradedInPlace(unittest.TestCase):
+    """084B1c: `pool upgrade-image` and the adapter-policy probe take a worker naming no role and no model: its
+    replacement keeps its adapter's own variant (`provider_policy.adapter_options`, never the role), and its stage
+    reservations cover every stage of the Job's FROZEN records it serves -- never an operation's, never a built-in
+    key's -- with approval membership from the Job's own approval review."""
+
+    OLD, NEW = "sha256:" + "1" * 64, "sha256:" + "2" * 64
+    from baton_v12.provider_policy import CLAUDE_BUILDS, CODEX_BUILDS
+    # Supported builds only: an agent refuses any other (review r2).
+    BUILDS = {name: (sorted(builds)[0], sorted(builds)[-1])
+              for name, builds in (("claude", CLAUDE_BUILDS), ("codex", CODEX_BUILDS))}
+    del CLAUDE_BUILDS, CODEX_BUILDS
+
+    def worker(self, worker_id, role, *, provider="claude", model=True, **options):
+        from baton_v12 import provider_policy
+        from baton_v12.contracts import digest
+        selection = {"provider": provider, "cli_build": self.BUILDS[provider][0]}
+        if model:
+            selection.update(requested_model="model-a", reported_identity="model-a")
+        adapter = provider_policy.adapter(selection, network="net-a", **options)
+        profile = {"name": provider + "-fixture", "image_digest": self.OLD, "image_reference": self.OLD,
+                   **({"model": "model-a"} if model else {})}
+        manifest = {"worker_image_digest": self.OLD, "runtime_profile_digest": digest(profile)}
+        manifest["manifest_digest"] = digest(manifest)
+        return {"worker_id": worker_id, "role": role, "participant": "baton." + worker_id,
+                "deployment": {"network": "net-a", "participant": "baton." + worker_id, "image_digest": self.OLD,
+                               "profile_name": profile["name"], "profile_digest": digest(profile),
+                               "adapter_digest": digest(adapter), "input_manifest": manifest,
+                               "provider_contract": {"selection": selection, "adapter": adapter,
+                                                     "runtime_profile": profile}}}
+
+    def test_the_replacement_and_probe_keep_the_adapters_own_variant(self):
+        from baton_v12 import provider_policy
+        from tools import adapter_policy_upgrade, worker_image_upgrade as images
+        for provider in self.BUILDS:
+            for role, model, options in ((None, False, {}), (None, True, {}), ("design", True, {"design": True}),
+                                         ("implementation", False, {})):
+                with self.subTest(provider=provider, role=role, model=model):
+                    worker = self.worker("w", role, provider=provider, model=model, **options)
+                    changed = images.replacement(worker, self.NEW, self.BUILDS[provider][1])
+                    self.assertEqual(changed["image_digest"], self.NEW)
+                    self.assertEqual(changed["provider_contract"]["selection"]["cli_build"], self.BUILDS[provider][1])
+                    self.assertEqual("requested_model" in changed["provider_contract"]["selection"], model)
+                    self.assertEqual(provider_policy.adapter_options(changed["provider_contract"]["adapter"]),
+                                     dict({"research": False, "design": False}, **options))
+                    # THE PROBE OPERAND REPRODUCES THE STORED ADAPTER, so an unchanged build reports no change.
+                    selection, given = json.loads(adapter_policy_upgrade.probe_operand(worker))
+                    self.assertEqual(provider_policy.digest(provider_policy.adapter(selection, **given)),
+                                     worker["deployment"]["adapter_digest"])
+
+    def test_an_unchanged_report_only_adapter_probes_unchanged(self):
+        from baton_v12 import provider_policy
+        from tools import adapter_policy_upgrade
+        from baton_v12.provider_policy import CLAUDE_BUILDS
+        with mock.patch.dict(self.BUILDS, claude=(sorted(CLAUDE_BUILDS)[0], sorted(CLAUDE_BUILDS)[0])):
+            worker = self.worker("w", "research", research=True)
+        selection, given = json.loads(adapter_policy_upgrade.probe_operand(worker))
+        self.assertTrue(given["research"])
+        self.assertEqual(provider_policy.digest(provider_policy.adapter(selection, **given)),
+                         worker["deployment"]["adapter_digest"])
+
+    def test_an_operation_worker_is_still_refused(self):
+        from tools import pool, worker_image_upgrade as images
+        for role in ("integration", "research", "publication"):
+            with self.subTest(role=role), self.assertRaises(pool.PoolRefusal) as raised:
+                images.replacement(self.worker("w", role), self.NEW, self.BUILDS["claude"][1])
+            self.assertIn("serves template stages", str(raised.exception))
+
+    def frozen(self, records, keys):
+        """Each key's stage row annotated as `upgrade_stages` annotates it, from the Job's own RECORDS."""
+        from tools import worker_image_upgrade as images
+        from baton_v12.job_manager import stage_roles
+        old = self.worker("any-a", None)["deployment"]
+        stages = [{"stage_id": "job-a/" + key, "job_id": "job-a", "kind": key, "profile_name": old["profile_name"],
+                   "profile_digest": old["profile_digest"]} for key in keys]
+        with mock.patch.object(stage_roles, "job_stages", return_value=records):
+            return images.frozen_stages(None, "job-a", stages)
+
+    def replaced(self, stages, workers):
+        from tools import worker_image_upgrade as images
+        document = {"workers": workers}
+        after, inputs = copy.deepcopy(document), copy.deepcopy(document)
+        images._replace_worker(document, copy.deepcopy(document), stages,
+                               {"worker": "any-a", "from_image": self.OLD, "image": self.NEW,
+                                "cli_build": self.BUILDS["claude"][1]}, after, inputs)
+        self.assertEqual(images.worker_in(after, "any-a")["deployment"]["image_digest"], self.NEW)
+        self.assertEqual(images.worker_in(inputs, "any-a")["deployment"]["image_digest"], self.NEW)
+        return after.get("stage_image_upgrades", {})
+
+    @staticmethod
+    def record(key, role, kind, depends_on=(), **facts):
+        return dict({"key": key, "name": key.title(), "role": role, "kind": kind, "depends_on": tuple(depends_on)},
+                    **facts)
+
+    def test_a_team_templates_stages_are_reserved_from_its_frozen_records(self):
+        """Review r1 item 7: Drift's ordinary `research` producer and a validated `draft` -> `qa` template are
+        template stages of the Job, whatever their keys; an operation (integration) is not."""
+        records = (self.record("research", "researcher", "produce"),
+                   self.record("draft", "writer", "produce", ["research"]),
+                   self.record("qa", "critic", "review", ["draft"]))
+        stages = self.frozen(records, ("research", "draft", "qa", "integration"))
+        self.assertFalse(any(one["approval_gated"] for one in stages))
+        updates = self.replaced(stages, [self.worker("any-a", None), self.worker("rev-a", "review")])
+        self.assertEqual(sorted(updates), ["job-a/draft", "job-a/qa", "job-a/research"])
+        self.assertEqual(updates["job-a/research"]["worker_id"], "any-a")
+        self.assertEqual(updates["job-a/qa"]["worker_id"], "any-a", "a configured role serves its own role's stages")
+
+    def test_approval_membership_comes_from_the_jobs_own_approval_review(self):
+        """Review r1 item 10: a `design` producer of a template with no approval is not gated; design-code/2's
+        design pair is, by its own records."""
+        from baton_v12.job_manager import stage_roles, templates
+        ungated = self.frozen((self.record("design", "designer", "produce"),
+                               self.record("review", "critic", "review", ["design"])), ("design", "review"))
+        self.assertEqual([one["approval_gated"] for one in ungated], [False, False])
+        gated = self.frozen(stage_roles.template_stages(templates.DESIGN_CODE_2),
+                            ("design", "design-review", "implementation", "review"))
+        self.assertEqual([one["approval_gated"] for one in gated], [True, True, False, False])
+        updates = self.replaced(gated, [self.worker("any-a", None), self.worker("rev-a", "review")])
+        self.assertEqual(updates["job-a/design"]["worker_ids"], ["any-a"], "an approval-gated stage keeps membership")
+        self.assertEqual(updates["job-a/design-review"]["worker_ids"], ["any-a", "rev-a"])
+        self.assertEqual(updates["job-a/implementation"]["worker_id"], "any-a")
+        self.assertEqual(updates["job-a/review"]["worker_ids"], ["any-a", "rev-a"])
+
+    def test_an_approval_on_a_producer_gates_it(self):
+        """Review r2 item 10: Drift's `design` producer carries `approval: owner` itself, so its reservation keeps
+        membership; the review after it is not approved and stays ungated."""
+        stages = self.frozen((self.record("design", "designer", "produce", approval="owner"),
+                              self.record("critique", "critic", "review", ["design"])), ("design", "critique"))
+        self.assertEqual([one["approval_gated"] for one in stages], [True, False])
+        updates = self.replaced(stages, [self.worker("any-a", None)])
+        self.assertEqual(updates["job-a/design"]["worker_ids"], ["any-a"])
+        self.assertEqual(updates["job-a/critique"]["worker_id"], "any-a")
+
+
 class TheAuthorityStepsFromElevenToTwelveInPlace(Fixture):
     """Job 05N: the progress table arrives only through upgrade-runtime (11 -> 12),
     an older store stays readable, and an open never adds it."""

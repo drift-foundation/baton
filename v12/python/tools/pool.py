@@ -947,8 +947,7 @@ def composed(held, *, worker_id, role, participant, image_reference,
             + str(held["authority_store"]) + ", so the instance's paths "
             "cannot be derived. Nothing was changed.")
     profile = _credential_profile(credentials)
-    work = work_id or held.get("job_work_id") or (held["authority_uuid"][:8]
-                                                 + "-W1")
+    work = _composed_work(held, work_id)
     raw, task_id = _task_artifact(task_document)
     record = _record_binding(record_path, checkout, record_root)
     limits = execution_limits.resolved(None)["boundaries"]
@@ -1198,8 +1197,7 @@ def _composed_publication(held, *, worker_id, participant, image_reference,
             + " does not sit in the destination whose Authority store is "
             + str(held["authority_store"]) + ", so the instance's paths "
             "cannot be derived. Nothing was changed.")
-    work = work_id or held.get("job_work_id") or (held["authority_uuid"][:8]
-                                                 + "-W1")
+    work = _composed_work(held, work_id)
     raw, task_id = _task_artifact(task_document)
     record = _record_binding(record_path, checkout, record_root)
     limits = execution_limits.resolved(None)["boundaries"]
@@ -1378,6 +1376,25 @@ def _written_fresh(target, body):
     with os.fdopen(descriptor, "w", encoding="utf-8") as writing:
         writing.write(body)
     return str(target)
+
+
+def _composed_work(held, work_id):
+    """THE Work a composed worker's manifest names, for either worker type: `--job`, else the deployment's
+    `job_work_id`, else this Authority's first Work -- and 096: whichever it is, held to the schedule's rule. It
+    carries this Authority's prefix, or this Authority's own `job load` recorded it (`capture.relate_own_work`);
+    the Authority is opened, read-only, only for a foreign prefix. A never-recorded one is refused with the words
+    the composed manifest's own check used, before anything is written."""
+    from baton_v12.authority import Authority, Refusal, capture
+    work = work_id or held.get("job_work_id") or (held["authority_uuid"][:8] + "-W1")
+
+    def loaded(one):
+        with Authority.open_readonly(held["authority_store"], expected_authority_uuid=held["authority_uuid"]) as authority:
+            return authority.work_loaded_by(one)
+    try:
+        return capture.relate_own_work(held["authority_uuid"], work, capture.reference_label("the composed input manifest"),
+                                       loaded)
+    except Refusal as refusal:
+        raise PoolRefusal(str(refusal) + ". Nothing was changed.") from None
 
 
 def compose(place, *, into, stream=sys.stdout, admit_into_pool=False,
@@ -1611,6 +1628,15 @@ def catalog_faults(document):
     return faults
 
 
+def worker_line(worker, identity=""):
+    """THE `pool check` line of one configured worker (`--inputs` and `--instance` alike): its id, role, participant
+    and (099) its own caps -- the ceiling a Job's phase on it runs within, which `pool set-resources` changes --
+    then `identity` (the installed check's catalog identity)."""
+    from baton_v12.job_manager import worker_resources
+    return "worker    %-24s %-14s %s  caps %s%s" % (worker["worker_id"], worker.get("role"), worker.get("participant"),
+                                                worker_resources.text(worker_resources.of_worker(worker)), identity)
+
+
 def check(place, *, stream=sys.stdout):
     """W02W: `bootstrap`'s pool-change preflight, alone and read-only."""
     try:
@@ -1622,6 +1648,8 @@ def check(place, *, stream=sys.stdout):
         raise PoolRefusal(str(refusal))
     if faults:
         raise PoolRefusal("this pool change would be refused: " + "; ".join(faults) + ". Nothing was changed.")
+    for worker in bootstrap.workers_of(document):
+        print(worker_line(worker), file=stream)
     print("pool check: %d workers; no certification collision and no pinned worker removed or recomposed; nothing was changed"
           % len(bootstrap.workers_of(document)), file=stream)
     return 0
@@ -1634,6 +1662,19 @@ class _Renamed(argparse.Action):
         parser.error("`pool add-worker --deployment D --worker DOC` now adds through the instance: `pool add-worker "
                      "W --instance I --request-id ID --worker DOC` (W is DOC's worker_id), or compose and admit "
                      "into deployment.json alone with `pool compose-worker ... --admit`")
+
+
+def resources_arguments(parser, whose):
+    """099: THE `--cpus N --memory SIZE` pair of `pool add-worker` and `pool set-resources`, parsed by the one caps
+    parser (`worker_resources.parsed`) where the command runs."""
+    from baton_v12.job_manager import worker_resources
+    default = worker_resources.text(worker_resources.DEFAULT)
+    parser.add_argument("--cpus", default=None, metavar="N",
+                        help=whose + "CPU cap, a decimal count such as 8 or 1.5 (default " + default.split(", ")[0]
+                             + " for a new worker)")
+    parser.add_argument("--memory", default=None, metavar="SIZE",
+                        help=whose + "memory cap (RAM, not RAM plus swap), e.g. 16G or 512M (binary units; default "
+                             + default.split(", ")[1] + " for a new worker)")
 
 
 def command_line():
@@ -1703,6 +1744,7 @@ def command_line():
                              "naming a configured worker W with only --template rebuilds it in place for T from its own "
                              "recorded selections (network, image, layout, participant, account, model and record "
                              "kept, the record read again: a repository record from --checkout)")
+    resources_arguments(adding, "the worker's ")
     removing = verbs.add_parser(
         "remove-worker", help="drop one worker from the instance's install-inputs.json and apply it with the "
                               "bootstrap repeat; refused while a live Run pins it; a stopped instance only",
@@ -1758,6 +1800,43 @@ def command_line():
     capping.add_argument("size", nargs="?", default=None, type=int, metavar="SIZE",
                          help="the new cap in bytes, e.g. 209715200 (200 MiB); omit it to print the current one")
     capping.add_argument("--instance", required=True, metavar="I", help="the instance's instance.json")
+    # 084 (O6, O11): the instance's tier map (`pool_apply.tier_map_of`), one entry per command.
+    tiering = verbs.add_parser(
+        "set-tier",
+        help="set, replace or remove one entry of the instance's tier map: for PROVIDER, the MODEL@LEVEL tier TIER "
+             "runs and the identity the provider reports for it; any model@level is passed through as stated; "
+             "with --instance alone print the map; a stopped instance only",
+        usage="%(prog)s [PROVIDER TIER [MODEL@LEVEL] [--reported-identity ID] [--remove]] --instance I")
+    tiering.add_argument("provider", nargs="?", default=None, metavar="PROVIDER", help="a provider id, e.g. claude")
+    tiering.add_argument("tier", nargs="?", default=None, metavar="TIER",
+                         help="a non-negative tier, e.g. 1")
+    tiering.add_argument("pair", nargs="?", default=None, metavar="MODEL@LEVEL",
+                         help="the model and reasoning level the tier runs, e.g. claude-opus-5-6@medium")
+    tiering.add_argument("--reported-identity", default=None, metavar="ID",
+                         help="the model name the provider reports for MODEL (normally MODEL itself)")
+    tiering.add_argument("--remove", action="store_true", help="remove the entry PROVIDER TIER")
+    tiering.add_argument("--instance", required=True, metavar="I", help="the instance's instance.json")
+    # 099: one worker's CPU and memory caps (`pool_apply.set_resources`).
+    resizing = verbs.add_parser(
+        "set-resources",
+        help="change one configured worker's CPU and memory caps (its ceiling: what a Job's phase may run with); "
+             "recomposes it in place with every other selection kept and mints a new pool generation; attempts "
+             "already admitted keep their caps; a stopped instance only",
+        usage="%(prog)s W [--cpus N] [--memory SIZE] --instance I [--checkout C]")
+    resizing.add_argument("worker_id", metavar="W", help="a configured worker's id")
+    resources_arguments(resizing, "the new ")
+    resizing.add_argument("--instance", required=True, metavar="I", help="the instance's instance.json")
+    resizing.add_argument("--checkout", default=None, help="a worker bound to a repository record: the checkout its "
+                                                           "record is read from again")
+    # 097: the release's listed model choices (`pool_apply.show_models`), read-only.
+    listing = verbs.add_parser(
+        "models",
+        help="list Baton's recommended model@level choices by provider, each with the pool set-tier that maps it "
+             "(its tier a placeholder) and the tiers the instance's tier map already runs it at; a recommendation only: "
+             "any model@level may be mapped, listed or not; read-only",
+        usage="%(prog)s --instance I [--json]")
+    listing.add_argument("--instance", required=True, metavar="I", help="the instance's instance.json")
+    listing.add_argument("--json", action="store_true", help="print one JSON document instead of text")
     from tools import worker_image_upgrade, pool_policy, worker_image_install
     pool_policy.arguments(verbs)
     worker_image_upgrade.arguments(verbs)
@@ -1893,10 +1972,10 @@ def main(argv=None, *, stream=None, runner=None):
             from tools import pool_apply
             # 05Q: an unset --reasoning-level is no operand, so a request
             # receipt written before the option existed still replays; 07U:
-            # nor is an unset --template (a receipt from before it existed).
+            # nor is an unset --template (a receipt from before it existed); 099: nor unset --cpus / --memory.
             selection = {name: value for name, value in sorted(vars(taken).items())
                          if name not in ("request_id", "instance")
-                         and not (name in ("reasoning_level", "template") and value is None)}
+                         and not (name in ("reasoning_level", "template", "cpus", "memory") and value is None)}
             if taken.verb == VERB:
                 perform = lambda said: pool_apply.add_worker(taken.instance, taken.worker_id, taken, stream=said,
                                                              runner=runner)
@@ -1931,6 +2010,19 @@ def main(argv=None, *, stream=None, runner=None):
             if taken.size is None:
                 return pool_apply.show_candidate_cap(taken.instance, stream=stream)
             return pool_apply.set_candidate_cap(taken.instance, taken.size, stream=stream)
+        if taken.verb == "set-tier":
+            from tools import pool_apply
+            if (taken.provider, taken.tier, taken.pair, taken.reported_identity, taken.remove) == (None,) * 4 + (False,):
+                return pool_apply.show_tier_map(taken.instance, stream=stream)
+            return pool_apply.set_tier(taken.instance, taken.provider, taken.tier, taken.pair, taken.reported_identity,
+                                       remove=taken.remove, stream=stream)
+        if taken.verb == "models":
+            from tools import pool_apply
+            return pool_apply.show_models(taken.instance, as_json=taken.json, stream=stream)
+        if taken.verb == "set-resources":
+            from tools import pool_apply
+            return pool_apply.set_resources(taken.instance, taken.worker_id, taken.cpus, taken.memory,
+                                            taken.checkout, stream=stream, runner=runner)
         if taken.verb == "transition-policy":
             return pool_policy.run(taken, stream)
         if taken.verb == "upgrade-image":

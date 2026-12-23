@@ -1,6 +1,7 @@
 """Owner-supplied verification is input to independent review, never a verdict."""
 import json
 
+from . import stage_roles
 from .owner_phase_start import refuse
 
 SCHEMA = 'baton.owner-verification/1'
@@ -56,7 +57,7 @@ def provider_workers(store, stage, provider):
     change = pool.get('stage_image_upgrades', {}).get(stage['stage_id'], {})
     providers = {w['worker_id']: w.get('provider') for w in pool['workers']}
     workers = [w for w in scheduler.pool_workers(store) if providers.get(w['worker_id']) == provider
-        and stage['kind'] in json.loads(w['eligible_kinds'])
+        and scheduler.worker_serves(w, scheduler.stage_record(store, stage))
         and scheduler.upgrade_allows(change, w['worker_id'], w['profile_name'], w['profile_digest'])
         and profile_choices.matches(required, w['profile_name'], w['profile_digest'])]
     ids, participants, principals = scheduler._exclusions(store._connection, stage, None)
@@ -80,10 +81,16 @@ def nominate_provider(store, stage, provider, *, operation, actor):
             actor=actor, expected_generation=scheduler.active_generation(store)['generation'])
 
 
-def covers(selection, stage, predecessor):
-    """Open only the selected review's exact adopted predecessor dependency."""
+def covers(selection, stage, predecessor, stages, gate_kind):
+    """Open only the selected review's exact adopted predecessor dependency.
+
+    STAGES are the Job's frozen stage records (`stage_roles.job_stages`) and GATE_KIND the stage key of the dependency
+    being opened: the selection must name the Job's delivery review and the gate its delivering producer, whatever the
+    template calls them (084C4)."""
     adopted = selection.get('adoption')
-    return bool(adopted and selection['stage_kind'] == 'review'
+    final, producer = stage_roles.delivery_review(stages), stage_roles.delivering(stages)
+    return bool(adopted and final is not None and producer is not None
+        and selection['stage_kind'] == final['key'] and gate_kind == producer['key']
         and selection['attempt_id'] == stage.get('attempt_id')
         and predecessor and predecessor.get('episode')
         and predecessor['episode']['attempt_id'] == selection['candidate']['attempt_id'])

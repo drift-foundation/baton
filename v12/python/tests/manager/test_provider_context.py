@@ -70,7 +70,7 @@ class ContextCase(unittest.TestCase):
         self.custody = delivery.configure_context_storage(self.control, str(self.private), excluded_roots=[str(self.source), str(self.storage)], runtime_uid=os.getuid())
         self.jobs = JobStore.open(str(self.root / "jobs.sqlite3"), authority_uuid=UUID, incarnation="jobs-1", clock=lambda: NOW)
         self.addCleanup(self.jobs.close)
-        submit(self.jobs, {"schema": "baton.v12.job-submission/1", "submission_id": "context-submission", "jobs": [job("context-job", stages=[stage("implementation", WORK), stage("review", WORK)])]})
+        submit(self.jobs, {"schema": "baton.v12.job-submission/1", "submission_id": "context-submission", "jobs": [job("context-job", stages=[stage("implementation", WORK), stage("review", WORK, depends_on=[{"job_id": "context-job", "kind": "implementation"}])])]})
         self.stage = submission.stages_of(self.jobs, "context-job")[0]
         self.attempt_id = episodes.live_of(self.jobs, self.stage["stage_id"])["attempt_id"]
         self.session = ContextSession()

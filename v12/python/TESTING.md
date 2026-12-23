@@ -1712,3 +1712,66 @@ Changed expectations: `CommandMode`'s unknown-command answer is now
 `unknown command :x — :help lists every command` (the one-line `:help` answer
 is replaced by the page), and the 058 key-bar check also holds `HELP_KEYS`.
 Deterministic snapshots only; no engine, provider or live instance.
+
+## Templates are files (Job 084A1)
+
+`tests.job_manager.test_template_files` (`job_manager`) and `tests.tools.test_template_command` (`tools-pure`),
+both registered PARALLEL in `tools/parallel_test.py`. The first is the golden test: each of the six packaged
+built-in files (`job_manager/templates/*.json`) says what proposal 2.10 says, declares its role contract's outputs,
+order and caps, and yields byte-for-byte the former declarations and phase names (canonical digests pinned);
+design-code/1's four-stage file is its one listed difference. It also drives every validator refusal of DESIGN
+SCH-1c (bytes, members, names, outputs and their order, serial dependencies, one producer per review and one review
+per producer, the last stage as the delivery review, approvals, roles, worker-template references) and the install
+identity rule. The second drives `template add|check|list|show` through the installed dispatcher over a minimal
+instance selector. Changed expectations elsewhere: `tests.tools.test_command_refusals` inventories
+`template_command` (`tests/fixtures/command-entry-points.json` gains the four `template` leaves). Pure; no store,
+service, engine or provider.
+
+## The frozen stage lookup (Job 084A2)
+
+`tests.job_manager.test_stage_lookup` (`job_manager`), registered PARALLEL in `tools/parallel_test.py`. For each of
+the six built-ins it holds `stage_roles`' answers (lane, producer, review, pair, delivering stage, delivery review,
+owner approval, next stage, names) to the answers the former code gave, read from that code where it still exists
+(`cost_tier`'s kinds, `templates.phase_names`) and quoted where the lookup replaced it (the former
+`assignment_role`, `episodes._stored_pair`'s design mapping). It proves each new resolution and its submission
+carry their stages' frozen records (gates built from them); a genuine pre-084A2 resolution (records in neither copy)
+is consumed for every built-in, its submission returned unchanged and read through its pinned template; records in
+one copy only, in some stages only, edited or malformed are refused; a retry reads its lineage root's records and a
+directly submitted resolution its submitted records; and `_stored_pair` over real disposable stores (built-ins, an
+opened design continuation, a reserved Job not yet submitted, raw submissions including an operation stage). Schema
+19 is asserted unchanged. `tests/job_manager/fixtures.py` gains `template_resolution`, `template_row` (the one
+template-row writer: real resolution and its own digest by default) and `fresh_attempt_row` (the one retry-row
+writer); `test_status`, `test_native_handoffs` and `test_creation` write through them. No engine or provider.
+
+## The tier map setting (Job 084B1a)
+
+`tests.tools.test_tier_map` (`tools-pure`), registered PARALLEL in `tools/parallel_test.py`. Over a minimal
+instance selector it drives `pool set-tier` through `pool.main`: set, replace and remove one entry (the provider
+goes with its last entry, other pool settings are kept), the read-only print, and the one capability function
+`model_catalog.tier_entry`. Any `model@level` is kept as stated (an unknown model, another vendor's model, a suffix,
+an unlisted level, a third provider); a catalogued model only adds a vendor/family hint. The same entry again and
+removing an absent one change nothing even while the stack serves; a change with the stack live is refused naming
+the instance's stop and start commands. Every refusal (level spelling, no model or level, no reported identity, a
+negative tier, a provider that is not an id, `--remove` with a pair, an incomplete entry) changes nothing and names
+commands that parse once their placeholders are filled. Changed elsewhere: `tests/fixtures/command-entry-points.json`
+gains `pool set-tier` (read by `tests.tools.test_cli_help` and `tests.tools.test_command_refusals`). Nothing reads
+the map yet (084T freezes it in the pool generation). No store, service, engine or provider.
+Review r1: an entry is checked by the one selection check a worker's takes (`next_run_bindings.choice_problem`,
+which `provider_choice` now calls); a change holds `stack.admission`; a tier that is not a number and an identity
+starting with `-` keep runnable fixes; an unreadable catalog is said as such. Review r2: every printed fix is
+replayed with its placeholders filled and must succeed; a misspelt level and a missing identity are named together;
+a supplied identity is always printed attached (`--reported-identity=ID`); a non-ASCII digit tier is refused. `test_pool_apply.printed_commands` is
+the shared printed-command reader (`InstalledPoolCase.fixes` and `test_tier_map` call it).
+
+## Tier and provider per assignment; binding sets (Job 084T)
+
+`tests.tools.test_binding_sets` (`tools-pure`), registered PARALLEL in `tools/parallel_test.py`. The one feasibility
+function (`cost_tier.binding_sets`, `cost_tier.infeasible`) over plain workers and a tier map: Drift's Research at
+tier 2 and Implementation at the default tier 1 on one Claude worker with the review on Codex; the infeasible pair
+(Claude tiers 1-2, Codex tier 1; producer and delivery review at tier 2) has no set and names the stage, its tier and
+the provider lacking it, or the delivery review's provider rule; a stage naming `provider` binds a worker of it; no
+review floor; no nearest-lower tier; the owner's tier as every unnamed stage's default. Over a real disposable Job
+store, pool activation and `scheduler.reserve`: the first dispatch binds the whole set, each attempt journals its
+tier and the map's selection (`cost_tier.assigned_selection`, what the assignment context delivers), the infeasible
+pair is a DECISION naming `pool set-tier` and reserves nothing, a generation without a tier map applies no selection,
+and the frozen map is validated with its tiers. No engine or provider.

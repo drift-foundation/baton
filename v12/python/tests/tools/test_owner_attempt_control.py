@@ -35,10 +35,11 @@ class OwnerAttemptControlCase(design_fixture.DedicatedDesignCase):
 
     def initial_configuration(self):
         given = super().initial_configuration()
-        # The field worker's own name: a design-role Claude worker, which the
-        # scheduler reserves in the implementation allocation lane.
+        # The field worker's own name: the designing Claude worker, which the
+        # scheduler reserves in the implementation allocation lane. 084L (owner
+        # Round 11): it is the stage worker (no role), the Run's shared producer.
         for worker in given['workers']:
-            if worker['role'] == 'design':
+            if worker['role'] is None:
                 worker['worker_id'] = 'design-claude'
         return given
 
@@ -362,12 +363,15 @@ class DesignSettlement(OwnerAttemptControlCase):
                                   '--job', self.job_id, '--request-id', 'close-00k',
                                   '--comment', 'Superseded: the design episode was interrupted and is retired.'])
         self.assertEqual(closure['job_id'], self.job_id)
-        # A different eligible Job actually claims that same worker.
+        # The settlement freed that worker; a different eligible Job's design claims a producer -- 084L (owner
+        # Round 12): that worker or any other of the producer lane, whatever its configured role.
+        from baton_v12.job_manager import admission_drain
+        self.assertEqual(list(admission_drain.live_allocations(held.job, 'design-claude')), [])
         second = self.second_design_job(held)
         self.drive(held.job, held.composed, 'design', 'waiting')
         claimed = episodes.live_of(held.job, second + '/design')['attempt_id']
         allocation = scheduler.allocation_of(held.job, claimed)
-        self.assertEqual(allocation['worker_id'], 'design-claude')
+        self.assertIn(allocation['worker_id'], ('design-claude', 'implementation-worker'))
         self.assertEqual(allocation['allocation_state'], 'reserved')
         self.assertEqual(allocation['stage_id'], second + '/design')
         # The settled Job kept its original attempt identity throughout.

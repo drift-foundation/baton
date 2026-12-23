@@ -2837,6 +2837,12 @@ STATED_OWNERS = {
         "a read-mode selector decided by `if retained:` after every row/verdict check; "
         "a truthy value (the default) adds review_response.retained_for_checkpoint, a falsy "
         "value skips only that byte revalidation, so no value can skip a row or verdict check",
+    # 084C3: the next producer's writer. A flag, not a document: exactly True or False, refused otherwise before
+    # the line is read; True adds `_advancing_checkpoint`'s rules (review-ready, the named current frozen
+    # checkpoint, no review attached), read again under the grant's lock.
+    ("caller", "review_cycles.py:grant_writer", "advancing"):
+        "`advancing is not True and advancing is not False` refuses any other value as its first check; True only "
+        "narrows admission to `_advancing_checkpoint`, so no value can skip a state or checkpoint check",
     ("caller", "review_cycles.py:review_boundary", "profile"):
         "an injected profile aggregate whose validate capability is typed before use",
     # W384870 S1: the two restoration entries type their profile aggregate
@@ -11826,6 +11832,11 @@ class EveryProbeProvesItArrived(BoundaryCase):
               lambda: review_cycles.release_writer(store, writer_id="writer-1", generation=SURROGATE, port=port, reason="why"))
         probe("review_cycles.py:release_writer", "reason", "a writer release reason",
               lambda: review_cycles.release_writer(store, writer_id="writer-1", generation=1, port=port, reason=SURROGATE))
+        # 084C3: the state a released writer's line returns to.
+        probe("review_cycles.py:released_state", "writer_id", "a released writer identity",
+              lambda: review_cycles.released_state(store, SURROGATE, None))
+        probe("review_cycles.py:released_state", "checkpoint_id", "a released line's checkpoint identity",
+              lambda: review_cycles.released_state(store, "writer-1", SURROGATE))
         probe("review_cycles.py:restore_abandoned_correction", "retention_policy_digest", "a retention policy digest",
               lambda: review_cycles.restore_abandoned_correction(store, attempt_id="attempt-1", generation=1,
                                                                  retention_policy_digest=SURROGATE, profile=None, launcher=None, cessation=None))

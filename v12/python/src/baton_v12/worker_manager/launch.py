@@ -392,10 +392,8 @@ def _job_execution(given):
         from ..job_manager.worker_resources import caps
         held["resource_bounds"] = caps(taken["resource_bounds"])
     if "stage_kind" in taken:
-        from ..job_manager.worker_resources import KINDS
-        if taken["stage_kind"] not in KINDS:
-            _refuse("unknown resource phase")
-        held["stage_kind"] = taken["stage_kind"]
+        from ..job_manager.worker_resources import phase
+        held["stage_kind"] = phase(taken["stage_kind"], "a launch document's resource phase")
     held["execution_limits"] = limits
     held["execution_limits_digest"] = declared
     return held
@@ -516,8 +514,11 @@ def launch_document(*, session, contract, role, transport=None,
         document["transport"] = document.get("transport")
         document["job_execution"] = _job_execution(job_execution)
     if provider_context is not None:
-        if job_execution is None or role != "implementation" or transport != exchange.EXCHANGE_TRANSPORT:
-            _denied("provider context requires the implementation Job exchange")
+        # 084C3: A PRODUCER'S context: its lane (this role, derived from the stage's frozen kind) is a producing
+        # lane (`session_continuity.resumes`, the one reader); the stage key, which a team names freely, is not read.
+        from . import session_continuity
+        if job_execution is None or not session_continuity.resumes(role) or transport != exchange.EXCHANGE_TRANSPORT:
+            _denied("provider context requires a producer's Job exchange")
         document["schema"] = CONTEXT_SCHEMA
         document["provider_context"] = _context_delivery(provider_context, document["job_execution"])
     if provider_selection is not None:

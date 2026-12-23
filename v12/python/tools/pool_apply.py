@@ -42,6 +42,7 @@ An instance whose manager or publisher may be running refuses, naming
 `<instance>/config/pool-requests/`; the same id with the same arguments
 replays it and changes nothing, with other arguments it refuses.
 """
+import contextlib
 import grp
 import json
 import os
@@ -379,8 +380,34 @@ def composition(instance, worker_id, args, document, settings, runner):
         credentials=[provider_policy.credential_slot(provider) + "=operator-file:" + args.account],
         workspace_group=group, task_document=task_place, record_path=record_path, checkout=checkout,
         record_root=record_root, verifier_layout=marker, legacy_layout=marker is None,
-        provider_selection=selection, template_version=pool.named_template(args.template)), {"images": images and os.path.abspath(images), "network": network,
+        provider_selection=selection, template_version=pool.named_template(args.template),
+        resource_bounds=_caps(getattr(args, "cpus", None), getattr(args, "memory", None))), {"images": images and os.path.abspath(images), "network": network,
                                         "workspace_group": group}
+
+
+@contextlib.contextmanager
+def _publication(instance):
+    """THE ONE PUBLICATION GUARD of a pool change that rewrites worker configuration (`set-verification`, 099:
+    `set-resources`): one writer at a time, refused while a runtime upgrade, policy transition or image upgrade is
+    pending (`DeploymentBinding._publishing`), the refusal naming that pending command's retry."""
+    from tools.fresh_attempt_ports import BindingRefusal, DeploymentBinding
+    try:
+        with DeploymentBinding(instance.destination)._publishing():
+            yield
+    except BindingRefusal as refused:
+        failure = PoolRefusal(str(refused) + "; then rerun this command. Nothing was changed.")
+        failure.exits = getattr(refused, "exits", None)
+        raise failure from refused
+
+
+def _caps(cpus, memory, base=None):
+    """099: --cpus / --memory over `base` (`worker_resources.DEFAULT` for a new worker), through the one parser."""
+    from baton_v12.contracts import ContractRefusal
+    from baton_v12.job_manager import worker_resources
+    try:
+        return worker_resources.parsed(cpus, memory, base)
+    except ContractRefusal as refusal:
+        raise PoolRefusal(str(refusal) + ". Nothing was changed.") from refusal
 
 
 # -- S4: applying a pool change ---------------------------------------------------
@@ -440,7 +467,7 @@ _RERUN = (("--role", "role"), ("--account", "account"), ("--images", "images"), 
           ("--reported-identity", "reported_identity"), ("--participant", "participant"),
           ("--image-reference", "image_reference"), ("--image-digest", "image_digest"), ("--cli-build", "cli_build"),
           ("--verifier-layout", "verifier_layout"), ("--record", "record"), ("--checkout", "checkout"),
-          ("--template", "template"))
+          ("--template", "template"), ("--cpus", "cpus"), ("--memory", "memory"))
 
 
 def _rerun(worker_id, instance, args, level):
@@ -459,24 +486,18 @@ def _catalogued(model, instance, provider, level=None, again=None):
     """05C: refuse a model the instance's model catalog (the release's plus its
     overlay) does not know, naming the overlay entry to add, or whose entry
     names another vendor than the release's for its provider (round 2).
-    Returns a note when the model@level pair is untiered (accepted, never
-    guessed). 06D: the level itself is never checked here (the CLI is its
-    authority)."""
+    06D: the level itself is never checked here (the CLI is its authority).
+    084T: the catalog places no tier, so nothing is noted about one; None."""
     from baton_v12.job_manager import model_catalog
     try:
         catalog = model_catalog.for_instance(instance.destination)
         if model_catalog.resolve(provider, model, catalog) is None:
-            message = ("model " + repr(model) + " is not in the model catalog, so its vendor, family and cost tier "
-                       "are unknown: " + model_catalog.unknown_model_fix(
+            message = ("model " + repr(model) + " is not in the model catalog, so its vendor and family are unknown: " + model_catalog.unknown_model_fix(
                            model, instance.destination,
                            then="run the command below" if again else "rerun this command with a fresh --request-id"))
             if again:
                 raise _refusal(message + ".", ("again", again, "add the worker once the catalog knows its model"))
             raise PoolRefusal(message + ". Nothing was changed.")
-        if level and model_catalog.resolve_pair(provider, model, level, catalog) is None:
-            return ("note      " + model_catalog.pair(provider, model, level, catalog) + " is untiered: the tier choice never "
-                    "picks it until you " + model_catalog.unknown_pair_fix(provider, model, level, instance.destination,
-                                                                           catalog))
     except model_catalog.CatalogRefusal as refusal:
         raise PoolRefusal(str(refusal) + ". Nothing was changed.")
     return None
@@ -525,6 +546,19 @@ def _add_worker(instance, worker_id, args, *, stream, runner=None):
     bootstrap._safe_name(worker_id)
     document = instance.inputs()
     configured = [one for one in bootstrap.workers_of(document) if type(one) is dict and one.get("worker_id") == worker_id]
+    sized = [flag for flag, name in _RERUN if name in ("cpus", "memory") and getattr(args, name, None) is not None]
+    if configured and sized:
+        # 099: a configured worker's caps change in place, every other selection kept.
+        raise _refusal("worker " + repr(worker_id) + " is already configured in this instance; its caps change in "
+                       "place with `pool set-resources` (the command below), every other selection kept.",
+                       ("fix", _resize_words(instance, worker_id, args.cpus, args.memory), "change its caps"))
+    if args.worker and sized:
+        raise _refusal("--cpus and --memory compose a worker, and --worker " + args.worker + " is already composed "
+                       "with its own caps. Add it as composed, then change its caps in place (the commands below).",
+                       ("add", pool.add_worker_words(None, instance.selector, getattr(args, "template", None)
+                                                     or "<template>", worker_id=worker_id, document=args.worker),
+                        "add it as composed"),
+                       ("then", _resize_words(instance, worker_id, args.cpus, args.memory), "then change its caps"))
     if configured:
         if args.worker or any(getattr(args, name, None) for flag, name in _RERUN if flag not in ("--template", "--checkout")) \
                 or getattr(args, "legacy_verifier_layout", False):
@@ -598,13 +632,11 @@ def _add_worker(instance, worker_id, args, *, stream, runner=None):
                 Path(place).unlink(missing_ok=True)
             raise
     selected = ((worker.get("deployment") or {}).get("provider_contract") or {}).get("selection") or {}
-    untiered = None
     if selected.get("requested_model"):
-        untiered = _catalogued(selected["requested_model"], instance, selected.get("provider"),
-                               selected.get("reasoning_level"),
-                               again=pool.add_worker_words(None, instance.selector, pool.composed_for(worker),
-                                                           worker_id=worker_id, document=args.worker)
-                               if args.worker else None)
+        _catalogued(selected["requested_model"], instance, selected.get("provider"), selected.get("reasoning_level"),
+                    again=pool.add_worker_words(None, instance.selector, pool.composed_for(worker),
+                                                worker_id=worker_id, document=args.worker)
+                    if args.worker else None)
     amended = dict(document, workers=list(bootstrap.workers_of(document)) + [worker],
                    pool_generation=int(document.get("pool_generation") or 1) + 1)
     routing = _routed(document, amended)
@@ -628,23 +660,25 @@ def _add_worker(instance, worker_id, args, *, stream, runner=None):
     print("template  " + templates.short_name(pool.composed_for(worker)), file=stream)
     if routing:
         print(_routing_line(routing), file=stream)
-    if untiered:
-        print(untiered, file=stream)
     print("generation " + str(instance.inputs().get("pool_generation")) + "; check the pool with "
           + _line("pool", "check", "--instance", instance.selector), file=stream)
     return 0
 
 
-def _rebuilt(instance, worker_id, template, document, level=None, checkout=None, *, stream, runner=None):
+def _rebuilt(instance, worker_id, template, document, level=None, checkout=None, *, stream, runner=None,
+             resource_bounds=None, stages=()):
     """07U: `pool add-worker W --template T` on a configured worker W recomposes it IN PLACE for T from the
     selections its own document records (`pool.recorded_composition`: network, image, verifier layout, participant,
     account, model and level, record, task, policy). Its entry keeps its place and participant, so the instance's
     native handoff routing and everything else that names it are unchanged. `level` (--reasoning-level) is the one
     selection a rebuild may name: a worker composed before levels existed records none (05Q). 080 (review r3 G2):
     its record is read again, like a fresh add's -- the instance's own from the instance, a repository record from
-    the `checkout` the rebuild names (required: no old digest is copied)."""
+    the `checkout` the rebuild names (required: no old digest is copied).
+    099: `pool set-resources` is the same recomposition with new `resource_bounds` and the worker's own template: its
+    runtime profile changes, so each live stage of `stages` (`worker_image_upgrade.upgrade_stages`) its old profile
+    serves is remapped onto the new one (`worker_image_upgrade.remap_stages`) and keeps its admitted caps."""
     from baton_v12.job_manager import templates
-    from tools import pool
+    from tools import pool, worker_image_upgrade
     workers = list(bootstrap.workers_of(document))
     at = next(index for index, one in enumerate(workers) if type(one) is dict and one.get("worker_id") == worker_id)
     composing = pool.recorded_composition(workers[at])
@@ -654,14 +688,25 @@ def _rebuilt(instance, worker_id, template, document, level=None, checkout=None,
                 " is a repository's, read again from the checkout its rebuild names: add --checkout"
                 if checkout is None else " is this instance's own, read again from the instance: drop --checkout")
             + " (the command below). Nothing was changed.")
-        refusal.exits = [pool.rebuild_exit(workers[at], instance.selector, template or "<template>")]
+        refusal.exits = (_exits(("fix", _resize_words(instance, worker_id, None, None, workers[at], resource_bounds),
+                                 "change its caps naming the checkout" if checkout is None else "change its caps"))
+                         if resource_bounds is not None else
+                         [pool.rebuild_exit(workers[at], instance.selector, template or "<template>")])
         raise refusal
     composing["checkout"] = checkout or str(instance.destination)
     if level is not None:
         composing["provider_selection"] = dict(composing["provider_selection"] or {}, reasoning_level=level)
+    if resource_bounds is not None:
+        composing["resource_bounds"] = resource_bounds
     worker = pool.composed(instance.deployment(), **composing, template_version=template)["worker"]
-    workers[at] = worker
-    amended = dict(document, workers=workers, pool_generation=int(document.get("pool_generation") or 1) + 1)
+    amended = dict(document, pool_generation=int(document.get("pool_generation") or 1) + 1)
+    if stages:
+        remapped = worker_image_upgrade.remap_stages(workers, workers[at], stages,
+                                                     dict(document.get("stage_image_upgrades") or {}))
+        if remapped:
+            amended["stage_image_upgrades"] = remapped
+    before, workers[at] = workers[at], worker
+    amended["workers"] = workers
     # AND WHAT `pool add-worker` ADDS ITSELF: the native handoff routing, given when the instance names none and an
     # explicitly configured one kept (`_routed`).
     routing = _routed(document, amended)
@@ -669,14 +714,75 @@ def _rebuilt(instance, worker_id, template, document, level=None, checkout=None,
     code = _applied(instance, amended, stream, runner)
     if code != 0:
         return code
-    print("rebuilt   " + worker_id + " (" + worker["role"] + ", participant " + worker["participant"] + ") for "
-          + templates.short_name(pool.composed_for(worker)) + "; every other selection it was composed with is kept",
-          file=stream)
+    if resource_bounds is None:
+        print("rebuilt   " + worker_id + " (" + worker["role"] + ", participant " + worker["participant"] + ") for "
+              + templates.short_name(pool.composed_for(worker)) + "; every other selection it was composed with is kept",
+              file=stream)
+    else:
+        from baton_v12.job_manager import worker_resources
+        print("resources " + worker_id + " " + worker_resources.text(worker_resources.of_worker(before)) + " -> "
+              + worker_resources.text(resource_bounds) + "; every other selection it was composed with is kept; "
+              "attempts already admitted keep the caps they were admitted with", file=stream)
     if routing:
         print(_routing_line(routing), file=stream)
     print("generation " + str(instance.inputs().get("pool_generation")) + "; check the pool with "
           + _line("pool", "check", "--instance", instance.selector), file=stream)
     return 0
+
+
+def _resize_words(instance, worker_id, cpus, memory, worker=None, caps=None):
+    """099: THE `pool set-resources` command for one worker: its --cpus / --memory (`caps` spelled exactly, else the
+    words typed, else a placeholder), and `--checkout <checkout>` for a worker bound to a repository record."""
+    from tools import pool
+    if caps is not None:
+        cpus, memory = str(caps["cpu_millis"] / 1000).removesuffix(".0"), str(caps["memory_bytes"])
+    return ["pool", "set-resources", worker_id, "--cpus", cpus or "<cpus>", "--memory", memory or "<size>",
+            "--instance", instance.selector,
+            *(["--checkout", "<checkout>"] if worker is not None and pool.repository_bound(worker) else [])]
+
+
+def set_resources(selector, worker_id, cpus, memory, checkout=None, *, stream, runner=None):
+    """099: under `stack.admission`, like every pool change applied through the bootstrap repeat (`_admitted`)."""
+    return _admitted(selector, _set_resources, worker_id, cpus, memory, checkout, stream=stream, runner=runner)
+
+
+def _set_resources(instance, worker_id, cpus, memory, checkout, *, stream, runner=None):
+    """099 (Drift 2026-12-22, owner: a team sets its own caps): one configured worker's CPU and memory caps, changed
+    in place like `pool add-worker W --template T` rebuilds it (`_rebuilt`: every other selection kept, its template
+    its own) on a stopped instance with no attempt of the worker executing. Its runtime profile changes, so a live
+    stage its old profile serves is remapped onto the new one; each Job keeps the caps its phases were admitted with
+    (a Job's caps are frozen at admission and resolved against the worker's caps at each launch)."""
+    from tools import instance as instances, job_status, pool, runtime_upgrade, worker_image_upgrade
+    if cpus is None and memory is None:
+        raise _refusal("name the caps to change: --cpus N, --memory SIZE or both.",
+                       ("fix", _resize_words(instance, worker_id, None, None), "name both"))
+    instance.stopped("set-resources")
+    _settled(instance)
+    document = instance.inputs()
+    found = [one for one in bootstrap.workers_of(document) if type(one) is dict and one.get("worker_id") == worker_id]
+    if not found:
+        raise _refusal("worker " + repr(worker_id) + " is not configured in this instance; list its workers and "
+                       "their caps with the command below.", ("list", ["pool", "check", "--instance",
+                                                                        instance.selector], "list the workers"))
+    from baton_v12.job_manager import worker_resources
+    current = worker_resources.of_worker(found[0])
+    wanted = _caps(cpus, memory, current)
+    if wanted == current:
+        print("unchanged worker " + worker_id + " already has " + worker_resources.text(current), file=stream)
+        return 0
+    held, stages = instances.read(instance.selector), []
+    # NOT DURING A PENDING UPGRADE: its retry compares the configuration it recorded (`_publication`).
+    with _publication(instance):
+        if os.path.isfile(held["job_store"]):
+            # THE DURABLE READ `pool upgrade-image` TAKES: nothing of this worker is, or may be, executing, and the
+            # Jobs' stages whose pins the new profile must keep.
+            try:
+                status = runtime_upgrade._quiet(held, job_status.read, worker_id=worker_id)
+                stages = worker_image_upgrade.upgrade_stages(held, status)
+            except runtime_upgrade.UpgradeRefusal as refusal:
+                raise PoolRefusal(str(refusal)) from refusal
+        return _rebuilt(instance, worker_id, pool.composed_for(found[0]), document, None, checkout, stream=stream,
+                        runner=runner, resource_bounds=wanted, stages=stages)
 
 
 def remove_worker(selector, worker_id, *, stream, runner=None):
@@ -830,7 +936,6 @@ def set_verification(selector, verification, *, stream, runner=None):
 def _set_verification(instance, verification, *, stream, runner=None):
     from baton_v12.contracts import ContractRefusal, digest_of_bytes
     from tools import job_task, pool
-    from tools.fresh_attempt_ports import BindingRefusal, DeploymentBinding
 
     try:
         words = shlex.split(verification)
@@ -856,33 +961,28 @@ def _set_verification(instance, verification, *, stream, runner=None):
         print("verification " + shlex.join(words) + " is already this instance's default; unchanged", file=stream)
         return 0
     instance.stopped("set-verification")
-    try:
-        with DeploymentBinding(instance.destination)._publishing():
-            if not target.exists():
-                _write_new(target, body)
-            elif pool._task_artifact(target)[0] != body:
-                raise PoolRefusal(str(target) + " holds other content than the name it carries; move it aside and "
-                                  "rerun this command. Nothing was changed.")
-            document = instance.inputs()
-            installed = [one for one in bootstrap.workers_of(document) if type(one) is dict]
-            known = {one.get("worker_id") for one in installed}
-            # EVERY WORKER: one `compose-worker --admit` put only into the deployment is carried, not dropped.
-            carried = installed + [pool.installed_worker(one) for one in instance.deployment().get("workers") or []
-                                   if one.get("worker_id") not in known]
-            own = dict(task)
-            own.pop("verification", None)
-            workers = [_onto(one, target, body) if _task_of(one) == own else one for one in carried]
-            repeat = workers != installed
-            amended = dict(document, workers=workers, pool_generation=int(document.get("pool_generation") or 1) + 1)
-            if repeat:
-                _checked(amended)
-            # THE INTENT FIRST: the seed names the new document before any worker does.
-            instance.keep_settings(dict(instance.settings(), task_document=str(target)))
-            code = _applied(instance, amended, stream, runner) if repeat else 0
-    except BindingRefusal as refused:
-        failure = PoolRefusal(str(refused) + "; then rerun this command. Nothing was changed.")
-        failure.exits = getattr(refused, "exits", None)
-        raise failure from refused
+    with _publication(instance):
+        if not target.exists():
+            _write_new(target, body)
+        elif pool._task_artifact(target)[0] != body:
+            raise PoolRefusal(str(target) + " holds other content than the name it carries; move it aside and "
+                              "rerun this command. Nothing was changed.")
+        document = instance.inputs()
+        installed = [one for one in bootstrap.workers_of(document) if type(one) is dict]
+        known = {one.get("worker_id") for one in installed}
+        # EVERY WORKER: one `compose-worker --admit` put only into the deployment is carried, not dropped.
+        carried = installed + [pool.installed_worker(one) for one in instance.deployment().get("workers") or []
+                               if one.get("worker_id") not in known]
+        own = dict(task)
+        own.pop("verification", None)
+        workers = [_onto(one, target, body) if _task_of(one) == own else one for one in carried]
+        repeat = workers != installed
+        amended = dict(document, workers=workers, pool_generation=int(document.get("pool_generation") or 1) + 1)
+        if repeat:
+            _checked(amended)
+        # THE INTENT FIRST: the seed names the new document before any worker does.
+        instance.keep_settings(dict(instance.settings(), task_document=str(target)))
+        code = _applied(instance, amended, stream, runner) if repeat else 0
     if code != 0:
         return code
     print("verification " + shlex.join(words) + " is the default for Jobs created from now on; Jobs created "
@@ -960,10 +1060,212 @@ def set_candidate_cap(selector, size, *, stream):
     return 0
 
 
+# -- 084 (O6, O11): the instance's tier map -----------------------------------
+#
+# Owner rulings 2026-12-21: per provider, each tier maps to one model@level and the identity the provider reports for
+# it (`model_catalog.TIER_MAP` in the pool settings), set per entry by `pool set-tier` with the stack stopped. Any
+# model@level is passed through as stated: the model catalog gates none of it and is shown only as a hint. 084T: the
+# pool generation freezes it (`stage_execution._pool_with`) and each assignment reads its model@level from there, so
+# a change re-derives the configured pool generation (`pool.refresh`) and applies from the next start.
+
+
+def tier_map_of(destination):
+    """The instance's tier map ({} when none is set): the one reader of the setting."""
+    from baton_v12.job_manager import model_catalog
+    return settings_of(destination).get(model_catalog.TIER_MAP) or {}
+
+
+def _tier_words(instance, provider, tier, pair=None, identity=None):
+    """`pool set-tier` for this instance setting an entry (`pair` given) or removing one (`model_catalog.
+    set_tier_argv`, the one spelling)."""
+    from baton_v12.job_manager import model_catalog
+    return model_catalog.set_tier_argv(provider, tier, pair, identity, instance.selector)
+
+
+def _tier_said(instance, held, catalog):
+    """THE ONE RENDERING of the tier map (`show_tier_map`, `set_tier`), one line per entry with its catalog hint;
+    `catalog` is `_hint_catalog`'s (catalog, why it could not be read)."""
+    from baton_v12.job_manager import model_catalog
+    entries = model_catalog.tier_entries(held)
+    if not entries:
+        return ["tier map not set: no provider has a model@level for any tier (" + str(instance.config / SETTINGS) + ")"]
+    catalog, unread = catalog
+    lines = ["tier map (" + str(instance.config / SETTINGS) + "):"]
+    for provider, tier, entry in entries:
+        known = model_catalog.hint(entry["model"], catalog) if catalog is not None else None
+        lines.append("  " + provider + " tier " + str(tier) + "  " + model_catalog.spelled(entry)
+                     + "  reported " + entry["reported_identity"]
+                     + ("  (catalog: " + known + ")" if known else "  (no catalog hint: " + unread + ")" if unread
+                        else "  (not in the model catalog; passed through as stated)"))
+    return lines
+
+
+def _hint_catalog(instance):
+    """(the instance's model catalog, None), or (None, why it cannot be read): a hint never refuses (2026-12-21)."""
+    from baton_v12.job_manager import model_catalog
+    try:
+        return model_catalog.for_instance(instance.destination), None
+    except model_catalog.CatalogRefusal as refusal:
+        return None, "the model catalog is not readable: " + str(refusal)
+
+
+def show_tier_map(selector, *, stream):
+    """`pool set-tier --instance I` with no entry: the current map, read-only."""
+    instance = Instance(selector)
+    for line in _tier_said(instance, tier_map_of(instance.destination), _hint_catalog(instance)):
+        print(line, file=stream)
+    _said(stream, "set", _tier_words(instance, "<provider>", "<tier>", "<model>@<level>"), "set or replace an entry")
+    return 0
+
+
+MODELS_SCHEMA = "baton.v12.pool-models/1"
+MODELS_NOTE = ("Baton's recommended model choices, a recommendation only: any model@level may be mapped, listed or not "
+               "(pool set-tier passes it through as stated); strength and cost are rough hints and place nothing at a "
+               "tier; replace <tier> in a command with the tier it should run")
+
+
+def show_models(selector, *, as_json, stream):
+    """097 `pool models --instance I [--json]`, read-only: the release catalog's listed choices (`model_catalog.
+    choices`) by provider, each with its `pool set-tier` (tier a placeholder) and the tiers the instance's tier map
+    already runs it at."""
+    from baton_v12.job_manager import model_catalog
+    instance = Instance(selector)
+    try:
+        catalog = model_catalog.load()
+        grouped = model_catalog.choices(catalog)
+    except model_catalog.CatalogRefusal as refusal:
+        raise PoolRefusal(str(refusal)) from refusal
+    held = tier_map_of(instance.destination)
+    # (provider, [(row, its pool set-tier words)]): the JSON row carries the argv, the text renders the same words.
+    listing = [(provider, [_model_row(instance, held, catalog, choice) for choice in listed]) for provider, listed in grouped]
+    if as_json:
+        print(json.dumps({"schema": MODELS_SCHEMA, "instance": instance.selector, "note": MODELS_NOTE, "providers": [
+            {"provider": provider, "choices": [row for row, _ in rows]} for provider, rows in listing]},
+            indent=1, sort_keys=True), file=stream)
+        return 0
+    print("model choices: " + MODELS_NOTE, file=stream)
+    for provider, rows in listing:
+        print(provider + ":", file=stream)
+        for row, words in rows:
+            mapped = row["mapped_tiers"]
+            _said(stream, row["pair"], words, "reported " + row["reported_identity"] + ", strength " + row["strength"]
+                  + ", cost " + row["cost"] + ("; recommended start" if row["recommended_start"] else "")
+                  + ("; mapped at tier " + ", ".join(map(str, mapped)) if mapped else ""))
+    return 0
+
+
+def _model_row(instance, held, catalog, choice):
+    """One listed choice for `show_models`: (its row -- the choice, `pair`, `recommended_start`, `mapped_tiers`, the `pool set-tier` argv
+    with its `fill` -- and that command's words)."""
+    from baton_v12.job_manager import model_catalog
+    from tools import pool
+    pair = model_catalog.spelled(choice)
+    words = _tier_words(instance, choice["provider"], "<tier>", pair, choice["reported_identity"])
+    command, fill = pool.template(words)
+    return dict(choice, pair=pair, recommended_start=model_catalog.recommended_start(catalog, choice),
+                mapped_tiers=model_catalog.mapped_tiers(held, choice), command=command,
+                fill=fill), words
+
+
+def set_tier(selector, provider, tier, pair, identity, *, remove, stream):
+    """`pool set-tier PROVIDER TIER MODEL@LEVEL --reported-identity ID` sets (or replaces) one entry;
+    `pool set-tier PROVIDER TIER --remove` removes one. Every refusal names the command that runs. Under
+    `stack.admission` from the stopped check through the write, so two setters never lose an entry."""
+    return _admitted(selector, _set_tier, provider, tier, pair, identity, remove=remove, stream=stream)
+
+
+def _set_tier(instance, provider, tier, pair, identity, *, remove, stream):
+    from baton_v12.job_manager import model_catalog
+    provider_word = provider if provider is not None else "<provider>"
+    try:
+        number = int(tier) if tier is not None and tier.isascii() else None
+    except ValueError:
+        number = None
+    tier_word = str(number) if number is not None and number >= 0 else "<tier>"
+    kept = None if remove else pair
+    if remove and (pair is not None or identity is not None):
+        raise _refusal("--remove takes only PROVIDER and TIER; it names no MODEL@LEVEL and no --reported-identity.",
+                       ("fix", _tier_words(instance, provider_word, tier_word), "remove the entry"))
+    if provider is None or tier is None or (pair is None and not remove):
+        raise _refusal("name one entry: PROVIDER TIER MODEL@LEVEL --reported-identity ID sets it, PROVIDER TIER "
+                       "--remove removes it, and --instance alone prints the map.",
+                       ("set", _tier_words(instance, provider_word, tier_word, pair or "<model>@<level>", identity),
+                        "set or replace an entry"),
+                       ("remove", _tier_words(instance, provider_word, tier_word), "remove an entry"))
+    if not next_run_bindings.LEVEL.fullmatch(provider):
+        raise _refusal("PROVIDER is a provider id, lowercase letters and digits in words joined by single hyphens "
+                       "(e.g. claude, codex); this is " + repr(provider) + ".",
+                       ("fix", _tier_words(instance, "<provider>", tier_word, kept, identity), "name the provider"))
+    if number is None or number < 0:
+        raise _refusal("TIER is a non-negative integer (tier 0 runs only when asked for); this is " + repr(tier) + ".",
+                       ("fix", _tier_words(instance, provider, "<tier>", kept, identity), "name the tier"))
+    held = tier_map_of(instance.destination)
+    current = model_catalog.tier_entry(held, provider, number)
+    if remove:
+        if current is None:
+            print("the tier map has no " + provider + " tier " + str(number) + "; unchanged", file=stream)
+            return 0
+        wanted = None
+    else:
+        model, at, level = pair.rpartition("@")
+        if not at:
+            model, level = pair, ""
+        # 06D: THE ONE CHECK of a selection (`next_run_bindings.choice_problem`), as a worker's is checked.
+        missing, misspelt = next_run_bindings.choice_problem(
+            {"provider": provider, "reported_identity": identity, "requested_model": model, "reasoning_level": level})
+        if missing or misspelt:
+            # EVERY CORRECTION AT ONCE (review r2): a misspelt level and a missing identity are both named.
+            lacking = [next_run_bindings.CHOICE_WORDS[one] for one in missing] + (["level"] if misspelt else [])
+            pair_word = "<model>@<level>" if misspelt or {"model", "level"} & set(missing) else pair
+            raise _refusal(" ".join(([misspelt + "."] if misspelt else []) + (
+                ["a tier-map entry names MODEL@LEVEL (the model as the provider CLI takes it, @, the reasoning level) "
+                 "and --reported-identity (the model name the provider reports, which attribution checks against); "
+                 "this one names no " + " and no ".join(next_run_bindings.CHOICE_WORDS[one] for one in missing) + "."]
+                if missing else [])),
+                           ("fix", _tier_words(instance, provider, number, pair_word,
+                                               None if "identity" in missing else identity),
+                            "name the " + " and ".join(lacking)))
+        wanted = {"model": model, "level": level, "reported_identity": identity}
+        if current == wanted:
+            print(provider + " tier " + str(number) + " is already " + pair + " (reported " + identity + "); unchanged",
+                  file=stream)
+            return 0
+    instance.stopped("set-tier")
+    changed = {name: dict(tiers) for name, tiers in held.items()}
+    if wanted is None:
+        changed[provider].pop(str(number))
+        if not changed[provider]:
+            changed.pop(provider)
+    else:
+        changed.setdefault(provider, {})[str(number)] = wanted
+    instance.keep_settings(dict(instance.settings(), **{model_catalog.TIER_MAP: changed}))
+    for line in _tier_said(instance, changed, _hint_catalog(instance)):
+        print(line, file=stream)
+    # 084T: A CHANGE MINTS A NEW POOL GENERATION. The map is frozen in the pool document, so the configured
+    # generation is re-derived here (`pool refresh`'s one path); the next start activates it.
+    # An instance with no configured pool yet (no deployment or Job store) has nothing to re-derive: the first
+    # add-worker derives its generation with the map (`pool.rederive`'s own condition, checked before its guard).
+    from tools import pool
+    if not os.path.isfile(instance.places["deployment"]) or not os.path.isfile(instance.places["job_store"]):
+        return 0
+    try:
+        pool.refresh(instance.selector, stream=stream)
+    except PoolRefusal as refusal:
+        # The entry IS kept (no "Nothing was changed"); the one exit re-derives the generation once the cause is fixed.
+        # `pool refresh`'s own "nothing was changed" is true of the generation only, never of this entry (review r1).
+        kept = PoolRefusal("the tier map entry was kept, but the configured pool generation could not be re-derived "
+                           "for it: " + str(refusal).removesuffix("; nothing was changed"))
+        from baton_v12 import exits
+        raise exits.attach(kept, _exits(("fix", ["pool", "refresh", "--instance", instance.selector],
+                                         "re-derive it once that is fixed"))) from refusal
+    return 0
+
+
 def _identity_text(worker, notes, instance, catalog, faults):
     """05C (SCH-3b): `  vendor/family/model` from the instance's model catalog,
     or a note that the worker's model is unknown (ranked as the same as any
-    author, never picked by tier). 05Q: model@level, at that pair's tier."""
+    author). 05Q: model@level. 084T: a worker carries no tier (the tier map
+    names each tier's model@level), so none is shown."""
     from baton_v12.job_manager import model_catalog
     from tools import pool
     selection = ((worker.get("deployment") or {}).get("provider_contract") or {}).get("selection") or {}
@@ -981,7 +1283,6 @@ def _identity_text(worker, notes, instance, catalog, faults):
         faults.append("\n".join([said] + command_errors.exit_lines(refusal)))
     try:
         entry = model_catalog.resolve(provider, model, catalog) if model else None
-        placed = model_catalog.resolve_pair(provider, model, level, catalog) if entry is not None else None
     except model_catalog.CatalogRefusal as refusal:
         faults.append("worker " + worker["worker_id"] + ": " + str(refusal))
         return "  identity refused"
@@ -990,77 +1291,11 @@ def _identity_text(worker, notes, instance, catalog, faults):
     if entry is None:
         if model:
             notes.append("worker " + worker["worker_id"] + "'s model " + repr(model) + " is not in the model catalog: it "
-                         "ranks as the same as any author in review choice and has no cost tier, so the tier choice never "
-                         "picks it; fix: " + model_catalog.unknown_model_fix(model, instance.destination, then=refresh))
+                         "ranks as the same as any author in review choice; fix: " + model_catalog.unknown_model_fix(model, instance.destination, then=refresh))
         # 06D: the level as configured, whether or not the catalog knows the model.
         return "  identity unknown" + (" (" + shown + ")" if shown else "")
-    # 05Q: the worker is its model@level, and an unplaced pair is untiered
-    # with its fix; 06D: one naming no level is model@unknown, untiered, NOT READY above.
-    named = entry["vendor"] + "/" + entry["family"] + "/" + shown
-    if placed is None and level:
-        notes.append("worker " + worker["worker_id"] + "'s " + shown + " is untiered, so the tier choice never picks it; "
-                     "fix: " + model_catalog.unknown_pair_fix(provider, model, level, instance.destination, catalog,
-                                                               then=refresh))
-    return "  " + named + (" tier " + str(placed["tier"]) if placed else " untiered")
-
-
-def _tier_note(workers, catalog, instance=None):
-    """05C (SCH-3c, clarification 9), 05Q: the pool's tiers against the start
-    tier. Returns `(notes, faults)`: a pool whose implementation workers are
-    all untiered, or none of which is at the start tier, is not ready (every
-    fresh Run would hold DECISION): 06K, a higher tier is used only when the
-    owner nominates it, a lower one only when asked."""
-    from baton_v12.job_manager import model_catalog
-    tiers, untiered, entries, unknown = {}, {}, {}, {}
-    for worker in workers:
-        selection = ((worker.get("deployment") or {}).get("provider_contract") or {}).get("selection") or {}
-        model = selection.get("requested_model")
-        try:
-            entry = model_catalog.entry_of(model, catalog) if model else None
-            tier = model_catalog.tier_of(model, catalog, level=selection.get("reasoning_level"),
-                                         provider=selection.get("provider")) if entry else None
-        except model_catalog.CatalogRefusal:
-            continue
-        if tier is not None:
-            tiers.setdefault(worker.get("role"), []).append(tier)
-        elif not selection.get("reasoning_level"):
-            continue  # 06D: NOT READY with its one recomposition template, never an overlay entry
-        elif entry is not None:
-            untiered.setdefault(worker.get("role"), []).append(worker["worker_id"])
-            entries.setdefault(worker.get("role"), []).append(json.dumps(
-                {"pattern": model_catalog.pattern_of(selection.get("provider"), model, selection.get("reasoning_level"), catalog),
-                 "vendor": entry["vendor"], "family": entry["family"], "tier": model_catalog.start_tier(catalog),
-                 "fitted_for": []}))
-        elif (worker.get("deployment") or {}).get("provider_contract"):
-            # 05Q (review r2): a worker whose model the catalog does not know
-            # is never picked by tier either (a worker with no provider
-            # selection at all carries no identity and is not judged here).
-            unknown.setdefault(worker.get("role"), []).append(worker["worker_id"])
-    start = model_catalog.start_tier(catalog)
-    overlay = model_catalog.overlay_path(instance.destination) if instance else model_catalog.overlay_place()
-    refresh = _line("pool", "refresh", "--instance", instance.selector) if instance else model_catalog.refresh_line()
-    notes, faults = [], []
-    implementation = sorted(set(tiers.get("implementation") or []))
-    if not implementation and untiered.get("implementation"):
-        faults.append("no implementation worker has a cost tier (untiered model@level: "
-                      + (", ".join(untiered.get("implementation", [])) or "none") + "; model unknown to the catalog: "
-                      + (", ".join(unknown.get("implementation", [])) or "none") + "), and an untiered or unknown worker is "
-                      "never picked, so every fresh Run holds DECISION; "
-                      + "add " + ", ".join(sorted(set(entries["implementation"]))) + " to \"models\" in " + overlay
-                      + " (create it if absent, with \"schema\": \"" + model_catalog.SCHEMA + "\"), each with the tier "
-                      "you choose, then run " + refresh)
-    elif implementation and start not in implementation:
-        nearest = max([one for one in implementation if one < start] or [min(implementation)])
-        faults.append("no implementation worker is at the start tier %d (tiers present: %s); a higher tier is used only "
-                      "when the owner nominates it and a lower one only when asked, so every fresh Run whose Job names no "
-                      "tier holds DECISION; add an implementation worker the catalog places at tier %d, or set "
-                      "\"start_tier\": %d in %s and run %s"
-                      % (start, ", ".join(map(str, implementation)), start, nearest, overlay, refresh))
-    below = [one for one in implementation if one < start]
-    if below and start in implementation:
-        notes.append("implementation workers at tiers below the start tier %d (%s) are used only when a Job or the "
-                     "instance's start tier asks" % (start, ", ".join(map(str, below))))
-    return notes, faults
+    # 05Q: the worker is its model@level; 06D: one naming no level is model@unknown, NOT READY above.
+    return "  " + entry["vendor"] + "/" + entry["family"] + "/" + shown
 
 
 def _stale_generation(instance):
@@ -1154,12 +1389,9 @@ def check_instance(selector, *, stream):
     faults.extend(worker_image_upgrade.unapplied(instance.selector, instance.destination,
                                                  instance.places["deployment"]))
     notes = []
+    from tools import pool
     for worker in workers:
-        print("worker    %-24s %-14s %s%s" % (worker["worker_id"], worker.get("role"), worker.get("participant"),
-                                             _identity_text(worker, notes, instance, catalog, faults)), file=stream)
-    tiered, unready = _tier_note(workers, catalog, instance)
-    faults.extend(unready)
-    notes.extend(tiered)
+        print(pool.worker_line(worker, _identity_text(worker, notes, instance, catalog, faults)), file=stream)
     for note in notes:
         print("NOTE      " + note, file=stream)
     for line in _lock_lines(instance):

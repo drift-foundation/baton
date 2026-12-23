@@ -7,7 +7,7 @@ import json
 from ..contracts import ContractRefusal
 from ..records import read_rows
 from ..worker_manager import attempts, boundaries, frozen_output_of, model_attribution
-from . import episodes, review_driver, submission
+from . import episodes, review_driver, stage_roles, submission
 from .store import job_signature
 
 __all__ = ["KIND", "deliver", "items_of"]
@@ -21,9 +21,12 @@ def deliver(store, control, *, stage, attachment_id, destination, recovery_diges
         raise ContractRefusal("refused", "precondition", "only explicit uncertainty delivers this owner item")
     actual = next((row for row in submission.stages_of(store, stage["job_id"])
                    if row["stage_id"] == stage["stage_id"]), None)
+    # 084C2: whether the stage is a review comes from the Job's frozen record (`stage_roles`), never its key.
+    record = None if actual is None else stage_roles.stage_of(stage_roles.job_stages(store, stage["job_id"]),
+                                                              actual["kind"])
     episode = episodes.episode_of(store, stage["stage_id"], stage["episode"])
     fixed = attempts.assignment_of(control, claim["attempt_id"])
-    if (actual is None or actual["kind"] != "review" or episode is None
+    if (record is None or not stage_roles.is_review(record) or episode is None
             or episode["attempt_id"] != claim["attempt_id"]
             or actual["work_id"] != fixed["work_id"]
             or store.authority_uuid != fixed["authority_uuid"]

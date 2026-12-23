@@ -32,16 +32,28 @@ def pool(*extra):
                                identified("review-a", "review", ["review"], "codex-solo"), *extra])
 
 
-class _LockCase(pools.PoolCase):
-    def setUp(self):
-        super().setUp()
+class Locking:
+    """084L4: THE OWNER'S LOCK FIXTURE, for any `PoolCase`: the fixture owner, a real selector path (the fixture store
+    is not under an installed instance, so printed commands are the installed ones) and its lock/unlock acts."""
+
+    def locking(self):
         self.owner = _Owner(fixtures.UUID, "fixture.owner", "principal:owner", 0, (str(self.root),))
-        # The fixture store is not under an installed instance: name a real
-        # selector path so printed commands are the installed ones.
         self.selector = os.path.join(self.root, "instance.json")
         patcher = mock.patch.object(worker_lock, "selector_of", lambda store: self.selector)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def lock(self, operation, reason="subscription exhausted", **target):
+        return worker_lock.lock(self.jobs, self.owner, operation_id=operation, reason=reason, **target)
+
+    def unlock(self, operation, **target):
+        return worker_lock.unlock(self.jobs, self.owner, operation_id=operation, **target)
+
+
+class _LockCase(Locking, pools.PoolCase):
+    def setUp(self):
+        super().setUp()
+        self.locking()
         self.activate(pool())
 
     def attempt(self, name, kind="implementation"):
@@ -50,11 +62,10 @@ class _LockCase(pools.PoolCase):
         stage = submission.stages_of(self.jobs, name)[0]
         return episodes.attempting(stage, episodes.live_of(self.jobs, stage["stage_id"]))
 
-    def lock(self, operation, reason="subscription exhausted", **target):
-        return worker_lock.lock(self.jobs, self.owner, operation_id=operation, reason=reason, **target)
-
-    def unlock(self, operation, **target):
-        return worker_lock.unlock(self.jobs, self.owner, operation_id=operation, **target)
+    def lock_the_reviewer(self, operation="lock-r"):
+        """084L5: any worker serves any role (owner ruling 2026-12-22), so review-a also takes an implementation Run; a
+        case that needs every eligible worker locked locks it too."""
+        return self.lock(operation, worker_id="review-a")
 
     def unlock_line(self, operation, *target):
         words = ["pool", "unlock", *target]
@@ -78,6 +89,9 @@ class WorkerLock(_LockCase):
         scheduler.release(self.jobs, first["attempt_id"], "completed")
         self.lock("lock-team", account="claude-team", reason="weekly limit")
         second = self.attempt("two")
+        # Role-free: with every implementation-role worker locked, review-a still serves the implementation Run.
+        self.assertIsNone(scheduler.admission_impossible(self.jobs, second))
+        self.lock_the_reviewer()
         # Every eligible worker is locked: never a silent QUEUED or WAITING.
         with self.assertRaises(ContractRefusal) as caught:
             scheduler.reserve(self.jobs, second)
@@ -91,11 +105,12 @@ class WorkerLock(_LockCase):
         for said in ("impl-a locked: subscription exhausted (by fixture.owner at " + fixtures.NOW + "); account claude-team locked",
                      "impl-c locked: provider outage"):
             self.assertIn(said, impossible["cause"])
-        # One fix per alternative worker; steps for one worker are required together.
+        # One fix per alternative worker (every pool worker is eligible, role-free), sorted by id; one worker's steps together.
         self.assertEqual(impossible["fixes"], [
             self.unlock_line("lock-a", "impl-a") + " && " + self.unlock_line("lock-team", "--account", "claude-team"),
             self.unlock_line("lock-team", "--account", "claude-team"),
-            self.unlock_line("lock-c", "impl-c")])
+            self.unlock_line("lock-c", "impl-c"),
+            self.unlock_line("lock-r", "review-a")])
         self.assertIn("no command is printed", impossible["advice"])
         self.assertPasteable(impossible["message"])
         doc = status(self.jobs, fixtures.FakeOperations(), observed_at=fixtures.NOW)
@@ -114,6 +129,7 @@ class WorkerLock(_LockCase):
         self.lock("lock-team", account="claude-team")
         self.lock("lock-c", worker_id="impl-c")
         admission_drain.close_worker(self.jobs, self.owner, operation_id="close-c", worker_id="impl-c", reason="maintenance")
+        self.lock_the_reviewer()  # role-free: review-a would otherwise serve
         impossible = scheduler.admission_impossible(self.jobs, self.attempt("both"))
         reopen = shlex.join(["baton-v12-stack", "pool", "reopen-worker", "impl-c", "--instance", self.selector, "--request-id",
                              worker_lock.request_id("pool", "reopen-worker", "impl-c", "close-c")])
@@ -122,6 +138,7 @@ class WorkerLock(_LockCase):
 
     def test_status_uses_the_deployment_exclusions_reservation_used(self):
         self.lock("lock-team", account="claude-team")
+        self.lock_the_reviewer()  # role-free: review-a would otherwise serve
         held = self.attempt("excluded")
         # impl-c is unlocked but this deployment cannot serve the Run on it.
         self.assertIsNone(scheduler.admission_impossible(self.jobs, held))
@@ -163,6 +180,7 @@ class WorkerLock(_LockCase):
     def test_a_live_stage_with_nowhere_to_go_says_so(self):
         self.lock("lock-b", worker_id="impl-b")
         self.lock("lock-c", worker_id="impl-c")
+        self.lock_the_reviewer()  # role-free: review-a could otherwise take the implementation role
         live = self.attempt("stuck")
         self.assertEqual(scheduler.reserve(self.jobs, live)["worker_id"], "impl-a")
         moved, = self.lock("lock-a", worker_id="impl-a")["live_stages"]
@@ -178,7 +196,8 @@ class WorkerLock(_LockCase):
         impossible = scheduler.admission_impossible(self.jobs, review)
         self.assertEqual(impossible["filter"], "locked-worker")
         self.assertIn("bound to worker review-a account codex-solo locked: codex outage", impossible["cause"])
-        reassign = ["run", "reassign-worker", "bound", "--role", "review", "--worker", "review-b", "--expected-worker", "review-a"]
+        # Role-free: the target is the first open, unlocked worker by id (no producer to exclude): impl-a, not review-b.
+        reassign = ["run", "reassign-worker", "bound", "--role", "review", "--worker", "impl-a", "--expected-worker", "review-a"]
         self.assertEqual(impossible["fixes"], [
             self.unlock_line("lock-review", "--account", "codex-solo"),
             shlex.join(["baton-v12-stack", *reassign, "--instance", self.selector, "--request-id",
@@ -223,6 +242,7 @@ class WorkerLock(_LockCase):
         with mock.patch.object(worker_lock, "selector_of", lambda store: None):
             self.lock("lock-team", account="claude-team")
             self.lock("lock-c", worker_id="impl-c")
+            self.lock_the_reviewer()  # role-free: review-a would otherwise serve
             self.attempt("nosel")
             doc = status(self.jobs, fixtures.FakeOperations(), observed_at=fixtures.NOW)
         job = next(one for one in doc["jobs"] if one["job_id"] == "nosel")
@@ -282,6 +302,7 @@ class WorkerLock(_LockCase):
 
     def test_a_refused_reservation_still_publishes_the_set_status_uses(self):
         self.lock("lock-team", account="claude-team")
+        self.lock_the_reviewer()  # role-free: review-a would otherwise serve
         stage = self.attempt("refused")
         operations = scheduler.PooledManagerOperations.__new__(scheduler.PooledManagerOperations)
         operations.store, operations._independence = self.jobs, (lambda stage: {"worker_ids": ["impl-c"]})
@@ -297,6 +318,7 @@ class WorkerLock(_LockCase):
         from baton_v12.job_manager import JobStore
         self.lock("lock-team", account="claude-team")
         self.lock("lock-c", worker_id="impl-c")
+        self.lock_the_reviewer()  # role-free: review-a would otherwise serve
         stage = self.attempt("ordered")
         other = JobStore.open(self.job_path, authority_uuid=fixtures.UUID, incarnation="other-manager", clock=lambda: fixtures.NOW)
         self.addCleanup(other.close)
@@ -364,6 +386,7 @@ class WorkerLock(_LockCase):
         with mock.patch.object(worker_lock, "selector_of", lambda store: None):
             receipt = self.lock("lock-team", account="claude-team")
             self.lock("lock-c", worker_id="impl-c")
+            self.lock_the_reviewer()  # role-free: review-a would otherwise serve
             impossible = scheduler.admission_impossible(self.jobs, self.attempt("bare"))
             locks = worker_lock.state(self.jobs)
             shown = worker_lock.published(worker_lock.applying(self.jobs, locks)["impl-c"], None)
@@ -381,19 +404,24 @@ class WorkerLock(_LockCase):
         self.assertEqual(scheduler.reserve(self.jobs, review)["worker_id"], "review-a")
         scheduler.release(self.jobs, review["attempt_id"], "completed")
         first, _ = worker_lock.reassign_line(self.jobs, review, "review-a", self.selector)
+        words = shlex.split(first)
+        target = words[words.index("--worker") + 1]
+        # Role-free: the printed target is the first open, unlocked worker by id (no producer to exclude).
+        self.assertEqual(target, "impl-a")
         actor = dict(participant="o", principal="p", uid=0, authority_uuid=fixtures.UUID)
-        scheduler.reassign(self.jobs, operation_id=first.split()[-1], job_id="flip", role="review", worker_id="review-b",
+        # Run exactly what was printed: its target and its request id.
+        scheduler.reassign(self.jobs, operation_id=words[-1], job_id="flip", role="review", worker_id=target,
                            expected_worker_id="review-a", actor=actor)
         scheduler.reassign(self.jobs, operation_id="back", job_id="flip", role="review", worker_id="review-a",
-                           expected_worker_id="review-b", actor=actor)
+                           expected_worker_id=target, actor=actor)
         again, _ = worker_lock.reassign_line(self.jobs, review, "review-a", self.selector)
         # The same words for a distinct act: a fresh id, so it moves instead of replaying the first move.
         self.assertEqual(first.split()[:-1], again.split()[:-1])
         self.assertNotEqual(first.split()[-1], again.split()[-1])
-        moved = scheduler.reassign(self.jobs, operation_id=again.split()[-1], job_id="flip", role="review", worker_id="review-b",
+        moved = scheduler.reassign(self.jobs, operation_id=again.split()[-1], job_id="flip", role="review", worker_id=target,
                                    expected_worker_id="review-a", actor=actor)
-        self.assertEqual(moved["worker_id"], "review-b")
-        self.assertEqual(scheduler.role_assignment(self.jobs, "flip", "review")["worker_id"], "review-b")
+        self.assertEqual(moved["worker_id"], target)
+        self.assertEqual(scheduler.role_assignment(self.jobs, "flip", "review")["worker_id"], target)
 
     def test_an_addressed_answer_on_a_locked_worker_is_not_offered_a_role_reassignment(self):
         from baton_v12.job_manager import native_handoffs
@@ -410,6 +438,7 @@ class WorkerLock(_LockCase):
     def test_a_mixed_locked_and_closed_pool_refuses_reservation_with_the_decision_alternatives(self):
         self.lock("lock-team", account="claude-team")
         admission_drain.close_worker(self.jobs, self.owner, operation_id="close-c", worker_id="impl-c", reason="maintenance")
+        self.lock_the_reviewer()  # role-free: review-a would otherwise serve
         stage = self.attempt("mixed")
         impossible = scheduler.admission_impossible(self.jobs, stage)
         reopen = shlex.join(["baton-v12-stack", "pool", "reopen-worker", "impl-c", "--instance", self.selector, "--request-id",
@@ -464,6 +493,7 @@ class AccountLock(_LockCase):
         self.lock("lock-abc", worker_id="impl-a")
         self.lock("lock-b", worker_id="impl-b")
         self.lock("lock-c", worker_id="impl-c")
+        self.lock_the_reviewer()  # role-free: review-a would otherwise serve, so impl-d is the only way
         held = self.attempt("first-on-spare")
         with self.assertRaises(ContractRefusal):
             scheduler.reserve(self.jobs, held)
@@ -514,9 +544,11 @@ class Replay(_LockCase):
     def test_a_lock_survives_restart(self):
         self.lock("lock-team", account="claude-team", reason="weekly limit")
         self.lock("lock-c", worker_id="impl-c")
+        self.lock_the_reviewer()  # role-free: review-a would otherwise serve
         self.jobs.close()
         self.jobs = self.store("jobs-2")
-        self.assertEqual(sorted(worker_lock.applying(self.jobs)), ["impl-a", "impl-b", "impl-c"])
+        # Every lock survives: the account's two workers, impl-c and review-a.
+        self.assertEqual(sorted(worker_lock.applying(self.jobs)), ["impl-a", "impl-b", "impl-c", "review-a"])
         held = self.attempt("after-restart")
         with self.assertRaises(ContractRefusal):
             scheduler.reserve(self.jobs, held)

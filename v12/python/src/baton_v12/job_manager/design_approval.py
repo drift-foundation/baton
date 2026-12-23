@@ -96,7 +96,8 @@ def proposal(store, custody, job_id, assignment):
         from . import cost_tier
         # 05Q (review r2): against the tiers the active pool generation froze
         # (this also runs inside the approval's transaction: no catalog file).
-        cost_tier.check_tier(assignment.get('tier'), 'a design-proposed tier', tiers=cost_tier.facts(store)['tiers'])
+        cost_tier.check_tier(assignment.get('tier'), 'a design-proposed tier', tiers=cost_tier.facts(store)['tiers'],
+                             instance=cost_tier.facts(store).get('instance'))
         reason = assignment.get('tier_reason')
         if type(reason) is not str or not reason.strip() or '\n' in reason or len(reason) > 200:
             refuse('a design-proposed tier carries tier_reason, one nonblank line of at most 200 characters')

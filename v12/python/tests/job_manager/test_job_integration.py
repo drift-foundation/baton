@@ -133,6 +133,68 @@ REASON = "W386632 field-test probe; not imported (field-run-m386714/RESULT.md)"
 COMMIT = "6540775d5f29bea86f71756486c092be9d0a3ccd"
 
 
+def frozen(*stages):
+    """Frozen stage records (084C2): (key, kind, depends_on keys) each."""
+    return tuple({"key": key, "name": key, "role": key, "kind": kind, "depends_on": tuple(after), "workers": "w"}
+                 for key, kind, after in stages)
+
+
+class TheDeliveryReviewDecides(JobManagerCase):
+    """084C2: the one deciding review is the Job's delivery review (`stage_roles.delivery_review`), whatever its key
+    and however many review pairs precede it."""
+
+    def setUp(self):
+        super().setUp()
+        self.jobs = self.store()
+        self.addCleanup(self.jobs.close)
+        from .fixtures import job, stage
+        after = lambda key: [{"job_id": "job-d", "kind": key}]  # noqa: E731
+        submit(self.jobs, submission(jobs=[
+            job("job-a", stages=[stage("implementation"),
+                                 stage("review", depends_on=[{"job_id": "job-a", "kind": "implementation"}])]),
+            job("job-d", stages=[stage("design"), stage("design-review", depends_on=after("design")),
+                                 stage("implementation", depends_on=after("design-review")),
+                                 stage("review", depends_on=after("implementation"))])]))
+
+    def candidate(self, job_id, records=None):
+        from contextlib import nullcontext
+        from baton_v12.job_manager import projection, review_verdicts, stage_roles
+        completed = lambda store, operations, snapshot: {  # noqa: E731
+            row["stage_id"]: {"state": "completed", "episode": {"attempt_id": "attempt-" + row["kind"]}}
+            for row in snapshot["stages_by_job"][job_id]}
+        frozen_ = nullcontext() if records is None else mock.patch.object(stage_roles, "job_stages",
+                                                                          return_value=records)
+        with mock.patch.object(projection, "stage_states", side_effect=completed), frozen_, \
+                mock.patch.object(review_verdicts, "matching", return_value=None) as matching, \
+                self.assertRaises(ContractRefusal) as refused:
+            job_integration.accepted_candidate(self.jobs, job_id, Unobserved(), None)
+        return str(refused.exception), matching
+
+    def test_a_completed_design_code_run_is_decided_by_its_final_review(self):
+        message, matching = self.candidate("job-d")
+        self.assertIn(job_integration.NO_ACCEPTED, message)
+        self.assertEqual(matching.call_args.kwargs["attempt_id"], "attempt-review")
+
+    def test_the_delivery_review_of_any_key_decides(self):
+        records = frozen(("implementation", "review", ["review"]), ("review", "produce", []))
+        message, matching = self.candidate("job-a", records)
+        self.assertIn(job_integration.NO_ACCEPTED, message)
+        self.assertEqual(matching.call_args.kwargs["attempt_id"], "attempt-implementation")
+
+    def test_a_recovery_run_with_no_producer_is_decided_by_its_one_review(self):
+        # REC-9's shape: an operation (no template stage, kind None) and the review after it.
+        records = frozen(("implementation", None, []), ("review", "review", ["implementation"]))
+        message, matching = self.candidate("job-a", records)
+        self.assertIn(job_integration.NO_ACCEPTED, message)
+        self.assertEqual(matching.call_args.kwargs["attempt_id"], "attempt-review")
+
+    def test_a_job_with_no_delivery_review_is_refused(self):
+        message, matching = self.candidate("job-a", frozen(("implementation", "produce", []),
+                                                           ("review", "produce", ["implementation"])))
+        self.assertIn("has no delivery review phase", message)
+        matching.assert_not_called()
+
+
 class TheOwnerDeclinesTheIntegrationOfItsAcceptedCandidate(JobManagerCase):
     """W386746 (owner ruling 2026-11-28): decline-integration is FINAL for the Job and bound to the Job, its
     accepted candidate and the owner's reason; one disposition per Job, also when the two acts race."""

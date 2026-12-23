@@ -2,6 +2,7 @@
 import contextlib
 import io
 import re
+import shlex
 import subprocess
 import sys
 import unittest
@@ -41,6 +42,7 @@ MODULES = {
  'job_cancellation': (['manager'], []), 'recovery_decision': (['manager'], []),
  'publication_decision': (['manager'], []),
  'account_command': (['account'], []),
+ 'template_command': (['template'], []),
 }
 
 
@@ -526,6 +528,99 @@ def contract_case(name):
         with mock.patch.dict(stack_command.COMMANDS, {name: mock.Mock(side_effect=refusal('held precondition'))}):
             self.refused(self.invoke([name]), 'held precondition')
     return test
+
+
+class RefusalExitsReachTheOwner(unittest.TestCase):
+    """R144 (owner rule 2026-12-21): EVERY place that shows a refusal prints its exit commands, through the one
+    renderer (`command_errors.exit_lines` / `print_exits`, `job_observation.exit_command_text`). Asserted on the text
+    the owner reads: the installed CLI's stderr, and a reporter that prints a refusal without raising it. A real
+    owner's refusal (`cost_tier.check_tier`, an argv exit) and a real older owner's whole-line exits
+    (`cost_tier.nomination_exits`) -- no live service."""
+
+    INSTANCE = '/inst/instance.json'
+
+    def unserved(self):
+        """The real refusal of a tier the map does not serve: one `pool set-tier` exit (a template: <provider>)."""
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import cost_tier
+        try:
+            cost_tier.check_tier(3, tiers=[1, 2], instance=self.INSTANCE)
+        except ContractRefusal as refusal:
+            return refusal
+        self.fail('tier 3 was accepted')
+
+    def stderr_of(self, command):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = command_errors.run(command, [])
+        # A ContractRefusal exits 1, a CommandRefusal keeps the parser's 2 (`command_errors.run`).
+        self.assertIn(code, (1, 2))
+        self.assertEqual(out.getvalue(), '')
+        return err.getvalue()
+
+    def assert_printed(self, text, error):
+        """The refusal's line, then each exit's command line WHOLE (r3 reproduced none printed)."""
+        from baton_v12 import exits
+        held = exits.exits_of(error)
+        self.assertTrue(held)
+        for one in held:
+            line = one['command'] if type(one['command']) is str else shlex.join(one['command'])
+            self.assertIn(line, text)
+        self.assertEqual(command_errors.exit_lines(error), text.splitlines()[1:])
+
+    def test_a_refusal_relayed_from_another_owners_message_prints_the_causes_exits(self):
+        """job_export.py:374-376, replace_run.py:291-292 and every handler that re-raises a caught refusal's message:
+        the cause's exits travel with the chain (`exits.carried`), whatever the relaying owner's refusal type."""
+        from baton_v12.contracts import ContractRefusal
+        from tools import job_export, replace_run
+        cause = self.unserved()
+        def relayed(message):
+            raise command_errors.relayed(cause, message)
+        for relay in (lambda message: replace_run._refuse(message + '; nothing was replaced'),
+                      job_export._refuse, relayed):
+            def command(argv, relay=relay):
+                try:
+                    raise cause
+                except ContractRefusal as refusal:
+                    relay(refusal.message)
+            with self.subTest(relay=relay):
+                text = self.stderr_of(command)
+                self.assertTrue(text.startswith('refused: --tier 3 is a tier no provider'), text)
+                self.assertIn(shlex.join(cause.exits[0]['command']), text)
+                self.assertIn('<provider>', text.splitlines()[-1])
+
+    def test_a_whole_line_an_older_owner_journalled_is_printed_verbatim(self):
+        """A cost tier nomination's (`worker_lock.leave`) exits are whole lines, never split into characters: printed
+        verbatim on the CLI and in a status reader's facts."""
+        from baton_v12 import exits
+        from baton_v12.job_manager import cost_tier, worker_lock
+        from tools import job_observation
+        with mock.patch.object(worker_lock, 'selector_of', lambda store: self.INSTANCE):
+            held = cost_tier.nomination_exits(None, job_id='run-1', work_id='job-1', tier=2, why='no progress')
+        self.assertEqual([type(one['command']) for one in held], [str, str])
+        error = exits.attach(command_errors.CommandRefusal('held at its nomination'), held)
+        def command(argv):
+            raise error
+        text = self.stderr_of(command)
+        self.assertEqual(text.splitlines()[0], 'refused: held at its nomination')
+        self.assert_printed(text, error)
+        facts = job_observation.exit_facts(job_observation.shown_exits(held))
+        self.assertEqual([one for one in facts if one.startswith(job_observation.COMMAND_FACT)],
+                         [job_observation.COMMAND_FACT + one['command'] for one in held])
+
+    def test_a_reporter_that_prints_a_refusal_without_raising_prints_its_exits(self):
+        """`manager recover-answered` reports `Recovery held: ...` and returns 1 (no `command_errors.run` between):
+        the refusal's exits follow it, through the same renderer."""
+        from tools import recover_answered
+        cause = self.unserved()
+        stream = io.StringIO()
+        with mock.patch.object(recover_answered, 'recover', side_effect=cause):
+            code = recover_answered.main(['--instance', self.INSTANCE, '--job', 'job-a', '--attempt', 'a-1',
+                                          '--manifest', 'm', '--head', 'h', '--episode', '1'], stream=stream)
+        self.assertEqual(code, 1)
+        text = stream.getvalue()
+        self.assertTrue(text.startswith('Recovery held: --tier 3 is a tier no provider'), text)
+        self.assert_printed(text, cause)
 
 
 class NoAbbreviations(unittest.TestCase):

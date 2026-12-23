@@ -166,6 +166,14 @@ def locked(store, worker_id, locks=None):
     return applying(store, locks).get(worker_id, [])
 
 
+def open_to_first(store, worker_ids):
+    """084L4: THE ONE READ of which of WORKER_IDS may take a first assignment now -- unlocked (`applying`) and open
+    (`admission_drain.allows_first_assignment`)."""
+    from .admission_drain import allows_first_assignment
+    held = applying(store)
+    return {one for one in worker_ids if one not in held and allows_first_assignment(store, one)}
+
+
 def describe(record):
     """'account A locked: reason (by P at T)' or 'locked: reason (by P at T)'."""
     actor = record.get("actor") or {}
@@ -237,8 +245,8 @@ def binding_revision(store, job_id, role):
 
 def reassign_line(store, stage, worker_id, selector, *, locks=None, excluded=None):
     """(the concrete `run reassign-worker` off `worker_id`, None) or (None, why no move exists)."""
-    from .stage_roles import assignment_role
-    role = assignment_role(stage["kind"])
+    from . import scheduler
+    role = scheduler.binding_role(store, stage["job_id"], stage["kind"])
     target = reassign_target(store, stage, {worker_id}, locks=locks, excluded=excluded)
     if target is None:
         return None, f"no open, unlocked worker can take this {role} role, so it cannot be reassigned"

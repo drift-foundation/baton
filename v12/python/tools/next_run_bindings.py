@@ -178,20 +178,31 @@ def provider_choice(role, selection, refusing=BindingRefusal):
     itself completed."""
     if role == "publication":
         return
-    missing = [kind for kind in CHOICE if not str((selection or {}).get(CHOICE[kind]) or "").strip()]
+    missing, misspelt = choice_problem(selection)
     if missing:
         said = ("every " + str(role) + " worker names its provider, reported identity, model and reasoning level, and "
                 "this one names no " + " and no ".join(missing) + "; Baton passes the "
                 "model and level to the provider CLI on every start and supplies no default (the CLI decides which "
                 "levels it accepts)")
-    elif not LEVEL.fullmatch(str(selection["reasoning_level"])):
-        said = ("reasoning level " + repr(selection["reasoning_level"]) + " is not lowercase letters and digits in words "
-                "joined by single hyphens (e.g. high, x-high), the one spelling Baton passes, shows and trails")
+    elif misspelt:
+        said = misspelt
     else:
         return
     refusal = refusing(said + ". Nothing was changed.")
     refusal.missing = missing
     raise refusal
+
+
+def choice_problem(selection):
+    """06D: THE ONE role-independent check of a selection's provider, reported identity, model and level (a worker's,
+    `provider_choice`; a tier-map entry's, `pool set-tier`): `(missing kinds of CHOICE, level diagnostic or None)`.
+    A blank value names nothing; a named level is checked whatever else is missing, so a caller can name every
+    correction at once."""
+    missing = [kind for kind in CHOICE if not str((selection or {}).get(CHOICE[kind]) or "").strip()]
+    if "level" in missing or LEVEL.fullmatch(str(selection["reasoning_level"])):
+        return missing, None
+    return missing, ("reasoning level " + repr(selection["reasoning_level"]) + " is not lowercase letters and digits in "
+                     "words joined by single hyphens (e.g. high, x-high), the one spelling Baton passes, shows and trails")
 
 
 def _sha256(path):
@@ -391,9 +402,9 @@ def content_named(profile, prefix):
     already gives every upgraded profile (and impl-claude carries): the prefix,
     a dash, and the hex of the digest of every member but the name.
     """
+    from baton_v12 import provider_policy
     from baton_v12.contracts import digest
-    return dict(profile, name=prefix + "-" + digest(
-        {key: value for key, value in profile.items() if key != "name"})[7:])
+    return provider_policy.content_named(profile, prefix, digest=digest)
 
 
 def execution_policy(turn_seconds, verification_seconds, implementer_invocations):

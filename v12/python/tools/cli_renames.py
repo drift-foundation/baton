@@ -216,6 +216,10 @@ _JOB = tuple(Rename(old, new, purpose, handler, extra, slot, "--work" if slot el
     Rename((), ("job", "load"),
            "Load a `job export` file of this release's export version: closed Jobs closed, open ones parked; replays.",
            "tools.job_export:main", (("verb", "load"),)),
+    # 094 (owner 2026-12-22): the implementer/reviewer exchange in plain words, read-only. A new verb.
+    Rename((), ("job", "rounds"),
+           "Print the Job's current Run (or --run R) round by round: the implementer's report and the review's verdict and findings, whole.",
+           "tools.job_rounds:main", (), "pin"),
     Rename((), ("job", "complete-run"),
            "Mark a Run that is not live COMPLETED with your free-text message (--message TEXT); no commit proof needed.",
            "tools.job_finish:complete_run", (), "pin"),

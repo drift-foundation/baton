@@ -824,8 +824,8 @@ class TheApprovalNowReachesARealAdmission(PublicationExecutionCase):
                          [{"job_id": self.recovery_job_id,
                            "kind": documents.PUBLICATION_STAGE}])
         # NO IMPLEMENTATION, NO VERIFICATION, NO INTEGRATION, by name.
-        for kind in publication_recovery.FORBIDDEN_STAGES:
-            self.assertNotIn(kind, [one["kind"] for one in entry["stages"]])
+        for one in entry["stages"]:
+            self.assertFalse(publication_recovery.forbidden_stage(one["kind"]))
 
     def test_the_publication_stage_is_allocated_in_its_own_lane(self):
         self.approve_and_admit()

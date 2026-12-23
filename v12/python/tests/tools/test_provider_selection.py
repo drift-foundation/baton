@@ -1977,8 +1977,11 @@ class CodexToClaude(SelectedBase):
         held["principal"] = "principal:" + held["participant"]
         document["workers"].append(second)
         inputs["workers"].append(dict(second, participant=held["participant"]))
+        # 084B1c: annotated as `upgrade_stages` annotates a stage row: its Job's frozen record, ungated.
+        from baton_v12.job_manager import stage_roles
         stage = dict(stage_id="example/implementation", kind="implementation",
-                     profile_name=held["profile_name"], profile_digest=held["profile_digest"])
+                     profile_name=held["profile_name"], profile_digest=held["profile_digest"],
+                     frozen=stage_roles.key_stage("implementation"), approval_gated=False)
         ids = sorted([original["worker_id"], second["worker_id"]])
         for worker_id in ids:
             selected = dict(worker=worker_id, from_image=held["image_digest"], image="sha256:" + "8" * 64, cli_build="0.169.0")

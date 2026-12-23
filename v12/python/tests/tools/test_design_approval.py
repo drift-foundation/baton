@@ -130,6 +130,75 @@ class DesignApprovalCase(fixture.HandoffJobCase):
     def starts(self):
         return [v for v in self.engine.vectors if v[1] == 'start']
 
+    def worker_of(self, composed, role, attempt_id=None):
+        """084L (owner Round 11): the worker holding this attempt WHATEVER ITS ROLE -- a stage worker (configured with
+        no role) is the Run's one shared producer and holds both its producers' attempts -- else the role's default
+        worker, or the stage worker for a role no worker is configured for."""
+        attempt_id = attempt_id or getattr(self, '_turning', None)
+        held = [(one['role'], one['operations']._worker) for one in composed.workers
+                if one['operations']._worker.stage is not None]
+        if attempt_id is not None:
+            for _, one in held:
+                if attempt_id in one.stage._prepared:
+                    return one
+        bound = self.bound_of(composed, role)
+        if bound is not None:
+            return bound['operations']._worker
+        return next((one for named, one in held if named == role), None) or next(one for _, one in held)
+
+    def bound_of(self, composed, role):
+        """084L: the composed entry holding the Run's binding of ROLE (a stage worker when the shared producer binding
+        went to one), or None before the Run is bound."""
+        from baton_v12.job_manager import scheduler
+        # 084L (owner Round 12): any worker of the lane may hold it, whatever its configured role.
+        entries = [one for one in composed.workers if one['operations']._worker.stage is not None]
+        if not entries or not hasattr(self, 'job_id'):
+            return None
+        bound = scheduler.role_assignment(entries[0]['operations']._worker.stage.deployment.jobs, self.job_id, role)
+        return next((one for one in entries if bound is not None and one['worker_id'] == bound['worker_id']), None)
+
+    def operations_of(self, composed, role):
+        bound = self.bound_of(composed, role)
+        return bound['operations'] if bound is not None else super().operations_of(composed, role)
+
+    def only_attempt(self, composed, role):
+        """084L: the one attempt prepared in this role's lane, on whichever worker holds it (owner Round 12: a
+        configured role restricts nothing within its lane)."""
+        from baton_v12.job_manager import scheduler
+        lane = 'review' if role == 'review' else 'implementation'
+        held = sorted(attempt for one in composed.workers if one['operations']._worker.stage is not None
+                      for attempt in one['operations']._worker.stage._prepared
+                      if scheduler.allocation_of(one['operations']._worker.stage.deployment.jobs, attempt)['lane'] == lane)
+        jobs = composed.workers[0]['operations']._worker.stage.deployment.jobs
+        if len(held) > 1:
+            # 084L3: design and implementation share the one producer binding, so its worker holds both; the key decides.
+            held = [attempt for attempt in held if scheduler.allocation_of(jobs, attempt)['stage_id'].endswith('/' + role)]
+        self.assertEqual(len(held), 1, held)
+        return held[0]
+
+    def mounted(self, composed, role, attempt_id):
+        """The roots this attempt's container was started over, on the worker holding it (`worker_of`)."""
+        return self.worker_of(composed, role, attempt_id).stage._prepared[attempt_id]['boundary']['roots']
+
+    def turn(self, control, role, attempt_id, roots, **operands):
+        """084L: a stage worker launches each attempt in its stage's lane (`single_worker._given_for`), so its design
+        turn is the producer lane's (the allocation's lane)."""
+        from baton_v12.job_manager import scheduler
+        composed = getattr(self, '_composed', None)
+        if composed is not None:
+            # Owner Round 12: whichever worker holds it, under the role it launches in the allocation's lane
+            # (084L3: `single_worker.lane_given`, whatever its configured role).
+            from tools import single_worker
+            worker = self.worker_of(composed, role, attempt_id)
+            lane = scheduler.allocation_of(worker.stage.deployment.jobs, attempt_id)['lane']
+            role = single_worker.lane_given(worker.given, lane)['launch_role']
+        # Every lookup during the turn reads the attempt's own worker (`worker_of`), whatever its role.
+        self._turning = attempt_id
+        try:
+            return super().turn(control, role, attempt_id, roots, **operands)
+        finally:
+            self._turning = None
+
     def job_execution_for(self, role, attempt_id):
         from baton_v12.job_manager import scheduler, submission
         worker = self.worker_of(self._composed, role)
@@ -556,8 +625,11 @@ class ProviderPairingCase(DesignApprovalCase, providers.SelectedBase):
         self.calls = []
         return super().started_design(**options)
 
-    def worker_of(self, composed, role):
+    def worker_of(self, composed, role, attempt_id=None):
         from baton_v12.job_manager import scheduler
+        if attempt_id or getattr(self, '_turning', None):
+            # 084L: an attempt's own worker, whatever its role (`DesignApprovalCase.worker_of`).
+            return super().worker_of(composed, role, attempt_id)
         jobs = composed.workers[0]['operations']._worker.stage.deployment.jobs
         assigned = scheduler.role_assignment(jobs, self.job_id, role)
         if assigned is not None:
@@ -647,7 +719,8 @@ class ProviderPairings(ProviderPairingCase):
             self.actor = dict(authority_uuid=self.a.authority_uuid, participant=fixture.OWNER, principal=self.a.principal_of(fixture.OWNER), uid=os.getuid())
             for stage in submission.stages_of(held.job, self.job_id):
                 if stage['kind'] in ('implementation', 'review'):
-                    self.assertEqual(len(stage['eligible_profiles']), 2)
+                    # 084L3 (owner Round 12): every configured worker's profile -- a configured role restricts nothing.
+                    self.assertEqual(len(stage['eligible_profiles']), 3)
             design = self.finish_turn(held, 'implementation', {'DESIGN.md': 'Reviewed design.\n', 'harness.py': "print('design')\n"})
             design_review = self.finish_turn(held, 'review', accepted)
             self.drive(held.job, held.composed, 'review', 'completed')
@@ -703,6 +776,8 @@ class ProviderPairings(ProviderPairingCase):
 
 
 class DedicatedDesignCase(DesignApprovalCase):
+    """084L (owner Round 11): design-code/2's design and implementation share the Run's ONE producer binding, which
+    any producer-lane worker holds through both (owner Round 12: its configured role restricts nothing)."""
     template = role_contract.DESIGN_TEMPLATE_2
     design_role = 'design'
 
@@ -714,13 +789,16 @@ class DedicatedDesignCase(DesignApprovalCase):
             principal = authority.principal_of(participant)
             authority.add_route_handler('impl', participant)
         designer = self.worker('design', participant=participant, principal=principal)
+        designer['role'] = designer['deployment']['launch_role'] = None
         given['workers'].append(designer)
         return given
 
     def exercise_workflow(self):
         from baton_v12.job_manager import scheduler
         held = self.started_design()
-        self.assertIsNone(scheduler.role_assignment(held.job, self.job_id, 'implementation'))
+        # 084L: ONE SHARED PRODUCER -- the design's dispatch bound the producer slot the implementation shares.
+        producer = scheduler.role_assignment(held.job, self.job_id, 'design')
+        self.assertEqual(scheduler.role_assignment(held.job, self.job_id, 'implementation'), producer)
         self.assertEqual(self.turn(held.control, 'design', held.attempt_id, held.roots,
             edits={'DESIGN.md': 'Reviewed design.\n', 'harness.py': "print('design')\n"}), 0)
         self.drive(held.job, held.composed, 'design', 'completed')
@@ -729,7 +807,7 @@ class DedicatedDesignCase(DesignApprovalCase):
         accepted = {'review-report.json': json.dumps(dict(schema='baton.review-report/1', verdict='accepted', findings='Independently checked.'))}
         self.assertEqual(self.turn(held.control, 'review', review, self.mounted(held.composed, 'review', review), edits=accepted), 0)
         self.drive(held.job, held.composed, 'design-review', 'completed')
-        self.assertIsNone(scheduler.role_assignment(held.job, self.job_id, 'implementation'))
+        self.assertEqual(scheduler.role_assignment(held.job, self.job_id, 'implementation'), producer)
         self.held = held
         self.a = self.authority()
         self.actor = dict(authority_uuid=self.a.authority_uuid, participant=fixture.OWNER, principal=self.a.principal_of(fixture.OWNER), uid=os.getuid())
@@ -737,8 +815,9 @@ class DedicatedDesignCase(DesignApprovalCase):
         receipt = self.approve()
         reviewer = scheduler.role_assignment(held.job, self.job_id, 'review')
         self.drive(held.job, held.composed, 'implementation', 'waiting')
-        code = self.only_attempt(held.composed, 'implementation')
-        self.assertNotEqual(scheduler.role_assignment(held.job, self.job_id, 'design')['worker_id'], scheduler.role_assignment(held.job, self.job_id, 'implementation')['worker_id'])
+        # The code attempt is the shared producer's second, beside its design attempt.
+        code, = [a for a in self.worker_of(held.composed, 'implementation', held.attempt_id).stage._prepared if a != held.attempt_id]
+        self.assertEqual(scheduler.role_assignment(held.job, self.job_id, 'implementation'), producer)
         self.assertEqual(self.turn(held.control, 'implementation', code, self.mounted(held.composed, 'implementation', code), edits={'harness.py': "print('code')\n"}), 0)
         self.drive(held.job, held.composed, 'review', 'waiting')
         attempts = self.worker_of(held.composed, 'review').stage._prepared
@@ -767,12 +846,15 @@ class NineWorkerCase(ProviderPairingCase, DedicatedDesignCase):
             subscription = 'codex-pushcoin' if worker['worker_id'].startswith('pushcoin') else 'claude'
             seeds[subscription, worker['role']] = worker
         workers = []
+        # 084L (owner Round 11): per subscription a PRODUCER -- a stage worker, configured with no role, the one
+        # worker of a design-code/2 Run's shared producer binding (design and implementation) -- an implementer and
+        # a reviewer.
         with Authority.open(self.authority_path) as authority:
             for subscription in ('codex-default', 'codex-pushcoin', 'claude'):
-                for role in ('design', 'implementation', 'review'):
+                for role in (None, 'implementation', 'review'):
                     worker = copy.deepcopy(seeds['codex-pushcoin' if subscription == 'codex-default' else subscription,
-                                                 'implementation' if role == 'design' else role])
-                    worker_id = role + '-' + subscription
+                                                 role or 'implementation'])
+                    worker_id = (role or 'producer') + '-' + subscription
                     participant = fixture.REVIEWER if worker_id == 'review-claude' else 'baton.' + worker_id
                     authority.add_route_handler('rview' if role == 'review' else 'impl', participant)
                     worker.update(worker_id=worker_id, role=role)
@@ -780,7 +862,7 @@ class NineWorkerCase(ProviderPairingCase, DedicatedDesignCase):
                     deployment.update(participant=participant, principal=authority.principal_of(participant), launch_role=role, profile_name=worker_id)
                     contract = deployment.get('provider_contract')
                     if contract is not None:
-                        adapter = provider_policy.adapter(contract['selection'], network=deployment['network'], design=role == 'design')
+                        adapter = provider_policy.adapter(contract['selection'], network=deployment['network'])
                         contract['adapter'] = adapter
                         deployment['adapter_digest'] = digest(adapter)
                         if contract['selection']['provider'] == 'codex':
@@ -800,12 +882,14 @@ class NineWorkerQualification(NineWorkerCase):
     def test_upgrade_records_follow_the_design_and_review_workers(self):
         from baton_v12.job_manager.submission import stages_of
         from tools import worker_image_upgrade as upgrade
-        self.selection_args = ['--design-profile', 'design-codex-default', '--implementation-profile', 'implementation-codex-default', '--review-profile', 'review-claude']
+        self.selection_args = ['--design-profile', 'producer-codex-default', '--implementation-profile', 'producer-codex-default', '--review-profile', 'review-claude']
         held = self.started_design()
-        stages = stages_of(held.job, self.job_id)
+        # 084B1c: the stage rows as `upgrade_stages` reads them, each with its Job's frozen record.
+        stages = upgrade.frozen_stages(held.job, self.job_id, stages_of(held.job, self.job_id))
         document = self.created_configuration
         inputs = json.loads(Path(self.places['install_inputs']).read_bytes())
-        for worker_id, kinds in [('design-codex-default', ['design']), ('review-claude', ['design-review', 'review'])]:
+        # 084L: the shared producer's new image covers both producer stages it holds the binding for.
+        for worker_id, kinds in [('producer-codex-default', ['design', 'implementation']), ('review-claude', ['design-review', 'review'])]:
             deployment = upgrade.worker_in(document, worker_id)['deployment']
             selected = dict(worker=worker_id, image='sha256:' + '8' * 64, from_image=deployment['image_digest'],
                             cli_build=deployment['provider_contract']['selection']['cli_build'])
@@ -817,23 +901,54 @@ class NineWorkerQualification(NineWorkerCase):
             self.assertEqual(inputs['stage_image_upgrades'], document['stage_image_upgrades'])
             updated = upgrade.worker_in(document, worker_id)['deployment']
             self.assertEqual(updated['provider_contract']['adapter'], deployment['provider_contract']['adapter'])
-        self.assertNotIn(self.job_id + '/implementation', document['stage_image_upgrades'])
+        self.assertEqual(set(document['stage_image_upgrades']), {self.job_id + '/' + kind for kind in ('design', 'implementation', 'design-review', 'review')})
 
     def test_default_slots(self):
-        self.selection_args = ['--design-profile', 'design-codex-default', '--implementation-profile', 'implementation-codex-default', '--review-profile', 'review-claude']
+        self.selection_args = ['--design-profile', 'producer-codex-default', '--implementation-profile', 'producer-codex-default', '--review-profile', 'review-claude']
         self.exercise_workflow()
 
     def test_pushcoin_slots(self):
-        self.selection_args = ['--design-profile', 'design-codex-pushcoin', '--implementation-profile', 'implementation-codex-pushcoin', '--review-profile', 'review-codex-default']
+        self.selection_args = ['--design-profile', 'producer-codex-pushcoin', '--implementation-profile', 'producer-codex-pushcoin', '--review-profile', 'review-codex-default']
         self.exercise_workflow()
 
     def test_claude_slots(self):
-        self.selection_args = ['--design-profile', 'design-claude', '--implementation-profile', 'implementation-claude', '--review-profile', 'review-codex-pushcoin']
+        self.selection_args = ['--design-profile', 'producer-claude', '--implementation-profile', 'producer-claude', '--review-profile', 'review-codex-pushcoin']
         self.exercise_workflow()
+
+
+class OneEligibility(NineWorkerCase):
+    """084L (owner Round 12, 2026-12-22): execution and the worker read THE ONE ELIGIBILITY (`scheduler.eligible`). In
+    a pool of stage producers, implementation and review workers, a design-code/2 Run's design and implementation are
+    held by its one bound producer whatever its configured role (`stage_execution._job_workers`), its review by every
+    worker independent of it; and each worker -- implementation- or review-configured -- accepts the design stage
+    itself (`single_worker._matches`, 084L3: routed and composed in every lane)."""
+
+    def test_execution_and_the_worker_hold_the_one_eligibility(self):
+        from baton_v12.job_manager import scheduler, submission
+        from tools import stage_execution
+        held = self.started_design()
+        deployment = held.composed.workers[0]['operations']._worker.stage.deployment
+        stages = {s['kind']: s for s in submission.stages_of(held.job, self.job_id)}
+        producer = scheduler.role_assignment(held.job, self.job_id, 'design')['worker_id']
+        roles = {one['worker_id']: one['role'] for one in held.composed.workers}
+        self.assertIn(roles[producer], ('implementation', 'design', None))
+        self.assertEqual([one['worker_id'] for one in stage_execution._job_workers(deployment, stages['design'])[1]], [producer])
+        self.assertEqual([one['worker_id'] for one in stage_execution._job_workers(deployment, stages['implementation'])[1]], [producer])
+        reviewers = [one['worker_id'] for one in stage_execution._job_workers(deployment, stages['design-review'])[1]]
+        # Every worker but the bound producer, whose review would not be independent (084L3: whatever its role).
+        self.assertEqual(sorted(reviewers), sorted(one for one in roles if one != producer))
+        job = submission.job_of(held.job, self.job_id)
+        for role in ('implementation', 'review'):
+            worker = next(one['operations']._worker for one in held.composed.workers if one['role'] == role)
+            with self.subTest(role=role):
+                # The design stage under the worker's own profile: accepted outright, never refused for its kind.
+                worker._matches(dict(stages['design'], profile_name=worker.given['profile_name'],
+                                     profile_digest=worker.given['profile_digest']), job)
 
 
 class DesignCorrections(NineWorkerCase):
     def test_both_phase_corrections_and_restart_keep_three_private_homes(self):
+        """084L: the shared producer and the reviewer keep two private homes (three before one producer binding)."""
         from baton_v12.job_manager import scheduler
         from baton_v12.worker_manager import model_attribution, provider_home
         held = self.started_design()
@@ -872,6 +987,8 @@ class DesignCorrections(NineWorkerCase):
         finish('implementation', 'implementation', {'harness.py': "print('corrected code')\n"})
         finish('review', 'review', accepted)
         self.drive(held.job, held.composed, 'review', 'completed')
+        # 084L: ONE SHARED PRODUCER -- the designer is the implementer, through both corrections and both restarts.
+        self.assertEqual(implementer, designer)
         for role, expected in [('design', designer), ('implementation', implementer), ('review', reviewer)]:
             self.assertEqual(scheduler.role_assignment(held.job, self.job_id, role), expected)
         homes = {}
@@ -881,8 +998,9 @@ class DesignCorrections(NineWorkerCase):
             locator = provider_home.location(selected['home_root'], identity).resolve()
             homes.setdefault(identity['worker_id'], set()).add(str(locator))
             self.assertEqual(model_attribution.assessment_of(held.control, call['attempt_id'])['outcome'], 'matched')
-        self.assertEqual(len(homes), 3)
+        # Two workers (the shared producer and the reviewer), each with its one private home.
+        self.assertEqual(len(homes), 2)
         self.assertTrue(all(len(paths) == 1 for paths in homes.values()), homes)
-        self.assertEqual(len(set.union(*homes.values())), 3)
+        self.assertEqual(len(set.union(*homes.values())), 2)
         self.assertEqual(len(self.calls), 8)
         self.assertEqual(len(self.published_commands), 8)

@@ -483,6 +483,8 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
                   + "); after correcting it run `"
                   + command_line.own(["pool", "refresh", "--instance", places["instance"]], places["command"])
                   + "` before starting", file=stream)
+            from tools import command_errors
+            command_errors.print_exits(refusal, stream)
         # 05O, 08X: THE CONFIGURED OWNER GAINS each missing `OWNER_GRANTS`
         # capability -- the deployment scope and every existing Work's own --
         # and no other participant gains anything. Idempotent: a rerun finds

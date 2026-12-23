@@ -20,7 +20,7 @@ from ..contracts import (ContractRefusal, check_relative_path, digest,
                         job_input_identity)
 from ..contracts.errors import refuse as _refuse
 from ..contracts.errors import name_value
-from ..job_manager import documents as job_documents
+from ..job_manager import documents as job_documents, stage_roles
 from ..job_manager.submission import job_rows, stages_of
 from ..worker_manager import boundaries, manifests
 from ..worker_manager.attempts import assignment_of
@@ -141,12 +141,19 @@ def _receipt(authority, proposal, kind):
 def _job_for(jobs, work_id):
     matches = []
     for job in job_rows(jobs):
+        # THE JOB'S DELIVERING PRODUCER, as the frozen stage lookup reads it.
+        delivering = None
         for stage in stages_of(jobs, job["job_id"]):
-            if stage["kind"] == "implementation" and stage["work_id"] == work_id:
+            if stage["work_id"] != work_id:
+                continue
+            if delivering is None:
+                delivering = stage_roles.delivering(
+                    stage_roles.job_stages(jobs, job["job_id"])) or {}
+            if stage["kind"] == delivering.get("key"):
                 matches.append(job)
     if len(matches) != 1:
         _refuse(f"Work {name_value(work_id)} belongs to {len(matches)} Job "
-                f"implementation stages; admission needs exactly one accepted "
+                f"delivering producer stages; admission needs exactly one accepted "
                 f"Job to own its input, policy and test scope")
     job = matches[0]
     try:

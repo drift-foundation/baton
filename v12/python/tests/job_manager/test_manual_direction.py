@@ -5,7 +5,7 @@ import json
 import unittest
 
 from baton_v12.contracts import ContractRefusal, digest_of_bytes
-from baton_v12.job_manager import manual_direction
+from baton_v12.job_manager import manual_direction, stage_roles, templates
 
 
 class ManualEvidence(unittest.TestCase):
@@ -54,13 +54,52 @@ class ManualEvidence(unittest.TestCase):
             manual_direction.verification(self.candidate, [], actor=self.actor)
 
     def test_review_gate_requires_exact_selected_attempt_and_original_producer(self):
+        stages = stage_roles.template_stages(templates.DESIGN_CODE_2)
         selection = dict(adoption={'checkpoint_id': 'cp'}, stage_kind='review', attempt_id='review-2', candidate=self.candidate)
         predecessor = dict(episode=dict(attempt_id='attempt-original'))
-        self.assertTrue(manual_direction.covers(selection, dict(attempt_id='review-2'), predecessor))
-        self.assertFalse(manual_direction.covers(selection, dict(attempt_id='review-1'), predecessor))
-        self.assertFalse(manual_direction.covers(selection, dict(attempt_id='review-2'), dict(episode=dict(attempt_id='new-writer'))))
-        self.assertFalse(manual_direction.covers(dict(selection, adoption=None), dict(attempt_id='review-2'), predecessor))
-        self.assertFalse(manual_direction.covers(selection, dict(attempt_id='review-2'), None))
+        def covers(selection=selection, attempt='review-2', predecessor=predecessor, gate='implementation'):
+            return manual_direction.covers(selection, dict(attempt_id=attempt), predecessor, stages, gate)
+        self.assertTrue(covers())
+        self.assertFalse(covers(attempt='review-1'))
+        self.assertFalse(covers(predecessor=dict(episode=dict(attempt_id='new-writer'))))
+        self.assertFalse(covers(selection=dict(selection, adoption=None)))
+        self.assertFalse(covers(predecessor=None))
+        # ONLY THE DELIVERY REVIEW AND ITS DELIVERING PRODUCER, as before: design-code/2's design review and its
+        # design gate are not adopted here.
+        self.assertFalse(covers(selection=dict(selection, stage_kind='design-review'), gate='design'))
+        self.assertFalse(covers(gate='design'))
+        self.assertFalse(manual_direction.covers(selection, dict(attempt_id='review-2'), predecessor, (), 'implementation'))
+
+    def test_review_gate_reads_the_frozen_records_not_the_stage_words(self):
+        # 084C4 (review r1): a template whose review is keyed `design` and whose producer is keyed `draft`.
+        stages = (dict(key='draft', name='Draft', role='writer', kind='produce', depends_on=(), workers='w'),
+                  dict(key='design', name='Design', role='critic', kind='review', depends_on=('draft',), workers='w'))
+        selection = dict(adoption={'checkpoint_id': 'cp'}, stage_kind='design', attempt_id='review-2', candidate=self.candidate)
+        predecessor = dict(episode=dict(attempt_id='attempt-original'))
+        self.assertTrue(manual_direction.covers(selection, dict(attempt_id='review-2'), predecessor, stages, 'draft'))
+        self.assertFalse(manual_direction.covers(dict(selection, stage_kind='review'), dict(attempt_id='review-2'),
+                                                 predecessor, stages, 'draft'))
+        self.assertFalse(manual_direction.covers(selection, dict(attempt_id='review-2'), predecessor, stages,
+                                                 'implementation'))
+
+
+    def test_an_unreadable_adoption_keeps_the_gate_closed_and_says_why(self):
+        # 084C4 (review r2 EDGE): the projection's adopted review gate, when the Job's frozen records were refused.
+        from baton_v12.job_manager import projection
+        selection = dict(adoption={'checkpoint_id': 'cp'}, stage_kind='review', attempt_id='review-2', candidate=self.candidate)
+        review = dict(stage_id='job-a/review', job_id='job-a', kind='review',
+                      depends_on=json.dumps([dict(job_id='job-a', kind='implementation')]))
+        producer = dict(state='failed', episode=dict(attempt_id='attempt-original'))
+        def gates(**entry):
+            held = {'job-a/review': dict(dict(owner_starts=[selection], attempt=dict(attempt_id='review-2')), **entry),
+                    'job-a/implementation': producer}
+            return [one for one in projection.gates_of(review, held) if one['stage_id'] == 'job-a/implementation']
+        [closed] = gates(frozen_stages=(), frozen_stages_refusal='a job template resolution needs schema')
+        self.assertFalse(closed['open'])
+        self.assertEqual(closed['state'], 'stage-records-unreadable: a job template resolution needs schema')
+        [opened] = gates(frozen_stages=stage_roles.template_stages(templates.DESIGN_CODE_2), frozen_stages_refusal=None)
+        self.assertTrue(opened['open'])
+        self.assertEqual(opened['state'], 'failed')
 
 
 class ProviderEligibility(unittest.TestCase):
@@ -80,8 +119,10 @@ class ProviderEligibility(unittest.TestCase):
         stage = next(row for row in submission.stages_of(case.jobs, 'job-a') if row['kind'] == 'review')
         allowed = manual_direction.provider_workers(case.jobs, stage, 'independent')
         self.assertEqual([w['worker_id'] for w in allowed], ['review-b'])
-        with self.assertRaisesRegex(ContractRefusal, 'eligible independent worker'):
-            manual_direction.provider_workers(case.jobs, stage, 'producer')
+        # 084L3 (owner Round 12): the producer's alias (review-a, its principal) stays excluded; impl-b, another
+        # worker of that provider, is independent and may review whatever its configured role.
+        self.assertEqual([w['worker_id'] for w in manual_direction.provider_workers(case.jobs, stage, 'producer')],
+                         ['impl-b'])
         with self.assertRaisesRegex(ContractRefusal, 'eligible independent worker'):
             manual_direction.provider_workers(case.jobs, stage, 'missing')
 

@@ -47,6 +47,9 @@
   {"module": "pool", "argv": ["pool", "set-temp-space"]},
   {"module": "pool", "argv": ["pool", "set-verification"]},
   {"module": "pool", "argv": ["pool", "set-candidate-cap"]},
+  {"module": "pool", "argv": ["pool", "set-tier"]},
+  {"module": "pool", "argv": ["pool", "set-resources"]},
+  {"module": "pool", "argv": ["pool", "models"]},
   {"module": "pool", "argv": ["pool", "transition-policy"]},
   {"module": "pool", "argv": ["pool", "policy-identity"]},
   {"module": "pool", "argv": ["pool", "upgrade-image"]},
@@ -131,6 +134,10 @@
   {"module": "account_command", "argv": ["account", "remove"]},
   {"module": "account_command", "argv": ["account", "pause"]},
   {"module": "account_command", "argv": ["account", "resume"]},
+  {"module": "template_command", "argv": ["template", "add"]},
+  {"module": "template_command", "argv": ["template", "check"]},
+  {"module": "template_command", "argv": ["template", "list"]},
+  {"module": "template_command", "argv": ["template", "show"]},
   {"module": "integration_ending", "argv": ["attempt", "end-integration"]},
   {"module": "integration_ending", "argv": ["attempt", "resolve-start"]},
   {"module": "job_manager", "argv": ["scheduler", "serve"]},
@@ -146,6 +153,7 @@
   {"module": "job_finish", "argv": ["job", "end-host-run"]},
   {"module": "job_export", "argv": ["job", "export"]},
   {"module": "job_export", "argv": ["job", "load"]},
+  {"module": "job_rounds", "argv": ["job", "rounds"]},
   {"module": "job_finish", "argv": ["job", "complete-run"]},
   {"module": "job_command", "argv": ["run", "close"]}
 ]

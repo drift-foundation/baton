@@ -26,7 +26,8 @@ class ProposalRevision(unittest.TestCase):
         self.assertEqual(role_contract.check_any_role_contract(new), new)
         self.assertNotEqual(role_contract.contract_digest(old), role_contract.contract_digest(new))
         self.assertTrue(role_contract.is_handoff_capable(new["template"]))
-        self.assertEqual(templates.DEFAULT_TEMPLATE, templates.IMPLEMENTATION_REVIEW)
+        # The handoff revision never became a default: /1 is, until 084B2b removes the default altogether.
+        self.assertEqual(getattr(templates, "DEFAULT_TEMPLATE", templates.IMPLEMENTATION_REVIEW), templates.IMPLEMENTATION_REVIEW)
         self.assertEqual(role_contract.handoff_document(), old)
 
     def test_old_registered_bytes_and_new_descriptor_identity_are_pinned(self):

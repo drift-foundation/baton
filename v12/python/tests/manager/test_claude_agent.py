@@ -5749,3 +5749,158 @@ class ClaudeImplementationCapacity(unittest.TestCase):
                     chosen = scheduler.reserve(case.jobs, stage)
                     self.assertEqual(chosen["worker_id"], "review-a" if busy else "review-b")
                 self.assertNotEqual(chosen["canonical_principal"], producer["canonical_principal"])
+
+
+# -- 084B3: the assignment context's stage member -----------------------------
+
+
+def assigned_stage(**members):
+    """One `stage` member as the host composes it (`native_handoffs.assignment_stage`)."""
+    return dict({"key": "research", "name": "Research", "role": "research", "kind": "produce",
+                 "instructions": "Map the account usage before any code changes.",
+                 "produces": [{"output": "proposal", "max_bytes": 1 << 20}], "tier": None,
+                 "provider": "claude", "model": "claude-test-model", "level": "high",
+                 "reported_identity": "claude-test-model", "checkpoint": "intermediate"}, **members)
+
+
+class TheAssignmentContextDecidesTheTurn(AdapterCase):
+    """084B3: the stage an attempt runs travels in its assignment context (`handoff.json`, beside the task), and the
+    adapter branches on its kind and checkpoint -- never on a role word -- and tells the provider the stage."""
+
+    def delivered(self, stage, role="implementation"):
+        self.write(os.path.join(self.inputs, claude_agent.HANDOFF_DOCUMENT), json.dumps(
+            {"schema": claude_agent.HANDOFF_CONTEXT_SCHEMA, "role": role, "job_id": "job-084b3", "stage": stage}))
+
+    def test_the_host_and_the_adapter_read_one_stage_contract(self):
+        # ONE CONTRACT (review r1 item K): both sides hold the shared `provider_policy.assignment`, never a copy.
+        from baton_v12.job_manager import native_handoffs
+        from baton_v12.provider_policy import assignment
+        self.assertIs(native_handoffs.STAGE_MEMBERS, assignment.STAGE_MEMBERS)
+        self.assertEqual(native_handoffs.CHECKPOINTS, assignment.CHECKPOINTS)
+        self.assertEqual((claude_agent.INTERMEDIATE_CHECKPOINT, claude_agent.INTERMEDIATE_REASON,
+                          claude_agent.RESEARCH_TASK_SCHEMA),
+                         (assignment.INTERMEDIATE, assignment.INTERMEDIATE_REASON, assignment.REPORT_TASK_SCHEMA))
+        self.assertFalse(hasattr(claude_agent, "STAGE_MEMBERS"))
+        # A long model name the worker configuration admits is admitted here too.
+        assignment.check_stage(assigned_stage(model="m" * 200, reported_identity="m" * 200))
+
+    def test_an_intermediate_checkpoint_skips_the_check_and_is_a_candidate(self):
+        self.delivered(assigned_stage())
+        answered = self.worked(seen={"contract": "the frozen task", "role": "implementation"},
+                               edits={"harness.py": "print('mapped')\n"}, verify=1)
+        self.assertEqual(answered["disposition"], "completed")
+        result = self.result()
+        self.assertEqual(result["disposition"], "candidate")
+        self.assertIn("intermediate checkpoint", result["why"])
+        self.assertEqual(result["verification"], {"state": "not-run", "reason": "intermediate checkpoint",
+                                                  "argv": TASK["verification"]})
+        # THE TASK'S OWN COMMAND NEVER RAN: the only child was the provider.
+        self.assertEqual([argv[0] for argv, _options in self.calls], [claude_agent.PROVIDER_PROGRAM])
+
+    def test_a_delivering_checkpoint_runs_its_own_check(self):
+        self.delivered(assigned_stage(checkpoint="delivering"))
+        self.worked(seen={"contract": "the frozen task", "role": "implementation"},
+                    edits={"harness.py": "print('built')\n"}, verify=1)
+        self.assertEqual(self.result()["disposition"], "verification-failed")
+        self.assertIn(["python3", "harness.py"], [argv for argv, _options in self.calls])
+
+    def test_the_provider_is_told_the_stage_after_the_task(self):
+        self.delivered(assigned_stage())
+        self.worked(seen={"contract": "the frozen task", "role": "implementation"},
+                    edits={"harness.py": "print('mapped')\n"})
+        prompt = next(argv[-1] for argv, _options in self.calls if argv[0] == claude_agent.PROVIDER_PROGRAM)
+        self.assertLess(prompt.index(TASK["instructions"]), prompt.index("Stage: Research"))
+        for line in ("Stage: Research (id research, role research, kind produce)", "Outputs: proposal",
+                     "Model: claude-test-model@high", "Map the account usage before any code changes."):
+            self.assertIn(line, prompt)
+
+    def test_a_malformed_stage_member_is_refused_before_a_turn(self):
+        for stage in (dict(assigned_stage(), kind="qa"), dict(assigned_stage(), checkpoint=None),
+                      {key: value for key, value in assigned_stage().items() if key != "tier"},
+                      dict(assigned_stage(), produces=[])):
+            with self.subTest(stage=stage):
+                self.delivered(stage)
+                with self.assertRaises(claude_agent.TaskRefusal):
+                    self.worked(seen={"contract": "the frozen task", "role": "implementation"})
+
+    def test_the_provider_selection_is_the_assignments(self):
+        # THE WHOLE DELIVERY (review r1 C-a/C-b): the command policy, profile and digests are recomposed for the
+        # assigned model and level, so the argv check and the attribution read one consistent document.
+        import provider_policy
+        from tests.manager import provider_fixtures
+        held = provider_fixtures.delivery(requested_model="worker-model", reported_identity="worker-model",
+                                          reasoning_level="low")
+        agent = ClaudeAgent(run=self.provider(), home=self.scratch)
+        agent._seen = {"schema": "baton.worker-launch/6", "role": "implementation"}
+        self.delivered(assigned_stage())
+        validate = provider_policy.validate_delivery
+        with mock.patch.object(provider_policy, "validate_delivery", return_value=held):
+            delivery = agent._provider_selection()
+            selection = delivery["contract"]["selection"]
+            self.assertEqual((selection["requested_model"], selection["reasoning_level"],
+                              selection["reported_identity"], selection["cli_build"]),
+                             ("claude-test-model", "high", "claude-test-model", held["contract"]["selection"]["cli_build"]))
+            self.assertEqual(validate(delivery, {"attempt_id": held["attempt_id"],
+                                                 "job_id": held["home_identity"]["job_id"]}), delivery)
+            argv = provider_policy.argv(delivery["contract"]["adapter"], selection, "prompt")
+            self.assertEqual(argv[argv.index(delivery["contract"]["adapter"]["argv_policy"]["model_argument"]) + 1],
+                             "claude-test-model")
+            self.assertNotEqual(delivery["adapter_digest"], held["adapter_digest"])
+            # REVIEW r2 EDGE: the content-named profile is named by its new content, never the worker's.
+            profile = delivery["contract"]["runtime_profile"]
+            self.assertEqual(profile, provider_policy.content_named(profile, "claude"))
+            self.assertNotEqual(profile["name"], held["contract"]["runtime_profile"]["name"])
+            self.delivered(assigned_stage(model=None, level=None, reported_identity=None))
+            self.assertIs(agent._provider_selection(), held)
+            self.delivered(assigned_stage(provider="codex"))
+            with self.assertRaises(claude_agent.TaskRefusal):
+                agent._provider_selection()
+
+
+class AReviewKindTakesTheRealReviewTurn(ReviewCase):
+    """084B3 (review r1 item 9): a stage whose kind is `review` runs the real review turn whatever its role word and
+    whatever lane launched it -- no mock between the dispatch and the review's own reads."""
+
+    def test_a_qa_review_stage_reviews_and_is_told_its_stage(self):
+        self.write(os.path.join(self.inputs, claude_agent.HANDOFF_DOCUMENT), json.dumps(
+            {"schema": claude_agent.HANDOFF_CONTEXT_SCHEMA, "role": "implementation", "job_id": "job-084b3",
+             "stage": assigned_stage(key="qa", name="QA", role="qa", kind="review", checkpoint=None,
+                                     instructions="Judge the change as QA.",
+                                     produces=[{"output": "findings", "max_bytes": 1 << 20},
+                                               {"output": "logs", "max_bytes": 1 << 20}])}))
+        agent = ClaudeAgent(run=self.runner(), home=tempfile.mkdtemp(prefix="v12-084b3-", dir=self.home))
+        answered = agent.work({"contract": "the frozen task", "role": "implementation"}, list(REVIEW_DECLARED))
+        self.assertEqual(answered["disposition"], "completed")
+        self.assertEqual([one["name"] for one in answered["outputs"] if one["status"] == "present"],
+                         ["findings", "logs"])
+        prompt = self.calls[-1][0][-1]
+        self.assertIn("Stage: QA (id qa, role qa, kind review)", prompt)
+        self.assertIn("Judge the change as QA.", prompt)
+
+
+class ALaunchNamesAnyTemplateStage(unittest.TestCase):
+    """084B3 (review r1 item 10, r2 K): a launch's resource phase and per-phase caps name any stage a team template
+    declares (`draft`, `qa`), held only to the bounded text every manager-authored name is held to; the grammar is
+    the manager's, never a second copy here."""
+
+    def execution(self, *, stage_kind, phases):
+        import baton_worker
+        from baton_v12.job_manager import execution_limits
+        limits = execution_limits.resolved({"worker_resources": {one: {"cpu_millis": 500} for one in phases}})
+        sealed = baton_worker.digest(limits)
+        held = {"job_id": "job-084b3", "attempt_id": "attempt-084b3", "job_input_digest": "sha256:" + "1" * 64,
+                "job_policy_digest": "sha256:" + "2" * 64, "runtime_input_digest": "sha256:" + "3" * 64,
+                "runtime_policy_digest": "sha256:" + "4" * 64, "execution_limits": limits,
+                "execution_limits_digest": sealed, "stage_kind": stage_kind}
+        return baton_worker._job_execution({"job_execution": held}, "the launch")
+
+    def test_team_stage_keys_are_admitted(self):
+        self.execution(stage_kind="qa", phases=("draft", "qa"))
+
+    def test_a_key_that_is_no_key_is_refused(self):
+        import baton_worker
+        for stage_kind, phases in (("", ("qa",)), ("qa", ("",)), ("x" * (baton_worker.MAX_IDENTITY + 1), ("qa",)),
+                                   (7, ("qa",))):
+            with self.subTest(stage_kind=stage_kind, phases=phases), \
+                    self.assertRaises(baton_worker.WorkerFault):
+                self.execution(stage_kind=stage_kind, phases=phases)

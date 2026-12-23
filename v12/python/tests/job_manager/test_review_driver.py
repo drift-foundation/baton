@@ -4832,3 +4832,35 @@ class UncertaintyIsNotAVerdict(ReviewResultCase):
         self.refusal(review_driver.review_verdict_from_result,self.control,
             attachment_id=held['attachment']['attachment_id'],_allow_uncertain=True)
         self.assertEqual(self.verdicts(held),0)
+
+
+class UncertaintyNeedsTheFrozenReview(unittest.TestCase):
+    """084C2: an uncertainty owner item is delivered only for a stage the Job's frozen record calls a review
+    (`stage_roles`), whatever its key; a producer of any key is refused."""
+
+    def deliver(self, kind):
+        from baton_v12.job_manager import review_uncertainty, stage_roles
+        records = ({"key": "audit", "name": "Audit", "role": "auditor", "kind": kind, "depends_on": (),
+                    "workers": "w"},)
+        with mock.patch.object(review_uncertainty.review_driver, "review_verdict_from_result",
+                               return_value={"outcome": "uncertain", "attempt_id": "a-1"}), \
+                mock.patch.object(review_uncertainty.submission, "stages_of",
+                                  return_value=[{"stage_id": "job-a/audit", "kind": "audit", "work_id": WORK_A}]), \
+                mock.patch.object(review_uncertainty.episodes, "episode_of", return_value={"attempt_id": "a-1"}), \
+                mock.patch.object(review_uncertainty.attempts, "assignment_of",
+                                  return_value={"work_id": WORK_A, "authority_uuid": UUID, "participant": "baton.rvpc"}), \
+                mock.patch.object(stage_roles, "job_stages", return_value=records), \
+                mock.patch.object(review_uncertainty, "frozen_output_of", return_value={}), \
+                mock.patch.object(review_uncertainty.model_attribution, "assess", return_value={}), \
+                mock.patch.object(review_uncertainty.model_attribution, "held", return_value="held"), \
+                self.assertRaises(ContractRefusal) as refused:
+            review_uncertainty.deliver(SimpleNamespace(authority_uuid=UUID), None,
+                                       stage={"job_id": "job-a", "stage_id": "job-a/audit", "episode": 1},
+                                       attachment_id="attach-1", destination="baton.slaw")
+        return refused.exception.message
+
+    def test_a_frozen_review_of_any_key_passes_the_review_check(self):
+        self.assertEqual(self.deliver("review"), "review attribution remains held")
+
+    def test_a_frozen_producer_is_refused(self):
+        self.assertIn("exact independent review", self.deliver("produce"))

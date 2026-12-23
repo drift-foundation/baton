@@ -84,6 +84,42 @@ help does not name the key either, and its bundled model catalog calls this
 tier `priority` (display name `Fast`). The production
 realization supports explicit selection but does not select fast mode.
 
+### The assignment's selection (Job 084B3)
+
+What an attempt runs travels in its assignment context: the read-only
+`handoff.json` the host publishes beside `task.json` on every attempt of a
+template stage, composed before launch and journalled under the attempt, so a
+restart or replay reads the same bytes. Its `stage` member names the stage
+(`key`, `name`, `role`, `kind`, frozen `instructions`), the outputs it writes
+(`produces`), the selection it runs (`tier`, `provider`, `model`, `level`,
+`reported_identity`) and, for a producer, whether its checkpoint is
+`intermediate` or `delivering`. The task, the input manifest and the Job input
+identity are the Job's and are the same for every assignment of the Run.
+
+Host and adapter check that member against one shared contract
+(`provider_policy.assignment`). Every stage lists the outputs it writes: those
+of the input manifest the attempt is served (the Run's one output
+declaration, with the Job's candidate cap) that its kind writes.
+One rule (`provider_policy.attribution.assigned`) applies the stage's model,
+level and reported identity to the worker's validated delivery and recomposes
+the whole delivery (command policy, runtime profile, a content-derived profile
+name and both digests), so the
+argv check, launch and attribution read one consistent document; a stage naming
+another provider than the worker's is refused. The adapter's argv and its
+attribution record, the host's recorded selection
+(`model_attribution.selection_of`) and the commit trailers all read that one
+selection, and attribution is judged against the reported identity it names.
+The adapter branches on the stage's `kind` (never a role word), writes the
+outputs `produces` lists, tells the provider the stage after the Job's task
+(not on a context-served restore, whose prompt is the manager's bound
+composition), and for an `intermediate` checkpoint skips its own verification
+and returns the candidate with verification `not-run`, reason `intermediate
+checkpoint`, even under a managed verification gate; its prompt says a later
+stage continues from its changes. A report operation is recognised by its task
+schema, never by a role word. Until the tier map is read per assignment (Job 084T) the selection
+is the worker's own and `tier` is the stage's own; the release catalog's tier
+placements are not read.
+
 ## Attribution
 
 Before a selected provider turn, the adapter probes that program's `--version`

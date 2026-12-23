@@ -51,4 +51,5 @@ where = ["src"]
 # Product schema copies travel as package data and their byte identity with
 # the canonical dossier assets is proved by a test. W4 adds them; the
 # authority consumes no frozen schema.
-"baton_v12" = ["**/schema/*.json", "provider_policy/worker_instructions.md"]
+# 084A1: the six built-in job template files, read beside their module at import.
+"baton_v12" = ["**/schema/*.json", "provider_policy/worker_instructions.md", "job_manager/templates/*.json"]

@@ -131,7 +131,7 @@ class ParkedCreateAndRevise(test_connected_creation.ConnectedCreationCase):
         text, _ = self.run_command(job_capture_command.revise_main, ['--work', receipt['work_id'], '--tier', '1',
                                                                      '--request-id', request_id()])
         self.assertIn('starting cost tier 1', text)
-        for argv, said in ((('--tier', '9'), 'name a tier from 0 to 3'), (('--fit', 'Bad Kind'), '--fit tui-column')):
+        for argv, said in ((('--tier', '-1'), 'name a non-negative integer'), (('--fit', 'Bad Kind'), '--fit tui-column')):
             with self.subTest(argv=argv):
                 with self.assertRaisesRegex(command_errors.CommandRefusal, said):
                     self.create('--title', 'T', '--objective', 'O', '--request-id', request_id(), *argv)
@@ -180,29 +180,20 @@ class ParkedCreateAndRevise(test_connected_creation.ConnectedCreationCase):
     def test_a_completed_tier_request_replays_before_the_current_catalog_is_checked(self):
         """05Q review r4 (owner blocker 2): `job create` and `job revise`
         authenticate, then read the request's own tier record, and only a
-        request not yet recorded is checked against today's catalog. An
-        overlay that placed tier 5 and was then removed, and a pool
-        generation gone stale since, refuse neither replay; each replays
-        the tier it recorded, and another tier under the same id refuses."""
-        import os
-        from baton_v12.job_manager import cost_tier, model_catalog
-        overlay = Path(model_catalog.overlay_path(self.state))
-        overlay.parent.mkdir(parents=True, exist_ok=True)
-        overlay.write_text(json.dumps({"schema": model_catalog.SCHEMA, "models": [
-            {"pattern": "claude-opus-5-5@max", "vendor": "anthropic", "family": "opus", "tier": 5, "fitted_for": []}]}))
+        request not yet recorded is checked against today's scale. A pool
+        generation gone stale since refuses no replay; each replays the
+        tier it recorded, and another tier under the same id refuses.
+        (084T: the catalog places no tier; the tiers a map serves are
+        `tests.job_manager.test_cost_tier`'s.)"""
+        from baton_v12.job_manager import cost_tier
         create = ('--title', 'Tiered', '--objective', 'Start at five', '--tier', '5', '--request-id', request_id(), '--json')
         first = json.loads(self.create(*create)[0])
         self.assertEqual(first['tier'], 5)
         revise = ('--tier', '2', '--request-id', request_id())
         revised = self.revise(first['work_id'], *revise)
         self.assertEqual(revised['tier'], 2)
-        # The catalog moves on twice: the overlay is gone (tier 5 is no longer placed) and the active
-        # pool generation is one that froze another scale.
-        os.unlink(overlay)
+        # The active pool generation moves on to one that froze another scale.
         before = self.works()
-        with self.assertRaisesRegex(command_errors.CommandRefusal, 'name a tier from 0 to 3'):
-            self.create('--title', 'New', '--objective', 'A new request is still checked', '--tier', '5',
-                        '--request-id', request_id())
         self.assertEqual(json.loads(self.create(*create)[0]), first)
         self.assertEqual(self.revise(first['work_id'], *revise), revised)
         self.stale_generation()
@@ -249,6 +240,21 @@ class ParkedCreateAndRevise(test_connected_creation.ConnectedCreationCase):
         """The Authority's binding of a request id (None when it holds none)."""
         with Authority.open_readonly(self.owned['authority_store']) as authority:
             return authority.operation_result('owner-request:' + request)
+
+    def test_an_unserved_tier_refuses_with_the_set_tier_command_as_data(self):
+        """R144 (review r2 #9): a --tier the tier map in force does not serve refuses with `pool set-tier` as an exit
+        the CLI prints whole, never only in the message."""
+        from baton_v12 import exits
+        from baton_v12.job_manager import cost_tier
+        real = cost_tier.owner_scale
+        with mock.patch.object(cost_tier, 'owner_scale', side_effect=lambda *a, **k: dict(real(*a, **k), tiers=[1, 2])):
+            with self.assertRaises(command_errors.CommandRefusal) as refused:
+                self.create('--title', 'Tiered', '--objective', 'Unserved', '--tier', '3', '--request-id', request_id())
+        self.assertIn('--tier 3 is a tier no provider', str(refused.exception))
+        (held,) = exits.exits_of(refused.exception)
+        self.assertEqual(held['command'][1:5], ['pool', 'set-tier', '<provider>', '3'])
+        lines = command_errors.exit_lines(refused.exception)
+        self.assertIn(shlex.join(held['command']), lines[-1])
 
     def refusal(self, call, *argv):
         with self.assertRaises(command_errors.CommandRefusal) as refused:
@@ -1005,10 +1011,14 @@ class TheInstalledCommand(test_connected_creation.ConnectedCreationCase):
                 '--run-id', self.job, '--request-file', self.request_file, '--source-commit', self.nomination_commit,
                 '--job-scope', 'v12', '--acceptance', 'Independently reviewed']
         _, err = self.stack(*argv, expected=2)
-        self.assertIn('`job schedule` names its job template with --template; there is no default. This instance\'s '
-                      'workers serve implementation-review/1, implementation-review/2; nothing was created or scheduled', err)
+        # 084S: the refusal and the template it offers, whichever wording 084B2b's feasibility check gives the others.
+        self.assertIn('`job schedule` names its job template with --template; there is no default.', err)
+        self.assertIn('implementation-review/1', err)
+        self.assertIn('nothing was created or scheduled', err)
         self.assertFalse(os.path.exists(self.request_file))
-        line = [one for one in err.splitlines() if one.startswith('Run exactly as shown: ')][0]
+        # 084S: the exit naming implementation-review/1, whichever others 084B2b's check adds beside it.
+        line = [one for one in err.splitlines() if one.startswith('Run exactly as shown: ')
+                and one.endswith('--template implementation-review/1')][0]
         words = shlex.split(line[len('Run exactly as shown: '):])
         self.assertEqual(words[-2:], ['--template', 'implementation-review/1'])
         out, _ = self.stack(*words[1:])

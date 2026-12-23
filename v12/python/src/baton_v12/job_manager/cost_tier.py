@@ -1,41 +1,44 @@
-"""05C-2 (DESIGN SCH-3c): cost tiers and a Run's tier.
+"""05C-2, 084T (DESIGN SCH-3c): a Job's tier, each stage's tier and provider, and the Run's binding set.
 
-A worker's cost tier comes from the model catalog and is frozen in its pool
-generation (`cost_tier`); a model the catalog does not know has no tier and is
-never picked by tier. Every decision here is a record in the Job store's
-operations journal, so no table and no schema version changes:
+THE TIER MAP (084T; owner rulings 2026-12-21). Per provider, each tier maps to one `model@level` and the identity the
+provider reports for it (`pool set-tier`); it is frozen in the pool generation (`facts`, `model_catalog.frozen`) and
+read from there, never from the setting. A worker is a provider account in an image: it carries no tier, and the
+model catalog places none (`model_catalog`).
 
-  * `job.cost-tier` -- the OWNER's starting tier for a Job (`job create
-    --tier`, `job revise --tier`, `job replace-run --tier`), keyed by the Job
-    (Work). The latest one wins over a design proposal's.
-  * `job.fit` -- a Job's reserved task kind (`--fit`). Inert: nothing reads it
-    but the Job detail.
-  * `run.cost-tier` -- one Run's tier: its start (owner, design or the
-    instance's start tier, 05Q) and a design approval's proposal, journalled by the
-    implementation reservation that applies it. A Run with none is UNTIERED:
-    it reserved a worker before 05C, and it keeps that frozen meaning.
-  * `attempt.cost-tier` -- each attempt's tier and why it was chosen,
-    journalled with its allocation.
-  * `run.review-round` -- one per changes-requested verdict of a tiered Run:
-    the reviewed implementation attempt and whether its findings repeat the
-    previous round's (same findings content digest).
+THE TIER OF AN ASSIGNMENT. A Job's DEFAULT TIER is the owner's `--tier` (`job.cost-tier`), else the instance's start
+tier frozen in the generation. A stage's own `tier` overrides it, up or down, and the stage runs EXACTLY that tier:
+no review floor, no nearest-lower fallback, no design-proposed tier, no automatic escalation (owner ruling
+2026-12-17: a higher tier is the owner's nomination). The assignment's selection -- provider, tier, `model@level`
+and the reported identity -- is the map's entry for its worker's provider at that tier (`model_catalog.
+tier_selection`), journalled with the attempt (`attempt.cost-tier`) and delivered in its assignment context; a tier
+change never needs another worker.
 
-THE RULES (SCH-3c). A fresh implementation attempt uses workers of the Run's
-tier, else -- only when the Job asked for its tier (05Q) -- the nearest lower,
-NEVER A HIGHER ONE: with none, the Run holds DECISION naming `pool add-worker`
-and the owner's nomination. A Run whose
-Job names no tier starts at the instance's start tier, the catalog's everyday
-tier unless its overlay sets another. NOTHING MOVES A RUN'S TIER
-AUTOMATICALLY (owner ruling 2026-12-17): tiers above the start are the
-owner's nomination (`job revise --tier` while parked, `job replace-run
---tier`). A round makes no progress when its findings repeat the previous
-round's or its attempt ended without a candidate; the trailing count is shown
-in status with the owner's nomination commands, and Job 054's allowance and
-hold apply unchanged. A fresh review uses a reviewer of at least the reviewed
-attempt's tier, and a bound reviewer below it is re-picked (recorded), one at
-or above stays bound.
+THE BINDING SET. A stage naming `provider` runs on a worker of that provider; one naming none on the Run's default
+worker for its kind. A Run binds one worker per kind and provider it uses (`slot`), and its first dispatch binds the
+whole set at once, chosen only among the sets that can run EVERY stage (`binding_sets`, the one feasibility function
+the up-front checks call too): each stage's tier has a map entry for its worker's provider; no review's worker is a
+producer's worker; the delivery review's provider differs from every producer's. SCH-3b ranks among them. A bound
+worker is re-picked only when it is no longer eligible (removed, held, paused, reassigned), and the re-pick keeps
+these rules with the other bindings fixed. With no set, the Run holds DECISION naming the stage, its tier and the
+providers that lack it, and the fix (`pool set-tier`, `pool add-worker`).
+
+A GENERATION THAT FROZE NO TIER MAP (activated before 084T, or an instance whose map is empty) applies none of this:
+each worker runs its own composed selection, as before 084T, until 084B1b makes the map mandatory.
+
+Every decision is a record in the Job store's operations journal, so no table and no schema version changes:
+
+  * `job.cost-tier` -- the OWNER's default tier for a Job (`job create --tier`, `job revise --tier`, `job
+    replace-run --tier`), keyed by the Job (Work). The latest one wins.
+  * `job.fit` -- a Job's reserved task kind (`--fit`). Inert: nothing reads it but the Job detail.
+  * `run.cost-tier` -- one Run's default tier (owner or the instance's start tier), journalled by its first
+    tiered reservation. An `escalation` or `design` record written by an earlier build is history, never authority.
+  * `run.binding-set` -- the set the Run's first dispatch bound, and each later re-pick.
+  * `attempt.cost-tier` -- each attempt's tier, why, and the selection it runs.
+  * `run.review-round` -- one per changes-requested verdict of a tiered Run: the reviewed producer attempt and
+    whether its findings repeat the previous round's (same findings content digest). Shown, never acted on.
 """
 
+import itertools
 import json
 import re
 
@@ -43,24 +46,44 @@ from ..contracts import ContractRefusal
 from ..contracts.errors import name_value
 from ..records import read_rows
 from .store import job_signature
+from . import stage_roles
 
 KIND_JOB = "job.cost-tier"
 KIND_FIT = "job.fit"
 KIND_RUN = "run.cost-tier"
 KIND_ATTEMPT = "attempt.cost-tier"
 KIND_ROUND = "run.review-round"
-# 05Q (review r3): one attempt of a phase none of whose eligible workers ran a
-# model the catalog knows: TIER SELECTION WAS NOT APPLIED to it. Journalled
-# per attempt, so such a Run is told apart from a legacy one (reserved before
-# 05C: no record at all) and every later phase decides again.
+KIND_SET = "run.binding-set"
+# 05Q: an attempt an earlier build journalled as one tier selection was not applied to. No longer written (084T: the
+# catalog tiers nothing); read so an older Run's history still says it.
 KIND_COMPAT = "attempt.untiered"
 UNTIERED_TEXT = "untiered: tier selection not applied"
 SCHEMA = "baton.v12.cost-tier/1"
 DEFAULT_TIER = 1  # the start tier of a generation that froze none (05Q: see `facts`)
+# 084C1: NOTHING HERE READS THESE. Which stage produces, reviews or delivers is the frozen stage lookup's answer for
+# the Job (`_is`, `scheduler.stage_keys`); the two built-in key lists stay only as `test_stage_lookup`'s comparison
+# (084B2a's file) until that test stops naming them.
 PRODUCER_KINDS = ("design", "implementation")
 REVIEW_KINDS = ("design-review", "review")
-REASONS = ("start", "owner", "design")
+REASONS = ("start", "owner", "stage")
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+
+
+def _is(store, stage, question):
+    """084C1: QUESTION (a `stage_roles` predicate) asked of STAGE's frozen record."""
+    from .scheduler import stage_record
+    return question(stage_record(store, stage))
+
+
+def _keys(store, job_id, *questions):
+    from .scheduler import stage_keys
+    return stage_keys(store, job_id, *questions)
+
+
+def _delivering_key(store, job_id):
+    """084C1: the key of the Job's delivering producer (`stage_roles.delivering`), or None."""
+    found = stage_roles.delivering(stage_roles.job_stages(store, job_id))
+    return None if found is None else found["key"]
 
 
 def _refuse(message):
@@ -72,36 +95,31 @@ def _catalog():
     return model_catalog
 
 
-def check_tier(tier, what="--tier", tiers=None):
-    """An owner tier: an integer from 0 (05Q: tiers are non-negative ordered
-    integers) to the highest tier the catalog places a pair at; `tiers` are
-    the instance's placed tiers (its overlay included), else the release's."""
-    tiers = sorted(tiers) if tiers is not None else _catalog().placed_tiers()
-    if not tiers:
-        _refuse(f"{what} {tier!r} cannot be checked: the model catalog places no model at any tier")
-    top = max(tiers)
-    if type(tier) is not int or not 0 <= tier <= top:
-        _refuse(f"{what} {tier!r} is not a cost tier; name a tier from 0 to {top} (the model catalog places pairs "
-                f"at {', '.join(str(one) for one in tiers)}), e.g. {what} {tiers[0]}")
+def check_tier(tier, what="--tier", tiers=None, instance=None):
+    """An owner tier: a non-negative integer (05Q). 084T: when the tier map in force serves tiers (`tiers`), one of
+    them -- a Job whose default tier no provider serves could run only the stages naming their own; with no map yet,
+    any (the up-front checks and `pool check` judge it against the map). The refusal carries the `pool set-tier` that
+    maps the tier as an exit, on INSTANCE (the scale's `instance`) when known."""
+    if type(tier) is not int or tier < 0:
+        _refuse(f"{what} {tier!r} is not a cost tier; name a non-negative integer, e.g. {what} 1")
+    tiers = sorted(tiers or [])
+    if tiers and tier not in tiers:
+        from .. import command_line, exits
+        words = _catalog().set_tier_argv(tier=tier, selector=instance or "<instance>")
+        raise exits.refusal("refused", "precondition", (
+            f"{what} {tier} is a tier no provider's tier map entry serves (the tier map serves "
+            f"{', '.join(str(one) for one in tiers)}); name one of them, or map tier {tier} first (the command "
+            f"below)"),
+            [exits.exit("set-tier", command_line.argv(words), f"map tier {tier} for a provider",
+                        command_line.fill_of(words))])
     return tier
 
 
-def instance_tiers(destination):
-    """05Q: the tiers an instance's catalog (its overlay included) places
-    pairs at, for checking an owner `--tier`; the release's when the
-    instance or its overlay cannot be read (the read refusal is pool check's)."""
-    model_catalog = _catalog()
-    try:
-        return model_catalog.placed_tiers(model_catalog.for_instance(destination))
-    except model_catalog.CatalogRefusal:
-        return None
-
-
 def facts(store):
-    """05Q: what the active pool generation froze of its model catalog
-    (`model_catalog.frozen`): the tier scale's version, the start tier, the
-    placed tiers and the instance's paths. A generation activated before
-    05Q froze none: its tiers are the rc.9 scale (version 1), start 1."""
+    """05Q, 084T: what the active pool generation froze of its model catalog and tier map
+    (`model_catalog.frozen`): the tier scale's version, the start tier, the tiers its map serves, the instance's paths
+    and the tier map itself (absent when it froze none). A generation activated before 05Q froze none of it: its
+    tiers are the rc.9 scale (version 1), start 1."""
     from . import scheduler
     held = scheduler.active_pool_document(store).get("catalog") if store is not None else None
     if type(held) is dict:
@@ -118,9 +136,7 @@ def recording_scale(store):
     from . import scheduler
     if store is not None and scheduler.active_generation(store):
         return facts(store)
-    model_catalog = _catalog()
-    return {"version": model_catalog.version(), "start_tier": model_catalog.start_tier(),
-            "tiers": model_catalog.placed_tiers(), "instance": None, "overlay": None}
+    return _catalog().frozen(_catalog().load())
 
 
 def current(store, record):
@@ -166,8 +182,9 @@ def _work_records(store, kind, work_id):
     return [one for one in _records(store, kind, None) if one.get("work_id") == work_id]
 
 
-def _journal(store, identity, kind, operands, result):
-    """Journal one committed record in its own act, or replay it."""
+def journal_once(store, identity, kind, operands, result):
+    """Journal one committed record in its own act, or replay it (shared: `tools.job_export` records a loaded
+    Job's template through it)."""
     signature = job_signature(kind, operands)
     found, recorded = store.replay(identity, signature, kind=kind)
     if found:
@@ -177,7 +194,9 @@ def _journal(store, identity, kind, operands, result):
 
 # -- the Job's owner tier and fit ---------------------------------------------
 
-_SCALE = ("version", "start_tier", "tiers")
+# 084T: the tiers come from the tier map, which only a pool generation freezes; a scale is the catalog's version and
+# start tier, and (owner ruling R2) the configured pool generation is its identity.
+_SCALE = ("version", "start_tier")
 
 
 def owner_scale(store, destination, *, rerun="rerun this command", configured=None):
@@ -207,13 +226,14 @@ def owner_scale(store, destination, *, rerun="rerun this command", configured=No
     except model_catalog.CatalogRefusal as refusal:
         _refuse(str(refusal))
     active = scheduler.active_generation(store) if store is not None else None
+    pending = configured() if configured is not None else None
     if not active:
         # Nothing was ever activated: no Run can be dispatched before the
-        # first start, which activates the configured pool (or refuses it).
-        return want
+        # first start, which activates the configured pool (or refuses it);
+        # 084T: its tiers are the configured pool's tier map's.
+        return pending["catalog"] if pending is not None else want
     held = scheduler.active_pool_document(store).get("catalog")
     same = type(held) is dict and all(held.get(key) == want[key] for key in _SCALE)
-    pending = configured() if configured is not None else None
     # Owner ruling R2 (2026-12-16, review r5): THE SCALE'S IDENTITY IS THE
     # CONFIGURED POOL GENERATION, never the tier list alone. Moving a model
     # between tiers that both stay placed (Sonnet 1 -> 3) leaves version,
@@ -231,21 +251,20 @@ def owner_scale(store, destination, *, rerun="rerun this command", configured=No
         stale = "the configured pool has not been re-derived for it"
     elif not pending["refreshed"]:
         stale = (f"the configured pool has not been re-derived for it (it names pool generation {pending['configured']} "
-                 f"and this runtime and model catalog mint generation {pending['generation']}: a model's tier, a worker "
-                 f"or the runtime changed since)")
+                 f"and this runtime, model catalog and tier map mint generation {pending['generation']}: a tier map "
+                 f"entry, a worker or the runtime changed since)")
     elif pending["generation"] == active["generation"] and same:
         return held
     elif pending["generation"] > active["generation"] and all(pending["catalog"].get(key) == want[key] for key in _SCALE):
         return dict(pending["catalog"], awaits_generation=pending["generation"], active_generation=active["generation"])
     else:
         stale = "the configured pool does not carry it"
-    was = (f"model catalog v{held.get('version')} (tiers {', '.join(str(one) for one in held.get('tiers') or [])}; start "
-           f"{held.get('start_tier')})" if type(held) is dict else
+    was = (f"model catalog v{held.get('version')} (start tier {held.get('start_tier')})" if type(held) is dict else
            f"a build before model catalog versions (rc.9's catalog v{model_catalog.LEGACY_VERSION})")
     selector = os.path.join(str(destination), model_catalog.INSTANCE_FILE)
     _refuse(f"--tier cannot be recorded yet: the active pool generation was activated under {was}, and this instance's "
-            f"model catalog is now v{want['version']} (tiers {', '.join(str(one) for one in want['tiers'])}; start "
-            f"{want['start_tier']}); {stale} (active generation "
+            f"model catalog and tier map are now v{want['version']} (start tier {want['start_tier']}); {stale} (active "
+            f"generation "
             f"{active['generation']}), so there is no scale to record the tier under. Run {model_catalog.instance_line(['pool', 'refresh'], selector)}, then {rerun}; the "
             f"stack need not be running, and the tier applies from the next start, which activates the refreshed pool")
 
@@ -254,10 +273,7 @@ def owner_receipt(store, work_id, request_id):
     """05Q (review r4): the owner-tier record this REQUEST already
     committed for this Job, or None. Read before any check of the current
     catalog, so a completed request replays whatever the overlay says now."""
-    record = store.operation_record(f"{KIND_JOB}:{work_id}:{request_id}") if store is not None else None
-    if record is None or record["state"] != "committed" or record["result"] is None:
-        return None
-    return json.loads(record["result"]) if isinstance(record["result"], str) else record["result"]
+    return committed_result(store, f"{KIND_JOB}:{work_id}:{request_id}")
 
 
 def replayed_owner_tier(store, *, work_id, tier, request_id, origin):
@@ -283,7 +299,8 @@ def replayed_owner_tier(store, *, work_id, tier, request_id, origin):
 # after it in one act, and completed from it by an exact retry.
 
 
-def _committed(store, identity):
+def committed_result(store, identity):
+    """The committed result document of journal record IDENTITY, or None (no store, absent, uncommitted)."""
     record = store.operation_record(identity) if store is not None else None
     if record is None or record["state"] != "committed" or record["result"] is None:
         return None
@@ -291,7 +308,7 @@ def _committed(store, identity):
 
 
 def fit_receipt(store, work_id, request_id):
-    return _committed(store, f"{KIND_FIT}:{work_id}:{request_id}")
+    return committed_result(store, f"{KIND_FIT}:{work_id}:{request_id}")
 
 
 def requested(store, request_id):
@@ -333,7 +350,7 @@ def record_asked(store, held):
                               job_signature(KIND_JOB, {"work_id": work_id, "tier": held["tier"], "origin": origin}), both)
         fit = fit_result if want_fit else fit
     elif want_fit:
-        fit = _journal(store, fit_identity, KIND_FIT, fit_operands, fit_result)
+        fit = journal_once(store, fit_identity, KIND_FIT, fit_operands, fit_result)
     return tier, fit
 
 
@@ -347,8 +364,8 @@ def record_owner_tier(store, *, work_id, tier, request_id, origin, scale=None):
     if held is not None:
         return held
     scale = scale or recording_scale(store)
-    check_tier(tier, tiers=scale["tiers"])
-    return _journal(store, f"{KIND_JOB}:{work_id}:{request_id}", KIND_JOB,
+    check_tier(tier, tiers=scale["tiers"], instance=scale.get("instance"))
+    return journal_once(store, f"{KIND_JOB}:{work_id}:{request_id}", KIND_JOB,
                     {"work_id": work_id, "tier": tier, "origin": origin},
                     {"schema": SCHEMA, "kind": KIND_JOB, "job_id": None, "work_id": work_id, "tier": tier,
                      "origin": origin, "request_id": request_id, "catalog_version": scale["version"],
@@ -387,7 +404,7 @@ def owner_tier(store, work_id):
 
 def record_fit(store, *, work_id, fit, request_id, origin):
     check_fit(fit)
-    return _journal(store, f"{KIND_FIT}:{work_id}:{request_id}", KIND_FIT,
+    return journal_once(store, f"{KIND_FIT}:{work_id}:{request_id}", KIND_FIT,
                     {"work_id": work_id, "fit": fit, "origin": origin},
                     {"schema": SCHEMA, "kind": KIND_FIT, "job_id": None, "work_id": work_id, "fit": fit,
                      "origin": origin, "request_id": request_id, "recorded_at": store._now()})
@@ -398,54 +415,38 @@ def fit_of(store, work_id):
     return held[-1]["fit"] if held else None
 
 
-def design_tier(store, job_id):
-    """`(tier, reason)` an approved design proposed for this Run, or None."""
-    from . import design_approval
-    try:
-        state = design_approval.continuation(store, job_id)
-    except ContractRefusal:
-        return None
-    receipt = (state or {}).get("receipt") or {}
-    assignment = receipt.get("assignment") or {}
-    # 05Q (review r2): a design tier approved under another catalog version
-    # is obsolete and ignored.
-    if type(assignment.get("tier")) is int and current(store, {"catalog_version": receipt.get("tier_catalog_version")}):
-        return assignment["tier"], assignment.get("tier_reason") or "design proposal"
-    return None
-
-
 def instance_start(store):
-    """05Q (owner 2026-12-16): the tier a Run starts at when its Job names
-    none: the start tier frozen in the active pool generation (the catalog's
-    everyday tier, or the instance overlay's own). No catalog file is read
-    inside a reservation."""
+    """05Q (owner 2026-12-16): the tier a Job runs at when it names none: the start tier frozen in the active pool
+    generation (the catalog's, or the instance overlay's own). No catalog file is read inside a reservation."""
     held = facts(store)
     return held["start_tier"], "the instance's start tier (model catalog v" + str(held["version"]) + ")"
 
 
-def start_of(store, work_id, job_id):
-    """A new Run's starting tier: the owner's, else its design's, else the
-    instance's start tier (05Q; formerly 1)."""
+def start_of(store, work_id, job_id=None):
+    """084T: the Job's DEFAULT TIER: the owner's, else -- for a Run that recorded one (`run.cost-tier`, journalled by
+    its first reservation) -- the start tier it recorded, so a later generation's start tier never moves a running
+    Run's stages (review r1 C-c); else the instance's start tier (no design-proposed tier, O12)."""
     owner = owner_tier(store, work_id)
     if owner is not None:
         return {"tier": owner["tier"], "reason": "owner", "detail": "owner --tier (" + owner["origin"] + ")"}
-    designed = design_tier(store, job_id)
-    if designed is not None:
-        return {"tier": designed[0], "reason": "design", "detail": designed[1]}
+    recorded = authorized(run_records(store, job_id)) if job_id is not None else []
+    if recorded:
+        return {"tier": recorded[-1]["tier"], "reason": recorded[-1]["reason"], "detail": recorded[-1]["detail"]}
     tier, why = instance_start(store)
     return {"tier": tier, "reason": "start", "detail": why}
 
 
 # -- reading the pool -----------------------------------------------------------
 
-def worker_tier(worker):
-    value = worker.get("cost_tier") if type(worker) is dict else None
-    return value if type(value) is int else None
-
-
 def _pool(store):
     from . import scheduler
     return {one["worker_id"]: one for one in scheduler.active_pool_document(store).get("workers", [])}
+
+
+def tier_map(store):
+    """084T: the tier map the active pool generation froze, or None when it froze none (no selection applies)."""
+    held = facts(store).get(_catalog().TIER_MAP) if store is not None else None
+    return held if held else None
 
 
 def _run_allocations(store, job_id, kinds):
@@ -457,15 +458,6 @@ def _run_allocations(store, job_id, kinds):
                                            order=("rowid",))]
 
 
-def _allocation_tier(store, row):
-    held = attempt_record(store, row["assignment_id"])
-    if held is not None:
-        return held["tier"]
-    from . import scheduler
-    workers = scheduler._generation_workers(store, row["generation"]) or {}
-    return worker_tier(workers.get(row["worker_id"]))
-
-
 # -- the Run's tier ------------------------------------------------------------
 
 def run_records(store, job_id):
@@ -473,12 +465,10 @@ def run_records(store, job_id):
 
 
 def authorized(records):
-    """06K review r3 (owner ruling 2026-12-17): the Run tier records that
-    AUTHORIZE a tier -- its start (the owner's --tier, the approved design's,
-    or the instance start tier) and a design tier. An automatic `escalation`
-    record written by an earlier build is history, never authority: it is
-    shown in the Run's history and never read as its tier."""
-    return [one for one in records if one.get("reason") != "escalation"]
+    """06K review r3 (owner ruling 2026-12-17), 084T: the Run tier records that AUTHORIZE its default tier -- the
+    owner's --tier or the instance start tier. An automatic `escalation` record or a `design` one written by an
+    earlier build is history, never authority."""
+    return [one for one in records if one.get("reason") not in ("escalation", "design")]
 
 
 def tiered(store, job_id):
@@ -486,13 +476,8 @@ def tiered(store, job_id):
 
 
 def compat_records(store, job_id):
-    """05Q (review r3): the attempts of this Run tier selection was not
-    applied to (no eligible worker of their phase ran a catalogued model)."""
+    """05Q (review r3): the attempts of this Run an earlier build journalled as untiered (history only)."""
     return _records(store, KIND_COMPAT, job_id)
-
-
-def _catalogued(pool, eligible):
-    return any(((pool.get(w["worker_id"]) or {}).get("identity") or {}).get("family") for w in eligible)
 
 
 def _compat_record(store, assignment_id):
@@ -500,24 +485,6 @@ def _compat_record(store, assignment_id):
     if record is None or record["state"] != "committed" or record["result"] is None:
         return None
     return json.loads(record["result"]) if isinstance(record["result"], str) else record["result"]
-
-
-def _entering(store, stage):
-    """05Q (review r4): whether this attempt ENTERS tiering: the previous
-    attempt of its phase was one tier selection was not applied to
-    (`attempt.untiered`). Its role was bound when nothing could be tiered,
-    so that binding is no tier choice and must not stay sticky -- a worker
-    the overlay has since placed below the Run's tier would otherwise keep
-    the role."""
-    rows = [row for row in _run_allocations(store, stage["job_id"], (stage["kind"],))
-            if row["assignment_id"] != stage.get("attempt_id")]
-    return bool(rows) and _compat_record(store, rows[-1]["assignment_id"]) is not None
-
-
-def _compat(pool, eligible):
-    return {"compat": True, "tier": None, "chosen": None, "known": [], "retier": False,
-            "reason": "untiered", "allowed": {w["worker_id"] for w in eligible}, "pending": [],
-            "unknown": sorted(w["worker_id"] for w in eligible)}
 
 
 def _no_progress(store, job_id):
@@ -560,374 +527,593 @@ def streak(store, stage, since_episode):
     return count, why
 
 
-def _nearest(want, known, lower=True):
-    """The tier present nearest `want`: itself, else (only when `lower`: the
-    Job asked for its tier) the nearest lower; None when none qualifies (05Q:
-    never below an unasked start tier). NEVER A HIGHER TIER (owner ruling
-    2026-12-17): a tier above the Run's is the owner's nomination."""
-    if want in known:
-        return want
-    below = [tier for tier in known if tier < want]
-    return max(below) if lower and below else None
+# -- 084T: slots, binding sets and the selection --------------------------------
+
+def slot(record):
+    """THE BINDING ONE STAGE RUNS UNDER: its lane (from its kind), or -- a stage naming `provider` -- the lane at that
+    provider (`implementation@claude`). The Run binds one worker per slot (`scheduler.binding_role`)."""
+    lane = stage_roles.lane(record)
+    return lane + "@" + record["provider"] if record.get("provider") else lane
 
 
-def implementation_plan(store, stage, eligible, pool):
-    """The tier a fresh design/implementation attempt of this Run uses.
+def stage_tier(record, default):
+    """`(tier, reason)` a stage runs at: its own `tier`, else the Job's DEFAULT (`start_of`'s `{tier, reason}`)."""
+    if type(record.get("tier")) is int:
+        return record["tier"], "stage"
+    return default["tier"], default["reason"]
 
-    None when the Run is untiered (it reserved a worker before 05C) or no
-    eligible worker has a known tier. Otherwise: `tier` (the Run's tier after
-    this attempt), `chosen` (the tier this attempt uses), `allowed` (worker ids
-    of that tier) and `pending` (the Run records the reservation journals).
-    A read.
-    """
-    job_id = stage["job_id"]
-    known = sorted({tier for tier in (worker_tier(pool.get(w["worker_id"])) for w in eligible) if tier is not None})
-    records = authorized(run_records(store, job_id))
-    # A Run that reserved a worker before 05C keeps its frozen untiered meaning.
-    # (One whose earlier attempts journalled `attempt.untiered` is not
-    # legacy: each of its phases decides again -- review r3.)
-    legacy = (not records and not compat_records(store, job_id)
-              and any(row["assignment_id"] != stage.get("attempt_id")
-                      for row in _run_allocations(store, job_id, PRODUCER_KINDS + REVIEW_KINDS)))
-    if legacy or not eligible:
+
+def _template_stages(stages):
+    return [one for one in stages if stage_roles.is_producer(one) or stage_roles.is_review(one)]
+
+
+def _serves(worker, provider):
+    """A worker serves a slot when it takes template stages at all (`scheduler.serves_templates`: 084L3, owner Round
+    12 -- a configured role restricts nothing) and, for a slot naming a provider, runs that provider."""
+    from .scheduler import serves_templates
+    return serves_templates(worker) and (provider is None or worker.get("provider") == provider)
+
+
+def _slot_parts(key):
+    lane, _, provider = key.partition("@")
+    return lane, provider or None
+
+
+def binding_sets(stages, workers, held_map, default, *, candidates=None, fixed=None, prefer=None, order=None,
+                 produced=(), diverse=None):
+    """THE ONE FEASIBILITY FUNCTION (proposal 2.6, 2.7): every binding set that can run EVERY template stage of
+    STAGES (frozen records), best first, as `{slot: worker}`; empty when none exists.
+
+    WORKERS are dicts naming `worker_id`, `provider`, and optionally `lane`, `eligible_kinds`, `participant`,
+    `canonical_principal` and `identity` (a pool's workers; a worker configured for operations only takes no slot).
+    HELD_MAP is the tier map; DEFAULT the Job's default tier (`start_of`'s, or `{"tier": T, "reason": ...}` for an
+    up-front check). A set is feasible when: each stage's tier (`stage_tier`) has a map entry for its slot worker's
+    provider; within one kind, slots of one provider share one worker; no review's worker is a producer's worker
+    (worker, participant or principal); and, when DIVERSE (the Run's required diversity, owner Round 13), the delivery
+    review's provider differs from every producer's. CANDIDATES restricts a slot to the given worker ids (the
+    hard-eligible ones of the stage being reserved), FIXED pins a slot to one worker id (the Run's other bindings).
+    Sets rank by: PREFER, the slots a set keeps as bound (more first); a delivery review on another provider than the
+    producers' (owner Round 13: preferred); then THE ONE ORDER `reserve` uses too (`scheduler.preference`, 084L2):
+    SCH-3b's identity distance of each review from the producers, then workers composed for their slots' lanes
+    (`scheduler.home_lane`: a preference, never a restriction); ORDER, ranking a worker id (smaller first). PRODUCED names the providers that already produced in this Run (a producer since
+    reassigned away included): the delivery review is compared with those too.
+
+    084L (owner round 4): ALSO `scheduler.eligible`'s. HELD_MAP None (a generation that froze no map) checks no
+    tier."""
+    from .scheduler import home_lane, identity_of, preference, review_rank
+    records = _template_stages(stages)
+    keys = []
+    for one in records:
+        if slot(one) not in keys:
+            keys.append(slot(one))
+    options = []
+    for key in keys:
+        _, provider = _slot_parts(key)
+        allowed = [w for w in workers if _serves(w, provider)
+                   and (candidates is None or key not in candidates or w["worker_id"] in candidates[key])
+                   and ((fixed or {}).get(key) is None or w["worker_id"] == fixed[key])]
+        if not allowed:
+            return []
+        options.append(allowed)
+    final = stage_roles.delivery_review(records)
+    tiers = {one["key"]: stage_tier(one, default)[0] for one in records}
+    found = []
+    for chosen in itertools.product(*options):
+        held = dict(zip(keys, chosen))
+        if not _feasible(records, held, held_map, tiers, final if diverse else None, produced):
+            continue
+        producers = [held[slot(one)] for one in records if stage_roles.is_producer(one)]
+        same = final is not None and _same_vendor(held[slot(final)], producers, produced)
+        distance = sum(review_rank(identity_of(held[slot(one)]), [identity_of(author) for author in producers])
+                       for one in records if stage_roles.is_review(one))
+        kept = sum(1 for key, worker in held.items() if (prefer or {}).get(key) == worker["worker_id"])
+        off_lane = sum(1 for key, worker in held.items() if not home_lane(worker, _slot_parts(key)[0]))
+        rank = (-kept, same, *preference(distance, off_lane),
+                tuple((order or (lambda worker_id: worker_id))(held[key]["worker_id"]) for key in keys))
+        found.append((rank, held))
+    found.sort(key=lambda one: one[0])
+    return [held for _, held in found]
+
+
+def _feasible(records, held, held_map, tiers, final, produced=()):
+    from . import model_catalog
+    from .scheduler import independent
+    for one in records:
+        if held_map is not None and model_catalog.tier_entry(held_map, held[slot(one)].get("provider"),
+                                                             tiers[one["key"]]) is None:
+            return False
+    by_kind = {}
+    for key, worker in held.items():
+        lane, _ = _slot_parts(key)
+        known = by_kind.setdefault((lane, worker.get("provider")), worker["worker_id"])
+        if known != worker["worker_id"]:
+            return False
+    producers = [held[slot(one)] for one in records if stage_roles.is_producer(one)]
+    for one in records:
+        if not stage_roles.is_review(one):
+            continue
+        reviewer = held[slot(one)]
+        if not all(independent(reviewer, author) for author in producers):
+            return False
+    return final is None or not _same_vendor(held[slot(final)], producers, produced)
+
+
+def _same_vendor(reviewer, producers, produced):
+    """Whether the delivery review's REVIEWER is not proven off every producer's provider (PRODUCERS, and PRODUCED,
+    the providers that already produced in the Run): no recorded provider, or one of theirs."""
+    provider = reviewer.get("provider")
+    return provider is None or provider in {author.get("provider") for author in producers} | set(produced)
+
+
+def infeasible(stages, workers, held_map, default, *, diverse=False):
+    """Why no binding set exists, naming each stage, its tier and the providers that lack it (the DECISION's and the
+    up-front refusals' cause), or None when one does. Same arguments as `binding_sets`."""
+    from . import model_catalog
+    if binding_sets(stages, workers, held_map, default, diverse=diverse):
         return None
+    records = _template_stages(stages)
+    lacking = []
+    for one in records:
+        lane, provider = _slot_parts(slot(one))
+        tier = stage_tier(one, default)[0]
+        providers = sorted({w.get("provider") for w in workers if _serves(w, provider) and w.get("provider")})
+        if provider is not None and provider not in providers:
+            lacking.append(f"stage {one['key']} ({one['name']}) names provider {provider}, and the pool has no "
+                           f"{lane} worker of it")
+        elif held_map is not None and not any(model_catalog.tier_entry(held_map, one_provider, tier)
+                                              for one_provider in providers):
+            lacking.append(f"stage {one['key']} ({one['name']}) runs at tier {tier}, and "
+                           + (f"no tier map entry serves it for {', '.join(providers)}" if providers
+                              else f"the pool has no {lane} worker with a provider"))
+    if lacking:
+        return "; ".join(lacking)
+    final = stage_roles.delivery_review(records)
+    return ("no binding set runs every stage: "
+            + (f"the delivery review {final['key']} must run on a provider other than every producer's (required "
+               f"provider diversity), and no such pair of workers" + (" has a tier map entry for each stage's tier"
+                                                                      if held_map is not None else " exists")
+               if final is not None and diverse else
+               "a review's worker must not be a producer's"))
+
+
+def _workers(store):
+    """The active generation's workers as `binding_sets` reads them: its pool rows with the provider and identity
+    their pool document froze."""
+    from . import scheduler
+    documented = _pool(store)
+    return [dict(row, provider=(documented.get(row["worker_id"]) or {}).get("provider"),
+                 identity=(documented.get(row["worker_id"]) or {}).get("identity"))
+            for row in scheduler.pool_workers(store)]
+
+
+def _bindings(store, job_id, keys):
+    """The Run's binding of each resolved slot, read literally (`scheduler.slot_assignment`)."""
+    from .scheduler import slot_assignment
+    return {key: slot_assignment(store, job_id, key) for key in keys}
+
+
+def _slot_candidates(store, job_id, key, *, first=True):
+    """The worker ids a binding set may bind to the Run's slot KEY: hard-eligible for EVERY stage of the slot
+    (`scheduler._eligible_workers(slot_only=True)`: lane, profile, image upgrade, independence) -- the slot being
+    reserved included (review r2 8: one worker serves all of a slot's stages) -- and, for a slot not yet bound
+    (FIRST), unlocked and open to a first assignment: what each stage's own reservation would demand of the worker the
+    binding keeps (review r1 8). None when the Run has no stage row of the slot. Job 09C: each row is read AS ITS
+    RESERVATION READS IT, through the active pool's image upgrade (`scheduler.effective_stage`): an upgrade
+    `worker image-upgrade` records names the stage's original profile, so the raw row would hold every upgraded
+    worker off its own slot."""
+    from .scheduler import _eligible_workers, active_pool_document, effective_stage, lane_keys
+    from .submission import stages_of
+    from . import worker_lock
+    keys = set(lane_keys(store, job_id, key))
+    held = None
+    pool = active_pool_document(store)
+    for row in stages_of(store, job_id):
+        if row["kind"] in keys:
+            ids = {w["worker_id"] for w in _eligible_workers(store, effective_stage(dict(row), pool), slot_only=True)}
+            held = ids if held is None else held & ids
+    if held is None or not first:
+        return held
+    return worker_lock.open_to_first(store, held)
+
+
+def _produced(store, job_id):
+    """The providers this Run's producers already ran, so a delivery review stays off them after a producer is
+    reassigned away (review r1 9): each producer allocation's journalled selection, else -- an attempt reserved
+    without one, e.g. before the map was activated (review r2 9) -- the provider its own pool generation froze for
+    its worker."""
+    from .scheduler import _generation_workers
+    keys = _keys(store, job_id, stage_roles.is_producer)
+    found = set()
+    for row in _run_allocations(store, job_id, keys):
+        held = (attempt_record(store, row["assignment_id"]) or {}).get("selection")
+        if type(held) is dict:
+            found.add(held["provider"])
+            continue
+        worker = (_generation_workers(store, row["generation"]) or {}).get(row["worker_id"]) or {}
+        if worker.get("provider"):
+            found.add(worker["provider"])
+    return found
+
+
+def unmapped_request(store, stage):
+    """Reviews r1/r2 10: WHAT ONLY A TIER MAP CAN APPLY that this Run asks for -- a template stage naming its own tier
+    or provider, or the owner's `--tier` -- when the active generation froze no map, as the refusal's cause; None
+    when it asks for nothing (each worker runs its own composed selection until 084B1b makes the map mandatory)."""
+    named = [one for one in _template_stages(stage_roles.job_stages(store, stage["job_id"]))
+             if type(one.get("tier")) is int or one.get("provider")]
+    asked = [f"stage {one['key']} ({one['name']}) names " + " and ".join(
+        ([f"tier {one['tier']}"] if type(one.get("tier")) is int else [])
+        + ([f"provider {one['provider']}"] if one.get("provider") else [])) for one in named]
+    owner = owner_tier(store, stage.get("work_id"))
+    if owner is not None:
+        asked.append(f"the owner's tier {owner['tier']} (named with {owner['origin']} --tier)")
+    return "; ".join(asked) + ", and the active pool generation froze no tier map" if asked else None
+
+
+def narrow(store, stage, eligible, *, fresh=False, order=None):
+    """`(eligible, tiering)`: the candidates of this stage's slot that a feasible binding set holds, best first, and
+    what decided it. `tiering` is None when no selection applies: an operation (no template stage);
+    a generation that froze no tier map (084L4) still selects, as `{"map": False, ...}`. `fresh` (review r3): the candidates a NEW choice may take, the slot's current
+    binding set aside -- what a reassignment's target must be among. ORDER ranks equal sets by worker id."""
+    from .scheduler import run_diversity, stage_record
+    held_map = tier_map(store)
+    record = stage_record(store, stage)
+    if not (stage_roles.is_producer(record) or stage_roles.is_review(record)):
+        return eligible, None
+    catalog = facts(store)
     waiting = awaited(store, stage.get("work_id"))
     if waiting is not None:
-        # Review r4 (a): DISPATCH IS DEFERRED until the refreshed pool the
-        # owner's tier was recorded for is the active one.
-        return {"tier": waiting["tier"], "chosen": None, "known": known, "retier": True,
-                "reason": "owner", "allowed": set(), "pending": [], "awaits": waiting}
-    if not known:
-        # A pool generation activated before 05Q froze no catalog (its
-        # identities name no level): untiered, as it was.
-        if not frozen_catalog(store):
-            return None
-        # A PHASE in which no eligible worker runs a model the catalog knows
-        # has nothing to tier by (05C's meaning; `pool add-worker` refuses
-        # such a model). Review r3: decided per eligible phase, journalled
-        # for the attempt, and shown as "untiered: tier selection not
-        # applied" with the overlay fix -- never silent.
-        if not _catalogued(pool, eligible):
-            return _compat(pool, eligible)
-        # 05Q (review r1, r2): an untiered or unknown worker is never picked
-        # for a fresh or tiered Run, so a pool with nothing else holds
-        # DECISION naming each placement -- also when SOME of its workers
-        # are unknown to the catalog (r2: one unknown identity no longer
-        # lets the Run through untiered).
-        held = [(w["worker_id"], (pool.get(w["worker_id"]) or {}).get("identity") or {}) for w in eligible]
-        return {"tier": None, "chosen": None, "known": [], "retier": True, "reason": "start",
-                "allowed": set(), "pending": [],
-                "untiered": sorted({(one["model"], one.get("vendor"), one.get("family")) for _, one in held if one.get("family")}),
-                "unknown": sorted(worker_id for worker_id, one in held if not one.get("family"))}
-    pending, version = [], facts(store)["version"]
-    if records and version_of(records[-1]) != version:
-        # 05Q: the Run's tiers were recorded under another tier scale; they
-        # mean nothing on this one, so it restarts at its start tier.
-        start = start_of(store, stage.get("work_id"), job_id)
-        start["detail"] += f"; model catalog v{version} replaced v{version_of(records[-1])}, so the Run restarts here"
-        tier, since, records = start["tier"], stage.get("episode") or 1, []
-        pending.append(start)
-    elif records:
-        # Review r3: only this scale's records speak for the Run (an owner
-        # or design start of an earlier catalog version asked for nothing
-        # on this one).
-        records = [one for one in records if version_of(one) == version]
-        last = records[-1]
-        tier, since = last["tier"], (last["since_episode"] if last.get("stage_id") == stage["stage_id"] else 1)
-    else:
-        start = start_of(store, stage.get("work_id"), job_id)
-        tier, since = start["tier"], stage.get("episode") or 1
-        pending.append(dict(start))
-    # Review r4: an attempt entering tiering after an untiered one of its
-    # phase is a FRESH selection, whatever the role is bound to.
-    retier = (bool(pending) and bool(run_records(store, job_id))) or _entering(store, stage)
-    if (stage["kind"] == "implementation" and owner_tier(store, stage.get("work_id")) is None
-            and not any(one["reason"] == "design" for one in records + pending)):
-        designed = design_tier(store, job_id)
-        if designed is not None:
-            retier = retier or (bool(records) and designed[0] != tier)
-            tier = designed[0]
-            pending.append({"tier": tier, "reason": "design", "detail": designed[1]})
-    # 05Q: a tier below the Run's is used only when the Job asked for its
-    # tier (owner --tier or an approved design); an instance asks for lower
-    # tiers by setting a lower start tier.
-    asked = any(one["reason"] in ("owner", "design") for one in records + pending)
-    # 05Q (owner 2026-12-16): TIER 0 IS RESERVED. A tier-0 worker is a
-    # candidate only for a Run whose own tier is 0 (its Job, its design or
-    # the instance's start tier asked for it), never as the nearest lower.
-    usable = [one for one in known if one != 0 or tier == 0]
-    chosen = _nearest(tier, usable, lower=asked)
-    if chosen is None:
-        return {"tier": tier, "chosen": None, "known": known, "retier": True,
-                "reason": pending[-1]["reason"] if pending else records[-1]["reason"], "allowed": set(),
-                "pending": pending, "start_floor": tier}
-    reason = pending[-1]["reason"] if pending else (records[-1]["reason"] if records else "start")
-    return {"tier": tier, "chosen": chosen, "known": known, "retier": retier,
-            "reason": reason, "asked": asked,
-            "allowed": {w["worker_id"] for w in eligible if worker_tier(pool.get(w["worker_id"])) == chosen},
-            "pending": pending}
+        # Review r4 (a): DISPATCH IS DEFERRED until the refreshed pool the owner's tier was recorded for is active --
+        # with or without a tier map (review r2 10).
+        return [], {"map": held_map is not None, "awaits": waiting, "catalog": catalog, "rebind": False}
+    default = start_of(store, stage.get("work_id"), stage["job_id"])
+    if held_map is None and (cause := unmapped_request(store, stage)) is not None:
+        return [], {"map": False, "infeasible": cause, "tier": stage_tier(record, default)[0],
+                    "reason": stage_tier(record, default)[1], "slot": slot(record), "catalog": catalog,
+                    "default": default, "rebind": False}
+    # 084L4 (review r4 item 2): WORKER-LEVEL FEASIBILITY HOLDS WITH OR WITHOUT A TIER MAP -- a generation that froze
+    # none checks no tier (`binding_sets`), but this slot still takes only a worker some binding set of the Run holds,
+    # so an alias of the sole reviewer (its principal, a producer's profile) is never reserved to produce.
+    stages = stage_roles.job_stages(store, stage["job_id"])
+    mine = slot(record)
+    keys = list(dict.fromkeys(slot(one) for one in _template_stages(stages)))
+    bound = _bindings(store, stage["job_id"], keys)
+    workers = _workers(store)
+    known = {w["worker_id"] for w in workers}
+    # A BOUND WORKER STAYS while it is in the pool; this slot's binding is kept when it is still eligible here.
+    fixed = {key: one["worker_id"] for key, one in bound.items()
+             if one is not None and key != mine and one["worker_id"] in known}
+    candidates = {mine: {w["worker_id"] for w in eligible}}
+    every = _slot_candidates(store, stage["job_id"], mine, first=False)
+    if every is not None:
+        candidates[mine] &= every
+    for key in keys:
+        if key != mine and key not in fixed and (held := _slot_candidates(store, stage["job_id"], key)) is not None:
+            candidates[key] = held
+    produced = _produced(store, stage["job_id"])
+    diverse = run_diversity(store, stage["job_id"]) == "required"
+
+    def sets_under(held):
+        return binding_sets(stages, workers, held_map, default, candidates=held, fixed=fixed, produced=produced,
+                            prefer={} if fresh else {key: one["worker_id"] for key, one in bound.items() if one},
+                            order=order, diverse=diverse)
+    sets = sets_under(candidates)
+    tier, reason = stage_tier(record, default)
+    if not sets:
+        # 084L4 (review r1 EDGE): a Run that only LOCKED or CLOSED workers of its other slots could complete is the
+        # locked-worker decision (`scheduler._locked_decision`: their unlock commands), not a binding failure.
+        # Review r2 EDGE: EACH ALTERNATIVE IS ONE SET's blocked workers together -- this slot's own locked or closed
+        # one included -- so unlocking one alternative admits the Run.
+        loose = dict(candidates, **{key: held for key in keys if key != mine and key not in fixed and (
+            held := _slot_candidates(store, stage["job_id"], key, first=False)) is not None})
+        from . import worker_lock
+        usable = worker_lock.open_to_first(store, candidates[mine])
+        groups = []
+        for one in sets_under(loose):
+            group = sorted({worker["worker_id"] for key, worker in one.items() if key != mine
+                            and worker["worker_id"] not in candidates.get(key, set())}
+                           | ({one[mine]["worker_id"]} - usable))
+            if group and group not in groups:
+                groups.append(group)
+        if groups:
+            return [], {"map": held_map is not None, "locked": groups, "tier": tier, "reason": reason, "slot": mine,
+                        "catalog": catalog, "default": default, "rebind": False}
+        cause = infeasible(stages, workers, held_map, default, diverse=diverse) or (
+            f"no binding set runs every stage with the Run's bound workers ("
+            + ", ".join(f"{key}: {worker_id}" for key, worker_id in sorted(fixed.items())) + ") and eligible "
+            f"workers for its other slots" + (f", its delivery review off the providers that already produced "
+                                              f"({', '.join(sorted(produced))})" if produced and diverse else ""))
+        return [], {"map": held_map is not None, "unbound": held_map is None, "infeasible": cause, "tier": tier,
+                    "reason": reason, "slot": mine, "catalog": catalog, "default": default, "rebind": False}
+    chosen = list(dict.fromkeys(one[mine]["worker_id"] for one in sets))
+    by_worker = {}
+    for one in sets:
+        by_worker.setdefault(one[mine]["worker_id"], {key: worker["worker_id"] for key, worker in one.items()})
+    mine_bound = None if fresh else bound.get(mine)
+    rebind = mine_bound is not None and mine_bound["worker_id"] not in chosen
+    narrowed = sorted((w for w in eligible if w["worker_id"] in by_worker), key=lambda w: chosen.index(w["worker_id"]))
+    if held_map is None:
+        # 084L4 (review r2 K): a template stage's selection applies without a map too -- no tier, no binding set
+        # journalled (`journal`), no rebind, the reservation's own rotation kept -- so `fresh_choice` reads it here.
+        return narrowed, {"map": False, "slot": mine, "rebind": False}
+    return narrowed, {"map": True, "slot": mine, "tier": tier, "reason": reason, "default": default,
+                      "sets": by_worker, "bound": {key: one["worker_id"] for key, one in bound.items() if one},
+                      "catalog": catalog, "rebind": rebind, "sticky": mine_bound is not None and not rebind}
 
 
-def review_floor(store, stage):
-    """`(floor, why)`: the tier a fresh review of a tiered Run must meet, or
-    None when the Run is untiered. The reviewed attempt's tier; 05Q (review
-    r2): in a generation that froze its catalog, an attempt whose tier was
-    recorded under ANOTHER catalog version (or that has none) is never
-    compared -- the floor is then the instance's start tier, so an untiered,
-    unknown or (unasked) tier-0 reviewer is not picked for it either."""
-    if stage["kind"] not in REVIEW_KINDS or not tiered(store, stage["job_id"]):
-        return None
-    rows = _run_allocations(store, stage["job_id"], PRODUCER_KINDS)
-    if not rows:
-        return None
-    held = attempt_record(store, rows[-1]["assignment_id"])
-    scale = facts(store)
-    if frozen_catalog(store) and held is not None and not current(store, held):
-        return scale["start_tier"], {"recorded": version_of(held), "scale": scale["version"]}
-    tier = _allocation_tier(store, rows[-1])
-    if tier is None and frozen_catalog(store):
-        return scale["start_tier"], {"recorded": None, "scale": scale["version"]}
-    return (tier, None) if tier is not None else None
-
-
-def narrow(store, stage, eligible, *, fresh=False):
-    """`(eligible, tiering)`: the candidates SCH-3c leaves and what decided it.
-
-    Implementation: a first assignment or a re-tiering narrows to the chosen
-    tier (`rebind` when re-tiering); a bound worker otherwise keeps the role
-    (stickiness), whatever its tier. Review: candidates of at least the floor;
-    a bound reviewer below it is re-picked (`rebind`). `tiering` is None when
-    tiers do not apply to this stage. `fresh` (review r3): the candidates a
-    NEW choice may take, the role's current binding set aside -- what a
-    reassignment's target must be among.
-    """
-    from .scheduler import role_assignment
-    pool = _pool(store)
-    binding = None if fresh else role_assignment(store, stage["job_id"], stage["kind"])
-    held = lambda rows: binding is not None and any(
-        all(w[key] == binding[key] for key in ("worker_id", "participant", "canonical_principal")) for w in rows)
-    if stage["kind"] in PRODUCER_KINDS:
-        plan = implementation_plan(store, stage, eligible, pool)
-        if plan is None:
-            return eligible, None
-        plan["catalog"] = facts(store)
-        if plan.get("compat"):
-            return eligible, dict(plan, sticky=binding is not None, rebind=False)
-        # 05Q (review r2): a bound worker stays (stickiness) only while it
-        # could be picked at all: in a generation that froze its catalog, an
-        # untiered worker, or a tier-0 one for a Run whose tier is not 0, is
-        # re-picked like any other.
-        bound = worker_tier(pool.get(binding["worker_id"])) if binding is not None else None
-        pickable = not frozen_catalog(store) or (bound is not None and (bound != 0 or plan["tier"] == 0))
-        # 06K review r2: and never above the Run's authorized tier (owner ruling
-        # 2026-12-17: tiers above it only by nomination). A binding inherited from
-        # a build that escalated or took a higher tier is dropped here, on every
-        # reservation, and the role is re-picked at the authorized tier (or waits).
-        pickable = pickable and (bound is None or plan["tier"] is None or bound <= plan["tier"])
-        if binding is not None and not plan["retier"] and pickable:
-            return eligible, dict(plan, sticky=True, rebind=False)
-        return [w for w in eligible if w["worker_id"] in plan["allowed"]], dict(plan, sticky=False, rebind=binding is not None)
-    floored = review_floor(store, stage)
-    if floored is None:
-        # Review r3: the review of a Run whose producer phase was untiered
-        # (`attempt.untiered`) decides for ITS OWN eligible workers: with no
-        # catalogued reviewer tier selection is not applied to it either
-        # (journalled); with one, it is a fresh tier choice at the instance's
-        # start tier, so an untiered Haiku, an unknown worker or an unasked
-        # tier 0 is never picked on the strength of the producer's phase.
-        if (stage["kind"] not in REVIEW_KINDS or not eligible or not frozen_catalog(store)
-                or tiered(store, stage["job_id"]) or not compat_records(store, stage["job_id"])):
-            return eligible, None
-        if not _catalogued(pool, eligible):
-            return eligible, dict(_compat(pool, eligible), catalog=facts(store), rebind=False)
-        scale = facts(store)
-        floored = scale["start_tier"], {"recorded": None, "scale": scale["version"]}
-    floor, other_scale = floored
-    # 05Q: tier 0 is a tier; an untiered reviewer meets no floor.
-    narrowed = [w for w in eligible if (worker_tier(pool.get(w["worker_id"])) is not None
-                                        and worker_tier(pool.get(w["worker_id"])) >= floor)]
-    return narrowed, {"floor": floor, "rebind": held(eligible) and not held(narrowed), "catalog": facts(store),
-                      **({"other_scale": other_scale} if other_scale else {}),
-                      "present": sorted({t for t in (worker_tier(pool.get(w["worker_id"])) for w in eligible) if t is not None})}
+def eligibility_context(store, stage):
+    """084L (owner round 4): what `scheduler.eligible` reads of a Run from its Job store beside its records and pins:
+    the tier map its generation froze, its default tier, the providers already produced, its provider diversity
+    (`scheduler.run_diversity`), and the participant a pending answer review of STAGE is addressed to (02J)."""
+    from .native_handoffs import pending_answer_destination
+    from .scheduler import run_diversity
+    return {"tier_map": tier_map(store), "default": start_of(store, stage.get("work_id"), stage["job_id"]),
+            "produced": _produced(store, stage["job_id"]), "diversity": run_diversity(store, stage["job_id"]),
+            "addressed": pending_answer_destination(store, stage)}
 
 
 def fresh_choice(store, stage, eligible):
-    """05Q (review r3): the worker ids, among this stage's hard-eligible
-    workers, that the NEXT RESERVATION WOULD KEEP if the role were bound to
-    them: what recovery may recommend and a reassignment may bind. An
-    untiered or unknown worker, the reserved tier 0 for a Run whose tier is
-    not 0, a worker off the tier a re-tiering reservation will choose (r4)
-    and a reviewer below the floor are re-picked by the reservation, so
-    they are not offered. None: tiers do not apply (any may)."""
-    if stage["kind"] in PRODUCER_KINDS:
-        pool = _pool(store)
-        plan = implementation_plan(store, stage, eligible, pool)
-        if plan is None or not frozen_catalog(store):
-            return None
-        if plan.get("compat"):
-            return set(plan["allowed"])
-        if plan["chosen"] is None:
-            return set()
-        if plan["retier"]:
-            # Review r4: the next reservation RE-TIERS (a restart on a new
-            # scale, a design tier, entering tiering): it
-            # narrows to `allowed` and rebinds whatever the role holds, so
-            # only a worker of the tier it will choose is kept.
-            return set(plan["allowed"])
-        tiers = {w["worker_id"]: worker_tier(pool.get(w["worker_id"])) for w in eligible}
-        return {worker_id for worker_id, tier in tiers.items()
-                if tier is not None and (tier != 0 or plan["tier"] == 0) and tier <= plan["tier"]}
+    """05Q (review r3), 084T: the worker ids, among this stage's hard-eligible workers, that the next reservation
+    would keep if the slot were bound to them -- each in a feasible binding set with the Run's other bindings: what
+    recovery may recommend and a reassignment may bind. None: an operation, which no binding set selects (any may)."""
     narrowed, tiering = narrow(store, stage, eligible, fresh=True)
     return None if tiering is None else {w["worker_id"] for w in narrowed}
 
 
+def _tiered(store, stage):
+    """084L4 (review r2 EDGE): whether a tier map's remedies apply to STAGE's Run -- a generation that froze one, or a
+    Run asking what only a tier map applies (`unmapped_request`); otherwise only an independent worker helps."""
+    return tier_map(store) is not None or unmapped_request(store, stage) is not None
+
+
 def no_choice_fix(store, stage, scale):
-    """What ends "no worker of this role qualifies" for a reassignment: the
-    restart a Run waiting for its refreshed pool needs (review r4 (a)),
-    else the overlay commands."""
+    """What ends "no worker of this slot qualifies" for a reassignment: the restart a Run waiting for its refreshed
+    pool needs (review r4 (a)), else the tier map and pool commands."""
     waiting = awaited(store, stage.get("work_id"))
     if waiting is not None:
         return (f"the owner's --tier {waiting['tier']} waits for pool generation {waiting['awaits_generation']}; "
                 f"{restart(scale.get('instance'))} so its next start activates it, then reassign")
-    return untiered_fix(scale)
+    return untiered_fix(scale, mapped=_tiered(store, stage))
 
 
 def restart(selector):
     """07Z: restarting the stack of the instance `selector` names, as its installed commands (never a `just` line)."""
-    lacking = "this pool generation froze no instance path"
-    return ("restart the stack (" + _catalog().instance_line(["instance", "stop"], selector, lacking=lacking) + ", then "
-            + _catalog().instance_line(["instance", "start"], selector, lacking=lacking) + ")")
+    stop, start = (_catalog().instance_line(words, selector, lacking=_LACKING) for _label, words, _text in _RESTART)
+    return "restart the stack (" + stop + ", then " + start + ")"
 
 
-def untiered_fix(scale):
-    """The overlay commands that end "tier selection not applied"."""
-    model_catalog = _catalog()
-    selector, lacking = scale.get("instance"), "this pool generation froze no instance path"
-    overlay = model_catalog.overlay_place(overlay=scale.get("overlay"))
-    return (f"run {model_catalog.instance_line(['pool', 'check'], selector, lacking=lacking)}, which prints the overlay "
-            f"entry for each worker whose model the catalog does not know; add those entries to {overlay}; then run "
-            f"{model_catalog.instance_line(['pool', 'refresh'], selector, lacking=lacking)} and restart the stack")
+def untiered_fix(scale, mapped=True):
+    """084T: what makes a stage runnable that no binding set can run: a tier map entry (the read-only `pool set-tier`
+    prints the map and the command that sets one, runnable as printed) or a worker, then a fresh pool generation.
+    Not MAPPED (084L4: the generation froze no tier map, so only independence decides): an independent worker.
+    The same remedies as data: `untiered_exits`."""
+    selector = scale.get("instance")
+    if not mapped:
+        return f"add an independent worker (pool add-worker); then {restart(selector)}"
+    return (f"map the tier for a provider ({_catalog().instance_line(_SET_TIER_WORDS, selector, lacking=_LACKING)} "
+            f"prints the tier map and the command that sets an entry), or add a worker of a provider that maps it "
+            f"(pool add-worker); then {restart(selector)}")
+
+
+_SET_TIER_WORDS = ["pool", "set-tier"]
+_LACKING = "this pool generation froze no instance path"
+_RESTART = (("stop", ["instance", "stop"], "stop the stack"),
+            ("start", ["instance", "start"], "start it again: its next start activates a fresh pool generation"))
+
+
+def _instance_exit(label, words, text, selector):
+    """One exit running WORDS on the instance SELECTOR names (`exits.exit`), or saying why no command can be given."""
+    from .. import command_line, exits
+    if not selector:
+        return exits.exit(label, None, text + " (no complete command can be printed: " + _LACKING + ")")
+    return exits.exit(label, command_line.argv([*words, "--instance", selector]), text)
+
+
+def restart_exits(selector):
+    """R144 (review r1 #9): `restart`'s two installed commands as exits."""
+    return [_instance_exit(label, words, text, selector) for label, words, text in _RESTART]
+
+
+def untiered_exits(scale, mapped=True):
+    """R144 (review r1 #9): `untiered_fix`'s remedies as exits (`baton_v12.exits`): the read-only `pool set-tier` that
+    prints the tier map and the command setting an entry, or a worker (no command: its model, level, account and id
+    are the owner's choice), then the restart. Not MAPPED: the independent worker and the restart."""
+    from .. import exits
+    selector = scale.get("instance")
+    if not mapped:
+        return [exits.exit("add-worker", None, "add an independent worker (pool add-worker)"), *restart_exits(selector)]
+    return [_instance_exit("set-tier", _SET_TIER_WORDS, "print the tier map and the command that sets an entry for "
+                                                        "the tier", selector),
+            exits.exit("add-worker", None, "or add a worker of a provider that maps the tier (pool add-worker)"),
+            *restart_exits(selector)]
+
+
+def no_choice_exits(store, stage, scale):
+    """`no_choice_fix`'s commands as exits: the restart a Run waiting for its refreshed pool needs, else
+    `untiered_exits`."""
+    if awaited(store, stage.get("work_id")) is not None:
+        return restart_exits(scale.get("instance"))
+    return untiered_exits(scale, mapped=_tiered(store, stage))
+
+
+def empty_exits(tiering):
+    """R144 (review r2 #9): the commands `empty_cause`'s advice names, as exits a DECISION carries (`_decision`):
+    the restart (and the refresh first, should start refuse) a Run waiting for its refreshed pool needs, else
+    `untiered_exits`."""
+    frozen = tiering.get("catalog") or {}
+    if tiering.get("awaits") is not None:
+        return [*restart_exits(frozen.get("instance")),
+                _instance_exit("refresh", ["pool", "refresh"], "if start refuses a configuration that has moved on, "
+                                                               "re-derive the pool first", frozen.get("instance"))]
+    return untiered_exits(frozen, mapped=not tiering.get("unbound"))
 
 
 def empty_cause(stage, tiering, lane, profiles):
-    """05B's DECISION cause and advice when no reviewer meets the floor, or
-    (05Q, 06K) no implementation worker is at the Run's tier, or
-    every eligible worker's model@level is untiered. Each fix is a runnable
-    command for this instance (its frozen paths), or says none exists."""
-    frozen = tiering.get("catalog") or {}
-    lacking = "this pool generation froze no instance path"
-    overlay = _catalog().overlay_place(overlay=frozen.get("overlay"))
-    refresh = _catalog().instance_line(["pool", "refresh"], frozen.get("instance"), lacking=lacking)
+    """05B's DECISION cause and advice when no binding set can run the Run (084T), or a Run waits for the pool
+    generation its owner tier was recorded for. Prose only: its commands are `empty_exits`."""
     if tiering.get("awaits") is not None:
         held = tiering["awaits"]
         return (f"the owner's --tier {held['tier']} ({held['origin']}) was recorded for pool generation "
                 f"{held['awaits_generation']}, the refreshed pool of model catalog v{version_of(held)}, and this store's "
                 f"active pool generation is {held['active_generation']}; no worker is reserved on the stale pool, so the "
                 f"tier is neither applied on the old scale nor dropped",
-                f"{restart(frozen.get('instance'))}: its next start "
-                f"activates pool generation {held['awaits_generation']} and this Run is admitted at tier {held['tier']} "
-                f"(if start refuses a configuration that has moved on, run {refresh} first); or cancel")
-    if tiering.get("untiered") is not None:
-        import json
-        # 06D: a worker naming no level (model@unknown) is placed by no entry;
-        # it is composed again with its level, which pool check prints.
-        unleveled = [one[0] for one in tiering["untiered"] if one[0].endswith("@unknown")]
-        pairs = ", ".join(one[0] for one in tiering["untiered"])
-        entries = ", ".join(json.dumps({"pattern": model, "vendor": vendor, "family": family,
-                                        "tier": frozen.get("start_tier", DEFAULT_TIER), "fitted_for": []})
-                            for model, vendor, family in tiering["untiered"] if model not in unleveled)
-        check = _catalog().instance_line(["pool", "check"], frozen.get("instance"), lacking=lacking)
-        unknown = tiering.get("unknown") or []
-        cause = (f"no {lane} worker carrying its frozen profile ({profiles}) has a cost tier, and an untiered or unknown "
-                 f"worker is never picked"
-                 + (f": the model catalog places {pairs} at no tier" if pairs else "")
-                 + (("; " if pairs else ": ") + "the catalog does not know the model of worker"
-                    + ("s " if len(unknown) > 1 else " ") + ", ".join(unknown) if unknown else ""))
-        fixes = []
-        if unleveled:
-            fixes.append(f"run {check}, which prints the command composing each of {', '.join(unleveled)} again with its "
-                         f"--reasoning-level")
-        if entries:
-            fixes.append(f"place each pair at the tier you choose in {overlay} (create it if absent, with \"schema\": "
-                         f"\"{_catalog().SCHEMA}\"): add {entries} to its \"models\", then run {refresh}")
-        if unknown:
-            fixes.append(f"run {check}, which prints the overlay entry that gives each unknown model its identity and "
-                         f"tier, add those to {overlay}, then run {refresh}")
-        return cause, "; or ".join(fixes) + "; or cancel"
-    if "floor" not in tiering:
-        start = tiering["start_floor"]
-        known = tiering.get("known") or []
-        present = ", ".join(str(one) for one in known) or "none known"
-        higher = [one for one in known if one > start]
-        nearest = max([one for one in known if one < start] or higher or [start])
-        return (f"the Run's cost tier is {start} and no {lane} worker carrying its frozen profile ({profiles}) is of "
-                f"tier {start} (tiers present: {present}); a higher tier is used only when the owner nominates it, a "
-                f"lower one only when asked",
-                f"add a {lane} worker whose --model and --reasoning-level the model catalog places at tier {start}"
-                + (f"; or nominate tier {min(higher)}: cancel this Run, then re-run the Job at that tier" if higher else "")
-                + f"; or set \"start_tier\": {nearest} in {overlay} and run {refresh}; or cancel")
-    floor = tiering["floor"]
-    present = ", ".join(str(one) for one in tiering.get("present") or []) or "none known"
-    other = tiering.get("other_scale")
-    said = (f"the reviewed attempt ran at cost tier {floor}" if not other else
-            (f"the reviewed attempt's tier was recorded under model catalog v{other['recorded']}, which is not compared "
-             f"with v{other['scale']} tiers" if other.get("recorded") is not None else "the reviewed attempt has no cost tier")
-            + f", so its review starts at the instance's start tier {floor}")
-    return (said + f" and no {lane} worker carrying its frozen profile "
-            f"({profiles}) is of tier {floor} or higher (tiers present: {present}); an untiered worker is never picked",
-            f"add a {lane} worker whose --model and --reasoning-level the model catalog places at tier {floor} or "
-            f"higher, or cancel")
+                f"restart the stack (the commands below): its next start activates pool generation "
+                f"{held['awaits_generation']} and this Run is admitted at tier {held['tier']} (if start refuses a "
+                f"configuration that has moved on, refresh the pool first); or cancel")
+    if tiering.get("unbound"):
+        return (f"no binding set of the active pool can run every stage of this Run ({tiering['infeasible']})",
+                UNBOUND_ADVICE)
+    if not tiering.get("map"):
+        return (f"this Run's template names what only a tier map applies ({tiering['infeasible']})", UNTIERED_ADVICE)
+    return (f"no binding set of the active pool and its tier map can run every stage of this Run ({tiering['infeasible']})",
+            UNTIERED_ADVICE)
+
+
+# 084L4: `empty_cause`'s advice when, without a tier map, no worker pairing is independent: another worker.
+UNBOUND_ADVICE = ("add an independent worker (pool add-worker); then restart the stack (the commands below); or cancel")
+
+
+# R144 (review r2 #9): `empty_cause`'s untiered advice, prose only: its commands travel as the DECISION's exits.
+UNTIERED_ADVICE = ("map the tier for a provider (the read-only pool set-tier prints the tier map and the command that "
+                   "sets an entry), or add a worker of a provider that maps it (pool add-worker); then restart the "
+                   "stack (the commands below); or cancel")
 
 
 def journal(store, connection, stage, selected, tiering, *, rebound=False):
-    """Inside the reservation: the Run records this attempt applies, then the
-    attempt's own tier and why."""
-    if tiering is None:
+    """Inside the reservation: the Run's default tier on its first tiered reservation, the binding set the first
+    dispatch binds whole (the other slots it leaves unbound), and the attempt's tier and selection."""
+    if tiering is None or not tiering.get("map"):
         return
+    from . import model_catalog
+    from .scheduler import bind_slot
     job_id = stage["job_id"]
     version = facts(store)["version"]
-    if tiering.get("compat"):
-        result = {"schema": SCHEMA, "kind": KIND_COMPAT, "job_id": job_id, "work_id": stage.get("work_id"),
-                  "stage_id": stage["stage_id"], "stage_kind": stage["kind"], "attempt_id": stage["attempt_id"],
-                  "worker_id": selected["worker_id"], "unknown": tiering["unknown"], "catalog_version": version,
-                  "basis": "no eligible worker of this phase runs a model the catalog knows",
-                  "recorded_at": store._now()}
-        store.journal_within(connection, f"{KIND_COMPAT}:{stage['attempt_id']}", KIND_COMPAT,
-                             job_signature(KIND_COMPAT, {"attempt_id": stage["attempt_id"],
-                                                         "worker_id": selected["worker_id"]}), result)
-        return
-    if stage["kind"] in PRODUCER_KINDS:
-        sequence = len(run_records(store, job_id))
-        for entry in tiering["pending"]:
-            sequence += 1
-            result = {"schema": SCHEMA, "kind": KIND_RUN, "job_id": job_id, "work_id": stage.get("work_id"),
-                      "sequence": sequence, "tier": entry["tier"], "reason": entry["reason"], "detail": entry["detail"],
-                      "stage_id": stage["stage_id"], "since_episode": stage["episode"],
-                      "attempt_id": stage["attempt_id"], "catalog_version": version, "recorded_at": store._now()}
-            store.journal_within(connection, f"{KIND_RUN}:{job_id}:{sequence}", KIND_RUN,
-                                 job_signature(KIND_RUN, {"job_id": job_id, "sequence": sequence, "tier": entry["tier"],
-                                                          "reason": entry["reason"], "attempt_id": stage["attempt_id"]}),
-                                 result)
-        reason = "sticky" if tiering.get("sticky") else tiering["reason"]
-        extra = {"run_tier": tiering["tier"]}
-    else:
-        reason = "re-picked" if rebound else "review-floor"
-        extra = {"floor": tiering["floor"], **({"floor_basis": "start-tier"} if tiering.get("other_scale") else {})}
-    worker = _pool(store).get(selected["worker_id"]) or {}
-    tier = worker_tier(worker)
-    # 05Q: the attempt's frozen model@level, whether the level was configured
-    # or is the provider's default (requested, not confirmed by the provider),
-    # and the tier scale its tier means something on.
-    level = worker.get("reasoning_level") or {}
-    result = {"schema": SCHEMA, "kind": KIND_ATTEMPT, "job_id": job_id, "stage_id": stage["stage_id"],
-              "stage_kind": stage["kind"], "attempt_id": stage["attempt_id"], "worker_id": selected["worker_id"],
-              "tier": tier, "reason": reason, "rebound": bool(rebound), **extra,
-              "catalog_version": version, "model": (worker.get("identity") or {}).get("model"),
-              "level_basis": level.get("basis"), "recorded_at": store._now()}
+    now = store._now()
+    if not [one for one in authorized(run_records(store, job_id)) if version_of(one) == version]:
+        sequence = len(run_records(store, job_id)) + 1
+        default = tiering["default"]
+        result = {"schema": SCHEMA, "kind": KIND_RUN, "job_id": job_id, "work_id": stage.get("work_id"),
+                  "sequence": sequence, "tier": default["tier"], "reason": default["reason"], "detail": default["detail"],
+                  "stage_id": stage["stage_id"], "since_episode": stage["episode"], "attempt_id": stage["attempt_id"],
+                  "catalog_version": version, "recorded_at": now}
+        store.journal_within(connection, f"{KIND_RUN}:{job_id}:{sequence}", KIND_RUN,
+                             job_signature(KIND_RUN, {"job_id": job_id, "sequence": sequence, "tier": default["tier"],
+                                                      "reason": default["reason"], "attempt_id": stage["attempt_id"]}),
+                             result)
+    chosen = tiering["sets"][selected["worker_id"]]
+    rows = {row["worker_id"]: row for row in _workers(store)}
+    added = {key: worker_id for key, worker_id in chosen.items()
+             if key != tiering["slot"] and tiering["bound"].get(key) != worker_id}
+    for key, worker_id in sorted(added.items()):
+        bind_slot(connection, job_id, key, rows[worker_id], now)
+    if added or not tiering["bound"] or rebound:
+        result = {"schema": SCHEMA, "kind": KIND_SET, "job_id": job_id, "attempt_id": stage["attempt_id"],
+                  "set": dict(sorted(chosen.items())), "catalog_version": version, "recorded_at": now}
+        store.journal_within(connection, f"{KIND_SET}:{stage['attempt_id']}", KIND_SET,
+                             job_signature(KIND_SET, {"attempt_id": stage["attempt_id"], "set": result["set"]}), result)
+    selection = model_catalog.tier_selection(tier_map(store), rows[selected["worker_id"]].get("provider"), tiering["tier"])
+    _journal_attempt(store, connection, stage, selected["worker_id"], selection, tiering["slot"],
+                     "re-picked" if rebound else tiering["reason"], tiering["default"]["tier"], rebound=rebound)
+
+
+def _journal_attempt(store, connection, stage, worker_id, selection, held_slot, reason, run_tier, *, rebound=False):
+    """THE ATTEMPT'S TIER AND SELECTION (`attempt.cost-tier`), what its assignment context delivers."""
+    result = {"schema": SCHEMA, "kind": KIND_ATTEMPT, "job_id": stage["job_id"], "stage_id": stage["stage_id"],
+              "stage_kind": stage["kind"], "attempt_id": stage["attempt_id"], "worker_id": worker_id,
+              "tier": selection["tier"], "reason": reason, "rebound": bool(rebound), "slot": held_slot,
+              "run_tier": run_tier, "catalog_version": facts(store)["version"],
+              "model": selection["requested_model"] + "@" + selection["reasoning_level"], "selection": selection,
+              "recorded_at": store._now()}
     store.journal_within(connection, f"{KIND_ATTEMPT}:{stage['attempt_id']}", KIND_ATTEMPT,
-                         job_signature(KIND_ATTEMPT, {"attempt_id": stage["attempt_id"], "worker_id": selected["worker_id"],
-                                                      "tier": tier, "reason": reason}),
+                         job_signature(KIND_ATTEMPT, {"attempt_id": stage["attempt_id"], "worker_id": worker_id,
+                                                      "tier": selection["tier"], "reason": reason}),
                          result)
+
+
+def answer_candidates(store, stage, eligible):
+    """Review r2 C-b: `(eligible, cause)` for an ADDRESSED ANSWER REVIEW, which is not chosen by a binding set but
+    still runs only what the Run may run: without a tier map, nothing when the Run asks for what only a map applies
+    (`unmapped_request`); with one, the addressed workers of the stage's named provider (if any) whose provider has a
+    map entry at the stage's tier (`answer_cause`). CAUSE says why none remains (the scheduler's DECISION, before any
+    reservation)."""
+    from .scheduler import stage_record
+    held_map = tier_map(store)
+    if held_map is None:
+        cause = unmapped_request(store, stage)
+        return (eligible, None) if cause is None else ([], cause)
+    record = stage_record(store, stage)
+    default = start_of(store, stage.get("work_id"), stage["job_id"])
+    tier = stage_tier(record, default)[0]
+    providers = {row["worker_id"]: row.get("provider") for row in _workers(store)}
+    kept = [w for w in eligible if answer_cause(record, providers.get(w["worker_id"]), held_map, default) is None]
+    if kept or not eligible:
+        return kept, None
+    named = sorted({str(providers.get(w["worker_id"])) for w in eligible})
+    return [], (f"its addressed worker runs {', '.join(named)}, and "
+                + (f"stage {record['key']} names provider {record['provider']}" if record.get("provider")
+                   and record["provider"] not in named else f"no tier map entry serves tier {tier} for it"))
+
+
+def answer_cause(record, provider, held_map, default):
+    """084L (review r4 item 7): THE ANSWER RULE for one worker running PROVIDER, addressed to answer the review whose
+    frozen record is RECORD -- None when it may (`answer_candidates`, `scheduler.eligible`), else why not: the stage's
+    named provider and an entry for the provider at the stage's tier (DEFAULT, the Job's default tier) in the tier
+    map HELD_MAP; nothing without a map (`answer_candidates` refuses what only a map applies). Pure."""
+    from . import model_catalog
+    if held_map is None:
+        return None
+    if record.get("provider") and provider != record["provider"]:
+        return f"stage {record['key']} names provider {record['provider']}, and its addressed worker runs {provider}"
+    tier = stage_tier(record, default)[0]
+    if model_catalog.tier_entry(held_map, provider, tier) is None:
+        return f"its addressed worker runs {provider}, and no tier map entry serves tier {tier} for it"
+    return None
+
+
+def journal_answer(store, connection, stage, selected):
+    """Review r1 C-b: AN ADDRESSED ANSWER REVIEW is not chosen and binds nothing, but runs the map's selection for
+    its worker's provider at its stage's tier like any assignment; refused (rolling the reservation back) when the
+    map has no such entry. Nothing without a tier map."""
+    held_map = tier_map(store)
+    if held_map is None:
+        return
+    from . import model_catalog
+    from .scheduler import stage_record
+    record = stage_record(store, stage)
+    default = start_of(store, stage.get("work_id"), stage["job_id"])
+    tier, reason = stage_tier(record, default)
+    provider = {row["worker_id"]: row for row in _workers(store)}[selected["worker_id"]].get("provider")
+    selection = model_catalog.tier_selection(held_map, provider, tier)
+    if selection is None:
+        frozen = facts(store)
+        from .. import exits
+        raise exits.refusal("refused", "precondition", (
+            f"stage {stage['stage_id']} answers a request addressed to {selected['participant']}, whose worker "
+            f"{selected['worker_id']} runs provider {provider}, and no tier map entry serves tier {tier} for it; "
+            f"{untiered_fix(frozen)}"), untiered_exits(frozen))
+    _journal_attempt(store, connection, stage, selected["worker_id"], selection, slot(record), reason, default["tier"])
+
+
+def model_change(store, attempt_id, earlier):
+    """Review r1 C-d (proposal 2.6): why this attempt may not resume the stage's earlier context -- its provider,
+    model or level differs from the latest earlier attempt's (a selection against the worker's own composed one
+    counts as a change) -- or None."""
+    if not earlier:
+        return None
+    pick = lambda one: None if one is None else (one["provider"], one["requested_model"], one["reasoning_level"])
+    now, before = pick(assigned_selection(store, attempt_id)), pick(assigned_selection(store, earlier[-1]))
+    if now == before:
+        return None
+    said = lambda one: "the worker's own selection" if one is None else f"{one[0]} {one[1]}@{one[2]}"
+    return f"the assignment's model changed ({said(before)} -> {said(now)}), so its context starts fresh"
+
+
+def assigned_selection(store, assignment_id):
+    """084T: the selection the attempt runs -- provider, tier, `requested_model`, `reasoning_level` and
+    `reported_identity`, from the frozen tier map at its reservation -- or None when no selection was applied (the
+    worker runs its own composed selection)."""
+    held = attempt_record(store, assignment_id) if store is not None else None
+    return dict(held["selection"]) if type((held or {}).get("selection")) is dict else None
 
 
 def attempt_record(store, assignment_id):
@@ -956,7 +1142,7 @@ def attempt_view(store, assignment_id):
 
 def _live_implementation(store, job_id):
     from . import episodes
-    stage = episodes._stored_pair(store, job_id)["implementation"]
+    stage = episodes._stored_pair(store, job_id)[stage_roles.PAIR_SLOTS[0]]
     return stage, episodes.live_of(store, stage["stage_id"])
 
 
@@ -988,7 +1174,7 @@ def note_verdict(store, custody, *, job_id, verdict_id):
     earlier = [one for one in _records(store, KIND_ROUND, job_id) if version_of(one) == version]
     previous = earlier[-1]["findings_digest"] if earlier else None
     repeats = digest is not None and digest == previous
-    return _journal(store, identity, KIND_ROUND, {"job_id": job_id, "verdict_id": verdict_id, "attempt_id": live["attempt_id"]},
+    return journal_once(store, identity, KIND_ROUND, {"job_id": job_id, "verdict_id": verdict_id, "attempt_id": live["attempt_id"]},
                     {"schema": SCHEMA, "kind": KIND_ROUND, "job_id": job_id, "verdict_id": verdict_id,
                      "attempt_id": live["attempt_id"], "findings_digest": digest, "repeats": repeats,
                      "catalog_version": version, "recorded_at": store._now()})
@@ -1026,7 +1212,7 @@ def summary(store, job_id, work_id=None):
         if version_of(one) != version:
             break
         segment.insert(0, one)
-    rows = _run_allocations(store, job_id, ("implementation",))
+    rows = _run_allocations(store, job_id, (_delivering_key(store, job_id),))
     held = attempt_record(store, rows[-1]["assignment_id"]) if rows else None
     model = (held or {}).get("model")
     if rows and not model:
@@ -1059,40 +1245,14 @@ def nomination_exits(store, *, job_id, work_id, tier, why):
              "text": f"then, once the Run has ended, re-run the Job at cost tier {tier} with this command"}]
 
 
-def missing_tier_exits(store, stage, tiering, lane):
-    """06K review r2: the SEPARATE exits of a Run holding because no worker of
-    its tier exists -- never one chained shell action. Either add a worker of
-    that tier (no command is printed: which model, level, account and worker
-    id is the owner's choice), or cancel this Run and re-run the Job at the
-    nearest higher tier present (the owner's nomination; two complete
-    commands, run in order), or -- no higher tier placed -- cancel it."""
-    from . import worker_lock
-    start = tiering["start_floor"]
-    higher = [one for one in tiering.get("known") or () if one > start]
-    add = {"label": "add-worker", "command": None,
-           "text": f"add a {lane} worker whose --model and --reasoning-level the model catalog places at tier {start} "
-                   f"(pool add-worker); the Run is then admitted at tier {start}. No command is printed: which model, "
-                   f"level, account and worker id is the owner's choice"}
-    if higher:
-        return [add] + [dict(one, text="or " + one["text"] if one["label"] in ("cancel", "nominate") else one["text"])
-                        for one in nomination_exits(store, job_id=stage["job_id"], work_id=stage.get("work_id"),
-                                                    tier=min(higher), why=f"no {lane} worker at cost tier {start}; the "
-                                                                          f"owner nominates tier {min(higher)}")]
-    why = f"no {lane} worker at cost tier {start}"
-    leave = worker_lock.leave(worker_lock.selector_of(store), job=stage.get("work_id"), run=stage["job_id"], reason=why,
-                              request=worker_lock.request_id("06K", stage["job_id"]))
-    return [add, {"label": "cancel", "command": leave["cancel"] if leave else None,
-                  "text": "or cancel this Run" + (" with this command" if leave else f" ({worker_lock.NO_SELECTOR})")}]
-
-
 def _nomination(store, job_id, work_id, last):
     """Owner ruling 2026-12-17: the Run's trailing no-progress rounds and,
     when there are any and the catalog places a higher tier, the owner's
     exits that nominate it. Nothing here moves the tier. Tiers are compared
     on one scale: a Run whose tier was recorded under another catalog
     version restarts at the start tier, so that is what is compared."""
-    stage = next((dict(row) for row in read_rows(store._connection, "stages", equal=(("job_id", job_id),))
-                  if row["kind"] == "implementation"), None)
+    stage = next((dict(row) for row in read_rows(store._connection, "stages", equal=(("job_id", job_id),
+                                                                                  ("kind", _delivering_key(store, job_id))))), None)
     if stage is None:
         return {}
     since = last["since_episode"] if last.get("stage_id") == stage["stage_id"] else 1
@@ -1112,12 +1272,6 @@ def attempt_text(record):
     """One attempt's tier as the detail views say it."""
     if not record:
         return None
-    why = {"start": "the Run's starting tier", "owner": "the owner's --tier", "design": "the approved design's tier",
-           "sticky": "the bound worker's tier", "review-floor": "at least the reviewed attempt's tier",
-           "re-picked": "re-picked: the bound reviewer was below the reviewed attempt's tier"}.get(record.get("reason"), record.get("reason"))
+    why = {"start": "the instance's start tier", "owner": "the owner's --tier", "stage": "the stage's own tier",
+           "re-picked": "re-picked: the bound worker could no longer run it"}.get(record.get("reason"), record.get("reason"))
     return f"Cost tier {record.get('tier')} ({why})"
-
-
-def message_unknown_tier(worker_id, model):
-    return (f"worker {name_value(worker_id)} runs model {name_value(model)}, which has no cost tier in the model catalog, "
-            f"so the tier choice never picks it")

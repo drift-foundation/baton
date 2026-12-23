@@ -17,9 +17,16 @@ then records every new Job in one Authority transaction (`Authority.load_works`)
 A Job already present with the same content is left unchanged; one present
 with other content, or whose display ID another Job holds, refuses the load.
 08Y (owner ruling 2026-12-21, superseding 06C's "archive visibility not
-carried"): an archived closed Job carries `archived_at`, read from the Job
+carried"): an archived Job carries `archived_at`, read from the Job
 store's archive journal (`job_archive.states`, the read the status projection
-uses); the load records it through the archive owner and mirrors it.
+uses); the load records it through the archive owner and mirrors it. 093
+(owner 2026-12-22): open or closed alike; an archived open Job with a recorded
+integration is carried closed satisfying on it (`job_archive.integration_closure`).
+084S (owner 2026-12-21, no default template): each Job carries its `template` (`job_template`: its latest Run's in
+the Authority's Run selection, MANUAL's `research.TEMPLATE` included, else the one a load recorded on it; null for a
+Job that never had a Run). `job load` refuses an entry without the member or with null (naming every such Job and
+the member to set), records design-code/1 as design-code/2, refuses a template the destination neither carries nor
+has installed (naming `template add`), and records it on the Job in the Job store's journal (`job.template`).
 The schema is v12/docs/job-export.schema.json, described in v12/docs/JOB-EXPORT.md (both ship in a release).
 """
 import hashlib
@@ -32,8 +39,8 @@ SCHEMA = 'baton.v12.job-export'
 EXPORT_VERSION = 1
 STATES = ('open', 'closed')
 # Every member of one exported Job, in the schema's order; nothing else is written or accepted.
-JOB_MEMBERS = ('job_id', 'display_id', 'title', 'objective', 'tier', 'fit', 'labels', 'tags', 'prerequisites',
-               'state', 'outcome', 'rationale', 'evidence', 'threads', 'messages')
+JOB_MEMBERS = ('job_id', 'display_id', 'title', 'objective', 'tier', 'fit', 'template', 'labels', 'tags',
+               'prerequisites', 'state', 'outcome', 'rationale', 'evidence', 'threads', 'messages')
 # 08Y: optional members, written only when they hold something; a file without them means what it meant before.
 OPTIONAL_JOB_MEMBERS = ('archived_at',)
 FILE_MEMBERS = ('schema', 'export_version', 'app_version', 'source_authority_uuid', 'exported_at', 'jobs')
@@ -45,9 +52,10 @@ LOAD_FLAGS = dict(input='--input', project='--project')
 # this release reads. Named by format, never by release number (07J: the version lives in VERSION alone).
 def source_formats():
     from baton_v12.authority import schema as authority_schema
-    from baton_v12.job_manager import schema as job_schema
+    from baton_v12.job_manager.store import EXPORT_READABLE
+    # Job 09C (084L DEP-3a): the Job store formats `_read_jobs` reads, the previous release's included.
     return ('Authority store schema ' + str(authority_schema.SCHEMA_VERSION) + ' and Job store schema '
-            + str(job_schema.SCHEMA_VERSION))
+            + ' or '.join(str(version) for version in EXPORT_READABLE))
 
 
 class LoadRefusal(command_errors.CommandRefusal):
@@ -59,6 +67,44 @@ def _refuse(message):
 
 
 # -- one Job, as exported -----------------------------------------------------
+
+# 084S: the Job store journal record of the template `job load` recorded on a Job (one per Job: a load never changes
+# an existing Job), read back by `job_template`.
+KIND_TEMPLATE = 'job.template'
+# Owner 2026-12-21: design-code/1 is retired; a loaded Job that used it continues as design-code/2.
+RETIRED_TEMPLATES = {'design-code/1': 'design-code/2'}
+
+
+def _template_record(work_id):
+    return KIND_TEMPLATE + ':' + work_id
+
+
+def run_template(store, run):
+    """084S: the template Run RUN was created under, as an operator types it (`implementation-review/4`,
+    `research.TEMPLATE` for a MANUAL Run), or None: its creation's (a retry's through its origin,
+    `stage_roles.origin_job`), else its retained request (a creation interrupted before it was recorded)."""
+    from baton_v12.job_manager import creation, creation_requests, request_acceptance, research, stage_roles, templates
+    if request_acceptance.is_manual_request(store, run):
+        return research.TEMPLATE
+    version = creation.template_version_of(store, stage_roles.origin_job(store, run) or run)
+    if version is None:
+        version = ((creation_requests.retained_request(store, run) or {}).get('request') or {}).get('template')
+    return None if version is None else templates.short_name(version)
+
+
+def job_template(authority, store, work_id):
+    """084S: THE JOB'S TEMPLATE: its latest Run's (the Authority's Run selection history, `job_runs`; a refused
+    reservation is no Run), else the one `job load` recorded on it (`job.template`); None for a Job that never had a
+    Run, which a load refuses until the file names one."""
+    from baton_v12.job_manager import cost_tier
+    if store is None:
+        return None
+    for entry in reversed(authority.job_runs(work_id)['history']):
+        held = run_template(store, entry['job_id'])
+        if held is not None:
+            return held
+    return (cost_tier.committed_result(store, _template_record(work_id)) or {}).get('template')
+
 
 def _closure(work):
     """(outcome, the owner's prose, carried evidence or None) of a closed Job (review C-c). Receipt and Run
@@ -80,22 +126,32 @@ def archives(store):
     return job_archive.states(store) if store is not None else {}
 
 
-def job_document(authority, store, work_id, archived):
+def job_document(authority, store, work_id, archived, repair=False):
     """One Job's carried fields, read through the Authority's read API and the
     Job store's tier, kind and creation readers (`store` None: an instance with no Job store).
-    `archived`: `archives(store)`, read once per command."""
-    from baton_v12.job_manager import cost_tier
+    `archived`: `archives(store)`, read once per command. `repair` (export only, 093): an ARCHIVED open Job with a
+    recorded integration (an earlier finish archived it open) is carried closed satisfying on it, as `job finish`
+    closes it; a load compares the destination's own Jobs as they are."""
+    from baton_v12.job_manager import cost_tier, job_archive
     work = authority.project_work(work_id)
     from baton_v12.job_manager import work_views
     text = work_views.job_text(authority, store, work_id)
     title, objective = text['title'], text['objective']
     said = authority.work_discussion(work_id)
+    receipt = archived.get(work_id)
+    integrated = (job_archive.integration_closure(store, work_id) if repair and work['status'] == 'open' and receipt
+                  and receipt['archived'] else None)
+    if integrated is not None:
+        # 093 (PushCoin D57): carried closed satisfying with the prose `job finish` closes it with; the acceptance line
+        # (source Run and candidate identities) is never carried.
+        work = dict(work, status='closed', outcome='satisfying', rationale=integrated['rationale'])
     closed = work['status'] != 'open'
     outcome, rationale, evidence = _closure(work) if closed else (None, None, None)
-    receipt = archived.get(work_id) if closed else None
+    # 093 (owner 2026-12-22, "we want to carry over archive"): the archive is carried whatever the close state.
     return dict(job_id=work_id, display_id=work['display_id'], title=title, objective=objective,
                 tier=(cost_tier.owner_tier(store, work_id) or {}).get('tier') if store is not None else None,
                 fit=cost_tier.fit_of(store, work_id) if store is not None else None,
+                template=job_template(authority, store, work_id),
                 labels=list(work['labels']),
                 tags=[dict(key=tag['key'], value=tag['value']) for tag in authority.work_tags(work_id)['tags']],
                 prerequisites=[edge['requires'] for edge in authority.prerequisites(work_id)['edges'] if not edge['removal']],
@@ -110,6 +166,22 @@ def job_document(authority, store, work_id, archived):
 
 # The placeholder the export's next step names for the fresh instance's directory.
 NEW_INSTANCE_DIR = 'NEW_INSTANCE_DIR'
+# 084L2: the words its next step's request id leaves to fill; both blanks of `load_argv`.
+NEW_UUID = 'NEW_UUID'
+LOAD_FILL = (NEW_INSTANCE_DIR, NEW_UUID)
+
+
+def _load(target):
+    """Review r3 K, 084L2: THE ONE `job load` of an exported file TARGET: the FRESH instance's places (its own installed
+    command, `instance.own_argv`) and the words, its directory and request id left blank (`LOAD_FILL`)."""
+    from tools import instance
+    return instance.layout(NEW_INSTANCE_DIR), ['job', 'load', '--input', target, '--request-id', NEW_UUID]
+
+
+def load_argv(target):
+    """`_load` as an argv: the converter's refusal carries it as an exit; the export's next step prints the same."""
+    from tools import instance
+    return instance.own_argv(*_load(target))
 
 
 def _installed(words):
@@ -138,11 +210,12 @@ def _read_jobs(selector, path):
     not verified; a store it cannot read is refused, naming why, and nothing is written."""
     from baton_v12.authority import Refusal
     from baton_v12.contracts import ContractRefusal
+    from baton_v12.job_manager import store as job_store
     from tools import instance
     try:
-        with instance.read_stores(selector, incarnation='job-export') as (authority, store):
+        with instance.read_stores(selector, incarnation='job-export', readable=job_store.EXPORT_READABLE) as (authority, store):
             archived = archives(store)
-            return [job_document(authority, store, work_id, archived) for work_id in authority.works_with_labels()]
+            return [job_document(authority, store, work_id, archived, repair=True) for work_id in authority.works_with_labels()]
     except (Refusal, ContractRefusal, instance.InstanceRefusal) as exc:
         raise command_errors.CommandRefusal(
             'this `job export` cannot read the instance at ' + path + ': ' + str(getattr(exc, 'message', None) or exc)
@@ -180,10 +253,14 @@ def export_main(argv, *, prog=None, stream=None):
           + str(sum('archived_at' in job for job in jobs)) + ' archived) to '
           + target + ' (sha256 ' + hashlib.sha256(data).hexdigest() + ', export version ' + str(EXPORT_VERSION) + ')',
           file=stream)
+    # 084S (review r2): a Job with a null template is refused by the load, so the export names those edits first.
+    unnamed = unnamed_templates(target, jobs)
+    if unnamed:
+        print('first, ' + unnamed + '; `job load` refuses the file until then', file=stream)
     # Review r3 K: the load runs on the FRESH instance, so it names that instance's own installed command.
-    print('next, with this release installed fresh, replace NEW_INSTANCE_DIR with the directory holding its '
-          'instance.json and run: ' + instance.own_command(instance.layout(NEW_INSTANCE_DIR), [
-              'job', 'load', '--input', target, '--request-id', 'NEW_UUID']) + ' (NEW_UUID from uuidgen)', file=stream)
+    print(('then' if unnamed else 'next') + ', with this release installed fresh, replace NEW_INSTANCE_DIR with the directory holding its '
+          'instance.json and run: ' + instance.own_command(*_load(target)) + ' (NEW_UUID from uuidgen)',
+          file=stream)
     return 0
 
 
@@ -216,6 +293,10 @@ def _members(value, members, where, optional=()):
 
 
 def _job(raw, where):
+    if type(raw) is dict and 'template' not in raw:
+        # 084S (owner 2026-12-21): there is no default template; a missing member is refused with every other Job
+        # naming none (`read_export`, `unnamed_templates`).
+        raw = dict(raw, template=None)
     job = _members(raw, JOB_MEMBERS, where, OPTIONAL_JOB_MEMBERS)
     _text(job['job_id'], where + ' job_id')
     where = where + ' (' + job['job_id'] + ')'
@@ -227,6 +308,7 @@ def _job(raw, where):
     if job['tier'] is not None and type(job['tier']) is not int:
         _refuse(where + ' tier must be an integer or null')
     _text(job['fit'], where + ' fit', nullable=True)
+    job['template'] = _template_of(job['template'], where)
     for name in ('labels', 'prerequisites'):
         for one in _list(job[name], where + ' ' + name):
             _text(one, where + ' ' + name + ' entry')
@@ -257,8 +339,6 @@ def _job(raw, where):
             check_timestamp(job['archived_at'], what='archived_at')
         except Refusal as exc:
             _refuse(where + ' ' + str(getattr(exc, 'message', None) or exc))
-        if not closed:
-            _refuse(where + ' is open, and an open Job is never archived; remove its archived_at')
     names = set()
     for thread in _list(job['threads'], where + ' threads'):
         _members(thread, ('name', 'opened_by', 'opened_at'), where + ' thread')
@@ -272,6 +352,77 @@ def _job(raw, where):
         if message['thread'] not in names:
             _refuse(where + ' has a message in thread ' + repr(message['thread']) + ', which its threads do not list')
     return job
+
+
+def _template_of(value, where):
+    """084S: a Job entry's template, as `job_template` writes it: `NAME/N` (an exact built-in version is read as its
+    short name), `research.TEMPLATE` for a MANUAL Job, or null, which `read_export` refuses with every Job lacking
+    one; design-code/1 is read as design-code/2 (`RETIRED_TEMPLATES`)."""
+    from baton_v12.contracts import ContractRefusal
+    from baton_v12.job_manager import research, templates
+    if value is None or value == research.TEMPLATE:
+        return value
+    _text(value, where + ' template')
+    named = templates.short_name(value)
+    try:
+        templates.versioned(named, 'a Job\'s template')
+    except ContractRefusal as exc:
+        _refuse(where + ' template: ' + exc.message)
+    return RETIRED_TEMPLATES.get(named, named)
+
+
+def _check_templates(jobs, destination, selector_path, path):
+    """084S: before anything is written, every template a new Job names is one this instance can resolve: a built-in
+    of this release (MANUAL's `research.TEMPLATE` included), or a team template installed in it (`template add`,
+    INSTALL's step before the load). A built-in's name with a number this release lacks cannot be installed, so it is
+    refused naming the built-ins instead."""
+    from baton_v12.contracts import ContractRefusal
+    from baton_v12.job_manager import research, templates
+    named = sorted({job['template'] for job in jobs} - set(templates.BUILTINS) - {research.TEMPLATE})
+    if not named:
+        return
+    def jobs_of(one):
+        return one + ' (Job ' + ', '.join(job['job_id'] for job in jobs if job['template'] == one) + ')'
+    builtin = [one for one in named if templates.reserved_name(templates.versioned(one, 'a Job\'s template')[0])]
+    if builtin:
+        _refuse(path + ' names ' + ', '.join(jobs_of(one) for one in builtin) + ', a built-in template this release '
+                'does not carry (it carries ' + ', '.join(sorted(templates.BUILTINS)) + ' and ' + research.TEMPLATE
+                + '); set that Job\'s template in the file to one of them, then rerun the load')
+    try:
+        installed = templates.installed_templates(destination)
+    except (ContractRefusal, OSError) as exc:
+        _refuse('cannot read the templates installed in this instance: ' + str(getattr(exc, 'message', None) or exc))
+    missing = [one for one in named if one not in installed]
+    if missing:
+        from baton_v12.exits import attach, exit
+        words = ['template', 'add', '<file>', '--instance', selector_path]
+        raise attach(LoadRefusal(path + ' names the template(s) ' + ', '.join(jobs_of(one) for one in missing)
+                                 + ', which this instance neither carries nor has installed. Install each team '
+                                 'template first: ' + _installed(words) + ', then rerun this load; or set that Job\'s '
+                                 'template in the file to one `template list` names; nothing was loaded'),
+                     [exit('template-add', command_errors.installed_argv(words), 'install the team template', ['<file>'])])
+
+
+def _record_templates(jobs, store, request_id):
+    """084S: the template of each Job THIS load recorded, on the Job (the Job store journal, `job.template`, through
+    `cost_tier.journal_once`), or its replay; a rerun of the same command completes an interrupted load."""
+    from baton_v12.job_manager import cost_tier
+    for job in jobs:
+        operands = dict(work_id=job['job_id'], template=job['template'])
+        cost_tier.journal_once(store, _template_record(job['job_id']), KIND_TEMPLATE, operands,
+                               dict(operands, kind=KIND_TEMPLATE, origin='job load', request_id=request_id,
+                                    recorded_at=store._now()))
+
+
+def unnamed_templates(path, jobs):
+    """084S: the instruction naming every Job of JOBS whose template is missing or null in the file PATH, or None.
+    Printed by `job export` before the load it names, and refused by `job load` before anything is written."""
+    unnamed = [job['job_id'] for job in jobs if job.get('template') is None]
+    if not unnamed:
+        return None
+    return (path + ' names no template for Job ' + ', '.join(unnamed) + ' (a Job that never had a Run exports null); '
+            'there is no default template, so set each one\'s `template` member to the template its next Run uses '
+            '(for example "template": "implementation-review/4"; `template list` names them)')
 
 
 def read_export(path):
@@ -297,6 +448,11 @@ def read_export(path):
         twice = sorted({one for one in seen if seen.count(one) > 1})
         if twice:
             _refuse(path + ' names ' + name + ' ' + ', '.join(twice) + ' more than once; each Job appears once')
+    # 084S (owner 2026-12-21, RULINGS 1221): a Job without a template (member missing or null) is refused, every such
+    # Job named at once.
+    unnamed = unnamed_templates(path, jobs)
+    if unnamed:
+        _refuse(unnamed + ', then rerun the load')
     known = {job['job_id'] for job in jobs}
     for job in jobs:
         for requires in job['prerequisites']:
@@ -342,15 +498,16 @@ def _rerun_refusal(said, words):
 
 
 def _interrupted(authority, owner, store, job, loaded_by, arguments, archived):
-    """Review r2 C-f: is `job` (present, differing from the file in tier, kind or archive only) a Job the load
+    """Review r2 C-f: is `job` (present, differing from the file in tier, kind, template or archive only) a Job the load
     `loaded_by` recorded and did not finish? Only when that load was bound to THIS file and project (its rerun
-    replays) and a tier or kind it asked for has no record under its request id, or (08Y) the archive it recorded
+    replays) and a tier or kind it asked for has no record under its request id, (084S) a template it names none, or (08Y) the archive it recorded
     was not mirrored into the Job store (`archived`: `archives(store)`)."""
     from baton_v12.job_manager import cost_tier
     if authority.owner_request(owner, request_id=loaded_by, verb='job load', arguments=arguments)['state'] != 'bound':
         return False
     return ((job['tier'] is not None and cost_tier.owner_receipt(store, job['job_id'], loaded_by) is None)
             or (job['fit'] is not None and cost_tier.fit_receipt(store, job['job_id'], loaded_by) is None)
+            or cost_tier.committed_result(store, _template_record(job['job_id'])) is None
             or (job.get('archived_at') is not None and job['job_id'] not in archived))
 
 
@@ -364,12 +521,12 @@ def _sorted_by_need(jobs, authority, owner, store, path, selector_path, project,
         shown = (job['display_id'] or '-') + ' (' + job['job_id'] + ')'
         if _present(authority, job['job_id']):
             differs = _differences(job_document(authority, store, job['job_id'], archived), job)
-            loaded_by = (authority.work_capture(job['job_id']) or {}).get('load_request_id')
-            if differs and loaded_by and set(differs) <= {'tier', 'fit', 'archived_at'} and _interrupted(
+            loaded_by = authority.work_loaded_by(job['job_id'])
+            if differs and loaded_by and set(differs) <= {'tier', 'fit', 'template', 'archived_at'} and _interrupted(
                     authority, owner, store, job, loaded_by, arguments, archived):
-                # Review C-f: only the load that recorded this Job completes its tier, kind and archive.
+                # Review C-f: only the load that recorded this Job completes its tier, kind, template and archive.
                 _refuse('Job ' + shown + ' was recorded by the load ' + loaded_by + ', which did not finish recording its '
-                        + ' and '.join(differs) + '; complete it by rerunning that load: ' + _load_command(
+                        + ' and '.join(filter(None, (', '.join(differs[:-1]), differs[-1]))) + '; complete it by rerunning that load: ' + _load_command(
                             selector_path, path, loaded_by, project))
             if differs:
                 _refuse('this instance already holds Job ' + shown + ' with other ' + ', '.join(differs) + ' than '
@@ -517,6 +674,7 @@ def load_main(argv, *, prog=None, stream=None):
                 new = _sorted_by_need(jobs, authority, owner, store, args.input, selector_path, args.project,
                                       request['arguments'])
                 attached = _check_tiers(new, store, held_jobs.selector['destination'], args.input)
+                _check_templates(new, held_jobs.selector['destination'], selector_path, args.input)
                 project, source = job_capture_command.select_project(authority, owner, args.project)
                 act = lambda: authority.load_works(owner, project_uuid=project, source=source, jobs=new,  # noqa: E731
                                                    operation_id=args.request_id)
@@ -528,6 +686,7 @@ def load_main(argv, *, prog=None, stream=None):
         try:
             _record_tiers([job for job in jobs if job['job_id'] in mine], held_jobs.ensure(), args.request_id,
                           held.get('attached') or {})
+            _record_templates([job for job in jobs if job['job_id'] in mine], held_jobs.ensure(), args.request_id)
             # 08Y: the Job store mirrors each archive receipt the load recorded (what status reads); a replay mirrors again.
             from baton_v12.job_manager import job_archive
             for one in receipt['loaded']:
@@ -535,7 +694,7 @@ def load_main(argv, *, prog=None, stream=None):
                     job_archive.mirror(held_jobs.ensure(), one['archive'])
         except ContractRefusal as refusal:
             # The Authority transaction committed: say so, and how to finish (review concern 1).
-            raise _rerun_refusal(str(len(mine)) + ' Jobs were loaded, but recording their tiers, kinds and archives failed: '
+            raise _rerun_refusal(str(len(mine)) + ' Jobs were loaded, but recording their tiers, kinds, templates and archives failed: '
                                  + refusal.message + '; rerun this same command to complete them: ',
                                  _load_words(selector_path, args.input, args.request_id, args.project)) from refusal
     if team is not None:

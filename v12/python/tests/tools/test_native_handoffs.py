@@ -56,6 +56,8 @@ from tests.tools import test_stage_execution as composed
 
 OWNER = "baton.slaw"
 REVIEWER = "baton.reviewer"
+# R144: the files this project's producers edit (`harness.py`, and a design's DESIGN.md), the scope its Jobs admit.
+PROJECT_SCOPE = {"work": ["harness.py", "DESIGN.md"], "tests": []}
 HANDOFF_OUTPUTS = composed.SHARED_OUTPUTS + (
     (role_contract.HANDOFF_OUTPUT, "directory-result"),
     (role_contract.RESPONSE_OUTPUT, "directory-result"))
@@ -180,18 +182,14 @@ class HandoffJobCase(composed.ComposedOneJobCase):
     # -- the one hand-written row ---------------------------------------------
 
     def template_job(self, job, version=role_contract.HANDOFF_TEMPLATE):
-        request = {"schema": "baton.v12.job-template-request/1"}
-        job._connection.execute(
-            "INSERT OR REPLACE INTO template_jobs (job_id, work_id, "
-            "submission_id, template_version, state, request, request_digest, "
-            "resolution_digest, resolution, task_document, "
-            "submission_signature, intended_at, created_at, incarnation, "
-            "holder) VALUES (?, ?, ?, ?, 'created', ?, ?, ?, ?, NULL, "
-            "?, ?, ?, 'stage-composed', NULL)",
-            (self.JOB_ID, self.work, self.submission["submission_id"], version,
-             json.dumps(request), digest(request), digest({"v": version}),
-             json.dumps({"template": version}), json.dumps({"kind": "submit"}),
-             fixtures.NOW, fixtures.NOW))
+        # 084B3: through the one creation-record writer, whose retained
+        # resolution is a real one: the assignment context reads the Job's
+        # frozen stage records from it.
+        # R144: its admitted scope is the project's files its producers edit (a failed producer's recovery is
+        # checked against it).
+        resolution = fixtures.template_resolution(version, self.JOB_ID, self.work, scope=PROJECT_SCOPE)
+        fixtures.template_row(job, self.JOB_ID, version, resolution, work_id=self.work,
+                              submission_id=self.submission["submission_id"])
         job._connection.commit()
 
     # -- the provider seam, recording what it was asked ----------------------
@@ -855,9 +853,12 @@ class AnUnsolicitedResponseAnswersNothing(HandoffJobCase):
         self.drive(held.job, held.composed, "review", "waiting", ticks=12)
         reviewer = self.only_attempt_of(held.composed, "review",
                                         exclude=held.review)
-        self.assertFalse(os.path.exists(os.path.join(
-            self.mounted(held.composed, "review", reviewer)["inputs"],
-            "handoff.json")))
+        # 084B3: ITS ASSIGNMENT CONTEXT CARRIES ITS STAGE AND NO QUESTION.
+        with open(os.path.join(self.mounted(held.composed, "review", reviewer)["inputs"],
+                               "handoff.json"), "rb") as delivered:
+            context = json.loads(delivered.read())
+        self.assertNotIn("request", context)
+        self.assertEqual((context["stage"]["kind"], context["stage"]["checkpoint"]), ("review", None))
         self.turn(held.control, "review", reviewer,
                   self.mounted(held.composed, "review", reviewer),
                   edits={"response.json": json.dumps(ANSWER)})
@@ -1261,6 +1262,55 @@ class AnUnroutableAnswerIsRefusedBeforeATurn(HandoffJobCase):
         self.assertTrue(any("baton.reviewer-2" in one
                             and "no review worker in the active pool" in one
                             for one in refused), refused)
+
+
+class TheAssignmentContextIsPerAttemptAndJournalled(HandoffJobCase):
+    """084B3 at the composed boundary (proposal 2.3; review r4 C-b): every attempt of one Run is delivered its own
+    assignment context beside the one shared task, and a replay of a delivery reads the journalled bytes."""
+
+    def published(self, held, role, attempt_id):
+        with open(os.path.join(self.mounted(held.composed, role, attempt_id)["inputs"], "handoff.json"),
+                  "rb") as delivered:
+            return delivered.read()
+
+    def test_producer_and_reviewer_carry_their_own_stage_over_one_job_input(self):
+        from baton_v12.worker_manager import attempts
+        held = self.yielded()
+        self.drive(held.job, held.composed, "review", "waiting")
+        reviewer = self.only_attempt_of(held.composed, "review", exclude=None)
+        producer_context = native_handoffs.delivered_of(held.control, held.attempt_id)
+        reviewer_context = native_handoffs.delivered_of(held.control, reviewer)
+        self.assertEqual((producer_context["stage"]["kind"], producer_context["stage"]["checkpoint"]),
+                         ("produce", "delivering"))
+        self.assertEqual((reviewer_context["stage"]["kind"], reviewer_context["stage"]["checkpoint"]),
+                         ("review", None))
+        # WHAT WAS PUBLISHED IS WHAT WAS JOURNALLED, and the two differ.
+        self.assertEqual(self.published(held, "implementation", held.attempt_id),
+                         native_handoffs.context_bytes(producer_context))
+        self.assertEqual(self.published(held, "review", reviewer), native_handoffs.context_bytes(reviewer_context))
+        self.assertNotEqual(producer_context["stage"], reviewer_context["stage"])
+        # AND BOTH ASSIGNMENTS RUN ONE JOB INPUT: the task and the manifest are the Job's, not the stage's.
+        self.assertIsNotNone(attempts.recorded_input_of(held.control, held.attempt_id))
+        self.assertEqual(attempts.recorded_input_of(held.control, held.attempt_id),
+                         attempts.recorded_input_of(held.control, reviewer))
+        with open(os.path.join(self.mounted(held.composed, "implementation", held.attempt_id)["inputs"],
+                               "task.json"), "rb") as producer_task, \
+                open(os.path.join(self.mounted(held.composed, "review", reviewer)["inputs"], "task.json"),
+                     "rb") as reviewer_task:
+            self.assertEqual(producer_task.read(), reviewer_task.read())
+
+    def test_a_replayed_delivery_reads_the_journalled_context_byte_for_byte(self):
+        held = self.started()
+        published = self.published(held, "implementation", held.attempt_id)
+        composition = self.worker_of(held.composed, "implementation").stage
+        stage = {"job_id": "job-a", "stage_id": "job-a/implementation", "kind": "implementation",
+                 "attempt_id": held.attempt_id, "episode": 1}
+        # NOTHING IS RECOMPOSED: a composer that would answer differently is never asked.
+        with mock.patch.object(native_handoffs, "assignment_context",
+                               side_effect=AssertionError("a replay recomposed the delivery")):
+            self.assertEqual(composition.handoff_document_for(stage, outputs=[]), published)
+        self.assertEqual(published,
+                         native_handoffs.context_bytes(native_handoffs.delivered_of(held.control, held.attempt_id)))
 
 
 if __name__ == "__main__":  # pragma: no cover
@@ -1998,7 +2048,8 @@ class PreManifestFaultSettlement(HandoffJobCase):
             self.assertIn('Baton refusal: TaskRefusal', ' '.join(rendered.split()))
             self.assertIn(raw_message, ' '.join(rendered.split()))
             self.assertNotIn("Traceback (most recent call last)", rendered)
-        state = job_tui.State(screen=job_tui.DETAIL, job_id='job-a', stage_id=stage['stage_id'])
+        # 094: a recorded worker fault is a phase diagnostic, shown with `d` exactly as before.
+        state = job_tui.State(screen=job_tui.DETAIL, job_id='job-a', stage_id=stage['stage_id'], diagnostics=True)
         rendered = '\n'.join(job_tui.frame(state, snapshot, 0, 0, 220, 80).lines)
         self.assertIn('Recorded worker fault at work:', rendered)
         self.assertIn(expected, ' '.join(rendered.split()))

@@ -93,8 +93,12 @@ def filled(words, **operands):
     """082: the exact words of one command-table entry (a tuple of words, each a `str.format` template). `{instance}`
     is the caller's selector, else this invocation's (`SELECTED`), else the `<instance.json>` blank; `{request_id}` is
     always a fresh request id, so the printed retry runs as shown and two printed retries never share a receipt. An
-    option's value that starts with `-` is attached (`--phase=-review`), so the parser reads it as that value."""
-    operands = dict(operands, request_id=fresh_request_id(), instance=instance(operands.get("instance")))
+    option's value that starts with `-` is attached (`--phase=-review`), so the parser reads it as that value.
+    09A: a TEMPLATE (a refusal journalled on every tick) may pass `request_id="<request-id>"`, a placeholder the
+    owner fills; nothing else replaces the fresh id."""
+    held = operands.get("request_id")
+    operands = dict(operands, request_id=held if placeholder(held) else fresh_request_id(),
+                    instance=instance(operands.get("instance")))
     done = []
     for word in words:
         value = word.format(**operands)

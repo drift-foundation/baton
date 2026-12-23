@@ -162,6 +162,89 @@ class SubmissionShape(unittest.TestCase):
         self.assertEqual(owned_submission(research)["jobs"][0]["stages"][0]["kind"], "research")
 
 
+def team_stages(draft="draft", check="check"):
+    """084S: a team template's two stages, keyed by its own stage keys, each carrying the frozen record its template
+    resolution wrote (`stage_roles.owned_record`'s shape)."""
+    return [dict(stage(draft, WORK_A), stage={"key": draft, "name": "Draft", "role": "writer", "kind": "produce",
+                                              "depends_on": []}),
+            dict(stage(check, WORK_B, depends_on=[{"job_id": "job-a", "kind": draft}]),
+                 stage={"key": check, "name": "Check", "role": "editor", "kind": "review", "depends_on": [draft]})]
+
+
+class TeamStageKeys(unittest.TestCase):
+    """084S (review r6 C-b): a submission takes its template's stage keys, not the closed list; `STAGE_KINDS` is only
+    the keys a stage is read by without a frozen record (the built-in keys and the operations)."""
+
+    def refusal(self, document):
+        with self.assertRaises(ContractRefusal) as caught:
+            owned_submission(document)
+        return caught.exception.message
+
+    def test_a_team_templates_stage_keys_are_submitted_with_their_records(self):
+        owned = owned_submission(submission(jobs=[job("job-a", stages=team_stages())]))
+        stages = owned["jobs"][0]["stages"]
+        self.assertEqual([one["kind"] for one in stages], ["draft", "check"])
+        self.assertEqual([one["stage"]["kind"] for one in stages], ["produce", "review"])
+        self.assertEqual(stages[1]["depends_on"], [{"job_id": "job-a", "kind": "draft"}])
+        self.assertEqual(stage_id("job-a", "draft"), "job-a/draft")
+
+    def test_a_key_without_a_record_is_still_one_of_the_vocabulary(self):
+        message = self.refusal(submission(jobs=[job(stages=[stage("draft")])]))
+        self.assertIn("'draft'", message)
+        self.assertIn("frozen record (`stage`)", message)
+        for kind in STAGE_KINDS:
+            self.assertIn(kind, message)
+
+    def test_a_recorded_key_follows_the_one_stage_key_grammar(self):
+        for spoiled in ("Draft", "two words", "-draft", "a" * 49, ""):
+            with self.subTest(key=spoiled):
+                stages = team_stages(draft=spoiled)
+                self.assertIn("template stage key", self.refusal(submission(jobs=[job(stages=stages)])))
+
+    def test_a_record_naming_another_key_is_refused(self):
+        stages = team_stages()
+        stages[0]["stage"] = dict(stages[0]["stage"], key="other")
+        self.assertIn("Re-resolve the request", self.refusal(submission(jobs=[job(stages=stages)])))
+
+    def test_a_dependency_on_a_team_key_must_resolve_in_the_submission(self):
+        stages = team_stages()
+        stages[1]["depends_on"] = [{"job_id": "job-a", "kind": "outline"}]
+        stages[1]["stage"] = dict(stages[1]["stage"], depends_on=["outline"])
+        self.assertIn("job-a/outline", self.refusal(submission(jobs=[job(stages=stages)])))
+
+    def test_a_template_stage_keyed_like_an_operation_is_a_template_stage(self):
+        # Review r1 #3: a recorded producer keyed `publication` is an ordinary template stage; only the unrecorded key
+        # is the publication operation, refused outside the recovery generation.
+        stages = team_stages(draft=documents.PUBLICATION_STAGE)
+        owned = owned_submission(submission(jobs=[job(stages=stages)]))
+        self.assertEqual([one["kind"] for one in owned["jobs"][0]["stages"]], ["publication", "check"])
+        self.assertIn(documents.SUBMISSION_RECOVERY_SCHEMA,
+                      self.refusal(submission(jobs=[job(stages=[stage(documents.PUBLICATION_STAGE)])])))
+
+    def test_provider_diversity_follows_the_records_kind_not_the_key(self):
+        # Review r1 #2: a review keyed `check` may require it; a producer keyed `review` may not.
+        stages = team_stages()
+        stages[1]["provider_diversity"] = "required"
+        owned = owned_submission(submission(jobs=[job(stages=stages)]))
+        self.assertEqual(owned["jobs"][0]["stages"][1]["kind"], "check")
+        stages = team_stages(draft="review", check="check")
+        stages[0]["provider_diversity"] = "required"
+        self.assertIn("provider diversity is a review requirement", self.refusal(submission(jobs=[job(stages=stages)])))
+        # An unrecorded stage is still read by its key.
+        self.assertIn("provider diversity is a review requirement", self.refusal(submission(jobs=[job(stages=[
+            dict(stage("implementation"), provider_diversity="required")])])))
+
+    def test_a_job_carries_every_stage_a_template_file_admits_and_one_operation(self):
+        from baton_v12.job_manager import templates
+        self.assertGreaterEqual(documents.MAX_STAGES, templates.MAX_FILE_STAGES + 1)
+        keys = [f"step-{n}" for n in range(templates.MAX_FILE_STAGES)]
+        stages = [dict(stage(key, WORK_A, depends_on=[{"job_id": "job-a", "kind": keys[n - 1]}] if n else []),
+                       stage={"key": key, "name": f"Step {n}", "role": "writer", "kind": "produce",
+                              "depends_on": keys[n - 1:n]}) for n, key in enumerate(keys)]
+        owned = owned_submission(submission(jobs=[job("job-a", stages=stages)]))
+        self.assertEqual([one["kind"] for one in owned["jobs"][0]["stages"]], keys)
+
+
 class Dependencies(unittest.TestCase):
 
     def refusal(self, document):

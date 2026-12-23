@@ -69,12 +69,12 @@ from baton_v12.integration.git_profile import GitIntegrationProfile
 from baton_v12.job_manager import (admission_drain, cancellation, ending, execution_limits,
                                    failure_analysis,
                                    native_handoffs, review_driver,
-                                   role_capability, role_contract, scheduler)
+                                   role_capability, role_contract, scheduler, stage_roles)
 from baton_v12.job_manager.delegation import INTEGRATION_OBSERVATION_SCHEMA
 from baton_v12.job_manager.scheduler import allocation_of
 from baton_v12.job_manager.submission import job_of
 from baton_v12.source_profiles.checkout import clone_vector
-from tools import account_identities
+from tools import account_identities, bootstrap
 from baton_v12.job_manager.scheduler import PooledManagerOperations
 from baton_v12.worker_manager.attempts import inbox_readable_attempts, runtime_axes_of
 from baton_v12.worker_manager import (assignment_of,
@@ -937,10 +937,19 @@ def live_unproduced(given, job_store, control_store=None):
     never inferred from the configuration. A terminal Job's binding keeps
     naming its removed worker; a live one would have nothing to run on.
     """
-    producers = {one["worker_id"] for one in given["workers"] if one["role"] == "implementation"}
+    producers = {one["worker_id"] for one in _producers(given)}
     return [(one["job_id"], one["source_worker_id"]) for one in given["job_bindings"]
             if one["job_id"] is not None and one["source_worker_id"] not in producers
             and not admission_drain.job_terminal(job_store, one["job_id"], admission_drain.observer(control_store))]
+
+
+def _producers(given, roles=("implementation",)):
+    """084L, 084L3 (owner Round 12: a configured role restricts nothing): THE WORKERS A JOB'S SOURCE MAY NAME. Under
+    the multi-Job document every worker that takes template stages (`bootstrap.lanes_of`: any role but an
+    operation's, or none); the one-Job document's configured ROLES are its binding itself (`_held_bindings`)."""
+    if given.get("schema") == MULTI_CONFIG_SCHEMA:
+        return bootstrap.by_lane(given["workers"]).get("implementation", [])
+    return [one for one in given["workers"] if one["role"] in roles]
 
 
 def _held_bindings(given):
@@ -961,8 +970,7 @@ def _held_bindings(given):
     one `(authority, work)` pair and `attach_review` binds the reviewer to the
     writer's own Work, so a review Work that differed could never attach.
     """
-    producers = {one["worker_id"] for one in given["workers"]
-                 if one["role"] == "implementation"}
+    producers = {one["worker_id"] for one in _producers(given)}
     if given["schema"] != MULTI_CONFIG_SCHEMA:
         if "job_bindings" in given:
             _refuse(f"a {CONFIG_SCHEMA} deployment binds one Job through its "
@@ -1070,8 +1078,10 @@ def _held_workers(workers, checkout, authority_uuid, *, many=False,
     for one in workers:
         worker = _document(one, "a configured worker", _WORKER_MEMBERS)
         _text(worker["worker_id"], "a worker id")
-        role = _text(worker["role"], "a worker role")
-        if role not in WORKER_ROLES:
+        # 084L (DESIGN SCH-1c): A STAGE WORKER NAMES NO ROLE (`role: null`, `bootstrap.serves`): a provider account
+        # in an image, serving every template stage in the lane its stage's kind selects.
+        role = None if worker["role"] is None else _text(worker["role"], "a worker role")
+        if role is not None and role not in WORKER_ROLES:
             _refuse(f"{role!r} is not a stage role; this deployment composes "
                     f"{', '.join(ROLES)}")
         # THE ROLE RULE FIRST, so the one-Job variant's refusal is the exact
@@ -1091,7 +1101,7 @@ def _held_workers(workers, checkout, authority_uuid, *, many=False,
         named = worker["deployment"]
         if type(named) is dict \
                 and named.get("authority_uuid") != authority_uuid:
-            _refuse(f"the {role} worker names Authority "
+            _refuse(f"the {role or 'stage'} worker names Authority "
                     f"{named.get('authority_uuid')!r} and this deployment is "
                     f"configured for {authority_uuid!r}", category="refused",
                     code="capability")
@@ -1106,13 +1116,13 @@ def _held_workers(workers, checkout, authority_uuid, *, many=False,
         # `implementation` would refuse every review stage it was ever
         # allocated -- at the offer, one tick at a time, forever.
         if deployment["launch_role"] != role:
-            _refuse(f"the {role} worker's own deployment launches the "
+            _refuse(f"the {role or 'stage'} worker's own deployment launches the "
                     f"{deployment['launch_role']!r} role; a stage is served "
                     f"by a worker configured for it", category="refused",
                     code="precondition")
         for name in ("workspace_storage", "launch_home", "credential_home"):
             _outside(deployment[name], checkout,
-                     f"the {role} worker's {name}")
+                     f"the {role or 'stage'} worker's {name}")
         identities.add(worker["worker_id"])
         seen_roles.setdefault(role, []).append(worker["worker_id"])
         participants.setdefault(deployment["participant"], []).append(role)
@@ -1280,8 +1290,7 @@ def _minted(authority, given, scope):
     # publisher sessions, one for each. Under the one-Job variant this is
     # exactly the single session it has always been.
     producers = sorted({one["deployment"]["participant"]
-                        for one in given["workers"]
-                        if one["role"] in ("implementation", "design")})
+                        for one in _producers(given, ("implementation", "design"))})
     if len(producers) == 1:
         # UNCHANGED UNDER THE ONE-JOB VARIANT, down to the key: `publisher` is
         # the name every existing consumer and control knows this session by.
@@ -1536,10 +1545,13 @@ class StageComposition:
     reaches and where its operands come from.
     """
 
-    def __init__(self, deployment, *, role, worker_id):
+    def __init__(self, deployment, *, role, worker_id, given=None):
         self.deployment = deployment
         self.role = role
         self.worker_id = worker_id
+        # 084B3: THE WORKER'S OWN CONFIGURATION, whose provider selection is what an assignment runs until the tier
+        # map is read per assignment (084T); `None` for a composition with no worker document.
+        self.given = given
         # WHAT THE MOUNT ANSWERED, FOR THE ENDING IN THE SAME CALL. It is a
         # cache of a REPLAY and never a memory the composition depends on:
         # `_SingleWorker.ending` calls `mount` before it reaches `end`, so a
@@ -1614,14 +1626,15 @@ class StageComposition:
     def correction_document_for(self, stage):
         """Job 053: the review findings a FRESH correction attempt is told.
 
-        `None` for every role but implementation and for every attempt in no
+        `None` for every role but a producer's (implementation, design: 084L3,
+        a design worker serving implementation) and for every attempt in no
         correction round. The composing worker asks only when it serves no
         provider context: a restored attempt is told the same findings
         through its bound feedback file, and is never composed this as well.
         The document is journalled under the attempt before it is delivered,
         so the attempt is told one thing and a restart replays it.
         """
-        if self.role != "implementation":
+        if self.role not in ("implementation", "design"):
             return None
         from baton_v12.worker_manager import provider_context
         return provider_context.correction_delivery_for(
@@ -1653,6 +1666,10 @@ class StageComposition:
         frozen = None if job_control.resume_permitted(jobs, stage["job_id"]) else "allowance frozen before 05K"
         if frozen is None and session_continuity.decision_of(control, attempt_id) is None:
             frozen = session_continuity.unrestorable(control, attempt_id, self.deployment.generation_of(attempt_id))
+        if frozen is None and session_continuity.decision_of(control, attempt_id) is None:
+            # 084T (review r1 C-d): a model change within the stage starts a fresh context.
+            from baton_v12.job_manager import cost_tier
+            frozen = cost_tier.model_change(jobs, attempt_id, earlier)
         if frozen is None and session_continuity.decision_of(control, attempt_id) is None:
             # Round 9 (review r8 item 4): THE WRITER IS NAMED BEFORE IT DECIDES.
             # This runs inside the attempt's host preparation window, in the
@@ -1981,9 +1998,10 @@ class StageComposition:
         correction round is given beside its task, with their digest-bound
         index document; `{}` for every other role and attempt.
 
-        Asked of EVERY implementation attempt, fresh or restored: both are
-        told the same findings, and both read the same files."""
-        if self.role != "implementation":
+        Asked of EVERY producer attempt (084L3: a design worker's too), fresh
+        or restored: both are told the same findings, and both read the same
+        files."""
+        if self.role not in ("implementation", "design"):
             return {}
         from baton_v12.worker_manager import provider_context
         return self._with_correction_exit(stage, lambda: provider_context.correction_attachment_files_for(
@@ -2045,15 +2063,18 @@ class StageComposition:
                 "required": True, "command_seconds": required["command_seconds"]}
         return (json.dumps(document, sort_keys=True) + "\n").encode("utf-8")
 
-    def handoff_document_for(self, stage):
+    def handoff_document_for(self, stage, *, outputs):
         """W385331: the native handoff context THIS attempt is delivered.
 
         THE SINGLE WORKER PUBLISHES IT AND THIS COMPOSES IT, through the one
         composer `native_handoffs.delivered_context` -- every member read from
         the Job store, the Authority and the custody owner by their public
-        readers. `None` for every Job whose admitted template has no handoff
-        branch and for every attempt with nothing to deliver, so a delivery
-        that existed before this slice is byte for byte what it was.
+        readers. 084B3: it is the attempt's ASSIGNMENT CONTEXT and carries the
+        `stage` member on every attempt of a template stage, handoff-capable
+        or not (`native_handoffs.assignment_context`); `None` only for an
+        attempt that runs no template stage and has nothing to deliver.
+        OUTPUTS are the output descriptors of the manifest the attempt is
+        served -- the Run's frozen output declaration its `produces` reads.
 
         DETERMINISTIC PER ATTEMPT, which is what lets the preparation replay:
         the records it reads -- the creation record, the yield, the committed
@@ -2069,12 +2090,26 @@ class StageComposition:
             from baton_v12.job_manager import worker_inbox
             worker_inbox.inherit_reviews(jobs, deployment.control, job_id)
             worker_inbox.phase_start(jobs, deployment.authority, job_id, stage["attempt_id"])
-        if not native_handoffs.handoff_capable(jobs, job_id):
-            return None
-        document = native_handoffs.delivered_context(
-            jobs, deployment.control, deployment.authority, role=self.role,
-            job_id=job_id, stage_id=stage["stage_id"],
-            episode=stage["episode"])
+        # 084B3: A REPLAY READS THE JOURNALLED BYTES. What this attempt was told is journalled under it below, and
+        # every later recomposition of the same delivery -- the restart's proof, the preparation record -- answers
+        # exactly that document rather than composing a second one.
+        control = getattr(deployment, "control", None)
+        journalled = (native_handoffs.delivered_of(control, stage["attempt_id"])
+                      if control is not None and stage.get("attempt_id") is not None else None)
+        if journalled is not None:
+            return native_handoffs.context_bytes(journalled)
+        # 084B3: THE ASSIGNMENT CONTEXT, ON EVERY ATTEMPT OF A TEMPLATE STAGE: the native handoff context (for a
+        # handoff-capable Job) carrying the attempt's `stage` member -- the stage, the outputs it writes, the
+        # selection it runs and whether its checkpoint delivers. The task and the Job input identity are unchanged.
+        # 084T: THE SELECTION THIS ASSIGNMENT RUNS, from the tier map its reservation read
+        # (`cost_tier.assigned_selection`); the worker's own composed selection only when none was applied.
+        from baton_v12.job_manager import cost_tier
+        selection = (cost_tier.assigned_selection(jobs, stage.get("attempt_id"))
+                     or ((self.given or {}).get("provider_contract") or {}).get("selection"))
+        document = native_handoffs.assignment_context(
+            jobs, control, deployment.authority, role=self.role,
+            job_id=job_id, stage_id=stage["stage_id"], stage_key=stage.get("kind"),
+            episode=stage["episode"], outputs=outputs, selection=selection)
         from baton_v12.job_manager import design_approval
         approval = design_approval.continuation(jobs, job_id)
         if approval is not None and approval['opened'] is not None:
@@ -2089,7 +2124,7 @@ class StageComposition:
             # commit binds the reviewer's reply to THIS record, and the
             # ending dispatches on it rather than on a recomposition.
             native_handoffs.record_delivery(
-                deployment.control, attempt_id=stage["attempt_id"],
+                control, attempt_id=stage["attempt_id"],
                 document=document)
         return native_handoffs.context_bytes(document)
 
@@ -2505,7 +2540,7 @@ class StageComposition:
                 return retired
         if self.role in ("implementation", "design"):
           # 06O: the turn's Baton commit is attributed from Baton's records.
-          with checkpoint_profiles.attributed(turn_attribution(worker.given, assignment, stage)):
+          with checkpoint_profiles.attributed(turn_attribution(worker.given, assignment, stage, self.deployment.control)):
             # Job 05K round 11: an ending stopped at a proved resume's
             # attribution judgement names the owner's exits (`resume_unjudged`).
             answered = self.naming_unjudged(stage, lambda: review_driver.end_implementation(
@@ -2590,7 +2625,7 @@ class StageComposition:
             # worse.
             # 06R: an accepted verdict's Reviewed-by note names this reviewer
             # from Baton's records (FILE-7).
-            with checkpoint_profiles.attributed(turn_attribution(worker.given, assignment, stage)):
+            with checkpoint_profiles.attributed(turn_attribution(worker.given, assignment, stage, self.deployment.control)):
                 answered = review_driver.end_review_from_result(
                     deployment.control, worker.port, context["adapter"],
                     attachment_id=prepared["attachment_id"],
@@ -2966,7 +3001,8 @@ class StageComposition:
             off that checkpoint's fence rather than re-derived;
           * `from_route`, the route this attempt's own committed claim was
             authorized on -- `claimed_offers_for` answers exactly one; and
-          * `to_route`, this worker's existing configured `review_route`.
+          * `to_route`, this worker's existing configured `review_route` for the stage's lane
+            (`single_worker.lane_given`, 084L3).
 
         NO ROUTE MAP AND NO ROLE GUESS. The routing record is explicit that the
         existing per-worker operand is the source, so a deployment that named a
@@ -2981,7 +3017,7 @@ class StageComposition:
         design_review = (self.role == "review" and answered.get("outcome") == "accepted"
                          and design_approval.selected(deployment.jobs, stage["job_id"])
                          and design_approval.continuation(deployment.jobs, stage["job_id"]) is None)
-        target = self._next_route(worker, answered)
+        target = self._next_route(worker, answered, stage)
         if design_review:
             checkpoint = review_cycles.checkpoint_of(deployment.control, answered["checkpoint_id"])
             writer = review_cycles.writer_of(deployment.control, checkpoint["writer_id"])
@@ -3008,7 +3044,7 @@ class StageComposition:
                     category="refused", code="precondition")
         return claimed[0]["work_route"]
 
-    def _next_route(self, worker, answered):
+    def _next_route(self, worker, answered, stage):
         """Where this answer sends the Work, and a correction is not forward.
 
         REVIEW 2026-09-09T05:33Z [1]. This used the ending worker's own
@@ -3041,7 +3077,7 @@ class StageComposition:
         if answered.get("outcome") not in (
                 "correction", native_handoffs.ANSWERED_OUTCOME,
                 native_handoffs.ESCALATED_OUTCOME):
-            return worker.given["review_route"]
+            return worker._given_for(stage)["review_route"]
         control = self.deployment.control
         checkpoint = review_cycles.checkpoint_of(control,
                                                  answered["checkpoint_id"])
@@ -3174,6 +3210,50 @@ class StageComposition:
             # is the next round it starts.
             evidence["routed"] = opened["implementation"]["attempt_id"]
         return evidence
+
+
+class StageWorkerComposition:
+    """084L (DESIGN SCH-1c): THE COMPOSITION OF A STAGE WORKER, one that takes template stages -- configured with no
+    role, or (084L3, owner Round 12: a configured role restricts nothing) with any role but an operation's.
+
+    It serves every template stage, each assignment in the lane its stage's kind selects -- under the role
+    `single_worker` composes its launch under (`_given_for`, `single_worker.lane_given`: `bootstrap.lane_role`). So it
+    holds one `StageComposition` per internal lane (`bootstrap.lanes_of`), and every call naming a stage reaches the one
+    of that stage's lane; nothing is decided here. What names no stage is the worker's own: its deployment, its id, its
+    configured ROLE and its configuration.
+    """
+
+    def __init__(self, deployment, *, worker_id, given=None, role=None):
+        from tools import bootstrap
+        self.deployment, self.worker_id, self.given, self.role = deployment, worker_id, given, role
+        self._lanes = {lane: StageComposition(deployment, role=bootstrap.lane_role(role, lane), worker_id=worker_id,
+                                              given=given) for lane in bootstrap.lanes_of(None)}
+        # ONE MOUNT CACHE for the worker, keyed by attempt (each attempt is one lane's): what any reader of the
+        # worker's composition reads or clears is what every lane holds.
+        self._prepared = {}
+        for one in self._lanes.values():
+            one._prepared = self._prepared
+
+    def for_stage(self, stage):
+        """The lane composition STAGE's assignment runs under: its Job's frozen record's lane; a stage row naming no
+        Job is read by its key (`scheduler.stage_record`), one naming no key (an operand keyed by attempt) in the worker's
+        own role's lane."""
+        if dict(stage).get("kind"):
+            return self._lanes[scheduler.stage_lane(self.deployment.jobs, stage)]
+        return self._lanes[stage_roles.lane(stage_roles.key_stage(self.role))]
+
+    def __getattr__(self, name):
+        import inspect
+        if name.startswith("__") or name in ("_lanes", "deployment"):
+            raise AttributeError(name)
+        found = getattr(StageComposition, name)
+        if not callable(found) or "stage" not in inspect.signature(found).parameters:
+            raise AttributeError(f"a stage worker's composition answers {name!r} per stage only")
+
+        def routed(*arguments, **operands):
+            stage = inspect.signature(found).bind(None, *arguments, **operands).arguments["stage"]
+            return getattr(self.for_stage(stage), name)(*arguments, **operands)
+        return routed
 
 
 # THE RUNTIME STATE THAT SAYS NO START WAS EVER REQUESTED. A delivery can
@@ -3885,8 +3965,7 @@ class Integration:
             named = [one for one in deployment.given["workers"]
                      if one["worker_id"] == bound]
         else:
-            named = [one for one in deployment.given["workers"]
-                     if one["role"] == "implementation"]
+            named = _producers(deployment.given)
         if len(named) != 1:
             _refuse(f"this deployment names {len(named)} implementation "
                     f"workers; the required-test selection is derived from "
@@ -4626,8 +4705,9 @@ class Integration:
             # AND A STARTED OR UNCERTAIN RUNTIME IS NOT PREPARED HERE. Its
             # credential custody belongs to the runtime that holds it, and the
             # hold `admit_accepted` has always owned is what answers a marker
-            # this execution does not have.
-            port.refresh(stage["attempt_id"])
+            # this execution does not have. Job 09C: its refusal's commands are complete for this instance, as the
+            # serving refresh's are -- a refused conclude publishes them too (09A).
+            port.refresh(stage["attempt_id"], installed=self._installed(), job_id=stage.get("job_id"))
             # 05R: THE TEMP-SPACE RECORD IS ASKED BEFORE ANY SETTLEMENT OR
             # REPLAY OF ONE. Both operations below can settle this attempt's
             # result (the receipt, the target finalization, the lease
@@ -5369,8 +5449,7 @@ def _held_producer_sessions(deployment):
 def _sole_producer(given):
     """The one implementation participant, where there is exactly one."""
     producers = sorted({one["deployment"]["participant"]
-                        for one in given["workers"]
-                        if one["role"] in ("implementation", "design")})
+                        for one in _producers(given, ("implementation", "design"))})
     return producers[0]
 
 
@@ -5497,8 +5576,7 @@ class StageDeployment:
                            for who, session in (sessions or {}).items()
                            if who.startswith(PUBLISHER_PREFIX)}
         producers = sorted({one["deployment"]["participant"]
-                            for one in given["workers"]
-                            if one["role"] in ("implementation", "design")})
+                            for one in _producers(given, ("implementation", "design"))})
         if len(producers) == 1 and "publisher" in (sessions or {}):
             self.publishers[producers[0]] = sessions["publisher"]
 
@@ -5532,7 +5610,7 @@ class StageDeployment:
             # 02X: a terminal predecessor may name a REMOVED producer. Only a
             # project-pool replacement re-anchors (SCH-3a selects freely); a
             # pinned producer is never substituted silently.
-            producers = sorted(one["worker_id"] for one in self.given["workers"] if one["role"] == "implementation")
+            producers = sorted(one["worker_id"] for one in _producers(self.given))
             if prior["source_worker_id"] not in producers:
                 if not creation.project_pool_of(self.jobs, job_id):
                     _refuse(f"replacement Run for Job {job_id}: its predecessor's pinned producer "
@@ -7195,8 +7273,12 @@ class StageExecution:
         ordered = sorted(readable)
         held = {one["stage_id"] for one in jobs._connection.execute(
             "SELECT stage_id FROM episodes WHERE ended_state IS NULL AND attempt_id IN (%s)" % ", ".join("?" for _ in ordered), ordered)}
-        for row in jobs._connection.execute("SELECT stage_id, job_id, kind FROM stages WHERE kind IN ('design', 'design-review', 'implementation', 'review')").fetchall():
+        for row in jobs._connection.execute("SELECT stage_id, job_id, kind FROM stages").fetchall():
             if row["stage_id"] not in held:
+                continue
+            # 084T: every TEMPLATE stage, whatever its key (Drift's `research` producer too), never an operation.
+            record = scheduler.stage_record(jobs, row)
+            if not (stage_roles.is_producer(record) or stage_roles.is_review(record)):
                 continue
             live = episodes.live_of(jobs, row["stage_id"])
             if live is None:
@@ -8738,7 +8820,7 @@ def _declared_contract_disagreement(manifest, template_version):
 
 
 def _disagreements(given, stage, job, binding, template_version=None,
-                   worker_request=None):
+                   worker_request=None, record=None):
     """Every operand of this deployment that disagrees with this Job and stage.
 
     THESE ARE `single_worker._matches`'S OWN OPERANDS, in its own order, read
@@ -8753,6 +8835,9 @@ def _disagreements(given, stage, job, binding, template_version=None,
         stage = profile_choices.selected(stage, given)
     manifest = given["input_manifest"]
     declared = _declared_contract_disagreement(manifest, template_version)
+    # 084L (owner Round 12): a configured role restricts nothing, so a TEMPLATE stage's (RECORD, its frozen record)
+    # kind is not compared here -- THE ONE ELIGIBILITY (`scheduler.eligible`) admitted its worker; an operation's is.
+    template = record is not None and (stage_roles.is_producer(record) or stage_roles.is_review(record))
     named = {"the stage kind": (given["launch_role"], "review" if stage.get("kind") == "design-review" else stage.get("kind")),
              "the Work": (manifest["work_ref"]["work_id"],
                           binding["job_work_id"]),
@@ -8774,6 +8859,8 @@ def _disagreements(given, stage, job, binding, template_version=None,
                                      job["input_digest"]),
              "the submitted policy": (given["policy_digest"],
                                       job["policy_digest"])}
+    if template:
+        del named["the stage kind"]
     if declared is not None:
         named["the declared result contract"] = declared
     if worker_request is not None:
@@ -8827,7 +8914,11 @@ def _job_workers(deployment, stage, job=None):
     EVERY ROLE IS DERIVED HERE, by the one rule, and a Job with no compatible
     worker for its stage is refused before anything is reserved for it.
     """
-    if stage.get("kind") == "research":
+    from baton_v12.job_manager import cost_tier, creation
+    # 084T: the MANUAL research operation is the key `research` with no template stage behind it; Drift's Research
+    # producer is an ordinary template stage (`stage_roles.is_research_operation`).
+    record = scheduler.stage_record(deployment.jobs, stage)
+    if stage_roles.is_research_operation(stage.get("kind"), record):
         from baton_v12.job_manager import manual, research
 
         row = manual.phase_for_execution(deployment.jobs, stage["job_id"])
@@ -8838,7 +8929,6 @@ def _job_workers(deployment, stage, job=None):
             raise research.refusal("the selected research assignment has no compatible worker")
         return None, compatible
     binding = deployment.binding_for(stage["job_id"])
-    from baton_v12.job_manager import creation, scheduler
     if (creation.project_source_of(deployment.jobs, stage["job_id"]) != binding.get("project_source")
             or creation.project_pool_of(deployment.jobs, stage["job_id"]) != binding.get("project_pool", False)):
         _refuse("deployment project source or execution selection differs from retained Job admission")
@@ -8878,7 +8968,11 @@ def _job_workers(deployment, stage, job=None):
         execution_worker=assigned["worker_id"] if assigned and binding.get("project_source") else None,
         worker_request=_worker_request(deployment.jobs, stage),
         # 07V: the candidate cap this Job was created with.
-        cap=reader.candidate_cap(stage["job_id"]))
+        cap=reader.candidate_cap(stage["job_id"]), record=record,
+        records=stage_roles.job_stages(deployment.jobs, stage["job_id"]),
+        bound=scheduler.run_bindings(deployment.jobs, stage["job_id"]) if binding.get("project_source") else None,
+        # 084L (owner round 4): the Run's tier map, default tier, produced providers and addressed answer.
+        context=cost_tier.eligibility_context(deployment.jobs, stage))
 
 
 def _recorded_input(deployment, job_id):
@@ -8907,7 +9001,7 @@ def _worker_request(jobs, stage):
 
 def servable_workers(given, binding, stage, job, job_task=None,
                      template_version=None, execution_worker=None,
-                     worker_request=None, cap=None):
+                     worker_request=None, cap=None, record=None, records=(), bound=None, context=None):
     """The same rule, from DOCUMENTS alone. W358969.
 
     SPLIT OUT RATHER THAN COPIED, and the split is the point. A caller that
@@ -8924,8 +9018,32 @@ def servable_workers(given, binding, stage, job, job_task=None,
     Job row itself -- so there is one rule and one refusal, and a caller
     holding the documents gets exactly what the scheduler would get.
     """
-    lane = [one for one in given["workers"]
-            if one["role"] == ("review" if stage.get("kind") == "design-review" else stage.get("kind"))]
+    # 084T (owner ruling 2026-12-21, no phase is special): a TEMPLATE stage is served by the workers eligible for it
+    # (084L: `scheduler.eligible`), whatever its key -- RECORD, its frozen record (read from the Job store), else the one a submitted stage carries
+    # (`stage`, creation's check), else its key's built-in record; an operation (`scheduler.OPERATION_LANES`) by the
+    # workers configured for it.
+    record = record or stage.get("stage") or stage_roles.key_stage(stage.get("kind"))
+    # 084L (review r1 C-a, r2 7), 084L3: THE WORKERS THE RUN IS HELD TO join its other pins (BOUND,
+    # `scheduler.run_bindings`): the stage's settled execution worker holds the stage's own slot, else a pinned
+    # source holds every producer slot -- so a producer is never its own reviewer.
+    pin = execution_worker if execution_worker is not None else (
+        None if binding.get("project_pool", False) else binding["source_worker_id"])
+    from baton_v12.job_manager import cost_tier
+    # 084L3: a caller holding no frozen RECORDS still asks of a Run -- a review's includes the producer it reviews.
+    run = list(records) or ([stage_roles.key_stage("implementation"), record] if stage_roles.is_review(record) else [record])
+    pins = dict(bound or {})
+    if execution_worker is not None:
+        pins.setdefault(cost_tier.slot(record), execution_worker)
+    for each in run if pin is not None and execution_worker is None else ():
+        if stage_roles.is_producer(each):
+            pins.setdefault(cost_tier.slot(each), pin)
+    template = stage_roles.is_producer(record) or stage_roles.is_review(record)
+    if template:
+        # 084L (owner Round 12): THE ONE ELIGIBILITY (`scheduler.eligible`), from the WHOLE Run (RECORDS, its frozen
+        # records): a worker takes the stage if every stage can still be served once it does.
+        lane, reasons = scheduler.eligible_among(given["workers"], run, record, bound=pins, context=context)
+    else:
+        lane = [one for one in given["workers"] if one["role"] == stage.get("kind")]
     change = given.get("stage_image_upgrades", {}).get(stage.get("stage_id"))
     if change and "worker_ids" in change and change["kind"] == stage.get("kind"):
         lane = [one for one in lane if scheduler.upgrade_allows(change, one["worker_id"],
@@ -8947,15 +9065,10 @@ def servable_workers(given, binding, stage, job, job_task=None,
     compatible = [one for one in lane
                   if not _disagreements(served[one["worker_id"]], stage, job,
                                         binding, template_version,
-                                        worker_request)]
+                                        worker_request, record)]
     # New project-pool Jobs separate input from first execution selection.
     # Explicit pins and ambiguous historical bindings keep their restriction.
     # A settled owner reassignment is authoritative for subsequent execution.
-    if stage.get("kind") in ("implementation", "design") and execution_worker is not None:
-        compatible = [one for one in compatible if one["worker_id"] == execution_worker]
-    elif stage.get("kind") in ("implementation", "design") and not binding.get("project_pool", False):
-        compatible = [one for one in compatible
-                      if one["worker_id"] == binding["source_worker_id"]]
     # AND THE INTEGRATION KIND IS SCOPED TO THE CONFIGURED ACTOR. One
     # deployment names one `integrator_participant`, and the integration
     # profile, the four receipt sessions and the delivery all belong to that
@@ -8967,11 +9080,25 @@ def servable_workers(given, binding, stage, job, job_task=None,
         actor = given["integration_profile"]["integrator_participant"]
         compatible = [one for one in compatible
                       if one["deployment"]["participant"] == actor]
+    if not compatible and template and reasons and pin is not None or not lane and template and reasons:
+        # 084L (084X review r1, review r1 C-a, r2 EDGE): EVERY WORKER THE ONE ELIGIBILITY REFUSED, each with its reason
+        # -- a binding conflict said as one, never a list of workers whose operands all agree -- and the fix that
+        # runs: a settled binding is reassigned; a source pin (no slot assignment yet) has none to reassign, so its
+        # Run is cancelled and created anew.
+        detail = "; ".join([f"{name}: {why}" for name, why in sorted(reasons.items())] + [
+            f"{one['worker_id']}: disagrees on " + ", ".join(sorted(_disagreements(
+                served[one["worker_id"]], stage, job, binding, template_version, worker_request, record)))
+            for one in lane])
+        fixes = ([scheduler._reassign_fix(stage.get("kind"), pin)] if execution_worker is not None
+                 else list(scheduler.CORRECTED_RUN_FIXES))
+        _refuse(f"no worker can serve the {stage.get('kind')!r} stage of Job {stage['job_id']!r} under the Run's "
+                f"bindings ({detail}). Fix: " + " or ".join(f"`{fix}`" for fix in fixes),
+                category="refused", code="precondition")
     if not compatible:
         disagreeing = {one["worker_id"]:
                        sorted(_disagreements(served[one["worker_id"]], stage,
                                              job, binding, template_version,
-                                             worker_request))
+                                             worker_request, record))
                        for one in lane}
         _refuse(f"no worker this deployment configures for the "
                 f"{stage.get('kind')!r} stage can serve Job "
@@ -10222,7 +10349,7 @@ def _integration_operations(given, worker, provider, control_store, authority,
 
 def provider_separation(workers):
     selections = [one["deployment"].get("provider_contract", {}).get("selection")
-                  for one in workers if one["role"] in ("implementation", "review")]
+                  for one in workers if one["role"] in ("implementation", "review", None)]
     if not selections or any(one is None for one in selections):
         return SEPARATION_CLASS  # Legacy, with its recorded identity unchanged.
     if len({one["provider"] for one in selections}) > 1:
@@ -10269,26 +10396,21 @@ def capture_stopped_turn(store, profile, attempt_id, *, message):
         return capture(line["line_path"], message=message, turn=attempt_id)
 
 
-def turn_attribution(given, assignment, stage):
+def turn_attribution(given, assignment, stage, control=None):
     """06O: who a captured turn is by, from Baton's records and nothing else
-    (`model_attribution.turn_attribution`): this worker's configured provider
-    selection, the Work this Run serves and the Run."""
+    (`model_attribution.turn_attribution`): the selection this assignment ran
+    (084B3: the worker's configured provider selection with what the
+    attempt's journalled assignment context names, `attribution.assigned_selection`),
+    the Work this Run serves and the Run."""
+    from baton_v12.job_manager import native_handoffs
+    from baton_v12.provider_policy import attribution
     from baton_v12.worker_manager import model_attribution
+    attempt_id = (stage or {}).get("attempt_id")
+    assigned = (native_handoffs.delivered_stage(control, attempt_id)
+                if control is not None and attempt_id is not None else None)
     return model_attribution.turn_attribution(
-        ((given or {}).get("provider_contract") or {}).get("selection"),
+        attribution.assigned_selection(((given or {}).get("provider_contract") or {}).get("selection"), assigned),
         job=((assignment or {}).get("work_ref") or {}).get("work_id"), run=(stage or {}).get("job_id"))
-
-
-def worker_cost_tier(worker, catalog=None):
-    """05C (SCH-3c): the catalog tier of the worker's selected model at its
-    reasoning level (05Q: the model@level pair), or None when unplaced."""
-    from baton_v12.job_manager import model_catalog
-    contract = worker["deployment"].get("provider_contract")
-    if not contract:
-        return None
-    return model_catalog.tier_of(contract["selection"].get("requested_model"), catalog,
-                                 level=contract["selection"].get("reasoning_level"),
-                                 provider=contract["selection"].get("provider"))
 
 
 def worker_reasoning_level(worker, catalog=None):
@@ -10314,6 +10436,7 @@ def _pool(given, resolved):
     kind this deployment configured it for.
     """
     from baton_v12.job_manager import model_catalog
+    from tools import pool_apply
     # 05C review R2: the release catalog plus this instance's overlay; a
     # catalog fault is a refusal naming the file to correct (round 2).
     try:
@@ -10322,6 +10445,18 @@ def _pool(given, resolved):
         raise ContractRefusal("refused", "precondition", str(refusal) + " (instance catalog overlay: "
                               + model_catalog.overlay_path(model_catalog.destination_of(given) or "<instance>")
                               + ")") from None
+    except pool_apply.PoolRefusal as refusal:
+        # 084T: the instance's pool settings (its tier map) are unreadable; the refusal names the file.
+        raise ContractRefusal("refused", "precondition", str(refusal)) from None
+
+
+def _tier_map(given):
+    """084T: the tier map of the instance this configuration belongs to (`pool_apply.tier_map_of`), or None for a
+    configuration that names no instance."""
+    from baton_v12.job_manager import model_catalog
+    from tools import pool_apply
+    destination = model_catalog.destination_of(given)
+    return pool_apply.tier_map_of(destination) if destination else None
 
 
 def _pool_with(given, resolved, catalog):
@@ -10335,9 +10470,6 @@ def _pool_with(given, resolved, catalog):
                         # generation; nothing persisted earlier is rewritten.
                         **({"identity": worker_identity(one, catalog, model_catalog.destination_of(given))}
                            if deployment.get("provider_contract") else {}),
-                        # 05C (SCH-3c): and its cost tier; a model the
-                        # catalog does not know has none.
-                        **({"cost_tier": tier} if (tier := worker_cost_tier(one, catalog)) is not None else {}),
                         # 05Q: and its reasoning level with its basis.
                         **({"reasoning_level": level} if (level := worker_reasoning_level(one, catalog)) else {}),
                         "worker_id": one["worker_id"],
@@ -10345,20 +10477,25 @@ def _pool_with(given, resolved, catalog):
                         # PUBLICATION LANE, explicitly. It fell through to
                         # `implementation` here, which is the one mapping
                         # REC-9's contract forbids by name.
-                        "lane": ("review" if one["role"] in ("review", "research")
-                                 else scheduler.PUBLICATION_LANE
-                                 if one["role"] == PUBLICATION_ROLE
-                                 else "implementation"),
+                        # 084L (DESIGN SCH-1c storage): A STAGE WORKER (no role) NAMES NO LANE and no eligible
+                        # kinds: it serves every template stage (`scheduler.worker_serves`), each allocation in its
+                        # stage's lane. A worker with a role keeps its lane (its routes and composition; its kinds
+                        # restrict nothing, owner Round 12).
+                        "lane": None if one["role"] is None else scheduler.lane_of(one["role"]),
                         "participant": deployment["participant"],
                         "profile_name": deployment["profile_name"],
                         "profile_digest": deployment["profile_digest"],
-                        "eligible_kinds": ["review", "design-review"] if one["role"] == "review" else [one["role"]]})
+                        "eligible_kinds": (None if one["role"] is None else ["review", "design-review"]
+                                           if one["role"] == "review" else [one["role"]])})
     del resolved
     return {"schema": scheduler.POOL_SCHEMA, "variant": CONFIG_SCHEMA,
             "separation_class": provider_separation(given["workers"]), "workers": workers,
             # 05Q: the catalog's tier scale, start tier and the instance's
             # paths, frozen with the generation: a reservation reads no file.
-            "catalog": model_catalog.frozen(catalog, model_catalog.destination_of(given)),
+            # 084T: AND THE INSTANCE'S TIER MAP (`pool set-tier`), so each
+            # assignment's model@level is read from this generation, and a map
+            # change mints the next one. A worker carries no tier.
+            "catalog": model_catalog.frozen(catalog, model_catalog.destination_of(given), _tier_map(given)),
             **({"stage_image_upgrades": given["stage_image_upgrades"]} if given.get("stage_image_upgrades") else {})}
 
 
@@ -10679,8 +10816,11 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
                     lifetime_policy=lifetime_policy,
                     job_task=single_worker.job_task_reader(job_store), worker_id=one["worker_id"],
                     works=_works_served(given, one),
-                    stage=None if one["role"] == "research" else StageComposition(deployment, role=one["role"],
-                                           worker_id=one["worker_id"]),
+                    stage=(None if one["role"] == "research" else
+                           StageWorkerComposition(deployment, worker_id=one["worker_id"], given=one["deployment"],
+                                                  role=one["role"])
+                           if scheduler.template_role(one["role"]) else StageComposition(deployment, role=one["role"],
+                                           worker_id=one["worker_id"], given=one["deployment"])),
                     # W156162: the same reader every Job-bound factory gets.
                     execution_context=single_worker.job_execution_reader(
                         job_store),

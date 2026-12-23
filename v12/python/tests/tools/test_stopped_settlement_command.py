@@ -371,6 +371,7 @@ class BacklogRecovery(TestCase):
             authority.register_team(owner, TEAM, 'Fixture team', operation_id='team')
             authority.register_project(owner, PROJECT, 'Fixture project', TEAM, source, operation_id='project')
         request = dict(schema=creation.PROJECT_REQUEST_SCHEMA, project_uuid=PROJECT,
+            template=creation.templates.IMPLEMENTATION_REVIEW,  # 084S: a request names its template (084B2b: no default)
             task=dict(task_id='queued-backlog', job_id=queued_id, statement='Wait for the original worker.'),
             source_selection=creation.INSTALLED_SOURCE,
             scope=dict(work=['harness.py'], tests=['harness.py']), acceptance=['Run after capacity is safely released.'])

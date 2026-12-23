@@ -12,7 +12,7 @@ from ..contracts.errors import refuse as _refuse
 # Compatibility export; object syntax and Git commands live in the adapter.
 from ..integration.ordinary_proof import target_commit
 from ..worker_manager import boundaries
-from . import job_control, projection, review_verdicts
+from . import job_control, projection, review_verdicts, stage_roles
 from .store import job_signature
 
 KIND = "job.integration-recorded"
@@ -48,19 +48,26 @@ def accepted_candidate(store, job_id, operations, control):
         _refuse(f"Job {job_id} is not a report-and-hold Job")
     held = projection.stage_states(store, operations, snapshot=snapshot)
     rows = snapshot["stages_by_job"][job_id]
+    # 084C2: THE DECIDING REVIEW IS THE JOB'S DELIVERY REVIEW (`stage_roles.delivery_review`), whatever its key and
+    # however many review pairs precede it (design-code/2's design review decides nothing here). A Job with no
+    # template producer (a REC-8/REC-9 recovery Run) has no delivery review and is decided by its one review.
+    frozen = stage_roles.job_stages(store, job_id)
+    reviews = [one for one in frozen if stage_roles.is_review(one)]
+    deciding = stage_roles.delivery_review(frozen) or (reviews[0] if len(reviews) == 1 else None)
     phases, review = [], []
     for row in rows:
         entry = held[row["stage_id"]]
         live = entry.get("episode") or {}
         assignment = ((entry.get("observed") or {}).get("runtime") or {}).get("assignment") or {}
         phases.append({"stage_id": row["stage_id"], "state": entry["state"], "attempt_id": live.get("attempt_id")})
-        if row["kind"] == "review":
+        if deciding is not None and row["kind"] == deciding["key"]:
             review.append((live.get("attempt_id"), assignment.get("generation")))
     unfinished = [phase["stage_id"] + " (" + str(phase["state"]) + ")" for phase in phases if phase["state"] != "completed"]
     if not phases or unfinished:
         _refuse(f"Job {job_id} has phases that have not finished: {', '.join(unfinished) or 'none planned'}")
     if len(review) != 1:
-        _refuse(f"Job {job_id} has {len(review)} review phases; one accepted review decides its candidate")
+        _refuse(f"Job {job_id} has no delivery review phase (nor, with no producer, one review); that review's "
+                f"accepted verdict decides its candidate")
     verdict = review_verdicts.matching(control, attempt_id=review[0][0], generation=review[0][1])
     if verdict is not None and verdict["disposition"] == "accepted":
         # 00G: the import path revalidates retained evidence byte for byte and

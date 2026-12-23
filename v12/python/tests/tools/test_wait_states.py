@@ -670,3 +670,305 @@ class ImpossibleAdmission(scheduling.PoolCase, tui.Case):
                 argv = cli.doc_argv(cli.placeholders_whole("baton-v12-stack " + concrete))
                 self.assertEqual(argv[0:1], [concrete.split()[0]])
                 self.assertEqual(cli.invocation_problems(argv, leaves), [], concrete)
+
+
+class BoundWorkerWait(scheduling.PoolCase, tui.Case):
+    """095 (owner Round 13, 2026-12-22): a Job waits for its sticky bound worker to keep context reuse. Status, the
+    TUI list and Details, `job status` (`work_show._waiting`) and `job decisions` name that worker and what holds it
+    -- busy only while that attempt is positively running, held while it has not started or has stopped without
+    releasing the worker; the line goes once the Job is dispatched, and a Job waiting for any other reason shows no
+    such line."""
+    publish = WaitStates.publish
+    surfaces = WaitStates.surfaces
+
+    def two_jobs(self, runtime="running"):
+        """Job B's design ran on the one implementer, which binds B's producer slot to it; Job A (unbound) then took
+        that worker, so B's implementation is ready and held only by its bound worker. Job C, unbound, waits on the
+        same worker for ordinary capacity. RUNTIME is A's recorded execution runtime (None: no observation)."""
+        self.activate(scheduling.pool(workers=[scheduling.worker("impl", "implementation", "baton.impl", ["design", "implementation"])]))
+        fixtures.admitted_submit(self.jobs, fixtures.submission(jobs=[
+            fixtures.job("B", stages=[fixtures.stage("design", "work:B"), fixtures.stage("implementation", "work:B")]),
+            fixtures.job("A", stages=[fixtures.stage("implementation", "work:A")]),
+            fixtures.job("C", stages=[fixtures.stage("implementation", "work:C")])]))
+        design = self.attempting(self.jobs, "B/design")
+        self.assertEqual(scheduler.reserve(self.jobs, design)["worker_id"], "impl")
+        scheduler.release(self.jobs, design["attempt_id"], "completed")
+        held = scheduler.reserve(self.jobs, self.attempting(self.jobs, "A/implementation"))
+        self.assertEqual(held["worker_id"], "impl")
+        self.assertEqual(scheduler.role_assignment(self.jobs, "B", "implementation")["worker_id"], "impl")
+        self.attempting(self.jobs, "C/implementation")
+        # SIMULATED control plane: B's design finished (its claim and frozen result) and A's attempt has RUNTIME.
+        self.ops = fixtures.FakeOperations()
+        from baton_v12.job_manager.episodes import identities
+        self.ops.committed("claim", identities(self.ops.authority_uuid, "B/design", 1)[0])
+        self.ops.frozen("B/design", "completed")
+        if runtime is not None:
+            self.ops.observed("A/implementation", claimed_by=True, runtime={
+                "attempt_id": held["assignment_id"], "runtime_id": "runtime-1", "execution_runtime": runtime,
+                "cleanup": None, "assignment": None})
+        self.since = next(row["reserved_at"] for row in scheduler.allocation_rows(self.jobs) if row["assignment_id"] == held["assignment_id"])
+        return self.attempting(self.jobs, "B/implementation"), held
+
+    def stage_of(self, doc, job_id, kind="implementation"):
+        return next(stage for job in doc["jobs"] if job["job_id"] == job_id for stage in job["stages"] if stage["kind"] == kind)
+
+    def decisions(self, doc, run, read=None):
+        """`job decisions` of a live Run whose status read is DOC (or READ's answer): its `run` answer. The
+        Authority's disposition and the Run's state readers are simulated; the wait comes from the status read
+        `job status` lists it from."""
+        import contextlib
+        import io
+        from types import SimpleNamespace
+        from unittest import mock
+        from tools import disposition_command, job_command, job_finish, work_show
+        answer = dict(work=dict(work_id="work:" + run), owner_action=disposition_command.NO_CANDIDATE, due="")
+        pin = SimpleNamespace(work_id="work:" + run, display_id=run, selected_run=run)
+        selector = dict(authority_store="authority.sqlite3", authority_uuid=fixtures.UUID)
+        out = io.StringIO()
+        with mock.patch.object(disposition_command, "pending_answer", lambda taken: dict(answer, work=dict(answer["work"]))), \
+                mock.patch.object(job_command, "runs_of", lambda *args, **kwargs: {"stage": [run]}), \
+                mock.patch.object(job_command, "run_states", lambda *args, **kwargs: {run: (True, False, None)}), \
+                mock.patch.object(job_finish, "run_state", lambda *args: (None, "phases that have not finished")), \
+                mock.patch.object(job_finish, "correction_hold_of", lambda *args: None), \
+                mock.patch.object(work_show, "_read", read or (lambda selected, runs, clock: doc)), contextlib.redirect_stdout(out):
+            self.assertEqual(job_finish.decisions(pin, [], authority=None, selector=selector, clock=lambda: tui.NOW), 0)
+        return json.loads(out.getvalue())["run"]
+
+    def row(self, published, job_id, columns):
+        """The TUI list row of JOB_ID at COLUMNS, its wrapped lines rejoined (the row wraps at spaces)."""
+        session = tui.Case.session(self, published)
+        self.addCleanup(session.close)
+        tui.read(session)
+        while session.state.job_id != job_id:
+            session.key("down")
+        painted = self.painted(session, 40, columns)
+        lines = painted.lines[painted.selected:]
+        block = [lines[0]] + list(__import__("itertools").takewhile(lambda one: one.startswith("    "), lines[1:]))
+        self.assertTrue(all(len(one) <= columns for one in block), block)
+        return block, " ".join(one.strip() for one in block)
+
+    def line(self, state):
+        return "waiting for its worker impl (" + state + ")"
+
+    def test_a_job_waiting_for_its_running_bound_worker_names_it_in_every_surface_until_dispatched(self):
+        waiting, held = self.two_jobs()
+        line = self.line("busy with Run A, phase implementation, reserved at " + self.since)
+        doc = status(self.jobs, self.ops, observed_at=tui.NOW)
+        wait = self.stage_of(doc, "B")["capacity_wait"]
+        self.assertEqual((wait["state"], wait["bound"]), ("WAITING", "impl"))
+        # The status document carries facts; the words are the one reader's.
+        self.assertEqual([(one["kind"], one["worker_id"], one["busy"]["job_id"], one["busy"]["phase"], one["busy"]["execution_runtime"], one["fix"])
+                          for one in wait["causes"]], [("bound-worker", "impl", "A", "implementation", "running", None)])
+        self.assertEqual(job_observation.wait_reason(self.stage_of(doc, "B")), line)
+        # A read scoped to B (`job status B`) still reads what the worker runs for another Run, and its runtime.
+        scoped = status(self.jobs, self.ops, observed_at=tui.NOW, job_ids=["B"])
+        self.assertEqual(job_observation.wait_reason(scoped["jobs"][0]["stages"][1]), line)
+        view = tui.seen(doc, "B")
+        self.assertEqual((view["headline"], view["headline_reason"]), ("WAITING", line))
+        phase = next(one for one in view["phases"] if one["kind"] == "implementation")
+        self.assertEqual(phase["position"], "WAITING; for its bound worker")
+        self.assertIn("WAITING: " + line, phase["facts"])
+        self.assertFalse(any(fact.startswith("Fix:") for fact in phase["facts"]), phase["facts"])
+        # The list row's words leave out the reservation time (owner round 4: it is in Details and `job status`).
+        row_words = self.line("busy with Run A, phase implementation")
+        self.assertEqual(job_observation.index_reason(view), row_words)
+        published = self.surfaces(doc, "B", "WAITING", "WAITING", [line, "WAITING; for its bound worker"])
+        # The TUI list row says those words whole, wrapped rather than cut, at a wide and an ordinary width.
+        for columns in (220, 100):
+            block, joined = self.row(published, "B", columns)
+            self.assertIn("WAITING · " + row_words, joined, block)
+            self.assertNotIn("reserved at", joined)
+        # `job status` and `job decisions` say the same words from the same document.
+        from tools import work_show
+        self.assertEqual([one["reason"] for one in work_show._waiting(doc, ["B"])], [line])
+        self.assertEqual(self.decisions(doc, "B")["waiting"], [line])
+        self.assertNotIn("waiting", self.decisions(doc, "C"))
+        # The catalog names the busy Job by its display id.
+        named = projection.bound_wait_names(next(job for job in doc["jobs"] if job["job_id"] == "B"), {"work:A": {"display_id": "0A1"}})
+        self.assertEqual(tui.seen(dict(doc, jobs=[named]), "B")["headline_reason"], line.replace("Run A", "Job 0A1"))
+        # A Job waiting for ordinary capacity on the same worker, with no binding, shows no such line.
+        self.assertEqual(self.stage_of(doc, "C")["capacity_wait"], dict(state="WAITING", reason="Waiting for worker capacity", workers=["impl"]))
+        self.assertEqual(work_show._waiting(doc, ["C"]), [])
+        self.assertNotIn("waiting for its worker", json.dumps(tui.seen(doc, "C")))
+        # Dispatched: A's attempt ends, B takes its bound worker, and the line is gone.
+        scheduler.release(self.jobs, held["assignment_id"], "completed")
+        self.assertEqual(scheduler.reserve(self.jobs, waiting)["worker_id"], "impl")
+        fresh = status(self.jobs, self.ops, observed_at=tui.NOW)
+        self.assertIsNone(self.stage_of(fresh, "B").get("capacity_wait"))
+        self.assertNotIn("waiting for its worker", json.dumps(tui.seen(fresh, "B")))
+        self.assertNotIn("bound-worker", json.dumps(fresh))
+
+    def test_an_unstarted_stopped_or_unobserved_attempt_holds_the_worker_and_is_never_called_busy(self):
+        for runtime, state in (("not-started", "that attempt has not started yet"),
+                               ("start-requested", "that attempt's start is requested and it is not confirmed running yet"),
+                               ("quiescent", "that attempt has stopped and the worker is not released yet"),
+                               ("destroyed", "that attempt has stopped and the worker is not released yet"),
+                               ("uncertain", "that attempt is not confirmed running (runtime uncertain)"),
+                               (None, "that attempt is not confirmed running (runtime unknown)")):
+            with self.subTest(runtime=runtime):
+                self.setUp()
+                self.two_jobs(runtime)
+                line = self.line("held by Run A, phase implementation, reserved at " + self.since + "; " + state)
+                for doc in (status(self.jobs, self.ops, observed_at=tui.NOW), status(self.jobs, self.ops, observed_at=tui.NOW, job_ids=["B"])):
+                    view = tui.seen(doc, "B")
+                    self.assertEqual((view["headline"], view["headline_reason"]), ("WAITING", line))
+                    self.assertNotIn("busy with", json.dumps(view))
+
+    def test_a_bound_job_waiting_for_another_reason_shows_no_bound_worker_line(self):
+        waiting, held = self.two_jobs()
+        # The bound worker's capacity needs recovery: no capacity wait is guessed, so no bound-worker line either.
+        self.jobs._connection.execute("UPDATE stage_allocations SET allocation_state='recovery-required', recovery_required_at=? WHERE assignment_id=?",
+                                      (fixtures.NOW, held["assignment_id"]))
+        doc = status(self.jobs, self.ops, observed_at=tui.NOW)
+        self.assertNotIn("waiting for its worker", json.dumps(tui.seen(doc, "B")))
+        self.assertNotIn("bound-worker", json.dumps(doc))
+        # A wait the scheduler already named (a paused account) is returned as it is.
+        paused = dict(state="WAITING", reason="account a is paused", workers=["impl"], bound="impl",
+                      causes=[dict(kind="account-paused", reason="account a is paused")])
+        self.assertIs(projection.bound_worker_wait(read_snapshot.load(self.jobs), paused, {}), paused)
+
+    def test_a_scoped_read_observes_the_holding_attempt_canonically_and_renders_only_its_own_run(self):
+        """`job status B` reads again with the Run holding B's bound worker (A) loaded, so A's attempt is observed
+        through the one canonical observation (its own offer's claim); the document still renders only B."""
+        waiting, held = self.two_jobs()
+        first = read_snapshot.load(self.jobs, ["B"])
+        self.assertNotIn("A", first._status_scope[0])
+        self.assertIn("A", read_snapshot.load(self.jobs, ["B"], ["A"])._status_scope[0])
+        doc = status(self.jobs, self.ops, observed_at=tui.NOW, job_ids=["B"])
+        self.assertEqual([job["job_id"] for job in doc["jobs"]], ["B"])
+        self.assertIn("busy with Run A", job_observation.wait_reason(doc["jobs"][0]["stages"][1]))
+
+    def test_a_foreign_claim_on_the_holding_attempt_is_never_busy_evidence(self):
+        """Another store's offer holding the claim on A's derived attempt id, with a running runtime: the canonical
+        observation refuses to bind it (`delegation._bound`), so neither the whole nor the scoped read calls the bound
+        worker busy: both refuse the same way (contained per attempt where it holds a temp-space reservation, 05R)."""
+        self.two_jobs(runtime=None)
+        self.ops.observed("A/implementation", claimed_by="offer-of-another-store", runtime={
+            "attempt_id": self.attempting(self.jobs, "A/implementation")["attempt_id"], "runtime_id": "runtime-x",
+            "execution_runtime": "running", "cleanup": None, "assignment": None})
+        for job_ids in (None, ["B"]):
+            with self.assertRaises(ContractRefusal) as caught:
+                status(self.jobs, self.ops, observed_at=tui.NOW, job_ids=job_ids)
+            self.assertEqual(caught.exception.code, "operation-collision")
+            self.assertIn("offer-of-another-store", caught.exception.message)
+
+    def test_a_foreign_claim_on_the_holder_of_an_inactive_roles_worker_never_makes_job_status_b_unreadable(self):
+        """B's review ran on `rev` (its slot stays bound there) and is finished, so B waits only for `impl`, held by
+        A. C holds `rev` under another store's claim: the whole read refuses on C; the scoped read of B widens only to
+        A (the holder of the worker B waits for), so it never loads C and stays readable."""
+        from baton_v12.job_manager import episodes
+        from baton_v12.job_manager.episodes import identities
+        self.activate(scheduling.pool(workers=[scheduling.worker("impl", "implementation", "baton.impl", ["implementation"]),
+                                               scheduling.worker("rev", "review", "baton.rev", ["review"])]))
+        fixtures.admitted_submit(self.jobs, fixtures.submission(jobs=[
+            fixtures.job("B", stages=[fixtures.stage("review", "work:B-review"), fixtures.stage("implementation", "work:B")]),
+            fixtures.job("A", stages=[fixtures.stage("implementation", "work:A")]),
+            fixtures.job("C", stages=[fixtures.stage("review", "work:C")])]))
+        review = self.attempting(self.jobs, "B/review")
+        self.assertEqual(scheduler.reserve(self.jobs, review)["worker_id"], "rev")
+        scheduler.release(self.jobs, review["attempt_id"], "completed")
+        implementation = self.attempting(self.jobs, "B/implementation")
+        self.assertEqual(scheduler.reserve(self.jobs, implementation)["worker_id"], "impl")
+        scheduler.release(self.jobs, implementation["attempt_id"], "completed")
+        episodes.open_next(self.jobs, "B/implementation", episodes.end_episode(
+            self.jobs, episodes.live_of(self.jobs, "B/implementation"), "abandoned-after-restart", 1))
+        self.assertEqual(scheduler.reserve(self.jobs, self.attempting(self.jobs, "A/implementation"))["worker_id"], "impl")
+        self.assertEqual(scheduler.reserve(self.jobs, self.attempting(self.jobs, "C/review"))["worker_id"], "rev")
+        self.assertEqual(scheduler.role_assignment(self.jobs, "B", "review")["worker_id"], "rev")
+        # SIMULATED control plane: B's review finished; A runs; C's attempt is claimed by another store's offer.
+        self.ops = fixtures.FakeOperations()
+        self.ops.committed("claim", identities(self.ops.authority_uuid, "B/review", 1)[0])
+        self.ops.frozen("B/review", "completed")
+        self.ops.observed("A/implementation", claimed_by=True, runtime={
+            "attempt_id": self.attempting(self.jobs, "A/implementation")["attempt_id"], "runtime_id": "runtime-1",
+            "execution_runtime": "running", "cleanup": None, "assignment": None})
+        self.ops.observed("C/review", claimed_by="offer-of-another-store")
+        with self.assertRaises(ContractRefusal):
+            status(self.jobs, self.ops, observed_at=tui.NOW)
+        scoped = status(self.jobs, self.ops, observed_at=tui.NOW, job_ids=["B"])
+        self.assertEqual([job["job_id"] for job in scoped["jobs"]], ["B"])
+        self.assertIn("waiting for its worker impl (busy with Run A, phase implementation", job_observation.wait_reason(self.stage_of(scoped, "B")))
+        widened = read_snapshot.load(self.jobs, ["B"], projection.unloaded_holders(scoped, read_snapshot.load(self.jobs, ["B"])))
+        self.assertEqual({row["job_id"] for row in widened._connection.tables["jobs"]}, {"A", "B"})
+
+    def test_an_unreadable_status_is_unknown_in_job_decisions_never_no_wait(self):
+        self.two_jobs()
+        said = self.decisions(None, "B", read=lambda selected, runs, clock: OSError("store unreadable"))["waiting"]
+        self.assertEqual(len(said), 1)
+        self.assertTrue(said[0].startswith("UNKNOWN: ") and "store unreadable" in said[0], said)
+
+
+class InstalledBoundWorkerWait(scheduling.PoolCase):
+    """095 round 4 (owner 2026-12-22): the INSTALLED scoped observer -- `job_status.read` over the real Job and
+    control stores, `reading._ReadOnly` -- with A RUNNING ITS INTEGRATION on the worker B is bound to: `job status B`
+    says what the whole read says. And a scoped read widens only to the Run holding the worker B actually waits for:
+    a foreign claim on the holder of a worker B's INACTIVE role is bound to never makes B unreadable. Real Worker
+    Manager acts (offer, acceptance, attempt record, claim, runtime observation); no FakeOperations."""
+
+    def setUp(self):
+        super().setUp()
+        self.manager = self.control()
+        self.acts = self.operations(control=self.manager)
+        for work in ("work:A", "work:B", "work:B-review", "work:C"):
+            self.session.open_work(work)
+        self.activate(scheduling.pool(workers=[
+            scheduling.worker("impl", "implementation", "baton.impl", ["implementation", "integration"]),
+            scheduling.worker("rev", "review", "baton.rev", ["review"])]))
+
+    def rebound(self, stage_id):
+        """The stage's attempt reserves its worker (the Run's sticky binding), then ends; a fresh attempt waits."""
+        from baton_v12.job_manager import episodes
+        attempt = self.attempting(self.jobs, stage_id)
+        held = scheduler.reserve(self.jobs, attempt)
+        scheduler.release(self.jobs, attempt["attempt_id"], "completed")
+        episodes.open_next(self.jobs, stage_id, episodes.end_episode(self.jobs, episodes.live_of(self.jobs, stage_id), "abandoned-after-restart", 1))
+        return held["worker_id"]
+
+    def running(self, stage_id, offer_id=None):
+        """The stage's attempt reserves its worker and RUNS: the real offer (issued by the manager's own admit, or,
+        with OFFER_ID, by another store naming the same attempt), its acceptance, attempt record and claim, and the
+        observed running runtime axis."""
+        from baton_v12.job_manager import submission as submitted
+        from baton_v12.worker_manager.attempts import observe, record_attempt
+        from baton_v12.worker_manager.offers import accept_offer, issue_offer, submit_claim
+        attempt = self.attempting(self.jobs, stage_id)
+        scheduler.reserve(self.jobs, attempt)
+        job = submitted.job_of(self.jobs, attempt["job_id"])
+        offer = offer_id or attempt["offer_id"]
+        if offer_id is None:
+            self.acts.admit(attempt, job)
+        else:
+            issue_offer(self.manager, self.acts.port, offer_id=offer, work_id=attempt["work_id"], runtime_attempt_id=attempt["attempt_id"],
+                        input_digest=job["input_digest"], policy_digest=job["policy_digest"], profile_digest=attempt["profile_digest"],
+                        profile_name=attempt["profile_name"], mint_bearer=self.mint)
+            self.deliver(dict(bearer=self.minted[-1]))
+        accept_offer(self.manager, self.acts.port, offer_id=offer, decision="accept", bearer=self.delivered[-1]["bearer"], now=fixtures.NOW,
+                     runtime_attempt_id=attempt["attempt_id"], work_ref={"authority_uuid": fixtures.UUID, "work_id": attempt["work_id"]})
+        record_attempt(self.manager, attempt_id=attempt["attempt_id"], adapter_name="acp", adapter_digest="sha256:" + "3" * 64,
+                       profile_digest=attempt["profile_digest"], input_digest=job["input_digest"], policy_digest=job["policy_digest"])
+        submit_claim(self.manager, self.acts.port, offer_id=offer)
+        observe(self.manager, attempt_id=attempt["attempt_id"], axis="execution_runtime", value="running")
+        return attempt
+
+    def read(self, job_ids=None):
+        from tools import job_status
+        return job_status.read({"BATON_V12_JOB_STORE": self.job_path, "BATON_V12_CONTROL_STORE": self.control_path,
+                                "BATON_V12_AUTHORITY_UUID": fixtures.UUID}, clock=lambda: fixtures.NOW, job_ids=job_ids)
+
+    def waiting_reason(self, document, job_id="B"):
+        job = next(one for one in document["jobs"] if one["job_id"] == job_id)
+        return job_observation.job_view(document, job)["headline_reason"]
+
+    def test_job_status_b_agrees_with_status_while_a_runs_its_integration_on_bs_bound_worker(self):
+        fixtures.admitted_submit(self.jobs, fixtures.submission(jobs=[
+            fixtures.job("B", stages=[fixtures.stage("implementation", "work:B")]),
+            fixtures.job("A", stages=[fixtures.stage("integration", "work:A")])]))
+        self.assertEqual(self.rebound("B/implementation"), "impl")
+        self.running("A/integration")
+        whole, scoped = self.read(), self.read(["B"])
+        self.assertEqual([one["job_id"] for one in scoped["jobs"]], ["B"])
+        self.assertIn("waiting for its worker impl (busy with Run A, phase integration, reserved at ", self.waiting_reason(whole))
+        self.assertEqual(self.waiting_reason(scoped), self.waiting_reason(whole))
+        stage = lambda document: next(one for one in document["jobs"] if one["job_id"] == "B")["stages"][0]["capacity_wait"]
+        self.assertEqual(stage(scoped), stage(whole))
+        self.assertEqual(stage(scoped)["causes"][0]["busy"]["execution_runtime"], "running")

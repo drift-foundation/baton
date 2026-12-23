@@ -1,0 +1,12 @@
+{
+  "schema": "baton.v12.job-template/1",
+  "template": "implementation-review/3",
+  "stages": [
+    {"id": "implementation", "name": "Implementation", "role": "implementation", "kind": "produce",
+     "depends_on": [], "consumes": [],
+     "produces": [{"output": "proposal", "max_bytes": 1048576}, {"output": "handoff"}]},
+    {"id": "review", "name": "Review", "role": "review", "kind": "review",
+     "depends_on": ["implementation"], "consumes": ["proposal"],
+     "produces": [{"output": "findings"}, {"output": "logs"}, {"output": "response"}]}
+  ]
+}

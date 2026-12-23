@@ -35,9 +35,11 @@ from baton_v12.job_manager.submission import (boundary_seconds,
                                               submission_of)
 
 if __package__:
+    from . import fixtures
     from .fixtures import (NOW, UUID, WORK_A, FakeOperations, JobManagerCase,
                            job, stage, submission)
 else:
+    import fixtures
     from fixtures import (NOW, UUID, WORK_A, FakeOperations, JobManagerCase,
                           job, stage, submission)
 
@@ -798,12 +800,7 @@ class ReplayAndIdentity(CreationCase):
         submit(self.jobs, submission(submission_id="sub-prior",
                                      jobs=[job("job-prior", stages=[
                                          stage("implementation", WORK_A)])]))
-        self.jobs._connection.execute(
-            "INSERT INTO fresh_attempts (job_id, prior_job_id, "
-            "prior_attempt_ids, work_id, submission_id, state, request, "
-            "submission_signature, intended_at, admitted_at, incarnation) "
-            "VALUES (?, 'job-prior', '[]', ?, 'sub-retry', 'intended', "
-            "'{}', 'x', ?, NULL, 'jobs-1')", (JOB, WORK_A, NOW))
+        fixtures.fresh_attempt_row(self.jobs, JOB, "job-prior", submission_id="sub-retry", state="intended")
         caught = self.refused()
         self.assertIn("fresh attempt", caught.message)
         self.assertEqual(self.binding.created, [])
@@ -1558,12 +1555,7 @@ class OneIdentityHasOneOwnerAcrossEveryEntryPoint(CreationCase):
         submit(self.jobs, submission(submission_id="sub-prior",
                                      jobs=[job("job-prior", stages=[
                                          stage("implementation", WORK_A)])]))
-        self.jobs._connection.execute(
-            "INSERT INTO fresh_attempts (job_id, prior_job_id, "
-            "prior_attempt_ids, work_id, submission_id, state, request, "
-            "submission_signature, intended_at, admitted_at, incarnation) "
-            "VALUES (?, 'job-prior', '[]', ?, ?, 'intended', '{}', 'x', ?, "
-            "NULL, 'jobs-1')", (JOB, WORK_A, f"sub-{JOB}", NOW))
+        fixtures.fresh_attempt_row(self.jobs, JOB, "job-prior", state="intended")
         caught = self.refused()
         self.assertIn("RESERVED by a fresh attempt", caught.message)
         self.assertEqual(self.binding.created, [])

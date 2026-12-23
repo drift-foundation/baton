@@ -650,7 +650,7 @@ def _collected(control, port, adapter, *, attempt_id, retention_disposition,
 
 def prepare_implementation(control, *, line_id, attempt_id, generation,
                            worker_id, profile, based_checkpoint_id=None,
-                           preparing=None):
+                           preparing=None, advancing=False):
     """Grant this attempt the line's ONE writer and compose its mount.
 
     `based_checkpoint_id` is what makes a correction round the SAME line rather
@@ -664,11 +664,14 @@ def prepare_implementation(control, *, line_id, attempt_id, generation,
     checkout created once by `create_line`; a correction writer attaches to it
     again. That is the property the two-Job proof has to demonstrate, and it is
     a property of the accepted provider rather than of this driver.
+
+    084C3: `advancing` admits the NEXT PRODUCER after an intermediate checkpoint, which it names in
+    `based_checkpoint_id` (`review_cycles.grant_writer`); the caller decides it from the frozen stage lookup.
     """
     granted = review_cycles.grant_writer(
         control, line_id=line_id, attempt_id=attempt_id, generation=generation,
         worker_id=worker_id, profile=profile,
-        based_checkpoint_id=based_checkpoint_id)
+        based_checkpoint_id=based_checkpoint_id, advancing=advancing)
     # W285465: the acting preparation's own capability travels to the writer boundary, so
     # the writer holding the window is not refused by it at the line adoption. It is
     # validated at the adoption entry, which owns that rule; nothing here interprets it.

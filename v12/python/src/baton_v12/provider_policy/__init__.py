@@ -148,6 +148,14 @@ def digest(value):
     return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
+def content_named(profile, prefix, *, digest=digest):
+    """W02W: THE ONE RULE naming a composed runtime profile by its content -- PREFIX, a dash and the hex of the
+    digest of every member but the name (`tools.next_run_bindings.content_named` reads it with the contracts
+    digest; a provider delivery recomposed for an assignment reads it here)."""
+    return dict(profile, name=prefix + "-" + digest({key: value for key, value in profile.items()
+                                                     if key != "name"})[7:])
+
+
 def _text(value, what):
     if type(value) is not str or not value or len(value) > 256 or any(ord(c) < 32 for c in value):
         raise PolicyRefusal(what + " must be explicit bounded text")
@@ -180,6 +188,18 @@ def _context_label(provider, *, research=False, design=False):
             "placement": "prompt-prefix", "roles": ["design"] if design else ["research"] if research else list(LABEL_ROLES[provider]), "bound": LABEL_BOUND}
 
 
+def launch_roles(document):
+    """084L3 (owner Round 12: "workers can fulfil any role"; owner 2026-12-22: existing configurations load unchanged):
+    THE ROLES an adapter DOCUMENT launches -- its bound label's, and for a design adapter also its provider's ordinary
+    label roles (`LABEL_ROLES`), the implementation and review launches a design worker serves in other lanes
+    (`single_worker.lane_given`). The bound label itself is unchanged, so an installed design adapter keeps its identity."""
+    bound = document.get("context_label") if type(document) is dict else None
+    roles = list(bound["roles"]) if type(bound) is dict and type(bound.get("roles")) is list else []
+    if type(document) is dict and document.get("design") is True and document.get("provider") in LABEL_ROLES:
+        roles += [one for one in LABEL_ROLES[document["provider"]] if one not in roles]
+    return roles
+
+
 def managed_payloads(document):
     """(path, bytes, sha256) for home.prepare, checked against the adapter."""
     entries = document.get("managed_entries") if type(document) is dict else None
@@ -194,9 +214,9 @@ def context_label(document, role):
     """The exact label bytes for one adapter and launch role."""
     bound = document.get("context_label") if type(document) is dict else None
     provider = document.get("provider") if type(document) is dict else None
-    if provider not in LABEL_ROLES or bound != _context_label(provider, research=document.get("research") is True, design=document.get("design") is True):
+    if provider not in LABEL_ROLES or bound != _context_label(provider, **adapter_options(document)):
         raise PolicyRefusal("execution-context label is not this build's template")
-    if type(role) is not str or role not in bound["roles"]:
+    if type(role) is not str or role not in launch_roles(document):
         raise PolicyRefusal("launch role has no execution-context label")
     entries = [one for one in document.get("managed_entries", []) if type(one) is dict and one.get("kind") == INSTRUCTIONS_KIND]
     if len(entries) != 1 or type(document.get("home")) is not str:
@@ -245,14 +265,31 @@ def reasoning_level_arguments(provider, level):
     return [one.replace("{level}", level) for one in REASONING_ARGUMENTS[provider]]
 
 
+# 084B1c: WHAT A WORKER IS (its provider account in an image at one CLI build) and WHAT AN ASSIGNMENT RUNS (the model
+# and the identity its provider reports for it, together). A worker's own selection may omit the model pair: each
+# assignment then names it (`attribution.assigned_selection`) before any argv is composed.
+WORKER_MEMBERS = ("provider", "cli_build")
+MODEL_MEMBERS = ("requested_model", "reported_identity")
+
+
+def adapter_options(document):
+    """084B1c: THE ONE READING of the variant options a composed adapter DOCUMENT was made with (`adapter`'s
+    `research` and `design`), so a re-composition keeps them whatever the worker's role says."""
+    return {"research": document.get("research") is True, "design": document.get("design") is True}
+
+
 def selection(value):
-    members = {"provider", "requested_model", "reported_identity", "cli_build"}
+    members = set(WORKER_MEMBERS) | set(MODEL_MEMBERS)
     # `service_tier` and `reasoning_level` (05Q) are the optional members.
     # Unset is spelled by omitting them, so a selection without either keeps
     # its existing bytes and digest.
-    if type(value) is not dict or not members <= set(value) <= members | {"service_tier", "reasoning_level"}:
-        raise PolicyRefusal("provider selection requires provider, model, exact reported identity and CLI build")
-    for key in sorted(members):
+    if type(value) is not dict or not set(WORKER_MEMBERS) <= set(value) <= members | {"service_tier", "reasoning_level"}:
+        raise PolicyRefusal("provider selection requires provider and CLI build, and at most a model, its exact "
+                            "reported identity, a service tier and a reasoning level")
+    named = [key for key in MODEL_MEMBERS if key in value]
+    if named and len(named) != len(MODEL_MEMBERS):
+        raise PolicyRefusal("a selection names a model and its exact reported identity together, or neither")
+    for key in sorted(set(WORKER_MEMBERS) | set(named)):
         _text(value[key], key)
     if value["provider"] not in REALIZATIONS:
         raise PolicyRefusal("selected provider has no supported policy realization")
@@ -283,7 +320,7 @@ def validate_execution(document, role, provider_context=None):
         if role != "research" or document.get("research") is not True or provider_context is not None:
             raise PolicyRefusal("research requires its fresh report-only adapter")
     if document.get("provider") == "codex":
-        if provider_context is not None or role not in document["context_label"]["roles"]:
+        if provider_context is not None or role not in launch_roles(document):
             raise PolicyRefusal("Codex requires a fresh launch in a declared label role")
 
 
@@ -357,7 +394,7 @@ def validate_adapter(document, selected, *, adapter_digest, tool_policy_digest):
         raise PolicyRefusal("adapter implements a different Job tool policy")
     if selected.get("provider") == "claude" and document.get("credential") != REALIZATIONS["claude"]["credentials"]:
         raise PolicyRefusal("incompatible Claude manager/image credential contract; mounted-readonly delivery required")
-    expected = adapter(selected, network=document.get("network"), research=document.get("research") is True, design=document.get("design") is True)
+    expected = adapter(selected, network=document.get("network"), **adapter_options(document))
     if document != expected:
         raise PolicyRefusal("adapter is not this build's selected realization")
     return deepcopy(document)
@@ -365,8 +402,11 @@ def validate_adapter(document, selected, *, adapter_digest, tool_policy_digest):
 
 def argv(document, selected, prompt):
     selected = selection(selected)
-    if document != adapter(selected, network=document.get("network"), research=document.get("research") is True, design=document.get("design") is True):
+    if document != adapter(selected, network=document.get("network"), **adapter_options(document)):
         raise PolicyRefusal("provider command policy disagrees")
+    if "requested_model" not in selected:
+        # 084B1c: a worker names no model; the assignment's selection (`attribution.assigned_selection`) does.
+        raise PolicyRefusal("this assignment names no model and its worker names none; the provider is told one model")
     rule = document["argv_policy"]
     return [rule["program"], *rule["fixed"], rule["model_argument"], selected["requested_model"],
             *rule.get("reasoning_level", {}).get("arguments", []),
@@ -383,8 +423,8 @@ def delivery(binding, *, adapter_digest, profile_digest, tool_policy_digest,
     profile = binding["runtime_profile"]
     if (type(profile) is not dict or profile.get("schema") != "baton.single-implementation-runtime-profile/2"
             or digest(profile) != profile_digest or any(profile.get(key) != value for key, value in
-            (("provider", selected["provider"]), ("model", selected["requested_model"]),
-             ("reported_identity", selected["reported_identity"]), ("cli_build", selected["cli_build"]),
+            (("provider", selected["provider"]), ("model", selected.get("requested_model")),
+             ("reported_identity", selected.get("reported_identity")), ("cli_build", selected["cli_build"]),
              ("service_tier", selected.get("service_tier")),
              ("reasoning_level", selected.get("reasoning_level"))))):
         raise PolicyRefusal("selected profile identity disagrees")

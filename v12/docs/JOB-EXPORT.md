@@ -34,6 +34,7 @@ Every member below is present except `archived_at`, which is optional.
 | `title`, `objective` | the current title and objective (the latest revision; earlier revisions are not carried). Null when the source recorded none: load refuses that Job until the file supplies one |
 | `tier` | the owner's starting cost tier, or null |
 | `fit` | the Job's task kind slug, or null |
+| `template` | the Job's template as `NAME/N` (`implementation-review/4`, or a team template such as `team-review/1`), or `baton.v12.manual-research/1` for a MANUAL Job: its latest Run's, else the one a load recorded on it. Export writes null for a Job that never had a Run and names those Jobs before the load it prints. There is no default template (owner ruling 2026-12-21), so load refuses an entry without the member or with null, naming every such Job: set it to the template the Job's next Run uses. Load reads `design-code/1` as `design-code/2` (retired), refuses a template the loading instance neither carries nor has installed (install it first with `template add`), and records it on the Job |
 | `labels` | the sorted label set |
 | `tags` | `[{key, value}]`, sorted by key |
 | `prerequisites` | canonical IDs of the Jobs this Job waits for (active edges); each is in the same file |
@@ -42,7 +43,7 @@ Every member below is present except `archived_at`, which is optional.
 | `evidence` | set exactly when the outcome is `satisfied-elsewhere`: `{kind, reference}`, kind `main-commit` (a full commit hash) or `work` (a canonical Job ID). A satisfied-elsewhere closure that cited a Run of the source instance is exported as `satisfying` with its prose, because Runs are not carried |
 | `threads` | `[{name, opened_by, opened_at}]`, in opening order |
 | `messages` | `[{thread, author, at, body}]`: every message of every thread in one publication order; load keeps the order, authors and times |
-| `archived_at` | optional: present only for a closed Job archived in the source, the UTC instant of its archive (the latest visibility decision status reads). Load records the Job archived at that instant, through the archive owner; absent or null, the Job loads visible. An open Job never carries it |
+| `archived_at` | optional: present only for a Job archived in the source, open or closed (093), the UTC instant of its archive (the latest visibility decision status reads). Load records the Job archived at that instant, through the archive owner; absent or null, the Job loads visible. An archived open Job with a recorded integration in the source (an earlier `job finish` archived it open) is exported closed, `satisfying`, with the prose `job finish` closes it with |
 
 Not carried: Runs and their attempts, evidence, candidates, credentials,
 accounts, the worker pool, the model catalog, projects (every loaded Job
@@ -71,15 +72,21 @@ meaning, or a new required member, is a new `export_version`. A new optional
 member whose absence means exactly what a file without it meant keeps the
 version: every earlier file of the version still loads unchanged (`archived_at`
 was added this way). A release that predates such a member refuses a file that
-carries it, naming the unknown member.
+carries it, naming the unknown member. `template` departs from this rule: it
+was added as a required member within version 1, because DESIGN's no-default-
+template rule (owner 2026-12-21) refuses an entry without one, naming the
+member to add, rather than refusing the file's version. A version-1 file
+written before it is refused that way; the upgrade path is unaffected, because
+the NEW release's `job export` writes the file.
 
 ## Loading rules
 
 The whole file is checked before anything is written. New Jobs are recorded in
 one Authority transaction under the load's `--request-id`; the same id with the
 same file replays the first result. A Job already present with the same content
-is left unchanged. A later load never adds a tier or kind to an existing Job:
-only the load that recorded the Job completes a tier or kind it did not finish
-recording, when that same command is rerun. A Job present with other content
-(a tier or kind included), or a display ID another Job holds, refuses the whole
-load, naming the Job and the fix.
+is left unchanged. A later load never adds a tier, kind or template to an
+existing Job: only the load that recorded the Job completes one it did not
+finish recording, when that same command is rerun. A Job present with other
+content (a tier, kind or template included), or a display ID another Job holds,
+refuses the whole load, naming the Job and the fix. Install every team template
+the file names (`template add FILE --instance I`) before the load.

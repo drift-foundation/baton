@@ -123,6 +123,7 @@ def source(settings, *, published=None, publisher=None, max_snapshot_bytes=None)
         return taken
     snapshot.read_thread = lambda job_id: read_thread(settings, job_id)
     snapshot.read_objective = lambda work_id: read_objective(settings, work_id)
+    snapshot.read_rounds = lambda job_id: read_rounds(settings, job_id)
     return snapshot
 
 
@@ -159,3 +160,15 @@ def read_thread(settings, job_id):
     from baton_v12.job_manager import main_thread
     with _selected_stores(settings, 'v12-thread-reader') as (jobs, authority):
         return main_thread.read(jobs, authority, job_id)
+
+
+def read_rounds(settings, job_id):
+    """094: one Run's recorded exchange (`run_progress.exchange`: each attempt's report, verdicts and
+    findings), for the TUI Details of the selected Run and `job rounds`; never in the status document.
+    Fresh read-only connections in the calling reader thread."""
+    from baton_v12.job_manager import JobStore, run_progress
+    from baton_v12.worker_manager import ControlStore
+    with JobStore.open_readonly(settings['BATON_V12_JOB_STORE'], authority_uuid=settings['BATON_V12_AUTHORITY_UUID'],
+                                incarnation='v12-rounds-reader', clock=_utc_now) as jobs, \
+            ControlStore.open_readonly(settings['BATON_V12_CONTROL_STORE'], incarnation='v12-rounds-reader', clock=_utc_now) as control:
+        return run_progress.exchange(jobs, control, job_id)

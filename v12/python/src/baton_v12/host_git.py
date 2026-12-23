@@ -113,6 +113,19 @@ def worktree(repository, *args):
                     "GIT_CEILING_DIRECTORIES": _ceiling(repository)}, repository)
 
 
+def beside(repository, work_tree, *args):
+    """09A (DESIGN FILE-3): Baton's own worktree repository read AGAINST a
+    worker-written work tree: GIT_DIR=<repository>/.git (a real directory, as
+    `worktree` requires), GIT_WORK_TREE=<work_tree>, cwd <work_tree>. Only for
+    asking Baton's Git which of that tree's paths its .gitignore rules exclude:
+    the work tree's own `.git` is never opened (GIT_DIR is Baton's)."""
+    worktree(repository)
+    _directory(work_tree, "the work tree")
+    return Command(_KEY, "beside", ("git", "-C", work_tree, *_words(args)),
+                   {"GIT_DIR": os.path.join(repository, ".git"), "GIT_WORK_TREE": work_tree,
+                    "GIT_CEILING_DIRECTORIES": _ceiling(work_tree)}, work_tree)
+
+
 def bare(store, *args):
     """A store Baton itself created bare (`fresh("init", "--bare", ...)`):
     GIT_DIR=<store>, cwd <store>."""
@@ -183,7 +196,7 @@ def spawn(command, *, prefix=(), extra=None, **options):
                             cwd=command.cwd, **options)
 
 
-def answer(command, *, extra=READ, timeout=120, refuse=None, exact=False, status=False):
+def answer(command, *, extra=READ, timeout=120, refuse=None, exact=False, status=False, input=None):
     """THE ONE "run a host Git command and read its answer" helper (07S round 2; formerly
     `job_finish._git` and `ordinary_proof._git`, which were this code twice): `run` the Command
     (with `extra`, a read's `READ` by default) and answer its stripped stdout, or None when Git
@@ -193,9 +206,10 @@ def answer(command, *, extra=READ, timeout=120, refuse=None, exact=False, status
     ends a line with is removed and bytes that are not UTF-8 are kept (`surrogateescape`), so a
     recorded path names exactly the directory it recorded. `status` (07S round 5): answer
     `(exit status, text)` -- stdout on success, the stderr tail otherwise, `(None, why)` when the
-    Command is refused -- so a caller can tell Git's "no such ref" (1) from "not a repository" (128)."""
+    Command is refused -- so a caller can tell Git's "no such ref" (1) from "not a repository" (128).
+    `input` (09A): bytes for the command's stdin (`check-ignore --stdin`)."""
     try:
-        done = run(command, extra=extra, capture_output=True, timeout=timeout)
+        done = run(command, extra=extra, capture_output=True, timeout=timeout, input=input)
     except (Refused, OSError) as failure:
         if status and isinstance(failure, Refused):
             return None, str(failure)

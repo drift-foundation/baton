@@ -38,12 +38,13 @@ import contextlib
 import contextvars
 import json
 
+from .. import exits
 from ..contracts import ContractRefusal
 from ..contracts.errors import name_value
 from ..worker_manager import boundaries
 from . import (cancellation, delegation, documents, ending, episodes, execution_limits,
                job_control, native_handoffs, scheduler, schema,
-               submission, cost_tier)
+               stage_roles, submission, cost_tier)
 
 __all__ = ["ACT_OUTCOMES", "EXCHANGE_OWED", "gates_of", "materialized",
            "owed_acts",
@@ -160,7 +161,7 @@ def _temp_space_exits(store, attempt_id, observed):
     if type(message) is not str:
         return None
     if observed.get("start_failure") and temp_space.VERIFIER_STARTED in message:
-        return [{"label": "none", "command": None, "text": temp_space.VERIFIER_STARTED}]
+        return [exits.exit("none", None, temp_space.VERIFIER_STARTED)]
     try:
         held = temp_space_ledger.verifier_refusal_of(store, attempt_id, message)
     except ContractRefusal:
@@ -177,7 +178,7 @@ def _exits_unevaluated(held):
     from ..worker_manager import temp_space
     if not any(one["command"] for one in held["exits"]):
         return [dict(one) for one in held["exits"]]
-    return [{"label": "none", "command": None, "text": temp_space.EXITS_UNEVALUATED, "refusal": held["refusal"]}]
+    return [dict(exits.exit("none", None, temp_space.EXITS_UNEVALUATED), refusal=held["refusal"])]
 
 
 def temp_space_exits_now(document, store, authority):
@@ -218,22 +219,22 @@ def temp_space_exits_now(document, store, authority):
                 answers[run] = (temp_space.EXITS_UNREAD, [getattr(failure, "message", None) or f"{type(failure).__name__}: {failure}"])
         return answers[run]
 
-    def now(run, exits):
-        refusal = next((one.get("refusal") for one in exits if isinstance(one, dict) and one.get("refusal")), None)
+    def now(run, journalled):
+        refusal = next((one.get("refusal") for one in journalled if isinstance(one, dict) and one.get("refusal")), None)
         try:
             held = None if refusal is None else temp_space_ledger.verifier_refusal(store, refusal)
         except Exception as failure:                        # noqa: BLE001 -- said in place; the rest of status is read
             # Round 5: THE JOURNALLED COMMANDS THEMSELVES COULD NOT BE READ
             # AGAIN. That is this refusal's line, with its cause, and no
             # command; nothing else in the document depends on it.
-            return [{"label": "none", "command": None, "text": temp_space.EXITS_UNREAD_JOURNAL + ": " + (
-                getattr(failure, "message", None) or f"{type(failure).__name__}: {failure}") + ". " + temp_space.EXITS_AGAIN}]
+            return [exits.exit("none", None, temp_space.EXITS_UNREAD_JOURNAL + ": " + (
+                getattr(failure, "message", None) or f"{type(failure).__name__}: {failure}") + ". " + temp_space.EXITS_AGAIN)]
         if held is None:
-            return exits
+            return journalled
         said, why = answer(run)
         if not why:
             return held["exits"]
-        return [{"label": "none", "command": None, "text": said + ": " + "; and ".join(why) + ". " + temp_space.EXITS_AGAIN}]
+        return [exits.exit("none", None, said + ": " + "; and ".join(why) + ". " + temp_space.EXITS_AGAIN)]
 
     jobs, changed = [], False
     for job in document.get("jobs") or ():
@@ -756,7 +757,7 @@ def _ending_owed(entry):
     return type(observed.get("output")) is dict
 
 
-def materialized(store, stages=None, *, job_ids=None):
+def materialized(store, stages=None, *, job_ids=None, holders=()):
     """Every JOB-OWNED row a derivation composes, read at ONE moment.
 
     W319114. WHY THIS IS A SEPARATE FUNCTION AND WHY IT TAKES NO
@@ -813,7 +814,7 @@ def materialized(store, stages=None, *, job_ids=None):
         return held
     mark = projection_cache.snapshot_mark(store, stages, job_ids)
     source = store
-    store = load(store, job_ids)
+    store = load(store, job_ids, holders) if holders else load(store, job_ids)
     with store.read_snapshot():
         now = store._now()
         manual_jobs = manual.snapshot_in(store._connection, now)
@@ -839,6 +840,7 @@ def materialized(store, stages=None, *, job_ids=None):
             allocation = scheduler.allocation_of(store, live["attempt_id"]) if live is not None else None
             stage = scheduler.effective_stage(stage, pool, allocation)
             reserved = scheduler.allocation_rows(store, stage_id)
+            starts = owner_phase_start.selections(store, stage["job_id"])
             owned[stage_id] = {
                 "takeover_allowed": manual_takeover.allowed(store, stage["job_id"], live["attempt_id"] if live else None),
                 "manual_takeover": manual_takeover.receipt_of(store, stage["job_id"]),
@@ -846,8 +848,14 @@ def materialized(store, stages=None, *, job_ids=None):
                 "settlement": settlements.get(live["attempt_id"]) if live else None,
                 "cancelled_hold": bool(live) and (stage_id, live["episode"]) in cancelled_holds,
                 "owner_start_history": start_withdrawal.views(store, stage["job_id"]),
-                "owner_starts": owner_phase_start.selections(store, stage["job_id"]),
+                "owner_starts": starts,
+                # 084C4: the Job's frozen stage records for an adopting owner start, and the lookup's refusal
+                # when they cannot be read (kept for the closed gate's state).
+                **dict(zip(("frozen_stages", "frozen_stages_refusal"), _adopting_stages(store, stage["job_id"], starts))),
                 "stage": stage, "episode": live, "manual_phase": selections.get(stage["job_id"]),
+                # 084B3: whether this stage is a review by its frozen kind, the one predicate a response
+                # dependency reads (`native_handoffs.response_satisfies_dependency`).
+                "review_stage": _review_stage(store, stage),
                 "recovery_gate": execution_gate(store, stage["job_id"]),
                 "same_job_recovery": same_job_recovery.current(store, stage["job_id"]),
                 # W385695 / DESIGN REC-9: AND THE PUBLICATION RECOVERY'S OWN
@@ -1221,6 +1229,15 @@ def _design_gate(store, stage):
     return documents.dependency_gate(stage_id=stage['stage_id'], state='design-approval', open=ready)
 
 
+def _review_stage(store, stage):
+    """`native_handoffs.is_review_stage` of one stage row; False (the gate stays shut) for a Job whose frozen stages
+    cannot be read, which its own admission reports."""
+    try:
+        return native_handoffs.is_review_stage(store, stage["job_id"], stage["kind"])
+    except ContractRefusal:
+        return False
+
+
 def gates_of(stage, held):
     """This stage's dependency gates, each with the state that decides it.
 
@@ -1282,13 +1299,32 @@ def gates_of(stage, held):
             and found is not None and found.get('episode') is not None
             and found['episode']['attempt_id'] == recovered['episodes'][stage_id]['attempt_id'])
         from . import manual_direction
-        adopted = any(manual_direction.covers(one, entry.get('attempt') or {}, found)
-            for one in entry.get('owner_starts', []) if gate['job_id'] == stage['job_id'] and gate['kind'] == 'implementation')
+        adopted = any(manual_direction.covers(one, entry.get('attempt') or {}, found, entry.get('frozen_stages', ()), gate['kind'])
+            for one in entry.get('owner_starts', []) if gate['job_id'] == stage['job_id'])
         opened = adopted or recovered_input or state == "completed" or \
-            native_handoffs.response_satisfies_dependency(stage, found)
+            native_handoffs.response_satisfies_dependency(stage, found, review=entry.get("review_stage"))
+        refused = entry.get('frozen_stages_refusal')
+        if refused and not opened and gate['job_id'] == stage['job_id'] and any(
+                one.get('adoption') and one.get('attempt_id') == (entry.get('attempt') or {}).get('attempt_id')
+                for one in entry.get('owner_starts', [])):
+            # 084C4: THE ADOPTION COULD NOT BE DECIDED, and the gate says why rather than a bare predecessor state.
+            state = f"stage-records-unreadable: {refused}"
         gates.append(documents.dependency_gate(
             stage_id=stage_id, state=state, open=opened))
     return gates
+
+
+def _adopting_stages(store, job_id, starts):
+    """084C4: `(records, refusal)` -- THE JOB'S FROZEN STAGE RECORDS for `manual_direction.covers`, read only when an
+    owner start adopted a review (`()` otherwise, so an ordinary stage reads nothing more), and `None` or the lookup's
+    refusal message. A read-only snapshot never refuses: unreadable records answer `()`, which opens no gate (fails
+    closed), and the adopted review's gate carries the refusal as its state (`gates_of`)."""
+    if not any(one.get('adoption') for one in starts):
+        return (), None
+    try:
+        return stage_roles.job_stages(store, job_id), None
+    except ContractRefusal as refused:
+        return (), refused.message
 
 
 def predecessor_attempts(stage, held):
@@ -1544,14 +1580,15 @@ REFRESH_EXITS = "stage.refresh-exits"
 
 
 def _deferral_exits(store, stage_id, one):
-    """05L-D round 3: `{"exits": [...]}` for a refresh reason whose commands were journalled as data, else nothing.
+    """05L-D round 3: `{"exits": [...]}` for a reason whose commands were journalled as data, else nothing.
 
+    A refresh reason (05L-D) or any refused owed act (09A: a refused conclude).
     The reason's row names the journalled record by its operation identity
-    (`manager._refresh_exits`). The record is accepted only as that kind,
+    (`manager._journal_exits`). The record is accepted only as that kind,
     committed, and naming this same stage, episode and attempt; anything else
     publishes no command at all. The commands are never read from `message`.
     """
-    if one["act"] != REFRESH_ACT or one["operation_id"] is None:
+    if one["operation_id"] is None:
         return {}
     try:
         record = store.operation_record(one["operation_id"])
@@ -1640,25 +1677,20 @@ def _recorded_phase_names(store, job_id):
     document; the full creation reader still reports such a row's integrity
     at the affected Job's admission.
     """
-    seen, held = set(), job_id
-    while held not in seen:
-        seen.add(held)
-        row = read_rows(store._connection, 'template_jobs', columns=('resolution',), equal=(('job_id', held),)).fetchone()
-        if row is not None:
-            try:
-                stages = json.loads(row[0]).get('stages')
-            except (TypeError, ValueError, AttributeError):
-                return {}
-            if type(stages) is not list:
-                return {}
-            return {stage['kind']: stage['phase'] for stage in stages
-                    if type(stage) is dict and type(stage.get('kind')) is str
-                    and type(stage.get('phase')) is str and stage['phase'].strip()}
-        prior = read_rows(store._connection, 'fresh_attempts', columns=('prior_job_id',), equal=(('job_id', held),)).fetchone()
-        if prior is None:
-            return {}
-        held = prior[0]
-    return {}
+    from . import stage_roles
+    origin = stage_roles.origin_job(store, job_id)
+    if origin is None:
+        return {}
+    row = read_rows(store._connection, 'template_jobs', columns=('resolution',), equal=(('job_id', origin),)).fetchone()
+    try:
+        stages = json.loads(row[0]).get('stages')
+    except (TypeError, ValueError, AttributeError):
+        return {}
+    if type(stages) is not list:
+        return {}
+    return {stage['kind']: stage['phase'] for stage in stages
+            if type(stage) is dict and type(stage.get('kind')) is str
+            and type(stage.get('phase')) is str and stage['phase'].strip()}
 
 
 def facts_reader(control):
@@ -1712,7 +1744,96 @@ def integration_reader(operations):
     return held
 
 
+BOUND_WORKER = "bound-worker"
+
+
+def bound_worker_wait(store, wait, held):
+    """095 (owner Round 13, 2026-12-22): the ordinary capacity WAIT (`scheduler.capacity_wait`) of a ready phase
+    held ONLY because its bound worker (the wait's `bound`, the scheduler's own binding decision) holds another
+    attempt, with one `bound-worker` cause carrying FACTS, never prose: the worker and what holds it (`busy`: Run,
+    Job, phase, reservation instant and that attempt's recorded execution runtime), read from the instance-wide live
+    allocations and that attempt's canonical observation in this read (`held`). The words are the reader's
+    (`job_observation.bound_wait_text`).
+    Display only; any other WAIT (a paused account, temp space, an unbound phase, a worker held by its principal
+    alone) is returned as it is."""
+    if not isinstance(wait, dict) or wait.get("state") != "WAITING" or not wait.get("bound") or "causes" in wait or "attempt" in wait:
+        return wait
+    from ..records import Records
+    rows = store._connection.tables.get("capacity_allocations", ()) if isinstance(store._connection, Records) else ()
+    row = next((one for one in rows if one["worker_id"] == wait["bound"] and one["allocation_state"] == "reserved"
+                and one.get("stage_id") and one.get("assignment_id")), None)
+    if row is None:
+        return wait
+    # The attempt's canonical observation as this read made it (`stage_states` -> `observing`: its offer's own claim,
+    # never a foreign one); a scoped read loads that Run for it (`read_snapshot._scope`). Unobserved is unknown.
+    entry = held.get(row["stage_id"]) or {}
+    observed = entry.get("observed") if (entry.get("attempt") or {}).get("attempt_id") == row["assignment_id"] else None
+    runtime = observed.get("runtime") if isinstance(observed, dict) else None
+    busy = dict(job_id=row.get("job_id"), work_id=row.get("work_id"), stage_id=row["stage_id"], phase=row.get("kind"),
+                attempt_id=row["assignment_id"], since=row.get("reserved_at"),
+                execution_runtime=runtime.get("execution_runtime") if isinstance(runtime, dict) else None)
+    return dict(wait, causes=[dict(kind=BOUND_WORKER, worker_id=wait["bound"], busy=busy, fix=None)])
+
+
+def unloaded_holders(document, store):
+    """095: the Runs (sorted) whose attempt holds a worker a rendered Run's ready phase waits for (its bound-worker
+    cause) and that this read's snapshot STORE did not load -- only in a scoped read. Asking again with them as
+    `holders` observes those attempts canonically; nothing else widens the read, so another Run's records (a foreign
+    claim on an unrelated holder among them) never enter it."""
+    from ..records import Records
+    if not isinstance(store._connection, Records):
+        return []
+    loaded = {row["job_id"] for row in store._connection.tables.get("jobs", ())}
+    return sorted({stage["capacity_wait"]["causes"][0]["busy"]["job_id"] for job in document.get("jobs", ())
+                   for stage in job.get("stages", ()) if _bound_only(stage.get("capacity_wait"))
+                   and stage["capacity_wait"]["causes"][0]["busy"].get("job_id") not in (None, *loaded)})
+
+
+def _bound_only(wait):
+    """095: a WAIT whose one cause is a bound worker's (`bound_worker_wait`)."""
+    causes = wait.get("causes") if isinstance(wait, dict) else None
+    return (isinstance(causes, list) and len(causes) == 1 and isinstance(causes[0], dict)
+            and causes[0].get("kind") == BOUND_WORKER and isinstance(causes[0].get("busy"), dict))
+
+
+def bound_wait_names(job, works):
+    """095: a Run's bound-worker waits with the busy Job's display id (`works`: the catalog's Works by id). Nothing
+    is stored; a Run without such a wait is returned as it is."""
+    stages = job.get("stages") if isinstance(job.get("stages"), list) else []
+    if not any(isinstance(stage, dict) and _bound_only(stage.get("capacity_wait")) for stage in stages):
+        return job
+
+    def named(wait):
+        cause = wait["causes"][0]
+        busy = dict(cause["busy"], display_id=(works.get(cause["busy"].get("work_id")) or {}).get("display_id"))
+        return dict(wait, causes=[dict(cause, busy=busy)])
+    return dict(job, stages=[dict(stage, capacity_wait=named(stage["capacity_wait"]))
+                             if isinstance(stage, dict) and _bound_only(stage.get("capacity_wait")) else stage for stage in stages])
+
+
 def status(store, operations, *, observed_at, job_ids=None):
+    """THE status document (`_status`). 095: a read scoped to JOB_IDS over the live store that finds a rendered
+    Run's ready phase waiting for a worker whose holding Run it did not load (`unloaded_holders`) reads once more
+    with those Runs loaded beside it, never rendered, so that attempt is observed canonically, as the whole read
+    observes it. A caller handing a loaded snapshot does the same (`reading._read`)."""
+    from ..records import Records
+    if isinstance(store._connection, Records):
+        return _status(store, operations, observed_at=observed_at, job_ids=job_ids)[0]
+    return read_with_holders(lambda holders: _status(store, operations, observed_at=observed_at, job_ids=job_ids,
+                                                     holders=holders), job_ids)
+
+
+def read_with_holders(read, job_ids):
+    """095: THE ONE scoped read-and-retry of a status document. READ(holders) answers `(document, the snapshot store
+    it read)`, each caller preparing its own snapshot (`status` over the live store, `reading._read` over its loaded
+    stores). A read scoped to JOB_IDS whose rendered Run waits for a worker held by a Run it did not load
+    (`unloaded_holders`) is read once more with those Runs loaded beside it, never rendered; a whole read once."""
+    document, loaded = read(())
+    holders = unloaded_holders(document, loaded) if job_ids is not None else []
+    return read(holders)[0] if holders else document
+
+
+def _status(store, operations, *, observed_at, job_ids=None, holders=()):
     """The read-only status document, versioned and whole.
 
     ONE DOCUMENT FOR EVERY SUBMISSION IN THE STORE, because an operator asking
@@ -1740,7 +1861,7 @@ def status(store, operations, *, observed_at, job_ids=None):
     # too is what makes the refusal precede the materialization rather than
     # follow a read whose answer would be thrown away.
     _observing_outside_a_boundary(store, "a status document")
-    snapshot = materialized(store, job_ids=job_ids)
+    snapshot = materialized(store, job_ids=job_ids, holders=holders)
     store = snapshot["store"]
     prepare = getattr(operations, "for_snapshot", None)
     if prepare is not None:
@@ -1763,7 +1884,7 @@ def status(store, operations, *, observed_at, job_ids=None):
             stage = _with_review_verdict(_stage_status(entry, held), operations)
             if entry["state"] == "queued" and entry.get("attempt") and not entry.get("allocation") and not entry.get("cancellation"):
                 from . import scheduler
-                stage["capacity_wait"] = scheduler.capacity_wait(store, entry["attempt"])
+                stage["capacity_wait"] = bound_worker_wait(store, scheduler.capacity_wait(store, entry["attempt"]), held)
                 # 05B (owner 2026-12-16): A READY STAGE NO WORKER CAN EVER
                 # TAKE AS FROZEN is a decision, not a queue. Derived on read
                 # from the frozen stage and the active pool, so a Run stored
@@ -2025,7 +2146,7 @@ def status(store, operations, *, observed_at, job_ids=None):
         # between "nothing is running" and "nobody looked".
         canonical=operations.canonical, jobs=jobs, **({"work_archives": work_archives} if work_archives else {}),
         **({"temp_space_remainders": unattached} if unattached else {}),
-        **({"temp_space_unstarted": unstarted} if unstarted else {}))
+        **({"temp_space_unstarted": unstarted} if unstarted else {})), store
 
 
 # 06L: the owner-item outcomes whose reason a FAILED Run shows. A given-up
@@ -2161,6 +2282,23 @@ def _worker_identity(configured, runtime):
                                else model_attribution.reported_identity(None, runtime or None, selected=False)))
 
 
+def _published_deferral(entry):
+    """The stage's reasons as published. Job 09C: A REFUSED CONCLUDE'S COMMANDS (09A) LEAD OUT OF IT ONLY WHILE THE
+    LIVE EPISODE STILL OWES THAT CONCLUDE -- the stage is `answering` (`EXCHANGE_OWED`) or its registered ending is
+    unsettled. Once an owner act ended the attempt between ticks the reason stays as it is recorded (an unregistered
+    conclude's reason is never called settled, `_settled_acts`), but its exits name acts that are over (a log already
+    set aside, a start already settled), so it carries none."""
+    held = entry.get("deferral")
+    live = entry.get("episode")
+    if not held or live is None:
+        return held
+    ending = entry.get("ending")
+    if EXCHANGE_OWED.get(entry["state"]) == "conclude" or (ending is not None and not ending.get("settlement")):
+        return held
+    return [{key: value for key, value in one.items() if key != "exits"}
+            if one["act"] == "conclude" and one["episode"] == live["episode"] else one for one in held]
+
+
 def _stage_status(entry, held):
     """One stage's reported document, composed from already-read rows.
 
@@ -2236,7 +2374,7 @@ def _stage_status(entry, held):
         # W197661: WHY AN OWED ACT DID NOT HAPPEN, beside the state and never
         # deciding it. `null` is "nothing is outstanding", which is a different
         # answer from a stage that has never been asked to do anything.
-        deferral=entry.get("deferral"),
+        deferral=_published_deferral(entry),
         # W81857: THE EXCHANGE, REPORTED AS THE DEPLOYMENT ANSWERED IT and
         # never resolved, opened or walked here. `null` says this control plane
         # holds no exchange read, which is a different answer from an exchange

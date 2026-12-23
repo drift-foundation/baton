@@ -2354,9 +2354,10 @@ eligibility holds are not cleared.
 Every declared phase is served, including `design` and `design-review` (owner
 ruling 2026-12-07, see [OWNER-ATTEMPT-CONTROL.md](OWNER-ATTEMPT-CONTROL.md)).
 The attempt is resolved through its recorded allocation to the worker that
-actually ran it: a design attempt settles through its design-role worker in the
-implementation allocation lane, and a design-review attempt through its
-review-role worker, exactly as implementation and review do. A runtime that an
+actually ran it: a design attempt settles through the worker that ran it in the
+implementation allocation lane, and a design-review attempt through its worker in
+the review lane, exactly as implementation and review do. Any worker may run
+either; a configured role restricts nothing (owner ruling 2026-12-22). A runtime that an
 earlier `settlement-remove` already destroyed proceeds to the same settlement,
 which binds the committed ending rather than refusing to revisit it. The owner
 may stop or kill a running container directly through the engine, even

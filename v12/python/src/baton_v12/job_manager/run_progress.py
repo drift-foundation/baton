@@ -1,5 +1,6 @@
 """Read-only, Run-local review rounds from retained owner records (04N)."""
 import json
+import os
 import sqlite3
 
 from ..contracts import ContractRefusal
@@ -142,3 +143,153 @@ def superseded_attempts(store, control, job_id, stages):
     except (sqlite3.Error, ContractRefusal, KeyError, TypeError, ValueError):
         return []
     return sorted(found, key=lambda one: one["episode"])
+
+
+# 094 (owner 2026-12-22): THE RECORDED EXCHANGE of one Run -- what each
+# attempt handed in -- read from the records that already hold it, for the
+# one composer (`tools.job_observation.run_rounds`) behind the TUI Details and
+# `job rounds`. Nothing is stored for it:
+#   * an implementer's report is its sealed result's `baton.git-proposal/1`
+#     recap (`failure_analysis.turn_recap`) and the files its retained worker
+#     response lists (`review_response._claimed_files`, read from custody);
+#   * a reviewer's verdicts are `review_cycles.verdicts_for_attempt`, each
+#     one's findings the `findings.txt` (the prose `claude_agent._review`
+#     writes) in the directory its `findings` artifact locator names, and the
+#     attachments those findings cite are its own retained response's files,
+#     read by the same reader. Which phase reviews which is `stage_roles`'.
+# A file that is missing or unreadable is said, with its path; it never fails
+# the read. An attempt whose records refuse says so on that attempt alone.
+FINDINGS_FILE = "findings.txt"
+FINDINGS_REPORT = "report.json"
+MAX_SHOWN_BYTES = 4 * 1024 * 1024
+
+
+def _text_file(path):
+    """`{path, text, problem}` of one retained text file: its whole text, or
+    `text` None and the problem in plain words."""
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(MAX_SHOWN_BYTES + 1)
+    except FileNotFoundError:
+        return {"path": path, "text": None, "problem": "the file is missing"}
+    except OSError as error:
+        return {"path": path, "text": None, "problem": "the file cannot be read (" + (error.strerror or type(error).__name__) + ")"}
+    if len(raw) > MAX_SHOWN_BYTES:
+        return {"path": path, "text": None, "problem": "the file is larger than %d MiB; open it directly" % (MAX_SHOWN_BYTES >> 20)}
+    return {"path": path, "text": raw.decode("utf-8", errors="replace"), "problem": None}
+
+
+def findings_text(locator):
+    """A verdict's findings: `findings.txt` in its retained `findings` directory,
+    else the `findings` member of the `report.json` beside it."""
+    from urllib.parse import unquote, urlsplit
+    if not isinstance(locator, str) or not locator:
+        return {"path": None, "text": None, "problem": "no findings are retained with this verdict"}
+    place = urlsplit(locator)
+    if place.scheme != "file" or place.netloc:
+        return {"path": locator, "text": None, "problem": "the findings are not in local custody"}
+    folder = unquote(place.path)
+    held = _text_file(os.path.join(folder, FINDINGS_FILE))
+    if held["text"] is not None or held["problem"] != "the file is missing":
+        return held
+    report = _text_file(os.path.join(folder, FINDINGS_REPORT))
+    try:
+        findings = json.loads(report["text"])["findings"] if report["text"] is not None else None
+    except (ValueError, TypeError, KeyError):
+        findings = None
+    return dict(report, text=findings, problem=None) if isinstance(findings, str) else held
+
+
+def _response(control, attempt_id, review=False):
+    """What one attempt handed in: `{recap, files, problem}`, or None when it sealed no result. `recap` is the
+    implementer's `baton.git-proposal/1` recap; `files` every file its retained worker response lists (for a
+    review, the attachments its findings cite), each read from sealed custody through the one reader
+    (`review_response._claimed_files`) and each with its own problem, so one unreadable file hides no other. A
+    REVIEW's problems name the review's recovery (`review_response.refuse_review`), not an implementation's."""
+    from .. import worker_response
+    from ..worker_manager import manifests, output, review_response
+    from .failure_analysis import turn_recap
+    frozen = output.frozen_output_of(control, attempt_id)
+    if frozen is None:
+        return None
+    held = {"recap": turn_recap(control, attempt_id), "files": [], "problem": None}
+    result = manifests.load_manifest(control, frozen["manifest_digest"], "resultManifest")
+    if result is None or not any(worker_response.SCHEMA in (one.get("result_metadata") or {}) for one in result["outputs"]):
+        return held
+    try:
+        claim, read = review_response._claimed_files(result, attempt_id, review_response.refuse_review if review else None)
+    except ContractRefusal as refusal:
+        held["problem"] = refusal.message
+        return held
+    for name in sorted(claim):
+        if name == worker_response.NAME:
+            continue
+        try:
+            held["files"].append({"name": name, "text": read(name, worker_response.MAX_FILE).decode("utf-8", errors="replace"), "problem": None})
+        except ContractRefusal as refusal:
+            held["files"].append({"name": name, "text": None, "problem": refusal.message})
+    return held
+
+
+def _reviewed_attempt(control, checkpoint_id):
+    """The producer attempt whose checkpoint a verdict judged: the checkpoint's writer's attempt, or None."""
+    from ..worker_manager import review_cycles
+    try:
+        checkpoint = review_cycles.checkpoint_of(control, checkpoint_id)
+        return review_cycles.writer_of(control, checkpoint["writer_id"])["runtime_attempt_id"]
+    except (ContractRefusal, KeyError, TypeError):
+        return None
+
+
+def _verdicts(control, attempt_id):
+    from ..worker_manager import review_cycles
+    from .correction_hold import _findings
+    found = []
+    for verdict in review_cycles.verdicts_for_attempt(control, attempt_id):
+        locator = (_findings(verdict) or {}).get("locator")
+        found.append({"verdict_id": verdict["verdict_id"], "disposition": verdict["disposition"],
+                      "recorded_at": verdict["recorded_at"], "reviewed_attempt": _reviewed_attempt(control, verdict.get("checkpoint_id")),
+                      "findings": findings_text(locator)})
+    return found
+
+
+def _stage_records(store, job_id):
+    """The Run's frozen stage records (`stage_roles.job_stages`), or () when they cannot be read: each stage is
+    then read by its key alone (`stage_roles.key_stage`)."""
+    from . import stage_roles
+    try:
+        return stage_roles.job_stages(store, job_id)
+    except (sqlite3.Error, ContractRefusal, KeyError, TypeError, ValueError):
+        return ()
+
+
+def exchange(store, control, job_id):
+    """`{job_id, stages: [{stage_id, kind, review, producer, judges, attempts: [...]}]}`: every attempt of every phase of one
+    Run, oldest first, with what it handed in (`report`; a reviewer's also its `verdicts`; `problem` when its
+    records refuse). `review`, `producer` and `judges` (the key of the producer a review judges) are `stage_roles`'
+    answers."""
+    from . import stage_roles
+    from .episodes import episodes_of
+    from .scheduler import stage_record
+    from .submission import stages_of
+    records = _stage_records(store, job_id)
+    stages = []
+    for stage in stages_of(store, job_id):
+        record = stage_record(store, stage, records)
+        review = stage_roles.is_review(record)
+        judged = stage_roles.pair(records or stage_roles.KEYED.values(), record) if review else None
+        attempts = []
+        for row in episodes_of(store, stage["stage_id"]):
+            attempt = {"attempt_id": row["attempt_id"], "episode": row["episode"], "opened_at": row["opened_at"],
+                       "ended_at": row["ended_at"], "ending": row["ended_state"], "problem": None}
+            try:
+                if review:
+                    attempt["verdicts"] = _verdicts(control, row["attempt_id"])
+                attempt["report"] = _response(control, row["attempt_id"], review)
+            except (sqlite3.Error, ContractRefusal, KeyError, TypeError, ValueError) as error:
+                attempt["problem"] = getattr(error, "message", None) or str(error) or type(error).__name__
+            attempts.append(attempt)
+        stages.append({"stage_id": stage["stage_id"], "kind": stage["kind"], "review": review,
+                       "producer": stage_roles.is_producer(record),
+                       "judges": judged["key"] if judged else None, "attempts": attempts})
+    return {"job_id": job_id, "stages": stages}

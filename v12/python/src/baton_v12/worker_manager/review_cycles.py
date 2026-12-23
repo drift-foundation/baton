@@ -822,6 +822,9 @@ _GRANT_OPERANDS = ("writer_id", "line_id", "attempt_id", "generation",
                    "worker_id", "profile_name", "participant", "principal",
                    "based_checkpoint_id")
 _GRANT_RESULT = ("writer_id", "line_id", "generation", "state")
+# 084C3: the next producer's grant carries `advancing: true` in its operands and its result; every other grant
+# carries neither, so its journalled signature is the one it always had.
+_GRANT_OPTIONAL = ("advancing",)
 # W124331 review 2026-09-09T03:14Z [P1]. THE STATE EACH ACT RETURNS, which is
 # not the state its row is in later. A grant returns `active` and an
 # attachment returns `active`; the row afterwards is `revoked` and `ended`,
@@ -892,7 +895,7 @@ def _journalled(text, what):
 
 
 def _committed_history(store, kind, operation_id, what, operand_members,
-                       result_members, result_state):
+                       result_members, result_state, optional=()):
     """This module's own committed act behind a historical row, read WHOLE.
 
     W124331 review [P1]. `_committed_operands` answers what an act was
@@ -931,10 +934,17 @@ def _committed_history(store, kind, operation_id, what, operand_members,
             f"{signed} was signed as {name_value(signature['kind'])}")
     operands = boundaries.document(
         signature["operands"], f"the committed {kind} operands for {what}",
-        required=operand_members)
+        required=operand_members, optional=optional)
     answered = f"the committed {kind} result for {what}"
     result = boundaries.document(_journalled(record["result"], answered),
-                                 answered, required=result_members)
+                                 answered, required=result_members, optional=optional)
+    # AN OPTIONAL MEMBER IS A FLAG THAT IS PRESENT ONLY WHEN TRUE, and the act states it in both accounts or neither.
+    for member in optional:
+        if (member in operands) != (member in result) or any(
+                one.get(member, True) is not True for one in (operands, result)):
+            raise ContractRefusal("integrity", "schema",
+                                  f"the committed {kind} act for {what} states {member} differently in its operands "
+                                  f"and its result")
     boundaries.generation(operands["generation"],
                           f"the committed {kind} generation for {what}")
     if "generation" in result_members:
@@ -1056,7 +1066,7 @@ def writer_for_attempt(store, *, attempt_id, generation):
     line = line_of(store, writer["line_id"])
     operands, result = _committed_history(
         store, GRANT_KIND, GRANT_KIND + ":" + writer["writer_id"], what,
-        _GRANT_OPERANDS, _GRANT_RESULT, _ACT_RETURNS)
+        _GRANT_OPERANDS, _GRANT_RESULT, _ACT_RETURNS, _GRANT_OPTIONAL)
     _derived_identity("writer", operands,
                       (("line_id", "line_id"), ("attempt_id", "attempt_id"),
                        ("generation", "generation")),
@@ -2124,12 +2134,22 @@ def _withdraw_publication(store, line_id):
 
 
 def grant_writer(store, *, line_id, attempt_id, generation, worker_id, profile,
-                 based_checkpoint_id=None):
-    """Attach exactly one generation-fenced writer to the durable line."""
+                 based_checkpoint_id=None, advancing=False):
+    """Attach exactly one generation-fenced writer to the durable line.
+
+    084C3 (DESIGN "Execution"): THE NEXT PRODUCER'S WRITER. `advancing` is the caller's operand that this writer is the
+    producer after the line's current checkpoint, which the frozen stage lookup told it is intermediate (its producer is
+    not the delivering one). Such a writer is admitted only when it names the line's current frozen checkpoint, as a
+    correction writer does, and that checkpoint is unreviewed (`review-ready`, no review attached) or accepted; an
+    accepted one's eligibility is retired in the same act. Its release without a new checkpoint returns the line to
+    the state it followed (`released_state`)."""
     profile_name = _profile(profile, ("validate",))
     boundaries.identity(worker_id, "a writer worker identity")
     if based_checkpoint_id is not None:
         boundaries.identity(based_checkpoint_id, "a based checkpoint identity")
+    if advancing is not True and advancing is not False:
+        raise ContractRefusal("integrity", "schema", f"a writer's advancing operand is true or false; this is "
+                                                     f"{name_value(advancing)}")
     line = line_of(store, line_id)
     if line["state"] == "materializing":
         raise ContractRefusal("refused", "precondition",
@@ -2148,6 +2168,9 @@ def grant_writer(store, *, line_id, attempt_id, generation, worker_id, profile,
                 "participant": assignment["participant"],
                 "principal": assignment["principal"],
                 "based_checkpoint_id": based_checkpoint_id}
+    if advancing:
+        # Present only when true, so every grant journalled before 084C3 keeps its signature.
+        operands["advancing"] = True
     signature = manager_signature("review-line.grant-writer", operands)
     operation_id = "review-line.grant-writer:" + writer_id
     found, result = store.replay(operation_id, signature,
@@ -2158,7 +2181,11 @@ def grant_writer(store, *, line_id, attempt_id, generation, worker_id, profile,
     recovered = implementation_recovery.writer_input(store, line, attempt_id)
     if recovered is not None:
         profile.validate_recovery_input(line['line_path'], recovered['evidence'], residue=recovered['protocol_residue'])
-    if line["state"] == "idle":
+    if advancing:
+        checkpoint = _advancing_checkpoint(store, line, based_checkpoint_id)
+        if recovered is None:
+            profile.validate(line["line_path"], checkpoint["evidence"], current=True)
+    elif line["state"] == "idle":
         recorded_input = store.operation_record('review-line.run-input-measured:' + line_id)
         if recorded_input is not None:
             profile.validate(line['line_path'], json.loads(recorded_input['result'])['evidence'], current=True)
@@ -2166,13 +2193,7 @@ def grant_writer(store, *, line_id, attempt_id, generation, worker_id, profile,
             raise ContractRefusal("refused", "precondition",
                                   "the first writer is not based on a checkpoint")
     elif line["state"] == "correction-ready":
-        if based_checkpoint_id != line["current_checkpoint_id"]:
-            raise ContractRefusal("stale-assignment", "generation",
-                                  "a correction writer must name the current checkpoint")
-        checkpoint = checkpoint_of(store, based_checkpoint_id)
-        if checkpoint["line_id"] != line_id or checkpoint["state"] != "frozen":
-            raise ContractRefusal("integrity", "schema",
-                                  "a correction checkpoint is not this line's frozen checkpoint")
+        checkpoint = _named_checkpoint(store, line, based_checkpoint_id, "a correction")
         if recovered is None:
             profile.validate(line["line_path"], checkpoint["evidence"], current=True)
     else:
@@ -2212,9 +2233,14 @@ def grant_writer(store, *, line_id, attempt_id, generation, worker_id, profile,
         current = line_of(store, line_id)
         if implementation_recovery.writer_input(store, current, attempt_id) != recovered:
             raise ContractRefusal('refused', 'precondition', 'writer recovery input changed during admission')
-        if current["state"] not in ("idle", "correction-ready"):
+        if current["state"] not in (_FOLLOWED if advancing else ("idle", "correction-ready")):
             raise ContractRefusal("refused", "precondition",
                                   "the line acquired another active attachment")
+        if advancing:
+            _advancing_checkpoint(store, current, based_checkpoint_id)
+            # A REVIEWED INTERMEDIATE CHECKPOINT DELIVERS NOTHING: its eligibility is retired in the act that
+            # admits the producer after it, for good (DESIGN "Execution").
+            _withdraw_eligibility(connection, line_id, based_checkpoint_id)
         current_assignment = assignment_of(store, attempt_id)
         _same_assignment(current_assignment, current, generation)
         if (current_assignment != assignment
@@ -2245,11 +2271,89 @@ def grant_writer(store, *, line_id, attempt_id, generation, worker_id, profile,
              based_checkpoint_id, now))
         connection.execute("UPDATE review_lines SET state = 'writing' "
                            "WHERE line_id = ?", (line_id,))
-        return {"writer_id": writer_id, "line_id": line_id,
-                "generation": generation, "state": "active"}
+        granted = {"writer_id": writer_id, "line_id": line_id,
+                   "generation": generation, "state": "active"}
+        return dict(granted, advancing=True) if advancing else granted
 
     return store.transact(operation_id,
                           "review-line.grant-writer", signature, act)
+
+
+# 084C3: the line states a next producer follows: a frozen checkpoint never given to a review, or one its review
+# accepted (produce -> review -> produce).
+_FOLLOWED = ("review-ready", "accepted")
+
+
+def _named_checkpoint(store, line, based_checkpoint_id, writer):
+    """THE ONE RULE for a writer based on the line's checkpoint (a correction, or the next producer): it names the
+    line's current checkpoint, which is this line's and frozen."""
+    if based_checkpoint_id is None or based_checkpoint_id != line["current_checkpoint_id"]:
+        raise ContractRefusal("stale-assignment", "generation",
+                              f"{writer} writer must name the current checkpoint")
+    checkpoint = checkpoint_of(store, based_checkpoint_id)
+    if checkpoint["line_id"] != line["line_id"] or checkpoint["state"] != "frozen":
+        raise ContractRefusal("integrity", "schema",
+                              f"{writer} checkpoint is not this line's frozen checkpoint")
+    return checkpoint
+
+
+def _advancing_checkpoint(store, line, based_checkpoint_id):
+    """084C3: the next producer's writer follows the line's current checkpoint (`_named_checkpoint`) only when it is
+    `review-ready` with no review ever attached (an unreviewed intermediate checkpoint), or `accepted` by its current
+    verdict (a reviewed one)."""
+    if line["state"] not in _FOLLOWED:
+        raise ContractRefusal("refused", "precondition",
+                              f"the next producer's writer follows a frozen checkpoint that is unreviewed or "
+                              f"accepted; line state {line['state']!r} has none")
+    checkpoint = _named_checkpoint(store, line, based_checkpoint_id, "the next producer's")
+    reviewed = read_rows(store._connection, 'review_attachments', columns=('attachment_id',),
+                         equal=(('checkpoint_id', based_checkpoint_id),), limit=1).fetchone() is not None
+    if line["state"] == "review-ready" and reviewed:
+        raise ContractRefusal("refused", "precondition",
+                              "the current checkpoint awaits its review, so no next producer follows it yet")
+    if line["state"] == "accepted" and (current_verdict(store, based_checkpoint_id) or {}).get("disposition") != "accepted":
+        raise ContractRefusal("refused", "precondition",
+                              "the current checkpoint's current verdict is no acceptance a next producer follows")
+    return checkpoint
+
+
+def _advancing_grant(store, writer_id):
+    """Whether WRITER_ID's committed grant admitted the next producer (084C3), read through the grant's own closed
+    contract."""
+    _, result = _committed_history(store, GRANT_KIND, GRANT_KIND + ":" + writer_id, f"writer {writer_id!r}",
+                                   _GRANT_OPERANDS, _GRANT_RESULT, _ACT_RETURNS, _GRANT_OPTIONAL)
+    return result.get("advancing", False)
+
+
+def released_state(store, writer_id, checkpoint_id):
+    """THE STATE A LINE RETURNS TO when WRITER_ID is released without a new checkpoint: `idle` with no checkpoint; for
+    the next producer's writer (084C3), the state it followed -- `accepted` when the checkpoint's current verdict
+    accepted it, else `review-ready`; otherwise `correction-ready`."""
+    boundaries.identity(writer_id, "a released writer identity")
+    if checkpoint_id is None:
+        return "idle"
+    boundaries.identity(checkpoint_id, "a released line's checkpoint identity")
+    if not _advancing_grant(store, writer_id):
+        return _CORRECTION_READY
+    held = current_verdict(store, checkpoint_id)
+    return "accepted" if held is not None and held["disposition"] == "accepted" else "review-ready"
+
+
+def _return_line(store, connection, writer_id, line_id, checkpoint_id):
+    """Put a line its released writer held back in `released_state`. An accepted intermediate checkpoint returns to
+    `accepted` so its next producer may retry, and stays without eligibility: it is never delivery-eligible (DESIGN
+    "Execution"). Answers the state."""
+    state = released_state(store, writer_id, checkpoint_id)
+    connection.execute("UPDATE review_lines SET state = ? WHERE line_id = ? AND state = 'writing'", (state, line_id))
+    return state
+
+
+def _withdraw_eligibility(connection, line_id, checkpoint_id):
+    """THE ONE ACT that retires a checkpoint's integration eligibility, leaving its verdict as immutable history: a
+    design an owner continues (`hold_design_continuation`), or an accepted intermediate checkpoint a next producer
+    follows (084C3)."""
+    connection.execute("DELETE FROM integration_eligibility WHERE line_id = ? AND checkpoint_id = ?",
+                       (line_id, checkpoint_id))
 
 
 def record_progress(store, *, writer_id, generation, sequence, document):
@@ -2474,16 +2578,12 @@ def release_writer(store, *, writer_id, generation, port, reason, managed_failur
         # AND THE STATE THE LINE GOES BACK TO IS THE LINE'S OWN FACT, decided
         # here from the row under the lock rather than from the caller or from
         # a read taken before it.
-        returning = ("correction-ready"
-                     if held["current_checkpoint_id"] is not None else "idle")
         now = store._now()
         connection.execute(
             "UPDATE line_writers SET state = 'revoked', revoked_at = ?, "
             "revocation_reason = 'released' WHERE writer_id = ? "
             "AND state = 'active'", (now, writer_id))
-        connection.execute(
-            "UPDATE review_lines SET state = ? WHERE line_id = ? "
-            "AND state = 'writing'", (returning, held["line_id"]))
+        returning = _return_line(store, connection, writer_id, held["line_id"], held["current_checkpoint_id"])
         return {"writer_id": writer_id, "line_id": held["line_id"],
                 "state": returning, "reason": reason,
                 "current_checkpoint_id": held["current_checkpoint_id"],
@@ -2552,10 +2652,9 @@ def retire_ceased_writer(store, *, attempt_id):
                     or line["current_checkpoint_id"] != writer["based_checkpoint_id"]):
                 raise ContractRefusal("refused", "precondition",
                                       f"writer {writer['writer_id']!r} no longer owns its original line at its generation")
-            state = "correction-ready" if line["current_checkpoint_id"] else "idle"
             connection.execute("UPDATE line_writers SET state='revoked', revoked_at=?, revocation_reason='released' "
                                "WHERE writer_id=? AND state='active'", (now, writer["writer_id"]))
-            connection.execute("UPDATE review_lines SET state=? WHERE line_id=? AND state='writing'", (state, writer["line_id"]))
+            state = _return_line(store, connection, writer["writer_id"], writer["line_id"], line["current_checkpoint_id"])
             released.append(dict(writer_id=writer["writer_id"], line_id=writer["line_id"], state=state))
         return dict(attempt_id=attempt_id, generation=generation, released=released, released_at=now)
     return store.transact(operation, CEASED_RETIRE_KIND, signature, act)
@@ -2588,10 +2687,9 @@ def retire_settled_unable_writer(store, *, writer_id, generation):
         line = line_of(store, writer["line_id"])
         if current != writer or current["state"] != "active" or line["state"] != "writing" or line["current_checkpoint_id"] != writer["based_checkpoint_id"]:
             raise ContractRefusal("refused", "precondition", "settled unable writer no longer owns its original line")
-        state = "correction-ready" if line["current_checkpoint_id"] else "idle"
         now = store._now()
         connection.execute("UPDATE line_writers SET state='revoked',revoked_at=?,revocation_reason='released' WHERE writer_id=?", (now, writer_id))
-        connection.execute("UPDATE review_lines SET state=? WHERE line_id=?", (state, line["line_id"]))
+        state = _return_line(store, connection, writer_id, line["line_id"], line["current_checkpoint_id"])
         return dict(writer_id=writer_id, line_id=line["line_id"], state=state, current_checkpoint_id=line["current_checkpoint_id"],
                     released_at=now, custody_operation=custody["operation"]["operation_id"])
     return store.transact(operation, kind, signature, act)
@@ -3942,8 +4040,9 @@ def current_verdict(store, checkpoint_id):
         selected = json.loads(record['result'])
         if selected.get('line_id') != verdict['line_id']:
             continue
-        if selected.get('checkpoint_id') == checkpoint_id and (
-                selected.get('phase') != 'review' or selected.get('attempt_id') != attachment['runtime_attempt_id']):
+        # 084C3: bound by the exact attachment, not by the Start's phase word: only the Start that launched this
+        # verdict's own review attempt leaves it current; any other Start on the checkpoint supersedes it.
+        if selected.get('checkpoint_id') == checkpoint_id and selected.get('attempt_id') != attachment['runtime_attempt_id']:
             return None
         break
     latest = read_rows(store._connection, 'review_attachments', columns=('attachment_id',), equal=(('checkpoint_id', checkpoint_id),), order=('-rowid',), limit=1).fetchone()
@@ -5628,7 +5727,7 @@ def hold_design_continuation(store, *, receipt):
         # Eligibility is the current line projection, unique per line. Its
         # supporting verdict remains immutable history; code must earn its
         # own eligibility instead of inheriting the design's acceptance.
-        connection.execute("DELETE FROM integration_eligibility WHERE line_id = ? AND checkpoint_id = ?", (line['line_id'], checkpoint['checkpoint_id']))
+        _withdraw_eligibility(connection, line['line_id'], checkpoint['checkpoint_id'])
         connection.execute("UPDATE review_lines SET state = 'correction-ready' WHERE line_id = ?", (line['line_id'],))
         return operands
     return store.transact(operation, kind, manager_signature(kind, operands), act)

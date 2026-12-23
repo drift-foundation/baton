@@ -77,6 +77,18 @@ class _PauseCase(pools.PoolCase):
         stage = submission.stages_of(self.jobs, name)[0]
         return episodes.attempting(stage, episodes.live_of(self.jobs, stage["stage_id"]))
 
+    def occupy_reviewer(self):
+        """084L3 (owner Round 12): review-a, the fixture's one reviewer, takes a review first -- busy capacity, as a
+        free reviewer would otherwise take the implementation these cases hold (a configured role restricts nothing)."""
+        self.assertEqual(scheduler.reserve(self.jobs, self.attempt("reviewing", kind="review"))["worker_id"], "review-a")
+
+    def close_reviewer(self):
+        """084L3 (owner Round 12): review-a, the fixture's one reviewer, is closed to first assignments -- a
+        configured role restricts nothing, so an open reviewer would otherwise take the implementation these cases
+        hold."""
+        admission_drain.close_worker(self.jobs, self.owner, operation_id="close-review-a", worker_id="review-a",
+                                     reason="these cases hold implementation capacity")
+
     def pause(self, operation, account, reason=None):
         return account_pause.pause(self.jobs, self.owner, operation_id=operation, account=account, reason=reason)
 
@@ -95,6 +107,7 @@ class _PauseCase(pools.PoolCase):
 
 class Admission(_PauseCase):
     def test_a_paused_account_admits_nothing_new_and_scheduling_uses_the_other_workers(self):
+        self.occupy_reviewer()
         receipt = self.pause("pause-team", "claude-team", reason="conserve the shared subscription")
         self.assertEqual((receipt["changed"], receipt["workers"], receipt["running"]), (True, ["impl-a", "impl-b"], []))
         self.assertEqual((receipt["actor"]["participant"], receipt["at"]), ("fixture.owner", fixtures.NOW))
@@ -109,7 +122,8 @@ class Admission(_PauseCase):
         self.assertIn("every effective worker/principal capacity is reserved", caught.exception.message)
         wait = scheduler.capacity_wait(self.jobs, second)
         self.assertEqual((wait["state"], wait["reason"], wait["workers"]),
-                         ("WAITING", "Waiting for worker capacity; account claude-team is paused", ["impl-a", "impl-b", "impl-c"]))
+                         ("WAITING", "Waiting for worker capacity; account claude-team is paused",
+                          ["impl-a", "impl-b", "impl-c", "review-a"]))
         scheduler.release(self.jobs, first["attempt_id"], "completed")
         self.assertEqual(scheduler.reserve(self.jobs, second)["worker_id"], "impl-c")
         # Resume recomposes nothing and the paused workers take work again.
@@ -135,7 +149,8 @@ class Admission(_PauseCase):
         self.assertNotIn("run exactly ONE", caught.exception.message)
         wait = scheduler.capacity_wait(self.jobs, held)
         self.assertEqual((wait["state"], wait["reason"]), ("WAITING", "account claude-team is paused; account codex-solo is paused"))
-        self.assertEqual((wait["workers"], wait["fixes"]), (["impl-a", "impl-b", "impl-c"], [team, solo]))
+        # 084L3: review-a (codex-solo) may produce too, whatever its configured role.
+        self.assertEqual((wait["workers"], wait["fixes"]), (["impl-a", "impl-b", "impl-c", "review-a"], [team, solo]))
         self.assertEqual([(one["account"], one["actor"], one["at"], one["reason"]) for one in wait["paused"]],
                          [("claude-team", "fixture.owner", fixtures.NOW, None),
                           ("codex-solo", "fixture.owner", fixtures.NOW, "weekly limit")])
@@ -205,6 +220,7 @@ class Admission(_PauseCase):
         owner_lock = lambda operation, **target: worker_lock.lock(self.jobs, self.owner, operation_id=operation,
                                                                   reason="provider outage", **target)
         owner_lock("lock-c", worker_id="impl-c")
+        self.close_reviewer()
         self.pause("pause-team", "claude-team")
         held = self.attempt("mixed")
         # The unpaused worker is locked, the others are only paused: resuming is enough, so it WAITS.
@@ -378,6 +394,7 @@ class ReservationEligibility(_PauseCase):
         """`job status J` and the TUI detail read a Job-scoped snapshot: a
         closure of a worker of ANOTHER Job's pool is instance-wide state."""
         admission_drain.close_worker(self.jobs, self.owner, operation_id="close-c", worker_id="impl-c", reason="maintenance")
+        self.close_reviewer()
         self.pause("pause-team", "claude-team")
         held = self.attempt("held")
         wait = scheduler.capacity_wait(self.jobs, held)
@@ -416,6 +433,9 @@ class TierRebind(tiers.TierCase):
     escalation is gone; the surviving re-tiering here is the Run restarting on
     a new catalog version whose instance start tier is 3."""
 
+    MAP = {"claude": {"1": tiers.SONNET}, "gemini": {"3": {"model": "gemini-4-pro", "level": "high", "reported_identity": "gemini-4-pro"}},
+           "codex": {"1": tiers.ASTRA, "3": tiers.ASTRA_MAX}}
+
     def setUp(self):
         super().setUp()
         self.owner = _Owner(self.jobs.authority_uuid, "fixture.owner", "principal:owner", 0, (str(self.root),))
@@ -423,10 +443,12 @@ class TierRebind(tiers.TierCase):
         naming = mock.patch.object(worker_lock, "selector_of", lambda store: self.selector)
         naming.start()
         self.addCleanup(naming.stop)
-        self.workers = [tiers.worker("impl-1", "implementation", 1), tiers.worker("impl-3", "implementation", 3),
-                        tiers.worker("review-2", "review", 2), tiers.worker("review-4", "review", 4)]
+        # 084X (084T: a worker carries a provider, never a tier): tier 3 is served only by impl-3's provider, so the
+        # re-tiering re-picks the implementer, and every review provider stays off both producers' (O9).
+        self.workers = [tiers.worker("impl-1", "implementation", "claude"), tiers.worker("impl-3", "implementation", "gemini"),
+                        tiers.worker("review-2", "review", "codex"), tiers.worker("review-4", "review", "codex")]
         for one, account in zip(self.workers, ("claude-cheap", "claude-top", "codex-two", "codex-four")):
-            one["identity"] = {"vendor": "anthropic", "family": None, "model": None, "account": account, "worker": one["worker_id"]}
+            one["identity"] = {"vendor": None, "family": None, "model": None, "account": account, "worker": one["worker_id"]}
         self.pool(*self.workers, legacy=True)
 
     def retiered(self):
@@ -435,31 +457,22 @@ class TierRebind(tiers.TierCase):
         self.assertEqual(self.reserved("implementation")[0]["worker_id"], "impl-1")
         self.reserved("review")
         self.rejected(self.round(1, "changes-requested"))
-        self.pool(*self.workers, start_tier=3)
+        self.pool(*self.workers, start_tier=3, tier_map=self.MAP)
         return self.live_stage("implementation")
 
-    def test_a_retiered_run_waits_on_the_new_tiers_paused_account_not_on_its_bound_worker(self):
+    def test_a_retiered_run_re_picks_past_paused_accounts_and_never_waits_on_its_bound_worker(self):
         stage = self.retiered()
         self.assertEqual(scheduler.role_assignment(self.jobs, "job-a", "implementation")["worker_id"], "impl-1")
         # The BOUND worker's account is paused: reservation re-picks tier 3 and nothing waits.
         account_pause.pause(self.jobs, self.owner, operation_id="pause-cheap", account="claude-cheap")
         self.assertIsNone(scheduler.capacity_wait(self.jobs, stage))
         account_pause.resume(self.jobs, self.owner, operation_id="resume-cheap", account="claude-cheap")
-        # The NEW tier's account is paused: the Run waits on it, and reservation says the same.
+        # The NEW tier's account is paused: 084L3 (owner Round 12), a configured role restricts nothing, so a free
+        # reviewer whose provider serves tier 3 produces instead (its review lane only a preference) and nothing waits.
         account_pause.pause(self.jobs, self.owner, operation_id="pause-top", account="claude-top")
-        resume = shlex.join(["baton-v12-stack", "account", "resume", "claude-top", "--instance", self.selector, "--request-id",
-                             worker_lock.request_id("account", "resume", "claude-top", "pause-top")])
-        wait = scheduler.capacity_wait(self.jobs, stage)
-        self.assertEqual((wait["state"], wait["reason"], wait["workers"], wait["fixes"]),
-                         ("WAITING", "account claude-top is paused", ["impl-3"], [resume]))
-        self.assertIsNone(scheduler.admission_impossible(self.jobs, stage))
-        with self.assertRaises(ContractRefusal) as caught:
-            scheduler.reserve(self.jobs, stage)
-        self.assertIn("account claude-top is paused", caught.exception.message)
-        self.assertIn("`" + resume + "`", caught.exception.message)
-        account_pause.resume(self.jobs, self.owner, operation_id="resume-top", account="claude-top")
         self.assertIsNone(scheduler.capacity_wait(self.jobs, stage))
-        self.assertEqual(scheduler.reserve(self.jobs, stage)["worker_id"], "impl-3")
+        self.assertIsNone(scheduler.admission_impossible(self.jobs, stage))
+        self.assertIn(scheduler.reserve(self.jobs, stage)["worker_id"], ("review-2", "review-4"))
 
 
 class CanonicalIdentities(_PauseCase):
@@ -491,6 +504,7 @@ class CanonicalIdentities(_PauseCase):
         receipt = self.pause("pause-team", "claude-team")
         self.assertEqual(receipt["workers"], ["impl-a", "impl-alias", "impl-b", "impl-legacy"])
         self.assertEqual(sorted(account_pause.applying(self.jobs)), ["impl-a", "impl-alias", "impl-b", "impl-legacy"])
+        self.occupy_reviewer()
         self.assertEqual(scheduler.reserve(self.jobs, self.attempt("one"))["worker_id"], "impl-c")
         held = self.attempt("two")
         with self.assertRaises(ContractRefusal) as caught:
@@ -515,6 +529,7 @@ class CanonicalIdentities(_PauseCase):
         # No pause is open: an unresolved mapping alone holds nothing.
         self.assertEqual(account_pause.applying(self.jobs), {})
         self.assertIsNone(scheduler.capacity_wait(self.jobs, self.attempt("free")))
+        self.close_reviewer()
         self.pause("pause-team", "claude-team")
         # FAIL CLOSED: impl-c may deliver the paused account under another name.
         self.assertEqual(sorted(account_pause.applying(self.jobs)), ["impl-a", "impl-b", "impl-c"])
@@ -2880,6 +2895,7 @@ class HeldAttempts(_PauseCase):
         """The review's follow-up: a mixed wait (some candidates paused, the
         rest busy) used to say only `Waiting for worker capacity`."""
         from tools import job_observation
+        self.close_reviewer()
         self.pause("pause-team", "claude-team")
         first, second = self.attempt("one"), self.attempt("two")
         self.assertEqual(scheduler.reserve(self.jobs, first)["worker_id"], "impl-c")

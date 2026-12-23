@@ -183,7 +183,8 @@ class OfflineJobStatus(test_connected_creation.ConnectedCreationCase,
             until('offline-queued')
             until('CLOSED')
             until('QUEUED')
-            os.write(master, b'G\n')
+            # 094: the retained findings locator and the phase's lifecycle are diagnostics: `d` shows them as before.
+            os.write(master, b'G\nd')
             until('Retained findings: ' + locator)
             until('Phase COMPLETED')
             os.write(master, b'q')

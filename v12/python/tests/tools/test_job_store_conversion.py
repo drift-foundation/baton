@@ -1130,6 +1130,41 @@ class TheConverterIsBoundToTheFormatsItWasWrittenFor(unittest.TestCase):
             with self.assertRaises(conversion.ConversionRefusal):
                 conversion._shapes()
 
+    def test_under_a_later_format_the_refusal_names_the_move_as_exits(self):
+        # 084L2 (DEP-3a): the export, fresh install and load as exits; the export runs the instance's own command.
+        with mock.patch.object(conversion.schema, "SCHEMA_VERSION", 20):
+            with self.assertRaises(conversion.ConversionRefusal) as raised:
+                conversion._shapes({"destination": "/srv/old/instance"})
+        self.assertIn("wrong converter for this build", str(raised.exception))
+        from baton_v12 import exits
+        carried = exits.exits_of(raised.exception)
+        self.assertEqual([one["label"] for one in carried], ["export", "install", "load"])
+        self.assertEqual(carried[0]["command"], ["/srv/old/instance/distro/baton-v12-stack", "job", "export", "--output",
+                                                 "<jobs.json>", "--instance", "/srv/old/instance/instance.json"])
+        # The load runs on the FRESH instance with that instance's own command (`job_export.load_argv`, review r1 #3).
+        self.assertEqual(carried[2]["command"], ["NEW_INSTANCE_DIR/distro/baton-v12-stack", "job", "load", "--input",
+                                                 "<jobs.json>", "--request-id", "NEW_UUID", "--instance",
+                                                 "NEW_INSTANCE_DIR/instance.json"])
+        self.assertEqual(carried[2]["fill"], ["NEW_INSTANCE_DIR", "NEW_UUID", "<jobs.json>"])
+
+
+class AnAuthorityConvertWithoutTheRunStoreConverterChangesNothing(unittest.TestCase):
+    """084L2 (review r2 EDGE): on a build whose Job store format this converter does not carry, the Authority
+    `convert` (which converts the Run store with it) refuses before any lock, WAL fold or record, and names the export,
+    fresh install and load as exits."""
+
+    def test_it_refuses_before_any_effect_naming_the_move(self):
+        from baton_v12 import exits
+        from tools import authority_conversion
+        with mock.patch.object(authority_conversion.instance, "read", return_value={"destination": "/srv/old/instance"}), \
+                mock.patch.object(conversion.schema, "SCHEMA_VERSION", conversion.TARGET_VERSION + 1), \
+                mock.patch.object(authority_conversion.stack, "admission") as admission:
+            with self.assertRaises(conversion.ConversionRefusal) as raised:
+                authority_conversion.convert("/srv/old/instance/instance.json", "/srv/settled.json", stream=io.StringIO())
+        admission.assert_not_called()
+        self.assertIn("Nothing was changed", str(raised.exception))
+        self.assertEqual([one["label"] for one in exits.exits_of(raised.exception)], ["export", "install", "load"])
+
 
 class NoLongLivedPathReadsAStoreFileDirectly(unittest.TestCase):
     """05E round 2 guard. A plain open/read/hash of a store file inside a process
@@ -1400,15 +1435,15 @@ class AuthorityCutover(Fixture):
         status = json.loads(Path(self.authority_status).read_text())
         status["jobs"] = [{"stages": [{"stage_id": "active", "state": "running"}]}]
         Path(self.authority_status).write_text(json.dumps(status))
-        result, output = self.command("convert")
-        self.assertEqual(result, 2)
-        self.assertIn("not settled", output)
-        status["jobs"] = []
-        status["observed_at"] = "2000-01-01T00:00:00Z"
-        Path(self.authority_status).write_text(json.dumps(status))
-        result, output = self.command("convert")
-        self.assertEqual(result, 2)
-        self.assertIn("changed after", output)
+        # 084L2 (review r2 EDGE): a build without the Run-store converter refuses convert before reading the
+        # settled status, naming the supported move instead of a status the owner could never make convertible.
+        for observed_at in (status["observed_at"], "2000-01-01T00:00:00Z"):
+            status["observed_at"] = observed_at
+            Path(self.authority_status).write_text(json.dumps(status))
+            result, output = self.command("convert")
+            self.assertEqual(result, 2)
+            self.assertIn("wrong converter for this build", output)
+            self.assertIn("job load", output)
 
 
 class RunLineageConversion(Fixture):

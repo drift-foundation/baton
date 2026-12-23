@@ -624,6 +624,17 @@ from adapter_refusal import (  # noqa: E402
 
 IMPLEMENTATION_OUTPUTS = ("proposal",)
 REVIEW_OUTPUTS = ("findings", "logs")
+# 084B3: THE ASSIGNMENT CONTEXT'S `stage` MEMBER is one contract shared with the host (`provider_policy.assignment`,
+# delivered with this image's provider policy): its members, Baton's kinds and checkpoint dispositions.
+from provider_policy import assignment as _assignment  # noqa: E402
+PRODUCE_KIND, REVIEW_KIND = _assignment.PRODUCE, _assignment.REVIEW
+INTERMEDIATE_CHECKPOINT = _assignment.INTERMEDIATE
+INTERMEDIATE_REASON = _assignment.INTERMEDIATE_REASON
+# THE MANUAL REPORT OPERATION'S OWN CONTRACT: Baton's internal operation is keyed by it, never by a role word.
+RESEARCH_TASK_SCHEMA = _assignment.REPORT_TASK_SCHEMA
+# The in-process mark `_staged_task` puts on an intermediate assignment's task, which `_prompt` reads; never a member
+# of any delivered document.
+INTERMEDIATE_TASK = "\x00intermediate"
 
 # WHERE THE PROVIDER WRITES ITS REPORT, and it is deliberately NOT under
 # `/output`. Every declared output directory is measured, sealed and collected
@@ -2151,12 +2162,28 @@ class ClaudeAgent:
             return None
         try:
             import provider_policy
+            from provider_policy import attribution
             selected = provider_policy.validate_delivery(seen.get("provider_selection"), seen.get("job_execution"))
             if selected["contract"]["adapter"]["argv_policy"]["program"] != self.provider_program:
                 raise ValueError("selected provider and running adapter disagree")
-            return selected
         except (ImportError, ValueError, TypeError, KeyError) as failure:
             raise TaskRefusal("the delivered provider selection is unproved or the manager/image contract is incompatible") from failure
+        # 084B3: THE SELECTION THIS ASSIGNMENT RUNS -- model, level and the identity the provider reports, as the
+        # assignment context's `stage` member names them (`attribution.assigned`) -- so the argv, the reasoning
+        # arguments and the attribution record all read the one selection the host judges against.
+        try:
+            return attribution.assigned(selected, self._assignment_stage())
+        except ValueError as failure:
+            raise TaskRefusal(f"the assignment's selection is not one this worker runs: {failure}") from failure
+
+    def _assignment_stage(self):
+        """084B3: the `stage` member of this attempt's assignment context, or `None` when none was delivered (an
+        operation, or a delivery from before 084B3)."""
+        role = (self._seen or {}).get("role")
+        if role is None or _report_operation():
+            return None
+        context = _handoff_context(role)
+        return None if context is None else context.get("stage")
 
     def _retained_home(self):
         selected = self._provider_selection()
@@ -2616,15 +2643,19 @@ class ClaudeAgent:
         elif any(one["name"] == CONTEXT_RECEIPT for one in declared):
             import baton_worker
             baton_worker.context_declaration(seen, declared)
-        if seen.get("role") == "research":
+        if _report_operation():
+            # AN OPERATION, keyed by its own identity (its task contract), never a role word: no template stage.
             return self._research(declared)
-        if seen.get("role") == REVIEW_ROLE:
+        # 084B3: THE STAGE'S KIND DECIDES THE TURN, read from the assignment context; a delivery with no stage
+        # member (from before 084B3) is read by its launch lane as it always was.
+        stage = self._assignment_stage()
+        if (stage["kind"] == REVIEW_KIND) if stage is not None else seen.get("role") == REVIEW_ROLE:
             return self._review(declared)
         if len(selected_declarations) == 1:
             # THE ORIGINAL SINGLE-OUTPUT WORKLOAD, byte-for-byte unchanged.
             one, absent = _one_declaration(selected_declarations), []
         else:
-            produce, absent = _selected(selected_declarations, IMPLEMENTATION_OUTPUTS,
+            produce, absent = _selected(selected_declarations, _stage_writes(stage, IMPLEMENTATION_OUTPUTS),
                                         "implementation")
             one = produce[0]
         proposal = os.path.join(OUTPUT_ROOT, one["path"])
@@ -2634,14 +2665,24 @@ class ClaudeAgent:
         # and refuses before anything is spent; neither present is every Job
         # that existed before this slice, byte for byte.
         handoff_output, absent = _lifted(absent, HANDOFF_OUTPUT)
-        handoff_context = _handoff_context(seen.get("role", "implementation"))
+        assignment_context = _handoff_context(seen.get("role", "implementation"))
+        # 084B3: THE HANDOFF HALF of the assignment context, present only for a handoff-capable Job: what its
+        # pairing, its prompt and its request read. A context carrying only the stage member is no handoff.
+        handoff_context = _handoff_part(assignment_context)
         _handoff_pairing(handoff_output, handoff_context, contextual)
         handoff_room = (os.path.join(OUTPUT_ROOT, handoff_output["path"])
                         if handoff_output is not None else None)
         # W112029: THE BYTES AS WELL AS THE DOCUMENT, so the ordinary-test
         # observation can name the exact task this turn consumed.
         task, task_bytes = _read_task()
-        task = _approved_design_task(task, handoff_context)
+        task = _approved_design_task(task, assignment_context)
+        if contextual is None:
+            # 084B3: the stage this turn runs, after the Job's task. A context-served turn's prompt is the manager's
+            # bound composition and is not extended here.
+            task = _staged_task(task, stage)
+        # 084B3: AN INTERMEDIATE CHECKPOINT takes no verification gate (DESIGN SCH-1c): this adapter's own check
+        # is skipped and the candidate is returned with verification `not-run`.
+        intermediate = stage is not None and stage.get("checkpoint") == INTERMEDIATE_CHECKPOINT
         if contextual is not None and _task_digest(task_bytes) != contextual["task_digest"]:
             raise TaskRefusal("context task bytes disagree with launch")
         scratch = self._scratch()
@@ -2811,7 +2852,7 @@ class ClaudeAgent:
                     "a native handoff request is yielded on the prepared "
                     "implementation line and this task names another "
                     "source profile")
-            if requested is not None or managed_verification:
+            if requested is not None or managed_verification or intermediate:
                 verification = None
             elif not declared_context:
                 verification = (self._verify(
@@ -2863,7 +2904,10 @@ class ClaudeAgent:
                 _revalidated(candidate, written, measured, what=what,
                              skip=walk_skip)
             disposition, why = _disposition(provider, patch, verification)
-            if managed_verification and provider["ok"] and patch:
+            # 084B3: AN INTERMEDIATE CHECKPOINT IS UNGATED, managed or not.
+            if intermediate and requested is None and provider["ok"] and patch:
+                disposition, why = "candidate", f"{INTERMEDIATE_REASON}: verification not run"
+            elif managed_verification and provider["ok"] and patch:
                 disposition, why = "candidate", "sealed input awaiting manager verification"
             if requested is not None:
                 # NOT A CANDIDATE AND NOT A FAILURE: the invocation finished
@@ -2915,6 +2959,8 @@ class ClaudeAgent:
                     record["candidate_changed"] = list(observation["changed"])
                     record["candidate_removed"] = list(observation["removed"])
                     record["verification"] = {"state": "pending", "argv": list(task["verification"])}
+                if intermediate:
+                    record["verification"] = _not_run_verification(task)
                 self._publish_line(proposal, candidate, plan["base"],
                                    verification, result=record)
             else:
@@ -2940,7 +2986,8 @@ class ClaudeAgent:
                                      {"status": verification["status"],
                                       "argv": list(task["verification"]),
                                       **verification.get("diagnostics", {})}
-                                     if verification is not None else None)}
+                                     if verification is not None else
+                                     _not_run_verification(task) if intermediate else None)}
                 if declared_context and not managed_verification:
                     record = _context_result(record, verification, observation,
                                              source_entries=copied)
@@ -2989,7 +3036,7 @@ class ClaudeAgent:
                              # candidate for either to be about.
                              "result_metadata": (
                                  {**_claim(recap),
-                                  **(_pending_tests(task, task_bytes, plan["base"], None) if managed_verification else _ordinary_tests(task, task_bytes, verification))}
+                                  **(_pending_tests(task, task_bytes, plan["base"], None) if managed_verification and not intermediate else _ordinary_tests(task, task_bytes, verification))}
                                  if line and changed else {})}]
                            + handoff_answer + receipt_output + _absent(absent),
                 "recap": recap}
@@ -3074,7 +3121,7 @@ class ClaudeAgent:
         raw = _read_bounded(INPUT_ROOT, TASK_DOCUMENT, "the research assignment")
         task = json.loads(raw, object_pairs_hook=_no_duplicates) if raw else None
         if (type(task) is not dict or set(task) != {"schema", "source_commit", "scope", "statement"}
-                or task["schema"] != "baton.v12.research-task/1" or type(task["statement"]) is not str
+                or task["schema"] != RESEARCH_TASK_SCHEMA or type(task["statement"]) is not str
                 or not task["statement"].strip() or type(task["scope"]) is not list or not task["scope"]):
             raise TaskRefusal("the research assignment contract disagrees")
         commit = task["source_commit"]
@@ -3192,7 +3239,8 @@ class ClaudeAgent:
         # absolute deadline measured from here; nothing below starts a second
         # clock or hands out an allowance computed before work that then ran.
         origin = time.monotonic()
-        produce, absent = _selected(declared, REVIEW_OUTPUTS, "review")
+        stage = self._assignment_stage()
+        produce, absent = _selected(declared, _stage_writes(stage, REVIEW_OUTPUTS), "review")
         findings_output, logs_output = produce
         # W385331: A REVIEWER OVER A YIELDED CHECKPOINT IS ANSWERING A
         # QUESTION, and the delivered context is what says so. With none
@@ -3200,7 +3248,8 @@ class ClaudeAgent:
         # `response` output, if any, is answered absent; with one delivered
         # the output must be declared, because a response nobody declared is
         # a response nobody can publish.
-        response_context = _handoff_context("review")
+        # 084B3: read under this attempt's launch lane, whatever its stage's role word.
+        response_context = _handoff_context((self._seen or {}).get("role", REVIEW_ROLE))
         approval_context = response_context
         if response_context is not None and "request" not in response_context:
             response_context = None
@@ -3214,7 +3263,7 @@ class ClaudeAgent:
                          if response_output is not None else None)
         findings = os.path.join(OUTPUT_ROOT, findings_output["path"])
         logs = os.path.join(OUTPUT_ROOT, logs_output["path"])
-        task = _approved_design_task(_task(), approval_context)
+        task = _staged_task(_approved_design_task(_task(), approval_context), stage)
         # THE FIRST REVIEW WORKLOAD IS THE PREPARED LINE, EXPLICITLY. Another
         # profile is refused rather than attempted: what a review reads is a
         # frozen checkpoint on a private Git line, and there is no second
@@ -5213,7 +5262,7 @@ class ClaudeAgent:
                 self._context_label = provider_policy.context_record(binding["adapter"], self._seen["role"])
             except (ValueError, KeyError, TypeError) as failure:
                 raise TaskRefusal("the execution-context label cannot be delivered", reason_code=fault_detail.CONTEXT_LABEL) from failure
-            if self._seen["role"] == "research":
+            if _report_operation():
                 argv = provider_policy.argv(binding["adapter"], binding["selection"], prompt)
             else:
                 argv = self.provider_argv(prompt, model=binding["selection"]["requested_model"])
@@ -5449,7 +5498,7 @@ class ClaudeAgent:
                     break
                 try:
                     continuation_prompt = worker_inbox.catchup_prompt(state)
-                    if (self._seen or {}).get('role') == 'research':
+                    if _report_operation():  # 084B3: the MANUAL operation by its contract, never a role word
                         continuation_prompt += ('\nUse mcp__baton__inbox for the paged reads and '
                                                 'mcp__baton__submit with inbox_catchup and updated findings or unable; no shell is available.')
                     if selected is not None:
@@ -8009,7 +8058,7 @@ def _handoff_context(role):
             f"the native handoff context is bounded non-empty bytes, at most "
             f"{MAX_REPLY_CONTEXT_BYTES}")
     document = _handoff_json(raw, "the native handoff context")
-    if not (role == "implementation" and document.get("continuation") is not None) and len(raw) > MAX_HANDOFF_CONTEXT_BYTES:
+    if document.get("continuation") is None and len(raw) > MAX_HANDOFF_CONTEXT_BYTES:
         raise TaskRefusal(f"the native handoff context is at most {MAX_HANDOFF_CONTEXT_BYTES} bytes")
     if document.get("schema") != HANDOFF_CONTEXT_SCHEMA:
         raise TaskRefusal(
@@ -8020,7 +8069,14 @@ def _handoff_context(role):
         raise TaskRefusal(
             f"the native handoff context was composed for the "
             f"{document.get('role')!r} role and this is a {role} turn")
-    if role in ("implementation", "design"):
+    # 084B3: THE ASSIGNMENT CONTEXT carries the attempt's stage on every
+    # attempt of a template stage, and its handoff half only for a
+    # handoff-capable Job. WHICH HALF IS READ FROM THE DOCUMENT -- a
+    # producer's recipient and continuation, a reviewer's pending request --
+    # never from a role word; a document carrying nothing is not one.
+    if "stage" in document:
+        _stage_member(document["stage"])
+    if "recipient" in document or "continuation" in document:
         _handoff_text(document.get("recipient"), MAX_HANDOFF_PARTICIPANT,
                       "the configured recipient")
         continuation = document.get("continuation")
@@ -8073,7 +8129,7 @@ def _handoff_context(role):
                         "the delivered owner decision does not answer the "
                         "escalation of the continued request")
         return document
-    if document.get("design_approval") is not None and "request" not in document:
+    if "request" not in document and (document.get("design_approval") is not None or "stage" in document):
         return document
     _handoff_message(document.get("request"), "the pending request")
     checkpoint = document.get("checkpoint")
@@ -8085,6 +8141,63 @@ def _handoff_context(role):
     if not _is_digest(checkpoint["digest"]):
         raise TaskRefusal("the retained checkpoint carries a sha256 digest")
     return document
+
+
+def _report_operation():
+    """084B3: whether this attempt is the MANUAL report operation, read from its own operation contract -- the
+    delivered task's schema (`RESEARCH_TASK_SCHEMA`) -- and never from a role word. A task that cannot be read here
+    is no report; the turn's own read refuses it."""
+    try:
+        raw = _read_bounded(INPUT_ROOT, TASK_DOCUMENT, "the assignment's task")
+        held = json.loads(raw) if raw else None
+    except (TaskRefusal, OSError, ValueError):
+        return False
+    return type(held) is dict and held.get("schema") == RESEARCH_TASK_SCHEMA
+
+
+def _stage_member(stage):
+    """084B3: the assignment context's `stage` member, held to the shared contract before anything reads it."""
+    try:
+        return _assignment.check_stage(stage)
+    except ValueError as refused:
+        raise TaskRefusal(str(refused)) from None
+
+
+def _handoff_part(context):
+    """084B3: the native handoff half of an assignment context -- the context itself when it carries one (a
+    producer's configured recipient or continuation, a reviewer's pending request), else `None`."""
+    if context is None or not ({"recipient", "continuation", "request"} & set(context)):
+        return None
+    return context
+
+
+def _stage_writes(stage, default):
+    """084B3: the declared outputs this turn writes itself -- the stage's `produces` from its assignment context,
+    less the handoff/response pair each branch lifts on its own -- or DEFAULT for a delivery with no stage."""
+    if stage is None:
+        return default
+    return tuple(one["output"] for one in stage["produces"] if one["output"] not in (HANDOFF_OUTPUT, RESPONSE_OUTPUT))
+
+
+def _staged_task(task, stage):
+    """084B3: the task with the stage this assignment runs after the Job's own instructions -- its name, key, role
+    and kind, the outputs it writes, the model and level it runs and its frozen instructions. The task the Job
+    shares is unchanged; this is what this turn is told."""
+    if stage is None:
+        return task
+    lines = [f"Stage: {stage['name']} (id {stage['key']}, role {stage['role']}, kind {stage['kind']})"]
+    lines.append("Outputs: " + ", ".join(one["output"] for one in stage["produces"]))
+    if stage["model"] is not None:
+        lines.append(f"Model: {stage['model']}@{stage['level'] or 'unknown'}")
+    if stage["instructions"] is not None:
+        lines.append("Stage instructions:\n" + stage["instructions"])
+    return dict(task, instructions=task["instructions"] + "\n" + "\n".join(lines) + "\n",
+                **({INTERMEDIATE_TASK: True} if stage["checkpoint"] == INTERMEDIATE_CHECKPOINT else {}))
+
+
+def _not_run_verification(task):
+    """084B3: an intermediate checkpoint's verification record: not run, and why."""
+    return {"state": "not-run", "reason": INTERMEDIATE_REASON, "argv": list(task["verification"])}
 
 
 def _fresh_handoff_room(room):
@@ -8918,9 +9031,14 @@ def _prompt(task, feedback=None, attachments=None):
                f"You are working in a private copy of the source tree, which "
                f"is the current working directory. Edit files here "
                f"directly.\n"
-               f"When you are done, the following command will be run from "
-               f"this directory and must pass:\n"
-               f"  {' '.join(task['verification'])}\n")
+               + (f"When you are done, the following command will be run from "
+                  f"this directory and must pass:\n"
+                  f"  {' '.join(task['verification'])}\n"
+                  if not task.get(INTERMEDIATE_TASK) else
+                  # 084B3: an intermediate producer's checkpoint takes no gate.
+                  "This is an intermediate checkpoint: a later stage continues "
+                  "from your changes, and no verification command is run on "
+                  "them.\n"))
     opening += worker_response.instruction("proposal") + "For a finished proposal use an empty body.\n"
     if feedback is None:
         if attachments is not None:

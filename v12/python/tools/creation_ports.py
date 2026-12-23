@@ -18,6 +18,7 @@ from. The Work authorization, the instance guard and the host exclusion are
 import json
 from pathlib import Path
 
+from baton_v12 import exits
 from baton_v12.contracts import ContractRefusal
 from baton_v12.contracts.errors import name_value
 from baton_v12.contracts.manifest import job_input_identity
@@ -72,12 +73,16 @@ def served_templates(workers):
     them serving it (`_serves`; 080, review r3 C-b: admission may select any of them, so one that does not would
     refuse the advised command)."""
     from baton_v12.job_manager import templates
-    from baton_v12.job_manager.stage_roles import assignment_role
     held = [one for one in workers if type(one) is dict]
+
+    def serving(version):
+        # 084L (review r1/r2 EDGE): each stage's workers by THE ONE eligibility (`scheduler.eligible_among`), so a
+        # pool whose one worker could not also be reviewed independently serves no template.
+        from baton_v12.job_manager import scheduler, stage_roles
+        records = [stage_roles.key_stage(role["kind"]) for role in templates.template_of(version)["roles"]]
+        return [scheduler.eligible_among(held, records, each)[0] for each in records]
     return sorted(version for version in templates.TEMPLATES
-                  if all([one for one in held if one.get("role") == assignment_role(role["kind"])]
-                         and all(_serves(one, version) for one in held if one.get("role") == assignment_role(role["kind"]))
-                         for role in templates.template_of(version)["roles"]))
+                  if all(found and all(_serves(one, version) for one in found) for found in serving(version)))
 
 
 def unserved(lanes, version, selector):
@@ -86,18 +91,19 @@ def unserved(lanes, version, selector):
     in-place rebuild for `version` as data (`pool.rebuild_exit`), so running them once makes the retry succeed."""
     from baton_v12.job_manager import creation, templates
     from tools import pool
-    wrong = {kind: [one for one in found if not _fits(one, version)] for kind, found in lanes.items()}
-    wrong = {kind: found for kind, found in wrong.items() if found}
+    # 084L3: a worker selected for several stages (a configured role restricts nothing) is named, and rebuilt, once.
+    wrong = list({one["worker_id"]: one for found in lanes.values() for one in found if not _fits(one, version)}.values())
     if not wrong:
         return
+    named = {}
+    for one in wrong:
+        named.setdefault(one["role"] or "stage", []).append(one["worker_id"])
     refusal = BindingRefusal(
         "these selected workers of this pool do not serve " + templates.short_name(version) + ", their declared "
-        "outputs not the result it binds (" + creation.named_workers(
-            {kind: [one["worker_id"] for one in found] for kind, found in wrong.items()})
+        "outputs not the result it binds (" + creation.named_workers(named)
         + "); with the instance stopped, rebuild each in place for it (the commands below), then run the same "
         "command again. Nothing was created or scheduled")
-    refusal.exits = [pool.rebuild_exit(one, selector, version) for found in wrong.values() for one in found]
-    raise refusal
+    raise exits.attach(refusal, [pool.rebuild_exit(one, selector, version) for one in wrong])
 
 
 class DeploymentDerivation:
@@ -188,36 +194,64 @@ class DeploymentDerivation:
         from baton_v12.job_manager import role_contract
         if isinstance(selection, dict) and selection.get('template_version') == role_contract.DESIGN_TEMPLATE_2:
             kinds = ('design', 'implementation', 'review')
+        # 084L (owner Round 12, 2026-12-22: "workers can fulfil any role"): EACH STAGE'S WORKERS BY THE ONE
+        # ELIGIBILITY (`scheduler.eligible` via `scheduler.eligible_among`), decided from the whole Run -- a worker
+        # takes a stage if every stage can still be served once it does; a configured role restricts nothing
+        # (`scheduler.stage_workers`). design-code/2's design and implementation share one producer binding
+        # (`scheduler.run_slots`), which a creation pin (--implementation-worker) holds.
+        from baton_v12.job_manager import cost_tier, scheduler, stage_roles
+        records = [stage_roles.key_stage(kind) for kind in kinds]
+        slots = scheduler.run_slots(records)
+        bound = {cost_tier.slot(stage_roles.key_stage("implementation")): producer} if producer is not None else {}
         lanes = {}
+        serving = scheduler.stage_workers(held["workers"])
+        if not serving:
+            # No role is required of a pool (owner 2026-12-15, 04S), so a
+            # Run owing a stage no worker serves is refused HERE, before any
+            # effect, rather than admitted as a Run that waits. Owner ruling
+            # (015 cutover): this is the SCHEDULING check -- `job schedule`
+            # and `job create --schedule` bind here; a parked `job create`
+            # records no Run and needs no worker or role.
+            from tools import command_errors, pool
+            raise BindingRefusal(
+                f"this instance configures no worker that takes template stages, and a Job "
+                f"with a {kinds[0]} stage that no worker can serve would "
+                f"never run. Add one with `" + command_errors.command_text(pool.add_worker_words(
+                    kinds[0], template=(selection.get("template_version") if isinstance(selection, dict) else None) or "<template>"))
+                + "` before scheduling a Run that owes that stage; nothing was created or scheduled (a parked "
+                "`job create` without --schedule needs no worker)")
         for kind in kinds:
-            found = [one for one in held["workers"]
-                     if one["role"] == kind]
-            if kind == "implementation" and producer is not None:
-                found = [worker for worker in found if worker["worker_id"] == producer]
-                if not found:
-                    raise BindingRefusal(f"no configured implementation worker named {producer!r}")
+            record = stage_roles.key_stage(kind)
+            shared = [each["key"] for each in slots.get(cost_tier.slot(record), [record])]
+            # Required diversity is judged by `_admissible_review` once profiles are chosen (it names that refusal's fixes).
+            found, reasons = scheduler.eligible_among(held["workers"], records, record, bound=bound)
+            if not found and producer is not None and "implementation" in shared:
+                raise BindingRefusal(f"no configured implementation worker named {producer!r} can take the {kind} "
+                                     f"stage: {reasons.get(producer, 'it is not a configured worker that takes template stages')}")
+            if not found and kind == "review":
+                # The review's own refusals, each with its fix (`_admissible_review`): independence, diversity.
+                self._admissible_review(records, {"review": serving, "implementation": serving}, bound, diversity)
             if not found:
-                # No role is required of a pool (owner 2026-12-15, 04S), so a
-                # Run owing a stage no worker serves is refused HERE, before any
-                # effect, rather than admitted as a Run that waits. Owner ruling
-                # (015 cutover): this is the SCHEDULING check -- `job schedule`
-                # and `job create --schedule` bind here; a parked `job create`
-                # records no Run and needs no worker or role.
-                from tools import command_errors, pool
+                # None may take it (084X review r1): each worker's reason, and the fix that runs -- an independent
+                # worker (`add_reviewer_words`, as `_admissible_review`'s), which a Run held by independence, a named
+                # provider or a tier needs (084L3: no dead end).
+                from tools import command_errors
                 raise BindingRefusal(
-                    f"this instance configures no {kind!r} worker, and a Job "
-                    f"with a {kind} stage that no worker can serve would "
-                    f"never run. Add one with `" + command_errors.command_text(pool.add_worker_words(
-                        kind, template=(selection.get("template_version") if isinstance(selection, dict) else None) or "<template>"))
-                    + "` before scheduling a Run that owes that stage; nothing was created or scheduled (a parked "
-                    "`job create` without --schedule needs no worker)")
-            if kind in choices:
-                names = choices[kind]
+                    f"no configured worker can take the {kind} stage of this Run (its binding: {', '.join(shared)}): "
+                    + "; ".join(f"{name} -- {why}" for name, why in sorted(reasons.items()))
+                    + ". Fix: add an independent worker with `" + command_errors.command_text(self.add_reviewer_words())
+                    + "`; nothing was created or scheduled")
+            for each in shared:
+                if each not in choices:
+                    continue
+                names = choices[each]
                 if type(names) is not list or not names or any(type(name) is not str for name in names) or len(set(names)) != len(names):
                     raise BindingRefusal("eligible profile names must be a nonempty unique list")
                 found = [one for one in found if one["deployment"]["profile_name"] in names]
                 if set(names) != {one["deployment"]["profile_name"] for one in found}:
-                    raise BindingRefusal("requested profile is not installed for this role")
+                    raise BindingRefusal("requested profile is not installed for this role" + (
+                        f", or the profiles named for {', '.join(shared)} differ: they share the Run's one producer "
+                        f"binding, so each names the same workers" if len(shared) > 1 else ""))
             lanes[kind] = found
         if isinstance(selection, dict) and selection.get("template_version"):
             from tools import instance
@@ -228,12 +262,9 @@ class DeploymentDerivation:
         # diversity policy, and before any effect.
         for found in lanes.values():
             for one in found:
-                try:
-                    self._provider_of(one)
-                except BindingRefusal as refusal:
-                    raise BindingRefusal(f"{one['role']} worker {one['worker_id']!r}: {refusal}; nothing was created") from None
+                self._vendor(one)
         if isinstance(selection, dict):
-            self._admissible_review(lanes, diversity, producer)
+            lanes = self._admissible_review(records, lanes, bound, diversity)
         if isinstance(selection, dict):
             from baton_v12.job_manager import creation
             from tools import job_task, pool_policy
@@ -414,6 +445,13 @@ class DeploymentDerivation:
         from tools import pool
         return pool.add_worker_words("review")
 
+    def _vendor(self, worker):
+        """`_provider_of`, its refusal naming the worker (05Q)."""
+        try:
+            return self._provider_of(worker)
+        except BindingRefusal as refusal:
+            raise BindingRefusal(f"{worker['role'] or 'stage'} worker {worker['worker_id']!r}: {refusal}; nothing was created") from None
+
     def _provider_of(self, worker):
         """05C (SCH-3b): the worker's VENDOR, the level required diversity
         compares. Vendor is not overridable (05C review round 2): it is the
@@ -434,47 +472,68 @@ class DeploymentDerivation:
             raise BindingRefusal(str(refusal)) from None
         return model_catalog.release_vendor(selection.get("provider"), selection.get("requested_model"), catalog)
 
-    def _admissible_review(self, lanes, diversity, producer):
+    def _admissible_review(self, records, lanes, bound, diversity):
         """05B (owner 2026-12-16): refuse, before any effect, a selection whose
-        review the scheduler could never admit.
+        review the scheduler could never admit -- and (084L3, review r3 item
+        2) answer the LANES that dispatch can actually pair.
 
-        The same frozen filters the scheduler applies at admission
-        (`scheduler._eligible_workers`): the review profile choice, hard
-        independence from the producer, and required provider diversity
-        against the producer's provider. Every producer this Job may be
-        given is checked, because the review is ranked against whichever one
-        produces; one producer with no admissible reviewer is a Run that
-        would sit with nothing able to review it.
-        """
+        Judged by THE ONE FEASIBILITY FUNCTION (`cost_tier.binding_sets`) over
+        the Run's stage RECORDS and creation pin BOUND (`{slot: worker_id}`,
+        as `derived` computed them: review r3 item K), each stage held to its
+        selected workers (LANES, the profile choices applied), shaped as the
+        scheduler shapes them (`scheduler.worker_shape`, its vendor the
+        catalog's). A Run is refused only when NO producer/review pairing is
+        independent (worker, participant, principal), or under required
+        diversity none also runs another vendor. Otherwise each lane is
+        narrowed to the workers some feasible set holds for its slot, so the
+        frozen eligible profiles never let reservation pick the sole eligible
+        reviewer as producer, with or without a tier map."""
         reviewers = lanes.get("review")
         if not reviewers:
-            return
-        producers = list(lanes.get("implementation", [])) + list(lanes.get("design", []))
+            return lanes
+        from baton_v12.job_manager import cost_tier, scheduler, stage_roles
         from tools import command_errors
+        producer = next(iter(bound.values()), None)
+        shaped, candidates, slots = {}, {}, {}
+        for kind, found in lanes.items():
+            key = slots[kind] = cost_tier.slot(stage_roles.key_stage(kind))
+            ids = {one["worker_id"] for one in found}
+            candidates[key] = ids if key not in candidates else candidates[key] & ids
+            for one in found:
+                shaped[one["worker_id"]] = dict(scheduler.worker_shape(one), provider=self._provider_of(one))
+
+        def feasible(diverse):
+            return cost_tier.binding_sets(records, list(shaped.values()), None, {"tier": None, "reason": "creation"},
+                                          candidates=candidates, fixed=bound or None, diverse=diverse)
         profiles = ", ".join(sorted({one["deployment"]["profile_name"] for one in reviewers}))
-        for one in producers:
-            independent = [r for r in reviewers if r["worker_id"] != one["worker_id"]
-                           and r["deployment"]["participant"] != one["deployment"]["participant"]]
-            if not independent:
-                raise BindingRefusal(
-                    f"no eligible review worker (profiles {profiles}) is independent of {one['role']} worker "
-                    f"{one['worker_id']!r}, so this Job's review could never be admitted. Fix: change or drop "
-                    f"--review-profile, or add an independent reviewer with `" + command_errors.command_text(self.add_reviewer_words()) + "`; nothing was created")
-            if diversity != "required":
-                continue
-            provider = self._provider_of(one)
-            diverse = [r for r in independent if provider is not None and self._provider_of(r) not in (None, provider)]
-            if not diverse:
-                runs = ", ".join(sorted({str(self._provider_of(r)) for r in independent}))
-                pinned = ("" if producer is not None or len(lanes.get("implementation", [])) < 2 else
-                          ", pin an implementation worker whose vendor differs with --implementation-worker")
-                raise BindingRefusal(
-                    f"--provider-diversity required cannot be met: {one['role']} worker {one['worker_id']!r} runs "
-                    f"{'vendor ' + provider if provider is not None else 'an unrecorded vendor'} and every eligible review "
-                    f"profile ({profiles}) runs vendor {runs}, so this Job's review could never be admitted. Fix: change or "
-                    f"drop --review-profile to include a reviewer of another vendor, add a reviewer of another "
-                    f"vendor with `" + command_errors.command_text(self.add_reviewer_words())
-                    + "`" + pinned + ", or use --provider-diversity preferred; nothing was created")
+        producers = [one for kind, found in lanes.items() if kind != "review" for one in found
+                     if producer is None or one["worker_id"] == producer]
+        sets = feasible(diversity == "required")
+        if sets:
+            held = {key: {one[key]["worker_id"] for one in sets} for key in candidates}
+            return {kind: [one for one in found if one["worker_id"] in held[slots[kind]]] for kind, found in lanes.items()}
+        if not feasible(False):
+            one = producers[0] if producers else reviewers[0]
+            raise BindingRefusal(
+                f"no eligible review worker (profiles {profiles}) is independent of {one['role'] or 'stage'} worker "
+                f"{one['worker_id']!r} or of any other eligible producer, so this Job's review could never be admitted. "
+                f"Fix: change or drop --review-profile, or add an independent reviewer with `"
+                + command_errors.command_text(self.add_reviewer_words()) + "`; nothing was created")
+        one = next((one for one in producers
+                    if not any(scheduler.independent(shaped[r["worker_id"]], shaped[one["worker_id"]], "required") for r in reviewers)),
+                   producers[0])
+        provider = shaped[one["worker_id"]]["provider"]
+        runs = ", ".join(sorted({str(shaped[r["worker_id"]]["provider"]) for r in reviewers
+                                 if scheduler.independent(shaped[r["worker_id"]], shaped[one["worker_id"]])}))
+        pinned = ("" if producer is not None or len(lanes.get("implementation", [])) < 2 else
+                  ", pin an implementation worker whose vendor differs with --implementation-worker")
+        raise BindingRefusal(
+            f"--provider-diversity required cannot be met: {one['role'] or 'stage'} worker {one['worker_id']!r} runs "
+            f"{'vendor ' + provider if provider is not None else 'an unrecorded vendor'} and every eligible review "
+            f"profile ({profiles}) runs vendor {runs}, so this Job's review could never be admitted. Fix: change or "
+            f"drop --review-profile to include a reviewer of another vendor, add a reviewer of another "
+            f"vendor with `" + command_errors.command_text(self.add_reviewer_words())
+            + "`" + pinned + ", or use --provider-diversity preferred; nothing was created")
 
     def _profile_choices(self, kind, found, choices, diversity):
         profiles = sorted({(one["deployment"]["profile_name"], one["deployment"]["profile_digest"]) for one in found})
@@ -495,15 +554,14 @@ class DeploymentDerivation:
         # (`single_worker` resolves the Job's request against them at admit
         # and launch), and `stage_execution.servable_workers` selects only
         # workers whose own bounds hold the Job's request.
-        bounds = [worker_resources.caps(one["deployment"].get("resource_bounds", worker_resources.DEFAULT)) for one in found]
+        bounds = [worker_resources.of_worker(one) for one in found]
         answer["resource_bounds"] = {key: max(bound[key] for bound in bounds) for key in worker_resources.MEMBERS}
         return answer
 
     @staticmethod
     def _own_bounds(worker):
         from baton_v12.job_manager import worker_resources
-        return worker_resources.caps(worker["deployment"].get(
-            "resource_bounds", worker_resources.DEFAULT))
+        return worker_resources.of_worker(worker)
 
     def _profile(self, kind, found):
         named = {(one["deployment"]["profile_name"],
@@ -696,12 +754,13 @@ class NewJobBinding(DeploymentBinding):
         Historical Jobs still use this identity as their execution restriction.
         For new project-pool Jobs it only locates installed task/test settings.
         """
+        from baton_v12.job_manager import scheduler
         from tools import bootstrap
 
-        found = [one for one in bootstrap.workers_of(document)
-                 if one.get("role") == "implementation"]
+        # 084L3 (owner Round 12): every worker that takes template stages may produce, whatever its role.
+        found = scheduler.stage_workers(bootstrap.workers_of(document))
         if not found:
-            raise BindingRefusal("no configured implementation worker")
+            raise BindingRefusal("no configured worker takes template stages")
         # 02X: a terminal Job may name a REMOVED producer; history is never
         # inherited as a new Job's anchor unless that worker is still configured.
         configured = {one["worker_id"] for one in found}

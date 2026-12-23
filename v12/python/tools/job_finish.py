@@ -23,10 +23,13 @@ printed when --request-id is omitted; the rationale is composed. A rerun on a
 Job already in the requested state answers "already ..." and exits 0.
 
 `job finish J` decides from durable facts only:
-- a Job already closed (or with a recorded integration or DONE) is archived;
+- a Job already closed (or owner-marked DONE) is archived;
+- a Job with a recorded integration (`job record-integration`) closes
+  satisfying on it (`job close --integration-run R`), then archives; one an
+  earlier finish archived open is closed the same way (093);
 - a Job whose Run has an accepted, importable Baton candidate records that
   candidate's integration on main (the 04D proof, which accepts a candidate
-  that landed inside a batch commit), then archives;
+  that landed inside a batch commit), closes on it, then archives;
 - a host-fixed Job (its only Runs are MANUAL host Runs) closes
   satisfied-elsewhere on its main commit (`job close --outcome satisfying
   --evidence`, 057), then archives;
@@ -653,11 +656,16 @@ def finish(pin, rest, *, authority, selector, clock=None):
         resumed = _declined_by_finish(selector, pin, clock)
         outcome = None if unfinished or resumed else job_archive.terminal_outcome(
             work, [dict(job_id=run_) for run_ in states], authority.job_runs(pin.work_id), states)
-        if outcome is not None:
+        integrated = None if outcome is None else _integration(selector, pin, clock)
+        if integrated is not None:
+            # 093 (PushCoin D57): `job record-integration` ended the Run; this finish closes the Job on that recorded
+            # integration, then archives it. A Job an earlier finish archived open is closed the same way (repair).
+            answer.update(_close_integrated(pin, job, args, authority, selector, request, clock, integrated))
+        elif outcome is not None:
             if hidden:
                 return _say(dict(answer, request_id_generated=False, result="already finished and archived", archived=True), as_json=args.json)
-            # 08A (PushCoin D52): `job record-integration` (or `job mark-done`) finished it; this finish archives it,
-            # and says so. A rerun on the archived Job answers "already finished and archived".
+            # 08A (PushCoin D52): `job mark-done` finished it; this finish archives it, and says so. A rerun on the
+            # archived Job answers "already finished and archived".
             answer.update(outcome=outcome, result="already finished; archived")
         else:
             answer.update(_finish_open(pin, job, runs, unfinished, resumed, args, authority, selector, request, clock, answer))
@@ -722,8 +730,9 @@ def _finish_candidate(pin, job, runs, args, authority, selector, searched, given
                 landed = landed or (repository, commit)
                 continue
             matched = {} if given else dict(matched_subject=subject_of(repository, commit))
-            return dict(outcome="integrated", run=run, candidate=verdict["head_object"], commit=commit, repository=repository,
-                        integration=receipt, **matched)
+            # 093: the integration just recorded closes the Job, as after `job record-integration`.
+            closed = _close_integrated(pin, job, args, authority, selector, request, clock, _integration(selector, pin, clock))
+            return dict(closed, candidate=verdict["head_object"], commit=commit, repository=repository, integration=receipt, **matched)
     why = "accepted candidate " + verdict["head_object"] + " of Run " + run + " is not proved on main" + (" (" + "; ".join(failures) + ")" if failures else "")
     if given or landed:
         # The commit is on main but holds other bytes than the reviewed
@@ -798,35 +807,58 @@ def _finish_settled(pin, job, runs, args, authority, selector, searched, given, 
     return _close_elsewhere(pin, job, args, authority, selector, request, clock, None, run, message=message)
 
 
-def _close_elsewhere(pin, job, args, authority, selector, request, clock, repository, evidence, message=None):
-    """Close the Job satisfied-elsewhere citing a main commit, or (07H, `message`) the Job's Run `evidence`
-    with the owner's message as the rationale, as `job close --evidence` does. 08X (owner ruling 2026-12-21, option
-    a): a Job that never had a Run (`evidence` None) cites the owner's own statement, attributed to the owner."""
+def _integration(selector, pin, clock):
+    """093: the closure the Job's recorded integration makes (`job_archive.integration_closure`), or None."""
+    from baton_v12.job_manager import JobStore, job_archive
+    with JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
+                                incarnation="job-finish-reader", clock=clock) as jobs:
+        return job_archive.integration_closure(jobs, pin.work_id)
+
+
+def _close(pin, job, args, authority, selector, request, clock, operands):
+    """THE one close a finish makes: `job close` (`job_command.close`) as the finishing participant (`_closer`) under
+    this finish's derived request id, with `operands` (outcome, rationale and its proof); its receipt, or a refusal."""
     from tools import job_command
     participant, refused = _closer(args, job, selector, request)
-    if message is not None:
-        rationale = args.rationale or message
-    else:
-        rationale = args.rationale or args.message or ("Delivered on main at " + evidence + " outside the reviewed candidate (recorded by job finish)")
+    close = ["--instance", selector["path"], "--participant", participant, "--request-id", _derived(request, "close"), *operands]
     out = io.StringIO()
-    from baton_v12.authority.satisfied_elsewhere import OWNER_STATEMENT
-    kind = None if message is None else "job" if evidence is not None else OWNER_STATEMENT
-    evidence = participant if kind == OWNER_STATEMENT else evidence
-    close = ["--instance", selector["path"], "--participant", participant, "--request-id", _derived(request, "close"),
-             "--outcome", "satisfied-elsewhere", "--evidence", evidence, "--rationale", rationale]
-    if kind is not None:
-        close += ["--evidence-kind", kind]
     with contextlib.redirect_stdout(out):
         code = job_command.close(pin, close, authority=authority, selector=selector, clock=clock, refused=refused)
     if code != 0:
         _refuse("Job " + job + "'s closure was refused (see above); rerun `"
                 + cli_renames.spelled(["job", "finish", job]) + "` once the cause is fixed; nothing was archived")
+    return json.loads(out.getvalue())
+
+
+def _close_integrated(pin, job, args, authority, selector, request, clock, integrated):
+    """093 (PushCoin D57, owner 2026-12-22): close an integrated Job `satisfying`, its Run's recorded integration the
+    acceptance (`job close --integration-run R`), the rationale naming the integrated commit."""
+    closure = _close(pin, job, args, authority, selector, request, clock,
+                     ["--outcome", "satisfying", "--integration-run", integrated["run"],
+                      "--rationale", args.rationale or args.message or integrated["rationale"]])
+    return dict(outcome="integrated", run=integrated["run"], commit=integrated["commit"], evidence_from="recorded integration",
+                closure=closure)
+
+
+def _close_elsewhere(pin, job, args, authority, selector, request, clock, repository, evidence, message=None):
+    """Close the Job satisfied-elsewhere citing a main commit, or (07H, `message`) the Job's Run `evidence`
+    with the owner's message as the rationale, as `job close --evidence` does. 08X (owner ruling 2026-12-21, option
+    a): a Job that never had a Run (`evidence` None) cites the owner's own statement, attributed to the owner."""
+    if message is not None:
+        rationale = args.rationale or message
+    else:
+        rationale = args.rationale or args.message or ("Delivered on main at " + evidence + " outside the reviewed candidate (recorded by job finish)")
+    from baton_v12.authority.satisfied_elsewhere import OWNER_STATEMENT
+    kind = None if message is None else "job" if evidence is not None else OWNER_STATEMENT
+    evidence = _closer(args, job, selector, request)[0] if kind == OWNER_STATEMENT else evidence
+    closure = _close(pin, job, args, authority, selector, request, clock,
+                     ["--outcome", "satisfied-elsewhere", "--evidence", evidence, "--rationale", rationale]
+                     + (["--evidence-kind", kind] if kind is not None else []))
     if message is not None:
         cited = dict(evidence_kind=OWNER_STATEMENT, stated_by=evidence) if kind == OWNER_STATEMENT else dict(run=evidence)
-        return dict(outcome="satisfied-elsewhere", evidence_from="owner message", message=message,
-                    closure=json.loads(out.getvalue()), **cited)
+        return dict(outcome="satisfied-elsewhere", evidence_from="owner message", message=message, closure=closure, **cited)
     return dict(outcome="satisfied-elsewhere", commit=evidence, repository=repository, evidence_from="--commit" if args.commit else "commit subject",
-                closure=json.loads(out.getvalue()))
+                closure=closure)
 
 
 def _closer(args, job, selector, request):
@@ -843,7 +875,6 @@ def _closer(args, job, selector, request):
 
 
 def _finish_host(pin, job, runs, args, authority, selector, searched, given, request, clock):
-    from tools import job_command
     if not runs["host"] and not given and args.message is not None:
         # 08X (review r2): a Job that never had a Run, finished with the owner's message, is closed on that statement;
         # no commit found on main overrides what the owner said (`--commit` does, as given).
@@ -879,18 +910,11 @@ def _finish_host(pin, job, runs, args, authority, selector, searched, given, req
     reference = branch_of(repository)
     if not proved and not on_branch(repository, commit, reference):
         _missing_commit(job, "commit " + commit + " (from its " + source + ") is not on " + reference + " of " + repository, searched, selector["path"])
-    participant, refused = _closer(args, job, selector, request)
     rationale = args.rationale or ("Fixed on main at " + commit + " (recorded by job finish)")
-    out = io.StringIO()
-    close = ["--instance", selector["path"], "--participant", participant, "--request-id", _derived(request, "close"),
-             "--outcome", "satisfying", "--evidence", commit, "--rationale", rationale]
-    with contextlib.redirect_stdout(out):
-        code = job_command.close(pin, close, authority=authority, selector=selector, clock=clock, refused=refused)
-    if code != 0:
-        _refuse("Job " + job + "'s closure was refused (see above); nothing was archived")
+    closure = _close(pin, job, args, authority, selector, request, clock,
+                     ["--outcome", "satisfying", "--evidence", commit, "--rationale", rationale])
     matched = dict(matched_subject=subject_of(repository, commit)) if source == "commit subject" else {}
-    return dict(outcome="satisfied-elsewhere", commit=commit, evidence_from=source, repository=repository,
-                closure=json.loads(out.getvalue()), **matched)
+    return dict(outcome="satisfied-elsewhere", commit=commit, evidence_from=source, repository=repository, closure=closure, **matched)
 
 
 # -- decisions ----------------------------------------------------------------
@@ -918,6 +942,16 @@ def decisions(pin, rest, *, authority, selector, clock=None):
         verdict, why = (None, "Run " + run + " is terminal (" + str(how) + ")") if terminal else run_state(selector, run, clock)
         answer["run"] = dict(run=run, accepted_candidate=None if verdict is None else verdict["head_object"],
                              live=live, terminal=terminal, disposition=how, reason=why)
+        if not terminal:
+            # 095: a ready phase waiting on a named cause (its bound worker busy with another Job, a paused account)
+            # says why in plain words, from the one status read `job status` lists it from (`work_show._waiting`).
+            from tools import work_show
+            waits = work_show._waiting(work_show._read(selector, [run], clock), run)
+            # An unreadable status says so (UNKNOWN with its reason), never reads as no wait.
+            said = [("" if one.get("state") == "WAITING" else str(one.get("state")) + ": ") + one["reason"]
+                    for one in waits if one.get("reason")]
+            if said:
+                answer["run"]["waiting"] = said
         held = None if terminal else correction_hold_of(selector, run, clock)
         if held is not None and answer["owner_action"] != disposition_command.CLOSED:
             # 08W: a Run held at its correction HOLD owes the owner one of its three exits, never a verification.

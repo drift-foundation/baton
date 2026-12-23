@@ -498,14 +498,14 @@ def _covered(pool, stage, worker, *, allocation=False):
 def _pins(store, settled=None, operations=None):
     """Every live pin: (retained worker row, blocker, its stages, is-allocation)."""
     from . import scheduler, submission
-    from .stage_roles import assignment_role
     required = []
     for binding in outstanding_bindings(store, settled=settled, operations=operations):
         rows = store._connection.execute("SELECT * FROM pool_workers WHERE worker_id=? AND participant=? AND canonical_principal=? ORDER BY generation DESC LIMIT 1",
                                         (binding["worker_id"], binding["participant"], binding["canonical_principal"])).fetchall()
         if not rows:
             _refuse("outstanding binding has no retained worker: " + binding["job_id"] + "/" + binding["role"])
-        stages = [stage for stage in submission.stages_of(store, binding["job_id"]) if assignment_role(stage["kind"]) == binding["role"]]
+        stages = [stage for stage in submission.stages_of(store, binding["job_id"])
+                  if scheduler.binding_role(store, binding["job_id"], stage["kind"]) == binding["role"]]
         required.append((dict(rows[0]), binding["job_id"] + "/" + binding["role"], stages, False))
     for allocation in live_allocations(store, settled=settled, operations=operations):
         old = next(w for w in scheduler.pool_workers(store, allocation["generation"]) if w["worker_id"] == allocation["worker_id"])
@@ -538,6 +538,13 @@ def recomposed_pins(store, pool, operations=None):
                    if old["worker_id"] in proposed and _profile_strands(pool, old, proposed[old["worker_id"]], stages, allocation)})
 
 
+def _serves_all(store, new, stages):
+    """084L: whether a worker's NEW pool entry still serves every stage its pin holds (`scheduler.worker_serves`: a
+    configured role restricts nothing within its lane, owner Round 12)."""
+    from .scheduler import stage_record, worker_serves
+    return all(worker_serves(new, stage_record(store, stage)) for stage in stages)
+
+
 def validate_pool(store, pool, principals, settled=None):
     """Pure own-store checks, called inside the activation transaction with
     `settled` (`terminal_runs`, read before it: 07H, a terminal Run pins nothing)."""
@@ -548,7 +555,7 @@ def validate_pool(store, pool, principals, settled=None):
             _refuse("proposed pool contains retired worker " + worker_id)
     for old, blocker, stages, allocation in _pins(store, settled):
         new = proposed.get(old["worker_id"])
-        incompatible = new is None or any(new[key] != old[key] for key in ("participant", "canonical_principal", "lane")) or not set(json.loads(old["eligible_kinds"])) <= set(new["eligible_kinds"])
+        incompatible = new is None or any(new[key] != old[key] for key in ("participant", "canonical_principal")) or not _serves_all(store, new, stages)
         if not incompatible:
             incompatible = _profile_strands(pool, old, new, stages, allocation)
         if incompatible:
@@ -948,7 +955,7 @@ def worker_pool_facts(store, worker_id):
                       if isinstance(one, dict) and one.get("worker_id") == worker_id), {})
     return dict(generation=row["generation"], lane=row["lane"], participant=row["participant"],
                 profile_name=row["profile_name"], profile_digest=row["profile_digest"],
-                eligible_kinds=json.loads(row["eligible_kinds"]),
+                eligible_kinds=None if row["eligible_kinds"] is None else json.loads(row["eligible_kinds"]),
                 activated_at=generation["activated_at"] if generation is not None else None,
                 **({"provider": named["provider"]} if "provider" in named else {}))
 

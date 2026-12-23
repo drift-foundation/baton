@@ -109,6 +109,11 @@ def _relate_work_ref(work_ref, what):
     that authority's prefix is a reference to somebody else's Work wearing this
     one's name. The schema can say both members are strings; only this can say
     they belong together.
+
+    096: the ONE prefix rule, applied where the Authority is known
+    (`authority.capture.check_own_work`), which also admits a Work this
+    Authority's own `job load` recorded under its original full ID. The
+    manifest composite no longer calls it: it cannot see that record.
     """
     authority = work_ref["authority_uuid"]
     work_id = work_ref["work_id"]
@@ -814,18 +819,17 @@ def check_manifest_structure(document, definition, *, what="a manifest"):
     # THE PRIVATE BODIES from here down. Every value below is a member of a
     # document the fragment validator has already owned, so validating it again
     # is the blanket revalidation 4bz forbids.
-    if "work_ref" in owned:
-        _relate_work_ref(owned["work_ref"], f"{what} Work reference")
-    if owned.get("assignment_ref") is not None:
-        assignment = owned["assignment_ref"]
-        _relate_work_ref(assignment["work_ref"],
-                         f"{what} assignment reference")
-        # NOT the generation's RANGE. §12 rule 2 makes a generation positive and
-        # `assignmentRef.generation` already carries `minimum: 1`, so a check
-        # here is a second owner for one property and no document that reaches
-        # this line can fail it -- the eighth unreachable boundary this campaign
-        # has made me delete. A case pins the schema's own bound, so the
-        # reliance is checked rather than assumed.
+    # 096: NO PREFIX RELATION HERE. Whether a Work id is its Authority's own is
+    # the Authority's fact -- `job load` keeps a Job's full ID, so a loaded Job
+    # carries another Authority's prefix and is this one's by its load record,
+    # which this pure layer cannot see. `authority.capture.check_own_work`
+    # decides it where the Authority is known, with `check_work_ref`'s words.
+    # NOR the assignment generation's RANGE. §12 rule 2 makes a generation
+    # positive and `assignmentRef.generation` already carries `minimum: 1`, so a
+    # check here is a second owner for one property and no document that
+    # reaches this line can fail it -- the eighth unreachable boundary this
+    # campaign has made me delete. A case pins the schema's own bound, so the
+    # reliance is checked rather than assumed.
     # §12 rule 8's DECIDABLE HALF. Whether the bytes match is a collection-time
     # fact this layer cannot reach; that the REFERENCE is well formed and its
     # locator carries no credential is decidable here, and is the half that

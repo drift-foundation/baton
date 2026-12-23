@@ -41,7 +41,7 @@ from baton_v12.integration.queue import (abandon_lease, block_target,
 from baton_v12.source_profiles import GIT_PROFILE
 from baton_v12.worker_manager import attempts
 from .fixtures import (PATHS, PROFILE_KIND, TARGET, TEST_SCOPE, UUID_A,
-                       CoordinatorCase, target)
+                       CoordinatorCase, submitted_stages, target)
 
 # W133120's end-to-end import reuses W133117's ACCEPTED real fixture rather
 # than duplicating a second real Authority, target and producer line. The
@@ -402,6 +402,7 @@ class ExecutionCase(CoordinatorCase):
             "stages_of": lambda store, job_id: copy.deepcopy(self.stages),
         }
         self.patch = mock.patch.multiple(admission, **patches)
+        submitted_stages(self, lambda: self.stages)
         self.patch.start()
         self.addCleanup(self.patch.stop)
 

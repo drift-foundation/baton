@@ -302,8 +302,8 @@ its credential-source registry (`$instance_dir/config/credential-sources.json`);
 
 The broker holds provider accounts and their logins only, and it is shared:
 instances that share an account share its usage limits and credits, while
-models, reasoning levels, workers and cost tiers (the instance's
-`config/model-catalog.json` overlay) are set per instance.
+models, reasoning levels, workers and the tier map (`pool set-tier`, below) are
+set per instance.
 
 First see what exists:
 
@@ -377,10 +377,17 @@ custody guard.
 
 ## Add workers
 
-Add one implementation and one review worker. A review by another vendor's
-model is the strongest pairing, so the example implements with Claude and
-reviews with Codex: register both accounts first (`claude-team` and
-`codex-team`, as above). The first worker names the
+Add at least two workers. A worker's role no longer restricts it (owner ruling
+2026-12-22): any worker may design, implement or review, and a Job's review never
+runs on a worker (or principal) that produced it. `--role` is still accepted and
+recorded, and restricts nothing. A review by another vendor's model is the
+strongest pairing and is preferred (required only with `job schedule
+--provider-diversity required`), so the example adds a Claude and a Codex
+worker: register both accounts first (`claude-team` and `codex-team`, as above).
+A Job keeps the worker that holds its context and waits for it while that worker
+is busy with another Job, so add several workers per account (three or four per
+subscription is a good start; they share the one login) to keep those waits
+short; the subscription's limits and the host set the ceiling. The first worker names the
 image state, the worker network, the workspace group and the instance's default
 verification command; later workers inherit them. Each worker is applied on its own by the
 bootstrap repeat; no role or number of workers is required per account.
@@ -406,15 +413,13 @@ there is no default template either, and `job create` refuses a template that
 no implementation and review worker of the pool was composed for. Each refusal names its fix; a serving
 instance refuses with `instance stop`.
 
-- **Start tier.** The model catalog places each `model@level` at a cost tier.
-  A Run starts at the start tier, tier 1 unless the instance's overlay sets
-  `"start_tier"`; a higher tier is an upgrade used only when the owner
-  nominates it, a lower one only when asked. So at least one implementation
-  worker must be at the start tier: a pool whose implementation workers are
-  all at tier 2 (for example `claude-opus-5-5` at `high`) is NOT READY in
-  `pool check`, and every Run whose Job names no tier waits for an owner
-  decision. Both workers above are tier 1; `pool check` prints each worker's
-  tier.
+- **Start tier.** The model catalog places no `model@level` at any tier: the
+  tiers are those the instance's tier map (below) names. A Job runs at its
+  `--tier`, else the start tier (tier 1 unless the instance's overlay sets
+  `"start_tier"`), and a template stage's own tier overrides it up or down; a
+  higher tier is otherwise used only when the owner nominates it, tier 0 only
+  when asked. `pool check` asks whether the pool and the tier map can run every
+  stage of every installed template.
 
 - **`--reported-identity`** is the model name the provider reports for
   `--model`. For both providers it is normally the `--model` value itself, as
@@ -449,20 +454,79 @@ change, and each replacement Run of it, keeps its cap. The current workers serve
 every Job whatever cap it carries. A candidate over its Job's cap is refused when
 the Run's result is collected.
 
-The model must be in the release's model catalog, which gives its vendor,
-family and cost tier. For a model it does not know, write the instance's own
+Each worker runs its attempts in a container capped at 2 CPUs and 4 GiB of RAM
+unless you name its caps when you add it: `--cpus 8 --memory 16G` (a decimal CPU
+count; memory in binary units, so 16G is 16 GiB, and it bounds RAM, not RAM plus
+swap). Change an existing worker's caps with the instance stopped (a serving
+instance refuses, naming the stop command):
+
+```sh
+"$baton" pool set-resources claude-team-impl --cpus 8 --memory 16G --instance "$selector"
+```
+
+Either flag alone keeps the other cap; a worker bound to a repository record
+also names `--checkout`. The worker is recomposed in place with every other
+selection kept, and a new pool generation is minted, so start the instance
+again afterwards. An attempt already admitted keeps the caps it was admitted
+with. `pool check --instance "$selector"` prints each worker's caps; `job status
+J` (its `resources`) and the TUI Details show the caps each phase of a Run runs
+with.
+
+A worker's caps are its ceiling, not what a Job uses. A Job's phase runs with
+2 CPUs and 4 GiB unless its template's stage asks for more (`resource_limits`),
+and in this release none does: the built-in templates ask for nothing, and an
+installed team template (`template add`) is not yet used when a Job is
+created. So raising a worker's caps does not yet speed up a Run. Caps below
+2 CPUs or 4 GiB leave the worker unable to run any Job (a request above every
+eligible worker's caps is refused when the Job is created, never clamped).
+
+Size the caps against the host: the workers that may run at once should fit in
+it with room left for the host itself. Memory is usually the tighter limit. An
+attempt that runs out of memory fails, while a CPU cap only slows it. On a
+32-core, 30 GiB host, for example, three workers at 8 CPUs and 8 GiB leave about
+6 GiB for everything else. `nproc` and `free -g` give the host's numbers. Baton
+keeps no per-host budget: teams that share a host divide it among themselves.
+
+The instance's tier map names, for each provider, the `model@level` each tier
+runs and the model name the provider reports for it. No release ships a model in
+it: the choice is yours, one entry per command, on a stopped instance, after the
+workers are added. To pick one, `"$baton" pool models --instance "$selector"`
+(read-only; `--json` for a script) lists Baton's recommended `model@level`
+choices by provider, each with its reported identity, a rough strength and cost
+hint, the tiers your map already runs it at, and the `pool set-tier` that maps
+it (replace `<tier>`). The list is a recommendation only: a model it does not name is
+mapped the same way. **Example only** (replace every model, level and identity
+with your own):
+
+```bash
+"$baton" pool set-tier claude 1 claude-opus-5-6@medium --reported-identity claude-opus-5-6 --instance "$selector"
+"$baton" pool set-tier claude 2 claude-fable-5-2@high --reported-identity claude-fable-5-2 --instance "$selector"
+"$baton" pool set-tier codex 1 gpt-6.2-sol@medium --reported-identity gpt-6.2-sol --instance "$selector"
+```
+
+Any `model@level` is passed through to the provider CLI as you state it; the
+model catalog does not limit which models you map. The level is spelled in
+lowercase letters and digits joined by single hyphens. `--reported-identity` is
+what model attribution checks against. The same command with another model
+replaces an entry, `"$baton" pool set-tier claude 2 --remove --instance
+"$selector"` removes one, and `"$baton" pool set-tier --instance "$selector"`
+prints the map.
+
+This catalog rule is for workers, not the tier map above: the model a worker
+names with `pool add-worker --model` must be in the release's model catalog,
+which gives its vendor and family. For a model it does not know, write the instance's own
 overlay `<instance>/config/model-catalog.json` (never edit `distro/`):
 
 ```json
 {"schema": "baton.v12.model-catalog/1",
- "models": [{"pattern": "gpt-7-nova*", "vendor": "openai", "family": "nova", "tier": 2, "fitted_for": []}]}
+ "models": [{"pattern": "gpt-7-nova*", "vendor": "openai", "family": "nova", "fitted_for": []}]}
 ```
 
 This entry is for a Codex worker: `vendor` must be the release's vendor for
 the worker's provider (`codex` is `openai`, `claude` is `anthropic`); the
 overlay cannot change a vendor and may not carry `providers`. Its entries
-override or extend the release catalog by pattern (tier, family, model,
-`fitted_for`, new models). Then rerun
+override or extend the release catalog by pattern (family, model,
+`fitted_for`, new models); a `"tier"` in one is not read. Then rerun
 `pool add-worker`; for workers already configured, run
 `baton-v12-stack pool refresh --instance I` and restart the stack.
 

@@ -2314,6 +2314,14 @@ def selection(argv):
     return head, rest
 
 
+def _refused_with_exits(refusal, stream):
+    """084L2: ONE `refused: ` diagnostic and, on the SAME stream (`command_errors.diagnostic`'s: stderr when installed),
+    the commands the refusal carries (`command_errors.print_exits`), so redirecting stdout never separates a refusal
+    from its remedies."""
+    command_errors.diagnostic("refused: " + str(refusal), file=stream)
+    command_errors.print_exits(refusal, sys.stderr if command_errors.active() else stream)
+
+
 def admin_main(argv, *, prog=None, verb, stream=None, environ=None):
     """`admin run-store|authority-store` (01L S6a; formerly top-level
     `job-store` / `authority-store`). `--instance`/`--root` may precede the step."""
@@ -2458,7 +2466,7 @@ def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack"):
             return getattr(authority_conversion, taken.step)(taken.instance, stream=stream)
         except (authority_conversion.ConversionRefusal, instances.InstanceRefusal,
                 StackRefusal, ValueError, OSError, sqlite3.Error) as refusal:
-            command_errors.diagnostic("refused: " + str(refusal), file=stream)
+            _refused_with_exits(refusal, stream)
             return 2
     if taken.command == "run-store":
         # BEFORE `instance_settings`, for `upgrade-runtime`'s reason: the
@@ -2478,7 +2486,7 @@ def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack"):
             return getattr(conversion, taken.step)(taken.instance, stream=stream)
         except (conversion.ConversionRefusal, instances.InstanceRefusal,
                 StackRefusal, ContractRefusal) as refusal:
-            command_errors.diagnostic("refused: " + str(refusal), file=stream)
+            _refused_with_exits(refusal, stream)
             return 2
     try:
         if taken.instance:

@@ -93,6 +93,18 @@ class TheContextLaunchIsClosed(unittest.TestCase):
         with self.assertRaises(ContractRefusal):
             launch.launch_document(**dict({one: payload[one] for one in members if one != "role"}, role="review"))
 
+    def test_a_producer_lane_admits_its_context_whatever_the_stage_key(self):
+        # 084C3 (review r1 C-b): the context is a producer LANE's; a team's own stage key is never read.
+        members = ("session", "contract", "role", "transport", "job_execution", "provider_context")
+        payload = self.document["payload"]
+        execution = dict(payload["job_execution"], stage_kind="draft")
+        held = launch.launch_document(**dict({one: payload[one] for one in members if one != "job_execution"},
+                                             job_execution=execution))
+        self.assertEqual(launch.payload_of(held)["job_execution"]["stage_kind"], "draft")
+        with self.assertRaises(ContractRefusal):
+            launch.launch_document(**dict({one: payload[one] for one in members if one not in ("role", "job_execution")},
+                                          role="review", job_execution=execution))
+
     def test_adoption_cannot_drop_original_binding(self):
         from unittest import mock
         from baton_v12.worker_manager import provider_context

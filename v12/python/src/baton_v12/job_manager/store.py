@@ -62,6 +62,24 @@ _SQLITE_BUSY = 5
 _SQLITE_LOCKED = 6
 _META_STORE_KIND = "store_kind"
 _META_SCHEMA_VERSION = "schema_version"
+# 084L (DESIGN SCH-1c storage, DEP-3a, 06C option A): the Job store versions `job export` reads, READ-ONLY, through
+# `instance.read_stores`: the format the previous release wrote and this one. No other opener reads 19.
+EXPORT_READABLE = (SCHEMA_VERSION - 1, SCHEMA_VERSION)
+
+
+def move_exits(export_argv, export_text, load_argv=None, load_fill=()):
+    """084L2 (DEP-3a; owner rules: no dead ends, commands as data): THE ONE set of exits that moves a store's Jobs to
+    this release -- EXPORT_ARGV exports them (EXPORT_TEXT says by which release), then a fresh install of this
+    release (no single command: the INSTALL.md guide), then `job load` on the NEW instance with that instance's own
+    command: LOAD_ARGV (`tools.job_export.load_argv`, its blanks LOAD_FILL) where the caller can build it, else the
+    `job load` line `job export` prints. Every refusal that names the export/install/load upgrade carries these."""
+    from .. import command_line, exits
+    load_text = "then load the exported Jobs with the new instance's own command"
+    return [exits.exit("export", export_argv, export_text, export_argv and command_line.fill_of(export_argv)),
+            exits.exit("install", None, "then install this release fresh under a new project name with the same "
+                       "--team (INSTALL.md, \"Move to a later release\")"),
+            exits.exit("load", load_argv, load_text if load_argv else load_text + ": the `job load` line `job export` "
+                       "prints when it finishes", list(load_fill) + command_line.fill_of(load_argv or []))]
 # W83781: WHICH AUTHORITY THIS STORE BELONGS TO, persisted once and immutable.
 #
 # It is a BINDING and not a capability. The Authority, the Worker Manager
@@ -284,7 +302,7 @@ class JobStore:
         connection.execute("PRAGMA foreign_keys = ON")
 
     @classmethod
-    def _recognized(cls, connection, path):
+    def _recognized(cls, connection, path, readable=()):
         """Is this non-empty database one of ours, and at which schema?
 
         THE NONMUTATING HALF OF `_adopt`, FACTORED OUT RATHER THAN COPIED.
@@ -316,10 +334,10 @@ class JobStore:
                 f"Job manager cannot read "
                 f"({name_value(type(failure).__name__)}), so it is not a Job "
                 f"store this build owns. Nothing was changed") from None
-        return cls._validate(recorded, path)
+        return cls._validate(recorded, path, readable)
 
     @classmethod
-    def open_readonly(cls, path, *, authority_uuid, incarnation, clock):
+    def open_readonly(cls, path, *, authority_uuid, incarnation, clock, readable=(SCHEMA_VERSION,)):
         """Read an existing store this build already owns; change nothing.
 
         W197661. WHY THIS EXISTS. `open` above is the only opener this store
@@ -345,6 +363,9 @@ class JobStore:
           NO MIGRATION AND NO OLDER FORMAT. The recorded schema must be exactly
           this build's, as for `open`. Reading an older store is the one-time
           converter's job, not the serving engine's (owner policy 2026-12-03).
+          084L: except READABLE, which `job export`'s shared opener widens to
+          `EXPORT_READABLE` so an instance the previous release installed is
+          exported by this one; nothing is migrated either way.
 
           NO WAL REQUEST. `PRAGMA journal_mode = WAL` is a write to a store
           this caller only reads.
@@ -402,7 +423,7 @@ class JobStore:
                     "refused", "precondition",
                     f"the database at {name_value(path)} is empty; a read-only "
                     f"Job store refuses it rather than initializing one")
-            cls._recognized(connection, path)
+            cls._recognized(connection, path, tuple(str(one) for one in readable))
             cls._bound(connection, path, authority_uuid)
             connection.execute("PRAGMA foreign_keys = ON")
             store = cls(connection, authority_uuid=authority_uuid,
@@ -553,8 +574,10 @@ class JobStore:
         connection.execute("PRAGMA foreign_keys = ON")
 
     @staticmethod
-    def _validate(recorded, path):
+    def _validate(recorded, path, readable=()):
         """Prove the store is this product's, and answer the version it is at.
+
+        READABLE (084L): the older versions a read-only caller may read as well (`open_readonly`'s `readable`).
 
         KIND BEFORE VERSION: version 1 is true of several stores beside this
         one, so telling a caller their store is the wrong VERSION when it is
@@ -571,27 +594,28 @@ class JobStore:
         # EXACTLY THIS BUILD'S VERSION, and nothing is migrated on open (owner
         # policy 2026-12-03: upgrades move forward through an explicit
         # converter, and the serving engine supports the current format only).
-        if version == str(SCHEMA_VERSION):
-            return SCHEMA_VERSION
-        if version == str(SCHEMA_VERSION - 1):
-            raise ContractRefusal(
-                "refused", "precondition",
-                f"the Job store at {name_value(path)} is schema "
-                f"{name_value(version)}, an older format; this build serves "
-                f"schema {SCHEMA_VERSION} only and migrates nothing when it "
-                f"opens a store. Stop the instance and convert the store with "
-                f"this build's one-time converter: `baton-v12-stack admin run-store "
-                f"--instance <instance.json> convert`. Nothing was changed")
+        if version == str(SCHEMA_VERSION) or (version in readable and version.isdigit()):
+            return int(version)
         if type(version) is str and version.isdigit() \
                 and 0 < int(version) < SCHEMA_VERSION:
-            raise ContractRefusal(
+            # 084L (DESIGN SCH-1c storage, DEP-3a): NO CONVERTER FROM AN OLDER FORMAT. A store's Jobs move by export
+            # and load; this release's `job export` reads schema EXPORT_READABLE read-only (`instance.read_stores`),
+            # and an older store is first converted by the release that installed it.
+            from .. import command_line, exits
+            older = int(version) < EXPORT_READABLE[0]
+            raise exits.refusal(
                 "refused", "precondition",
                 f"the Job store at {name_value(path)} is schema "
                 f"{name_value(version)}, an older format; this build serves "
-                f"schema {SCHEMA_VERSION} only and migrates nothing when it "
-                f"opens a store. Its converter requires schema "
-                f"{SCHEMA_VERSION - 1}. Use the documented forward conversion "
-                f"for your source version. Nothing was changed")
+                f"schema {SCHEMA_VERSION} only, carries no converter from it "
+                f"and migrates nothing when it opens a store. Its Jobs move by "
+                f"export, fresh install and load"
+                + (f"; first convert it to schema {EXPORT_READABLE[0]} with the release "
+                   f"that installed it" if older else "")
+                + ". Nothing was changed",
+                move_exits(command_line.argv(["job", "export", "--instance", command_line.instance(),
+                                              "--output", "<jobs.json>"]),
+                           "export its Jobs with this release, which reads the store read-only"))
         # A LATER OR UNKNOWN VERSION is not guessed across either.
         raise ContractRefusal(
             "integrity", "schema",

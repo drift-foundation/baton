@@ -175,8 +175,9 @@ class TheOwnerRefusesIncoherenceBeforeThePortSeesIt(DerivationCase):
                                                   checkout=self.checkout)
         self.assertNotIn("review", {one["role"] for one in held["workers"]})
         message = self.refused(document)
-        self.assertIn("configures no 'review' worker", message)
-        self.assertIn("--role review", message)
+        # 084L3 (owner Round 12): no role is required either -- what refuses is a Run no worker set can serve.
+        self.assertIn("no configured worker can take", message)
+        self.assertIn("pool add-worker", message)
         self.assertIn("nothing was created", message)
 
 
@@ -231,8 +232,15 @@ class TheDerivationsOwnRefusals(DerivationCase):
         self.assertIn("will not choose", message)
 
     def test_a_missing_lane_refuses_naming_it(self):
+        # 084L3 (owner Round 12): no role is missing -- a lone worker cannot review its own production, so the Run
+        # is refused with each worker's reason and the command that adds another.
         message = self.refused([self.of("implementation")])
-        self.assertIn("'review'", message)
+        self.assertIn("no configured worker can take the implementation stage", message)
+        self.assertIn("its other stages have no eligible worker independent of it", message)
+        self.assertIn("pool add-worker", message)
+        self.assertIn("nothing was created", message)
+        message = self.refused([self.of("integration")])
+        self.assertIn("configures no worker that takes template stages", message)
         self.assertIn("would never run", message)
 
     def test_only_the_requested_lanes_have_to_agree(self):
@@ -250,6 +258,31 @@ class TheDerivationsOwnRefusals(DerivationCase):
         self.assertEqual(
             held["policy_digest"],
             self.of("implementation")["deployment"]["policy_digest"])
+
+    def test_creation_takes_each_stage_by_the_one_eligibility(self):
+        """084L (owner Round 12, 2026-12-22): creation reads `scheduler.eligible` through `scheduler.eligible_among`;
+        a configured role restricts nothing within its lane, so a design-role worker, an implementation-role one or a
+        worker with no role each hold design-code/2's one producer binding. A worker is never its own reviewer."""
+        design = dict(self.of("implementation"), worker_id="design-worker", role="design")
+        stage = dict(self.of("implementation"), worker_id="stage-worker", role=None)
+        kinds = ("design", "implementation", "review")
+        for pool in ([design, self.of("review")], [self.of("implementation"), self.of("review")],
+                     [design, self.of("implementation"), self.of("review")], [stage, self.of("review")]):
+            with self.subTest(workers=[one["worker_id"] for one in pool]):
+                self.assertEqual(sorted(self.port(pool, kinds=kinds).derived()["profiles"]),
+                                 ["design", "implementation", "review"])
+        message = self.refused([stage], kinds=kinds)
+        self.assertIn("no configured worker can take the design stage of this Run (its binding: design, "
+                      "implementation): stage-worker -- once it takes 'design', no binding set runs every stage", message)
+
+    def test_discovery_reads_the_one_eligibility(self):
+        """084L (review r2 EDGE): `served_templates` asks `scheduler.eligible` -- a lone stage worker cannot also be
+        reviewed independently, so it serves no template; beside a reviewer it serves what an implementer would."""
+        from tools.creation_ports import served_templates
+        stage = dict(self.of("implementation"), worker_id="stage-worker", role=None)
+        self.assertEqual(served_templates([stage]), [])
+        self.assertTrue(set(served_templates([self.of("implementation"), self.of("review")]))
+                        <= set(served_templates([stage, self.of("review")])))
 
     def test_the_lanes_a_port_derives_are_an_operand(self):
         held = self.port([self.of("implementation")],

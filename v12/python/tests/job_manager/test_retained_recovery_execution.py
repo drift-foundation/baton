@@ -2697,7 +2697,8 @@ class RetainedRecoveryReachesTheIndependentReviewer(_ComposedRecoveryCase):
             '--task', 'Retained candidate', '--job-id', job_id,
             '--request-file', os.path.join(self.root, 'nomination.json'),
             '--work-scope', 'harness.py', '--acceptance', 'Independent review after isolated verification',
-            '--verification', 'python3', '--verification', 'harness.py']
+            '--verification', 'python3', '--verification', 'harness.py',
+            '--template', 'implementation-review/1']  # 084S: a request names its template (084B2b removes the default)
         if finite_control:
             argv.extend(['--control-profile', 'documentation/1'])
         out = io.StringIO()

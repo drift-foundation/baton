@@ -19,19 +19,20 @@ def ident(vendor, family, model, account, worker):
 
 class TheModelCatalog(unittest.TestCase):
     def test_the_initial_catalog_matches_globs_on_the_model_without_its_suffix(self):
-        # 05Q (owner 2026-12-16): 1 everyday, 2 strong, 3 hard; Haiku and Luna untiered.
-        cases = {"claude-fable-5[1m]": ("anthropic", "fable", 2, "claude"), "claude-fable-5-2": ("anthropic", "fable", 2, "claude"),
-                 "gpt-6-astra": ("openai", "astra", 1, "codex"), "gpt-6.3-astra": ("openai", "astra", 1, "codex"),
-                 "claude-opus-5-5": ("anthropic", "opus", 1, "claude"), "claude-sonnet-5-5": ("anthropic", "sonnet", 1, "claude"),
-                 "gpt-6.2-sol": ("openai", "sol", 1, "codex"), "gpt-6.1-terra": ("openai", "terra", 1, "codex"),
-                 "claude-haiku-5-5": ("anthropic", "haiku", None, "claude"), "gpt-6-luna": ("openai", "luna", None, "codex")}
-        for model, (vendor, family, tier, provider) in cases.items():
+        # 084T (owner 2026-12-21): the catalog gives identity only; it places no model at any tier.
+        cases = {"claude-fable-5[1m]": ("anthropic", "fable"), "claude-fable-5-2": ("anthropic", "fable"),
+                 "gpt-6-astra": ("openai", "astra"), "gpt-6.3-astra": ("openai", "astra"),
+                 "claude-opus-5-5": ("anthropic", "opus"), "claude-sonnet-5-5": ("anthropic", "sonnet"),
+                 "gpt-6.2-sol": ("openai", "sol"), "gpt-6.1-terra": ("openai", "terra"),
+                 "claude-haiku-5-5": ("anthropic", "haiku"), "gpt-6-luna": ("openai", "luna")}
+        for model, (vendor, family) in cases.items():
             with self.subTest(model=model):
                 entry = model_catalog.entry_of(model)
-                # 05Q, 06D: the tier is the pair's; this table reads each model at medium.
-                self.assertEqual((entry["vendor"], entry["family"], model_catalog.tier_of(model, level="medium", provider=provider)),
-                                 (vendor, family, tier))
-        self.assertEqual((model_catalog.version(), model_catalog.start_tier(), model_catalog.placed_tiers()), (2, 1, [1, 2, 3]))
+                self.assertEqual((entry["vendor"], entry["family"]), (vendor, family))
+        self.assertEqual((model_catalog.version(), model_catalog.start_tier()), (2, 1))
+        self.assertFalse([one for one in model_catalog.load()["models"] if "tier" in one])
+        for gone in ("tier_of", "placed_tiers", "top_tier", "pair_entry", "unknown_pair_fix"):
+            self.assertFalse(hasattr(model_catalog, gone), gone)
         self.assertIsNone(model_catalog.entry_of("mystery-model"))
         self.assertEqual(model_catalog.model_name("claude-fable-5[1m]"), "claude-fable-5")
 
@@ -141,6 +142,25 @@ class ReviewerChoice(scheduling.PoolCase):
         review = self.prepare(self.REVIEWERS)
         self.assertEqual(scheduler.reserve(self.jobs, review)["worker_id"], "review-codex")
 
+    def test_an_other_vendor_implementer_outranks_a_same_vendor_reviewer(self):
+        """084L3 review r2 item 9 (owner Round 13): with no tier map, another
+        vendor is preferred over the configured lane (`scheduler.home_lane`
+        ranks after SCH-3b), so an available Codex implementation worker
+        reviews a Claude author's work before a Claude review worker does."""
+        author = scheduling.worker("impl-a", "implementation", "baton.impl-a", ["implementation"])
+        author["provider"], author["identity"] = ("claude", ident("anthropic", "fable", "claude-fable-5", "max-1", "impl-a"))
+        codex = scheduling.worker("impl-codex", "implementation", "baton.impl-codex", ["implementation"])
+        codex["provider"], codex["identity"] = ("codex", ident("openai", "astra", "gpt-6-astra", "codex-a", "impl-codex"))
+        fable = scheduling.worker("review-fable", "review", "baton.review-fable", ["review"])
+        fable["provider"], fable["identity"] = self.REVIEWERS["review-fable"]
+        self.activate(scheduling.pool(workers=[author, codex, fable]))
+        admitted_submit(self.jobs, fixtures.submission(jobs=[fixtures.job("one", stages=[
+            fixtures.stage("implementation", "work:one"), fixtures.stage("review", "work:one")])]))
+        impl = self.attempting(self.jobs, "one/implementation")
+        self.assertEqual(scheduler.reserve(self.jobs, impl, excluded={"worker_ids": ["impl-codex"]})["worker_id"], "impl-a")
+        scheduler.release(self.jobs, impl["attempt_id"], "completed")
+        self.assertEqual(scheduler.reserve(self.jobs, self.attempting(self.jobs, "one/review"))["worker_id"], "impl-codex")
+
     def test_with_codex_busy_a_claude_non_fable_outranks_another_fable_account(self):
         review = self.prepare(self.REVIEWERS)
         self.hold("review-codex")
@@ -233,7 +253,9 @@ class TheReasoningLevel(unittest.TestCase):
         they are evidence only, and a pair without a level is model@unknown."""
         five = ["low", "medium", "high", "xhigh", "max"]
         cases = {("codex", "gpt-6.3-astra"): (five + ["ultra"], "medium"), ("codex", "gpt-6-astra"): (five + ["ultra"], "medium"),
-                 ("claude", "claude-opus-5-5[1m]"): (five, "medium"), ("claude", "claude-fable-5-2"): (five, "medium"),
+                 ("claude", "claude-opus-5-5[1m]"): (five, "medium"),
+                 ("claude", "claude-opus-5-6"): (five, "medium"), ("codex", "gpt-6.2-astra"): (five + ["ultra"], "medium"),
+                 ("codex", "gpt-6.2-sol"): (five + ["ultra"], "low"), ("claude", "claude-fable-5-2"): (five, "medium"),
                  ("claude", "claude-fable-5"): (five, "high"), ("claude", "claude-opus-4-7"): (five, "xhigh"),
                  ("claude", "claude-opus-4-8"): (five, "high"), ("claude", "claude-sonnet-5"): (five, "high"),
                  ("claude", "claude-opus-4-6"): (["low", "medium", "high", "max"], "high"),
@@ -247,84 +269,64 @@ class TheReasoningLevel(unittest.TestCase):
         self.assertEqual(model_catalog.pair("codex", "gpt-6-luna"), "gpt-6-luna@unknown")
         # Facts are matched on the provider too: a Claude fact never fits a Codex worker.
         self.assertIsNone(model_catalog.capability("codex", "claude-opus-5-5"))
-        self.assertIsNone(model_catalog.tier_of("gpt-6.3-astra", provider="codex"))
 
-    def test_the_same_model_at_two_levels_is_two_tiers_from_entries_not_rank(self):
-        """05Q (owner 2026-12-16, round 3): the release's placements follow
-        the ACTUAL level; 06D: an omitted level places nothing."""
-        tier = lambda model, level, provider="claude": model_catalog.tier_of(model, level=level, provider=provider)
-        self.assertEqual([tier("gpt-6.3-astra", one, "codex") for one in (None, "low", "medium", "high", "xhigh", "max", "ultra")],
-                         [None, 1, 1, 1, 2, 3, 3])
-        levels = ("low", "medium", "high", "xhigh", "max")
-        for model in ("claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7"):
-            with self.subTest(model=model):
-                self.assertEqual([tier(model, one) for one in levels], [1, 1, 2, 2, 3])
-        self.assertEqual([tier("claude-opus-4-6", one) for one in ("low", "medium", "high", "max")], [1, 1, 2, 3])
-        for model in ("claude-fable-5", "claude-fable-5-2"):
-            with self.subTest(model=model):
-                self.assertEqual([tier(model, one) for one in levels], [2, 2, 2, 3, 3])
-        self.assertEqual([tier("claude-sonnet-5-5", one) for one in (None,) + levels], [None] + [1] * 5)
-        self.assertEqual([tier(model, "low", "codex") for model in ("gpt-6.2-sol", "gpt-6-terra")], [1, 1])
-        self.assertEqual((tier("claude-haiku-5-5", "low"), tier("claude-haiku-5-5", "max"), tier("gpt-6-luna", "low", "codex")),
-                         (None, None, None))
+    def test_the_tier_map_not_the_catalog_names_each_tiers_model_at_its_level(self):
+        """084T (owner 2026-12-21): any model@level in the tier map is passed through as stated; one model at two
+        levels is two entries, chosen by the map and never by a level's rank."""
+        held = {"codex": {"1": {"model": "gpt-6.3-astra", "level": "medium", "reported_identity": "gpt-6.3-astra"},
+                          "3": {"model": "gpt-6.3-astra", "level": "ultra", "reported_identity": "gpt-6.3-astra"}},
+                "gemini": {"0": {"model": "gemini-9", "level": "fast", "reported_identity": "gemini-9"}}}
+        self.assertEqual(model_catalog.owned_tier_map(held), held)
+        self.assertEqual(model_catalog.map_tiers(held), [0, 1, 3])
+        self.assertEqual([(one or {}).get("reasoning_level") for one in
+                          (model_catalog.tier_selection(held, "codex", tier) for tier in (0, 1, 2, 3))],
+                         [None, "medium", None, "ultra"])
+        # A third provider needs only its adapter: nothing here lists providers, and tier 0 is a tier.
+        self.assertEqual(model_catalog.tier_selection(held, "gemini", 0)["requested_model"], "gemini-9")
+        for bad in ({"Codex": held["codex"]}, {"codex": {"one": held["codex"]["1"]}}, {"codex": {"1": {"model": "x"}}},
+                    {"codex": {}}, {"codex": {"01": held["codex"]["1"]}}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(model_catalog.CatalogRefusal, "pool set-tier <provider>"):
+                model_catalog.owned_tier_map(bad)
 
-    def test_an_omitted_level_is_unknown_and_untiered_whatever_the_level_facts_say(self):
-        """06D (owner 2026-12-18): no catalog default is substituted for a
-        level a worker does not name; naming the level places the pair."""
-        tier = lambda model, level=None: model_catalog.tier_of(model, level=level, provider="claude")
-        named = {"claude-opus-5-5": ("medium", 1), "claude-opus-5": ("high", 2), "claude-opus-4-7": ("xhigh", 2),
-                 "claude-fable-5-2": ("medium", 2)}
-        for model, (level, expected) in named.items():
+    def test_an_omitted_level_is_unknown_whatever_the_level_facts_say(self):
+        """06D (owner 2026-12-18): no catalog default is substituted for a level a worker does not name."""
+        for model in ("claude-opus-5-5", "claude-opus-5", "claude-opus-4-7", "claude-fable-5-2"):
             with self.subTest(model=model):
-                self.assertEqual((tier(model), tier(model, level)), (None, expected))
                 self.assertEqual(model_catalog.identity("claude", model, "a", "w")["model"], model + "@unknown")
-        # Every release pattern names a level or the bare model: none keys on "default".
+        # No release pattern keys on "default".
         self.assertFalse([one["pattern"] for one in model_catalog.load()["models"] if one["pattern"].endswith("@default")])
 
-    def test_no_pattern_keys_on_default_and_a_bare_pattern_places_every_level(self):
+    def test_no_pattern_keys_on_default_and_an_overlay_entrys_tier_is_no_longer_read(self):
         with tempfile.TemporaryDirectory() as root:
             with self.assertRaises(model_catalog.CatalogRefusal) as refused:
                 self.overlay(root, {"models": [
                     {"pattern": "claude-opus-9@default", "vendor": "anthropic", "family": "opus", "tier": 2, "fitted_for": []}]})
             self.assertIn('no pattern keys on "default"', str(refused.exception))
             self.assertIn('"claude-opus-9@medium"', str(refused.exception))
-            self.assertIn('"claude-opus-9" to place the model at every level', str(refused.exception))
+            self.assertIn('"claude-opus-9" for every level', str(refused.exception))
             catalog = self.overlay(root, {"models": [
                 {"pattern": "claude-opus-9", "vendor": "anthropic", "family": "opus", "tier": 2, "fitted_for": []},
-                {"pattern": "claude-haiku-5-5", "vendor": "anthropic", "family": "haiku", "tier": 1, "fitted_for": []}]})
-            self.assertEqual(model_catalog.tier_of("claude-opus-9", catalog, level="high", provider="claude"), 2)
-            self.assertEqual([model_catalog.tier_of("claude-haiku-5-5", catalog, level=one, provider="claude")
-                              for one in (None, "low", "max")], [None, 1, 1])
+                {"pattern": "claude-mini-*", "vendor": "anthropic", "family": "mini", "fitted_for": []}]})
+            self.assertEqual(model_catalog.entry_of("claude-opus-9", catalog)["family"], "opus")
+            self.assertEqual(model_catalog.entry_of("claude-mini-1", catalog)["family"], "mini")
+            self.assertEqual(model_catalog.frozen(catalog, root)["tiers"], [])
 
-    def test_an_inherited_start_tier_is_validated_against_the_merged_placements(self):
-        """05Q review r2: an overlay that names no start_tier but re-places
-        every pair of the release's start tier is refused, naming itself."""
+    def test_a_start_tier_need_not_be_a_tier_any_map_serves(self):
+        """Owner 2026-12-21: readiness asks only whether the installed templates run; the start tier is the Job
+        default, any non-negative integer, also when no map serves it (the up-front checks say so)."""
         with tempfile.TemporaryDirectory() as root:
-            moved = [dict(one, tier=2) for one in model_catalog.load()["models"] if one["tier"] == 1]
-            with self.assertRaises(model_catalog.CatalogRefusal) as refused:
-                self.overlay(root, {"models": moved})
-            said = str(refused.exception)
-            self.assertIn("sets start_tier 1, and with the overlay " + model_catalog.overlay_path(root)
-                          + " that is not a tier the catalog places a model at (2, 3)", said)
-            self.assertIn('set "start_tier" to one of them in ' + model_catalog.overlay_path(root), said)
-            self.assertIn("`baton-v12-stack pool refresh --instance " + os.path.join(root, "instance.json") + "`", said)
-            self.assertEqual(model_catalog.start_tier(self.overlay(root, {"start_tier": 2, "models": moved})), 2)
-
-    def test_a_catalog_that_places_nothing_and_a_frozen_start_outside_the_placed_tiers_are_refused(self):
-        """05Q review r3."""
-        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(model_catalog.start_tier(self.overlay(root, {"start_tier": 4, "models": []})), 4)
             unplaced = [dict(one, tier=None) for one in model_catalog.load()["models"]]
-            with self.assertRaises(model_catalog.CatalogRefusal) as refused:
-                self.overlay(root, {"models": unplaced})
-            said = str(refused.exception)
-            self.assertIn("places no model at any tier, so no Run could start", said)
-            self.assertIn("`baton-v12-stack pool refresh --instance " + os.path.join(root, "instance.json") + "`", said)
-        frozen = {"version": 2, "start_tier": 1, "tiers": [1, 2], "instance": None, "overlay": None}
+            self.assertEqual(model_catalog.start_tier(self.overlay(root, {"models": unplaced})), 1)
+        frozen = {"version": 2, "start_tier": 3, "tiers": [], "instance": None, "overlay": None}
         self.assertEqual(scheduler._frozen_catalog(frozen), frozen)
-        for bad in (dict(frozen, tiers=[]), dict(frozen, start_tier=3), dict(frozen, tiers=[2, 3])):
+        held = {"claude": {"1": {"model": "m", "level": "high", "reported_identity": "m"}}}
+        mapped = dict(frozen, tiers=[1], tier_map=held)
+        self.assertEqual(scheduler._frozen_catalog(mapped), mapped)
+        for bad in (dict(mapped, tiers=[]), dict(mapped, tiers=[1, 2]), dict(frozen, start_tier=-1)):
             with self.subTest(bad=bad), self.assertRaises(ContractRefusal) as refused:
                 scheduler._frozen_catalog(bad)
-            self.assertIn("a start tier that is one of them", refused.exception.message)
+            self.assertIn("the tiers its tier map serves", refused.exception.message)
 
     def test_no_selector_placeholder_and_the_installed_executable_in_refresh_commands(self):
         """05Q review r4 (suggestion on item 6): a refresh, check or
@@ -332,24 +334,30 @@ class TheReasoningLevel(unittest.TestCase):
         running bundle's own when frozen) and never with `<instance.json>`;
         where Baton holds no instance path the text says so plainly."""
         from baton_v12.job_manager import cost_tier
-        frozen = {"version": 2, "start_tier": 1, "tiers": [1, 2], "instance": "/inst/instance.json", "overlay": None}
+        held = {"claude": {"1": {"model": "m", "level": "high", "reported_identity": "m"}}}
+        frozen = {"version": 2, "start_tier": 1, "tiers": [1], "instance": "/inst/instance.json", "overlay": None,
+                  "tier_map": held}
         for bad, named in ((dict(frozen, tiers=[]), True), (dict(frozen, tiers=[], instance=None), False)):
             with self.subTest(named=named), self.assertRaises(ContractRefusal) as refused:
                 scheduler._frozen_catalog(bad)
             said = refused.exception.message
             self.assertNotIn("<instance", said)
             if named:
-                self.assertIn("catalog with `baton-v12-stack pool refresh --instance /inst/instance.json`", said)
+                self.assertIn("tier map with `baton-v12-stack pool refresh --instance /inst/instance.json`", said)
             else:
                 self.assertIn("`baton-v12-stack pool refresh --instance` followed by the path of this instance's "
                               "instance.json (no complete command can be printed: Baton holds no instance path here)", said)
+        # R144 (review r2 #9): `empty_cause` is prose only; its commands travel as the DECISION's exits
+        # (`empty_exits`), each of which, with no instance path, says so plainly in place of a command.
+        tiering = {"infeasible": "stage x", "catalog": {}}
+        prose = " ".join(cost_tier.empty_cause({"kind": "implementation"}, tiering, "implementation", "reference"))
+        self.assertNotIn("<instance", prose)
+        self.assertNotIn("`", prose)
+        commandless = [one["text"] for one in cost_tier.empty_exits(tiering) if one["command"] is None
+                       and "pool add-worker" not in one["text"]]
+        self.assertEqual(len(commandless), 3, commandless)
         texts = [model_catalog.refresh_line(), model_catalog.unknown_model_fix("gpt-9"),
-                 model_catalog.unknown_pair_fix("claude", "claude-haiku-5-5", "medium"),
-                 cost_tier.untiered_fix({"instance": None, "overlay": None}),
-                 " ".join(cost_tier.empty_cause({"kind": "implementation"}, {"untiered": [], "unknown": ["w-1"], "catalog": {}},
-                                                "implementation", "reference")),
-                 " ".join(cost_tier.empty_cause({"kind": "implementation"}, {"start_floor": 2, "known": [1], "catalog": {}},
-                                                "implementation", "reference"))]
+                 cost_tier.untiered_fix({"instance": None, "overlay": None}), *commandless]
         for said in texts:
             with self.subTest(said=said[:60]):
                 self.assertNotIn("<instance", said)
@@ -363,7 +371,7 @@ class TheReasoningLevel(unittest.TestCase):
                              "`" + command_errors.installed_line(["pool", "refresh", "--instance", "/inst/instance.json"]) + "`")
             self.assertEqual(model_catalog.refresh_line("/inst"),
                              "`'/opt/baton v12/baton-v12-stack' pool refresh --instance /inst/instance.json`")
-            self.assertIn("run `'/opt/baton v12/baton-v12-stack' pool check --instance /inst/instance.json`",
+            self.assertIn("(`'/opt/baton v12/baton-v12-stack' pool set-tier --instance /inst/instance.json` prints",
                           cost_tier.untiered_fix(frozen))
 
     def test_a_release_entry_of_another_vendor_is_refused_without_a_command_with_holes(self):
@@ -408,42 +416,17 @@ class TheReasoningLevel(unittest.TestCase):
             with self.assertRaisesRegex(model_catalog.CatalogRefusal, "vendor is not overridable"):
                 model_catalog.resolve_pair("codex", "gpt-6.3-astra", "max", catalog)
 
-    def test_an_unlisted_pair_is_untiered_with_the_overlay_entry_that_places_it(self):
-        fix = model_catalog.unknown_pair_fix("claude", "claude-haiku-5-5", "medium", "/inst")
-        self.assertIn("place claude-haiku-5-5@medium at a tier", fix)
-        self.assertIn('{"pattern": "claude-haiku-5-5@medium", "vendor": "anthropic", "family": "haiku", "tier": 1, '
-                      '"fitted_for": []}', fix)
-        self.assertIn("(tiers placed: 1, 2, 3)", fix)
-        self.assertIn("/inst/config/model-catalog.json", fix)
-        self.assertIn("`baton-v12-stack pool refresh --instance /inst/instance.json`", fix)
-
-    def test_the_overlay_places_pairs_interleaving_across_models_and_sets_the_start_tier(self):
+    def test_the_overlay_sets_the_start_tier_and_the_pool_freezes_the_tier_map_with_it(self):
+        held = {"claude": {"2": {"model": "claude-opus-5-5", "level": "max", "reported_identity": "claude-opus-5-5"}},
+                "codex": {"5": {"model": "gpt-6-astra", "level": "max", "reported_identity": "gpt-6-astra"}}}
         with tempfile.TemporaryDirectory() as root:
-            catalog = self.overlay(root, {"start_tier": 2, "models": [
-                {"pattern": "gpt-6-astra@max", "vendor": "openai", "family": "astra", "tier": 1, "fitted_for": []},
-                {"pattern": "claude-opus-5-5@max", "vendor": "anthropic", "family": "opus", "tier": 5, "fitted_for": []}]})
-            # gpt-6-astra at its highest level shares a tier with gpt-6.3-astra at medium.
-            self.assertEqual(model_catalog.tier_of("gpt-6-astra", catalog, level="max", provider="codex"),
-                             model_catalog.tier_of("gpt-6.3-astra", catalog, level="medium", provider="codex"))
-            self.assertEqual(model_catalog.tier_of("gpt-6.3-astra", catalog, level="max", provider="codex"), 3)
-            # An overlay tier above the release's top is kept, never clamped (review r1 finding 2).
-            self.assertEqual(model_catalog.tier_of("claude-opus-5-5", catalog, level="max", provider="claude"), 5)
-            self.assertEqual((model_catalog.start_tier(catalog), model_catalog.top_tier(catalog)), (2, 5))
-            self.assertEqual(model_catalog.frozen(catalog, root), {
-                "version": 2, "start_tier": 2, "tiers": [1, 2, 3, 5], "instance": os.path.join(root, "instance.json"),
-                "overlay": model_catalog.overlay_path(root)})
+            catalog = self.overlay(root, {"start_tier": 2, "models": []})
+            self.assertEqual(model_catalog.frozen(catalog, root, held), {
+                "version": 2, "start_tier": 2, "tiers": [2, 5], "instance": os.path.join(root, "instance.json"),
+                "overlay": model_catalog.overlay_path(root), "tier_map": held})
+            # An empty map freezes none: such a generation applies no selection.
+            self.assertNotIn("tier_map", model_catalog.frozen(catalog, root, {}))
             self.assertEqual(model_catalog.start_tier(), 1)
-
-    def test_an_overlay_tier_0_works_and_is_not_the_start(self):
-        """05Q (owner 2026-12-16): room for a cheaper tier 0 below everyday."""
-        with tempfile.TemporaryDirectory() as root:
-            catalog = self.overlay(root, {"models": [
-                {"pattern": "claude-haiku-*", "vendor": "anthropic", "family": "haiku", "tier": 0, "fitted_for": []}]})
-            self.assertEqual(model_catalog.tier_of("claude-haiku-5-5", catalog, level="low", provider="claude"), 0)
-            self.assertEqual((model_catalog.placed_tiers(catalog), model_catalog.start_tier(catalog)), ([0, 1, 2, 3], 1))
-            catalog = self.overlay(root, {"start_tier": 0, "models": [
-                {"pattern": "claude-haiku-*", "vendor": "anthropic", "family": "haiku", "tier": 0, "fitted_for": []}]})
-            self.assertEqual(model_catalog.start_tier(catalog), 0)
 
     def test_the_overlay_may_not_change_the_shipped_levels_or_version(self):
         with tempfile.TemporaryDirectory() as root:
@@ -454,14 +437,13 @@ class TheReasoningLevel(unittest.TestCase):
                     self.overlay(root, {key: value, "models": []})
 
     def test_a_malformed_pair_pattern_or_start_tier_is_refused_never_substituted(self):
-        """05Q review r1 finding 2: null or unplaced start tiers refuse."""
+        """05Q review r1 finding 2: a start tier that is no tier refuses; 084T: any non-negative integer is one."""
         with tempfile.TemporaryDirectory() as root:
             with self.assertRaisesRegex(model_catalog.CatalogRefusal, "not MODEL or MODEL@LEVEL"):
                 self.overlay(root, {"models": [{"pattern": "gpt-6-astra@", "vendor": "openai", "family": "astra", "tier": 3}]})
-        for start in (None, -1, 4, "1"):
+        for start in (None, -1, "1"):
             with self.subTest(start=start), tempfile.TemporaryDirectory() as root:
-                with self.assertRaisesRegex(model_catalog.CatalogRefusal, "start_tier .* not a tier the catalog places a model "
-                                            "at \\(1, 2, 3\\)"):
+                with self.assertRaisesRegex(model_catalog.CatalogRefusal, "start_tier .*, which is not a tier"):
                     self.overlay(root, {"start_tier": start, "models": []})
         with tempfile.TemporaryDirectory() as root:
             with self.assertRaisesRegex(model_catalog.CatalogRefusal, "malformed entry"):

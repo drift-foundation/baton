@@ -2046,7 +2046,7 @@ class TheManagerOwnsTheTerminalCapacityFailure(LedgerCase):
         self.assertLess(gate, ending.index("adapter = self._temp_space_ending_adapter("))
         # And on every entry, a replay included, the row is asked first.
         self.assertLess(ending.index('"resuming or publishing its successful ending", measure=False, stage=stage)'),
-                        ending.index('if stage.get("kind") == "research":'))
+                        ending.index('if manual_phase(getattr(self, "job_task", None), stage) is not None:'))  # 084: was kind == "research"
         self.assertLess(gate, ending.rindex("return self.stage.end("))
         state = inspect.getsource(projection._observed_state)
         self.assertLess(state.index('entry.get("temp_space_failure") is not None'), state.index("_ending_owed(entry)"))

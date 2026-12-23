@@ -752,7 +752,8 @@ class OwnerPhaseStart(native.HandoffJobCase):
         # Exercise the preparation composition's selector enrichment as well:
         # inject the already-observed custody refusal at its driver boundary.
         self.reconnect()
-        composition = self.worker_of(self.ops, 'implementation').stage
+        # 084L3: every template worker composes per lane (`StageWorkerComposition`); the implementation lane's.
+        composition = self.worker_of(self.ops, 'implementation').stage.for_stage(dict(job_id=self.JOB_ID, kind='implementation'))
         with mock.patch.object(composition.deployment, 'generation_of', return_value=1), \
                 mock.patch.object(composition, '_recovered', return_value=None), \
                 mock.patch.object(stage_execution.review_driver, 'prepare_implementation', side_effect=stale.exception):
@@ -2953,7 +2954,10 @@ class DesignReviewRecovery(design_fixture.DedicatedDesignCase):
         for kind, before in others.items():
             self.assertEqual(episodes.episodes_of(held.job, self.job_id + '/' + kind), before)
         self.assertIsNone(design_approval.continuation(held.job, self.job_id))
-        self.assertIsNone(scheduler.role_assignment(held.job, self.job_id, 'implementation'))
+        # 084L (owner Round 11): ONE SHARED PRODUCER -- the implementation's binding is the design's; no code phase
+        # ran (its episodes are unchanged above).
+        self.assertEqual(scheduler.role_assignment(held.job, self.job_id, 'implementation'),
+                         scheduler.role_assignment(held.job, self.job_id, 'design'))
         self.held = held
         self.actor = dict(authority_uuid=self.a.authority_uuid, participant=native.OWNER,
                           principal=self.a.principal_of(native.OWNER), uid=os.getuid())
@@ -2976,7 +2980,9 @@ class FailedCodeRecovery(design_fixture.DesignApprovalCase):
                 given['workers'].append(worker)
         return given
 
-    def worker_of(self, composed, role):
+    def worker_of(self, composed, role, attempt_id=None):
+        if attempt_id is not None or getattr(self, '_turning', None) is not None:
+            return super().worker_of(composed, role, attempt_id)
         return next(one['operations']._worker for one in composed.workers if one['worker_id'] == role + '-worker')
 
     def failed_review_inputs(self):
@@ -4587,3 +4593,22 @@ class RefusalExits(unittest.TestCase):
         cancelled = job_observation.decision_actions(dict(job_id='run-1', stages=stages, cancellation=dict(shutdown='complete')), phases)
         self.assertEqual([one['command'] for one in cancelled if one['phase'] == 'run-1/review'],
                          ['job replace-run W1 --instance <instance> --expect-run run-1 --request-id <fresh-uuid> --reason <reason>'])
+
+
+class TheRecoveredProducerIsReadFromFrozenRecords(unittest.TestCase):
+    """084C3 (review r2 C-c): a Start's failed-input recovery classifies the selected stage and selects its exact
+    producer from the Job's frozen records, whatever the team named its stages."""
+
+    def test_a_team_producer_and_the_producer_its_review_judges(self):
+        from types import MappingProxyType
+        from unittest import mock
+        from baton_v12.job_manager import owner_phase_start as selected_start, stage_roles
+
+        def record(key, kind, depends_on=()):
+            return MappingProxyType({"key": key, "name": key.title(), "role": key, "kind": kind,
+                                     "depends_on": tuple(depends_on), "workers": "team"})
+        stages = (record("draft", "produce"), record("qa", "review", ("draft",)))
+        with mock.patch.object(stage_roles, "job_stages", return_value=stages):
+            self.assertEqual(selected_start.recovered_producer(None, "job-t", "draft"), (stages[0], stages[0]))
+            self.assertEqual(selected_start.recovered_producer(None, "job-t", "qa"), (stages[1], stages[0]))
+            self.assertEqual(selected_start.recovered_producer(None, "job-t", "publication"), (None, None))

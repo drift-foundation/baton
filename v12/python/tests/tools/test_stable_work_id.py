@@ -67,7 +67,7 @@ class StableWorkIdCase(test_connected_creation.ConnectedCreationCase):
         layout's column, says exactly `labels` (the Authority's): all of them
         in stored order, or a whole-label prefix and "+N" counting every
         other one; only a lone label may be cut, ending in "…"."""
-        _, prefix, name, _, _, _, _, width = job_tui._list_layout(view, columns)
+        _, prefix, name, _, _, width = job_tui._list_layout(view, columns)
         self.assertGreater(width, 0, 'the view has labels, so the index has a LABELS cell')
         at = 2 + prefix + 1 + name + 2
         shown = block[0][at:at + width].strip()
@@ -505,7 +505,7 @@ class ThreeCharacterLegacyIndex(StableWorkIdCase):
                 continue
             self.assertTrue(all(len(block) == 1 for block in blocks))
             lines = [block[0] for block in blocks]
-            self.assertEqual(len({line.index(' | ') for line in lines}), 1)
+            self.assertFalse([line for line in lines if ' | ' in line], lines)   # 098: no project | team cell
             for line, (_, seen, record) in zip(lines, session.view.jobs):
                 self.assertEqual(line[2:5], seen['work_display'])
                 title = seen.get('work_name') or record.get('display_name')
@@ -583,7 +583,7 @@ class ThreeCharacterLegacyIndex(StableWorkIdCase):
             self.assertEqual(len(blocks), len(self.captures) + 1)
             if columns >= 80:  # 05N: at 60 the LABELS cell may wrap a row (above)
                 self.assertTrue(all(len(block) == 1 for block in blocks))
-                self.assertEqual(len({block[0].index(' | ') for block in blocks}), 1)
+                self.assertFalse([block for block in blocks if ' | ' in block[0]], blocks)   # 098: no project | team cell
             # 05N review r3: the labels of EVERY row at EVERY tested width, the
             # nominated Run's row included, against the Authority's own
             # `labels_of` -- never through the TUI's `_row_labels`.

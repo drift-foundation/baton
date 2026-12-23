@@ -164,6 +164,26 @@ def terminal_outcome(work, runs, selection, states=None):
     return None
 
 
+def integration_closure(store, work_id, run=None):
+    """093 (PushCoin D57, owner 2026-12-22): the satisfying closure a Job's recorded integration makes, or None. THE one
+    reading, used by job finish and job close (which close the Job on it, its receipt as the acceptance) and job
+    export (which carries an archived open integrated Job closed on it). `{run, commit, receipt, rationale}`: the
+    newest integration receipt (`job_integration.receipt_of`) of a Run the Job store binds to the Job (`run`: that Run
+    only). The rationale is owner prose naming the integrated commit; candidate, verdict and Run identities ride the
+    closure's acceptance line, never the prose an export carries."""
+    from . import job_integration
+    found = sorted(((receipt.get("recorded_at") or "", one, receipt) for one, _state in run_set(store, work_id) if run in (None, one)
+                    for receipt in [job_integration.receipt_of(store, one)] if receipt is not None), key=lambda one: one[:2])
+    if not found:
+        return None
+    at, run, receipt = found[-1]
+    target = receipt.get("target") or {}
+    commit = str(target.get("revision") or target.get("commit"))
+    rationale = ("Integrated as " + commit + " (recorded by " + str((receipt.get("recorded_by") or {}).get("participant"))
+                 + " with job record-integration at " + at + ")")
+    return dict(run=run, commit=commit, receipt=receipt, rationale=rationale)
+
+
 def check(work, display, runs, selection, unknown=(), states=None):
     """Raise the refusal naming the failing condition and its resolving command.
     `states` is `admission_drain.run_states` of these Runs."""

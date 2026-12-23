@@ -78,6 +78,9 @@ analysis = Analysis(
     binaries=[],
     datas=[(SCHEMA, os.path.join("baton_v12", "contracts", "schema")),
            (INSTRUCTIONS, os.path.join("baton_v12", "provider_policy")),
+           # 084A1 (SCH-1c): the six built-in job templates, read beside their module by the one validator.
+           (os.path.join(HERE, "src", "baton_v12", "job_manager", "templates", "*.json"),
+            os.path.join("baton_v12", "job_manager", "templates")),
            # 05C (SCH-3b/SCH-3c): the model catalog, read beside its module.
            (os.path.join(HERE, "src", "baton_v12", "job_manager", "model-catalog.json"),
             os.path.join("baton_v12", "job_manager")),

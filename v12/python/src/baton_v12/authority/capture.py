@@ -26,6 +26,45 @@ def captured_receipt(core, work_id):
     return None if row is None else json.loads(row['receipt'])
 
 
+def loaded_by(core, work_id):
+    """096: the `job load` (its request id) that recorded this Work, from its immutable capture receipt, or None.
+    THE one reading of the Authority's load record; every Job loaded since 06C carries it, so nothing is repaired."""
+    return (captured_receipt(core, work_id) or {}).get('load_request_id')
+
+
+# 096: the label the schedule's prefix refusal has always carried (`tools.job_task.manifest_on_work` names the
+# Job's manifest with it), so a never-recorded Work is refused with exactly the words it was before.
+JOB_WORK_MANIFEST = "a Job's input manifest on its own Work"
+
+
+def reference_label(what):
+    """The label of `what`'s Work reference, as the manifest composite spelled it."""
+    return what + ' Work reference'
+
+
+def relate_own_work(authority_uuid, work_id, what, loaded):
+    """096: THE relation of a Work id to its Authority, for any caller that can reach the Authority's load record.
+
+    A Work is the Authority's own when its id carries the Authority's prefix (`contracts.check_work_ref`, the one
+    prefix rule) or when the Authority's own load record holds it: `job load` keeps a Job's full ID, so a loaded
+    Job keeps another Authority's prefix. `loaded(work_id)` reads that record (`loaded_by`) and is asked only for a
+    foreign prefix, so a caller whose id carries the prefix opens nothing. Any other foreign-prefixed id -- one the
+    Authority never recorded -- is refused with the prefix rule's own words. The pure manifest layer cannot see
+    the load record, so it no longer relates the two (`contracts.manifest.check_manifest_structure`)."""
+    from ..contracts import ContractRefusal, check_work_ref
+    try:
+        check_work_ref(dict(authority_uuid=authority_uuid, work_id=work_id), what)
+    except ContractRefusal as refused:
+        if loaded(work_id) is None:
+            raise Refusal(refused.message) from None
+    return work_id
+
+
+def check_own_work(core, work_id, what=reference_label(JOB_WORK_MANIFEST)):
+    """096: `relate_own_work` inside the Authority."""
+    return relate_own_work(core.authority_uuid, work_id, what, lambda work: loaded_by(core, work))
+
+
 def capture_work(core, owner, *, project_uuid, source, display_name, objective,
                  operation_id, labels=()):
     actor = _owner(core, owner)

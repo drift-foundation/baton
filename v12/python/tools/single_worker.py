@@ -394,10 +394,15 @@ def _held(document, *, roles=("implementation",)):
             "the configuration's credential_sources")
     for member in ("authority_uuid", "participant", "principal",
                    "profile_name", "adapter_name", "engine", "network",
-                   "launch_contract", "launch_role", "review_route",
+                   "launch_contract", "review_route",
                    "retention_disposition"):
         given[member] = _text(given[member],
                               f"the configuration's {member}")
+    # 084B1c: A WORKER WITH NO ROLE names `launch_role: null`. It serves any template stage, each assignment in the
+    # lane its stage's kind selects (`given_for_job`), so every rule below that a role decides is proved for each lane
+    # it can be given (`launch_roles`).
+    if given["launch_role"] is not None:
+        given["launch_role"] = _text(given["launch_role"], "the configuration's launch_role")
     for member in ("profile_digest", "policy_digest", "adapter_digest",
                    "image_digest", "retention_policy_digest"):
         given[member] = _digest(given[member],
@@ -435,7 +440,7 @@ def _held(document, *, roles=("implementation",)):
     if said in (PROVIDER_CONFIG_SCHEMA, WRITER_CONFIG_SCHEMA):
         from baton_v12 import provider_policy
         from baton_v12.worker_manager import provider_home
-        if contextual or given["launch_role"] == "publication":
+        if contextual or given["launch_role"] == PUBLICATION_ROLE:
             _refuse("provider policy /2 selects a fresh provider worker")
         binding = given["provider_contract"]
         try:
@@ -445,7 +450,8 @@ def _held(document, *, roles=("implementation",)):
             provider_policy.validate_adapter(binding["adapter"], selected,
                 adapter_digest=given["adapter_digest"],
                 tool_policy_digest=manifest["tool_policy_digest"])
-            provider_policy.validate_execution(binding["adapter"], given["launch_role"], given.get("provider_context"))
+            for role in launch_roles(given):
+                provider_policy.validate_execution(binding["adapter"], role, given.get("provider_context"))
             provider_policy.validate_credential_slots(binding["adapter"], given["credential_slots"], given["credential_profile"])
             profile = binding["runtime_profile"]
             from baton_v12.job_manager import worker_resources
@@ -453,9 +459,10 @@ def _held(document, *, roles=("implementation",)):
                 raise ValueError("worker resource bounds disagree with its runtime profile")
             if (digest(profile) != given["profile_digest"]
                     or profile.get("schema") != "baton.single-implementation-runtime-profile/2"
-                    or profile.get("model") != selected["requested_model"]
+                    # 084B1c: a worker may name no model; then its profile names none either.
+                    or profile.get("model") != selected.get("requested_model")
                     or profile.get("provider") != selected["provider"]
-                    or profile.get("reported_identity") != selected["reported_identity"]
+                    or profile.get("reported_identity") != selected.get("reported_identity")
                     or profile.get("cli_build") != selected["cli_build"]
                     or profile.get("runtime_uid") != os.getuid()):
                 raise ValueError("provider runtime profile or shared execution identity disagrees")
@@ -485,7 +492,7 @@ def _held(document, *, roles=("implementation",)):
     # over one Authority passes the roles it composes -- which is a widening
     # made at ONE call site by a caller that owns the composition, rather than
     # a second copy of this whole preflight with one word changed.
-    if given["launch_role"] not in roles:
+    if given["launch_role"] is not None and given["launch_role"] not in roles:
         _refuse(f"this deployment launches "
                 f"{' or '.join(roles)} and this configuration names "
                 f"{given['launch_role']!r}", category="policy", code="denied")
@@ -556,10 +563,11 @@ def _held(document, *, roles=("implementation",)):
     # W81857: THE PRODUCTION LAUNCH IS `/2`, and the preflight authors the
     # exact version this deployment will write. Proving `/1` and then writing
     # `/2` would be proving a document nothing composes.
-    launch.launch_document(session="single-worker-preflight",
-                           contract=given["launch_contract"],
-                           role=given["launch_role"],
-                           transport=exchange.EXCHANGE_TRANSPORT)
+    for role in launch_roles(given):
+        launch.launch_document(session="single-worker-preflight",
+                               contract=given["launch_contract"],
+                               role=role,
+                               transport=exchange.EXCHANGE_TRANSPORT)
     # W71917 RETIRED THE MEASUREMENT THAT STOOD HERE, and its absence is the
     # Work rather than a dropped check.
     #
@@ -592,6 +600,27 @@ def _held(document, *, roles=("implementation",)):
         if given["launch_role"] == "implementation":
             _refuse("reserved context receipt requires context implementation deployment")
     return given
+
+
+def launch_roles(given):
+    """084B1c, 084L3: the roles a held deployment's adapter is composed to launch (`bootstrap.lanes_of`): an operation's
+    its own; any other role, or none, its own and each internal lane's (`lane_given`) under the same adapter, whose
+    label covers them (`provider_policy.launch_roles`: a design adapter's too)."""
+    from tools.bootstrap import lanes_of
+    return lanes_of(given["launch_role"])
+
+
+def lane_given(given, lane):
+    """084L3 (owner Round 12, 2026-12-22: "workers can fulfil any role"): THE CONFIGURATION a worker configured GIVEN
+    serves an assignment in LANE under (a template stage's, `stage_lane`): its own when its role runs in that lane
+    (`bootstrap.lane_role`), else the lane's role and the route that role hands its result on to
+    (`pool.REVIEW_ROUTES`). A configured role restricts nothing. GIVEN is never written to."""
+    from tools.bootstrap import lane_role
+    role = lane_role(given.get("launch_role"), lane)
+    if role == given.get("launch_role"):
+        return given
+    from tools.pool import REVIEW_ROUTES
+    return dict(given, launch_role=role, review_route=REVIEW_ROUTES[role])
 
 
 # The `contentManifest` of an empty tree, which is what this deployment stages
@@ -1613,8 +1642,25 @@ class _SingleWorker:
         # to be for a bootstrap deployment -- so the bootstrap comparison is
         # unchanged and a composed reviewer is held to `review` by the one
         # member its own preflight already owns.
-        expected = {"kind": given["launch_role"],
-                    "work_id": manifest["work_ref"]["work_id"],
+        # 084L (owner Round 12, 2026-12-22): A CONFIGURED ROLE RESTRICTS NOTHING (`_given_for`: the stage lane's
+        # configuration, `lane_given`), through THE ONE ELIGIBILITY
+        # (`scheduler.eligible`) with its actual provider (review r4 item 10: a stage naming a provider); the Run-wide
+        # part was decided at reservation (`stage_execution.servable_workers`). An operation keeps its kind.
+        from baton_v12.job_manager import scheduler, stage_roles
+        held = getattr(getattr(self, "job_task", None), "stage_record", None)
+        record = held(stage) if held is not None else stage_roles.key_stage(stage.get("kind"))
+        if stage_roles.is_producer(record) or stage_roles.is_review(record):
+            worker = scheduler.worker_shape({"worker_id": getattr(self, "worker_id", None),
+                                             "role": given["launch_role"], "deployment": given})
+            why = scheduler.eligible(worker, {"stages": [record], "workers": [], "bound": {}}, record)[1]
+        else:
+            why = None if stage_roles.assignment_role(stage.get("kind")) == given["launch_role"] else "an operation"
+        if why is not None:
+            _refuse(f"stage {stage.get('stage_id')!r} names kind "
+                    f"{stage.get('kind')!r}; this single worker accepts "
+                    f"only {given['launch_role']!r} ({why})", category="refused",
+                    code="precondition")
+        expected = {"work_id": manifest["work_ref"]["work_id"],
                     "profile_name": given["profile_name"],
                     "profile_digest": given["profile_digest"]}
         if stage.get("attempt_id") and self._rolled_forward(stage["attempt_id"]):
@@ -1622,9 +1668,9 @@ class _SingleWorker:
             # profile it was admitted with; a rollout since changed this
             # worker's. Concluding it runs no provider, so only the role and
             # Work still have to match. A live attempt keeps the full check.
-            expected = {key: expected[key] for key in ("kind", "work_id")}
+            expected = {key: expected[key] for key in ("work_id",) if key in expected}
         for member, value in expected.items():
-            actual = "review" if member == "kind" and stage.get(member) == "design-review" else stage.get(member)
+            actual = stage.get(member)
             if actual != value:
                 _refuse(f"stage {stage.get('stage_id')!r} names {member} "
                         f"{stage.get(member)!r}; this single worker accepts "
@@ -1739,6 +1785,12 @@ class _SingleWorker:
                         "stage", category="refused",
                         code="operation-collision")
         return row
+
+    def _delivering(self, stage):
+        """084B1c: is STAGE its Job's delivering producer, by the Job's frozen records (the reader's `delivering`),
+        never by its key? A stage naming no Job, or a worker with no store-backed reader, has none."""
+        held = getattr(getattr(self, "job_task", None), "delivering", None)
+        return held is not None and bool(stage.get("job_id")) and held(stage)
 
     def _given_for(self, stage):
         """The HELD CONFIGURATION this stage is served under, whole.
@@ -2156,7 +2208,9 @@ class _SingleWorker:
         compose = getattr(owner, "handoff_document_for", None)
         if compose is None:
             return None
-        return compose(stage)
+        # 084B3: AND THE RUN'S OUTPUT DECLARATION, the outputs of the very manifest this stage is served
+        # (`_for_job`), which the stage member narrows to what its kind writes.
+        return compose(stage, outputs=self._for_job(stage)[0]["outputs"])
 
     def _published_task(self, inputs, *, name=TASK_DOCUMENT, content=None):
         """Install the held task bytes as the read-only workload document.
@@ -3933,7 +3987,8 @@ class _SingleWorker:
         from baton_v12.job_manager.creation import run_scope_of
         line_id = review_cycles.line_identity(self.given["authority_uuid"], binding["job_work_id"], run_id=run_scope_of(jobs, stage["job_id"]))
         paths.append(os.path.join(review_cycles._storage(self.control), review_cycles.LINE_HOME, line_id, "checkout"))
-        if self.stage.role == "review":
+        # 084L: the role this assignment runs under (`_given_for`), so a stage worker's review is a review here.
+        if self._given_for(stage)["launch_role"] == "review":
             recovered_line = self.stage._published_checkpoint_line(stage)
             if recovered_line is not None:
                 paths.append(recovered_line["line_path"])
@@ -4974,14 +5029,16 @@ class _SingleWorker:
             reconcile_runtime(self.control, adapter, attempt_id=attempt_id)      # the record says what Docker answers now
         self.settle_ended_attempt(stage=dict(stage), retire_stopped=True)
 
-    def recover_failed_input(self, *, stage, selection, failure, authorization, profile, retention_policy_digest):
+    def recover_failed_input(self, *, stage, selection, failure, authorization, profile, retention_policy_digest,
+                             stage_class):
         from baton_v12.worker_manager import implementation_recovery
         attempt = stage['attempt_id']
         roots = workspaces.settlement_roots(self.control, attempt)
         try:
             adapter = self._retained_ending_adapter(stage, attempt, roots, self._adopted(stage))
             return implementation_recovery.prepare(self.control, selection=selection, failure=failure,
-                authorization=authorization, profile=profile, adapter=adapter, retention_policy_digest=retention_policy_digest)
+                authorization=authorization, profile=profile, adapter=adapter, retention_policy_digest=retention_policy_digest,
+                stage_class=stage_class)
         finally:
             self._released()
             workspaces.release_adopted_workspace(roots)
@@ -5381,14 +5438,14 @@ class _SingleWorker:
             dropped = finish(self, stage, _assignment(row))
             if dropped is not None:
                 return dropped
-        if stage.get("kind") == "research":
+        if manual_phase(getattr(self, "job_task", None), stage) is not None:
             from baton_v12.worker_manager import model_attribution
             hold = model_attribution.held(model_attribution.assessment_of(self.control, attempt_id))
             if hold is not None:
                 return self._held_research_ending(stage, _assignment(row), hold)
         if self.stage is not None:
             historical = self.stage.historical(stage, _assignment(row))
-            if historical is not None and stage.get("kind") == "implementation":
+            if historical is not None and self._delivering(stage):
                 from baton_v12.worker_manager import answered_recovery
                 selected = answered_recovery.requested(self.control, attempt_id)
                 state = attempt_runtime_of(self.control, attempt_id)
@@ -5573,7 +5630,8 @@ class _SingleWorker:
         attribution_hold = model_attribution.held(model_attribution.assess(self.control, attempt_id, frozen))
         if attribution_hold is not None:
             return attribution_hold
-        return self._retain_and_release(attempt_id, _assignment(row), adapter, frozen, disposition)
+        return self._retain_and_release(attempt_id, _assignment(row), adapter, frozen, disposition,
+                                        route=self._given_for(stage)["review_route"])
 
     @_temp_space_ending
     def _held_research_ending(self, stage, assignment, hold):
@@ -5599,9 +5657,11 @@ class _SingleWorker:
             _refuse("owner-disposed research attempt still needs confirmed runtime cessation",
                     category="refused", code="precondition")
         self._temp_space_settled(attempt)
-        return self._retain_and_release(attempt, assignment, adapter, frozen, None, owner_decision=decision)
+        return self._retain_and_release(attempt, assignment, adapter, frozen, None, owner_decision=decision,
+                                        route=self._given_for(stage)["review_route"])
 
-    def _retain_and_release(self, attempt_id, assignment, adapter, frozen, disposition, *, owner_decision=None):
+    def _retain_and_release(self, attempt_id, assignment, adapter, frozen, disposition, *, owner_decision=None,
+                            route=None):
         receipt = request_intake(self.control, self.port, adapter,
                                  attempt_id=attempt_id)
         held = list(receipt["artifacts"])
@@ -5613,7 +5673,7 @@ class _SingleWorker:
         comment = None if owner_decision is None else (
             f"MANUAL research phase {owner_decision['phase']} finished by owner decision "
             f"{owner_decision['operation_id']}: {owner_decision['outcome']}; worker attribution remains held")
-        passed = self._passed(attempt_id, assignment, comment=comment)
+        passed = self._passed(attempt_id, assignment, comment=comment, route=route)
         # AND THE ENDING RETURNS WHAT THE START RESERVED. A governed start with an
         # ungoverned ending is worse than no governance: the workspace would stay
         # held for the life of the store.
@@ -5703,7 +5763,7 @@ class _SingleWorker:
                     f"set it", category="refused", code="precondition")
         return {"route": route, "answer": answered}
 
-    def _passed(self, attempt_id, expect, *, comment=None):
+    def _passed(self, attempt_id, expect, *, comment=None, route=None):
         """The authority's own answer to this deployment's pass, held to shape.
 
         WHAT IS KEPT IS WHAT THE AUTHORITY SAID, not what this deployment asked
@@ -5725,7 +5785,9 @@ class _SingleWorker:
             _refuse("this deployment holds no Authority pass capability, so "
                     "an ended attempt's Work cannot reach its review Route",
                     category="refused", code="capability")
-        route = self.given["review_route"]
+        # 084L3: ROUTE, the stage's own (`_given_for`, `lane_given`: a worker serving another lane than its
+        # configured role's hands on as that lane does); else this worker's configured one.
+        route = self.given["review_route"] if route is None else route
         answered = self.session.pass_work({
             "expect": dict(expect), "operation_id": f"pass:{attempt_id}",
             "to_route": route, "comment": PASS_COMMENT if comment is None else comment})
@@ -5800,7 +5862,7 @@ class _SingleWorker:
         if selected is None:
             return
         from baton_v12.worker_manager import provider_home, attempts, model_attribution
-        model_attribution.select(self.control, selected, phase=self.given["launch_role"],
+        model_attribution.select(self.control, selected, phase=self._given_for(stage)["launch_role"],
             logs_root=os.path.join(self.given["launch_home"], launch.LOG_DIRECTORY),
             home_root=self.given["provider_home_root"])
         # Job 05K: a same-vendor worker change carries the decided session
@@ -5889,7 +5951,7 @@ class _SingleWorker:
             self.given["launch_home"], attempt_id=attempt_id,
             session=self._session_of(attempt_id),
             contract=self.given["launch_contract"],
-            role=self.given["launch_role"],
+            role=self._given_for(stage)["launch_role"],
             transport=exchange.EXCHANGE_TRANSPORT,
             job_execution=self._job_execution(stage),
             provider_context=_context_descriptor(self.control, self.given, attempt_id),
@@ -5937,7 +5999,7 @@ class _SingleWorker:
         return launch.materialize(
             given["launch_home"], attempt_id=attempt_id,
             session=self._session_of(attempt_id),
-            contract=given["launch_contract"], role=given["launch_role"],
+            contract=given["launch_contract"], role=self._given_for(stage)["launch_role"],
             transport=exchange.EXCHANGE_TRANSPORT,
             job_execution=self._job_execution(stage),
             provider_context=_context_descriptor(self.control, self.given, attempt_id),
@@ -6295,14 +6357,25 @@ def given_for_job(given, reader, stage):
     owner's recorded policy. Limits, role, profile and allocation remain their
     original selections; the installed document is never rewritten.
     """
-    if reader is None or stage is None:
+    if stage is None:
         return given
-    if given.get("launch_role") == "research":
-        phase = reader.research(stage.get("job_id"))
-        if phase is None:
-            _refuse("research delivery has no selected phase", category="refused", code="precondition")
+    if reader is not None:
         from baton_v12.job_manager import research
-        return research.delivery(given, phase["document"])
+        # 084B1c: THE MANUAL REPORT IS KEYED BY ITS TEMPLATE, never by a role word: a Job whose execution is a MANUAL
+        # phase is served the report delivery, and a report-only worker serves nothing else.
+        phase = manual_phase(reader, stage)
+        if phase is not None:
+            return research.delivery(given, phase["document"])
+        if research.report_only(given):
+            _refuse("research delivery has no selected phase", category="refused", code="precondition")
+    from baton_v12.job_manager.scheduler import template_role
+    if template_role(given.get("launch_role")) and (given.get("launch_role") is None or dict(stage or {}).get("kind")):
+        # 084B1c, 084L3: A WORKER THAT TAKES TEMPLATE STAGES -- with no role, or any but an operation's -- serves this
+        # assignment in the lane its stage's kind selects (`lane_given`), so every launch, claim and adoption below
+        # reads the lane's role; an operand naming no stage key (an attempt adopted by id) its configured role's.
+        given = lane_given(given, stage_lane(reader, stage))
+    if reader is None:
+        return given
     policy_reader = getattr(reader, "policy", None)
     if policy_reader is not None and "execution_policy_selection" in given:
         from tools import pool_policy
@@ -6326,6 +6399,28 @@ def given_for_job(given, reader, stage):
         manifest = composer.manifest_on_work(manifest, work_id)
     return dict(given, input_manifest=manifest,
                 task_bytes=composer.delivered_bytes(held))
+
+
+def manual_phase(reader, stage):
+    """084B1c: THE MANUAL PHASE this stage's Job executes (`manual.phase_for_execution`, the execution's own phase
+    identity), or None: an ordinary Job's stage, whatever its key, or a reader that holds no Job store."""
+    held = getattr(reader, "research", None)
+    return None if held is None or stage is None or not stage.get("job_id") else held(stage["job_id"])
+
+
+def stage_lane(reader, stage):
+    """084B1c: THE LANE an offered STAGE runs in, from its Job's frozen stage record (`stage_roles.lane`, from the
+    kind and never the role or key); a reader without the Job's records reads the key as a built-in or an operation
+    (`stage_roles.key_stage`). A role-less worker serves only a template stage, so an operation's own lane
+    (publication, integration, a MANUAL report) is refused here, before anything is claimed."""
+    from baton_v12.job_manager import stage_roles
+    held = getattr(reader, "stage_record", None)
+    record = held(stage) if held is not None else stage_roles.key_stage(stage.get("kind"))
+    from tools.bootstrap import serves
+    if not serves(None, record):
+        _refuse(f"stage {stage.get('stage_id')!r} is the {stage.get('kind')!r} operation, not a template stage; a "
+                "worker with no role serves template stages only", category="refused", code="precondition")
+    return stage_roles.lane(record)
 
 
 def _snapshot_reader(reader, jobs):
@@ -6422,6 +6517,13 @@ def job_task_reader(job_store):
     from baton_v12.job_manager import manual, research
     reader.research_decision = lambda job_id, frozen, cause: research.owner_disposition(job_store, job_id, frozen, cause)
     reader.research = lambda job_id: manual.phase_for_execution(job_store, job_id)
+    from baton_v12.job_manager import scheduler, stage_roles
+    reader.stage_record = lambda stage: scheduler.stage_record(job_store, stage)
+
+    def delivering(stage):
+        records = stage_roles.job_stages(job_store, stage["job_id"])
+        return scheduler.stage_record(job_store, stage, records) is stage_roles.delivering(records)
+    reader.delivering = delivering
     return reader
 
 
@@ -7023,7 +7125,8 @@ def worker_operations(given, control_store, authority, provider, *,
     if authority.principal_of(given["participant"]) != given["principal"]:
         _refuse("the configured participant resolves to another principal",
                 category="refused", code="capability")
-    if given["launch_role"] != "research":
+    from baton_v12.job_manager import research
+    if not research.report_only(given):
         for work_id in ([given["input_manifest"]["work_ref"]["work_id"]]
                         if works is None else works):
             projected = authority.project_work(work_id)
@@ -7629,7 +7732,7 @@ class _Observation:
             self.launch_home, attempt_id=attempt_id,
             session=self._session_of(attempt_id),
             contract=self.given["launch_contract"],
-            role=self.given["launch_role"],
+            role=given_for_job(self.given, self.job_task, stage)["launch_role"],
             transport=exchange.EXCHANGE_TRANSPORT,
             job_execution=self._job_execution(stage),
             provider_context=_context_descriptor(self.control, self.given, attempt_id),

@@ -673,9 +673,10 @@ class TheConnectedCreation(ConnectedCreationCase):
         document = json.loads(task)
         self.assertEqual(document["task_id"], fixture_job_id("job-cli-first"))
         self.assertIn("The first CLI task.", document["instructions"])
-        # AND EVERY RESOLVED STAGE HAS A WORKER THAT CAN SERVE IT.
+        # AND EVERY RESOLVED STAGE HAS A WORKER THAT CAN SERVE IT -- 084L4 (owner Round 12, "workers can fulfil any
+        # role"): either worker, whatever role it was configured with.
         self.assertEqual(held["servable"],
-                         {"implementation": ["impl-a"], "review": ["review-a"]})
+                         {"implementation": ["impl-a", "review-a"], "review": ["impl-a", "review-a"]})
 
     def test_a_scheduled_creation_grants_the_owner_close_and_approve_in_its_scope(self):
         """08X question 1 (review r1): `job create --schedule` binds the Job, and the binding repeats the
@@ -966,8 +967,8 @@ class TheReusableInstanceServesDefinedJobs(ConnectedCreationCase):
 
         profile_seam = self.profile_seam
 
-        def composed_now():
-            engine = Engine()
+        def composed_now(engine=None):
+            engine = engine if engine is not None else Engine()
             job_store = JobStore.open(self.owned["job_store"],
                                       authority_uuid=self.owned["authority_uuid"],
                                       incarnation="idle-proof",
@@ -1083,7 +1084,11 @@ class TheReusableInstanceServesDefinedJobs(ConnectedCreationCase):
         # same composition over the configuration that now binds the two Jobs
         # mints the receipt sessions in the bound Work's own scope (the
         # grants the creation made), and status shows the two queued Jobs.
-        job_store, bound, engine = composed_now()
+        # 084L4 (owner Round 12): either worker may produce, so both Jobs may
+        # code at once -- an engine holding several containers
+        # (`test_stage_execution._ConcurrentEngine`).
+        from tests.tools.test_stage_execution import _ConcurrentEngine
+        job_store, bound, engine = composed_now(_ConcurrentEngine())
         self.assertIsNotNone(bound.sessions)
         for name in stage_execution.RECEIPT_SESSIONS:
             self.assertIn(name, bound.sessions, name)
@@ -1091,12 +1096,10 @@ class TheReusableInstanceServesDefinedJobs(ConnectedCreationCase):
         self.assertEqual(sorted(one["job_id"] for one in shown["jobs"]),
                          [fixture_job_id("job-labels-one"), fixture_job_id("job-labels-two")])
         self.assertEqual(engine.vectors, [])
-        # ONE REAL SWEEP CLAIMS THE FIRST JOB'S IMPLEMENTATION THROUGH THE
-        # AUTHORITY -- the claim native-labels-3 refused -- and dispatches it
-        # once through the deterministic engine; the next sweep over the same
-        # state dispatches nothing again.
-        from tests.tools.test_single_worker import launching
-
+        # REAL SWEEPS CLAIM EACH JOB'S IMPLEMENTATION THROUGH THE AUTHORITY
+        # -- the claim native-labels-3 refused -- and dispatch each once
+        # through the deterministic engine; later sweeps over the same state
+        # dispatch nothing again.
         def implementation_stages():
             return {one["job_id"]: stage
                     for one in status(job_store, bound,
@@ -1106,35 +1109,36 @@ class TheReusableInstanceServesDefinedJobs(ConnectedCreationCase):
 
         # The scheduler reaches a launch over a few ticks (offer, claim,
         # allocation, writer, dispatch), as `test_connected_startup.driven`
-        # drives it; this stops at the first launch and bounds the rounds.
+        # drives it; this stops at the second launch and bounds the rounds.
         reports = []
         for _ in range(16):
             reconcile(job_store, bound, now=fixtures.NOW)
             reports.append(sweep(job_store, bound, now=fixtures.NOW))
-            if any(launching(one) for one in engine.vectors):
+            if len(engine.starts) >= 2:
                 break
-        launched = [one for one in engine.vectors if launching(one)]
-        self.assertEqual(len(launched), 1,
+        launched = engine.starts
+        self.assertEqual(len(launched), 2,
                          (engine.vectors, implementation_stages(), reports))
         stages = implementation_stages()
         for job_id, stage in stages.items():
             self.assertNotIn("does not resolve",
                              json.dumps(stage.get("deferral") or []), job_id)
-        # ONE JOB IS RUNNING ON THE ONE IMPLEMENTATION WORKER (`waiting`, the
-        # state `test_connected_startup.driven` drives to) and the other is
-        # honestly queued behind it, not refused and not dispatched.
+        # 084L4 (owner Round 12): EACH JOB IS RUNNING (`waiting`, the state
+        # `test_connected_startup.driven` drives to) ON ITS OWN WORKER -- the
+        # review-configured one produces too -- not refused, not exceptional.
         self.assertEqual({job_id: stage["state"]
                           for job_id, stage in stages.items()},
                          {fixture_job_id("job-labels-one"): "waiting",
-                          fixture_job_id("job-labels-two"): "queued"}, stages)
-        dispatched = [fixture_job_id("job-labels-one")]
+                          fixture_job_id("job-labels-two"): "waiting"}, stages)
+        self.assertEqual(sorted(stage["allocation"]["worker_id"] for stage in stages.values()),
+                         ["impl-a", "review-a"], stages)
         for _ in range(4):
             reconcile(job_store, bound, now=fixtures.NOW)
             sweep(job_store, bound, now=fixtures.NOW)
-        self.assertEqual(len([one for one in engine.vectors if launching(one)]),
-                         1, engine.vectors)
-        self.assertEqual(implementation_stages()[dispatched[0]]["state"],
-                         stages[dispatched[0]]["state"])
+        self.assertEqual(len(engine.starts),
+                         2, engine.vectors)
+        self.assertEqual({job_id: stage["state"] for job_id, stage in implementation_stages().items()},
+                         {job_id: stage["state"] for job_id, stage in stages.items()})
         bound.close()
         job_store.close()
         # A BOUND WORK WHOSE RECEIPT ACTOR HOLDS NO GRANT REFUSES AT
@@ -1311,8 +1315,9 @@ class TheReusableInstanceComposesHandoffCapableWorkers(
         held = self.answered(template=self.HANDOFF,
                              control_profile="native-handoff/1")
         self.assertEqual(held["template"]["version"], self.HANDOFF)
+        # 084L4 (owner Round 12): any worker serves any role.
         self.assertEqual(held["servable"],
-                         {"implementation": ["impl-a"], "review": ["review-a"]})
+                         {"implementation": ["impl-a", "review-a"], "review": ["impl-a", "review-a"]})
         store, _creation = self.rows()
         self.assertTrue(native_handoffs.handoff_capable(store, held["job_id"]))
         self.assertEqual(native_handoffs.template_of(store, held["job_id"]),

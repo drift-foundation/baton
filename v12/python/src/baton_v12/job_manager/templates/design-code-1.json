@@ -1,0 +1,18 @@
+{
+  "schema": "baton.v12.job-template/1",
+  "template": "design-code/1",
+  "stages": [
+    {"id": "design", "name": "Design", "role": "implementation", "kind": "produce",
+     "depends_on": [], "consumes": [],
+     "produces": [{"output": "proposal", "max_bytes": 1048576}, {"output": "handoff"}]},
+    {"id": "design-review", "name": "Design review", "role": "review", "kind": "review",
+     "depends_on": ["design"], "consumes": ["proposal"],
+     "produces": [{"output": "findings"}, {"output": "logs"}, {"output": "response"}], "approval": "owner"},
+    {"id": "implementation", "name": "Implementation", "role": "implementation", "kind": "produce",
+     "depends_on": ["design-review"], "consumes": [],
+     "produces": [{"output": "proposal", "max_bytes": 1048576}, {"output": "handoff"}]},
+    {"id": "review", "name": "Review", "role": "review", "kind": "review",
+     "depends_on": ["implementation"], "consumes": ["proposal"],
+     "produces": [{"output": "findings"}, {"output": "logs"}, {"output": "response"}]}
+  ]
+}

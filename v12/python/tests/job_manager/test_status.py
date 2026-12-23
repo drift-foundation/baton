@@ -1171,28 +1171,14 @@ class TemplatePhaseNames(StatusCase):
         return held
 
     def template_row(self, job_id, version, resolution=None):
-        """The creation record a real `create_template_job` leaves, written as
-        a row exactly as `test_native_handoffs.template_job` writes it, with
-        the retained resolution the Job was admitted under (by default one
-        that records no stages, and so no phase names)."""
-        import json as encoder
-
-        from baton_v12.contracts import digest
-        request = {"schema": "baton.v12.job-template-request/1"}
-        self.jobs._connection.execute(
-            "INSERT OR REPLACE INTO template_jobs (job_id, work_id, "
-            "submission_id, template_version, state, request, request_digest, "
-            "resolution_digest, resolution, task_document, "
-            "submission_signature, intended_at, created_at, incarnation, "
-            "holder) VALUES (?, ?, ?, ?, 'created', ?, ?, ?, ?, NULL, "
-            "?, ?, ?, 'jobs-3', NULL)",
-            (job_id, "0000000a-W1", "sub-" + job_id, version,
-             encoder.dumps(request), digest(request),
-             digest({"v": version}),
-             encoder.dumps(resolution if resolution is not None
-                           else {"template": version}),
-             encoder.dumps({"kind": "submit"}),
-             NOW, NOW))
+        """The creation record a real `create_template_job` leaves, through
+        the one shared writer (`fixtures.template_row`), with the retained
+        resolution the Job was admitted under (by default one that records no
+        stages, and so no phase names)."""
+        from tests.job_manager import fixtures
+        fixtures.template_row(self.jobs, job_id, version,
+                              resolution if resolution is not None else {"template": version},
+                              submission_id="sub-" + job_id)
 
     def phases_of(self, document, job_id):
         for entry in document["jobs"]:
@@ -1374,13 +1360,8 @@ class TemplatePhaseNames(StatusCase):
         self.template_row(self.DESIGN_CODE_JOB, templates.DESIGN_CODE_2, held)
         retry = self.DESIGN_CODE_JOB + "-retry-2"
         submit(self.jobs, self.design_code_submission(retry))
-        self.jobs._connection.execute(
-            "INSERT INTO fresh_attempts (job_id, prior_job_id, "
-            "prior_attempt_ids, work_id, submission_id, state, request, "
-            "submission_signature, intended_at, admitted_at, incarnation) "
-            "VALUES (?, ?, '[]', '0000000a-W1', ?, 'admitted', '{}', 'x', "
-            "?, ?, 'jobs-1')",
-            (retry, self.DESIGN_CODE_JOB, "sub-" + retry, NOW, NOW))
+        from tests.job_manager import fixtures
+        fixtures.fresh_attempt_row(self.jobs, retry, self.DESIGN_CODE_JOB)
         document = status(self.jobs, self.acts, observed_at=NOW)
         self.assertEqual(self.phases_of(document, retry),
                          self.phases_of(document, self.DESIGN_CODE_JOB))

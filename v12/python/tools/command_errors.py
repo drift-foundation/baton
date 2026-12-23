@@ -144,6 +144,13 @@ def selecting(words, selector):
     return [*words[:at], "--instance", selector, *words[at:]]
 
 
+def relayed(error, message):
+    """A `CommandRefusal` saying MESSAGE about ERROR (an owner's refusal) that KEEPS the commands ERROR carries as data,
+    so the CLI prints them (`exit_lines`) as the owner gave them."""
+    from baton_v12 import exits
+    return exits.attach(CommandRefusal(message), exits.exits_of(error))
+
+
 def completed_exits(error, selector, *, verb=None, request=None):
     """The exits a refusal carries, each Baton command completed for the SELECTED instance.
 
@@ -171,6 +178,13 @@ def completed_exits(error, selector, *, verb=None, request=None):
     return exits
 
 
+def print_exits(error, stream=None):
+    """R144 (owner rule 2026-12-21): print under a refusal shown anywhere the commands it carries (`exit_lines`), each
+    whole on its own line -- the CLI's own refusal (`run`) and every report that shows a refusal itself."""
+    for line in exit_lines(error):
+        print(line, file=stream or sys.stderr)
+
+
 def exit_lines(error):
     """The lines printed under a refusal for the commands it carries as data (`exits`).
 
@@ -181,17 +195,16 @@ def exit_lines(error):
     withheld and said to be. Round 4: a TEMPLATE (an exit carrying `fill`) is
     printed under the template label, which names the words to replace and
     never says the line runs as shown."""
-    import shlex
+    from baton_v12 import exits
     from tools import job_observation
     lines = []
-    held = getattr(error, "exits", None)
-    for one in held if type(held) is list else []:
+    for one in exits.carried(error):
         if type(one) is not dict:
             continue
         lines.append(_line(str(one.get("label")) + ": " + str(one.get("text"))))
         argv = one.get("command")
-        if type(argv) is list and argv and all(type(word) is str for word in argv):
-            shown = job_observation._command_text(shlex.join(argv))
+        shown = job_observation.exit_command_text(argv)
+        if argv:
             fill = one.get("fill")
             label = job_observation.template_label(fill) if type(fill) is list and fill else job_observation.COMMAND_FACT
             lines.append(label + shown if shown is not None
@@ -271,8 +284,7 @@ def run(command, argv):
         if _expected(error):
             diagnostic('refused: ' + str(error))
             # 05L-D round 3: the commands a refusal carries as data, each whole on its own line.
-            for line in exit_lines(error):
-                print(line, file=sys.stderr)
+            print_exits(error)
             # A refusal exits 1, as it always did before Work 018; a command
             # line the parser rejects keeps argparse's status 2.
             return 2 if isinstance(error, CommandRefusal) else 1

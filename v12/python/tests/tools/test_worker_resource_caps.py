@@ -115,6 +115,16 @@ class ResourceCaps(fixtures.JobManagerCase):
         self.assertEqual(self.vector_for(store, "design-review")[0], ("0.25", 1024**3))
         self.assertEqual(self.vector_for(store, "review")[0], ("1", 2 * 1024**3))
 
+    def test_a_phase_is_any_stage_key_no_closed_list(self):
+        # 084C3 (no phase is special): a team's stage key is a phase like any built-in's; only its spelling and the
+        # count are checked here, and `templates.resolve` refuses a key outside the Job's template.
+        held = worker_resources.requests({"qa": {"cpu_millis": 500}, "implementation": {}})
+        self.assertEqual(held, {"qa": {"cpu_millis": 500}, "implementation": {}})
+        for bad in ({"Not A Key": {}}, {"": {}}, {f"stage-{n}": {} for n in range(worker_resources.MAX_PHASES + 1)}):
+            with self.subTest(keys=len(bad)), self.assertRaises(ContractRefusal):
+                worker_resources.requests(bad)
+        self.assertEqual(worker_resources.phase("qa"), "qa")
+
     def test_invalid_and_excessive_requests_refuse_before_admission(self):
         for key, value in (("cpu_millis", 0), ("cpu_millis", True), ("cpu_millis", 0.5), ("cpu_millis", "2"), ("cpu_millis", 2001), ("memory_bytes", -1), ("memory_bytes", 4 * 1024**3 + 1), ("memory_bytes", None), ("memory_bytes", 2**54)):
             with self.subTest(key=key, value=value), self.assertRaises(ContractRefusal):
@@ -151,6 +161,32 @@ class ResourceCaps(fixtures.JobManagerCase):
         # not strand an existing runtime behind a constructor failure.
         self.last_adapter.list({"labels": dict(test_oci.LABELS)})
         self.assertTrue(self.last_engine.vectors)
+
+    def test_a_running_attempt_keeps_its_caps_across_a_worker_resize(self):
+        # 099 (review r1): ONE attempt launched under the worker's old ceiling, then the worker's caps changed (`pool
+        # set-resources`: its runtime profile is recomposed and the next start builds its adapter from the new
+        # bounds) and the SAME attempt launched again, as a restart does: Docker gets the caps it was admitted with,
+        # and its retry too. Lowered below them, the launch refuses rather than clamps (as before).
+        store = self.store()
+        fixtures.admitted_submit(store, templates.submission_for_admission(self.resolve()))
+        before, context = self.vector_for(store, "implementation", dict(worker_resources.DEFAULT))
+        self.assertEqual(before, ("2", 4 * 1024**3))
+        raised = {"cpu_millis": 8000, "memory_bytes": 16 * 1024**3}
+        vector, again = self.vector_for(store, "implementation", raised)
+        self.assertEqual(again["attempt_id"], context["attempt_id"])
+        self.assertEqual((vector, again), (before, context))
+        self.assertEqual(self.last_adapter.resource_caps, worker_resources.DEFAULT)
+        stage_id = next(s for s in submission.stages_of(store, test_templates.JOB) if s["kind"] == "implementation")["stage_id"]
+        episodes.end_episode(store, episodes_of(store, stage_id)[-1], "expired", 1)
+        episodes.open_next(store, stage_id, episodes_of(store, stage_id)[-1])
+        retried, retry = self.vector_for(store, "implementation", raised)
+        self.assertNotEqual(retry["attempt_id"], context["attempt_id"])
+        self.assertEqual(retried, before)
+        with self.assertRaisesRegex(ContractRefusal, "exceeds profile ceiling"):
+            self.vector_for(store, "implementation", {"cpu_millis": 1000, "memory_bytes": 4 * 1024**3})
+        self.assertEqual(worker_resources.admitted(context["execution_limits"], "implementation"), worker_resources.DEFAULT)
+        self.assertEqual(worker_resources.text(worker_resources.admitted(context["execution_limits"], "implementation")),
+                         "2 CPUs, 4 GiB")
 
     def test_template_roles_can_choose_different_caps_for_same_role(self):
         base = templates.template_document(templates.IMPLEMENTATION_REVIEW)
@@ -209,3 +245,32 @@ class InstalledProfiles(unittest.TestCase):
             argv = vectors[0]
             self.assertEqual(argv[argv.index("--cpus") + 1], cpu)
             self.assertEqual(argv[argv.index("--memory") + 1], str(ram))
+
+
+class ShownCaps(unittest.TestCase):
+    """099: the caps every attempt of a Run's phase runs with, as `job status` (`resources`) and the TUI Details'
+    phase head (`job_observation.phase_head`, also `job rounds`) show them -- the Job's admitted caps, never a
+    worker's later ceiling."""
+
+    def job(self, generation, requested):
+        return {"job_id": "run-1", "stages": [{"stage_id": "run-1/implementation", "kind": "implementation"},
+                                              {"stage_id": "run-1/review", "kind": "review"}],
+                "execution_limits": execution_limits.resolved(requested, generation)}
+
+    def test_the_admitted_caps_of_each_phase_are_shown_in_owner_words(self):
+        from tools import job_observation, work_show
+        job = self.job(3, {"worker_resources": {"implementation": {"cpu_millis": 8000, "memory_bytes": 16 * 1024**3},
+                                                "review": {"cpu_millis": 1500, "memory_bytes": 512 * 1024**2}}})
+        self.assertEqual(job_observation.phase_caps(job, "implementation"), "8 CPUs, 16 GiB")
+        self.assertEqual(work_show._resources({"jobs": [job]}, ["run-1"]), [
+            {"run": "run-1", "phase": "implementation", "stage_id": "run-1/implementation", "caps": "8 CPUs, 16 GiB"},
+            {"run": "run-1", "phase": "review", "stage_id": "run-1/review", "caps": "1.5 CPUs, 512 MiB"}])
+        self.assertEqual(job_observation.phase_head({"state": "running", "round": 1, "caps": "8 CPUs, 16 GiB"}),
+                         "running · round 1 · caps 8 CPUs, 16 GiB")
+        # A HISTORICAL ADMISSION shows its own generation's defaults; a Run publishing no limits shows none.
+        self.assertEqual(job_observation.phase_caps(self.job(2, None), "implementation"), "2 CPUs, 2 GiB")
+        self.assertIsNone(job_observation.phase_caps({"job_id": "run-1"}, "implementation"))
+        # A HOST PHASE (appended after a manual takeover) runs on no worker, so it shows no caps.
+        self.assertIsNone(job_observation.phase_caps(job, "host"))
+        self.assertEqual(job_observation.phase_head({"state": "running"}), "running")
+        self.assertEqual(work_show._resources(ValueError("unread"), ["run-1"])[0]["state"], "UNKNOWN")

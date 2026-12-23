@@ -3189,3 +3189,293 @@ class CleanupSettlementRunsInItsEndingsTransaction(Workspace):
         self.assertIsNotNone(self.in_transaction(lambda connection: workspaces.settle_cleanup(
             self.store, connection, "attempt-1", admission, "a test"), operation="probe.settle:3"))
         self.assertIsNotNone(self.settled_record())
+
+
+class IgnoredPathsAreNeitherWalkedCountedNorCopied(unittest.TestCase):
+    """09A (Drift D59, DESIGN FILE-3): the ceilings apply only to what capture
+    copies. A path the line's .gitignore rules exclude -- as Baton's own Git
+    reads them, never the worker's `.git` -- is neither walked, counted nor
+    copied; an ignored directory is not entered. Every ceiling is patched low,
+    so no large file is written. Real Git, no Docker."""
+
+    def setUp(self):
+        from baton_v12 import host_git
+        self.host_git = host_git
+        self.temporary = tempfile.TemporaryDirectory(prefix="v12-09a-")
+        self.addCleanup(self.temporary.cleanup)
+        home = os.path.join(os.path.realpath(self.temporary.name), ".baton-review-lines", "line-1")
+        self.line = os.path.join(home, "checkout")
+        self.repository = os.path.join(home, "baton-line")
+        os.makedirs(self.line, 0o2775)
+        host_git.run(host_git.fresh("init", "-q", self.repository), check=True)
+        tracked = {".gitignore": "build/\n*.bin\n!keep.bin\n", "sub/.gitignore": "gen/\n",
+                   "src/main.py": "print('x')\n", "vend/vendored.bin": "v\n"}
+        for relative, body in tracked.items():
+            for root in (self.repository, self.line):
+                self.write(root, relative, body)
+        # A path Baton's commit tracks is never ignored, even under a pattern.
+        self.git("add", "--all")
+        self.git("add", "--force", "vend/vendored.bin")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base")
+        # The worker's own `.git` (Baton's fresh one, then whatever it did).
+        self.write(self.line, ".git/HEAD", "ref: refs/heads/main\n")
+
+    def git(self, *words):
+        return self.host_git.run(self.host_git.worktree(self.repository, *words), check=True,
+                                 capture_output=True, text=True).stdout
+
+    @staticmethod
+    def write(root, relative, body):
+        place = os.path.join(root, relative)
+        os.makedirs(os.path.dirname(place), exist_ok=True)
+        with open(place, "w", encoding="utf-8") as handle:
+            handle.write(body)
+
+    def pin(self):
+        found = os.stat(self.line, follow_symlinks=False)
+        return (found.st_dev, found.st_ino)
+
+    def prove(self):
+        return workspaces._prove_line_consumable(self.line, self.pin())
+
+    def integrity(self):
+        group = workspaces.WorkspaceGroup(os.getgid(), workspaces._MINT)
+        return workspaces.prove_line_integrity(self.line, self.pin(), workspaces.identity_for(group))
+
+    def capture(self):
+        from baton_v12.checkpoint_profiles import GitCheckpointProfile
+        from tools import stage_execution
+        return GitCheckpointProfile(stage_execution._git_run).capture(self.line)
+
+    def committed(self):
+        return set(self.git("ls-tree", "-r", "--name-only", "HEAD").split())
+
+    def build_output(self, files=3, size=64):
+        for number in range(files):
+            self.write(self.line, f"build/deep/out-{number}.o", "o" * size)
+        # Not even listed: an unreadable directory inside an ignored one
+        # would refuse the walk if the walk entered it.
+        locked = os.path.join(self.line, "build", "locked")
+        os.mkdir(locked, 0o700)
+        os.chmod(locked, 0o000)
+        self.addCleanup(self.unlock, locked)
+
+    @staticmethod
+    def unlock(place):
+        with contextlib.suppress(FileNotFoundError):
+            os.chmod(place, 0o700)
+
+    def test_an_ignored_build_dir_over_the_byte_ceiling_concludes_and_is_not_captured(self):
+        self.build_output(files=4, size=4096)
+        self.write(self.line, "src/new.py", "print('new')\n")
+        with mock.patch.object(workspaces, "MAX_BYTES", 4096):
+            walked = self.prove()
+            self.integrity()
+        self.assertLess(walked["bytes"], 4096)
+        self.capture()
+        committed = self.committed()
+        self.assertIn("src/new.py", committed)
+        self.assertIn("vend/vendored.bin", committed)
+        self.assertFalse([one for one in committed if one.startswith("build/")])
+        # Neither copied into Baton's line repository.
+        self.assertFalse(os.path.lexists(os.path.join(self.repository, "build")))
+
+    def test_a_non_ignored_oversize_file_still_refuses_naming_paths_and_exits(self):
+        self.build_output()
+        self.write(self.line, "data/huge.dat", "h" * 5000)
+        with mock.patch.object(workspaces, "MAX_BYTES", 4096):
+            with self.assertRaises(ContractRefusal) as caught:
+                self.prove()
+        refusal = caught.exception
+        self.assertEqual((refusal.category, refusal.code), ("integrity", "limit"))
+        self.assertIn("exceeds the byte ceiling", refusal.message)
+        self.assertIn("data/", refusal.message)
+        self.assertIn("data/huge.dat", refusal.message)
+        self.assertNotIn("build", refusal.message)
+        from baton_v12 import exits
+        given = exits.exits_of(refusal)
+        self.assertEqual([one["label"] for one in given], ["cancel", "replace"])
+        self.assertEqual(given[0]["command"][1:3], ["job", "cancel"])
+        self.assertEqual(given[1]["command"][1:3], ["job", "replace-run"])
+        self.assertIn("<run>", given[0]["fill"])
+        # The integrity walk refuses the same way.
+        with mock.patch.object(workspaces, "MAX_BYTES", 4096):
+            with self.assertRaises(ContractRefusal) as caught:
+                self.integrity()
+        self.assertIn("data/huge.dat", caught.exception.message)
+        self.assertTrue(exits.exits_of(caught.exception))
+
+    def test_an_ignored_dir_over_the_entry_ceiling_is_skipped(self):
+        self.build_output(files=40)
+        with mock.patch.object(workspaces, "MAX_ENTRIES", 30):
+            walked = self.prove()
+            self.integrity()
+        self.assertLess(walked["entries"], 30)
+        # Not ignored, the same entries refuse with the paths that hold them.
+        self.unlock(os.path.join(self.line, "build", "locked"))
+        os.rename(os.path.join(self.line, "build"), os.path.join(self.line, "made"))
+        with mock.patch.object(workspaces, "MAX_ENTRIES", 30):
+            with self.assertRaises(ContractRefusal) as caught:
+                self.prove()
+        self.assertIn("exceeds the filesystem ceiling", caught.exception.message)
+        self.assertIn("made/", caught.exception.message)
+
+    def test_a_negated_pattern_is_counted_and_copied(self):
+        self.write(self.line, "drop.bin", "d" * 3500)
+        with mock.patch.object(workspaces, "MAX_BYTES", 3000):
+            self.prove()
+        self.write(self.line, "keep.bin", "k" * 3500)
+        with mock.patch.object(workspaces, "MAX_BYTES", 3000):
+            with self.assertRaises(ContractRefusal) as caught:
+                self.prove()
+        self.assertIn("keep.bin", caught.exception.message)
+        self.assertNotIn("drop.bin", caught.exception.message)
+        self.capture()
+        self.assertIn("keep.bin", self.committed())
+        self.assertNotIn("drop.bin", self.committed())
+        self.assertFalse(os.path.lexists(os.path.join(self.repository, "drop.bin")))
+
+    def test_a_nested_gitignore_is_honoured(self):
+        self.write(self.line, "sub/gen/big.txt", "g" * 5000)
+        self.write(self.line, "gen/big.txt", "n" * 100)
+        with mock.patch.object(workspaces, "MAX_BYTES", 4096):
+            self.prove()
+        self.capture()
+        committed = self.committed()
+        self.assertIn("gen/big.txt", committed)
+        self.assertNotIn("sub/gen/big.txt", committed)
+
+    def test_the_workers_git_never_decides_what_is_ignored(self):
+        """Only Baton's line repository's rules and the workspace's
+        .gitignore files count: an exclude file planted in the worker's
+        `.git` changes nothing."""
+        self.write(self.line, ".git/info/exclude", "src/\n")
+        self.write(self.line, "src/extra.py", "e" * 5000)
+        with mock.patch.object(workspaces, "MAX_BYTES", 4096):
+            with self.assertRaises(ContractRefusal) as caught:
+                self.prove()
+        self.assertIn("src/extra.py", caught.exception.message)
+
+    def test_git_entries_reserved_outputs_and_special_files_are_not_counted(self):
+        """Review r1 item 2: what capture does not copy does not count."""
+        self.write(self.line, "pkg/.git/objects/blob", "b" * 5000)
+        self.write(self.line, ".git/objects/pack", "p" * 5000)
+        self.write(self.line, "output.json", "{" + " " * 5000 + "}")
+        os.mkfifo(os.path.join(self.line, "pipe"))
+        with mock.patch.object(workspaces, "MAX_BYTES", 4096):
+            self.prove()
+            self.integrity_without_specials()
+
+    def integrity_without_specials(self):
+        os.unlink(os.path.join(self.line, "pipe"))
+        self.integrity()
+
+    def test_an_embedded_repositorys_ignored_output_is_not_counted_or_copied(self):
+        """Review r1 item 1: Git does not enter a directory holding its own
+        `.git`; it is asked again as its own work tree."""
+        embedded = os.path.join(self.line, "vendor", "lib")
+        os.makedirs(embedded)
+        self.host_git.run(self.host_git.fresh("init", "-q", embedded), check=True)
+        self.write(self.line, "vendor/lib/.gitignore", "out/\n")
+        self.write(self.line, "vendor/lib/src.c", "int x;\n")
+        self.write(self.line, "vendor/lib/out/big.o", "o" * 5000)
+        # Review r2 item 1: the line root's own `build/` rule reaches inside.
+        self.write(self.line, "vendor/lib/build/big.o", "b" * 5000)
+        self.write(self.line, "vendor/lib/keep.bin", "k\n")
+        # Git's own listing does not enter it: this is a real repository.
+        listed = self.host_git.run(self.host_git.beside(self.repository, self.line, "ls-files", "--others",
+                                                        "--exclude-standard"), capture_output=True, text=True).stdout
+        self.assertIn("vendor/lib/\n", listed)
+        with mock.patch.object(workspaces, "MAX_BYTES", 4096):
+            self.prove()
+        self.capture()
+        committed = self.committed()
+        self.assertIn("vendor/lib/src.c", committed)
+        self.assertIn("vendor/lib/keep.bin", committed)
+        self.assertNotIn("vendor/lib/out/big.o", committed)
+        self.assertNotIn("vendor/lib/build/big.o", committed)
+
+    def test_an_ignored_gitignore_still_carries_its_rules_into_staging(self):
+        """Review r1 item 3: a `.gitignore` is always copied, so a negation in
+        an ignored one still re-includes its file in Baton's commit."""
+        self.write(self.line, ".gitignore", "build/\n*.bin\n!keep.bin\n*.dat\nextra/.gitignore\n")
+        self.write(self.line, "extra/.gitignore", "!x.dat\n")
+        self.write(self.line, "extra/x.dat", "x\n")
+        self.write(self.line, "extra/y.dat", "y\n")
+        self.capture()
+        committed = self.committed()
+        self.assertIn("extra/x.dat", committed)
+        self.assertNotIn("extra/y.dat", committed)
+
+    def test_the_byte_refusal_names_the_largest_file_wherever_it_is(self):
+        """Review r1 item 4: judged after the whole walk."""
+        # The first file alone is over the ceiling, so a walk that refused
+        # at the first overage would never name the larger last one.
+        self.write(self.line, "a-first/small.dat", "s" * 5000)
+        self.write(self.line, "z-last/large.dat", "l" * 9000)
+        with mock.patch.object(workspaces, "MAX_BYTES", 4096):
+            with self.assertRaises(ContractRefusal) as caught:
+                self.prove()
+        message = caught.exception.message
+        self.assertIn("z-last/large.dat", message)
+        self.assertLess(message.index("z-last/"), message.index("a-first/"))
+
+    def test_long_worker_names_keep_the_refusal_bounded_with_its_exits(self):
+        """Review r1 concern: worker-chosen names never push the refusal over
+        the message bound (which would raise instead of refusing)."""
+        for number in range(8):
+            parts = [f"{number}" + "d" * 200, "e" * 200, "f" * 200]
+            self.write(self.line, "/".join(parts + ["g" * 200]), "x" * 1000)
+        from baton_v12 import exits
+        with mock.patch.object(workspaces, "MAX_BYTES", 4096):
+            with self.assertRaises(ContractRefusal) as caught:
+                self.prove()
+        self.assertEqual(caught.exception.code, "limit")
+        self.assertEqual(len(exits.exits_of(caught.exception)), 2)
+        with mock.patch.object(workspaces, "MAX_BYTES", 4096):
+            with self.assertRaises(ContractRefusal) as again:
+                self.prove()
+        # A template carries a placeholder request id, so a repeated refusal
+        # journals the same exits (no fresh id per tick).
+        self.assertEqual(exits.exits_of(again.exception), exits.exits_of(caught.exception))
+
+    def test_declared_outputs_are_counted_by_the_reservations_capture_uses(self):
+        """Review r2 item 2: the profile records its reservations at delivery,
+        and the walks count by them, as capture copies by them."""
+        from baton_v12.checkpoint_profiles import GitCheckpointProfile
+        from tools import stage_execution
+        profile = GitCheckpointProfile(stage_execution._git_run, reserved=("handoff/handoff.json",))
+        profile.deliver(self.line)
+        self.write(self.line, "handoff/handoff.json", "h" * 5000)
+        with mock.patch.object(workspaces, "MAX_BYTES", 4096):
+            self.prove()
+            self.integrity()
+        profile.capture(self.line)
+        self.assertNotIn("handoff/handoff.json", self.committed())
+
+    def test_the_depth_ceiling_bounds_only_what_is_copied(self):
+        """Review r2 item 2: a deep `.git` is not refused for depth; a deep
+        copied path still is, naming it."""
+        self.write(self.line, ".git/a/b/c/d/e/f/g", "x")
+        with mock.patch.object(workspaces, "MAX_DEPTH", 3):
+            self.prove()
+            self.integrity()
+            self.write(self.line, "src/a/b/c/d/e/deep.py", "x")
+            with self.assertRaises(ContractRefusal) as caught:
+                self.prove()
+        self.assertIn("depth ceiling", caught.exception.message)
+        self.assertIn("src/a/b/c", caught.exception.message)
+
+    def test_the_workers_git_archive_is_bounded_and_never_blocks_the_turn(self):
+        """Review r2 concern: the evidence archive stops at the byte ceiling
+        and records the gap; the turn's files are still captured."""
+        self.write(self.line, ".git/objects/huge", "z" * 5000)
+        self.write(self.line, "src/new.py", "print('n')\n")
+        with mock.patch.object(workspaces, "MAX_BYTES", 4096):
+            self.capture()
+        self.assertIn("src/new.py", self.committed())
+        evidence = os.path.join(os.path.dirname(self.repository), "worker-git")
+        notes = [one for one in os.listdir(evidence) if one.endswith(".incomplete")]
+        self.assertEqual(len(notes), 1)
+        with open(os.path.join(evidence, notes[0])) as note:
+            self.assertIn("byte ceiling", note.read())

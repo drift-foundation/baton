@@ -281,6 +281,23 @@ class ServingCase(test_connected_creation.ConnectedCreationCase):
 
         return creation.generated_work_id(self.owned["authority_uuid"], job_id)
 
+    def started(self, profile=None):
+        """The real manager composition over the configuration as it is now (PROFILE: the checkpoint profile, else
+        this case's own), opened and closed once; the Job and control stores it composed over stay open."""
+        from baton_v12.job_manager import JobStore
+        from tests.tools.test_single_worker import Engine
+
+        jobs = JobStore.open(self.owned["job_store"], authority_uuid=self.owned["authority_uuid"], incarnation="manager-1",
+                             clock=job_manager._utc_clock())
+        self.addCleanup(jobs.close)
+        control = ControlStore.open(self.owned["control_store"], incarnation="manager-1", clock=job_manager._utc_clock())
+        self.addCleanup(control.close)
+        composed = stage_execution.operations_from(self.configuration(), jobs, control, engine_run=Engine(),
+            credential_provider=lambda provider, reference: "a-secret", clock=job_manager._utc_clock(),
+            checkout=self.checkout, checkpoint_profile=profile if profile is not None else self.profile)
+        composed.close()
+        return jobs, control
+
 
 class TwoJobsAreSubmittedToOneServingManager(ServingCase):
     """Contract cases 1 to 4, 7, 8, 10 and 15, in one served run."""
@@ -359,7 +376,10 @@ class TwoJobsAreSubmittedToOneServingManager(ServingCase):
         self.assertEqual(sum(v[1] == "start" for v in self.engine.vectors), 2)
 
     def test_two_independent_jobs_a_replay_a_changed_intent_and_a_refusal(self):
+        from tests.tools.test_stage_execution import _ConcurrentEngine
         self.pool()
+        # 084L4 (owner Round 12): both workers may produce, so two Jobs code at once on an engine holding several.
+        self.engine = SERVING["engine"] = _ConcurrentEngine()
         seen = {}
 
         def operator():
@@ -379,9 +399,8 @@ class TwoJobsAreSubmittedToOneServingManager(ServingCase):
             seen["changed_route"] = self.command("serve-three", "The third served task.")
             seen["repaired"] = self.command("serve-four", "The third served task.")
             # 10: the manager serves what it created, with no restart.
-            from tests.tools.test_single_worker import launching
             limit = time.monotonic() + 60
-            while not any(launching(one) for one in self.engine.vectors):
+            while len(self.engine.starts) < 2:
                 self.assertLess(time.monotonic(), limit, self.diagnosis())
                 time.sleep(0.1)
             seen["guard_after"] = workspaces._HELD_GUARDS.get(os.path.realpath(self.place))
@@ -439,9 +458,8 @@ class TwoJobsAreSubmittedToOneServingManager(ServingCase):
         # again only when a Job was created (never for the refusal alone).
         self.assertGreaterEqual(SERVING["composed"], 2)
         self.assertLessEqual(SERVING["composed"], 4)
-        # ONE IMPLEMENTATION WORKER, SO ONE JOB RUNS AND THE OTHERS QUEUE.
-        from tests.tools.test_single_worker import launching
-        self.assertEqual(len([one for one in self.engine.vectors if launching(one)]), 1, self.engine.vectors)
+        # 084L4 (owner Round 12): TWO WORKERS, EACH MAY PRODUCE, SO TWO JOBS RUN AND THE THIRD QUEUES.
+        self.assertEqual(len(self.engine.starts), 2, self.engine.vectors)
         self.assertIn("acts", report)
         # 11: BOTH JOBS IN THE OPERATOR'S TERMINAL VIEW, from the document the
         # publisher's own `status --observe` command writes, read by the TUI's
@@ -463,7 +481,7 @@ class TwoJobsAreSubmittedToOneServingManager(ServingCase):
         shown = {one["job_id"]: one for one in json.loads(said.getvalue())["jobs"]}
         self.assertEqual(set(shown), set(held.stages))
         states = sorted(stage["state"] for job in shown.values() for stage in job["stages"] if stage["kind"] == "implementation")
-        self.assertEqual(states, ["queued", "queued", "waiting"], shown)
+        self.assertEqual(states, ["queued", "waiting", "waiting"], shown)
 
 
 class AdmissionDrainServing(ServingCase):
@@ -883,22 +901,6 @@ class AddingOrRemovingASubscription(ServingCase):
         with mock.patch.object(bootstrap, "_identity_of", lambda *a, **k: {}):
             code = bootstrap.main(["--inputs", place, "--repository-source", self.SOURCE], stream=out, runner=self.git)
         return SimpleNamespace(check=check, checked=checked.getvalue(), code=code, said=out.getvalue())
-
-    def started(self):
-        """The real manager composition over the configuration as it is now."""
-        from baton_v12.job_manager import JobStore
-        from tests.tools.test_single_worker import Engine
-
-        jobs = JobStore.open(self.owned["job_store"], authority_uuid=self.owned["authority_uuid"], incarnation="manager-1",
-                             clock=job_manager._utc_clock())
-        self.addCleanup(jobs.close)
-        control = ControlStore.open(self.owned["control_store"], incarnation="manager-1", clock=job_manager._utc_clock())
-        self.addCleanup(control.close)
-        composed = stage_execution.operations_from(self.configuration(), jobs, control, engine_run=Engine(),
-            credential_provider=lambda provider, reference: "a-secret", clock=job_manager._utc_clock(),
-            checkout=self.checkout, checkpoint_profile=self.profile)
-        composed.close()
-        return jobs, control
 
     def certified(self, name):
         from baton_v12.worker_manager.offers import certified_profile

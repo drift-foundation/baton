@@ -2116,13 +2116,13 @@ class ExitsAreBuiltByTheOneFacility(unittest.TestCase):
     ALLOWED = {"src/baton_v12/exits.py"}
     REMAINING = {
         # module: exact site count (08I = F5a; F5b and the modules other Jobs held then route the rest)
+        # R144 (084 on 12.14.3): three modules 084 held (projection, creation_ports, job_command) and
+        # 084's own template_command and pool_apply `set_tier` site are routed.
+        "src/baton_v12/job_manager/cost_tier.py": 3,         # F5a (SITES.md): 12.14.3's `nomination_exits`, whose
+                                                             # commands are `worker_lock.leave`'s shell lines, not argv
         "src/baton_v12/job_manager/account_pause.py": 4,     # held by 08Q
         "src/baton_v12/job_manager/cancellation.py": 2,      # held by 08Q: `_exit` drops str() and fill
-        "src/baton_v12/job_manager/cost_tier.py": 5,         # held by 084, which 14.3 does not ship
-        "src/baton_v12/job_manager/projection.py": 4,        # held by 084, which 14.3 does not ship
-        "tools/creation_ports.py": 1,                        # held by 084, which 14.3 does not ship
-        "tools/job_command.py": 8,                           # held by 084, which 14.3 does not ship
-        "tools/job_observation.py": 3,                       # F5b: readers copying an exit for display
+        "tools/job_observation.py": 1,                       # F5b: readers copying an exit for display (R144: shown_exits only)
         "tools/manual_job.py": 1,                            # F5b
         "tools/pool.py": 3,                                  # F5b
         "tools/pool_apply.py": 8,                            # F5b
@@ -2483,6 +2483,9 @@ PINNED_COMMAND_TEXT = [
     ('FLAG', 'tools/pool_apply.py', '_add_worker', '49f4b555fac97642'),
     ('FLAG', 'tools/pool_apply.py', '_add_worker', '5d269cf5561cc9d7'),
     ('FLAG', 'tools/pool_apply.py', '_add_worker', '7437ba776f0051dc'),
+    # 084B1a, moved by 084T to the one spelling: `set_tier_argv` returns argv words; the scan reads its
+    # `--reported-identity=` + identity list element (the attached spelling any identity parses as) as a hand-built FLAG.
+    ('FLAG', 'src/baton_v12/job_manager/model_catalog.py', 'set_tier_argv', '2e61387684751ffe'),
     ('FLAG', 'tools/release.py', '_main_checks', '2a34db12692a901b'),
     ('FLAG', 'tools/release.py', '_worker_images', '6596d21f8d4c19c6'),
     ('FLAG', 'tools/release.py', 'record_evidence', 'd43e7d213df7d203'),
@@ -2510,13 +2513,11 @@ PINNED_COMMAND_TEXT = [
     ('LITERAL', 'src/baton_v12/job_manager/creation.py', '_own_work_changed', 'de47f9d972ba6900'),
     ('LITERAL', 'src/baton_v12/job_manager/creation.py', '_relabel_sentence', 'fb6bc02ae62c997c'),
     ('LITERAL', 'src/baton_v12/job_manager/creation.py', '_unrelated_after_reservation', 'e6d4755470b2b276'),
-    ('LITERAL', 'src/baton_v12/job_manager/store.py', 'JobStore._validate', '5e5a3f86ca61263e'),
     ('LITERAL', 'src/baton_v12/worker_manager/attempts.py', '_settled', '49034072eb2c8fb3'),
     ('LITERAL', 'src/baton_v12/worker_manager/integration_retirement.py', '_resolve_step', 'ddd79162edc84b57'),
     ('LITERAL', 'src/baton_v12/worker_manager/integration_retirement.py', 'remediation', '0510fd377a1aa91f'),
     ('LITERAL', 'src/baton_v12/worker_manager/provider_context.py', '', '7729b25359ed497f'),
     ('LITERAL', 'src/baton_v12/worker_manager/provider_context.py', '_verdict_attachments', '3536cb6e59045509'),
-    ('LITERAL', 'src/baton_v12/worker_manager/review_response.py', 'refuse', '9876c457bbf2d715'),
     ('LITERAL', 'tools/attempt_diagnostics.py', '', 'df38a0a31b36cb1e'),
     ('LITERAL', 'tools/broker_custody.py', 'custody_faults', 'd8f358e1a8910113'),
     ('LITERAL', 'tools/credential_broker.py', 'HttpRefresher.__call__', '3ca86ac9295ea2cc'),

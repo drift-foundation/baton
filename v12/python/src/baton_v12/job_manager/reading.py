@@ -119,11 +119,23 @@ def _read(job_store, *, authority_uuid, incarnation, clock, control_store, obser
             control = load_control(control, jobs, all_records=job_ids is None)
             if before is not None:
                 warm.bind(control, control_store, before)
-        observed = observation_factory(jobs, control) if observation_factory is not None else None
-        if observed is not None and getattr(observed, 'close', None) is not None:
-            stack.callback(observed.close)
-        operations = _Observing(control, observed) if observed is not None else _ReadOnly(control) if control is not None else Unobserved()
-        document = status(jobs, operations, observed_at=clock())
+        def reader(jobs, control):
+            observed = observation_factory(jobs, control) if observation_factory is not None else None
+            if observed is not None and getattr(observed, 'close', None) is not None:
+                stack.callback(observed.close)
+            return _Observing(control, observed) if observed is not None else _ReadOnly(control) if control is not None else Unobserved()
+        instant = clock()
+
+        def read(holders):
+            # 095: the first read uses the stores loaded above; a retry loads the holding Runs beside the selected
+            # ones (`projection.read_with_holders`), and the rest of this read uses those stores.
+            nonlocal jobs, control
+            if holders:
+                jobs = load_jobs(live_jobs, job_ids, holders)
+                control = load_control(live_control, jobs) if live_control is not None else None
+            return status(jobs, reader(jobs, control), observed_at=instant), jobs
+        from .projection import read_with_holders
+        document = read_with_holders(read, job_ids)
         if authority_store is None:
             return document
         authority = None

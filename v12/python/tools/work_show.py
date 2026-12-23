@@ -38,6 +38,7 @@ def _waiting(document, job_ids):
     holds the exact `account resume` command(s). Round 3: a wait is listed for
     a queued phase and for a held attempt of any phase (`attempt`: a recovery
     analysis, a judgment or an integration preparation on a paused account)."""
+    from tools import job_observation
     job_ids = [job_ids] if isinstance(job_ids, str) else list(job_ids)  # one Run or several
     if isinstance(document, Exception):
         # This view is also the recovery view: a status that cannot be derived never hides the rest of it.
@@ -49,8 +50,9 @@ def _waiting(document, job_ids):
             held = wait.get("attempt") if type(wait.get("attempt")) is dict else None
             if (stage.get("state") == "queued" or held) and wait.get("state") == "WAITING" and any(
                     one.get("kind") != "capacity" for one in wait.get("causes") or ()):
+                # 095: the reason status says (`job_observation.wait_reason`: a bound worker's wait in its own words).
                 found.append(dict(run=job.get("job_id"), phase=stage.get("kind"), stage_id=stage.get("stage_id"), state="WAITING",
-                                  reason=wait.get("reason"), detail=wait.get("detail"), causes=wait["causes"],
+                                  reason=job_observation.wait_reason(stage) or wait.get("reason"), detail=wait.get("detail"), causes=wait["causes"],
                                   fixes=wait.get("fixes") or [], **({"attempt": held} if held else {})))
     return found
 
@@ -75,6 +77,17 @@ def _verification(document, job_ids):
         return dict(state="UNKNOWN", reason=_unread(document))
     found = {job.get("job_id"): job.get("verification") for job in document.get("jobs", ())}
     return next((found[run] for run in job_ids if found.get(run)), None)
+
+
+def _resources(document, job_ids):
+    """099: [{run, phase, stage_id, caps}] of these Runs: the CPU and memory caps every attempt of each phase runs
+    with, frozen at the Job's admission (`job_observation.phase_caps`; null when the Run publishes no limits)."""
+    from tools import job_observation
+    if isinstance(document, Exception):
+        return [dict(state="UNKNOWN", reason=_unread(document))]
+    return [dict(run=job.get("job_id"), phase=stage.get("kind"), stage_id=stage.get("stage_id"),
+                 caps=job_observation.phase_caps(job, stage.get("kind")))
+            for job in document.get("jobs", ()) if job.get("job_id") in job_ids for stage in job.get("stages", ())]
 
 
 def _unread(failure):
@@ -132,6 +145,10 @@ def main(argv):
         # 08B: the Job's title and FULL current objective, for a Job created with its first Run too (no
         # capture): the one reading `work_views.job_text`, which the export and the TUI Details use.
         result["text"] = work_views.job_text(authority, jobs, work)
+        # 093 (PushCoin D57): the Job's archive visibility, the latest decision status reads (`job_archive.states`).
+        from baton_v12.job_manager import job_archive
+        held = job_archive.states(jobs).get(work) if jobs is not None else None
+        result["archive"] = dict(archived=bool(held and held["archived"]), recorded_at=held["recorded_at"] if held else None)
         # 05U round 4 (U3): the Runs that are current NOW, read from the Authority's own Run selection whether
         # or not a nomination exists. A selection that cannot be read is UNKNOWN below, never the nomination.
         try:
@@ -157,6 +174,7 @@ def main(argv):
             result["cost_tier"] = _tiers(document, admitted) if admitted else []
             result["runs"] = _headlines(document, admitted) if admitted else []
             result["verification"] = _verification(document, admitted) if admitted else None
+            result["resources"] = _resources(document, admitted) if admitted else []
     if unread is not None:
         result["waiting"] = _selection_unknown(args.instance, unread)
         # 081 (review r1): which Run is current is unknown, so its verification is too -- never null.

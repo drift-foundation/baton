@@ -19,7 +19,7 @@ and `attempt logs|diagnostics`. The second step (S6b) put every Job verb on
 `job VERB J`, where J is the Job's display ID (or full `<8 hex>-W<n>` ID) as
 the first operand: `job list|status|label|unlabel|labels|tag|untag|tags|discussion`,
 `job thread open|post`, `job prerequisite add|remove`, `job prerequisites|dependents`,
-`job record bind|read|cite|verify`, `job decisions|candidate|approve|reject|integrated|satisfied-elsewhere|close`,
+`job record bind|read|cite|verify`, `job decisions|candidate|rounds|approve|reject|integrated|satisfied-elsewhere|close`,
 `job create [--schedule]|revise|submit|schedule`, and the Run verbs that act on the Job's
 current Run: `job mark-done|cancel|cancel-status|take-manual-control|record-integration|decline-integration`.
 A Run UUID is never accepted where J goes; the refusal names the Job that owns
@@ -57,6 +57,22 @@ unchanged; this is spelling only. A runtime's `identity` reports
 runtime's own spelling, so a drain sent to an older runtime keeps its operand.
 Job archive/restore as described there is likewise target behavior until its
 slice ships; this page documents the commands installed today.
+
+094 (owner 2026-12-22): a Run's Details in the TUI read in plain words. Each
+phase has one head line (state, round N, elapsed time, worker provider and
+model@level); the selected phase then shows every round of its exchange in
+order: the implementer's time, cost and outcome with its whole report (the
+recap of its sealed result and the files its retained response lists), then
+the review's verdict with its whole findings (`findings.txt` of the verdict's
+retained `findings` output). Everything is wrapped and scrolls; nothing is cut.
+A report or findings file that is missing or unreadable is said with its path.
+`d` shows or hides every phase diagnostic exactly as before (attempt and
+verdict identities, times, log paths, lifecycle steps, model and token
+detail). `job rounds J [--run R] [--json]` prints the same story, read-only;
+`--json` is schema `baton.job-rounds/1`. Both read the recorded exchange of
+the one Run selected (`job_observation.run_rounds`); the status document
+carries none of it. The TUI over a status file (`--status`) cannot read it and
+says so.
 
 The TUI counter column, status/viewer summary and Job detail show the Run's
 progress as `phase/attempt/round`, for example `review/7/0`, `impl/2/1` or,
@@ -2102,31 +2118,18 @@ There is no default: a worker without either is refused with the same command
 and the missing flag as a template. Baton passes the level verbatim and does
 not check it against the catalog; the provider CLI decides which levels it
 accepts and its refusal is reported at start. A worker's tier follows the
-`model@level` it names. The release places: tier 1 Sonnet at any level, Sol
-and Terra at any of theirs, Opus at low or medium, Astra at low, medium or
-high; tier 2 Opus at high or xhigh, Astra at xhigh, Fable at low, medium or
-high; tier 3 Opus at max, Astra at max or ultra, Fable at xhigh or max. A
+`model@level` it names: the instance's tier map (`pool set-tier`) says which
+tier runs it, and the release places none (Job 084T). `pool models` lists
+Baton's recommended choices (Fable, recommended start high, and Opus; Astra
+and Sol), a recommendation only: any `model@level` may be mapped. A
 worker added before this rule without a level is NOT READY in `pool check`,
 which prints the commands that recompose it; nothing is stopped
-([Provider selection](PROVIDER-SELECTION.md#reasoning-level)). In an
-overlay, `MODEL@LEVEL` places that pair and a bare `MODEL` places the model at
-every level. Haiku and Luna are untiered unless an overlay places them. An
-untiered worker, or one whose model the catalog does not know, is never
-picked while the pool has a catalogued model to tier by: `pool check` prints
-the overlay entry that places it, and a pool whose implementation workers are
-catalogued but none tiered, or none at the start tier, is not ready
-to schedule (a Run there holds DECISION with the same fix). A phase in which
-no eligible worker runs a catalogued model still runs, and says so: status,
-the Job detail shows "untiered: tier selection not
-applied" (the TIER column: `untiered`) with the `pool check`, overlay and `pool refresh` steps that end it;
-later phases decide again and never fall to an untiered worker or tier 0.
-`run reassign-worker` and the reassignment a recovery names take only a
-worker the Run's tier can keep; while a re-tiering (a design tier, a new
-catalog version) is pending, that is a worker of the tier the next attempt moves to. Once the
-overlay places a formerly unknown model, the phase's next attempt is a fresh
-tier choice: the worker bound while nothing could be tiered does not keep the
-role by stickiness. Earlier untiered attempts stay visible beside the Run's
-tier (the attempts and phases in the Job detail).
+([Provider selection](PROVIDER-SELECTION.md#reasoning-level)). The tiers are those
+the frozen tier map names; the catalog's tier placements are no longer read, and
+the catalog keeps model identity, vendor, family and level evidence as hints that
+gate no tier-map entry (Job 084T). Untiered and unknown workers no longer exist:
+with no binding set for the Run's tier it holds DECISION naming `pool set-tier`
+and `pool add-worker`.
 
 A `--tier` on `job create`, `job revise` or `job replace-run` is recorded
 against the instance's current catalog. After an overlay edit run `pool
@@ -2167,10 +2170,13 @@ own task document and record), appends it to `install-inputs.json`, runs
 repeat. The first worker of an instance also names `--images`, `--network`,
 `--workspace-group` and `--verification`; later workers inherit them. Each
 worker is applied on its own: no role is required of a pool (owner
-2026-12-15), and `pool check --instance` reports a role no worker serves; a
-Run owing that stage is refused when it is scheduled (`job schedule`, `job
-create --schedule`), naming it; a parked `job create` needs no worker (owner
-ruling, 015 cutover). A
+2026-12-15). A worker's role restricts nothing (owner 2026-12-22): any worker
+serves any stage, never reviewing its own work, so a Run is refused when it is
+scheduled (`job schedule`, `job create --schedule`) only when no set of
+workers can run every stage, naming the stage and the fix; a parked `job
+create` needs no worker (owner ruling, 015 cutover). `pool check --instance`
+still reports a missing `implementation` or `review` role as NOT READY; that
+check is not yet role-free. A
 serving instance refuses, naming `instance stop`; the same
 `--request-id` replays. `--worker DOC` adds a document composed by hand with
 `pool compose-worker` (name `--credential-sources
@@ -2191,9 +2197,10 @@ share one name and one digest.
 
 **Remove.** `pool remove-worker <worker-id> --instance "$INSTANCE/instance.json"
 --request-id <new-uuid>` drops the worker from `install-inputs.json` and applies
-it the same way; a role left without a worker is reported by `pool check
---instance`, and a Run owing that stage is refused when it is scheduled, naming
-it (owner ruling, 015 cutover). To stop new Runs reaching it first, `pool close-worker
+it the same way; `pool check --instance` still reports a role left without a
+worker (not yet role-free, see above), and a Run is refused when it is scheduled
+only when no set of the remaining workers can run every stage (owner rulings,
+015 cutover and 2026-12-22). To stop new Runs reaching it first, `pool close-worker
 <worker-id> --instance … --request-id … --reason …`. W02X: only LIVE Runs
 pin a worker. A Run that is done, closed or declined (as its Run store records
 it) keeps its binding and history, still naming the removed worker as its

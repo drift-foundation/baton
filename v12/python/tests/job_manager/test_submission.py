@@ -188,6 +188,27 @@ class Idempotence(JobManagerCase):
         self.assertIsNone(store.operation_record("submission.record:sub-1"))
 
 
+class TeamStageKeys(JobManagerCase):
+    """084S (review r6 C-b): a submission keyed by a team template's own stage keys is recorded under them, and the
+    Job's stages read back through the frozen records it carried (`stage_roles.job_stages`), not the closed list."""
+
+    def test_a_team_keyed_submission_is_recorded_and_read_through_its_records(self):
+        from baton_v12.job_manager import stage_roles
+        from tests.job_manager.test_documents import team_stages
+        store = self.store()
+        recorded = submit(store, submission(jobs=[job("job-a", stages=team_stages())]))
+        self.assertEqual(recorded["stages"], ["job-a/draft", "job-a/check"])
+        self.assertEqual([(row["kind"], json.loads(row["depends_on"])) for row in stage_rows(store)],
+                         [("draft", []), ("check", [{"job_id": "job-a", "kind": "draft"}])])
+        stages = stage_roles.job_stages(store, "job-a")
+        self.assertEqual([(one["key"], one["role"], one["kind"]) for one in stages],
+                         [("draft", "writer", "produce"), ("check", "editor", "review")])
+        self.assertEqual(stage_roles.pair(stages, stages[1])["key"], "draft")
+        self.assertEqual(stage_roles.delivery_review(stages)["key"], "check")
+        # The same intent replays.
+        self.assertEqual(submit(store, submission(jobs=[job("job-a", stages=team_stages())]))["recorded_at"], NOW)
+
+
 class Persistence(JobManagerCase):
 
     def test_a_second_incarnation_reads_the_same_submission(self):

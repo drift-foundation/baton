@@ -102,7 +102,13 @@ def check_authority(value, *, what):
 # constraint was the only thing that moved.
 # Seventeen indexes committed operations by kind and Job. It is the first
 # format reached by an explicit converter rather than by migrating on open.
-SCHEMA_VERSION = 19
+# Twenty (Job 084L, DESIGN SCH-1c storage, owner 2026-12-21): A POOL WORKER
+# RECORDS NO LANE. A stage worker's `pool_workers` row names neither a lane nor
+# eligible kinds and serves every template stage, each allocation in the lane its
+# stage's kind selects; a lane-bearing row every template stage of its lane.
+# An allocation keeps its own lane and refers to its worker without one. There is
+# no converter from 19: the upgrade is `job export` / `job load` (DEP-3a).
+SCHEMA_VERSION = 20
 
 # W197661 review 2026-09-18T02-59-56Z [R2]: `deferrals` was in `SCHEMA` and in
 # the migration and NOT here, and `JobStore`'s required-table validation reads
@@ -344,15 +350,18 @@ CREATE TABLE pool_generations (
 CREATE TABLE pool_workers (
   generation INTEGER NOT NULL REFERENCES pool_generations(generation),
   worker_id TEXT NOT NULL,
-  lane TEXT NOT NULL CHECK (lane IN ('implementation', 'publication', 'review')),
+  -- Schema 20: NULL for a stage worker, which serves every template stage; a
+  -- lane-bearing entry names its lane and the stage keys it serves together.
+  lane TEXT CHECK (lane IN ('implementation', 'publication', 'review')),
   participant TEXT NOT NULL,
   canonical_principal TEXT NOT NULL,
   profile_name TEXT NOT NULL,
   profile_digest TEXT NOT NULL,
-  eligible_kinds TEXT NOT NULL,
+  eligible_kinds TEXT,
+  CHECK ((lane IS NULL) = (eligible_kinds IS NULL)),
   PRIMARY KEY (generation, worker_id),
   UNIQUE (generation, participant),
-  UNIQUE (generation, worker_id, lane, participant, canonical_principal)
+  UNIQUE (generation, worker_id, participant, canonical_principal)
 );
 
 CREATE TABLE stage_allocations (
@@ -374,8 +383,10 @@ CREATE TABLE stage_allocations (
   released_at TEXT,
   release_reason TEXT,
   FOREIGN KEY (stage_id, episode) REFERENCES episodes(stage_id, episode),
-  FOREIGN KEY (generation, worker_id, lane, participant, canonical_principal)
-    REFERENCES pool_workers(generation, worker_id, lane, participant,
+  -- Schema 20: the allocation's own lane is its stage's; its worker is named
+  -- without one, so one worker can hold a producer and later a review allocation.
+  FOREIGN KEY (generation, worker_id, participant, canonical_principal)
+    REFERENCES pool_workers(generation, worker_id, participant,
                             canonical_principal),
   CHECK ((allocation_state = 'reserved' AND recovery_required_at IS NULL
           AND released_at IS NULL AND release_reason IS NULL)
@@ -901,9 +912,9 @@ GENERATION_COLUMNS = {
 
 POOL_WORKER_COLUMNS = {
     "generation": Column("count"), "worker_id": Column("identity"),
-    "lane": Column("text"), "participant": Column("text"),
+    "lane": Column("text", nullable=True), "participant": Column("text"),
     "canonical_principal": Column("text"), "profile_name": Column("text"),
-    "profile_digest": Column("text"), "eligible_kinds": Column("json"),
+    "profile_digest": Column("text"), "eligible_kinds": Column("json", nullable=True),
 }
 
 ALLOCATION_COLUMNS = {

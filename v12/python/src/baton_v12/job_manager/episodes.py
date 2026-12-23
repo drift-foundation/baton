@@ -39,7 +39,7 @@ from ..records import read_rows
 from ..contracts import ContractRefusal, digest
 from ..contracts.errors import name_value
 from ..worker_manager import boundaries
-from . import documents, schema
+from . import documents, schema, stage_roles
 from .store import job_signature
 
 __all__ = ["CORRECT_KIND", "CORRECTION_DISPOSITION", "EXCLUSION_ENDING",
@@ -473,7 +473,7 @@ def correction_operation_id(job_id, checkpoint_id):
     return f"{CORRECT_KIND}:{job_id}:{checkpoint_id}"
 
 
-def _stored_pair(store, job_id, *, design=False):
+def _stored_pair(store, job_id, *, design=False, attempt_id=None):
     """This Job's two stages, READ FROM THIS STORE rather than accepted.
 
     REVIEW [P0]: the act used to take two stage documents and read `stage_id`,
@@ -483,26 +483,34 @@ def _stored_pair(store, job_id, *, design=False):
     transaction then ended and reopened exactly the stage ids it had been
     handed. A caller cannot cross-wire what it does not choose, so it names the
     JOB and this reads the pair.
+
+    084C2: ATTEMPT_ID, when given, names a review attempt (a rejecting verdict's): the pair is the one whose frozen
+    review ran it in one of its episodes, whatever the template's keys and however many review pairs it has. An
+    attempt no review episode of this Job ran selects the pair as below.
     """
-    from . import submission
+    from . import submission, stage_roles
     boundaries.identity(job_id, "a Job identity")
     from . import design_approval
     rows = submission.stages_of(store, job_id)
-    explicit = any(s["kind"] == "design" for s in rows)
-    state = design_approval.continuation(store, job_id) if explicit else None
-    mapping = {"design": "implementation", "design-review": "review"} if explicit and (design or state is None or state['opened'] is None) else {"implementation": "implementation", "review": "review"}
-    found = {}
-    for row in rows:
-        if row["kind"] in mapping:
-            row = dict(row, kind=mapping[row["kind"]])
-            if row["kind"] in found:
-                raise ContractRefusal(
-                    "integrity", "schema",
-                    f"Job {name_value(job_id)} carries two {row['kind']} "
-                    f"stages; a correction round advances one of each")
-            found[row["kind"]] = row
-    missing = [kind for kind in ("implementation", "review")
-               if kind not in found]
+    # 084A2: THE PAIR COMES FROM THE FROZEN STAGE LOOKUP, never a kind-name mapping. A Job whose owner approval
+    # follows a review other than its delivery review (design-code/2's design review) corrects that review's pair
+    # until the approval opens its continuation; every other Job corrects its delivery review's pair.
+    stages = stage_roles.job_stages(store, job_id)
+    approving = stage_roles.approval_review(stages)
+    state = design_approval.continuation(store, job_id) if approving is not None else None
+    review = (approving if approving is not None and (design or state is None or state['opened'] is None)
+              else stage_roles.delivery_review(stages))
+    by_key = {row["kind"]: row for row in rows}
+    if attempt_id is not None:
+        review = next((one for one in stages if stage_roles.is_review(one) and one["key"] in by_key and any(
+            held["attempt_id"] == attempt_id for held in episodes_of(store, by_key[one["key"]]["stage_id"]))), review)
+    producer = stage_roles.delivering(stages) if review is None else stage_roles.pair(stages, review)
+    # A stage the frozen graph names and the store does not yet hold (a creation reserved, not yet submitted) is
+    # missing, like one the graph lacks.
+    found = {slot: dict(by_key[stage["key"]], kind=slot)
+             for slot, stage in zip(stage_roles.PAIR_SLOTS, (producer, review))
+             if stage is not None and stage["key"] in by_key}
+    missing = [slot for slot in stage_roles.PAIR_SLOTS if slot not in found]
     if missing:
         raise ContractRefusal(
             "refused", "precondition",
@@ -709,7 +717,7 @@ def advance_correction(store, custody, *, job_id, line_id, checkpoint_id,
     _unheld(store, second, "review")
 
     rounds = {}
-    for kind, episode in (("implementation", first), ("review", second)):
+    for kind, episode in zip(stage_roles.PAIR_SLOTS, (first, second)):
         number = episode["episode"] + 1
         offer_id, attempt_id = identities(store.authority_uuid,
                                           stages[kind]["stage_id"], number)
@@ -750,7 +758,7 @@ def advance_correction(store, custody, *, job_id, line_id, checkpoint_id,
         # stage has passed every check, and the refusals below are ORDINARY
         # rather than durable, so a guard that fires after a partial write
         # still unwinds the savepoint instead of sealing it.
-        for kind in ("implementation", "review"):
+        for kind in stage_roles.PAIR_SLOTS:
             round = rounds[kind]
             live = episode_of(store, round["stage_id"],
                               round["ended_episode"])
@@ -765,7 +773,7 @@ def advance_correction(store, custody, *, job_id, line_id, checkpoint_id,
             # the one that decides -- a reservation committed between them
             # would otherwise survive while both successors opened.
             _unheld(store, live, kind)
-        for kind in ("implementation", "review"):
+        for kind in stage_roles.PAIR_SLOTS:
             round = rounds[kind]
             # THE ENDING IS STILL GUARDED BY ITS OWN LIVENESS, in the same
             # statement that performs it. The checks above ran under this
@@ -800,7 +808,7 @@ def advance_correction(store, custody, *, job_id, line_id, checkpoint_id,
             checkpoint_id=checkpoint_id, verdict_id=proved["verdict_id"],
             corrected_at=now,
             ended={kind: rounds[kind]["ended_episode"]
-                   for kind in ("implementation", "review")},
+                   for kind in stage_roles.PAIR_SLOTS},
             implementation=opened["implementation"], review=opened["review"])
 
     return store.transact(operation_id, CORRECT_KIND, signature, act)

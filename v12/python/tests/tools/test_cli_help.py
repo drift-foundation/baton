@@ -1089,8 +1089,8 @@ class TheInstallGuideBuildsTheTeamImage(unittest.TestCase):
         self.assertIn("A second instance on the same machine, run by the same user, reuses that existing broker: "
                       "never recreate it, move it or copy it.", flat)
         self.assertIn("The broker holds provider accounts and their logins only, and it is shared: instances that share "
-                      "an account share its usage limits and credits, while models, reasoning levels, workers and cost "
-                      "tiers (the instance's `config/model-catalog.json` overlay) are set per instance.", flat)
+                      "an account share its usage limits and credits, while models, reasoning levels, workers and the "
+                      "tier map (`pool set-tier`, below) are set per instance.", flat)
 
     def test_the_stack_guide_points_at_the_one_set_of_instructions(self):
         stack = (V12 / "docs" / "STACK.md").read_text()

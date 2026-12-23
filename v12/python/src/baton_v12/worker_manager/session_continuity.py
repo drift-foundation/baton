@@ -52,6 +52,7 @@ import re
 from ..contracts import ContractRefusal, digest
 from .store import manager_signature
 from . import attempt_logs, model_attribution
+from ..job_manager import stage_roles
 
 DOCUMENT = "provider-resume.json"
 SCHEMA = "baton.provider-resume/1"
@@ -83,7 +84,9 @@ DISCARDED = "resume discarded: "
 # A resume whose worker (or container) died inside the resumed turn. Stopgap
 # until Job 05T reconciles such an attempt itself.
 INTERRUPTED = "interrupted by restart"
-ROLES = ("implementation", "design")
+# 084C3: WHICH ATTEMPTS RESUME is answered by `resumes` from the attempt's lane. `ROLES` names the producer lanes only
+# for `tools/stage_execution.py`'s reader until it moves to `resumes` (084D1).
+ROLES = tuple(key for key, stage in stage_roles.KEYED.items() if stage_roles.is_producer(stage))
 KINDS = ("turn", "probe", "fresh", "repair", "catchup")
 STATES = ("measured", "incomplete", "unavailable")
 MAX_INVOCATIONS = 8
@@ -94,6 +97,16 @@ CLAUDE_TOKENS = ("input_tokens", "output_tokens", "cache_creation_input_tokens",
 CODEX_TOKENS = ("input_tokens", "cached_input_tokens", "output_tokens",
                 "reasoning_output_tokens")
 TOKENS = tuple(dict.fromkeys(CLAUDE_TOKENS + CODEX_TOKENS))
+
+
+def resumes(lane):
+    """Whether an attempt in LANE may resume its provider session: a producer's (084C3).
+
+    LANE is the worker lane the attempt ran in (its launch role, `model_attribution.select`'s phase), which is derived
+    from the stage's FROZEN KIND (DESIGN "Execution"; the lanes stay the internal lanes, 084B2a) -- never the stage's
+    key, which a team names freely. Each lane is spelled as the built-in stage of its kind, so the frozen stage lookup's
+    record for it answers that kind. A review lane, or an operation that is no template stage, is always fresh."""
+    return stage_roles.is_producer(stage_roles.key_stage(lane))
 
 
 def _id(kind, attempt):
@@ -203,7 +216,7 @@ def _composed(selected, attempt, decision, invocations, settled, complete):
     delivery = selected["delivery"]
     phase = selected["phase"]
     requested = decision["session_id"] if decision is not None and decision["mode"] == "resume" else None
-    if phase not in ROLES:
+    if not resumes(phase):
         outcome, reason = "fresh", "a " + str(phase) + " is always fresh"
     elif decision is None:
         outcome, reason = "fresh", "no resume decision (started before Job 05K or under a provider context)"
@@ -258,7 +271,7 @@ def _composed(selected, attempt, decision, invocations, settled, complete):
         session = next((one["session_id"] for one in reversed(invocations)
                         if one["kind"] in ("turn", "fresh", "repair") and one["completed"] and one["ok"]
                         and one["session_id"] is not None), None)
-    ledger_state = None if complete and (settled is not None or phase not in ROLES or decision is None
+    ledger_state = None if complete and (settled is not None or not resumes(phase) or decision is None
                                          or decision["mode"] != "resume") else "incomplete"
     return {"schema": RECORD_SCHEMA, "attempt_id": attempt,
             "job_id": delivery["home_identity"]["job_id"], "phase": phase,
@@ -335,8 +348,8 @@ def decide(control, *, delivery, phase, names, home_root=None, excluded=(), froz
     held = _read(control, DECISION_KIND, attempt)
     if held is not None:
         return held
-    if phase not in ROLES:
-        raise ContractRefusal("refused", "precondition", "only implementation and design attempts resume; a review is always fresh")
+    if not resumes(phase):
+        raise ContractRefusal("refused", "precondition", "only a producer's attempts resume; a review is always fresh")
     worker = delivery["home_identity"]["worker_id"]
     provider = delivery["contract"]["selection"]["provider"]
     document = dict.fromkeys(MEMBERS)
@@ -806,7 +819,7 @@ def label_of(control, attempt):
         return label
     decision = decision_of(control, attempt)
     selected = model_attribution.selection_of(control, attempt)
-    if decision is None and (selected is None or selected["phase"] in ROLES):
+    if decision is None and (selected is None or resumes(selected["phase"])):
         return None
     base = {"attempt_id": attempt, "phase": selected["phase"] if selected is not None else None,
             "worker_id": selected["delivery"]["home_identity"]["worker_id"] if selected is not None else None,

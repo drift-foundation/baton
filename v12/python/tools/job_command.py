@@ -28,6 +28,7 @@ import shlex
 import sys
 import uuid
 
+from baton_v12 import exits
 from tools import cli_renames, command_errors, item_selector
 
 # Operands a composition supplies itself; hidden from the new leaf's help.
@@ -113,8 +114,8 @@ def _run(row, rest):
         if any(word == flag or word.startswith(flag + "=") for word in rest):
             _refuse("`" + said + "` takes the Job as its first operand (J), not " + flag + ": use `" + said + " J ...`"
                     + ("; a Run identity is never a Job identity" if flag == "--job" else ""))
-    if row.handler.startswith("tools.job_finish:"):
-        # 059: these take only J; the instance defaults to the command's own.
+    if row.handler.startswith(("tools.job_finish:", "tools.job_rounds:")):
+        # 059: these take only J; the instance defaults to the command's own (094: and `job rounds`).
         from tools import job_finish
         rest = job_finish.with_own_instance(rest)
     if row.slot == "work?" and (not rest or rest[0].startswith("-")):
@@ -228,12 +229,11 @@ def required_template(said, again, place):
         + ("This instance's workers serve " + ", ".join(names) if names else "No template is served by every role of "
            "this instance's workers yet: `pool add-worker` composes (or rebuilds) a worker for the template it "
            "names") + "; nothing was created or scheduled")
-    refused.exits = [_exit("Template " + name, again(["--template", name])[0], "the same command on " + name)
-                     for name in names]
     if not names:
         argv, fill = again(["--template", "<template>"])
-        refused.exits = [_exit("Template", argv, "the same command naming a template", fill)]
-    return refused
+        return exits.attach(refused, [_exit("Template", argv, "the same command naming a template", fill)])
+    return exits.attach(refused, [_exit("Template " + name, again(["--template", name])[0], "the same command on " + name)
+                                  for name in names])
 
 
 def _last(words, flag):
@@ -291,13 +291,11 @@ def cited_job(authority, pin, words, flag, *, selector):
     except ContractRefusal as refusal:
         refused = command_errors.CommandRefusal(flag + " " + reference + " names no Job of this instance (" + refusal.message
                                                 + "); nothing was closed")
-        refused.exits = [listing, retry]
-        raise refused from None
+        raise exits.attach(refused, [listing, retry]) from None
     if cited == pin.work_id:
         refused = command_errors.CommandRefusal(flag + " " + reference + " is Job " + cited + ", the Job being closed; a "
                                                 "satisfied-elsewhere citation names the other Job that delivered it; nothing was closed")
-        refused.exits = [listing, retry]
-        raise refused
+        raise exits.attach(refused, [listing, retry])
     return _replaced(words, flag, cited)
 
 
@@ -306,13 +304,10 @@ def _selector_refusals():
     """J resolution and the pin check refuse like any other usage refusal (exit 2), keeping the commands
     the refusal carries as data (07W: e.g. the cleanup guard's `run settle-attempt`)."""
     from baton_v12.contracts import ContractRefusal
-    from baton_v12.worker_manager.integration_retirement import _exits_of
     try:
         yield
     except ContractRefusal as refusal:
-        refused = command_errors.CommandRefusal(refusal.message)
-        refused.exits = _exits_of(refusal)
-        raise refused from None
+        raise command_errors.relayed(refusal, refusal.message) from None
 
 
 @contextlib.contextmanager
@@ -458,9 +453,8 @@ def _host_run_refusal(pin, hosts, verb, selector, *, others=(), authority=None):
         refusal = command_errors.CommandRefusal(
             said + "Job " + job + " is already closed (" + str(work.get("outcome")) + "); archive it with "
             + step("archive", job=job, instance=selector["path"]) + ", which ends its open host Run")
-        refusal.exits = [_exit("Archive", command_errors.installed_argv(["job", "archive", job, *instance]),
-                               "archive the closed Job, which ends its open host Run")]
-        raise refusal
+        raise exits.attach(refusal, [_exit("Archive", command_errors.installed_argv(["job", "archive", job, *instance]),
+                                           "archive the closed Job, which ends its open host Run")])
     end = ["job", "end-host-run", job, *instance]
     close = ["job", "close", job, *instance, "--participant", "OWNER", "--request-id", "NEW-UUID",
              "--outcome", "satisfying", "--evidence", "COMMIT", "--rationale", "TEXT"]
@@ -470,11 +464,10 @@ def _host_run_refusal(pin, hosts, verb, selector, *, others=(), authority=None):
         + "`. Close the Job in one command instead, which finishes any open host phase (superseded), ends this host Run and "
         "closes the Job: `" + host_close_step(job, selector["path"]) + "` (a fix delivered on main), or with another `--outcome`"
         + (_run_choices(pin, verb, others) if others else ""))
-    refusal.exits = [_exit("End", command_errors.installed_argv(end),
-                           "end every open host Run of the Job and keep the Job open (reopen later with job open-host-run)"),
-                     _exit("Close", command_errors.installed_argv(close), "or close the Job with the commit that delivered it",
-                           ["OWNER", "NEW-UUID", "COMMIT", "TEXT"])]
-    raise refusal
+    raise exits.attach(refusal, [_exit("End", command_errors.installed_argv(end),
+                                       "end every open host Run of the Job and keep the Job open (reopen later with job open-host-run)"),
+                                 _exit("Close", command_errors.installed_argv(close), "or close the Job with the commit that delivered it",
+                                       ["OWNER", "NEW-UUID", "COMMIT", "TEXT"])])
 
 
 def run_main(argv):
@@ -694,6 +687,9 @@ def _close_options(parser):
                         help="delivery evidence (default kind: a full main commit hash): closes a host-fixed Job, or a "
                              "satisfied-elsewhere one, with no Baton candidate; --outcome satisfying --evidence on a host Job "
                              "is recorded as satisfied-elsewhere (no Baton candidate)")
+    parser.add_argument("--integration-run", default=None, metavar="R",
+                        help="093: close satisfying on Run R's recorded integration (job record-integration), its receipt "
+                             "the acceptance; what job finish does for an integrated Job")
     parser.add_argument("--evidence-kind", default="main-commit", choices=_evidence_kinds(),
                         help="the kind of --evidence (as `job satisfied-elsewhere`); work takes a Job ID, display (04J) or full")
 
@@ -781,14 +777,13 @@ def refuse_unfinished(pin, place, unfinished, act):
     I141: a cancelled Run whose cleanup is outstanding refuses with that reason first (`require_cleaned`)."""
     require_cleaned(place, [run_ for run_, _live in unfinished])
     job = pin.display_id or pin.work_id
-    exits = unfinished_exits(pin, place, unfinished)
+    ways = unfinished_exits(pin, place, unfinished)
     refusal = command_errors.CommandRefusal(
         "Job " + job + " cannot be " + act + " while a Run is not terminal: "
         + "; ".join("Run " + run_ + (" is live" if live else " is not live and has no final disposition") for run_, live in unfinished)
-        + ". Every Run must be terminal first: " + "; ".join("`" + shlex.join(one["command"]) + "`" for one in exits)
+        + ". Every Run must be terminal first: " + "; ".join("`" + shlex.join(one["command"]) + "`" for one in ways)
         + "; then rerun; nothing was done")
-    refusal.exits = exits
-    raise refusal
+    raise exits.attach(refusal, ways)
 
 
 def _close_grant_refusal(job, args, authority, scope, place, retry=None, tail="nothing was closed"):
@@ -800,7 +795,7 @@ def _close_grant_refusal(job, args, authority, scope, place, retry=None, tail="n
     def own(owner):
         words = ["job", "close", job, "--instance", place, "--participant", owner, "--request-id", args.operation_id,
                  "--outcome", args.outcome, "--rationale", args.rationale]
-        for name in ("proposal", "expect_candidate_digest", "root", "expect_assignment", "evidence"):
+        for name in ("proposal", "expect_candidate_digest", "root", "expect_assignment", "evidence", "integration_run"):
             if getattr(args, name) is not None:
                 words += ["--" + name.replace("_", "-"), getattr(args, name)]
         return words + (["--evidence-kind", args.evidence_kind] if args.evidence is not None else [])
@@ -809,7 +804,7 @@ def _close_grant_refusal(job, args, authority, scope, place, retry=None, tail="n
                                   + job + "'s scope", retry=retry or own, tail=tail)
 
 
-def _job_closure_refusal(pin, args, authority, runs=None, refused=None):
+def _job_closure_refusal(pin, args, authority, runs=None, refused=None, selector=None):
     """The Job closure's own operand checks, made before any Run is closed, so
     a request the Job closure would refuse never leaves an ended Run under an
     open Job. The Job closure re-checks all of them when it runs."""
@@ -818,7 +813,24 @@ def _job_closure_refusal(pin, args, authority, runs=None, refused=None):
     job = pin.display_id or pin.work_id
     runs = runs or dict(stage=[], host=[])
     place = args.instance
-    if args.evidence is not None:
+    if args.integration_run is not None:
+        # 093: a Run's recorded integration is the whole acceptance of a satisfying closure.
+        fault = disposition_command.integration_run_fault(args.outcome, ["--" + name.replace("_", "-") for name in (
+            "proposal", "expect_candidate_digest", "root", "evidence") if getattr(args, name) is not None])
+        if fault is not None:
+            return fault
+        if args.integration_run not in runs["stage"]:
+            return "Run " + args.integration_run + " is not a scheduled Run of Job " + job
+        if selector is not None:
+            # Review r2 EDGE: the receipt is checked before any host Run is ended (`disposition close` re-checks it).
+            from baton_v12.job_manager import JobStore
+            from tools.job_manager import _utc_clock
+            with JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
+                                        incarnation="job-close-reader", clock=_utc_clock()) as jobs:
+                if disposition_command.run_acceptance(jobs, pin.work_id, args.integration_run)[0] is None:
+                    return ("Run " + args.integration_run + " of Job " + job + " has no recorded integration "
+                            "(`job record-integration`)")
+    elif args.evidence is not None:
         # 057: delivery evidence reuses the satisfied-elsewhere model (typed
         # owner citation, no review or integration receipt).
         named = ["--" + name.replace("_", "-") for name in ("proposal", "expect_candidate_digest", "root") if getattr(args, name) is not None]
@@ -856,7 +868,7 @@ def _job_closure_refusal(pin, args, authority, runs=None, refused=None):
     if disposition_command.ACCEPTANCE_MARKER in args.rationale:
         return "a rationale may not contain " + repr(disposition_command.ACCEPTANCE_MARKER) + "; the Job closure composes that line"
     named = [name for name in ("proposal", "expect_candidate_digest", "root") if getattr(args, name) is not None]
-    if args.evidence is None and args.outcome == disposition_command.SATISFYING and len(named) != 3:
+    if args.evidence is None and args.integration_run is None and args.outcome == disposition_command.SATISFYING and len(named) != 3:
         return "a satisfying closure names the candidate it accepts: --proposal, --expect-candidate-digest and --root are required"
     if args.outcome != disposition_command.SATISFYING and named:
         return ("a " + repr(args.outcome) + " closure does not take " + ", ".join("--" + one.replace("_", "-") for one in named))
@@ -892,7 +904,7 @@ def close(pin, rest, *, authority, selector, clock=None, refused=None):
     args = parser.parse_args(rest)
     job = pin.display_id or pin.work_id
     runs = runs_of(pin, selector, clock=clock)
-    said = _job_closure_refusal(pin, args, authority, runs, refused)
+    said = _job_closure_refusal(pin, args, authority, runs, refused, selector=selector)
     if said is not None:
         _refuse(said + "; nothing was closed")
     # 057: --evidence records the satisfied-elsewhere citation (a host fix has no Baton candidate).
@@ -939,6 +951,8 @@ def close(pin, rest, *, authority, selector, clock=None, refused=None):
     for name in ("proposal", "expect_candidate_digest", "root", "expect_assignment"):
         if getattr(args, name) is not None:
             argv += ["--" + name.replace("_", "-"), getattr(args, name)]
+    if args.integration_run is not None:
+        argv += ["--integration-run", args.integration_run, "--job-store", selector["job_store"]]
     item_selector.recheck(authority, pin)
     out = io.StringIO()
     with contextlib.redirect_stdout(out):

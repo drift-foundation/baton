@@ -568,11 +568,21 @@ def stages_of(store, job_id):
             for record in read_rows(store._connection, 'stages', equal=(('job_id', job_id),), order=('ordinal',)).fetchall()]
 
 
+def _submitted_entry(store, job_id):
+    """The Job's own entry in the submission document it was admitted in, or `None`."""
+    job = job_of(store, job_id)
+    row = None if job is None else read_rows(store._connection, 'submissions', columns=('document',), equal=(('submission_id', job['submission_id']),)).fetchone()
+    return None if row is None else next((j for j in json.loads(row["document"]).get("jobs", []) if j["job_id"] == job_id), None)
+
+
+def submitted_stages(store, job_id):
+    """The Job's stages exactly as submitted (dependencies and, 084A2, frozen records included), in order."""
+    entry = _submitted_entry(store, job_id)
+    return [] if entry is None else list(entry["stages"])
+
+
 def _stage_record(store, record):
     stage = boundaries.row(record, "a persisted stage", schema.STAGE_COLUMNS)
-    job = job_of(store, stage["job_id"])
-    row = None if job is None else read_rows(store._connection, 'submissions', columns=('document',), equal=(('submission_id', job['submission_id']),)).fetchone()
-    document = json.loads(row["document"])
-    original = next((s for j in document.get("jobs", []) if j["job_id"] == stage["job_id"] for s in j["stages"] if s["kind"] == stage["kind"]), {})
+    original = next((s for s in submitted_stages(store, stage["job_id"]) if s["kind"] == stage["kind"]), {})
     from .profile_choices import own
     return dict(stage, **own(original))

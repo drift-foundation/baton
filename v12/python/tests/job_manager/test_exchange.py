@@ -652,6 +652,26 @@ class ACHECKPOINTPROFILESOwnRefusalDoesNotEndTheLoop(ExchangeCase):
         held = (self.state().get("deferral") or [])[0]
         self.assertEqual(held["code"], "capability")
 
+    def test_a_refused_conclude_publishes_its_exits_as_data_once(self):
+        """09A review r1 item 4: a refused conclude's exits (a line over its
+        ceiling names cancel and replace) reach the projected deferral and the
+        status reader, journalled once; a repeat tick writes nothing new."""
+        from baton_v12 import exits
+        from baton_v12.contracts import ContractRefusal
+        from tools import job_observation
+
+        self.answered()
+        carried = [exits.exit("cancel", ["baton-v12-stack", "job", "cancel", "<job>"], "cancel it", ["<job>"])]
+        self.acts.endings[STAGE] = exits.attach(ContractRefusal("integrity", "limit", "over the ceiling"), carried)
+        sweep(self.jobs, self.acts, now=SOON)
+        held = (self.state().get("deferral") or [])[0]
+        self.assertEqual((held["act"], held["exits"]), ("conclude", carried))
+        operation = held["operation_id"]
+        sweep(self.jobs, self.acts, now=SOON)
+        self.assertEqual((self.state().get("deferral") or [])[0]["operation_id"], operation)
+        stage = dict(self.state(), attempt_id=held["attempt_id"])
+        self.assertEqual([one["label"] for one in job_observation.refresh_exits(stage)], ["cancel"])
+
 
 class AnIntegrationStageOwesConcludeAndNeverDispatch(ExchangeCase):
     """W126558: what the sweep asks for, which is the point of the state.

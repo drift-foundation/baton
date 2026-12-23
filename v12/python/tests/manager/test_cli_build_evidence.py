@@ -78,7 +78,8 @@ class TheRetainedCapturesAreWhatTheyClaim(unittest.TestCase):
         # Baton's own catalog lists it for neither, so no release tier places it; 06D: it is passed, never refused.
         for model in held:
             self.assertNotIn("persistent", model_catalog.capability("codex", model)["values"])
-        self.assertIsNone(model_catalog.tier_of("gpt-6.3-astra", level="persistent", provider="codex"))
+        # 084T: and no release tier places any pair at all (the instance's tier map names each tier's model@level).
+        self.assertFalse([one for one in model_catalog.load()["models"] if "tier" in one])
         # The decided rule (owner 2026-12-18, 06D) is stated as a rule, with no default level.
         self.assertIn("Every provider worker names both its model and its reasoning level", said)
         self.assertIn("Baton passes any of them, and no release tier places `persistent`", said)
@@ -172,7 +173,7 @@ class Claude21351Help(unittest.TestCase):
 
 
 class TheCatalogCoversTheOwnersPairs(unittest.TestCase):
-    """Levels only (item 4). Tiers are the catalog's and the owner's overlay's, not this Job's."""
+    """Levels only (item 4). Tiers are the owner's tier map's (084T), not this Job's."""
 
     def test_the_levels_of_the_two_models_are_complete(self):
         self.assertEqual(model_catalog.capability("claude", "claude-fable-5-2")["values"],
@@ -197,7 +198,8 @@ class TheCatalogCoversTheOwnersPairs(unittest.TestCase):
             for level in levels:
                 with self.subTest(pair=model + "@" + level):
                     self.assertIn(level, model_catalog.capability(provider, model)["values"])
-                    self.assertIsNotNone(model_catalog.tier_of(model, level=level, provider=provider))
+                    # 084T: the tier map passes any pair as stated; the catalog gives it its identity.
+                    self.assertIsNotNone(model_catalog.entry_of(model))
         self.assertNotIn("ultra", model_catalog.capability("claude", "claude-fable-5-2")["values"])
 
 

@@ -473,7 +473,8 @@ class ThePrivateBodyPathIsPinnedStructurally(unittest.TestCase):
 		for wrapper in ("check_work_ref", "check_content_manifest"):
 			with self.subTest(wrapper=wrapper):
 				self.assertNotIn(wrapper, called)
-		self.assertIn("_relate_work_ref", called)
+		# 096: the prefix relation moved to the Authority (`check_own_work`).
+		self.assertNotIn("_relate_work_ref", called)
 		self.assertIn("_check_content_manifest", called)
 
 	def test_each_public_wrapper_owns_then_delegates(self):

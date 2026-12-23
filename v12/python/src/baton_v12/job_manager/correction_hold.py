@@ -44,6 +44,7 @@ from .. import command_line
 from ..contracts.errors import name_value, refuse as _refuse
 from ..records import read_rows
 from ..worker_manager import boundaries
+from . import stage_roles
 from .store import job_signature
 
 __all__ = ["KIND", "REASONS", "EXHAUSTED", "IDENTICAL", "GATE_STATE",
@@ -109,7 +110,9 @@ def record(store, custody, *, job_id, reason, verdict_id, checkpoint_id,
         _refuse(f"verdict {name_value(verdict_id)} rejected checkpoint "
                 f"{name_value(verdict['checkpoint_id'])}, not "
                 f"{name_value(checkpoint_id)}")
-    stages = episodes._stored_pair(store, job_id)
+    # 084C2: THE PAIR THE REJECTING REVIEW JUDGES (`episodes._stored_pair` by the verdict's review attempt).
+    stages = episodes._stored_pair(store, job_id, attempt_id=verdict["review_result"]["attempt_id"])
+    producer_slot = stage_roles.PAIR_SLOTS[0]
     operands = {"job_id": job_id, "reason": reason,
                 "line_id": verdict["line_id"],
                 "checkpoint_id": checkpoint_id,
@@ -137,7 +140,7 @@ def record(store, custody, *, job_id, reason, verdict_id, checkpoint_id,
                     f"no hold is recorded. Nothing to do: the round proceeds, "
                     f"and `job status <job> --instance <instance>` shows it")
         bound = {}
-        for kind in ("implementation", "review"):
+        for kind in stage_roles.PAIR_SLOTS:
             live = episodes.live_of(store, stages[kind]["stage_id"])
             if live is None:
                 _refuse(f"stage {name_value(stages[kind]['stage_id'])} has "
@@ -147,7 +150,7 @@ def record(store, custody, *, job_id, reason, verdict_id, checkpoint_id,
                            "episode": live["episode"],
                            "attempt_id": live["attempt_id"]}
         return {"schema": SCHEMA, "kind": KIND, "operation_id": identity,
-                "job_id": job_id, "work_id": stages["implementation"]["work_id"],
+                "job_id": job_id, "work_id": stages[producer_slot]["work_id"],
                 "reason": reason, "line_id": verdict["line_id"],
                 "checkpoint_id": checkpoint_id,
                 "allowance": allowance, "used": used, "origin": origin,
@@ -316,7 +319,7 @@ def exits(held, *, instance="<instance>"):
     The continue starts the held producer stage the record binds (its `bound` stage identity, `documents.stage_id`),
     never a fixed stage name."""
     run = held["job_id"]
-    phase = held["bound"]["implementation"]["stage_id"].removeprefix(f"{run}/")
+    phase = held["bound"][stage_roles.PAIR_SLOTS[0]]["stage_id"].removeprefix(f"{run}/")
     job = held.get("work_id") or "<job>"
     return [
         ("continue one more round",

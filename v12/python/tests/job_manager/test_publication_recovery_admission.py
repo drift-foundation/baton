@@ -1416,7 +1416,7 @@ class TheSelectorsNameTheExactExecutionOrNothing(PublicationCase):
         caught = self.refusal(
             self.inspected,
             stage_id=documents.stage_id(self.job_id, "review"))
-        self.assertIn("follows the IMPLEMENTATION", caught.message)
+        self.assertIn("follows the DELIVERING PRODUCER", caught.message)
 
     def test_an_episode_this_stage_never_opened_is_refused(self):
         caught = self.refusal(self.inspected, episode=2)
@@ -1492,6 +1492,37 @@ class TheDecisionBindsExactlyWhatTheOwnerRead(PublicationCase):
         caught = self.refusal(publication_recovery.owned_stages,
                               ["implementation", "review"])
         self.assertEqual((caught.category, caught.code), ("policy", "denied"))
+        # 084C4: ANY PRODUCER KEY, as the frozen stage lookup reads it, is
+        # denied by name -- not one role word.
+        for producer in ("design", "implementation"):
+            with self.subTest(producer=producer):
+                caught = self.refusal(publication_recovery.owned_stages,
+                                      [producer, "review"])
+                self.assertEqual((caught.category, caught.code),
+                                 ("policy", "denied"))
+                self.assertIn(producer, caught.message)
+        # AND READ AS THE RECOVERED JOB'S TEMPLATE DECLARES THEM (review r1
+        # EDGE): a review keyed `design` is no producer, a producer keyed
+        # `build` is denied by name.
+        frozen = ({"key": "build", "kind": "produce"},
+                  {"key": "design", "kind": "review"})
+        self.assertTrue(publication_recovery.forbidden_stage("build", frozen))
+        self.assertFalse(publication_recovery.forbidden_stage("design", frozen))
+        caught = self.refusal(publication_recovery.owned_stages,
+                              ["build", "review"], frozen)
+        self.assertEqual((caught.category, caught.code), ("policy", "denied"))
+        self.assertIn("build", caught.message)
+        # THE EXACT RECOVERY SEQUENCE IS NEVER DENIED by a collision with the
+        # original Job's keys (review r2, 8): its producer keyed `review`.
+        colliding = ({"key": "review", "kind": "produce"},
+                     {"key": "design", "kind": "review"})
+        self.assertEqual(publication_recovery.owned_stages(
+            ["publication", "review"], colliding), ("publication", "review"))
+        caught = self.refusal(publication_recovery.owned_stages,
+                              ["review", "publication"], colliding)
+        self.assertEqual((caught.category, caught.code), ("policy", "denied"))
+        self.assertFalse(publication_recovery.forbidden_stage("review"))
+        self.assertFalse(publication_recovery.forbidden_stage("publication"))
 
     def test_a_cancelled_job_is_never_revived(self):
         read = self.read()
